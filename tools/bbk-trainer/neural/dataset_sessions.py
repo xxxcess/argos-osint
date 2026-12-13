@@ -98,13 +98,17 @@ def load_scope(case):
     return Scope(case["fixture_id"], snapshot, frame.nodes, frame.adjacency, eligible, tuple(statuses))
 
 
+def source_seed(case):
+    prefix = case["variant"] + "-"
+    if not case["fixture_id"].startswith(prefix):
+        raise ValueError("fixture IDs must carry a source seed")
+    return int(case["fixture_id"][len(prefix):])
+
+
 def assemble(cases):
     sources = defaultdict(list)
     for case in cases:
-        prefix = case["variant"] + "-"
-        if not case["fixture_id"].startswith(prefix):
-            raise ValueError("fixture IDs must carry a source seed")
-        sources[int(case["fixture_id"][len(prefix):])].append(load_scope(case))
+        sources[source_seed(case)].append(load_scope(case))
     sessions = []
     for seed, scopes in sorted(sources.items()):
         rng = random.Random(seed)
@@ -126,7 +130,7 @@ def challenge_sessions(cases):
     for case in cases:
         variant = case["variant"]
         if variant in CHALLENGE_VARIANTS:
-            seed = int(case["fixture_id"].removeprefix(variant + "-"))
+            seed = source_seed(case)
             by_source[seed][variant] = load_scope(case)
     sessions = []
     for seed, scopes in sorted(by_source.items()):
@@ -137,6 +141,16 @@ def challenge_sessions(cases):
         start = seed % len(episode)
         sessions.append(tuple(episode[start:] + episode[:start]))
     return sessions
+
+
+def session_splits(cases):
+    if any(case["variant"] in CHALLENGE_VARIANTS for case in cases["train"]):
+        raise ValueError("challenge templates must appear only in the held-out split")
+    if set(map(source_seed, cases["train"])) & set(map(source_seed, cases["held_out"])):
+        raise ValueError("dataset source seeds overlap between splits")
+    training = assemble(cases["train"])
+    held_out = assemble([case for case in cases["held_out"] if case["variant"] not in CHALLENGE_VARIANTS])
+    return training, held_out, challenge_sessions(cases["held_out"])
 
 
 def seen_findings(events):
@@ -404,21 +418,13 @@ def main():
 
     configure_torch()
     cases = load_cases(args.fixtures)
-    train_sessions, train_sources = assemble(cases["train"])
-    if any(case["variant"] in CHALLENGE_VARIANTS for case in cases["train"]):
-        raise ValueError("challenge templates must appear only in the held-out split")
-    test_sessions, test_sources = assemble([
-        case for case in cases["held_out"] if case["variant"] not in CHALLENGE_VARIANTS
-    ])
-    if train_sources & test_sources:
-        raise ValueError("dataset source seeds overlap between splits")
+    (train_sessions, train_sources), (test_sessions, test_sources), challenges = session_splits(cases)
     inputs, labels = training_examples(train_sessions, DATA_SEED)
     models = {kind: fit(kind, args.checkpoint, inputs, labels, args.seed) for kind in HEADS}
     timings = time_models(models, test_sessions)
     policies = {kind: {**evaluate(test_sessions, model), "p95_cpu_ms": timings[kind]}
                 for kind, model in models.items()}
     policies["rule"] = evaluate(test_sessions)
-    challenges = challenge_sessions(cases["held_out"])
     challenge_report = None
     if challenges:
         challenge_report = {

@@ -7,6 +7,9 @@ use fleetworks_contracts::analysis::Lens;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "sampled_policy.rs"]
+pub mod sampled_policy;
+
 pub const FEATURE_SCHEMA: &str = "dataset-profile-pairs-v1";
 pub const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
 pub const SUPPORTED_LENSES: [Lens; 3] = [
@@ -133,6 +136,7 @@ struct Artifact {
 /// A verified portable checkpoint. It cannot generate product plans or findings.
 #[derive(Debug)]
 pub struct DeepSetsPolicy {
+    sampled: Option<sampled_policy::Model>,
     artifact: Artifact,
     identity: String,
 }
@@ -180,6 +184,7 @@ impl DeepSetsPolicy {
             "analysis policy requires bounded inference parity cases"
         );
         let policy = Self {
+            sampled: None,
             identity: format!("deep-sets-v1:{:x}", Sha256::digest(bytes)),
             artifact,
         };
@@ -196,6 +201,26 @@ impl DeepSetsPolicy {
     #[must_use]
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+
+    /// Install the independently qualified sampled-profile head. Rejecting a
+    /// replacement leaves the original complete-profile policy intact.
+    pub fn install_sampled(&mut self, bytes: &[u8]) -> Result<()> {
+        self.sampled = Some(sampled_policy::Model::load(bytes)?);
+        Ok(())
+    }
+
+    pub(crate) fn sampled(&self) -> Option<&sampled_policy::Model> {
+        self.sampled.as_ref()
+    }
+
+    pub(crate) fn profile_identity(&self, rows: u64) -> &str {
+        if rows > sampled_policy::SAMPLE_ROWS as u64 {
+            return self
+                .sampled()
+                .map_or("rule-based-v1", |model| model.identity.as_str());
+        }
+        self.identity()
     }
 
     /// Return the index of the highest-scoring validated candidate above abstention.

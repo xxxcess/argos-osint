@@ -785,17 +785,10 @@ mod tests {
             let telemetry = telemetry.rect;
             let assistant = assistant.rect;
             let bell = bell.rect;
-            if runtime.find("route-tabs-bar").is_some() {
-                assert!(
-                    assistant[1] + assistant[3] <= telemetry[1],
-                    "{width} / {sidebar}"
-                );
-            } else {
-                assert!(
-                    assistant[0] + assistant[2] <= telemetry[0],
-                    "{width} / {sidebar}"
-                );
-            }
+            assert!(
+                assistant[0] + assistant[2] <= telemetry[0],
+                "{width} / {sidebar}"
+            );
             assert!(telemetry[0] + telemetry[2] <= bell[0]);
             assert!(bell[0] + bell[2] <= width + 0.5);
             assert!(runtime.find("command-open").is_none());

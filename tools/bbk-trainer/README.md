@@ -131,6 +131,36 @@ contains the Classic + Discovery versus Classic + Control matchup on the
 existing 144 held-out starts. Those curriculum arms match game counts and
 can differ in training decision counts.
 
+### Second-generation self-play and dataset transfer
+
+The learning job continues from the first self-play actor on two fresh
+rollout seeds. The control plays the planner. The league plays frozen
+copies of the first self-play actor and its centralized-training sibling.
+Both use the same local critic design, decision quotas and optimizer budget.
+Each faces the planner on the original held-out squad starts and then plays
+the other from both seats. See `league-duel-matches.json` in the learning
+artifact. The rematch reports record the checkpoint hashes for every round.
+
+`league-transfer.json` compares rules with a frozen random encoder,
+imitation, planner continuation, self-play and both rematches. Only the
+graph and temporal weights transfer. Each donor gets the same dense
+adapter design, training trajectories and three paired fit seeds. Measure
+new verified findings per six-slot session, follow-ups, repeats, blocked
+proposals, unsupported executions and CPU p95. Challenge templates are
+withheld from training and scored separately. Reusing the held-out
+synthetic sessions across fits measures fit variability. The game
+checkpoints still come from one training schedule.
+
+To reproduce using the two downloaded curriculum arms and CPU PyTorch,
+set `arms` to the parent of `bbk-mode-classic-control` and
+`bbk-mode-classic-discovery` and use their exact Git revision.
+
+```sh
+python3 tools/bbk-trainer/neural/learning_benchmark.py \
+  --trainer target/agents/release/bbk-trainer --arms "$arms" \
+  --source "$(git rev-parse HEAD)" --output .agent-scratch/bbk/learning
+```
+
 ### Dense, MoE, and hybrid head comparison
 
 The architecture trials freeze the same all-mode BBK encoder and fit similarly
@@ -145,3 +175,28 @@ production verifier receipts. A finding counts once per scope and lens.
 Report verified findings per budgeted step, findings after advancement,
 unsupported actions, and p95 ranking latency on shared inputs. The artifact
 includes per-seed results, candidate checkpoints, and their input fingerprints.
+
+## Sampled profile training
+
+The offline Rust exporter shares the production checkpoint, bounded row sampler, field sketches, recipe validation, feature encoding and product verification paths. It streams 2,880 synthetic cases from 24 combinations of time and link patterns, including sparse weeks, mix shifts, missing values and disjoint matches. Source sizes include 257, 4,096, 4,097 and 48,000 rows. First fit on 2,160 seeds and set the abstention threshold on 240 independent seeds. Reserve 480 other seeds for scoring. The same pattern families occur in each partition. These results measure synthetic recipe selection within those families.
+
+With the debug trainer built, run from the repository root with NumPy (tested with 2.3.5). The candidate stays in scratch until separately reviewed.
+
+```sh
+mkdir -p .agent-scratch/sample
+trainer=target/agents/debug/bbk-trainer
+out=.agent-scratch/sample
+"$trainer" sampled-fixtures > "$out/cases.jsonl"
+OPENBLAS_NUM_THREADS=1 python3 tools/bbk-trainer/neural/sampled_policy.py "$out/cases.jsonl" "$out/candidate.json"
+"$trainer" sampled-fixtures --validate "$out/candidate.json"
+```
+
+Each candidate is scored before selection. A change needs an observed, verified comparison. A link needs two corroborating fields in the top published pair. A successful link score supports review only. The training objective is binary cross entropy, with separate mean-pooled column and pair encoders. The exporter rejects unsupported selections, missing parity probes, inadequate recall or insufficient coverage of either lens. CI replays the bundled weights in Rust. An abstention allows the existing rules to choose a plan.
+
+### Field selection checks
+
+The runtime tests candidate pairs on the bounded joint sample before the model scores them. Run `python3 scripts/agent_cargo.py test --locked -p bbk-trainer -- sampled::value_tests` to check anonymous and reordered headers, competing attributes, conflict controls, coverage and publication. The offline fixture exporter preserves explicit two-attribute training proposals, including disjoint negative examples. The `--validate` run uses current automatic proposals. Compare the CSV and feature semantics before replacing a checkpoint.
+
+### Full synthetic training cycle
+
+Use the [100,000-case lifecycle](../dataset-scenarios/sampled-policy.md) to fit a new research checkpoint and run qualification. The smaller fixture suite above remains a regression test for its own bundled checkpoint. Its exact counts do not apply to the full corpus.

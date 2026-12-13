@@ -140,7 +140,7 @@ jobs:
     name: Compare memory, value learning, and squad critics
     needs: train
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'

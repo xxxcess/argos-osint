@@ -22,9 +22,7 @@ use crate::analysis::deep_sets;
 use crate::analysis::deep_sets::CandidateSet;
 
 // Use the production column sketches with the same hashed counters and bounds.
-#[allow(dead_code)]
-#[path = "../../../crates/argos-osint-core/src/storage/analysis/profile/eligibility.rs"]
-mod profile_eligibility;
+use super::eligibility as profile_eligibility;
 use profile_eligibility::ColumnFacts;
 
 const FIELDS: [&str; 8] = [

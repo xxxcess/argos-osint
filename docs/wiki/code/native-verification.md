@@ -90,9 +90,11 @@ worker-start-failed, evidence-expired, busy-retry, and stopped Assistant fixture
 Use the writing scene at a wide size to exercise the 400-point chat popout.
 `inbox-qa-writing-matte`, `inbox-qa-writing-reduced-motion`, and
 `inbox-qa-stopped-restored` cover appearance preferences and an unknown restored
-phase. Check that Health spans the content with a small gap above it. Active
-work and Activity share the row below it when both panels fit and stack at
-compact widths. Activity shows local AM/PM time above a short elapsed label.
+phase. Check that Health spans the content with a small gap above it. In
+`bbk-workstation-apps` and `bbk-apps-starting`, inspect Apps directly below
+Health and check that only ready apps offer launch controls. Active work and
+Activity follow side by side when both panels fit and stack at compact widths.
+Activity shows local AM/PM time above a short elapsed label.
 Verify the initial five Activity records, paging at the bottom of the feed,
 and search across records that have yet to appear.
 Check the selected Embedded datastore folder size, the actor catalog total,
@@ -151,7 +153,7 @@ Inbox QA batches alongside its startup, accessibility and settings captures.
 | Startup and workstation folders | Backend choice, Default and saved folders, first launch, registration checks, recovery and reduced motion. [Startup tests](../../../apps/fleetworks-desktop/src/startup.rs) · [Folder tests](../../../apps/fleetworks-desktop/src/connection_profiles/tests.rs) |
 | Workstation Status, Settings and Commands | Shell and keyboard navigation, readiness disclosure and handoffs, diagnostics, modal focus, Embedded start and stop, and independent CPU and memory presets. [Shell tests](../../../apps/fleetworks-desktop/src/tests.rs) · [Settings tests](../../../apps/fleetworks-desktop/src/workstation_settings.rs) · [Embedded tests](../../../apps/fleetworks-desktop/src/local_backend/tests.rs) · [Command tests](../../../apps/fleetworks-desktop/src/command_panel.rs) |
 | Distributed connection | URL entry, pending approval, retry and re-pair, registration, and explicit session-only access. [Pairing Runtime tests](../../../apps/fleetworks-desktop/src/views.rs) · [Pairing transport tests](../../../apps/fleetworks-desktop/src/pairing/tests.rs) |
-| Data catalog | Dataset-name filtering, direct profile navigation, the floating Ingest action, and restoration of catalog focus and scroll. Use the `analysis-data-collections`, `analysis-data-filtered`, `analysis-data-opaque`, `analysis-data-reduced-motion`, and `analysis-import` Rune scenes. |
+| Data catalog | Dataset-name filtering, direct profile navigation, the Ingest CSV action beside the filter, and restoration of catalog focus and scroll. Use the `analysis-data-collections`, `analysis-data-filtered`, `analysis-data-opaque`, `analysis-data-reduced-motion`, and `analysis-import` Rune scenes. |
 | Actor Maintenance and Search | CSV selection and review, seed and index eligibility, ambiguous request recovery, search editing and stale results, and actor dossier disclosure. [Maintenance tests](../../../apps/fleetworks-desktop/src/maintenance/tests.rs) · [Search tests](../../../apps/fleetworks-desktop/src/tests.rs) |
 | Tools, Vault, and Roles | Tool and key filtering, full tool names and description previews, masked key drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
 | Jobs | Continuous paging and restart after expiry, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |

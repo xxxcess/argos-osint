@@ -725,6 +725,7 @@ async fn settings_value(
     ));
     settings.supports_next_routes = availability.is_some();
     settings.supports_threads = availability.is_some();
+    settings.supports_guided_inbox = availability.is_some();
     settings.supports_thread_deletion = availability.is_some();
     Ok(settings)
 }
@@ -850,6 +851,12 @@ pub(crate) async fn submit_request(
         }
     }
     let general = thread == Some(&QaThreadScope::General);
+    if general && request.next_route.is_none() && request.starter.is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Choose a suggested General question",
+        ));
+    }
     if general
         && request.inbox_notifications.as_ref().is_some_and(|groups| {
             groups.iter().any(|group| {
@@ -1108,6 +1115,14 @@ pub(crate) async fn submit_request(
     let mut freshness_retries = 0;
     loop {
         let snapshot = snapshot(state, context, target, &actor, &routed_request, &runtime).await?;
+        if let Some(starter) = request.starter.as_deref() {
+            if !starter_supported_by_snapshot(starter, &snapshot) {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "The observation for this question changed",
+                ));
+            }
+        }
         context.revalidate(&state.repo).await?;
         match store::admit_fenced(
             &state.repo,
@@ -1135,6 +1150,44 @@ pub(crate) async fn submit_request(
             }
             Err(error) => return Err(storage_error(error)),
         }
+    }
+}
+
+fn starter_supported_by_snapshot(starter: &str, snapshot: &Snapshot) -> bool {
+    let has = |kind: ChatSourceKind, id: Option<&str>| {
+        snapshot.evidence.sources.iter().any(|source| {
+            source.provenance == Some(QaEvidenceProvenance::Current)
+                && source.reference.kind == kind
+                && id.is_none_or(|id: &str| source.reference.id == id)
+        })
+    };
+    match starter {
+        "notifications" => snapshot
+            .metadata
+            .conversation
+            .inbox_notifications
+            .as_ref()
+            .is_some_and(|groups| groups.iter().any(|group| group.unread > 0)),
+        "unresolved-checks" => snapshot
+            .metadata
+            .status_check_tally
+            .as_ref()
+            .is_some_and(|tally| tally.unresolved > 0 || tally.failed > 0),
+        "cpu" | "memory" | "disk" => has(ChatSourceKind::HostMetric, Some(starter)),
+        "resources" => has(ChatSourceKind::HostMetric, None),
+        "catalog" => has(
+            ChatSourceKind::Readiness,
+            Some(ReadinessCheckId::ActorCatalog.as_str()),
+        ),
+        "jobs" => has(ChatSourceKind::Job, None) || has(ChatSourceKind::JobCount, None),
+        "job-progress" => has(ChatSourceKind::Job, None),
+        "running-jobs" | "queued-jobs" => has(ChatSourceKind::JobCount, None),
+        "status-checks" | "status" => {
+            has(ChatSourceKind::Readiness, None)
+                || has(ChatSourceKind::JobCount, None)
+                || has(ChatSourceKind::Job, None)
+        }
+        _ => false,
     }
 }
 
@@ -1561,6 +1614,13 @@ async fn snapshot(
         .current_question
         .is_some_and(question::asks_for_prior_reason);
     let explain_job_status = runtime.previous_observation.is_some() || asks_for_prior_reason;
+    let product_topic = if intent == Question::ExplainSelected
+        && source.is_some_and(|source| source.kind == ChatSourceKind::Job)
+    {
+        question::product_topic(runtime.current_question.unwrap_or(&request.question))
+    } else {
+        None
+    };
     let collect_selected_activity = async {
         let Some(source) = source else {
             return Ok(None);
@@ -1568,10 +1628,12 @@ async fn snapshot(
         match source.kind {
             ChatSourceKind::Job | ChatSourceKind::Cycle => {
                 let observed_at = observation_start(boundary).await;
-                let mut activity =
-                    tokio::time::timeout_at(deadline, triage::activity(state, context, source))
-                        .await
-                        .map_err(|_| current_health_unavailable())??;
+                let mut activity = tokio::time::timeout_at(
+                    deadline,
+                    triage::activity(state, context, source, product_topic),
+                )
+                .await
+                .map_err(|_| current_health_unavailable())??;
                 if intent == Question::ExplainSelected || explain_job_status {
                     activity
                         .read_failure_reason(state, context, source, deadline)
@@ -1615,7 +1677,8 @@ async fn snapshot(
         .map_err(|_| current_health_unavailable())?
     };
     let collect_job_log_tail = async {
-        if general {
+        // A publication question requests computed findings, never raw job logs.
+        if general || product_topic.is_some() {
             return None;
         }
         let source = runtime.job_log_source?;
@@ -2638,7 +2701,7 @@ pub(crate) async fn open_thread_request(
         context.permits(Permission::ReadWorkstationActivity),
     );
     let actor = require(context, permission, None)?;
-    let thread = store::threads::open(&state.repo, &actor, &request.source)
+    let thread = store::threads::open_scope(&state.repo, &actor, &request.scope())
         .await
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;
@@ -2834,6 +2897,50 @@ mod tests {
         turn.thread = None;
         turn.findings.push(log);
         assert!(turn_matches_thread(&turn));
+    }
+
+    #[test]
+    fn guided_starter_requires_current_evidence_for_its_specific_question() {
+        let mut snapshot = Snapshot {
+            evidence: store::FrozenEvidence {
+                request: QaWorkerRequest::new(
+                    "starter-turn".into(),
+                    "starter-turn".into(),
+                    "How much memory is in use?".into(),
+                    Vec::new(),
+                ),
+                sources: Vec::new(),
+                sampled_at_ms: 1,
+            },
+            metadata: store::AdmissionMetadata {
+                subject: None,
+                observation: None,
+                related_activity: None,
+                status_check_tally: None,
+                response_started_at_ms: None,
+                used_previous_exchange: false,
+                conversation: Default::default(),
+            },
+        };
+        assert!(!starter_supported_by_snapshot("memory", &snapshot));
+        snapshot.evidence.sources.push(store::Source {
+            opaque_id: "passage-0".into(),
+            reference: ChatSourceReference::new(ChatSourceKind::HostMetric, "memory".into())
+                .unwrap(),
+            label: "Memory".into(),
+            observed_at: "2026-11-27T22:09:45Z".into(),
+            provenance: Some(QaEvidenceProvenance::PreviousObservation),
+            measurement: None,
+            whole_passage: false,
+        });
+        assert!(!starter_supported_by_snapshot("memory", &snapshot));
+        snapshot.evidence.sources[0].provenance = Some(QaEvidenceProvenance::Current);
+        assert!(starter_supported_by_snapshot("memory", &snapshot));
+        assert!(!starter_supported_by_snapshot("disk", &snapshot));
+        assert!(!starter_supported_by_snapshot(
+            "unresolved-checks",
+            &snapshot
+        ));
     }
 
     #[test]

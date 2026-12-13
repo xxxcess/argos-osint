@@ -133,6 +133,7 @@ REPOSITORY = PLANNER.parents[1]
 # Embedded-only targets that the embedded lane does not name, each with the place that runs it.
 EMBEDDED_LANE_EXCUSES = {
     "http_ipc_parity": ".github/workflows/fleetworks-native.yml",
+    "dataset_studio": ".github/workflows/fleetworks-native-linux.yml",
     "classifier_cycle_benchmark": "#[ignore]",
     "storage_atlas_derivative_benchmark": "#[ignore]",
 }

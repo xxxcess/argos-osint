@@ -339,12 +339,22 @@ impl State {
     }
 
     pub(super) fn open_inbox_source_thread(&mut self, source: SelectedSource, tx: &mut Tx) -> bool {
-        let Ok(request) = QaOpenThreadRequest::new(source.reference.clone()) else {
+        let request = QaOpenThreadRequest::new(source.reference.clone()).ok();
+        let request = if self.guided_inbox() {
+            if self.inbox_qa.threads.opening.is_some() && !self.inbox_qa.threads.open_failed {
+                return false;
+            }
+            let Ok(launch_id) = crate::platform::request_id() else {
+                return false;
+            };
+            request.and_then(|request| request.with_launch_id(launch_id).ok())
+        } else {
+            request
+        };
+        let Some(request) = request else {
             return false;
         };
-        let scope = QaThreadScope::Source {
-            source: source.reference.clone(),
-        };
+        let scope = request.scope();
         if self.inbox_qa.threads.is_deleting(&scope) {
             return false;
         }
@@ -425,12 +435,14 @@ impl State {
         self.set_inbox_thread(scope, source, opening, tx.clock());
         if !self.inbox.transcript_collapsed {
             tx.scroll_to_y(inbox::SCROLL, 0.0);
-            let focus =
-                if self.permission(Permission::SubmitInteractive) && self.inbox_generator_ready() {
-                    COMPOSER
-                } else {
-                    THREAD_TOGGLE
-                };
+            let focus = if self.permission(Permission::SubmitInteractive)
+                && self.inbox_generator_ready()
+                && self.can_type_inbox_question()
+            {
+                COMPOSER
+            } else {
+                THREAD_TOGGLE
+            };
             tx.focus(focus, tx.focus_visible());
         }
         self.poll_inbox_threads(tx.clock(), tx);
@@ -443,6 +455,7 @@ impl State {
         opening: Option<QaOpenThreadRequest>,
         now: f64,
     ) {
+        let guided = self.guided_inbox();
         let qa = &mut self.inbox_qa;
         qa.cancel_queued_explanation();
         let same_scope = scope == qa.threads.scope;
@@ -453,7 +466,22 @@ impl State {
         };
         if !same_scope {
             qa.history = TranscriptHistory::default();
-            qa.draft = rune::TextEdit::new("");
+            let restored = qa
+                .scoped_drafts
+                .remove(&scope)
+                .unwrap_or_else(|| rune::TextEdit::new(""));
+            let mut previous = std::mem::replace(&mut qa.draft, restored);
+            if guided
+                && qa.threads.scope.source().is_some()
+                && !previous.text.trim().is_empty()
+                && qa.scoped_drafts.len() < QA_MAX_THREADS
+            {
+                // The active editor may hold a platform composition. Save only committed text.
+                qa.scoped_drafts.insert(
+                    qa.threads.scope.clone(),
+                    rune::TextEdit::new(std::mem::take(&mut previous.text)),
+                );
+            }
         } else {
             qa.history.select(None);
         }
@@ -699,7 +727,7 @@ impl State {
             }
             _ => "Could not delete this chat thread. Try again.",
         });
-        let visible_list = self.inbox.shows_assistant_thread_list()
+        let visible_list = self.shows_assistant_thread_list()
             || (self.inline_inbox_transcript_visible() && keep_list);
         if self.inbox.open && visible_list && focus_on_target {
             if remove {
@@ -725,7 +753,7 @@ impl State {
             Request::Open(threads.scope.clone(), opening.clone())
         } else if !self.inbox.open {
             return false;
-        } else if (transcript_list_open || self.inbox.shows_assistant_thread_list())
+        } else if (transcript_list_open || self.shows_assistant_thread_list())
             && threads.list_read == ReadState::Needed
         {
             Request::List
@@ -833,6 +861,12 @@ impl State {
                     }
                     qa.threads.refresh_entry(thread);
                     qa.threads.opening = None;
+                    if self.inbox_contextual_surface()
+                        && self.can_type_inbox_question()
+                        && tx.focused() == Some(inbox::CLOSE_TOGGLE)
+                    {
+                        tx.focus(COMPOSER, tx.focus_visible());
+                    }
                 }
                 Err(error) if unavailable(error) => self.drop_unavailable_thread(&scope, tx),
                 _ => qa.threads.open_failed = true,
@@ -859,6 +893,7 @@ impl State {
             .entries
             .retain(|entry| &entry.scope != scope);
         self.select_general_inbox_thread(tx);
+        self.inbox_qa.scoped_drafts.remove(scope);
         if keep_list {
             self.inbox_qa.threads.list_open = true;
             if !self.inbox.transcript_collapsed {
@@ -1058,6 +1093,9 @@ fn thread_list_content(
 fn thread_row_key(scope: &QaThreadScope) -> Option<String> {
     match scope {
         QaThreadScope::General => Some(GENERAL_ROW.to_owned()),
+        QaThreadScope::SourceInstance { instance_id, .. } => {
+            Some(format!("inbox-qa-thread-instance-{instance_id}"))
+        }
         QaThreadScope::Source { source, .. } => {
             let prefix = if source.kind == ChatSourceKind::Job {
                 "job"
@@ -1085,8 +1123,12 @@ fn thread_row(
     let threads = &state.inbox_qa.threads;
     let glyph = match scope {
         QaThreadScope::General => &icons::CHAT_THREADS,
-        QaThreadScope::Source { source, .. } if source.kind == ChatSourceKind::Job => &icons::JOBS,
-        QaThreadScope::Source { .. } => &icons::INBOX,
+        QaThreadScope::Source { source, .. } | QaThreadScope::SourceInstance { source, .. }
+            if source.kind == ChatSourceKind::Job =>
+        {
+            &icons::JOBS
+        }
+        QaThreadScope::Source { .. } | QaThreadScope::SourceInstance { .. } => &icons::INBOX,
         _ => return rune::row().a11y_hidden(),
     };
     let selected = *scope == threads.scope;
@@ -1843,6 +1885,70 @@ mod tests {
             assert_eq!(pending.question, "What happened with this readiness check?");
             assert!(!state.submit_queued_inbox_explanation(tx));
         });
+    }
+
+    #[test]
+    fn a_failed_guided_open_does_not_block_a_new_source_action() {
+        use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
+
+        use crate::inbox_qa::ExplainOrigin;
+
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        let capabilities = state.connection.capabilities.as_mut().unwrap();
+        capabilities.features.push(QA_TRIAGE_FEATURE.into());
+        capabilities.permissions.push(Permission::SubmitInteractive);
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+        state.fixture_enable_guided_inbox();
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        let former =
+            ChatSourceReference::new(ChatSourceKind::Job, "fixture-job-one".into()).unwrap();
+        let next = ChatSourceReference::new(ChatSourceKind::Job, "fixture-job-two".into()).unwrap();
+        runtime.update(|state, tx| {
+            state.fixture = false;
+            state.explain_inbox_source(&former, "First job", ExplainOrigin::Job, tx);
+            state.fixture = true;
+            let scope = state.inbox_qa.threads.opening.as_ref().unwrap().scope();
+            assert_eq!(scope.source(), Some(&former));
+            let ticket = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.threads.revision,
+            };
+            state.receive_inbox_threads(ticket, Reply::Open(scope, Err(ClientError::Timeout)), tx);
+        });
+        runtime.frame(1.0);
+        assert!(runtime.find("inbox-qa-thread-retry").is_some());
+        runtime.update(|state, tx| {
+            state.close_inbox(tx);
+            state.fixture = false;
+            state.explain_inbox_source(&next, "Second job", ExplainOrigin::Job, tx);
+            state.fixture = true;
+        });
+        runtime.frame(1.25);
+
+        let threads = &runtime.state.inbox_qa.threads;
+        let scope = threads.opening.as_ref().unwrap().scope();
+        assert_eq!(scope.source(), Some(&next));
+        assert!(!threads.open_failed);
+        assert!(runtime.find("inbox-contextual-header").is_some());
+        assert!(runtime.find("inbox-qa-thread-retry").is_none());
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Opening chat thread"));
+        assert!(!tree.contains("This source is unavailable."));
     }
 
     #[test]

@@ -386,6 +386,9 @@ pub struct StageReceipt {
     pub rows_read: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows_total: Option<u64>,
+    /// Coverage reported by the computation. Older receipts carry counts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<AnalysisCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_millis: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,8 +403,50 @@ impl StageReceipt {
             status,
             rows_read: 0,
             rows_total: None,
+            coverage: None,
             elapsed_millis: None,
             detail: None,
+        }
+    }
+}
+
+/// The source-reading method used for a stage.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CoverageMethod {
+    Window,
+    FullScan,
+}
+
+impl CoverageMethod {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Window => "Source window",
+            Self::FullScan => "Full revision scan",
+        }
+    }
+}
+
+/// Coverage describes the input the stage examined. A finding's denominator
+/// can be smaller when its calculation applies to a subset of that input.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AnalysisCoverage {
+    pub method: CoverageMethod,
+    pub rows_examined: u64,
+    pub total_rows: Option<u64>,
+}
+
+impl AnalysisCoverage {
+    #[must_use]
+    pub const fn new(method: CoverageMethod, rows_examined: u64, total_rows: Option<u64>) -> Self {
+        Self {
+            method,
+            rows_examined,
+            total_rows,
         }
     }
 }
@@ -438,6 +483,10 @@ impl Verification {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Finding {
+    /// Content-derived identity from the run that computed the finding.
+    /// A continuation preserves IDs for inherited findings. Legacy findings may lack IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub stage: Stage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens: Option<Lens>,
@@ -461,6 +510,7 @@ impl Finding {
     #[must_use]
     pub fn new(title: String, detail: String, method: String, verification: Verification) -> Self {
         Self {
+            id: None,
             stage: Stage::Analyze,
             lens: None,
             title,
@@ -591,6 +641,17 @@ impl AnalysisRun {
             receipts: Vec::new(),
             findings: Vec::new(),
         }
+    }
+
+    /// Resolve a stable finding ID, refusing ambiguous or legacy references.
+    #[must_use]
+    pub fn finding(&self, id: &str) -> Option<&Finding> {
+        let mut matching = self
+            .findings
+            .iter()
+            .filter(|finding| finding.id.as_deref() == Some(id));
+        let finding = matching.next()?;
+        matching.next().is_none().then_some(finding)
     }
 }
 

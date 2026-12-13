@@ -48,7 +48,7 @@ pub struct AppsStatus {
 }
 
 impl AppsStatus {
-    /// Apps to list in the Apps tab and the Workstation Status row.
+    /// Apps available to launch from Workstation Status.
     pub fn listed(&self) -> impl Iterator<Item = &AppEntry> {
         self.apps.iter().filter(|app| app.launchable())
     }

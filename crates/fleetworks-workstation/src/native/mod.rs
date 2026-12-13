@@ -11,6 +11,7 @@
 //! Trash effect, verifies the actual destination, and retains uncertain recovery
 //! state. It performs no recursive deletion or unverified path fallback.
 
+mod analysis_bookmarks;
 mod connections;
 mod fs;
 mod inbox_jobs;
@@ -31,6 +32,7 @@ mod trash;
 mod volume;
 mod workstation;
 
+pub use analysis_bookmarks::AnalysisBookmark;
 pub use connections::canonical_local_origin;
 pub use connections::canonical_target_origin;
 pub use connections::local_origin_for_profile;

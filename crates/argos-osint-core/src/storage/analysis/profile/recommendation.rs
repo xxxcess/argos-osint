@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildConfig;
 use fleetworks_contracts::analysis::ProductBuildCoverage;
 use fleetworks_contracts::analysis::ProductBuildFact;
 use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use serde::Deserialize;
 use serde::Serialize;
@@ -23,12 +25,19 @@ use super::Checkpoint;
 use super::POLICY_VERSION;
 use crate::analysis;
 use crate::analysis::deep_sets;
+use crate::analysis::deep_sets::sampled_policy::Observation;
+use crate::analysis::deep_sets::sampled_policy::SAMPLE_ROWS;
 use crate::analysis::deep_sets::CandidateSet;
 use crate::analysis::deep_sets::DeepSetsPolicy;
 
-const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v1";
+#[path = "role_evidence.rs"]
+mod role_evidence;
+
+#[path = "value_pairs.rs"]
+mod value_pairs;
+
+const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v2";
 const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
-const SAMPLE_ROWS: usize = 256;
 const ROLE_CANDIDATES: usize = 6;
 const MIN_TREND_ROWS: u64 = 5;
 const MIN_LABELED_ROWS: u64 = 40;
@@ -47,6 +56,9 @@ struct RowRoles {
     numeric: u64,
     temporal: u64,
     integer: u64,
+    // Older checkpoints did not classify these values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    non_attribute: Option<u64>,
     fingerprints: Vec<u32>,
 }
 
@@ -60,6 +72,13 @@ impl RowRoles {
         };
         mask & (1 << index) != 0
     }
+
+    fn has_link_value(&self, index: usize) -> bool {
+        self.supports(index, ValueKind::Present)
+            && self
+                .non_attribute
+                .is_some_and(|mask| mask & (1 << index) == 0)
+    }
 }
 
 /// The smallest stable row-ID hashes give a bounded, order-independent sample.
@@ -68,6 +87,10 @@ impl RowRoles {
 pub(super) struct JointSample(BTreeMap<u64, RowRoles>);
 
 impl JointSample {
+    fn classifies_attributes(&self) -> bool {
+        self.0.values().all(|row| row.non_attribute.is_some())
+    }
+
     pub(super) fn observe(&mut self, columns: &mut [ColumnFacts], row: &AnalysisRow) {
         let digest = Sha256::digest(row.id.as_bytes());
         let mut key = [0; 8];
@@ -76,6 +99,7 @@ impl JointSample {
         let keep = self.0.len() < SAMPLE_ROWS
             || self.0.last_key_value().is_some_and(|(&last, _)| key < last);
         let mut sample = RowRoles::default();
+        let mut non_attribute = 0;
         if keep {
             sample.fingerprints.resize(columns.len(), 0);
         }
@@ -85,6 +109,9 @@ impl JointSample {
             };
             let bit = 1 << index;
             sample.present |= bit;
+            if value.as_deref().is_some_and(value_pairs::non_attribute) {
+                non_attribute |= bit;
+            }
             if cell.numeric {
                 sample.numeric |= bit;
             }
@@ -97,6 +124,7 @@ impl JointSample {
             sample.fingerprints[index] = cell.fingerprint;
         }
         if keep {
+            sample.non_attribute = Some(non_attribute);
             if self.0.len() == SAMPLE_ROWS {
                 self.0.pop_last();
             }
@@ -216,10 +244,10 @@ fn order_kind(column: &ColumnFacts, rows: u64) -> Option<ValueKind> {
     }
 }
 
-fn choices(
+fn choices<S: Ord>(
     profile: &Checkpoint,
     qualifies: impl Fn(&ColumnFacts) -> bool,
-    support: impl Fn(&ColumnFacts) -> u64,
+    support: impl Fn(&ColumnFacts) -> S,
     hint: impl Fn(&ColumnFacts) -> bool,
 ) -> Vec<usize> {
     let mut choices: Vec<_> = profile
@@ -279,6 +307,10 @@ fn choose_roles(
                     group.is_some_and(|index| profile.columns[index].column.distinct_at_least <= 6);
                 let score = (
                     target.is_some(),
+                    target.map(|(index, _)| {
+                        let (varied, recurring, _) = measure_support(&profile.columns[index]);
+                        (varied, recurring)
+                    }),
                     joint.eligible * 20 / joint.evaluated,
                     displayable_group,
                     group.is_none(),
@@ -336,8 +368,8 @@ pub(super) fn suggest(profile: &Checkpoint) -> Result<Option<ProductBuildPlan>> 
     let mut targets: Vec<_> = choices(
         profile,
         |column| measure(column, rows),
-        |column| column.column.numeric,
-        |column| measure_hint(column),
+        measure_support,
+        measure_hint,
     )
     .into_iter()
     .map(|index| Some((index, ValueKind::Numeric)))
@@ -385,7 +417,7 @@ pub(super) fn suggest(profile: &Checkpoint) -> Result<Option<ProductBuildPlan>> 
                         return false;
                     }
                     let candidate = &profile.columns[other];
-                    candidate.column.numeric == selected.column.numeric
+                    measure_support(candidate) == measure_support(selected)
                         && measure_hint(candidate) == measure_hint(selected)
                         && distinct(Roles {
                             target: Some((other, ValueKind::Numeric)),
@@ -411,6 +443,18 @@ pub(super) fn suggest(profile: &Checkpoint) -> Result<Option<ProductBuildPlan>> 
     Ok(recommended)
 }
 
+// Prefer varying measures over binary flags and unique integer counters.
+// This orders proposals only. An operator may still explicitly select a field.
+fn measure_support(column: &ColumnFacts) -> (bool, bool, u64) {
+    let observed = &column.column;
+    let integral = column.integer_values == observed.numeric;
+    (
+        observed.distinct_at_least > 2,
+        !integral || column.groups() > 0,
+        observed.numeric,
+    )
+}
+
 fn measure_hint(column: &ColumnFacts) -> bool {
     column.named(&[
         "amount", "count", "duration", "seconds", "minutes", "hours", "total", "value", "cost",
@@ -418,7 +462,70 @@ fn measure_hint(column: &ColumnFacts) -> bool {
     ])
 }
 
-/// Rank only actual validated plans from a complete CSV profile sample.
+/// Training and inference use the same profiled fields and bottom-k sample.
+pub(super) fn sampled_observation(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+) -> Option<Observation> {
+    let rows = profile.rows_profiled;
+    if rows <= SAMPLE_ROWS as u64
+        || profile.total_rows != Some(rows)
+        || profile.joint_sample.0.len() != SAMPLE_ROWS
+        || plan.coverage.evaluated_rows != SAMPLE_ROWS as u64
+    {
+        return None;
+    }
+    let fields = candidate_features(profile, &plan.config);
+    let overflow = profile
+        .columns
+        .iter()
+        .filter(|column| {
+            column.distinct_overflow && plan.config.scope.fields.contains(&column.column.name)
+        })
+        .count();
+    let strongest = fields
+        .pairs
+        .iter()
+        .map(|pair| pair[2])
+        .fold(0.0_f32, f32::max);
+    let period_support = if let Some(order) = &plan.config.scope.order_field {
+        let dates = profile
+            .columns
+            .iter()
+            .find(|column| &column.column.name == order)?;
+        let mut weeks = dates.recent_weeks.as_ref()?.iter().rev();
+        let ((last, n), (previous, m)) = weeks.next().zip(weeks.next())?;
+        if last.checked_sub(*previous) != Some(1) {
+            return None;
+        }
+        // Scale within the compared period so long histories do not drown out recent weeks.
+        (*n.min(m)) as f32 / (*n + *m) as f32
+    } else {
+        0.0
+    };
+    Some(Observation {
+        evidence: None,
+        context: [
+            SAMPLE_ROWS as f32 / rows as f32,
+            plan.coverage.eligible_rows as f32 / SAMPLE_ROWS as f32,
+            overflow as f32 / fields.columns.len().max(1) as f32,
+            strongest,
+            period_support,
+        ],
+        fields,
+    })
+}
+
+pub(super) fn enriched_observation(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+) -> Option<Observation> {
+    let mut observation = sampled_observation(profile, plan)?;
+    observation.evidence = Some(role_evidence::features(profile, &plan.config)?);
+    Some(observation)
+}
+
+/// Rank only validated plans. The full and sampled paths have separate weights.
 pub(super) fn model_ranked(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
@@ -426,19 +533,41 @@ pub(super) fn model_ranked(
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
     if !matches!(profile.scope.dataset, DatasetKey::Csv { .. })
         || profile.rows_profiled == 0
-        || profile.rows_profiled != profile.joint_sample.0.len() as u64
+        || profile.joint_sample.0.len() as u64 != profile.rows_profiled.min(SAMPLE_ROWS as u64)
     {
         return Ok(None);
     }
     let mut plans = Vec::new();
-    for config in [change_config(profile), link_config(profile)]
-        .into_iter()
-        .flatten()
-        .filter(|config| eligible(config.lens))
-    {
+    for config in combined_configs(profile).filter(|config| eligible(config.lens)) {
         if let Ok(plan) = plan(profile, config)? {
             plans.push(plan);
         }
+    }
+    if profile.rows_profiled > SAMPLE_ROWS as u64 {
+        let Some(model) = policy.sampled() else {
+            return Ok(None);
+        };
+        let mut scored: Vec<_> = plans
+            .into_iter()
+            .filter_map(|plan| {
+                let observation = if model.uses_evidence() {
+                    enriched_observation(profile, &plan)?
+                } else {
+                    sampled_observation(profile, &plan)?
+                };
+                let score = model.rank(&observation)?;
+                Some((score, plan))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let lenses = scored.iter().map(|(_, plan)| plan.config.lens).collect();
+        return Ok(scored.into_iter().next().map(|(_, mut plan)| {
+            plan.reason = format!(
+                "Ranked from a stable {SAMPLE_ROWS}-row sample of {} profiled records. {}",
+                profile.rows_profiled, plan.reason
+            );
+            (plan, lenses)
+        }));
     }
     let candidates: Vec<_> = plans
         .iter()
@@ -456,12 +585,29 @@ pub(super) fn model_ranked(
     Ok(Some((plans.swap_remove(selected), lenses)))
 }
 
+pub(super) fn combined_configs(profile: &Checkpoint) -> impl Iterator<Item = ProductBuildConfig> {
+    [change_config(profile), link_config(profile)]
+        .into_iter()
+        .flatten()
+}
+
 fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let rows = profile.rows_profiled;
     let dates: Vec<_> = choices(
         profile,
         |column| column.dated_comparison(rows),
-        |column| column.column.temporal,
+        // Favor the date field with more observations on the weaker side
+        // of the comparison when multiple timestamps are available.
+        |column| {
+            (
+                column
+                    .recent_weeks
+                    .as_ref()
+                    .and_then(|weeks| weeks.values().min().copied())
+                    .unwrap_or(0),
+                column.column.temporal,
+            )
+        },
         |column| column.named(&["date", "time", "timestamp"]),
     )
     .into_iter()
@@ -470,7 +616,12 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let groups: Vec<_> = choices(
         profile,
         |column| column.eligible_group(rows) && !column.identifier_or_label(),
-        |column| rows - column.column.missing,
+        |column| {
+            (
+                column.column.distinct_at_least <= 6,
+                column.column.distinct_at_least,
+            )
+        },
         |column| column.named(&["region", "carrier", "site", "group", "category"]),
     )
     .into_iter()
@@ -479,7 +630,7 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let measures: Vec<_> = choices(
         profile,
         |column| measure(column, rows),
-        |column| column.column.numeric,
+        measure_support,
         measure_hint,
     )
     .into_iter()
@@ -495,6 +646,14 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
         .flatten()
         .cloned()
         .collect();
+    if let Some(field) = groups
+        .iter()
+        .flatten()
+        .copied()
+        .find(|index| !scope.fields.contains(&profile.columns[*index].column.name))
+    {
+        scope.fields.push(role_name(profile, field));
+    }
     Some(ProductBuildConfig::new(
         scope,
         Lens::ChangeInvestigation,
@@ -503,29 +662,54 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     ))
 }
 
-fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
-    let mut scope = profile.scope.clone();
-    scope.fields = choices(
-        profile,
-        |column| {
-            column.column.temporal == 0
-                && column.column.numeric == 0
-                && column.column.distinct_at_least >= 2
-                && column.comparable_block()
-                && column.named(&[
-                    "entity", "vendor", "supplier", "code", "id", "name", "company",
-                ])
-        },
-        |column| column.column.distinct_at_least,
-        |column| column.named(&["entity", "vendor", "supplier"]),
-    )
-    .into_iter()
-    .take(2)
-    .map(|index| role_name(profile, index))
-    .collect();
-    if scope.fields.len() != 2 {
-        return None;
+/// Keep manually selectable products when automatic evidence is insufficient.
+/// Completed CSVs expose the same correlated field pair as the planner.
+pub(super) fn profile_products(profile: &Checkpoint, complete: bool) -> Vec<DatasetProduct> {
+    let mut result = super::eligibility::products(
+        &profile.scope.dataset,
+        &profile.columns,
+        profile.rows_profiled,
+        profile.stored_value_bytes,
+        complete,
+    );
+    if !complete || !matches!(profile.scope.dataset, DatasetKey::Csv { .. }) {
+        return result;
     }
+    if let Some(config) = change_config(profile) {
+        if let Some(product) = result
+            .iter_mut()
+            .find(|p| p.lens == Lens::ChangeInvestigation)
+        {
+            let scope = config.scope;
+            product.order_field = scope.order_field;
+            product.group_field = scope.group_field;
+            product.measure_field = scope.target_field;
+            product.fields = scope.fields;
+            product.status = ProductStatus::Available;
+            product.reason = "Dated weeks, recurring groups and a varying measure overlap in the profile. Verify the comparison on build.".to_owned();
+        }
+    }
+    if let Some(config) = link_config(profile) {
+        if let Some(product) = result.iter_mut().find(|p| p.lens == Lens::EntityLinkReview) {
+            product.fields = config.scope.fields;
+            product.status = ProductStatus::Available;
+            product.reason =
+                "Repeated value pairs in the profile support a match review.".to_owned();
+            if profile.rows_profiled > analysis::MAX_ANALYSIS_ROWS as u64
+                || profile.stored_value_bytes > analysis::MAX_ANALYSIS_BYTES as u64
+            {
+                product.reason.push_str(" Bounded source preview.");
+            }
+        }
+    }
+    result
+}
+
+pub(super) fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
+    let mut scope = profile.scope.clone();
+    scope.fields = value_pairs::strongest(profile)?
+        .map(|index| role_name(profile, index))
+        .into();
     Some(ProductBuildConfig::new(
         scope,
         Lens::EntityLinkReview,
@@ -850,7 +1034,7 @@ pub(super) fn plan(
         Ok(roles) => roles,
         Err(reason) => return Ok(Err(reason)),
     };
-    let joint = profile.joint_sample.coverage(roles);
+    let mut joint = profile.joint_sample.coverage(roles);
     let adequate_joint_coverage = if config.lens.requires_target() {
         let minimum = if joint.evaluated == profile.rows_profiled {
             MIN_LABELED_ROWS
@@ -868,6 +1052,32 @@ pub(super) fn plan(
         || profile.stored_value_bytes > analysis::MAX_ANALYSIS_BYTES as u64;
     if let Err(reason) = validate_features(profile, &config, roles, bounded) {
         return Ok(Err(reason));
+    }
+    // Manual review can use one shared attribute. An older profile only
+    // establishes co-presence when its retained sample lacks classification.
+    let link_pair = config.lens == Lens::EntityLinkReview && config.scope.fields.len() == 2;
+    let classified_link_pair = link_pair && profile.joint_sample.classifies_attributes();
+    if link_pair {
+        let indices: Vec<_> = profile
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| config.scope.fields.contains(&c.column.name).then_some(i))
+            .collect();
+        joint.eligible = profile
+            .joint_sample
+            .0
+            .values()
+            .filter(|row| {
+                indices.iter().all(|&i| {
+                    if classified_link_pair {
+                        row.has_link_value(i)
+                    } else {
+                        row.supports(i, ValueKind::Present)
+                    }
+                })
+            })
+            .count() as u64;
     }
     let covers_source = supports_full_source(config.lens) || !bounded;
     let mut coverage = ProductBuildCoverage::new(
@@ -902,6 +1112,14 @@ pub(super) fn plan(
         result.facts.push(fact);
     }
     result.reason = match (roles.order, roles.group, roles.target) {
+        (None, None, None) if classified_link_pair => format!(
+            "{} of {} evaluated records have usable values in both selected fields. Review repeated pairs before inferring identity.",
+            joint.eligible, joint.evaluated
+        ),
+        (None, None, None) if link_pair => format!(
+            "{} of {} evaluated records are populated in both selected fields. The profile sample lacks complete link-value classification. The build checks comparable values.",
+            joint.eligible, joint.evaluated
+        ),
         (None, None, None) if result.config.lens == Lens::Sentinel => {
             let count = profile
                 .columns
@@ -949,7 +1167,7 @@ pub(super) fn plan(
         }
     };
     if joint.evaluated < profile.rows_profiled
-        && (roles.group.is_some() || roles.order.is_some() || roles.target.is_some())
+        && (link_pair || roles.group.is_some() || roles.order.is_some() || roles.target.is_some())
     {
         result.limitations.push(
             "Joint role coverage comes from a bounded, deterministic profile sample.".to_owned(),
@@ -997,8 +1215,8 @@ pub(super) fn plan(
         result.config.mode,
         RECIPE_VERSION,
     ))?;
-    result.config_hash = super::super::hash(&[&canonical]);
-    result.plan_id = super::super::hash(&[
+    result.config_hash = super::hash(&[&canonical]);
+    result.plan_id = super::hash(&[
         &result.config_hash,
         &profile.job_id,
         POLICY_VERSION,
@@ -1192,5 +1410,86 @@ mod tests {
             .limitations
             .iter()
             .any(|detail| detail.contains("profile sample")));
+    }
+
+    #[test]
+    fn resuming_unclassified_profile_rows_preserves_manual_link_review() {
+        let fields = ["a", "b"];
+        let version = |index: u64, field: &str| {
+            Some(format!("v{}.{}", index / 3 + 1, u8::from(field == "b")))
+        };
+        let current = checkpoint(&fields, 24, version);
+        assert!(link_config(&current).is_none());
+
+        let mut encoded = serde_json::to_value(&current).unwrap();
+        for row in encoded["joint_sample"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            assert_eq!(
+                row.as_object_mut().unwrap().remove("non_attribute"),
+                Some(serde_json::Value::from(3))
+            );
+        }
+        let mut legacy: Checkpoint = serde_json::from_value(encoded).unwrap();
+        let mut scope = legacy.scope.clone();
+        scope.fields = fields.map(str::to_owned).into();
+        let manual = ProductBuildConfig::new(
+            scope,
+            Lens::EntityLinkReview,
+            RunMode::Continue,
+            legacy.job_id.clone(),
+        );
+
+        for (profile, populated) in [(&current, 0), (&legacy, 24)] {
+            assert!(link_config(profile).is_none());
+            let plan = plan(profile, manual.clone()).unwrap().unwrap();
+            assert_eq!(plan.coverage.eligible_rows, populated);
+            assert_eq!(plan.reason.contains("populated in both"), populated != 0);
+            assert_eq!(plan.reason.contains("have usable values"), populated == 0);
+        }
+
+        // Continue the same source, retaining the old sample rows and adding
+        // classifications only for the newly read page.
+        for index in 24..27 {
+            let row = AnalysisRow::new(
+                index.to_string(),
+                fields.iter().map(|field| version(index, field)).collect(),
+            );
+            legacy.joint_sample.observe(&mut legacy.columns, &row);
+        }
+        legacy.rows_profiled = 27;
+        legacy.total_rows = Some(27);
+        let reopened: Checkpoint =
+            serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+        assert!(!reopened.joint_sample.classifies_attributes());
+        assert!(reopened
+            .joint_sample
+            .0
+            .values()
+            .any(|row| row.non_attribute == Some(3)));
+        assert!(link_config(&reopened).is_none());
+        let plan = plan(&reopened, manual).unwrap().unwrap();
+        assert_eq!(plan.coverage.eligible_rows, 27);
+        assert!(plan
+            .reason
+            .contains("27 of 27 evaluated records are populated"));
+    }
+
+    #[test]
+    fn link_classification_round_trips_the_current_numeric_mask() {
+        let current = checkpoint(&["a", "b"], 24, |index, field| {
+            Some(format!("entity-{field}-{}", index / 3))
+        });
+        let encoded = serde_json::to_value(current).unwrap();
+        assert!(encoded["joint_sample"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|row| row["non_attribute"] == 0));
+        let reopened: Checkpoint = serde_json::from_value(encoded).unwrap();
+        assert!(reopened.joint_sample.classifies_attributes());
+        assert_eq!(link_config(&reopened).unwrap().scope.fields, ["a", "b"]);
     }
 }

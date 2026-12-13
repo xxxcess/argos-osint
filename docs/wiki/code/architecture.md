@@ -21,9 +21,9 @@ Native [pairing and Keychain](native-connections.md#pairing-and-keychain-agreed-
 
 The brief worker runs stages and publication. Atlas uses a Jobs-owned embedded delivery queue with a collection worker and private NLP and classifier services. SurrealDB owns job execution state and domain records. Jobs exclusively owns disk-backed SQLite operational logs; scheduler cutover is pending the domain handoff and fencing migration.
 
-### Planned Apps tab
+### App discovery and launch
 
-The planned native Apps tab will discover and launch independently shipped apps. Intel Web is the first planned entry and runs as a separately deployed Next app. Distributed provides shared compute and data for connected apps through the gateway. Embedded provides workstation-specific compute and data through its private companion. [Intel Web deployment](intel-web.md) · [Build artifacts](build-artifacts.md)
+The **Apps** section below **Health** on Workstation Status launches [BBK](bbk.md) on authorized Embedded workstations. Launching independently shipped apps is planned. Intel Web is the first planned external entry and runs as a separately deployed Next app. Distributed provides shared compute and data for connected apps through the gateway. Embedded provides workstation-specific compute and data through its private companion. [Intel Web deployment](intel-web.md) · [Build artifacts](build-artifacts.md)
 
 The Intel Web entry will open the advertised Connect URL after validation and confirmation of any Web origin change. The registered workstation's opaque Connect ID selects context. Native pairing uses the system keyring or explicit Linux session-only storage. Intel Web uses its own server-side WebRelay credential, and Operator credentials stay with operator tooling. [Launch URL validation](../../../crates/fleetworks-contracts/src/capabilities.rs) · [Browser handoff](native-connections.md#browser-handoff)
 

@@ -3,6 +3,7 @@
 use chrono::DateTime;
 use chrono::Local;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::progress_percentage;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use rune::Cx;
@@ -1637,6 +1638,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         .build(kit, preferences, pointer_ref);
     let mut actions = rune::row()
         .key("job-logs-actions")
+        .min_w(0.0)
         .flex_wrap()
         .gap(8.0)
         .center_y();
@@ -1681,19 +1683,22 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             None,
             kit,
         ));
-        if let Some((done, total)) = detail
-            .job
-            .progress_done
-            .zip(detail.job.progress_total)
-            .filter(|(done, total)| *done >= 0 && *total > 0)
-        {
-            let frac = (done.min(total) as f32 / total as f32).clamp(0.0, 1.0);
+        let measured_progress =
+            job.progress_done
+                .zip(job.progress_total)
+                .and_then(|(done, total)| {
+                    let percent =
+                        progress_percentage(u64::try_from(done).ok()?, u64::try_from(total).ok()?)?;
+                    Some((done, total, percent))
+                });
+        if let Some((done, total, percent)) = measured_progress {
+            let frac = done as f32 / total as f32;
             let prefix = if phase.is_empty() { "Progress" } else { phase };
             details = details.child(
                 Progress::new(Some(frac))
-                    .label(format!("{prefix} · {done} / {total}"))
-                    .show_value()
+                    .label(format!("{prefix} · {done} / {total} ({percent}%)"))
                     .build(kit)
+                    .a11y_value(format!("{percent}%"))
                     .w_full(),
             );
         } else {
@@ -1743,17 +1748,21 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 let id = detail.job.id.clone();
                 let completed = matches!(detail.job.state.as_str(), "completed" | "succeeded");
                 actions = actions.child(
-                    ActionButton::new("View findings")
-                        .key("analysis-job-findings")
-                        .icon(&icons::OBSERVE)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            if completed {
-                                state.open_completed_analysis_job(id.clone(), tx);
-                            } else {
-                                state.open_analysis_job(id.clone(), tx);
-                            }
-                        })
-                        .build(kit, preferences, pointer_ref),
+                    ActionButton::new(if completed {
+                        "View findings"
+                    } else {
+                        "View analysis run"
+                    })
+                    .key("analysis-job-findings")
+                    .icon(&icons::OBSERVE)
+                    .on_press_tx(move |state: &mut State, tx| {
+                        if completed {
+                            state.open_completed_analysis_job(id.clone(), tx);
+                        } else {
+                            state.open_analysis_job(id.clone(), tx);
+                        }
+                    })
+                    .build(kit, preferences, pointer_ref),
                 );
                 if detail.stages.is_empty() {
                     if let Some(run) = state
@@ -3482,6 +3491,69 @@ mod workflow_tests {
             click(&mut runtime, "catalog-retry");
             assert_eq!(runtime.state.intents, [Intent::BackendRead { kind }]);
         }
+    }
+
+    #[test]
+    fn analysis_job_action_labels_the_result_it_opens() {
+        const ACTION: &str = "analysis-job-findings";
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_analysis_fixture("jobs-running"));
+        let mut runtime = render(state, (640.0, 480.0));
+        let label = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(ACTION) && !element.exiting)
+                .and_then(|element| element.label)
+        };
+        assert_eq!(label(&runtime).as_deref(), Some("View analysis run"));
+
+        runtime.update(|state, _| {
+            let Load::Ready(detail) = &mut state.backend.detail else {
+                panic!("fixture must have an analysis job");
+            };
+            detail.job.state = "completed".into();
+        });
+        runtime.frame(0.25);
+        assert_eq!(label(&runtime).as_deref(), Some("View findings"));
+    }
+
+    #[test]
+    fn job_progress_matches_assistant_and_omits_invalid_percentages() {
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_analysis_fixture("jobs-running"));
+        let Load::Ready(detail) = &mut state.backend.detail else {
+            panic!("fixture must have an analysis job");
+        };
+        detail.job.progress_done = Some(1024);
+        detail.job.progress_total = Some(8192);
+        let mut runtime = render(state, (640.0, 480.0));
+        let text = |runtime: &Runtime<State>, expected: &str| {
+            runtime.elements().iter().any(|element| {
+                !element.exiting
+                    && element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains(expected))
+            })
+        };
+        assert!(text(&runtime, "1024 / 8192 (12%)"));
+
+        for (done, total, expected) in [
+            (8191, 8192, "8191 / 8192 (99%)"),
+            (8193, 8192, "8193 processed"),
+        ] {
+            runtime.update(|state, _| {
+                let Load::Ready(detail) = &mut state.backend.detail else {
+                    panic!("fixture must have an analysis job");
+                };
+                detail.job.progress_done = Some(done);
+                detail.job.progress_total = Some(total);
+            });
+            runtime.frame(0.5);
+            assert!(text(&runtime, expected));
+        }
+        assert!(!text(&runtime, "8193 / 8192 ("));
     }
 
     #[test]

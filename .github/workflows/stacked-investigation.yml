@@ -1,0 +1,42 @@
+name: Packaged investigation and Assistant
+on:
+  pull_request:
+    branches: [codex/assistant-dataset-evidence]
+    paths:
+      - '.github/workflows/stacked-investigation.yml'
+      - 'crates/argos-osint-api/src/inbox_qa*.rs'
+      - 'crates/argos-osint-api/src/inbox_qa/**'
+      - 'crates/argos-osint-core/src/analysis/**'
+      - 'crates/argos-osint-core/src/storage/analysis/**'
+      - 'services/api-host/models/**'
+      - 'services/api-host/tests/dataset_studio.rs'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stacked-investigation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  pack:
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ github.event.pull_request.head.sha }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+      stream-gate: true
+  native:
+    needs: pack
+    uses: ./.github/workflows/fleetworks-native-linux.yml
+    with:
+      expected-head: ${{ github.event.pull_request.head.sha }}
+      mode: pr
+      profile: debug
+      capture-ui: false
+      pack-run-id: ${{ format('{0}', github.run_id) }}
+  benchmark:
+    needs: native
+    uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
+    with:
+      head: ${{ github.event.pull_request.head.sha }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04

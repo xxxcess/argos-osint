@@ -482,6 +482,7 @@ pub(super) async fn execute(
         }
         output.receipt.elapsed_millis =
             Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        engine::identify_findings(&run.job_id, &mut output.findings)?;
         let failed = output.receipt.status == StageStatus::Failed;
         let terminal = position + 1 == work.len() && !failed;
         run.status = if failed {

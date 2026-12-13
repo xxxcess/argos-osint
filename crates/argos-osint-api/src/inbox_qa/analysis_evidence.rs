@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
@@ -13,10 +14,33 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::qa_worker::QA_MAX_VISIBLE_WORDS;
+
+use super::question::ProductTopic;
+
+mod product;
+#[cfg(test)]
+mod publication_tests;
+
+pub(super) const PUBLISHED: &str = "Dataset publication";
+pub(super) const WITH_BREAKDOWN: &str = "Dataset publication with breakdown";
+
+pub(super) fn publication_label(run: &AnalysisRun) -> &'static str {
+    if run.lens == Lens::ChangeInvestigation
+        && product::select(run, ProductTopic::Breakdown).is_some()
+    {
+        WITH_BREAKDOWN
+    } else {
+        PUBLISHED
+    }
+}
+
+// Leave space for the longest publication status and the worker introduction.
+const WORD_BUDGET: usize = QA_MAX_VISIBLE_WORDS - 11;
 
 /// Only consume verified receipts and typed facts. Text, labels, raw cells and
 /// graph endpoints can contain arbitrary input and stay out of the model context.
-pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
+pub(super) fn explanation(run: &AnalysisRun, topic: ProductTopic) -> Option<String> {
     if run.status != RunStatus::Completed
         || !run.receipts.iter().any(|receipt| {
             receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
@@ -46,6 +70,12 @@ pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
         _ => return None,
     };
     let mut text = format!("Published {title} from {source}.");
+    if let Some(scan) = coverage.coverage {
+        if scan.rows_examined != coverage.rows_read || scan.total_rows != coverage.rows_total {
+            return None;
+        }
+        let _ = write!(text, " {}.", scan.method.label());
+    }
     let done = coverage.rows_read;
     match coverage.rows_total {
         Some(total) if total < done => return None,
@@ -71,6 +101,15 @@ pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
     if reproducible.is_empty() {
         return None;
     }
+    if let Some(detail) = product::select(run, topic) {
+        let _ = write!(text, " {}", detail.text);
+        add_examples(&mut text, &run.scope.dataset, detail.examples.iter());
+        return Some(text);
+    }
+    if !matches!(topic, ProductTopic::Summary | ProductTopic::Coverage) {
+        text.push_str(" This publication lacks verified evidence for that question.");
+        return Some(text);
+    }
     let _ = write!(text, " Reproduced {} findings.", reproducible.len());
     let unsupported = run
         .findings
@@ -82,38 +121,95 @@ pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
     if unsupported > 0 {
         let _ = write!(text, " Skipped {unsupported} unsupported results.");
     }
-    if let Some((first, second)) = reproducible
-        .iter()
-        .filter(|finding| finding.lens.unwrap_or(run.lens) == Lens::Ensemble)
-        .find_map(|finding| group_sizes(finding))
-    {
-        let _ = write!(
-            text,
-            " The largest displayed groups have {first} and {second} rows."
-        );
+    if topic == ProductTopic::Summary {
+        if let Some((first, second)) = reproducible
+            .iter()
+            .filter(|finding| finding.lens.unwrap_or(run.lens) == Lens::Ensemble)
+            .find_map(|finding| group_sizes(finding))
+        {
+            let _ = write!(
+                text,
+                " The largest displayed groups have {first} and {second} rows."
+            );
+        }
+        if let Some((recorded, shared, candidate)) = graph_counts(run, &reproducible) {
+            let _ = write!(
+                text,
+                " Graph previews show {recorded} recorded, {shared} shared-attribute, and {candidate} candidate links."
+            );
+        }
+        if let Some(values) = reproducible
+            .iter()
+            .find_map(|finding| chart_summary(finding))
+        {
+            if text.split_whitespace().count() + values.split_whitespace().count() <= WORD_BUDGET {
+                let _ = write!(text, " {values}");
+            }
+        }
     }
-    if let Some((recorded, shared, candidate)) = graph_counts(run, &reproducible) {
-        let _ = write!(
-            text,
-            " Graph previews show {recorded} recorded, {shared} shared-attribute, and {candidate} candidate links."
-        );
-    }
+    add_examples(
+        &mut text,
+        &run.scope.dataset,
+        std::iter::once(first)
+            .chain(verification)
+            .flat_map(|finding| &finding.evidence),
+    );
+    Some(text)
+}
+
+fn add_examples<'a>(
+    text: &mut String,
+    dataset: &DatasetKey,
+    ids: impl Iterator<Item = &'a String>,
+) {
     let mut evidence = Vec::with_capacity(2);
-    for id in std::iter::once(first)
-        .chain(verification)
-        .flat_map(|finding| &finding.evidence)
-    {
-        if evidence_id(&run.scope.dataset, id) && !evidence.contains(&id.as_str()) {
+    for id in ids {
+        if evidence_id(dataset, id) && !evidence.contains(&id.as_str()) {
             evidence.push(id.as_str());
         }
         if evidence.len() == 2 {
             break;
         }
     }
-    if !evidence.is_empty() {
+    if !evidence.is_empty() && text.split_whitespace().count() + 4 + evidence.len() <= WORD_BUDGET {
         let _ = write!(text, " Evidence row IDs include {}.", evidence.join(", "));
     }
-    Some(text)
+}
+
+fn chart_summary(finding: &Finding) -> Option<String> {
+    if finding.stage != Stage::Analyze || finding.verification != Verification::Observed {
+        return None;
+    }
+    let chart = finding.chart.as_ref()?;
+    let unit = match chart.unit.to_ascii_lowercase().as_str() {
+        "minutes" => "minutes",
+        "seconds" => "seconds",
+        "records" => "records",
+        "percent" | "%" => "percent",
+        _ => return None,
+    };
+    let (start, end) = match chart.kind {
+        ChartKind::Line if chart.marks.len() > 1 => {
+            let first = chart.marks.first()?;
+            let last = chart.marks.last()?;
+            if first
+                .position
+                .zip(last.position)
+                .is_none_or(|(a, b)| a >= b)
+            {
+                return None;
+            }
+            (&first.value, &last.value)
+        }
+        ChartKind::Paired if chart.marks.len() == 1 => {
+            let mark = chart.marks.first()?;
+            (mark.comparison.as_ref()?, &mark.value)
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "The first and last displayed measurements are {start} and {end} {unit}."
+    ))
 }
 
 fn group_sizes(finding: &Finding) -> Option<(u64, u64)> {
@@ -183,7 +279,6 @@ mod tests {
     use fleetworks_contracts::analysis::GraphEdge;
     use fleetworks_contracts::analysis::GraphNode;
     use fleetworks_contracts::analysis::StageReceipt;
-    use fleetworks_contracts::qa_worker::QA_MAX_VISIBLE_WORDS;
 
     use super::*;
 
@@ -205,7 +300,7 @@ mod tests {
     #[test]
     fn completed_without_verification_and_publication_has_no_analysis_evidence() {
         let mut run = run();
-        assert_eq!(explanation(&run), None);
+        assert_eq!(explanation(&run, ProductTopic::Summary), None);
         run.status = RunStatus::Completed;
         run.receipts
             .push(StageReceipt::new(Stage::Verify, StageStatus::Complete));
@@ -218,19 +313,19 @@ mod tests {
             )
             .with_stage(Stage::Verify),
         );
-        assert_eq!(explanation(&run), None);
+        assert_eq!(explanation(&run, ProductTopic::Summary), None);
         run.receipts
             .push(StageReceipt::new(Stage::Publish, StageStatus::Failed));
-        assert_eq!(explanation(&run), None);
+        assert_eq!(explanation(&run, ProductTopic::Summary), None);
         run.receipts[1].status = StageStatus::Complete;
-        assert_eq!(explanation(&run), None);
+        assert_eq!(explanation(&run, ProductTopic::Summary), None);
         run.findings.push(Finding::new(
             "Observed".into(),
             String::new(),
             String::new(),
             Verification::Observed,
         ));
-        assert!(explanation(&run).is_some());
+        assert!(explanation(&run, ProductTopic::Summary).is_some());
     }
 
     #[test]
@@ -304,7 +399,8 @@ mod tests {
             ],
         });
         run.findings = vec![verification, graph, groups];
-        let explanation = explanation(&run).expect("verified, published job evidence");
+        let explanation =
+            explanation(&run, ProductTopic::Summary).expect("verified, published job evidence");
         assert!(explanation.contains("Checked 4 of 9 rows."));
         assert!(explanation.contains("Reproduced 2 findings."));
         assert!(explanation.contains("groups have 3 and 1 rows."));

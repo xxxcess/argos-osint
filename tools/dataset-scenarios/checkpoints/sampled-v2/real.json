@@ -1,0 +1,129 @@
+{
+  "schema": "sampled-real-evaluation-v1",
+  "manifest_sha256": "e13d684e3733ab635093aaec9f53a8e6f45e39e1502e18a4e46448900a9494de",
+  "trainer_sha256": "90f8a39b150fa116d56dcb334fa0dace5ebb7c5758dcda1e2050ddb4e2f094d7",
+  "input_sha256": "71a3e43cc8778765c638d008fe0bc5aa64d3461e7a923a34580f735f6d225c1f",
+  "evaluated_rows": {
+    "airports": 479,
+    "carbon": 564,
+    "gdp": 325,
+    "penguins": 344,
+    "population": 325,
+    "weather": 1461,
+    "wti": 1002
+  },
+  "excluded_complete_profiles": {
+    "events": 168
+  },
+  "baseline": {
+    "checkpoint_sha256": "4ef2fcc386bc130a578033e278dd3d5b235c82f5cc2039cb92e8e98a4aa04a35",
+    "counts": {
+      "change_investigation": 0,
+      "entity_link_review": 0,
+      "abstain": 7
+    },
+    "verified": 0,
+    "runtime": "rust",
+    "unverified": 0,
+    "decisions": {
+      "airports": {
+        "fields": [],
+        "id": 0,
+        "lens": "abstain",
+        "verified": false
+      },
+      "carbon": {
+        "fields": [],
+        "id": 1,
+        "lens": "abstain",
+        "verified": false
+      },
+      "gdp": {
+        "fields": [],
+        "id": 2,
+        "lens": "abstain",
+        "verified": false
+      },
+      "penguins": {
+        "fields": [],
+        "id": 3,
+        "lens": "abstain",
+        "verified": false
+      },
+      "population": {
+        "fields": [],
+        "id": 4,
+        "lens": "abstain",
+        "verified": false
+      },
+      "weather": {
+        "fields": [],
+        "id": 5,
+        "lens": "abstain",
+        "verified": false
+      },
+      "wti": {
+        "fields": [],
+        "id": 6,
+        "lens": "abstain",
+        "verified": false
+      }
+    }
+  },
+  "candidate": {
+    "checkpoint_sha256": "9aac4cea9555cd6067eed5847283e5fd3076585e3bb52c862adbfeca22a99c12",
+    "counts": {
+      "change_investigation": 0,
+      "entity_link_review": 0,
+      "abstain": 7
+    },
+    "verified": 0,
+    "runtime": "rust",
+    "unverified": 0,
+    "decisions": {
+      "airports": {
+        "fields": [],
+        "id": 0,
+        "lens": "abstain",
+        "verified": false
+      },
+      "carbon": {
+        "fields": [],
+        "id": 1,
+        "lens": "abstain",
+        "verified": false
+      },
+      "gdp": {
+        "fields": [],
+        "id": 2,
+        "lens": "abstain",
+        "verified": false
+      },
+      "penguins": {
+        "fields": [],
+        "id": 3,
+        "lens": "abstain",
+        "verified": false
+      },
+      "population": {
+        "fields": [],
+        "id": 4,
+        "lens": "abstain",
+        "verified": false
+      },
+      "weather": {
+        "fields": [],
+        "id": 5,
+        "lens": "abstain",
+        "verified": false
+      },
+      "wti": {
+        "fields": [],
+        "id": 6,
+        "lens": "abstain",
+        "verified": false
+      }
+    }
+  },
+  "changed": []
+}

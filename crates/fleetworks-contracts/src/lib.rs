@@ -43,6 +43,7 @@ pub use ipc::LocalIpcClient;
 pub use ipc::LocalIpcTransport;
 pub use ipc::ShutdownAck;
 pub use job_display::job_display_name;
+pub use job_display::progress_percentage;
 pub use job_priority::PriorityClass;
 pub use qa_worker::qa_calculation;
 

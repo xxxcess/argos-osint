@@ -1,4 +1,5 @@
 use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 
@@ -64,6 +65,9 @@ fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
             let output = source.run_stage(stage, lens, &findings);
             assert_eq!(output.receipt.rows_read, 5_000);
             assert_eq!(output.receipt.rows_total, Some(5_000));
+            let coverage = output.receipt.coverage.expect("complete scan coverage");
+            assert_eq!(coverage.method, CoverageMethod::FullScan);
+            assert_eq!(coverage.rows_examined, 5_000);
             findings.extend(output.findings);
         }
         let result = findings

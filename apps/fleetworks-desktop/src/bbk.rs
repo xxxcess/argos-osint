@@ -6,6 +6,9 @@
 //! [`PendingSpend`] first; only [`State::bbk_confirm_spend`] sends it. End Turn is not
 //! an AP spend and sends directly.
 
+#[path = "bbk_lab.rs"]
+pub(crate) mod lab;
+
 use std::future::Future;
 
 use fleetworks_contracts::bbk::ActionKind;
@@ -63,11 +66,10 @@ const PROGRESS_POLL_SECS: f64 = 0.075;
 /// Seconds per turn during timeline playback at 1×.
 pub(crate) const PLAYBACK_SECS: f64 = 1.2;
 
-/// What the Apps tab shows.
+/// The active BBK detail view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Screen {
     #[default]
-    List,
     Setup,
     Game,
 }
@@ -207,6 +209,13 @@ pub(crate) struct Timeline {
     /// Revision of the Auto pilot decision whose input and output row is expanded.
     pub(crate) expanded: Option<u64>,
     pub(crate) board_focused: bool,
+    /// Compare the selected policy route on its own pre-choice observation only.
+    pub(crate) decision_revision: Option<u64>,
+    pub(crate) preview_route: Option<usize>,
+    pub(crate) details_only: bool,
+    /// Turn numbers only. Bookmarks expire with this replay or perspective.
+    pub(crate) saved_turns: Vec<u32>,
+    pub(crate) jumping: bool,
     /// A recorded turn to restore when a new perspective finishes loading.
     restore_turn: Option<u32>,
 }
@@ -234,7 +243,24 @@ impl Timeline {
         }
     }
 
+    pub(crate) fn reset_preview(&mut self) {
+        self.decision_revision = None;
+        self.preview_route = None;
+        self.expanded = None;
+    }
+
+    pub(crate) fn select_turn(&mut self, index: usize) {
+        if index < self.turns.len() {
+            self.reset_preview();
+            self.selected = index;
+            self.event = None;
+            self.playing = false;
+            self.jumping = false;
+        }
+    }
+
     pub(crate) fn step(&mut self, delta: i32) {
+        self.reset_preview();
         if self.turns.is_empty() {
             return;
         }
@@ -255,6 +281,7 @@ impl Timeline {
         if count == 0 || turn.end.public_view || turn.end.environment.is_some() {
             return;
         }
+        self.reset_preview();
         self.event = Some(match (self.event, delta < 0) {
             (None, false) => 0,
             (None, true) => count - 1,
@@ -321,10 +348,12 @@ pub(crate) fn is_classic(view: &SessionView) -> bool {
 /// All Apps and BBK presentation state.
 #[derive(Default)]
 pub(crate) struct BbkState {
+    pub(crate) lab: lab::Lab,
     pub(crate) apps: Load<AppsStatus>,
     apps_request: Option<RequestTask>,
     pub(crate) apps_refresh_at: f64,
     pub(crate) screen: Screen,
+    launched_from_resume: bool,
     pub(crate) setup: Setup,
     pub(crate) view: Option<SessionView>,
     viewer: Option<Viewer>,
@@ -362,6 +391,10 @@ pub(crate) struct BbkState {
 }
 
 impl BbkState {
+    pub(crate) fn loading_history(&self) -> bool {
+        self.history_request.is_some()
+    }
+
     /// The displayed player or neutral observer.
     #[must_use]
     pub(crate) fn viewer(&self) -> Viewer {
@@ -677,7 +710,7 @@ impl State {
         }
         let visible = matches!(
             self.page,
-            crate::app::Page::Workstation | crate::app::Page::Apps
+            crate::app::Page::Workstation | crate::app::Page::Bbk
         );
         if visible && self.apps_supported() && !self.fixture {
             if now >= self.bbk.apps_refresh_at {
@@ -688,7 +721,7 @@ impl State {
         }
         let autopilot_turn = !self.fixture
             && self.apps_supported()
-            && self.page == crate::app::Page::Apps
+            && self.page == crate::app::Page::Bbk
             && self.bbk.screen == Screen::Game
             && !self.bbk.busy
             && self.bbk.error.is_none()
@@ -725,7 +758,7 @@ impl State {
         changed
     }
 
-    /// Open an app from the Apps tab or the Workstation Status row.
+    /// Open a new game or resume a saved session.
     pub(crate) fn open_bbk(&mut self, resume: Option<String>, tx: &mut rune::Tx) {
         let launchable = listed_apps(&self.bbk.apps)
             .iter()
@@ -733,7 +766,8 @@ impl State {
         if !launchable {
             return;
         }
-        self.navigate_destination(crate::app::Page::Apps, tx);
+        self.bbk.launched_from_resume = resume.is_some();
+        self.navigate_destination(crate::app::Page::Bbk, tx);
         self.bbk.clear_board_input();
         self.bbk.notice = None;
         self.bbk.error = None;
@@ -755,14 +789,30 @@ impl State {
         }
     }
 
-    pub(crate) fn bbk_back_to_list(&mut self) {
-        self.bbk.screen = Screen::List;
+    pub(crate) fn bbk_back_to_apps(&mut self, tx: &mut rune::Tx) {
+        self.bbk.screen = Screen::Setup;
         self.bbk.clear_board_input();
         self.bbk.game_request = None;
         self.bbk.busy = false;
         self.bbk.clear_progress();
         self.bbk.pending_viewer = None;
         self.bbk.pending_pause = None;
+        self.navigate_destination(crate::app::Page::Workstation, tx);
+        self.restore_workstation_scroll(tx);
+        // The catalog can change while a game is open.
+        let apps = listed_apps(&self.bbk.apps);
+        let target = match apps
+            .iter()
+            .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+        {
+            Some(app) if self.bbk.launched_from_resume && app.resume_session.is_some() => {
+                "workstation-app-resume"
+            }
+            Some(_) => "workstation-app-open",
+            None => "nav-workstation",
+        };
+        tx.scroll_into_view(target);
+        tx.focus(target, tx.focus_visible());
     }
 
     /// Change a roster: add a type (capped at the ruleset's maximum) or remove a row.
@@ -1401,6 +1451,7 @@ impl State {
     // ---- Data → BBK ----------------------------------------------------------------------
 
     pub(crate) fn open_bbk_data(&mut self) {
+        self.bbk.lab = lab::Lab::default();
         self.bbk.data_open = true;
         self.bbk.timeline = None;
         self.bbk.sessions = Load::Loading;
@@ -1410,6 +1461,7 @@ impl State {
     }
 
     pub(crate) fn close_bbk_data(&mut self) {
+        self.bbk.lab = lab::Lab::default();
         self.bbk.data_open = false;
         self.bbk.timeline = None;
         self.bbk.sessions_request = None;
@@ -1490,13 +1542,17 @@ impl State {
             timeline.selected = 0;
             timeline.event = None;
             timeline.playing = false;
-            timeline.expanded = None;
+            timeline.reset_preview();
+            timeline.details_only = false;
+            timeline.jumping = false;
+            timeline.saved_turns.clear();
         }
         self.bbk_load_history(None);
     }
 
     /// Load recorded turns. Playback never computes, rolls or spends anything.
     pub(crate) fn bbk_load_history(&mut self, after_turn: Option<u32>) {
+        self.bbk.timeline_error = None;
         let Some(timeline) = self.bbk.timeline.as_ref() else {
             return;
         };
@@ -1528,10 +1584,11 @@ impl State {
                         if page.session == timeline.session
                             && page.perspective == viewer.team()
                             && page.public_view == viewer.public()
-                            && page
-                                .turns
-                                .iter()
-                                .all(|turn| turn.end.public_view == viewer.public()) =>
+                            && page.turns.iter().all(|turn| {
+                                turn.end.public_view == viewer.public()
+                                    && turn.end.perspective == viewer.team()
+                                    && turn.end.session == timeline.session
+                            }) =>
                     {
                         let first_page = after_turn.is_none();
                         if first_page {
@@ -2118,7 +2175,7 @@ impl State {
             apps: vec![app(AppPhase::Ready)],
         });
         let game = |state: &mut State, view: SessionView| {
-            state.page = crate::app::Page::Apps;
+            state.page = crate::app::Page::Bbk;
             state.bbk.screen = Screen::Game;
             state.bbk.viewer = Some(if view.public_view {
                 Viewer::Public
@@ -2128,16 +2185,15 @@ impl State {
             state.bbk.view = Some(view);
         };
         match scene {
-            "workstation" => self.page = crate::app::Page::Workstation,
-            "apps" => self.page = crate::app::Page::Apps,
+            "workstation" | "apps" => self.page = crate::app::Page::Workstation,
             "apps-starting" => {
                 self.bbk.apps = Load::Ready(AppsStatus {
                     apps: vec![app(AppPhase::Starting)],
                 });
-                self.page = crate::app::Page::Apps;
+                self.page = crate::app::Page::Workstation;
             }
             "setup" => {
-                self.page = crate::app::Page::Apps;
+                self.page = crate::app::Page::Bbk;
                 self.bbk.screen = Screen::Setup;
                 self.bbk.setup.rosters[1] = vec![
                     RosterEntry::new(UnitKind::Knight, false),
@@ -2145,7 +2201,7 @@ impl State {
                 ];
             }
             "v4-setup" => {
-                self.page = crate::app::Page::Apps;
+                self.page = crate::app::Page::Bbk;
                 self.bbk.screen = Screen::Setup;
                 self.bbk_toggle_autopilot(Team::P1, 1);
                 self.bbk_toggle_autopilot(Team::P2, 0);
@@ -2493,7 +2549,16 @@ impl State {
                     self.bbk_board_drag(cell);
                 }
             }
-            "autopilot-io-timeline" => {
+            "studio-laboratory" | "studio-results" => {
+                self.page = crate::app::Page::Brain;
+                self.bbk.data_open = true;
+                return lab::seed(self, scene.trim_start_matches("studio-"));
+            }
+            "autopilot-io-timeline"
+            | "studio-why"
+            | "studio-long-name"
+            | "studio-alternative"
+            | "studio-unavailable" => {
                 // Data → BBK: P1's Bomber turn with its recorded decision expanded. Turn 4
                 // predates decision records and says so.
                 use fleetworks_contracts::bbk::DecisionSource;
@@ -2587,7 +2652,42 @@ impl State {
                     expanded: Some(decision.revision),
                     ..Timeline::default()
                 });
-                self.reveal_control("bbk-decision-18-route-source");
+                if scene == "autopilot-io-timeline" {
+                    self.reveal_control("bbk-decision-18-route-source");
+                } else if let Some(timeline) = &mut self.bbk.timeline {
+                    timeline.expanded = None;
+                    let turn = &mut timeline.turns[1];
+                    let mut recorded = fixture_policy(false);
+                    recorded.turn = turn.turn;
+                    recorded.revision = 18;
+                    recorded.ran = 2;
+                    recorded.cut_short = true;
+                    if let Some(policy) = &mut recorded.policy {
+                        policy.ruleset = turn.end.ruleset_version;
+                        policy.routes[1].ap_cost = 5;
+                        policy.routes[1].enemy_damage = 0;
+                        if let Some(view) = &mut policy.observation {
+                            view.turn = turn.turn;
+                            view.revision = recorded.revision;
+                            timeline.turns[0].end = view.as_ref().clone();
+                        }
+                    }
+                    let turn = &mut timeline.turns[1];
+                    turn.end.units[1].cell = Cell::new(7, 10);
+                    turn.end.units[1].ap = 3;
+                    turn.autopilot = vec![recorded];
+                    match scene {
+                        "studio-unavailable" => turn.autopilot.clear(),
+                        "studio-long-name" => {
+                            timeline.name = "W".repeat(fleetworks_contracts::bbk::MAX_LABEL_LEN);
+                        }
+                        "studio-alternative" => {
+                            timeline.decision_revision = Some(18);
+                            timeline.preview_route = Some(0);
+                        }
+                        _ => {}
+                    }
+                }
             }
             "v4-timeline" | "v4-public-timeline" => {
                 use fleetworks_contracts::bbk::DecisionSource;
@@ -2657,6 +2757,13 @@ impl State {
                     let mut replanned = fixture_policy(false);
                     replanned.decision = "D22_2".into();
                     replanned.revision = 22;
+                    if let Some(view) = replanned
+                        .policy
+                        .as_mut()
+                        .and_then(|policy| policy.observation.as_mut())
+                    {
+                        view.revision = replanned.revision;
+                    }
                     if let Some(route) = replanned.policy.as_mut().and_then(|policy| {
                         policy.routes.iter_mut().find(|route| route.choice == "A2")
                     }) {
@@ -2697,7 +2804,7 @@ impl State {
                         autopilot: vec![initial, replanned],
                     };
                     for row in ["bbk-decision-21", "bbk-route-A2"] {
-                        crate::bbk_narration::expand_recorded_fixture(self, &record, 21, row);
+                        self.bbk.details.open_recorded(&record, 21, row);
                     }
                     self.bbk.timeline = Some(Timeline {
                         session: summary.session.clone(),
@@ -3033,24 +3140,55 @@ mod tests {
     }
 
     #[test]
-    fn apps_tab_and_workstation_row_list_bbk_only_when_its_service_is_healthy() {
+    fn workstation_apps_follow_health_and_only_ready_apps_can_launch() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let workstation = runtime("workstation", size);
-            assert!(workstation.find("workstation-apps").is_some(), "{size:?}");
-            assert!(
-                workstation.find("workstation-app-open").is_some(),
-                "{size:?}"
-            );
-            let apps = runtime("apps", size);
-            assert!(apps.find("apps-app-open").is_some(), "{size:?}");
-            assert!(apps.find("apps-app-resume").is_some(), "{size:?}");
-            assert!(
-                apps.find("nav-apps").is_some() || apps.find("top-tab-apps").is_some(),
-                "Apps is a navigation destination at {size:?}"
-            );
-            let starting = runtime("apps-starting", size);
-            assert!(starting.find("apps-app-open").is_none(), "{size:?}");
-            assert!(starting.find("apps-empty").is_some(), "{size:?}");
+            let elements = workstation.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let health = rect("workstation-health-card");
+            let apps = rect("workstation-apps");
+            assert!(health[1] + health[3] <= apps[1], "{size:?}");
+            for key in ["workstation-active-work", "workstation-activity"] {
+                assert!(apps[1] + apps[3] <= rect(key)[1], "{key} at {size:?}");
+            }
+            assert!(workstation.find("nav-apps").is_none());
+            assert!(workstation.find("nav-bbk").is_none());
+            assert!(workstation.find("workstation-app-open").is_some());
+            assert!(workstation.find("workstation-app-resume").is_some());
+
+            let mut starting = runtime("apps-starting", size);
+            assert!(starting.find("workstation-app-open").is_none());
+            assert!(starting.find("workstation-app-resume").is_none());
+            assert!(starting.find("workstation-apps-empty").is_some());
+            assert!(starting.find("apps-retry").is_none());
+            starting.update(|state, _| state.bbk.apps = Load::Failed("Unavailable".into()));
+            starting.frame(0.2);
+            assert!(starting.find("apps-retry").is_some());
+        }
+    }
+
+    #[test]
+    fn back_returns_keyboard_focus_to_the_workstation_launcher() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            for opener in ["workstation-app-open", "workstation-app-resume"] {
+                let mut app = runtime("workstation", size);
+                press_with_keyboard(&mut app, opener);
+                assert_eq!(app.state.page, crate::app::Page::Bbk);
+                press_with_keyboard(&mut app, "bbk-back");
+                assert_eq!(app.state.page, crate::app::Page::Workstation);
+                assert!(
+                    app.elements()
+                        .iter()
+                        .any(|el| el.key.as_deref() == Some(opener) && el.focused),
+                    "{opener} at {size:?}"
+                );
+            }
         }
     }
 
@@ -3109,6 +3247,186 @@ mod tests {
             assert!(timeline.find("bbk-timeline-resume").is_none());
             assert!(timeline.find("bbk-timeline-next-event").is_none());
         }
+    }
+
+    #[test]
+    fn studio_preview_uses_the_observation_then_restores_the_recorded_outcome() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut replay = runtime("studio-why", size);
+            let original = replay.state.bbk.timeline.as_ref().unwrap().frame().unwrap();
+            assert!(text_of(&replay, "bbk-why-observation")
+                .unwrap()
+                .contains("5 AP"));
+            assert!(text_of(&replay, "bbk-why-estimate")
+                .unwrap()
+                .contains("0 AP left"));
+            assert!(text_of(&replay, "bbk-why-outcome")
+                .unwrap()
+                .contains("interrupted"));
+            if size.0 == 640.0 {
+                press_with_keyboard(&mut replay, "bbk-replay-details");
+                assert!(replay.find("bbk-replay-board-cell-0-0").is_none());
+                assert!(replay.find("bbk-why").is_some());
+            }
+            press_with_keyboard(&mut replay, "bbk-why-compare");
+            assert!(text_of(&replay, "bbk-timeline-label")
+                .unwrap()
+                .contains("before decision r18"));
+            press_with_keyboard(&mut replay, "bbk-why-route-0");
+            assert!(text_of(&replay, "bbk-timeline-label")
+                .unwrap()
+                .contains("Unplayed alternative"));
+            assert!(text_of(&replay, "bbk-why-preview-facts")
+                .unwrap()
+                .contains("2 AP"));
+            press_with_keyboard(&mut replay, "bbk-why-compare");
+            assert_eq!(
+                replay.state.bbk.timeline.as_ref().unwrap().frame(),
+                Some(original)
+            );
+            assert!(replay.state.bbk.fixture_sent.is_empty());
+            assert!(replay.find("bbk-why-preview").is_none());
+        }
+    }
+
+    #[test]
+    fn studio_view_record_opens_the_saved_decision_at_both_sizes() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut replay = runtime("studio-why", size);
+            if size.0 == 640.0 {
+                press_with_keyboard(&mut replay, "bbk-replay-details");
+            }
+            assert!(replay.find("bbk-decision-18-stage-route").is_none());
+            press_with_keyboard(&mut replay, "bbk-why-record");
+            assert!(replay.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-decision-18-stage-route")
+                    && element.visible[3] == element.rect[3]
+                    && element.visible[3] > 0.0
+            }));
+            assert!(replay.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-decision-18") && element.focused
+            }));
+            assert!(replay.state.bbk.fixture_sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_wraps_a_maximum_length_session_name_inside_the_compact_header() {
+        let replay = runtime("studio-long-name", (640.0, 480.0));
+        let elements = replay.elements();
+        let title = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("bbk-timeline-name"))
+            .expect("session title");
+        let timeline = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("bbk-timeline"))
+            .expect("replay");
+        assert_eq!(
+            title.text.as_ref().map(String::len),
+            Some(fleetworks_contracts::bbk::MAX_LABEL_LEN)
+        );
+        assert!(title.rect[0] + title.rect[2] <= timeline.rect[0] + timeline.rect[2]);
+        assert!(title.rect[3] > 24.0);
+    }
+
+    #[test]
+    fn studio_bookmarks_are_local_to_the_open_perspective() {
+        let mut replay = runtime("studio-why", (1280.0, 800.0));
+        press_with_keyboard(&mut replay, "bbk-save-place");
+        press_with_keyboard(&mut replay, "bbk-timeline-prev");
+        press_with_keyboard(&mut replay, "bbk-jump");
+        press_with_keyboard(&mut replay, "bbk-jump-saved-5");
+        assert_eq!(replay.state.bbk.timeline.as_ref().unwrap().selected, 1);
+        replay.update(|state, _| state.bbk_set_timeline_viewer(Viewer::Player(Team::P2)));
+        assert!(replay
+            .state
+            .bbk
+            .timeline
+            .as_ref()
+            .unwrap()
+            .saved_turns
+            .is_empty());
+        assert!(replay.state.bbk.fixture_sent.is_empty());
+    }
+
+    #[test]
+    fn studio_drops_stale_or_unauthorized_explanations() {
+        for scene in ["studio-unavailable", "v4-public-timeline"] {
+            let replay = runtime(scene, (1280.0, 800.0));
+            assert!(replay.find("bbk-why-unavailable").is_some());
+            assert!(replay.find("bbk-why-compare").is_none());
+        }
+        let mut replay = runtime("studio-alternative", (1280.0, 800.0));
+        assert!(replay.find("bbk-why-preview").is_some());
+        replay.update(|state, _| {
+            let timeline = state.bbk.timeline.as_mut().unwrap();
+            let decision = &mut timeline.turns[1].autopilot[0];
+            let view = decision
+                .policy
+                .as_mut()
+                .unwrap()
+                .observation
+                .as_mut()
+                .unwrap();
+            view.session = "other-session".into();
+        });
+        replay.frame(0.6);
+        assert!(replay.find("bbk-why-preview").is_none());
+        assert!(replay.find("bbk-why-choice").is_none());
+        assert!(replay.find("bbk-decision-18").is_none());
+        press_with_keyboard(&mut replay, "bbk-timeline-prev");
+        assert!(replay
+            .state
+            .bbk
+            .timeline
+            .as_ref()
+            .unwrap()
+            .preview_route
+            .is_none());
+        let mut manual = runtime("timeline", (1280.0, 800.0));
+        press_with_keyboard(&mut manual, "bbk-timeline-prev");
+        assert!(text_of(&manual, "bbk-why-unavailable")
+            .unwrap()
+            .contains("Manual turn"));
+        assert!(manual.find("bbk-why-compare").is_none());
+    }
+
+    #[test]
+    fn studio_prices_v4_options_without_inventing_legacy_projections() {
+        let mut replay = runtime("studio-why", (1280.0, 800.0));
+        replay.update(|state, _| {
+            let timeline = state.bbk.timeline.as_mut().unwrap();
+            let turn = &mut timeline.turns[1];
+            let mut observed = fixture_v4_view(false, true, GameMode::Classic);
+            observed.turn = turn.turn;
+            observed.revision = 18;
+            turn.end = observed.clone();
+            let decision = &mut turn.autopilot[0];
+            let policy = decision.policy.as_mut().unwrap();
+            policy.ruleset = observed.ruleset_version;
+            policy.observation = Some(Box::new(observed));
+            policy.routes.clear();
+            decision.plans[1].commands = vec![Command::Move {
+                to: Cell::new(4, 8),
+            }];
+            decision.plans[0].commands = vec![Command::EndTurn];
+        });
+        replay.frame(0.4);
+        assert_eq!(
+            text_of(&replay, "bbk-why-estimate").as_deref(),
+            Some("Projected · 4 AP left")
+        );
+        assert!(text_of(&replay, "bbk-why-tradeoff")
+            .unwrap()
+            .contains("0 AP"));
+        let fallback = runtime("autopilot-fallback", (1280.0, 800.0));
+        assert!(text_of(&fallback, "bbk-why-source")
+            .unwrap()
+            .contains("Planner"));
+        assert!(runtime("autopilot-opponent", (1280.0, 800.0))
+            .find("bbk-live-why")
+            .is_none());
     }
 
     #[test]

@@ -27,10 +27,20 @@ use crate::views::quiet;
 const INSET: f32 = 8.0;
 const MAX_MARKS: usize = 32;
 
+#[derive(Clone, Copy)]
+enum MarkAction {
+    None,
+    Product,
+    Studio {
+        single: Option<usize>,
+        open_inspector: bool,
+    },
+}
+
 struct Marks<'a> {
     finding: usize,
     selected: Option<usize>,
-    interactive: bool,
+    action: MarkAction,
     kit: &'a Kit,
 }
 
@@ -45,14 +55,23 @@ impl Marks<'_> {
 
     fn button(&self, index: usize, label: String) -> El {
         let finding = self.finding;
-        if !self.interactive {
+        if matches!(self.action, MarkAction::None) {
             return rune::row()
                 .key(format!("analysis-visual-{finding}-{index}"))
                 .role("group")
                 .label(label);
         }
+        let action = self.action;
+        let source_index = match action {
+            MarkAction::Studio {
+                single: Some(index),
+                ..
+            } => index,
+            _ => index,
+        };
+        let key = format!("analysis-visual-{finding}-{source_index}");
         rune::row()
-            .key(format!("analysis-visual-{finding}-{index}"))
+            .key(key.clone())
             .role("button")
             .label(label)
             .description("View evidence")
@@ -63,8 +82,19 @@ impl Marks<'_> {
             .cursor(Cursor::Pointer)
             .hover(self.kit.c.hover)
             .press(self.kit.c.pressed)
-            .on_press_tx(move |state: &mut State, tx| {
-                state.select_analysis_product_mark(finding, index, tx);
+            .on_press_tx(move |state: &mut State, tx| match action {
+                MarkAction::Product => {
+                    state.select_analysis_product_mark(finding, source_index, tx)
+                }
+                MarkAction::Studio { open_inspector, .. } => {
+                    state.select_studio_mark(
+                        finding,
+                        source_index,
+                        open_inspector.then_some(key.as_str()),
+                        tx,
+                    );
+                }
+                MarkAction::None => {}
             })
     }
 }
@@ -183,13 +213,57 @@ pub(super) fn chart(
     interactive: bool,
     kit: &Kit,
 ) -> Option<El> {
+    chart_with_action(
+        data,
+        finding,
+        width,
+        selected,
+        if interactive {
+            MarkAction::Product
+        } else {
+            MarkAction::None
+        },
+        kit,
+    )
+}
+
+pub(super) fn studio_chart(
+    data: &ChartData,
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    single: Option<usize>,
+    open_inspector: bool,
+    kit: &Kit,
+) -> Option<El> {
+    let action = MarkAction::Studio {
+        single,
+        open_inspector,
+    };
+    if let Some(single) = single {
+        let mut filtered = data.clone();
+        filtered.marks = vec![data.marks.get(single)?.clone()];
+        chart_with_action(&filtered, finding, width, selected.map(|_| 0), action, kit)
+    } else {
+        chart_with_action(data, finding, width, selected, action, kit)
+    }
+}
+
+fn chart_with_action(
+    data: &ChartData,
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    action: MarkAction,
+    kit: &Kit,
+) -> Option<El> {
     if !(220.0..=1024.0).contains(&width) || !(1..=MAX_MARKS).contains(&data.marks.len()) {
         return None;
     }
     let marks = Marks {
         finding,
         selected,
-        interactive,
+        action,
         kit,
     };
     let plot_width = width - INSET * 2.0;
@@ -218,11 +292,15 @@ pub(super) fn chart(
         data.unit.as_str()
     };
     if !axis.is_empty() {
-        body = body.child(quiet(axis, kit));
+        body = body.child(quiet(axis, kit).wrap_anywhere());
     }
     body = body.child(plot);
     if let Some(mark) = selected.and_then(|index| data.marks.get(index)) {
-        body = body.child(quiet(mark_description(mark, data), kit).role("status"));
+        body = body.child(
+            quiet(mark_description(mark, data), kit)
+                .role("status")
+                .wrap_anywhere(),
+        );
     }
     Some(body)
 }
@@ -260,8 +338,18 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
             rune::row()
                 .flex_wrap()
                 .gap(10.0)
-                .child(quiet(format!("○ {before}"), kit))
-                .child(quiet(format!("● {after}"), kit)),
+                .child(
+                    quiet(format!("○ {before}"), kit)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
+                .child(
+                    quiet(format!("● {after}"), kit)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                ),
         );
     }
     if data.kind == ChartKind::Dots && data.marks.iter().any(|mark| mark.bounds.is_some()) {
@@ -271,7 +359,7 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     for (index, (mark, value)) in data.marks.iter().zip(values).enumerate() {
         if mark.section.as_deref() != previous_section {
             if let Some(section) = &mark.section {
-                body = body.child(heading(section, kit));
+                body = body.child(heading(section, kit).wrap_anywhere());
             }
             previous_section = mark.section.as_deref();
         }
@@ -290,10 +378,12 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
         if let Some(count) = coverage(mark) {
             name = name.child(quiet(count, kit).truncate());
         }
+        let studio = matches!(marks.action, MarkAction::Studio { .. });
+        let height = if studio && width >= 580.0 { 53.0 } else { 28.0 };
         let mut row = marks
             .button(index, mark_description(mark, data))
             .w_full()
-            .min_h(28.0)
+            .min_h(height)
             .gap(6.0)
             .px(6.0)
             .center_y();
@@ -567,7 +657,7 @@ fn ordered(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
         body = body.child(frame);
     }
     if let Some(label) = &data.x_label {
-        body = body.child(quiet(label, kit));
+        body = body.child(quiet(label, kit).wrap_anywhere());
     }
     Some(body)
 }
@@ -628,7 +718,12 @@ fn histogram(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     }
     frame = frame.children(targets);
     let label = data.x_label.as_deref().unwrap_or(&data.unit);
-    Some(rune::col().gap(5.0).child(frame).child(quiet(label, kit)))
+    Some(
+        rune::col()
+            .gap(5.0)
+            .child(frame)
+            .child(quiet(label, kit).wrap_anywhere()),
+    )
 }
 
 struct Link<'a> {
@@ -644,6 +739,53 @@ pub(super) fn relationship_graph(
     width: f32,
     selected: Option<usize>,
     interactive: bool,
+    kit: &Kit,
+) -> Option<El> {
+    graph_with_action(
+        nodes,
+        edges,
+        finding,
+        width,
+        selected,
+        if interactive {
+            MarkAction::Product
+        } else {
+            MarkAction::None
+        },
+        kit,
+    )
+}
+
+pub(super) fn studio_graph(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    open_inspector: bool,
+    kit: &Kit,
+) -> Option<El> {
+    graph_with_action(
+        nodes,
+        edges,
+        finding,
+        width,
+        selected,
+        MarkAction::Studio {
+            single: None,
+            open_inspector,
+        },
+        kit,
+    )
+}
+
+fn graph_with_action(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    action: MarkAction,
     kit: &Kit,
 ) -> Option<El> {
     if !(260.0..=1024.0).contains(&width)
@@ -674,7 +816,7 @@ pub(super) fn relationship_graph(
     let marks = Marks {
         finding,
         selected,
-        interactive,
+        action,
         kit,
     };
     let plot_width = width - INSET * 2.0;
@@ -777,22 +919,31 @@ pub(super) fn relationship_graph(
         .child(legend)
         .child(frame.children(buttons));
     if let Some(link) = selected.and_then(|index| links.get(index)) {
-        body = body.child(quiet(link_label(link, nodes), kit).role("status"));
+        body = body.child(
+            quiet(link_label(link, nodes), kit)
+                .role("status")
+                .wrap_anywhere(),
+        );
     }
     Some(body)
 }
 
 fn link_label(link: &Link<'_>, nodes: &[GraphNode]) -> String {
-    let (kind, _) = relationship_style(link.edge.kind);
-    let separator = if link.edge.kind == GraphEdgeKind::Recorded {
+    relationship_label(
+        link.edge.kind,
+        &nodes[link.from].label,
+        &nodes[link.to].label,
+    )
+}
+
+pub(super) fn relationship_label(kind: GraphEdgeKind, from: &str, to: &str) -> String {
+    let separator = if kind == GraphEdgeKind::Recorded {
         "→"
     } else {
         "↔"
     };
-    format!(
-        "{} {separator} {} · {kind}",
-        nodes[link.from].label, nodes[link.to].label
-    )
+    let (label, _) = relationship_style(kind);
+    format!("{from} {separator} {to} · {label}")
 }
 
 fn relationship_style(kind: GraphEdgeKind) -> (&'static str, Color) {

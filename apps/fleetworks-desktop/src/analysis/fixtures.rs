@@ -1,5 +1,6 @@
 //! Bounded synthetic replies for the production native views and input tests.
 
+use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
@@ -7,6 +8,7 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
@@ -36,6 +38,8 @@ use fleetworks_contracts::resource_admission::ResourceVector;
 use fleetworks_contracts::resource_admission::ResourceWait;
 
 use crate::analysis::exploration::Exploration;
+use crate::analysis::exploration::Phase;
+use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
 use crate::analysis::ProductView;
@@ -462,13 +466,225 @@ fn change_finding() -> Finding {
     finding
 }
 
+/// Synthetic responses shaped like the outputs of the corresponding CSV regressions.
+fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static str)> {
+    let (name, fields, count, lens, reason) = match scene {
+        "studio-delivery" | "studio-explore" | "studio-focus" | "studio-compact-evidence"
+        | "studio-long-text" => (
+            "delivery_events.csv",
+            &["event_time", "carrier", "region", "shipment_id", "delivery_minutes"][..],
+            48_000,
+            Lens::ChangeInvestigation,
+            "A date, region, and duration support a weekly comparison.",
+        ),
+        "studio-suppliers" => (
+            "suppliers.csv",
+            &["id", "name", "address", "tax_id", "contact_domain"][..],
+            8,
+            Lens::EntityLinkReview,
+            "Repeated addresses and domains provide candidate links to review.",
+        ),
+        "studio-churn" => (
+            "churn.csv",
+            &["customer_id", "snapshot_date", "tenure_months", "usage_30d", "cancellation_date", "churn_next_30d"][..],
+            1_200,
+            Lens::ModelReadiness,
+            "A labeled outcome and prediction date support a check for features that arrive too late.",
+        ),
+        _ => return None,
+    };
+    let mut source = dataset(
+        DatasetKey::Csv {
+            id: scene.to_owned(),
+        },
+        name,
+        "fixture-03",
+        fields,
+        count,
+    );
+    let mut findings = match lens {
+        Lens::ChangeInvestigation => {
+            let mut overall = Finding::new(
+                "North deliveries took 18 minutes longer".into(),
+                "The North mean rose from 54 to 72 minutes. Other regions changed by at most two minutes.".into(),
+                "Weekly mean duration by region".into(),
+                Verification::Observed,
+            ).with_stage(Stage::Analyze);
+            let mut chart = ChartData::new(
+                ChartKind::Paired,
+                "minutes",
+                [
+                    ("North", 54, 72),
+                    ("South", 52, 54),
+                    ("East", 48, 47),
+                    ("West", 56, 56),
+                ]
+                .into_iter()
+                .map(|(region, first, second)| {
+                    let mut mark = ChartMark::new(region, second.into());
+                    mark.comparison = Some(first.into());
+                    mark.count = Some(12_000);
+                    mark
+                })
+                .collect(),
+            );
+            chart.comparison_labels = Some(["Aug 17".to_owned(), "Aug 24".to_owned()]);
+            chart.x_label = Some("region".to_owned());
+            overall.chart = Some(chart);
+            overall.denominator = Some(48_000);
+            overall
+                .limitations
+                .push("Duration records cannot establish the cause of the increase.".into());
+            let mut carriers = Finding::new(
+                "Change in mean delivery minutes within North".into(),
+                "Carrier B rose from 58 to 84 minutes and contributed 13 of the 18 extra minutes. Each carrier handled half of the region’s deliveries.".into(),
+                "Matched weekly means weighted by carrier volume".into(),
+                Verification::Observed,
+            ).with_stage(Stage::Analyze);
+            let mut chart = ChartData::new(
+                ChartKind::Paired,
+                "minutes",
+                [("Carrier A", 50, 60), ("Carrier B", 58, 84)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (carrier, before, after))| {
+                        let mut mark = ChartMark::new(carrier, after.into());
+                        mark.comparison = Some(before.into());
+                        mark.count = Some(6_000);
+                        mark.table_row = Some(index);
+                        mark
+                    })
+                    .collect(),
+            );
+            chart.comparison_labels = Some(["Aug 17".to_owned(), "Aug 24".to_owned()]);
+            chart.x_label = Some("carrier".to_owned());
+            carriers.chart = Some(chart);
+            carriers.denominator = Some(12_000);
+            carriers.data = Some(table(
+                &["Carrier", "Aug 17", "Aug 24", "Contribution"],
+                &[
+                    &["A", "50 min", "60 min", "+5 min"],
+                    &["B", "58 min", "84 min", "+13 min"],
+                ],
+            ));
+            vec![overall, carriers]
+        }
+        Lens::EntityLinkReview => {
+            let mut graph = Finding::new(
+                "Two supplier records share an address and domain".into(),
+                "S01 and S02 share an address and a contact domain. Their tax IDs conflict.".into(),
+                "Shared attributes across unique source records".into(),
+                Verification::Inferred,
+            )
+            .with_stage(Stage::Analyze);
+            graph.denominator = Some(8);
+            graph.data = Some(FindingData::Graph {
+                nodes: vec![
+                    GraphNode::new("s01".to_owned(), "S01 · North Pier Supply".to_owned()),
+                    GraphNode::new("s02".to_owned(), "S02 · North Pier Supplies".to_owned()),
+                    GraphNode::new("address".to_owned(), "18 Bay St".to_owned()),
+                    GraphNode::new("domain".to_owned(), "pier.example".to_owned()),
+                ],
+                edges: vec![
+                    GraphEdge::new(
+                        "s01".to_owned(),
+                        "address".to_owned(),
+                        GraphEdgeKind::SharedAttribute,
+                    ),
+                    GraphEdge::new(
+                        "s02".to_owned(),
+                        "address".to_owned(),
+                        GraphEdgeKind::SharedAttribute,
+                    ),
+                    GraphEdge::new(
+                        "s01".to_owned(),
+                        "domain".to_owned(),
+                        GraphEdgeKind::SharedAttribute,
+                    ),
+                    GraphEdge::new(
+                        "s02".to_owned(),
+                        "domain".to_owned(),
+                        GraphEdgeKind::SharedAttribute,
+                    ),
+                ],
+            });
+            graph.limitations.push(
+                "Confirm the tax IDs with a trusted register before merging the records.".into(),
+            );
+            let mut comparison = Finding::new(
+                "Highest-ranked candidate".into(),
+                "The conflicting IDs keep the candidate unresolved.".into(),
+                "Attribute comparison".into(),
+                Verification::Inferred,
+            )
+            .with_stage(Stage::Analyze);
+            comparison.data = Some(table(
+                &["Field", "First record", "Second record", "Review"],
+                &[
+                    &["address", "18 Bay St", "18 Bay St", "Shared value"],
+                    &[
+                        "contact_domain",
+                        "pier.example",
+                        "pier.example",
+                        "Shared value",
+                    ],
+                    &["tax_id", "T-101", "T-208", "Different values"],
+                ],
+            ));
+            vec![graph, comparison]
+        }
+        Lens::ModelReadiness => {
+            let mut cutoff = Finding::new(
+                "Features unavailable at prediction time".into(),
+                "Cancellation date is populated for 240 of 240 customers who churned and 0 of 960 who stayed. All 240 dates follow the September 1 cutoff.".into(),
+                "Compare populated dates to the selected prediction cutoff".into(),
+                Verification::Observed,
+            ).with_stage(Stage::Analyze);
+            cutoff.denominator = Some(1_200);
+            cutoff.chart = Some(ChartData::new(
+                ChartKind::Bars,
+                "percent populated",
+                vec![
+                    ChartMark::new("Churned", 100.into()),
+                    ChartMark::new("Stayed", 0.into()),
+                ],
+            ));
+            cutoff.limitations.push("Exclude cancellation_date from predictors. Check other features independently against the cutoff.".into());
+            vec![cutoff]
+        }
+        _ => return None,
+    };
+    if scene == "studio-long-text" {
+        source.title = format!(
+            "{}.csv",
+            "QuarterlyDeliveryPerformanceReconciliation".repeat(3)
+        );
+        findings[0].title = "WarehousesReportingDeliveryTurnaroundByCarrier".repeat(3);
+        findings[1].chart.as_mut().unwrap().x_label =
+            Some("CarrierOperationalIdentifier".repeat(3));
+    }
+    for (index, finding) in findings.iter_mut().enumerate() {
+        finding.lens = Some(lens);
+        finding.id = Some(format!("{scene}-{index}"));
+    }
+    Some((source, lens, findings, reason))
+}
+
 impl State {
     fn seed_exploration_fixture(&mut self, scene: &str) -> bool {
         let through = match scene {
             "entry" | "ready" | "initialize" => Stage::Ingest,
             "explore" | "reconnecting" => Stage::Analyze,
             "verify" => Stage::Verify,
-            "publish" | "no-finding" => Stage::Publish,
+            "publish"
+            | "no-finding"
+            | "studio-delivery"
+            | "studio-suppliers"
+            | "studio-churn"
+            | "studio-explore"
+            | "studio-focus"
+            | "studio-long-text"
+            | "studio-compact-evidence" => Stage::Publish,
             _ => return false,
         };
         let capabilities = self
@@ -492,7 +708,11 @@ impl State {
                 .push(Permission::ReadWorkstationActivity);
         }
 
-        let source = delivery_fixture();
+        let studio = studio_case(scene);
+        let source = studio
+            .as_ref()
+            .map_or_else(delivery_fixture, |case| case.0.clone());
+        let lens = studio.as_ref().map_or(Lens::Pulse, |case| case.1);
         let profile = profile_fixture(&source, false);
         let scope = AnalysisScope::new(source.key.clone(), source.revision.clone());
         self.page = Page::Brain;
@@ -510,7 +730,7 @@ impl State {
             let mut run = AnalysisRun::new(
                 "fixture-exploration".to_owned(),
                 scope,
-                Lens::Pulse,
+                lens,
                 RunMode::Continue,
             );
             run.status = if through == Stage::Publish {
@@ -534,31 +754,58 @@ impl State {
                 if status == StageStatus::Complete {
                     receipt.rows_read = profile.rows_profiled;
                     receipt.rows_total = Some(profile.rows_profiled);
+                    if studio.is_some() {
+                        let method = if lens == Lens::ChangeInvestigation {
+                            CoverageMethod::FullScan
+                        } else {
+                            CoverageMethod::Window
+                        };
+                        receipt.coverage = Some(AnalysisCoverage::new(
+                            method,
+                            profile.rows_profiled,
+                            profile.total_rows,
+                        ));
+                    }
                 }
                 run.receipts.push(receipt);
             }
-            if through >= Stage::Verify && scene != "no-finding" {
-                run.findings.push(delivery_finding());
-            }
+            let reason = if let Some((_, _, findings, reason)) = studio {
+                run.findings = findings;
+                reason
+            } else {
+                if through >= Stage::Verify && scene != "no-finding" {
+                    run.findings.push(delivery_finding());
+                }
+                "Dated delivery events support a comparison across weeks."
+            };
             let context = ExplorationContext::new(
                 source.title,
                 profile.job_id,
                 profile.columns,
                 profile.rows_profiled,
-                vec![Lens::Pulse, Lens::Spectrum],
-                "Dated delivery events support a comparison across weeks.".to_owned(),
+                vec![lens, Lens::Spectrum],
+                reason.to_owned(),
             );
             let mut snapshot = AnalysisExploration::new(run, context);
-            if scene == "publish" {
-                snapshot.publication = Some(PublishedProduct::new(
-                    Lens::Pulse,
-                    snapshot.run.job_id.clone(),
-                ));
+            if scene == "publish" || scene.starts_with("studio-") {
+                snapshot.publication =
+                    Some(PublishedProduct::new(lens, snapshot.run.job_id.clone()));
             }
             exploration.snapshot = Some(Box::new(snapshot));
             if scene == "reconnecting" {
                 exploration.read_error = Some("The companion is unavailable.".to_owned());
             }
+        }
+        match scene {
+            "studio-explore" | "studio-long-text" => {
+                exploration.review_phase = Some(Phase::Explore)
+            }
+            "studio-focus" => exploration.studio.focus = true,
+            "studio-compact-evidence" => {
+                exploration.studio.selected_mark = Some(0);
+                exploration.studio.evidence_opener = Some(EVIDENCE_KEY.to_owned());
+            }
+            _ => {}
         }
         self.analysis.exploration = Some(exploration);
         true
@@ -600,6 +847,9 @@ impl State {
             }
         }
 
+        if scene.starts_with("studio-") {
+            return self.seed_exploration_fixture(scene);
+        }
         if let Some(exploration_scene) = scene.strip_prefix("exploration-") {
             return self.seed_exploration_fixture(exploration_scene);
         }

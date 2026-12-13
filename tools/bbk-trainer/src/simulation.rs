@@ -1,6 +1,7 @@
 //! Bounded, reproducible V4 episodes recorded from each acting unit's perspective.
 
 use std::io::Write;
+use std::time::Instant;
 
 use anyhow::ensure;
 use anyhow::Context as _;
@@ -176,6 +177,7 @@ struct PlayedGame {
     decisions: u64,
     completed_turns: u32,
     scores: [u16; 2],
+    traversable_cells: u16,
 }
 
 #[derive(Serialize)]
@@ -203,6 +205,10 @@ struct MatchRecord {
     /// Exact Discovery coverage, indexed by team as [P1, P2].
     #[serde(skip_serializing_if = "Option::is_none")]
     objective_scores: Option<[u16; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_scores: Option<[u16; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traversable_cells: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -286,6 +292,45 @@ struct PairedResults {
     held_out_pairs: u32,
     by_mode: Vec<MatchTotals>,
     matches: Vec<MatchRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evaluation: Option<Evaluation>,
+}
+
+/// Additional evidence only for a successful neural benchmark against the
+/// planner. Invalid replies and rejected commands abort the entire benchmark.
+#[derive(Serialize)]
+struct Evaluation {
+    max_unit_turns: u32,
+    max_actions_per_unit_turn: usize,
+    strict_choices: bool,
+    modes: Vec<ModeTiming>,
+}
+
+#[derive(Serialize)]
+struct ModeTiming {
+    mode: GameMode,
+    /// Policy order is always [candidate, planner], independent of seats.
+    decisions: [usize; 2],
+    p95_decision_us: [u64; 2],
+}
+
+#[derive(Clone, Default)]
+struct DecisionTimes([Vec<u64>; 2]);
+
+impl DecisionTimes {
+    fn summarize(self, mode: GameMode) -> ModeTiming {
+        let decisions = self.0.each_ref().map(Vec::len);
+        let p95_decision_us = self.0.map(|mut times| {
+            times.sort_unstable();
+            let rank = (times.len() * 95).div_ceil(100).saturating_sub(1);
+            times.get(rank).copied().unwrap_or_default()
+        });
+        ModeTiming {
+            mode,
+            decisions,
+            p95_decision_us,
+        }
+    }
 }
 
 pub(crate) fn simulate(
@@ -306,7 +351,9 @@ pub(crate) fn simulate(
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
         let (config, state) = match_start(game, seed, split, &pairs, ModeSuite::ClassicControl);
-        let played = play(game, config, state, &mut transitions, |_, _, _, _| Ok(0))?;
+        let played = play(game, config, state, &mut transitions, None, |_, _, _, _| {
+            Ok(0)
+        })?;
         report.modes[game as usize % GameMode::ALL.len()].record(config, played);
     }
     Ok(report)
@@ -337,6 +384,7 @@ pub(crate) fn benchmark_policy(
         Split::HeldOut,
         None,
         None,
+        false,
         |_, _, observation, candidates, _, _| policy.choose(observation, candidates),
     )?;
     Ok(BenchmarkReport {
@@ -374,11 +422,13 @@ pub(crate) fn benchmark_neural(
     mut worker: Worker,
     mut opponent: Option<Worker>,
 ) -> Result<NeuralBenchmarkReport> {
+    let time_decisions = opponent.is_none();
     let results = paired_games(
         schedule,
         Split::HeldOut,
         None,
         opponent.as_mut(),
+        time_decisions,
         |game, _, observation, candidates, forced, _| {
             worker.choose(game, observation, candidates, forced, None)
         },
@@ -409,6 +459,7 @@ pub(crate) fn write_neural_rollout(
         Split::Train,
         Some(&mut *output),
         opponent.as_mut(),
+        false,
         |game, state, observation, candidates, forced, output| {
             let rollout = output.map(|output| RolloutLog {
                 output,
@@ -440,6 +491,7 @@ fn planner_games(
             config,
             start,
             &mut None,
+            None,
             |_, observation, candidates, forced| {
                 observe(game, observation, candidates, forced)?;
                 Ok(0)
@@ -454,6 +506,7 @@ fn paired_games(
     split: Split,
     mut rollout: Option<&mut dyn Write>,
     mut opponent: Option<&mut Worker>,
+    time_decisions: bool,
     mut choose: impl FnMut(
         u32,
         &GameState,
@@ -471,7 +524,9 @@ fn paired_games(
     } = schedule;
     let modes = mode_suite.modes();
     let learned_opponent = opponent.is_some();
+    let mut timings = time_decisions.then(|| vec![DecisionTimes::default(); modes.len()]);
     let mut report = PairedResults {
+        evaluation: None,
         held_out_pairs: pairs,
         by_mode: modes
             .iter()
@@ -495,6 +550,9 @@ fn paired_games(
                 config,
                 start.clone(),
                 &mut None,
+                timings
+                    .as_mut()
+                    .map(|times| (&mut times[pair as usize % modes.len()], gnn_seat)),
                 |state, observation, candidates, forced| {
                     if observation.unit.team == gnn_seat {
                         let output = rollout
@@ -540,9 +598,23 @@ fn paired_games(
                 completed_turns: game.completed_turns,
                 decisions: game.decisions,
                 objective_scores: (config.mode == GameMode::Discovery).then_some(game.scores),
+                control_scores: (time_decisions && config.mode == GameMode::Control)
+                    .then_some(game.scores),
+                traversable_cells: (time_decisions && config.mode == GameMode::Discovery)
+                    .then_some(game.traversable_cells),
             });
         }
     }
+    report.evaluation = timings.map(|times| Evaluation {
+        max_unit_turns: MAX_UNIT_TURNS,
+        max_actions_per_unit_turn: observed_policy::MAX_ACTIONS_PER_TURN,
+        strict_choices: true,
+        modes: times
+            .into_iter()
+            .zip(modes)
+            .map(|(times, &mode)| times.summarize(mode))
+            .collect(),
+    });
     Ok(report)
 }
 
@@ -662,15 +734,24 @@ fn play(
     config: SimulationConfig,
     mut state: GameState,
     transitions: &mut Option<&mut dyn Write>,
+    mut timing: Option<(&mut DecisionTimes, Team)>,
     mut choose: impl FnMut(&GameState, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
 ) -> Result<PlayedGame> {
     let mut actions_this_turn = 0;
     let mut completed_turns = 0;
     let mut final_scores = [0; 2];
+    let mut traversable_cells = 0;
     let mut decisions = 0;
     while state.status == SessionStatus::Active && completed_turns < MAX_UNIT_TURNS {
         let unit = state.active().context("active game has no actor")?;
         let observation = perspective::observe(&state, &unit.id).context("no actor observation")?;
+        if decisions == 0 && config.mode == GameMode::Discovery {
+            traversable_cells = u16::from(RULESET_V4.board_size).pow(2)
+                - observation.board.structures.iter().flatten().count() as u16;
+        }
+        // Both clocks include identical candidate generation. The candidate
+        // also pays for worker transport. Stop before applying either choice.
+        let started = timing.as_ref().map(|_| Instant::now());
         let candidates = observed_policy::candidates(&observation);
         let forced = actions_this_turn >= observed_policy::MAX_ACTIONS_PER_TURN;
         let eligible = if forced {
@@ -684,6 +765,10 @@ fn play(
         };
         let choices = &candidates[eligible.clone()];
         let selected = choose(&state, &observation, choices, forced)?;
+        if let (Some(started), Some((times, candidate))) = (started, timing.as_mut()) {
+            let slot = usize::from(observation.unit.team != *candidate);
+            times.0[slot].push(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        }
         let command = &choices
             .get(selected)
             .context("invalid policy choice")?
@@ -744,6 +829,7 @@ fn play(
         decisions,
         completed_turns,
         scores: final_scores,
+        traversable_cells,
     })
 }
 
@@ -838,6 +924,7 @@ mod tests {
             Split::Train,
             Some(&mut output),
             None,
+            false,
             |game, _, observation, _, _, writer| {
                 neural_benchmark::write_message(
                     writer.expect("rollout logger receives each neural decision"),
@@ -900,6 +987,7 @@ mod tests {
             Split::HeldOut,
             None,
             None,
+            true,
             |_, _, _, _, _, _| Ok(0),
         )
         .unwrap();
@@ -914,6 +1002,18 @@ mod tests {
         assert_eq!(results.matches.len(), 6);
         for (pair, games) in results.matches.chunks_exact(2).enumerate() {
             let mode = ModeSuite::All.modes()[pair];
+            let timing = &results.evaluation.as_ref().unwrap().modes[pair];
+            assert_eq!(timing.mode, mode);
+            assert_eq!(
+                timing.decisions.iter().sum::<usize>() as u64,
+                games.iter().map(|game| game.decisions).sum::<u64>()
+            );
+            assert_eq!(games[0].traversable_cells, games[1].traversable_cells);
+            assert_eq!(
+                games[0].traversable_cells.is_some(),
+                mode == GameMode::Discovery
+            );
+            assert_eq!(games[0].control_scores.is_some(), mode == GameMode::Control);
             assert_eq!([games[0].gnn_seat, games[1].gnn_seat], Team::BOTH);
             assert!(games.iter().all(|game| game.pair == pair as u32
                 && game.mode == mode

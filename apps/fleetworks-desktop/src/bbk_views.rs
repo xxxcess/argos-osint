@@ -1,4 +1,4 @@
-//! Apps tab, Workstation Status Apps row, BBK setup and the live board.
+//! Workstation Status Apps row, BBK setup and the live board.
 
 use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppEntry;
@@ -567,11 +567,11 @@ fn app_avatar(kit: &Kit) -> El {
         )
 }
 
-fn app_tile(app: &AppEntry, key_prefix: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+fn app_tile(app: &AppEntry, preferences: ViewPreferences, kit: &Kit) -> El {
     let resume = app.resume_session.clone();
-    let mut actions = rune::row().gap(8.0).child(
+    let mut actions = rune::row().gap(8.0).center_y().child(
         ActionButton::new("New game")
-            .key(format!("{key_prefix}-open"))
+            .key("workstation-app-open")
             .icon(&icons::PLUS)
             .finish(MetalFinish::Fractured)
             .on_press_tx(|state: &mut State, tx| state.open_bbk(None, tx))
@@ -580,7 +580,7 @@ fn app_tile(app: &AppEntry, key_prefix: &str, preferences: ViewPreferences, kit:
     if let Some(session) = resume {
         actions = actions.child(
             ActionButton::new("Resume game")
-                .key(format!("{key_prefix}-resume"))
+                .key("workstation-app-resume")
                 .icon(&icons::CHEVRON_RIGHT)
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(move |state: &mut State, tx| state.open_bbk(Some(session.clone()), tx))
@@ -589,7 +589,7 @@ fn app_tile(app: &AppEntry, key_prefix: &str, preferences: ViewPreferences, kit:
     }
     material::glass_panel(
         rune::row()
-            .key(format!("{key_prefix}-{}", app.id))
+            .key(format!("workstation-app-{}", app.id))
             .role("listitem")
             .label(format!("{}: {}", app.title, app.subtitle))
             .w_full()
@@ -627,7 +627,7 @@ fn not_ready_text(state: &State) -> String {
     }
 }
 
-/// Workstation Status row below Active work and Activity. Lists healthy apps only.
+/// Workstation Status section below Health. Lists healthy apps only.
 pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -> Option<El> {
     if !state.apps_supported() {
         return None;
@@ -652,42 +652,6 @@ pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -
         ));
     if apps.is_empty() {
         body = body.child(quiet(not_ready_text(state), kit).key("workstation-apps-empty"));
-    }
-    let mut list = rune::col().role("list").w_full().gap(8.0);
-    for app in &apps {
-        list = list.child(app_tile(app, "workstation-app", preferences, kit));
-    }
-    Some(material::glass_panel(body.child(list), preferences))
-}
-
-/// The Apps destination.
-pub(crate) fn apps_page(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
-    let preferences = state
-        .accessibility
-        .for_view(state.fixture, cx.is_reduced_motion());
-    let body = match state.bbk.screen {
-        Screen::List => apps_list(state, preferences, kit),
-        Screen::Setup => setup(state, cx, preferences, kit),
-        Screen::Game => game(state, cx, preferences, kit),
-    };
-    crate::views::scroll(body, "apps-scroll")
-}
-
-fn apps_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut body = rune::col()
-        .key("apps-list")
-        .w_full()
-        .gap(12.0)
-        .child(heading("Apps", kit).role("heading"));
-    if !state.apps_supported() {
-        return body.child(quiet(
-            "Apps run on the Embedded backend for a registered workstation.",
-            kit,
-        ));
-    }
-    let apps = bbk::listed_apps(&state.bbk.apps);
-    if apps.is_empty() {
-        body = body.child(quiet(not_ready_text(state), kit).key("apps-empty"));
         if matches!(state.bbk.apps, Load::Failed(_)) {
             body = body.child(
                 ActionButton::new("Retry")
@@ -700,9 +664,20 @@ fn apps_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     }
     let mut list = rune::col().role("list").w_full().gap(8.0);
     for app in &apps {
-        list = list.child(app_tile(app, "apps-app", preferences, kit));
+        list = list.child(app_tile(app, preferences, kit));
     }
-    body.child(list)
+    Some(material::glass_panel(body.child(list), preferences))
+}
+
+pub(crate) fn bbk_page(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
+    let preferences = state
+        .accessibility
+        .for_view(state.fixture, cx.is_reduced_motion());
+    let body = match state.bbk.screen {
+        Screen::Setup => setup(state, cx, preferences, kit),
+        Screen::Game => game(state, cx, preferences, kit),
+    };
+    crate::views::scroll(body, "bbk-scroll")
 }
 
 fn back_button(kit: &Kit, preferences: ViewPreferences) -> El {
@@ -710,10 +685,7 @@ fn back_button(kit: &Kit, preferences: ViewPreferences) -> El {
         .key("bbk-back")
         .icon(&icons::CHEVRON_LEFT)
         .finish(MetalFinish::Gunmetal)
-        .on_press_tx(|state: &mut State, tx| {
-            state.bbk_back_to_list();
-            tx.focus("apps-app-open", tx.focus_visible());
-        })
+        .on_press_tx(State::bbk_back_to_apps)
         .build(kit, preferences, None)
 }
 
@@ -1235,7 +1207,7 @@ pub(crate) fn outcome_text(outcome: Outcome) -> String {
 }
 
 /// One plan step, e.g. `MOVE [6, 7]` or `ATTACK P2-K1`.
-fn step_text(command: &Command) -> String {
+pub(crate) fn step_text(command: &Command) -> String {
     match command {
         Command::Move { to } => format!("MOVE {to}"),
         Command::Attack { target } => format!("ATTACK {target}"),
@@ -1833,7 +1805,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .child(if compact {
             ActionButton::icon_only("Back to Apps", &icons::CHEVRON_LEFT)
                 .key("bbk-back")
-                .on_press(State::bbk_back_to_list)
+                .on_press_tx(State::bbk_back_to_apps)
                 .build(kit, preferences, None)
         } else {
             back_button(kit, preferences)

@@ -8,6 +8,10 @@ on:
       - 'tools/bbk-trainer/src/neural_benchmark.rs'
       - 'tools/bbk-trainer/src/dataset_fixture.rs'
       - 'crates/argos-osint-core/src/analysis/deep_sets.rs'
+      - 'crates/argos-osint-core/src/analysis/sampled_policy.rs'
+      - 'tools/bbk-trainer/src/sampled*.rs'
+      - 'services/api-host/src/sampled_registry.rs'
+      - 'services/api-host/models/analysis-sampled.json'
       - 'crates/argos-osint-core/src/storage/analysis/profile/**'
       - 'crates/argos-osint-api/src/bbk.rs'
       - 'crates/argos-osint-api/src/bbk/**'
@@ -63,6 +67,8 @@ jobs:
           target/agents/release/bbk-trainer validate-dataset-policy \
             --input services/api-host/models/analysis-deep-sets.json
           mkdir -p "$RUNNER_TEMP/bbk-neural"
+          target/agents/release/bbk-trainer sampled-fixtures --validate services/api-host/models/analysis-sampled.json \
+            | tee "$RUNNER_TEMP/bbk-neural/sampled-replay.txt"
           target/agents/release/bbk-trainer dataset-fixtures > "$RUNNER_TEMP/bbk-neural/dataset-fixtures.jsonl"
       - name: Fit the policy by imitation and improve it on game outcomes
         run: |
@@ -168,6 +174,14 @@ jobs:
           workspaces: . -> target/agents
       - name: Check the companion's model startup
         run: python3 scripts/agent_cargo.py check --locked -p argos-api-host --no-default-features --features embedded
+      - name: Exercise verified exploration and published Assistant evidence
+        run: |
+          python3 scripts/agent_cargo.py test --locked --features embedded \
+            -p argos-osint-api -p argos-osint-core --lib -- storage::analysis::profile inbox_qa::analysis_evidence inbox_qa::question inbox_qa::decision
+      - name: Check sampled activation and recovery in Embedded
+        run: |
+          python3 scripts/agent_cargo.py test --locked -p argos-api-host --no-default-features \
+            --features embedded --bin argos-api-host -- sampled_registry::tests
       - name: Test BBK policy decisions and replay
         run: |
           ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \

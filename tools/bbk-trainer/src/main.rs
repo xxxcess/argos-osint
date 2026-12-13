@@ -152,6 +152,21 @@ enum Command {
     },
     /// Export synthetic dataset cases with production lens verification receipts.
     DatasetFixtures,
+    /// Verify sampled weights and replay their cross-runtime probes.
+    ValidateSampledPolicy {
+        #[arg(long)]
+        input: PathBuf,
+        /// Recompute decisions for the synthetic test partition.
+        #[arg(long)]
+        replay: Option<PathBuf>,
+    },
+    /// Produce verified observations from anonymous JSONL tables on stdin.
+    EncodeSampled,
+    /// Run a frozen model against JSONL tables without exporting features.
+    EvaluateSampled {
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Export independent sampled profile scenarios, or replay a fitted policy against them.
     SampledFixtures {
         #[arg(long)]
@@ -241,6 +256,11 @@ fn main() -> Result<()> {
                 &mut output,
             )
         }
+        Command::ValidateSampledPolicy { input, replay } => {
+            sampled::stream::validate(&input, replay.as_deref())
+        }
+        Command::EncodeSampled => sampled::stream::stream(None),
+        Command::EvaluateSampled { input } => sampled::stream::stream(Some(&input)),
         Command::SampledFixtures { validate } => sampled::run(validate.as_deref()),
         Command::DatasetFixtures => dataset_fixture::write_fixtures(),
         Command::ValidateDatasetPolicy { input } => {

@@ -196,3 +196,7 @@ Each candidate is scored before selection. A change needs an observed, verified 
 ### Field selection checks
 
 The runtime tests candidate pairs on the bounded joint sample before the model scores them. Run `python3 scripts/agent_cargo.py test --locked -p bbk-trainer -- sampled::value_tests` to check anonymous and reordered headers, competing attributes, conflict controls, coverage and publication. The offline fixture exporter preserves explicit two-attribute training proposals, including disjoint negative examples. The `--validate` run uses current automatic proposals. Compare the CSV and feature semantics before replacing a checkpoint.
+
+### Full synthetic training cycle
+
+Use the [100,000-case lifecycle](../dataset-scenarios/sampled-policy.md) to fit a new research checkpoint and run qualification. The smaller fixture suite above remains a regression test for its own bundled checkpoint. Its exact counts do not apply to the full corpus.

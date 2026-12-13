@@ -54,8 +54,8 @@ def batch(cases):
     return pad("columns"), pad("pairs"), aux, labels
 
 
-def fit(train):
-    """Full-batch Adam on binary cross entropy, normalized within each set."""
+def fit(train, *, batch_size=None):
+    """Deterministic Adam on binary cross entropy, normalized within each set."""
     rng = np.random.default_rng(42)
     params = {}
     for name, size, out in (("columns", 12, WIDTH), ("pairs", 4, WIDTH),
@@ -66,7 +66,13 @@ def fit(train):
     second = {k: np.zeros_like(v) for k, v in params.items()}
     data = batch(train)
     for step in range(1, 401):
-        scores, grads = forward(params, data, train=True)
+        sample = data
+        if batch_size is not None:
+            indices = rng.integers(len(data[-1]), size=batch_size)
+            columns, pairs, aux, labels = data
+            sample = (tuple(x[indices] for x in columns), tuple(x[indices] for x in pairs),
+                      aux[indices], labels[indices])
+        scores, grads = forward(params, sample, train=True)
         if not np.isfinite(scores).all():
             raise ValueError("nonfinite training logits")
         for name, grad in grads.items():

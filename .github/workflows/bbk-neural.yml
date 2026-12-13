@@ -9,7 +9,8 @@ on:
       - 'tools/bbk-trainer/src/dataset_fixture.rs'
       - 'crates/argos-osint-core/src/analysis/deep_sets.rs'
       - 'crates/argos-osint-core/src/analysis/sampled_policy.rs'
-      - 'tools/bbk-trainer/src/sampled.rs'
+      - 'tools/bbk-trainer/src/sampled*.rs'
+      - 'services/api-host/src/sampled_registry.rs'
       - 'services/api-host/models/analysis-sampled.json'
       - 'crates/argos-osint-core/src/storage/analysis/profile/**'
       - 'crates/argos-osint-api/src/bbk.rs'
@@ -177,6 +178,10 @@ jobs:
         run: |
           python3 scripts/agent_cargo.py test --locked --features embedded \
             -p argos-osint-api -p argos-osint-core --lib -- storage::analysis::profile inbox_qa::analysis_evidence inbox_qa::question inbox_qa::decision
+      - name: Check sampled activation and recovery in Embedded
+        run: |
+          python3 scripts/agent_cargo.py test --locked -p argos-api-host --no-default-features \
+            --features embedded --bin argos-api-host -- sampled_registry::tests
       - name: Test BBK policy decisions and replay
         run: |
           ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \

@@ -109,6 +109,10 @@ pub(crate) async fn run(
 }
 
 #[cfg(all(unix, feature = "embedded"))]
+#[path = "sampled_registry.rs"]
+mod sampled_registry;
+
+#[cfg(all(unix, feature = "embedded"))]
 mod embedded {
     use std::fs;
     use std::fs::File;
@@ -564,13 +568,21 @@ mod embedded {
                 .with_bbk(bbk.service())
                 .with_dataset_analysis()
                 .with_resource_settings(Arc::clone(&resource_settings));
-            match load_analysis_policy(&layout.root) {
-                Ok(mut policy) => {
-                    if let Err(error) =
-                        policy.install_sampled(include_bytes!("../models/analysis-sampled.json"))
-                    {
-                        tracing::warn!(%error, "Sampled dataset ranking unavailable, using rules");
+            let policy_root = layout.root.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                let mut policy = load_analysis_policy(&policy_root)?;
+                match super::sampled_registry::activate(&mut policy, &policy_root) {
+                    Ok(digest) => tracing::info!(%digest, "Sampled dataset policy ready"),
+                    Err(error) => {
+                        tracing::warn!(%error, "Sampled dataset ranking unavailable, using rules")
                     }
+                }
+                Ok::<_, anyhow::Error>(policy)
+            })
+            .await
+            .context("load Dataset Studio policies")?;
+            match loaded {
+                Ok(policy) => {
                     tracing::info!(policy = policy.identity(), "Dataset decision model ready");
                     gateway = gateway.with_analysis_policy(Arc::new(policy));
                 }

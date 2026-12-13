@@ -103,7 +103,4 @@ its scores to choose thresholds. Keep the grading code outside model context.
 
 The [previous policy audit](previous-policy.md) shows why simultaneous signals and
 controls matter. These new answer keys describe measurable facts. They are not
-Deep Sets logits or verified product receipts. Before training a new exploration
-policy, run candidate analyses through the Fleetworks verifier, compare outputs
-against those facts, and record which choices succeeded. The previous two-lens
-trainer consumes a different feature schema. This tool leaves deployed weights unchanged.
+Deep Sets logits or verified product receipts. The [sampled policy lifecycle](sampled-policy.md) connects the generator to the Rust planner, enforces the splits and evaluates frozen weights separately. Generation and training leave installed models unchanged.

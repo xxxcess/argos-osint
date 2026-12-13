@@ -11,6 +11,9 @@ mod eligibility;
 #[path = "../../../crates/argos-osint-core/src/storage/analysis/profile/recommendation.rs"]
 mod recommendation;
 
+#[path = "sampled_stream.rs"]
+pub(crate) mod stream;
+
 #[cfg(test)]
 #[path = "value_tests.rs"]
 mod value_tests;
@@ -40,7 +43,7 @@ use checkpoint::Checkpoint;
 use checkpoint::POLICY_VERSION;
 use digest::hash;
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 struct Example {
     input: Observation,
     useful: bool,
@@ -269,6 +272,14 @@ fn verify(dataset: &DatasetRef, rows: &[AnalysisRow], config: &ProductBuildConfi
     }))
 }
 
+fn choice<'a>(model: &Model, examples: &'a [Example]) -> Option<&'a Example> {
+    examples
+        .iter()
+        .filter_map(|ex| model.rank(&ex.input).map(|score| (score, ex)))
+        .reduce(|a, b| if b.0 > a.0 { b } else { a })
+        .map(|(_, example)| example)
+}
+
 pub(crate) fn run(validate: Option<&Path>) -> Result<()> {
     let model = validate
         .map(|path| Model::load(&std::fs::read(path)?))
@@ -293,12 +304,7 @@ pub(crate) fn run(validate: Option<&Path>) -> Result<()> {
             for case in cases {
                 if let Some(model) = &model {
                     evaluated += 1;
-                    if let Some((_, best)) = case
-                        .examples
-                        .iter()
-                        .filter_map(|ex| model.rank(&ex.input).map(|score| (score, ex)))
-                        .reduce(|a, b| if b.0 > a.0 { b } else { a })
-                    {
+                    if let Some(best) = choice(model, &case.examples) {
                         if best.useful {
                             useful
                                 [usize::from(best.input.fields.lens == Lens::EntityLinkReview)] +=

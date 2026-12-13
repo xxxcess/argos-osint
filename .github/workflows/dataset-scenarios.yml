@@ -4,6 +4,10 @@ on:
     paths:
       - 'tools/dataset-scenarios/**'
       - 'tools/dataset-evaluation/**'
+      - 'tools/bbk-trainer/src/sampled*.rs'
+      - 'tools/bbk-trainer/neural/sampled_policy.py'
+      - 'scripts/*fleetworks_policy.py'
+      - 'services/api-host/src/sampled_registry.rs'
       - '.github/workflows/dataset-scenarios.yml'
   workflow_dispatch:
 permissions:
@@ -49,3 +53,62 @@ jobs:
           path: ${{ runner.temp }}/scenarios/
           if-no-files-found: error
           retention-days: 14
+
+  train:
+    name: Fit and qualify sampled Dataset Studio policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONDONTWRITEBYTECODE: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sampled-policy
+          workspaces: . -> target/agents
+      - name: Verify offline training and operator controls
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m venv "$RUNNER_TEMP/fit"
+          "$RUNNER_TEMP/fit/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
+          "$RUNNER_TEMP/fit/bin/python" tools/dataset-scenarios/check_training.py
+          python3 -m unittest discover -s scripts -p test_fleetworks_policy.py
+          python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+      - name: Generate verified proposals and freeze the fitted policy
+        run: |
+          set -euo pipefail
+          trainer=target/agents/release/bbk-trainer
+          python="$RUNNER_TEMP/fit/bin/python"
+          "$python" tools/dataset-scenarios/encode_policy.py --trainer "$trainer" --workers 4 \
+            --output "$RUNNER_TEMP/cases.jsonl"
+          "$python" tools/dataset-scenarios/train_policy.py --trainer "$trainer" \
+            --cases "$RUNNER_TEMP/cases.jsonl" --out "$RUNNER_TEMP/policy"
+          jq '{qualified,checks,test,partitions}' "$RUNNER_TEMP/policy/qualification.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Evaluate frozen weights separately on reserved snapshots
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/policy"
+          if [[ -f "$out/candidate.json" ]]; then
+            model=(--candidate "$out/candidate.json")
+          else
+            model=(--research --candidate "$out/research.json")
+          fi
+          "$RUNNER_TEMP/fit/bin/python" tools/dataset-evaluation/compare_sampled.py \
+            --trainer target/agents/release/bbk-trainer "${model[@]}" > "$out/real.json"
+          echo "$SOURCE" > "$out/revision.txt"
+      - name: Archive research, qualification and evaluation without installing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-sampled-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/policy/
+          if-no-files-found: error
+          retention-days: 30

@@ -1526,7 +1526,7 @@ mod tests {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let catalog = runtime("apps", size);
             assert!(
-                catalog.find("apps-app-open").is_some(),
+                catalog.find("workstation-app-open").is_some(),
                 "BBK stays playable"
             );
             for lens in Lens::ALL {

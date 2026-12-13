@@ -97,8 +97,8 @@ pub enum Page {
     Workstation,
     Workspaces,
     Jobs,
-    /// Installed apps (BBK first). Listed in navigation only when the backend serves apps.
-    Apps,
+    /// BBK setup and play, opened from Workstation Status.
+    Bbk,
 }
 
 impl Page {
@@ -122,7 +122,7 @@ impl Page {
             Self::Workstation => "Workstation Status",
             Self::Workspaces => "Workspaces",
             Self::Jobs => "Jobs",
-            Self::Apps => "Apps",
+            Self::Bbk => "BBK",
         }
     }
 
@@ -137,7 +137,7 @@ impl Page {
             Self::Workstation => "workstation",
             Self::Workspaces => "workspaces",
             Self::Jobs => "jobs",
-            Self::Apps => "apps",
+            Self::Bbk => "bbk",
         }
     }
 
@@ -151,7 +151,7 @@ impl Page {
             Self::Models => &icons::ROLES,
             Self::Profile | Self::Workstation | Self::Workspaces => &icons::WORKSTATION,
             Self::Jobs => &icons::JOBS,
-            Self::Apps => &icons::APPS,
+            Self::Bbk => &icons::BBK,
         }
     }
 
@@ -163,8 +163,7 @@ impl Page {
             Self::Models => Some('4'),
             Self::Jobs => Some('5'),
             Self::Vault => Some('6'),
-            Self::Apps => Some('7'),
-            Self::Profile | Self::Workstation | Self::Workspaces => None,
+            Self::Profile | Self::Workstation | Self::Workspaces | Self::Bbk => None,
         }
     }
 
@@ -186,13 +185,9 @@ impl Page {
     }
 }
 
-/// Keep navigation stable across backends. Apps explains its requirements
-/// when this workstation cannot use the Embedded catalog.
+/// Keep primary navigation stable across backends.
 fn destinations() -> impl Iterator<Item = Page> {
-    Page::ALL
-        .into_iter()
-        .filter(|page| *page != Page::Seed)
-        .chain([Page::Apps])
+    Page::ALL.into_iter().filter(|page| *page != Page::Seed)
 }
 
 /// Active progressive disclosure stage on `Actor Maintenance`.
@@ -1533,7 +1528,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.dismiss_maintenance_confirmation(tx);
             return true;
         }
-        if state.page == Page::Apps && state.bbk_board_escape() {
+        if state.page == Page::Bbk && state.bbk_board_escape() {
             tx.focus("bbk-board", false);
             return true;
         }
@@ -1564,7 +1559,6 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.connected() {
         if let Some(page) = Page::ALL
             .into_iter()
-            .chain([Page::Apps])
             .find(|page| page.shortcut().is_some_and(|digit| event.is_command(digit)))
         {
             state.navigate_destination(page, tx);
@@ -2169,7 +2163,7 @@ fn workstation_home(state: &State, mark_height: f32, labeled: bool, kit: &rune_k
         && (!state.connected()
             || matches!(
                 state.page,
-                Page::Workstation | Page::Profile | Page::Workspaces
+                Page::Workstation | Page::Profile | Page::Workspaces | Page::Bbk
             ));
     let go_home =
         |state: &mut State, tx: &mut Tx| state.navigate_destination(Page::Workstation, tx);
@@ -2301,8 +2295,7 @@ fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
         }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
-        Page::Apps => state.bbk.busy || state.analysis.submitting || state.analysis.job_reading,
-        Page::Profile | Page::Workstation | Page::Workspaces => false,
+        Page::Bbk | Page::Profile | Page::Workstation | Page::Workspaces => false,
     };
     if busy {
         Some(RowStatus::Busy)

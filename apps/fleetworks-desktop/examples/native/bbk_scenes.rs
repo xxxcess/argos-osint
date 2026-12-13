@@ -13,9 +13,6 @@ fn seed(state: &mut State, scene: &str) {
 pub fn workstation_apps(state: &mut State) {
     seed(state, "workstation");
 }
-pub fn apps_tab(state: &mut State) {
-    seed(state, "apps");
-}
 pub fn apps_starting(state: &mut State) {
     seed(state, "apps-starting");
 }

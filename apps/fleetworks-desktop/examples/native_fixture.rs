@@ -1555,7 +1555,7 @@ mod native {
                     analysis_scene(state, "assistant-off")
                 }),
                 ("bbk-workstation-apps", bbk_scenes::workstation_apps),
-                ("bbk-apps", bbk_scenes::apps_tab),
+                ("bbk-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps-starting", bbk_scenes::apps_starting),
                 ("bbk-setup", bbk_scenes::setup),
                 ("bbk-v4-setup", bbk_scenes::simulation_setup),

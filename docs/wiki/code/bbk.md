@@ -10,11 +10,10 @@ BBK is the first Fleetworks **app**. It runs inside the Embedded companion on th
 
 | Surface | Behavior |
 | --- | --- |
-| **Apps** tab | A primary destination (shortcut ⌘7 / Ctrl+7) shown when the Embedded backend serves apps to a registered workstation. Lists only apps whose service reports `ready`. |
-| Workstation Status | An **Apps** row below Active work and Activity. Same health gate. Starting or unavailable apps are not listed; the row says why. |
+| Workstation Status → **Apps** | On a registered Embedded workstation with activity access, look directly below **Health**. When BBK is ready, choose **New game** or **Resume game** if a session is available. |
 | Data → **BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
 
-The companion reports `AppPhase` through `apps_list` after probing BBK storage. The native client polls while Workstation Status or Apps is open.
+The companion reports `AppPhase` through `apps_list` after probing BBK storage. Workstation Status checks readiness periodically and shows a status message until an app is ready.
 
 ## Rules
 

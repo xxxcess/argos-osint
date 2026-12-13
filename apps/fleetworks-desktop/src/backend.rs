@@ -473,7 +473,7 @@ impl State {
                 self.refresh_host_metrics();
                 self.refresh_apps();
             }
-            Page::Apps => self.refresh_apps(),
+            Page::Bbk => self.refresh_apps(),
             _ => {}
         }
     }

@@ -154,7 +154,6 @@ pub(crate) fn view(
     } else {
         cx.layout_size(ACTIVE).map_or(0.0, |size| size[1]) + GAP
     };
-    // Apps sit below both Active work and Activity, inside the same scroll view.
     let apps = crate::bbk_views::apps_row(state, preferences, kit);
     let apps_height = if apps.is_some() {
         cx.layout_size("workstation-apps")
@@ -163,7 +162,7 @@ pub(crate) fn view(
     } else {
         0.0
     };
-    // Give the nested feed a bounded viewport below Health and any stacked Active work.
+    // Give the nested feed a bounded viewport below Health, Apps and any stacked Active work.
     let occupied_height = CONTENT_TOP_PADDING
         + health_height
         + GAP
@@ -214,8 +213,8 @@ pub(crate) fn view(
                 .pb(CONTROLS_SPACE)
                 .gap(GAP)
                 .child(health)
-                .child(work)
-                .children(apps),
+                .children(apps)
+                .child(work),
         )
 }
 

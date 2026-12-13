@@ -66,11 +66,10 @@ const PROGRESS_POLL_SECS: f64 = 0.075;
 /// Seconds per turn during timeline playback at 1×.
 pub(crate) const PLAYBACK_SECS: f64 = 1.2;
 
-/// What the Apps tab shows.
+/// The active BBK detail view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Screen {
     #[default]
-    List,
     Setup,
     Game,
 }
@@ -354,6 +353,7 @@ pub(crate) struct BbkState {
     apps_request: Option<RequestTask>,
     pub(crate) apps_refresh_at: f64,
     pub(crate) screen: Screen,
+    launched_from_resume: bool,
     pub(crate) setup: Setup,
     pub(crate) view: Option<SessionView>,
     viewer: Option<Viewer>,
@@ -710,7 +710,7 @@ impl State {
         }
         let visible = matches!(
             self.page,
-            crate::app::Page::Workstation | crate::app::Page::Apps
+            crate::app::Page::Workstation | crate::app::Page::Bbk
         );
         if visible && self.apps_supported() && !self.fixture {
             if now >= self.bbk.apps_refresh_at {
@@ -721,7 +721,7 @@ impl State {
         }
         let autopilot_turn = !self.fixture
             && self.apps_supported()
-            && self.page == crate::app::Page::Apps
+            && self.page == crate::app::Page::Bbk
             && self.bbk.screen == Screen::Game
             && !self.bbk.busy
             && self.bbk.error.is_none()
@@ -758,7 +758,7 @@ impl State {
         changed
     }
 
-    /// Open an app from the Apps tab or the Workstation Status row.
+    /// Open a new game or resume a saved session.
     pub(crate) fn open_bbk(&mut self, resume: Option<String>, tx: &mut rune::Tx) {
         let launchable = listed_apps(&self.bbk.apps)
             .iter()
@@ -766,7 +766,8 @@ impl State {
         if !launchable {
             return;
         }
-        self.navigate_destination(crate::app::Page::Apps, tx);
+        self.bbk.launched_from_resume = resume.is_some();
+        self.navigate_destination(crate::app::Page::Bbk, tx);
         self.bbk.clear_board_input();
         self.bbk.notice = None;
         self.bbk.error = None;
@@ -788,14 +789,30 @@ impl State {
         }
     }
 
-    pub(crate) fn bbk_back_to_list(&mut self) {
-        self.bbk.screen = Screen::List;
+    pub(crate) fn bbk_back_to_apps(&mut self, tx: &mut rune::Tx) {
+        self.bbk.screen = Screen::Setup;
         self.bbk.clear_board_input();
         self.bbk.game_request = None;
         self.bbk.busy = false;
         self.bbk.clear_progress();
         self.bbk.pending_viewer = None;
         self.bbk.pending_pause = None;
+        self.navigate_destination(crate::app::Page::Workstation, tx);
+        self.restore_workstation_scroll(tx);
+        // The catalog can change while a game is open.
+        let apps = listed_apps(&self.bbk.apps);
+        let target = match apps
+            .iter()
+            .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+        {
+            Some(app) if self.bbk.launched_from_resume && app.resume_session.is_some() => {
+                "workstation-app-resume"
+            }
+            Some(_) => "workstation-app-open",
+            None => "nav-workstation",
+        };
+        tx.scroll_into_view(target);
+        tx.focus(target, tx.focus_visible());
     }
 
     /// Change a roster: add a type (capped at the ruleset's maximum) or remove a row.
@@ -2158,7 +2175,7 @@ impl State {
             apps: vec![app(AppPhase::Ready)],
         });
         let game = |state: &mut State, view: SessionView| {
-            state.page = crate::app::Page::Apps;
+            state.page = crate::app::Page::Bbk;
             state.bbk.screen = Screen::Game;
             state.bbk.viewer = Some(if view.public_view {
                 Viewer::Public
@@ -2168,16 +2185,15 @@ impl State {
             state.bbk.view = Some(view);
         };
         match scene {
-            "workstation" => self.page = crate::app::Page::Workstation,
-            "apps" => self.page = crate::app::Page::Apps,
+            "workstation" | "apps" => self.page = crate::app::Page::Workstation,
             "apps-starting" => {
                 self.bbk.apps = Load::Ready(AppsStatus {
                     apps: vec![app(AppPhase::Starting)],
                 });
-                self.page = crate::app::Page::Apps;
+                self.page = crate::app::Page::Workstation;
             }
             "setup" => {
-                self.page = crate::app::Page::Apps;
+                self.page = crate::app::Page::Bbk;
                 self.bbk.screen = Screen::Setup;
                 self.bbk.setup.rosters[1] = vec![
                     RosterEntry::new(UnitKind::Knight, false),
@@ -2185,7 +2201,7 @@ impl State {
                 ];
             }
             "v4-setup" => {
-                self.page = crate::app::Page::Apps;
+                self.page = crate::app::Page::Bbk;
                 self.bbk.screen = Screen::Setup;
                 self.bbk_toggle_autopilot(Team::P1, 1);
                 self.bbk_toggle_autopilot(Team::P2, 0);
@@ -3124,24 +3140,55 @@ mod tests {
     }
 
     #[test]
-    fn apps_tab_and_workstation_row_list_bbk_only_when_its_service_is_healthy() {
+    fn workstation_apps_follow_health_and_only_ready_apps_can_launch() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let workstation = runtime("workstation", size);
-            assert!(workstation.find("workstation-apps").is_some(), "{size:?}");
-            assert!(
-                workstation.find("workstation-app-open").is_some(),
-                "{size:?}"
-            );
-            let apps = runtime("apps", size);
-            assert!(apps.find("apps-app-open").is_some(), "{size:?}");
-            assert!(apps.find("apps-app-resume").is_some(), "{size:?}");
-            assert!(
-                apps.find("nav-apps").is_some() || apps.find("top-tab-apps").is_some(),
-                "Apps is a navigation destination at {size:?}"
-            );
-            let starting = runtime("apps-starting", size);
-            assert!(starting.find("apps-app-open").is_none(), "{size:?}");
-            assert!(starting.find("apps-empty").is_some(), "{size:?}");
+            let elements = workstation.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let health = rect("workstation-health-card");
+            let apps = rect("workstation-apps");
+            assert!(health[1] + health[3] <= apps[1], "{size:?}");
+            for key in ["workstation-active-work", "workstation-activity"] {
+                assert!(apps[1] + apps[3] <= rect(key)[1], "{key} at {size:?}");
+            }
+            assert!(workstation.find("nav-apps").is_none());
+            assert!(workstation.find("nav-bbk").is_none());
+            assert!(workstation.find("workstation-app-open").is_some());
+            assert!(workstation.find("workstation-app-resume").is_some());
+
+            let mut starting = runtime("apps-starting", size);
+            assert!(starting.find("workstation-app-open").is_none());
+            assert!(starting.find("workstation-app-resume").is_none());
+            assert!(starting.find("workstation-apps-empty").is_some());
+            assert!(starting.find("apps-retry").is_none());
+            starting.update(|state, _| state.bbk.apps = Load::Failed("Unavailable".into()));
+            starting.frame(0.2);
+            assert!(starting.find("apps-retry").is_some());
+        }
+    }
+
+    #[test]
+    fn back_returns_keyboard_focus_to_the_workstation_launcher() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            for opener in ["workstation-app-open", "workstation-app-resume"] {
+                let mut app = runtime("workstation", size);
+                press_with_keyboard(&mut app, opener);
+                assert_eq!(app.state.page, crate::app::Page::Bbk);
+                press_with_keyboard(&mut app, "bbk-back");
+                assert_eq!(app.state.page, crate::app::Page::Workstation);
+                assert!(
+                    app.elements()
+                        .iter()
+                        .any(|el| el.key.as_deref() == Some(opener) && el.focused),
+                    "{opener} at {size:?}"
+                );
+            }
         }
     }
 

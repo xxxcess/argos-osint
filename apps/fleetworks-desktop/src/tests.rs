@@ -120,7 +120,7 @@ fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
             })
             .map(|element| element.label.as_deref().expect("destination label"))
             .collect();
-        assert_eq!(labels, ["Data", "Vault", "Roles", "Tools", "Jobs", "Apps"]);
+        assert_eq!(labels, ["Data", "Vault", "Roles", "Tools", "Jobs"]);
         let status = runtime
             .presented("workstation-status-controls")
             .expect("workstation status controls");
@@ -1232,6 +1232,16 @@ fn native_destination_shortcuts_select_only_current_pages_at_both_widths() {
                 .to_string()
                 .contains("News Cycles"));
         }
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Command('7'),
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.2);
+        assert_eq!(
+            runtime.state.page,
+            Page::Vault,
+            "removed Apps shortcut at {size:?}"
+        );
     }
 }
 

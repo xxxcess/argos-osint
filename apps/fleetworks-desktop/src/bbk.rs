@@ -780,7 +780,7 @@ impl State {
             Some(session) => {
                 self.bbk.screen = Screen::Game;
                 self.bbk_load_session(session);
-                tx.focus("bbk-board", tx.focus_visible());
+                tx.focus("bbk-back", tx.focus_visible());
             }
             None => {
                 self.bbk.screen = Screen::Setup;
@@ -804,6 +804,7 @@ impl State {
         let target = match apps
             .iter()
             .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+            .filter(|_| self.apps_supported())
         {
             Some(app) if self.bbk.launched_from_resume && app.resume_session.is_some() => {
                 "workstation-app-resume"
@@ -3189,6 +3190,144 @@ mod tests {
                     "{opener} at {size:?}"
                 );
             }
+        }
+    }
+
+    fn assert_launcher_focus(app: &rune::Runtime<State>, target: &str) {
+        let elements = app.elements();
+        let focused = elements.iter().find(|element| element.focused);
+        assert_eq!(
+            focused.and_then(|element| element.key.as_deref()),
+            Some(target)
+        );
+        assert!(focused.unwrap().visible[3] > 0.0, "{target} is off screen");
+    }
+
+    fn launcher_key(app: &mut rune::Runtime<State>, key: rune::Key, shift: bool, target: &str) {
+        app.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods {
+                shift,
+                ..Default::default()
+            },
+        });
+        app.frame(0.1);
+        assert_launcher_focus(app, target);
+    }
+
+    #[test]
+    fn apps_keep_their_place_in_tab_order_without_full_keyboard_access() {
+        use fleetworks_contracts::readiness::ReadinessCheck;
+        use fleetworks_contracts::readiness::ReadinessCheckId;
+        use fleetworks_contracts::readiness::ReadinessState;
+        use fleetworks_contracts::readiness::WorkstationReadiness;
+        use rune::Key;
+
+        const NEXT: &str = "workstation-health-next";
+        const OPEN: &str = "workstation-app-open";
+        const RESUME: &str = "workstation-app-resume";
+        const JOBS: &str = "workstation-active-work-view-jobs";
+        const OBSERVED: &str = "2026-01-01T00:00:00Z";
+        for size in [(1200.0, 800.0), (640.0, 480.0)] {
+            let mut app = runtime("workstation", size);
+            app.set_full_keyboard_access(false);
+            app.set_system_reduced_motion(true);
+            app.update(|state, tx| {
+                state.sync_jobs_binding();
+                state.workstation_status_checks_open = true;
+                let checks = ReadinessCheckId::ALL
+                    .into_iter()
+                    .filter(|id| !id.requires_distributed_backend())
+                    .map(|id| {
+                        ReadinessCheck::new(
+                            id,
+                            ReadinessState::Running,
+                            "checking".into(),
+                            "Checking service".into(),
+                            OBSERVED.into(),
+                        )
+                    })
+                    .collect();
+                state.complete_readiness(Ok(WorkstationReadiness::new(
+                    state.connection.deployment_label().to_owned(),
+                    OBSERVED.into(),
+                    checks,
+                )));
+                tx.focus(NEXT, true);
+                tx.scroll_into_view(NEXT);
+            });
+            app.frame(0.1);
+            assert_launcher_focus(&app, NEXT);
+            launcher_key(&mut app, Key::Tab, false, OPEN);
+            launcher_key(&mut app, Key::Enter, true, OPEN);
+            app.repeat_key(rune::KeyEvent {
+                key: Key::Enter,
+                mods: rune::Mods::default(),
+            });
+            app.frame(0.1);
+            assert_launcher_focus(&app, OPEN);
+            launcher_key(&mut app, Key::Enter, false, "bbk-start");
+            launcher_key(&mut app, Key::Tab, true, "bbk-back");
+            launcher_key(&mut app, Key::Tab, false, "bbk-start");
+            launcher_key(&mut app, Key::Tab, true, "bbk-back");
+            launcher_key(&mut app, Key::Text(" ".into()), false, OPEN);
+            launcher_key(&mut app, Key::Tab, false, RESUME);
+            launcher_key(&mut app, Key::Text(" ".into()), false, "bbk-back");
+            assert_eq!(app.state.bbk.screen, Screen::Game);
+            app.repeat_key(rune::KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: rune::Mods::default(),
+            });
+            app.frame(0.1);
+            assert_launcher_focus(&app, "bbk-back");
+            app.update(|state, _| assert!(state.seed_bbk_fixture("game")));
+            app.frame(0.1);
+            assert_launcher_focus(&app, "bbk-back");
+            launcher_key(&mut app, Key::Enter, false, RESUME);
+            launcher_key(&mut app, Key::Tab, false, JOBS);
+            launcher_key(&mut app, Key::Tab, true, RESUME);
+            launcher_key(&mut app, Key::Tab, true, OPEN);
+            launcher_key(&mut app, Key::Tab, true, NEXT);
+        }
+    }
+
+    #[test]
+    fn apps_keyboard_handles_missing_sessions_and_failed_health_reads() {
+        use rune::Key;
+
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut app = runtime("workstation", size);
+            app.set_full_keyboard_access(false);
+            app.set_system_reduced_motion(true);
+            press_with_keyboard(&mut app, "workstation-app-resume");
+            app.update(|state, _| {
+                let Load::Ready(status) = &mut state.bbk.apps else {
+                    panic!("expected ready catalog");
+                };
+                status.apps[0].resume_session = None;
+            });
+            app.frame(0.1);
+            launcher_key(&mut app, Key::Enter, false, "workstation-app-open");
+            launcher_key(&mut app, Key::Enter, false, "bbk-start");
+            launcher_key(&mut app, Key::Tab, true, "bbk-back");
+            app.update(|state, _| state.bbk.apps = Load::Failed("Unavailable".into()));
+            app.frame(0.1);
+            launcher_key(&mut app, Key::Enter, false, "nav-workstation");
+            app.update(|state, tx| {
+                state.sync_jobs_binding();
+                state.bbk.apps_refresh_at = 0.0;
+                tx.focus("workstation-active-work-view-jobs", true);
+            });
+            app.frame(0.1);
+            launcher_key(&mut app, Key::Tab, true, "apps-retry");
+            launcher_key(&mut app, Key::Enter, false, "apps-retry");
+            assert!(app.state.bbk.apps_refresh_at > app.state.clock);
+            launcher_key(
+                &mut app,
+                Key::Tab,
+                false,
+                "workstation-active-work-view-jobs",
+            );
         }
     }
 

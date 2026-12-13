@@ -567,25 +567,49 @@ fn app_avatar(kit: &Kit) -> El {
         )
 }
 
+fn launch_button(
+    button: ActionButton,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    activate: impl Fn(&mut State, &mut rune::Tx) + Clone + 'static,
+) -> El {
+    button
+        .on_press_tx(activate.clone())
+        .build(kit, preferences, None)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.mods != rune::Mods::default()
+                || !(event.key == Key::Enter
+                    || matches!(&event.key, Key::Text(text) if text == " "))
+            {
+                return false;
+            }
+            if !tx.key_repeat() {
+                activate(state, tx);
+            }
+            true
+        })
+}
+
 fn app_tile(app: &AppEntry, preferences: ViewPreferences, kit: &Kit) -> El {
-    let resume = app.resume_session.clone();
-    let mut actions = rune::row().gap(8.0).center_y().child(
+    let mut actions = rune::row().gap(8.0).center_y().child(launch_button(
         ActionButton::new("New game")
             .key("workstation-app-open")
             .icon(&icons::PLUS)
-            .finish(MetalFinish::Fractured)
-            .on_press_tx(|state: &mut State, tx| state.open_bbk(None, tx))
-            .build(kit, preferences, None),
-    );
-    if let Some(session) = resume {
-        actions = actions.child(
+            .finish(MetalFinish::Fractured),
+        preferences,
+        kit,
+        |state, tx| state.open_bbk(None, tx),
+    ));
+    if let Some(session) = app.resume_session.clone() {
+        actions = actions.child(launch_button(
             ActionButton::new("Resume game")
                 .key("workstation-app-resume")
                 .icon(&icons::CHEVRON_RIGHT)
-                .finish(MetalFinish::Gunmetal)
-                .on_press_tx(move |state: &mut State, tx| state.open_bbk(Some(session.clone()), tx))
-                .build(kit, preferences, None),
-        );
+                .finish(MetalFinish::Gunmetal),
+            preferences,
+            kit,
+            move |state, tx| state.open_bbk(Some(session.clone()), tx),
+        ));
     }
     material::glass_panel(
         rune::row()
@@ -653,13 +677,14 @@ pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -
     if apps.is_empty() {
         body = body.child(quiet(not_ready_text(state), kit).key("workstation-apps-empty"));
         if matches!(state.bbk.apps, Load::Failed(_)) {
-            body = body.child(
+            body = body.child(launch_button(
                 ActionButton::new("Retry")
                     .key("apps-retry")
-                    .icon(&icons::REFRESH)
-                    .on_press(|state: &mut State| state.refresh_apps())
-                    .build(kit, preferences, None),
-            );
+                    .icon(&icons::REFRESH),
+                preferences,
+                kit,
+                |state, _| state.refresh_apps(),
+            ));
         }
     }
     let mut list = rune::col().role("list").w_full().gap(8.0);
@@ -680,13 +705,18 @@ pub(crate) fn bbk_page(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     crate::views::scroll(body, "bbk-scroll")
 }
 
-fn back_button(kit: &Kit, preferences: ViewPreferences) -> El {
-    ActionButton::new("Back to Apps")
-        .key("bbk-back")
-        .icon(&icons::CHEVRON_LEFT)
-        .finish(MetalFinish::Gunmetal)
-        .on_press_tx(State::bbk_back_to_apps)
-        .build(kit, preferences, None)
+fn back_button(kit: &Kit, preferences: ViewPreferences, compact: bool) -> El {
+    let button = if compact {
+        ActionButton::icon_only("Back to Apps", &icons::CHEVRON_LEFT)
+    } else {
+        ActionButton::new("Back to Apps").icon(&icons::CHEVRON_LEFT)
+    };
+    launch_button(
+        button.key("bbk-back"),
+        preferences,
+        kit,
+        State::bbk_back_to_apps,
+    )
 }
 
 fn roster_panel(
@@ -925,18 +955,19 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .gap(12.0)
                 .center_y()
                 .flex_wrap()
-                .child(back_button(kit, preferences))
+                .child(back_button(kit, preferences, false))
                 .child(heading("New Classic BBK game", kit).role("heading"))
-                .child(
+                .child(launch_button(
                     ActionButton::new("Start game")
                         .key("bbk-start")
                         .icon(&icons::CHEVRON_RIGHT)
                         .finish(MetalFinish::FracturedConfirm)
                         .busy(state.bbk.busy)
-                        .disabled(!autopilot.available)
-                        .on_press(|state: &mut State| state.bbk_start())
-                        .build(kit, preferences, None),
-                ),
+                        .disabled(!autopilot.available),
+                    preferences,
+                    kit,
+                    |state, _| state.bbk_start(),
+                )),
         )
         .child(quiet("Choose 1 to 3 units per player and set their turn order. The starting player is drawn at random.", kit))
         .children((autopilot.available && config.is_none()).then(|| {
@@ -1760,11 +1791,17 @@ fn manual_controls(
 }
 
 fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+    let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
+    let compact = width < 760.0;
+    let header = rune::row()
+        .key("bbk-game-header")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .flex_wrap()
+        .child(back_button(kit, preferences, compact));
     let Some(view) = state.bbk.view.as_ref() else {
-        let mut body = rune::col()
-            .key("bbk-game")
-            .gap(12.0)
-            .child(back_button(kit, preferences));
+        let mut body = rune::col().key("bbk-game").gap(12.0).child(header);
         body = body.child(if let Some(error) = &state.bbk.error {
             line(error.clone(), kit).role("alert")
         } else {
@@ -1772,10 +1809,8 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         });
         return body;
     };
-    let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
     let classic = bbk::is_classic(view);
     let simulation = view.environment.is_some();
-    let compact = width < 760.0;
     let two_columns = if simulation { !compact } else { width >= 450.0 };
     let panel_room = if simulation {
         250.0
@@ -1797,19 +1832,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
     let board_width = size * f32::from(board_size) + 2.0;
     let viewer = state.bbk.viewer();
     let labels = Viewer::labels(view.public_view || state.bbk_public_view_supported());
-    let header = rune::row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .flex_wrap()
-        .child(if compact {
-            ActionButton::icon_only("Back to Apps", &icons::CHEVRON_LEFT)
-                .key("bbk-back")
-                .on_press_tx(State::bbk_back_to_apps)
-                .build(kit, preferences, None)
-        } else {
-            back_button(kit, preferences)
-        })
+    let header = header
         .child(heading(view.name.clone(), kit).role("heading"))
         .children((!compact).then(rune::spacer))
         .child(

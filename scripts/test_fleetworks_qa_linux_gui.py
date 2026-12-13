@@ -12,16 +12,17 @@ import unittest
 
 import fleetworks_qa_ipc_observer as observer
 import fleetworks_qa_linux_gui as linux_gui
+import fleetworks_qa_smoke as smoke
 
 
 class QaLinuxGuiMemoryTests(unittest.TestCase):
     def test_memory_reading_is_specific_to_the_observed_thread(self):
-        self.assertEqual(linux_gui.memory_readings(133, general_thread=False),
-                         {"The API host memory usage is 13.3%."})
-        self.assertEqual(linux_gui.memory_readings(133, general_thread=True),
+        self.assertEqual(linux_gui.host_utilization_text("API host memory usage", 133),
+                         "The API host memory usage is 13.3%.")
+        self.assertEqual(smoke.host_pressure_texts("API host memory usage", 133),
                          {"The API host memory usage is 13.3% (normal pressure)."})
-        self.assertEqual(linux_gui.memory_readings(950, general_thread=False),
-                         {"The API host memory usage is 95.0%."})
+        self.assertEqual(linux_gui.host_utilization_text("API host memory usage", 950),
+                         "The API host memory usage is 95.0%.")
 
 
 class QaLinuxGuiDiagnosticsTests(unittest.TestCase):

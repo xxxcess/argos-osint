@@ -24,7 +24,7 @@ from fleetworks_qa_smoke import (
     FIXTURE_MODEL_MEMORY_MIB,
     NOTIFICATION_QUESTION,
     bundled_inbox_worker,
-    host_pressure_texts,
+    host_utilization_text,
     report_diagnostics,
 )
 
@@ -318,14 +318,6 @@ def settled_turn(pages, first, expected_state, *, timing=""):
             "final exchange contains duplicate or missing findings")
     require(findings[:1] == first["findings"], "final exchange replaced its early finding")
     return {**final, "terminal_events": len(terminal)}
-
-
-def memory_readings(value, *, general_thread):
-    """Mirror the measurement contract for the thread recorded by the IPC observer."""
-    if general_thread:
-        return host_pressure_texts("API host memory usage", value)
-    whole, tenths = divmod(value, 10)
-    return {f"The API host memory usage is {whole}.{tenths}%."}
 
 
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
@@ -812,22 +804,22 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         turn = pages[-1]
         sample = turn["memory_observation"]
         require(turn["turn_id"] != final["turn_id"] and turn["state"] == "answered"
-                and len(turn["findings"]) == 1 and sample is not None,
+                and turn.get("general_thread") is False and len(turn["findings"]) == 1 and sample is not None,
                 "the metric did not resolve to one frozen memory observation")
-        expected_texts = memory_readings(sample["value"], general_thread=turn["general_thread"])
+        expected_text = host_utilization_text("API host memory usage", sample["value"])
         sources = sources_ready(turn["turn_id"], expanded=expanded)
         if sources is None:
             return None
         if expanded:
             observation = citation_details(sources)
             if (len(observation) != 4 or observation[:2] != ("API host memory usage", "memory")
-                    or observation[2] not in expected_texts or observation[3] != f"Observed {sample['observed_at']}"):
+                    or observation[2] != expected_text or observation[3] != f"Observed {sample['observed_at']}"):
                 return None
             require(find("inbox-qa-sources-group-Host metric") is not None,
                     "the memory observation was not grouped as a host metric")
         else:
             answer = find("chat-message-inbox-qa-answer")
-            allowed_text = {intro + text for text in expected_texts
+            allowed_text = {intro + expected_text
                             for intro in ("", "Here is the current status. ", "Here are the current checks. ")}
             if answer is None or not any(
                 node.name in allowed_text and screen_bounds(node, atspi) is not None

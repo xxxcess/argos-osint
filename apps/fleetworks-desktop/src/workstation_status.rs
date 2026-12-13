@@ -163,12 +163,8 @@ pub(crate) fn view(
         0.0
     };
     // Give the nested feed a bounded viewport below Health, Apps and any stacked Active work.
-    let occupied_height = CONTENT_TOP_PADDING
-        + health_height
-        + GAP
-        + stacked_active_height
-        + apps_height
-        + CONTROLS_SPACE;
+    let occupied_height =
+        CONTENT_TOP_PADDING + health_height + GAP + stacked_active_height + apps_height;
     let activity_height = (viewport_height - occupied_height).max(ACTIVITY_MIN_HEIGHT);
     let activity = rune::col().w_full().h(activity_height).child(
         crate::workstation_activity::section(state, preferences, kit)
@@ -194,8 +190,9 @@ pub(crate) fn view(
 
     rune::col()
         .key(SCROLL)
-        .w_full()
-        .h_full()
+        // Reserve the fixed controls outside the scroll viewport. Padding the last
+        // item alone lets earlier rows and their focus targets slide under the buttons.
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(CONTROLS_SPACE))
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -210,7 +207,6 @@ pub(crate) fn view(
                 .w_full()
                 .px(CONTENT_PADDING)
                 .pt(CONTENT_TOP_PADDING)
-                .pb(CONTROLS_SPACE)
                 .gap(GAP)
                 .child(health)
                 .children(apps)

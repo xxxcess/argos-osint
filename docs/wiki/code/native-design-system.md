@@ -66,7 +66,7 @@ The **Health** disclosure opens expanded on Workstation Status and collapses whe
 
 On authorized Embedded workstations, the full-width **Apps** section follows **Health** and lists ready apps. [BBK](bbk.md) offers **New game** and, when available, **Resume game**.
 
-**Active work** and **Activity** follow side by side when the Status content area has room. At narrower widths the two panels stack in that order. A row in the independent Active work preview opens the existing job detail. Activity has its own filter, search, disclosure, and scroll state. It initially renders five matching rows and adds the next five when the reader reaches the bottom. Refresh errors stay local to the affected sections. Stable activity rows keep their position during arrivals while the reader is away from the live edge.
+The Status scroll area ends above the fixed Workstation and Connect controls so they cannot cover content. **Active work** and **Activity** follow side by side when the Status content area has room. At narrower widths the two panels stack in that order. A row in the independent Active work preview opens the existing job detail. Activity has its own filter, search, disclosure, and scroll state. It initially renders five matching rows and adds the next five when the reader reaches the bottom. Refresh errors stay local to the affected sections. Stable activity rows keep their position during arrivals while the reader is away from the live edge.
 
 Health card metrics show the selected Embedded datastore folder size, catalog record total, and indexed record count when those readings are available. Folder measurement reads file sizes on the workstation. Actor counts come from the selected backend.
 

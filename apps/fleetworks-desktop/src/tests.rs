@@ -568,7 +568,7 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
 }
 
 #[test]
-fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
+fn workstation_controls_stay_fixed_below_the_scrolling_status_checks() {
     use fleetworks_contracts::readiness::ReadinessAction;
     use fleetworks_contracts::readiness::ReadinessActionId;
     use fleetworks_contracts::readiness::ReadinessCheck;
@@ -678,6 +678,10 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         }
         let strip = assert_status_check_fully_visible(&runtime, STRIP);
         let controls = assert_status_check_fully_visible(&runtime, ACTIONS);
+        assert!(
+            viewport.rect[1] + viewport.rect[3] <= controls.rect[1],
+            "scrolling content can slip behind the fixed Status controls at {size:?}"
+        );
         let folder_group = assert_status_check_fully_visible(&runtime, FOLDER_GROUP);
         let folder = assert_status_check_fully_visible(&runtime, FOLDER);
         let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);

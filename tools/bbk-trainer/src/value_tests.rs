@@ -68,7 +68,6 @@ fn corroborated_pairs_survive_renaming_and_reordering_through_publication() {
             ("f002", "f017", true),
             ("機器", "référence", false),
         ] {
-            // The final two columns are also the verifier's ground-truth pair.
             let (profile, data, rows) = fixture(&["a", "b", "c", left, right], count, |i| {
                 let mut values = vec![
                     Some(i.to_string()),
@@ -228,4 +227,38 @@ fn product_and_plan_share_a_pair_with_real_joint_coverage() {
     let plan = recommendation::plan(&profile, config).unwrap().unwrap();
     assert_eq!(plan.coverage.eligible_rows, 180);
     assert_eq!(plan.coverage.evaluated_rows, 200);
+}
+
+#[test]
+fn operational_metadata_alone_cannot_corroborate_an_entity() {
+    for header in ["batch_id", "Lot", "release", "version"] {
+        let (profile, _, _) = fixture(&["name", header, "account"], 384, |i| {
+            vec![
+                Some(format!("E{}", i / 4)),
+                Some(format!("A{}", i / 4)),
+                Some(format!("C{i}")),
+            ]
+        });
+        assert!(link_fields(&profile).is_none());
+    }
+    let (profile, _, _) = fixture(&["x", "y"], 384, |i| {
+        vec![Some(format!("E{}", i / 4)), Some(format!("v1.{}", i / 4))]
+    });
+    assert!(link_fields(&profile).is_none());
+}
+
+#[test]
+fn change_prefers_well_supported_recent_weeks_over_a_named_sparse_date() {
+    let (profile, _, _) = fixture(&["date", "a", "b", "c"], 384, |i| {
+        vec![
+            Some(if i < 383 { "2026-08-03" } else { "2026-08-10" }.into()),
+            Some(if i < 192 { "2026-08-03" } else { "2026-08-10" }.into()),
+            Some(format!("area-{}", i % 3)),
+            Some(format!("{}.25", i % 19)),
+        ]
+    });
+    let config = recommendation::combined_configs(&profile)
+        .find(|c| c.lens == Lens::ChangeInvestigation)
+        .unwrap();
+    assert_eq!(config.scope.order_field.as_deref(), Some("a"));
 }

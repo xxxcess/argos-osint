@@ -565,7 +565,14 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let dates: Vec<_> = choices(
         profile,
         |column| column.dated_comparison(rows),
-        |column| column.column.temporal,
+        // Favor the date field with more observations on the weaker side
+        // of the comparison when multiple timestamps are available.
+        |column| {
+            (
+                column.recent_weeks.values().min().copied().unwrap_or(0),
+                column.column.temporal,
+            )
+        },
         |column| column.named(&["date", "time", "timestamp"]),
     )
     .into_iter()

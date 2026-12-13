@@ -29,7 +29,11 @@ impl Field {
         let stats = &field.column;
         let present = profile.rows_profiled.checked_sub(stats.missing)?;
         let integer = field.integer_values == present;
-        if !covers(present, profile.rows_profiled)
+        // Process metadata can partition records exactly like an entity. A
+        // known batch or release is context, not independent identity evidence.
+        // Keep these fields available for a directed review.
+        if field.named(&["batch", "lot", "version", "release"])
+            || !covers(present, profile.rows_profiled)
             || stats.temporal != 0
             || (stats.numeric != 0 && !integer)
             || !field.comparable_block()
@@ -157,10 +161,21 @@ fn evidence(a: &Field, b: &Field) -> Option<Evidence> {
     })
 }
 
-/// Structured durations and delimited lists are not atomic identifying values.
+fn version_token(value: &str) -> bool {
+    let Some(body) = value.strip_prefix(['v', 'V']) else {
+        return false;
+    };
+    body.contains('.')
+        && body
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Exclude structured metadata and lists even under anonymous headers.
 pub(super) fn non_attribute(value: &str) -> bool {
     let value = value.trim();
     value.len() > super::analysis::MAX_ATTRIBUTE_BYTES
+        || version_token(value)
         || value.contains(['|', '\n', '\r'])
         || value.strip_prefix("PT").is_some_and(|body| {
             body.ends_with(['H', 'M', 'S'])

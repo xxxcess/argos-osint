@@ -3296,6 +3296,21 @@ mod tests {
             assert_launcher_focus(&app, "bbk-back");
             launcher_key(&mut app, Key::Enter, false, RESUME);
             launcher_key(&mut app, Key::Tab, false, JOBS);
+            let elements = app.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let [_, viewport_top, _, viewport_height] = rect("workstation-body");
+            let [_, jobs_top, _, jobs_height] = rect(JOBS);
+            let focus_clearance = (viewport_top + viewport_height) - (jobs_top + jobs_height);
+            assert!(
+                focus_clearance >= 3.5,
+                "View jobs focus ring is clipped at {size:?}: {focus_clearance}"
+            );
             launcher_key(&mut app, Key::Tab, true, RESUME);
             launcher_key(&mut app, Key::Tab, true, OPEN);
             launcher_key(&mut app, Key::Tab, true, NEXT);

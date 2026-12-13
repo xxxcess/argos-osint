@@ -182,6 +182,8 @@ pub(crate) fn view(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        // Leave room for the focus ring when Tab reveals a control at the viewport edge.
+        .scroll_margin(4.0)
         .scroll_anchor()
         .on_scroll_offset(move |position| offset.set(position.offset[1]))
         .child(

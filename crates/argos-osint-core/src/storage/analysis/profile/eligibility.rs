@@ -27,7 +27,12 @@ pub(super) struct ColumnFacts {
     counts: BTreeMap<u64, u64>,
     pub(super) distinct_overflow: bool,
     pub(super) weeks: BTreeSet<i64>,
+    // Bounded separately from the distinct-week sketch, including on long or unsorted histories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) recent_weeks: BTreeMap<i64, u64>,
     pub(super) integer_values: u64,
+    #[serde(default)]
+    pub(super) value_bytes: u64,
 }
 
 pub(super) struct ObservedCell {
@@ -44,7 +49,9 @@ impl ColumnFacts {
             counts: BTreeMap::new(),
             distinct_overflow: false,
             weeks: BTreeSet::new(),
+            recent_weeks: BTreeMap::new(),
             integer_values: 0,
+            value_bytes: 0,
         }
     }
 
@@ -53,6 +60,7 @@ impl ColumnFacts {
             self.column.missing += 1;
             return None;
         };
+        self.value_bytes = self.value_bytes.saturating_add(value.len() as u64);
         let numeric = analysis::numeric(value).is_some();
         let integer = value.parse::<i64>().is_ok();
         let time = analysis::date_time(value);
@@ -60,9 +68,13 @@ impl ColumnFacts {
         self.integer_values += u64::from(integer);
         if let Some(time) = time {
             self.column.temporal += 1;
+            let week = (time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS);
+            *self.recent_weeks.entry(week).or_default() += 1;
+            if self.recent_weeks.len() > 2 {
+                self.recent_weeks.pop_first();
+            }
             if self.weeks.len() < MAX_TRACKED_VALUES {
-                self.weeks
-                    .insert((time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS));
+                self.weeks.insert(week);
             }
         }
 
@@ -99,6 +111,7 @@ impl ColumnFacts {
 
     pub(super) fn eligible_group(&self, rows: u64) -> bool {
         !self.distinct_overflow
+            && self.column.temporal == 0
             && self.groups() >= 2
             && covers(rows - self.column.missing, rows)
             && self.column.numeric < rows.saturating_sub(self.column.missing)

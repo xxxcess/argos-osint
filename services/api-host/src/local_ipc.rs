@@ -565,7 +565,12 @@ mod embedded {
                 .with_dataset_analysis()
                 .with_resource_settings(Arc::clone(&resource_settings));
             match load_analysis_policy(&layout.root) {
-                Ok(policy) => {
+                Ok(mut policy) => {
+                    if let Err(error) =
+                        policy.install_sampled(include_bytes!("../models/analysis-sampled.json"))
+                    {
+                        tracing::warn!(%error, "Sampled dataset ranking unavailable, using rules");
+                    }
                     tracing::info!(policy = policy.identity(), "Dataset decision model ready");
                     gateway = gateway.with_analysis_policy(Arc::new(policy));
                 }

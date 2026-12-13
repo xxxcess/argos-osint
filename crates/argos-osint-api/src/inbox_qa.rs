@@ -1614,6 +1614,13 @@ async fn snapshot(
         .current_question
         .is_some_and(question::asks_for_prior_reason);
     let explain_job_status = runtime.previous_observation.is_some() || asks_for_prior_reason;
+    let product_topic = if intent == Question::ExplainSelected
+        && source.is_some_and(|source| source.kind == ChatSourceKind::Job)
+    {
+        question::product_topic(runtime.current_question.unwrap_or(&request.question))
+    } else {
+        None
+    };
     let collect_selected_activity = async {
         let Some(source) = source else {
             return Ok(None);
@@ -1621,10 +1628,12 @@ async fn snapshot(
         match source.kind {
             ChatSourceKind::Job | ChatSourceKind::Cycle => {
                 let observed_at = observation_start(boundary).await;
-                let mut activity =
-                    tokio::time::timeout_at(deadline, triage::activity(state, context, source))
-                        .await
-                        .map_err(|_| current_health_unavailable())??;
+                let mut activity = tokio::time::timeout_at(
+                    deadline,
+                    triage::activity(state, context, source, product_topic),
+                )
+                .await
+                .map_err(|_| current_health_unavailable())??;
                 if intent == Question::ExplainSelected || explain_job_status {
                     activity
                         .read_failure_reason(state, context, source, deadline)
@@ -1668,7 +1677,8 @@ async fn snapshot(
         .map_err(|_| current_health_unavailable())?
     };
     let collect_job_log_tail = async {
-        if general {
+        // A publication question requests computed findings, never raw job logs.
+        if general || product_topic.is_some() {
             return None;
         }
         let source = runtime.job_log_source?;

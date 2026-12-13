@@ -45,6 +45,7 @@ mod tests;
 pub mod text_review;
 
 pub(crate) use history::date_time;
+pub(crate) const MAX_ATTRIBUTE_BYTES: usize = relations::MAX_ATTRIBUTE_BYTES;
 pub use stream::FullSource;
 
 /// Hard cap applied to the ordered source window before computation.

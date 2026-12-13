@@ -9,7 +9,8 @@ use fleetworks_contracts::analysis::{
     MAX_ANALYSIS_VALUE_BYTES, MAX_CSV_DATASETS,
 };
 use fleetworks_contracts::bbk::Outcome;
-use sha2::{Digest, Sha256};
+mod digest;
+use digest::hash;
 use surrealdb::types::{RecordId, RecordIdKey, RecordIdKeyRange, SurrealValue};
 
 use super::jobs::{rid, run, take};
@@ -108,15 +109,6 @@ fn scope_error(error: TxError) -> anyhow::Error {
         TxError::Abort(reason) if reason == UNKNOWN_FIELD => ScopeError::UnknownField.into(),
         _ => error.into(),
     }
-}
-
-fn hash(parts: &[&str]) -> String {
-    let mut digest = Sha256::new();
-    for part in parts {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part.as_bytes());
-    }
-    format!("{:x}", digest.finalize())
 }
 
 fn field_names(fields: &[&str]) -> Vec<String> {

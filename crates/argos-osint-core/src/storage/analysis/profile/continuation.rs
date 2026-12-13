@@ -1,0 +1,389 @@
+//! Deterministic follow-ups over the last authorized, published exploration.
+
+use fleetworks_contracts::analysis::AnalysisExploration;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
+use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::GraphEdgeKind;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::Verification;
+
+use anyhow::Result;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::ProductBuildConfig;
+use fleetworks_contracts::analysis::RunMode;
+
+use super::eligibility::ColumnFacts;
+use super::recommendation;
+use super::Checkpoint;
+use crate::analysis::deep_sets::DeepSetsPolicy;
+
+const MAX_EXPLORATION_LENSES: usize = 3;
+
+pub(super) fn select_exploration(
+    profile: Checkpoint,
+    scope: &AnalysisScope,
+    source_title: String,
+    policy: Option<&DeepSetsPolicy>,
+    previous: Option<&AnalysisExploration>,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    if let Some(prior) = previous {
+        if profile.job_id != prior.context.profile_job_id
+            || profile.scope.dataset != prior.run.scope.dataset
+            || profile.scope.revision != prior.run.scope.revision
+            || !prior.can_advance()
+        {
+            return Ok(None);
+        }
+    }
+    let eligible = |lens| {
+        previous.is_none_or(|prior| {
+            lens != prior.run.lens && prior.context.eligible_lenses.contains(&lens)
+        })
+    };
+    let mut rules = rule_exploration(&profile, scope, &eligible)?;
+    let follow_up = previous.and_then(|prior| prefer(prior, &rules));
+    // A finding can reorder already validated plans, never admit a new one.
+    let ranked = if let Some((index, _)) = follow_up {
+        Some((
+            rules.remove(index),
+            Vec::new(),
+            "findings-based-v1".to_owned(),
+        ))
+    } else if let Some(policy) = policy {
+        recommendation::model_ranked(&profile, policy, eligible)?.map(|(plan, lenses)| {
+            (
+                plan,
+                lenses,
+                policy.profile_identity(profile.rows_profiled).to_owned(),
+            )
+        })
+    } else {
+        None
+    };
+    let mut rules = rules.into_iter();
+    let (selected, ranked_lenses, identity) = if let Some((plan, lenses, identity)) = ranked {
+        (plan, lenses, Some(identity))
+    } else if let Some(plan) = rules.next() {
+        (plan, Vec::new(), None)
+    } else {
+        return Ok(None);
+    };
+    let mut eligible_lenses = vec![selected.config.lens];
+    for lens in ranked_lenses
+        .into_iter()
+        .chain(rules.map(|plan| plan.config.lens))
+    {
+        if !eligible_lenses.contains(&lens) {
+            eligible_lenses.push(lens);
+        }
+    }
+    eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
+    let mut exploration = ExplorationContext::new(
+        source_title,
+        profile.job_id,
+        profile.columns.iter().map(ColumnFacts::view).collect(),
+        profile.rows_profiled,
+        eligible_lenses,
+        follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned()),
+    );
+    exploration.previous_job_id = previous.map(|prior| prior.run.job_id.clone());
+    if let Some(identity) = identity {
+        exploration.policy_version = identity;
+    }
+    Ok(Some((selected, exploration)))
+}
+
+fn rule_exploration(
+    profile: &Checkpoint,
+    scope: &AnalysisScope,
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<Vec<ProductBuildPlan>> {
+    let mut plans = Vec::new();
+    if let Some(recommended) = recommendation::suggest(profile)? {
+        if eligible(recommended.config.lens) {
+            plans.push(recommended);
+        }
+    }
+    for config in recommendation::combined_configs(profile).filter(|config| eligible(config.lens)) {
+        if plans.iter().any(|plan| plan.config.lens == config.lens) {
+            continue;
+        }
+        if let Ok(plan) = recommendation::plan(profile, config)? {
+            plans.push(plan);
+        }
+    }
+    for lens in [Lens::Sentinel, Lens::Spectrum] {
+        if !eligible(lens) || plans.iter().any(|plan| plan.config.lens == lens) {
+            continue;
+        }
+        let config = ProductBuildConfig::new(
+            scope.clone(),
+            lens,
+            RunMode::Continue,
+            profile.job_id.clone(),
+        );
+        if let Ok(plan) = recommendation::plan(profile, config)? {
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+/// Return only a validated candidate index and a fixed explanation. Source
+/// labels, free text, estimates and unverified results never become instructions.
+fn prefer(
+    previous: &AnalysisExploration,
+    plans: &[ProductBuildPlan],
+) -> Option<(usize, &'static str)> {
+    let run = &previous.run;
+    if !run.findings.iter().any(|finding| {
+        finding.stage == Stage::Verify && finding.verification == Verification::Verified
+    }) {
+        return None;
+    }
+    let next = |lens, reason| {
+        plans
+            .iter()
+            .position(|plan| {
+                let scope = &plan.config.scope;
+                plan.config.lens == lens
+                    && (!matches!(lens, Lens::ChangeInvestigation | Lens::Pulse)
+                        || scope.target_field == run.scope.target_field
+                            && scope.order_field == run.scope.order_field
+                            && scope.group_field == run.scope.group_field)
+            })
+            .map(|index| (index, reason))
+    };
+    for finding in &run.findings {
+        if finding.lens.is_some_and(|lens| lens != run.lens)
+            || finding.denominator.unwrap_or_default() == 0
+        {
+            continue;
+        }
+        if finding.stage == Stage::Analyze
+            && run.lens == Lens::EntityLinkReview
+            && finding.verification == Verification::Inferred
+            && matches!(&finding.data, Some(FindingData::Graph { edges, .. })
+                if edges.iter().any(|edge| edge.kind == GraphEdgeKind::Candidate))
+        {
+            return next(Lens::Sentinel,
+                "Candidate links remain unresolved. Check field quality before deciding whether the records match.");
+        }
+        if finding.verification != Verification::Observed {
+            continue;
+        }
+        let Some(chart) = &finding.chart else {
+            continue;
+        };
+        if finding.stage == Stage::Vet
+            && chart.kind == ChartKind::Bars
+            && chart.unit == "Missing (%)"
+            && chart.marks.iter().any(|mark| {
+                matches!((mark.count, mark.denominator),
+                (Some(count), Some(total)) if count > 0 && count <= total)
+            })
+        {
+            if let Some(choice) = next(Lens::Sentinel,
+                "The previous check found missing values. Review data quality before interpreting differences.")
+            {
+                return Some(choice);
+            }
+        }
+        if finding.stage != Stage::Analyze || run.scope.target_field.is_none() {
+            continue;
+        }
+        match (run.lens, chart.kind) {
+            (Lens::Pulse, ChartKind::Line) => match weekly_change(&chart.marks) {
+                Some(true) => return next(Lens::ChangeInvestigation,
+                    "Weekly means changed within a series. Compare within-group changes with shifts in group shares."),
+                Some(false) => return next(Lens::Sentinel,
+                    "The displayed adjacent weekly means match within each comparable series. Check the underlying data quality."),
+                None => {}
+            },
+            (Lens::ChangeInvestigation, ChartKind::Paired) if chart.marks.iter().any(|mark| {
+                mark.comparison.as_ref().is_some_and(|before| before != &mark.value)
+            }) => return next(Lens::Pulse,
+                "The previous comparison found a change in means. Inspect the same measure over time."),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Points are interleaved by group. Neither different groups nor a gap in
+/// the weekly sequence establishes a week-to-week change.
+fn weekly_change(marks: &[ChartMark]) -> Option<bool> {
+    let mut comparable = None;
+    for earlier in marks {
+        let Some(later_position) = earlier.position.and_then(|value| value.checked_add(1)) else {
+            continue;
+        };
+        for later in marks {
+            if later.position == Some(later_position) && earlier.section == later.section {
+                if earlier.value != later.value {
+                    return Some(true);
+                }
+                comparable = Some(false);
+            }
+        }
+    }
+    comparable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis;
+    use fleetworks_contracts::analysis::AnalysisRow;
+    use fleetworks_contracts::analysis::AnalysisRun;
+    use fleetworks_contracts::analysis::AnalysisScope;
+    use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::DatasetRef;
+    use fleetworks_contracts::analysis::ExplorationContext;
+    use fleetworks_contracts::analysis::PublishedProduct;
+    use fleetworks_contracts::analysis::RunMode;
+    use fleetworks_contracts::analysis::RunStatus;
+    use fleetworks_contracts::analysis::StageStatus;
+
+    // Swapping regional values in week two keeps all column marginals identical.
+    fn published_pulse(swap: bool, blank: bool) -> (Checkpoint, AnalysisExploration) {
+        let key = DatasetKey::Csv {
+            id: "series".to_owned(),
+        };
+        let scope = AnalysisScope::new(key.clone(), "revision".to_owned());
+        let dataset = DatasetRef::new(
+            key,
+            "Deliveries".to_owned(),
+            scope.revision.clone(),
+            vec!["date".to_owned(), "region".to_owned(), "minutes".to_owned()],
+        );
+        let mut profile = Checkpoint::new(scope.clone(), &dataset, "profile".to_owned());
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let week = i / 10;
+            let region = i % 2;
+            let level = if swap && week == 1 {
+                1 - region
+            } else {
+                region
+            };
+            let row = AnalysisRow::new(
+                i.to_string(),
+                vec![
+                    Some(["2026-08-17", "2026-08-24"][week].to_owned()),
+                    Some(["North", "South"][region].to_owned()),
+                    (!(blank && i == 0)).then(|| ["50", "100"][level].to_owned()),
+                ],
+            );
+            profile.joint_sample.observe(&mut profile.columns, &row);
+            rows.push(row);
+        }
+        profile.rows_profiled = rows.len() as u64;
+        profile.total_rows = Some(profile.rows_profiled);
+        let plan = recommendation::suggest(&profile).unwrap().unwrap();
+        assert_eq!(plan.config.lens, Lens::Pulse);
+        let context = ExplorationContext::new(
+            dataset.title.clone(),
+            profile.job_id.clone(),
+            Vec::new(),
+            profile.rows_profiled,
+            vec![Lens::Pulse, Lens::ChangeInvestigation, Lens::Sentinel],
+            plan.reason,
+        );
+        let mut run = AnalysisRun::new(
+            "prior".to_owned(),
+            plan.config.scope,
+            Lens::Pulse,
+            RunMode::Continue,
+        );
+        for stage in Stage::ALL {
+            let output = analysis::run_stage(
+                stage,
+                run.lens,
+                &run.scope,
+                &dataset,
+                &rows,
+                profile.total_rows,
+                &run.findings,
+            );
+            assert_eq!(output.receipt.status, StageStatus::Complete, "{stage:?}");
+            run.receipts.push(output.receipt);
+            run.findings.extend(output.findings);
+        }
+        run.status = RunStatus::Completed;
+        let mut prior = AnalysisExploration::new(run, context);
+        prior.publication = Some(PublishedProduct::new(
+            prior.run.lens,
+            prior.run.job_id.clone(),
+        ));
+        (profile, prior)
+    }
+
+    fn select(
+        profile: Checkpoint,
+        prior: &AnalysisExploration,
+    ) -> Option<(ProductBuildPlan, ExplorationContext)> {
+        let scope = profile.scope.clone();
+        select_exploration(profile, &scope, "Deliveries".to_owned(), None, Some(prior)).unwrap()
+    }
+
+    #[test]
+    fn published_weekly_evidence_reorders_the_same_unused_plans() {
+        for (swap, blank, lens, explanation) in [
+            (
+                true,
+                false,
+                Lens::ChangeInvestigation,
+                "Weekly means changed",
+            ),
+            (false, false, Lens::Sentinel, "weekly means match"),
+            (true, true, Lens::Sentinel, "missing values"),
+        ] {
+            let (profile, prior) = published_pulse(swap, blank);
+            let (plan, context) = select(profile, &prior).unwrap();
+            assert_eq!(plan.config.lens, lens);
+            assert_eq!(context.policy_version, "findings-based-v1");
+            assert!(context.selection_reason.contains(explanation));
+            assert!(!context.selection_reason.contains("North"));
+            assert_eq!(context.previous_job_id.as_deref(), Some("prior"));
+            assert_eq!(context.eligible_lenses.len(), 2);
+            assert_eq!(context.eligible_lenses.first(), Some(&lens));
+            assert!(!context.eligible_lenses.contains(&Lens::Pulse));
+        }
+    }
+
+    #[test]
+    fn stale_or_unpublished_results_cannot_drive_another_run() {
+        let (profile, mut prior) = published_pulse(true, false);
+        prior.run.scope.revision = "different".to_owned();
+        assert!(select(profile, &prior).is_none());
+        let (profile, mut prior) = published_pulse(true, false);
+        prior.publication = None;
+        assert!(select(profile, &prior).is_none());
+    }
+
+    #[test]
+    fn missing_verification_or_unavailable_lens_preserves_profile_fallback() {
+        let (profile, mut prior) = published_pulse(false, false);
+        prior
+            .run
+            .findings
+            .retain(|finding| finding.stage != Stage::Verify);
+        let (plan, context) = select(profile, &prior).unwrap();
+        assert_eq!(plan.config.lens, Lens::ChangeInvestigation);
+        assert_eq!(context.policy_version, "rule-based-v1");
+
+        let (profile, mut prior) = published_pulse(true, false);
+        prior
+            .context
+            .eligible_lenses
+            .retain(|lens| *lens != Lens::ChangeInvestigation);
+        let (_, context) = select(profile, &prior).unwrap();
+        assert_eq!(context.eligible_lenses, [Lens::Sentinel]);
+        assert_eq!(context.policy_version, "rule-based-v1");
+    }
+}

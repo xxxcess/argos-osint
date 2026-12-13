@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildConfig;
 use fleetworks_contracts::analysis::ProductBuildCoverage;
 use fleetworks_contracts::analysis::ProductBuildFact;
 use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use serde::Deserialize;
 use serde::Serialize;
@@ -23,12 +25,16 @@ use super::Checkpoint;
 use super::POLICY_VERSION;
 use crate::analysis;
 use crate::analysis::deep_sets;
+use crate::analysis::deep_sets::sampled_policy::Observation;
+use crate::analysis::deep_sets::sampled_policy::SAMPLE_ROWS;
 use crate::analysis::deep_sets::CandidateSet;
 use crate::analysis::deep_sets::DeepSetsPolicy;
 
-const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v1";
+#[path = "value_pairs.rs"]
+mod value_pairs;
+
+const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v2";
 const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
-const SAMPLE_ROWS: usize = 256;
 const ROLE_CANDIDATES: usize = 6;
 const MIN_TREND_ROWS: u64 = 5;
 const MIN_LABELED_ROWS: u64 = 40;
@@ -47,6 +53,8 @@ struct RowRoles {
     numeric: u64,
     temporal: u64,
     integer: u64,
+    #[serde(default)]
+    non_attribute: u64,
     fingerprints: Vec<u32>,
 }
 
@@ -85,6 +93,9 @@ impl JointSample {
             };
             let bit = 1 << index;
             sample.present |= bit;
+            if value.as_deref().is_some_and(value_pairs::non_attribute) {
+                sample.non_attribute |= bit;
+            }
             if cell.numeric {
                 sample.numeric |= bit;
             }
@@ -216,10 +227,10 @@ fn order_kind(column: &ColumnFacts, rows: u64) -> Option<ValueKind> {
     }
 }
 
-fn choices(
+fn choices<S: Ord>(
     profile: &Checkpoint,
     qualifies: impl Fn(&ColumnFacts) -> bool,
-    support: impl Fn(&ColumnFacts) -> u64,
+    support: impl Fn(&ColumnFacts) -> S,
     hint: impl Fn(&ColumnFacts) -> bool,
 ) -> Vec<usize> {
     let mut choices: Vec<_> = profile
@@ -279,6 +290,10 @@ fn choose_roles(
                     group.is_some_and(|index| profile.columns[index].column.distinct_at_least <= 6);
                 let score = (
                     target.is_some(),
+                    target.map(|(index, _)| {
+                        let (varied, recurring, _) = measure_support(&profile.columns[index]);
+                        (varied, recurring)
+                    }),
                     joint.eligible * 20 / joint.evaluated,
                     displayable_group,
                     group.is_none(),
@@ -336,8 +351,8 @@ pub(super) fn suggest(profile: &Checkpoint) -> Result<Option<ProductBuildPlan>> 
     let mut targets: Vec<_> = choices(
         profile,
         |column| measure(column, rows),
-        |column| column.column.numeric,
-        |column| measure_hint(column),
+        measure_support,
+        measure_hint,
     )
     .into_iter()
     .map(|index| Some((index, ValueKind::Numeric)))
@@ -385,7 +400,7 @@ pub(super) fn suggest(profile: &Checkpoint) -> Result<Option<ProductBuildPlan>> 
                         return false;
                     }
                     let candidate = &profile.columns[other];
-                    candidate.column.numeric == selected.column.numeric
+                    measure_support(candidate) == measure_support(selected)
                         && measure_hint(candidate) == measure_hint(selected)
                         && distinct(Roles {
                             target: Some((other, ValueKind::Numeric)),
@@ -411,6 +426,18 @@ pub(super) fn suggest(profile: &Checkpoint) -> Result<Option<ProductBuildPlan>> 
     Ok(recommended)
 }
 
+// Prefer varying measures over binary flags and unique integer counters.
+// This orders proposals only. An operator may still explicitly select a field.
+fn measure_support(column: &ColumnFacts) -> (bool, bool, u64) {
+    let observed = &column.column;
+    let integral = column.integer_values == observed.numeric;
+    (
+        observed.distinct_at_least > 2,
+        !integral || column.groups() > 0,
+        observed.numeric,
+    )
+}
+
 fn measure_hint(column: &ColumnFacts) -> bool {
     column.named(&[
         "amount", "count", "duration", "seconds", "minutes", "hours", "total", "value", "cost",
@@ -418,7 +445,60 @@ fn measure_hint(column: &ColumnFacts) -> bool {
     ])
 }
 
-/// Rank only actual validated plans from a complete CSV profile sample.
+/// Training and inference use the same profiled fields and bottom-k sample.
+pub(super) fn sampled_observation(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+) -> Option<Observation> {
+    let rows = profile.rows_profiled;
+    if rows <= SAMPLE_ROWS as u64
+        || profile.total_rows != Some(rows)
+        || profile.joint_sample.0.len() != SAMPLE_ROWS
+        || plan.coverage.evaluated_rows != SAMPLE_ROWS as u64
+    {
+        return None;
+    }
+    let fields = candidate_features(profile, &plan.config);
+    let overflow = profile
+        .columns
+        .iter()
+        .filter(|column| {
+            column.distinct_overflow && plan.config.scope.fields.contains(&column.column.name)
+        })
+        .count();
+    let strongest = fields
+        .pairs
+        .iter()
+        .map(|pair| pair[2])
+        .fold(0.0_f32, f32::max);
+    let period_support = if let Some(order) = &plan.config.scope.order_field {
+        let dates = profile
+            .columns
+            .iter()
+            .find(|column| &column.column.name == order)?;
+        let mut weeks = dates.recent_weeks.iter().rev();
+        let ((last, n), (previous, m)) = weeks.next().zip(weeks.next())?;
+        if last.checked_sub(*previous) != Some(1) {
+            return None;
+        }
+        // Scale within the compared period so long histories do not drown out recent weeks.
+        (*n.min(m)) as f32 / (*n + *m) as f32
+    } else {
+        0.0
+    };
+    Some(Observation {
+        context: [
+            SAMPLE_ROWS as f32 / rows as f32,
+            plan.coverage.eligible_rows as f32 / SAMPLE_ROWS as f32,
+            overflow as f32 / fields.columns.len().max(1) as f32,
+            strongest,
+            period_support,
+        ],
+        fields,
+    })
+}
+
+/// Rank only validated plans. The full and sampled paths have separate weights.
 pub(super) fn model_ranked(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
@@ -426,7 +506,7 @@ pub(super) fn model_ranked(
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
     if !matches!(profile.scope.dataset, DatasetKey::Csv { .. })
         || profile.rows_profiled == 0
-        || profile.rows_profiled != profile.joint_sample.0.len() as u64
+        || profile.joint_sample.0.len() as u64 != profile.rows_profiled.min(SAMPLE_ROWS as u64)
     {
         return Ok(None);
     }
@@ -435,6 +515,28 @@ pub(super) fn model_ranked(
         if let Ok(plan) = plan(profile, config)? {
             plans.push(plan);
         }
+    }
+    if profile.rows_profiled > SAMPLE_ROWS as u64 {
+        let Some(model) = policy.sampled() else {
+            return Ok(None);
+        };
+        let mut scored: Vec<_> = plans
+            .into_iter()
+            .filter_map(|plan| {
+                let observation = sampled_observation(profile, &plan)?;
+                let score = model.rank(&observation)?;
+                Some((score, plan))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let lenses = scored.iter().map(|(_, plan)| plan.config.lens).collect();
+        return Ok(scored.into_iter().next().map(|(_, mut plan)| {
+            plan.reason = format!(
+                "Ranked from a stable {SAMPLE_ROWS}-row sample of {} profiled records. {}",
+                profile.rows_profiled, plan.reason
+            );
+            (plan, lenses)
+        }));
     }
     let candidates: Vec<_> = plans
         .iter()
@@ -463,7 +565,14 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let dates: Vec<_> = choices(
         profile,
         |column| column.dated_comparison(rows),
-        |column| column.column.temporal,
+        // Favor the date field with more observations on the weaker side
+        // of the comparison when multiple timestamps are available.
+        |column| {
+            (
+                column.recent_weeks.values().min().copied().unwrap_or(0),
+                column.column.temporal,
+            )
+        },
         |column| column.named(&["date", "time", "timestamp"]),
     )
     .into_iter()
@@ -472,7 +581,12 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let groups: Vec<_> = choices(
         profile,
         |column| column.eligible_group(rows) && !column.identifier_or_label(),
-        |column| column.column.distinct_at_least,
+        |column| {
+            (
+                column.column.distinct_at_least <= 6,
+                column.column.distinct_at_least,
+            )
+        },
         |column| column.named(&["region", "carrier", "site", "group", "category"]),
     )
     .into_iter()
@@ -481,7 +595,7 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let measures: Vec<_> = choices(
         profile,
         |column| measure(column, rows),
-        |column| column.column.numeric,
+        measure_support,
         measure_hint,
     )
     .into_iter()
@@ -513,30 +627,54 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     ))
 }
 
-fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
-    let mut scope = profile.scope.clone();
-    scope.fields = choices(
-        profile,
-        |column| {
-            column.column.temporal == 0
-                && column.column.numeric == 0
-                && column.column.distinct_at_least >= 2
-                && column.comparable_block()
-                && column.named(&[
-                    "entity", "vendor", "supplier", "code", "id", "name", "company", "address",
-                    "domain",
-                ])
-        },
-        |column| column.groups() as u64,
-        |column| column.named(&["address", "domain", "supplier"]),
-    )
-    .into_iter()
-    .take(3)
-    .map(|index| role_name(profile, index))
-    .collect();
-    if scope.fields.len() < 2 {
-        return None;
+/// Keep manually selectable products when automatic evidence is insufficient.
+/// Completed CSVs expose the same correlated field pair as the planner.
+pub(super) fn profile_products(profile: &Checkpoint, complete: bool) -> Vec<DatasetProduct> {
+    let mut result = super::eligibility::products(
+        &profile.scope.dataset,
+        &profile.columns,
+        profile.rows_profiled,
+        profile.stored_value_bytes,
+        complete,
+    );
+    if !complete || !matches!(profile.scope.dataset, DatasetKey::Csv { .. }) {
+        return result;
     }
+    if let Some(config) = change_config(profile) {
+        if let Some(product) = result
+            .iter_mut()
+            .find(|p| p.lens == Lens::ChangeInvestigation)
+        {
+            let scope = config.scope;
+            product.order_field = scope.order_field;
+            product.group_field = scope.group_field;
+            product.measure_field = scope.target_field;
+            product.fields = scope.fields;
+            product.status = ProductStatus::Available;
+            product.reason = "Dated weeks, recurring groups and a varying measure overlap in the profile. Verify the comparison on build.".to_owned();
+        }
+    }
+    if let Some(config) = link_config(profile) {
+        if let Some(product) = result.iter_mut().find(|p| p.lens == Lens::EntityLinkReview) {
+            product.fields = config.scope.fields;
+            product.status = ProductStatus::Available;
+            product.reason =
+                "Repeated value pairs in the profile support a match review.".to_owned();
+            if profile.rows_profiled > analysis::MAX_ANALYSIS_ROWS as u64
+                || profile.stored_value_bytes > analysis::MAX_ANALYSIS_BYTES as u64
+            {
+                product.reason.push_str(" Bounded source preview.");
+            }
+        }
+    }
+    result
+}
+
+pub(super) fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
+    let mut scope = profile.scope.clone();
+    scope.fields = value_pairs::strongest(profile)?
+        .map(|index| role_name(profile, index))
+        .into();
     Some(ProductBuildConfig::new(
         scope,
         Lens::EntityLinkReview,
@@ -861,7 +999,7 @@ pub(super) fn plan(
         Ok(roles) => roles,
         Err(reason) => return Ok(Err(reason)),
     };
-    let joint = profile.joint_sample.coverage(roles);
+    let mut joint = profile.joint_sample.coverage(roles);
     let adequate_joint_coverage = if config.lens.requires_target() {
         let minimum = if joint.evaluated == profile.rows_profiled {
             MIN_LABELED_ROWS
@@ -879,6 +1017,27 @@ pub(super) fn plan(
         || profile.stored_value_bytes > analysis::MAX_ANALYSIS_BYTES as u64;
     if let Err(reason) = validate_features(profile, &config, roles, bounded) {
         return Ok(Err(reason));
+    }
+    // Manual link review may use just one shared attribute. Report actual
+    // pair coverage without imposing the automatic admission rule on edits.
+    let link_pair = config.lens == Lens::EntityLinkReview && config.scope.fields.len() == 2;
+    if link_pair {
+        let indices: Vec<_> = profile
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| config.scope.fields.contains(&c.column.name).then_some(i))
+            .collect();
+        joint.eligible = profile
+            .joint_sample
+            .0
+            .values()
+            .filter(|row| {
+                indices.iter().all(|&i| {
+                    row.supports(i, ValueKind::Present) && row.non_attribute & (1 << i) == 0
+                })
+            })
+            .count() as u64;
     }
     let covers_source = supports_full_source(config.lens) || !bounded;
     let mut coverage = ProductBuildCoverage::new(
@@ -913,6 +1072,10 @@ pub(super) fn plan(
         result.facts.push(fact);
     }
     result.reason = match (roles.order, roles.group, roles.target) {
+        (None, None, None) if link_pair => format!(
+            "{} of {} evaluated records have usable values in both selected fields. Review repeated pairs before inferring identity.",
+            joint.eligible, joint.evaluated
+        ),
         (None, None, None) if result.config.lens == Lens::Sentinel => {
             let count = profile
                 .columns
@@ -960,7 +1123,7 @@ pub(super) fn plan(
         }
     };
     if joint.evaluated < profile.rows_profiled
-        && (roles.group.is_some() || roles.order.is_some() || roles.target.is_some())
+        && (link_pair || roles.group.is_some() || roles.order.is_some() || roles.target.is_some())
     {
         result.limitations.push(
             "Joint role coverage comes from a bounded, deterministic profile sample.".to_owned(),
@@ -1008,8 +1171,8 @@ pub(super) fn plan(
         result.config.mode,
         RECIPE_VERSION,
     ))?;
-    result.config_hash = super::super::hash(&[&canonical]);
-    result.plan_id = super::super::hash(&[
+    result.config_hash = super::hash(&[&canonical]);
+    result.plan_id = super::hash(&[
         &result.config_hash,
         &profile.job_id,
         POLICY_VERSION,

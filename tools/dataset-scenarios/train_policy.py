@@ -89,12 +89,35 @@ def write(path, payload):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def training_targets(cases):
+    """Avoid rewarding a lucky column choice between equivalent measures.
+
+    Retain the original grading labels in every partition. Only fitting uses
+    the conservative target. Calibration and evaluation still give full
+    credit for selecting the intended measure.
+    """
+    targets = []
+    ambiguous = 0
+    for case in cases:
+        examples = []
+        for item in case['examples']:
+            observation = item['input']
+            if (item['useful'] and observation['fields']['lens'] == 'change_investigation'
+                    and observation['evidence'][7] == 1):
+                item = dict(item, useful=False)
+                ambiguous += 1
+            examples.append(item)
+        targets.append(dict(examples=examples))
+    return targets, ambiguous
+
+
 def train(path, out, trainer):
     data, digest = read(path)
     out.mkdir(parents=True, exist_ok=False)
+    targets, ambiguous = training_targets(data['train'])
     counts = Counter((item['input']['fields']['lens'], item['useful'])
-                     for row in data['train'] for item in row['examples'])
-    params = fit(data['train'], batch_size=2048)
+                     for row in targets for item in row['examples'])
+    params = fit(targets, batch_size=2048)
     cal = batch(data['calibration'])
     logits = forward(params, cal)
     threshold = []
@@ -111,6 +134,7 @@ def train(path, out, trainer):
     checks = gates(result, probes, threshold)
     report = dict(generator=VERSION, partitions=PARTITIONS, fixtures_sha256=digest,
                   research_sha256=checkpoint, threshold=threshold, test=result,
+                  ambiguous_training_positives=ambiguous,
                   training_cases_with_proposals=sum(bool(c['examples']) for c in data['train']),
                   training_examples={f'{lens}_{ok}': n for (lens, ok), n in sorted(counts.items())},
                   checks=checks, qualified=False)

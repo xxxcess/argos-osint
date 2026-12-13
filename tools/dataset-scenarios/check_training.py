@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from encode_policy import matches, sampled
-from train_policy import evaluate, gates, read, validate
+from train_policy import evaluate, gates, read, training_targets, validate
 
 
 class TrainingTests(unittest.TestCase):
@@ -35,6 +35,14 @@ class TrainingTests(unittest.TestCase):
         self.assertTrue(matches(ex, roles, facts))
         self.assertFalse(matches(ex, roles, dict(facts, week_distance=2)))
         self.assertFalse(matches(ex, roles, dict(facts, periods=[dict(n=20), dict(n=1)])))
+
+    def test_training_ambiguity_preserves_grading_labels(self):
+        example = dict(input=dict(fields=dict(lens='change_investigation'),
+                                  evidence=[0] * 7 + [1]), useful=True)
+        targets, count = training_targets([dict(examples=[example])])
+        self.assertTrue(example['useful'])
+        self.assertEqual(count, 1)
+        self.assertFalse(targets[0]['examples'][0]['useful'])
 
     def test_one_decision_and_conservative_promotion(self):
         examples = [dict(input=dict(fields=dict(lens=lens)), useful=ok)

@@ -5,6 +5,21 @@ each run. A successful run can report a rejected model. Check `qualified` in
 `qualification.json`. Only a qualified run produces `candidate.json`. Neither
 a workflow run nor merging code installs weights on a workstation.
 
+## Reviewed candidate
+
+The [v2 checkpoint](checkpoints/sampled-v2/candidate.json) is available for
+operator testing in this repository. Use its [qualification report](checkpoints/sampled-v2/qualification.json)
+for the expected digest. The packaged default remains v1. This v2 run selected
+90 change investigations and 957 link reviews, with 8,953 abstentions and no
+unsupported choices across 10,000 synthetic test cases. Only 1,055 had a
+supported proposal. This is a rerun of a fixed benchmark after iteration on
+the training and calibration partitions. It does not measure novel tasks.
+
+Both policies deferred on all seven eligible tables in the [real comparison](checkpoints/sampled-v2/real.json).
+On a separate 48,000-row delivery regression, the v2 policy deferred where
+v1 selected a verified change. Keep the existing default until coverage
+on independent tasks and regression fixtures is demonstrated.
+
 ## Train and verify offline
 
 Use the repository toolchain, Python 3.12 and NumPy 2.3.5. From the repository
@@ -36,6 +51,10 @@ OPENBLAS_NUM_THREADS=1 python3 -B tools/dataset-scenarios/train_policy.py \
   split identifiers are excluded from model features.
 - The scorer uses 400 deterministic Adam updates with 2,048 examples per step.
   Each batch balances the two lenses and positive and negative examples.
+  During fitting only, a measure with the same repeated value partition as
+  another numeric column receives a negative target. This discourages guessing
+  between equivalent measurements. Calibration and scoring retain the original
+  answer key and continue to count these cases in coverage.
   The 10,000 calibration cases set a cutoff per lens above its highest negative
   example with a 0.5 logit margin and a minimum cutoff of 1. The cutoff array
   stores change first, then link review. Weights and cutoffs

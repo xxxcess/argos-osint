@@ -124,10 +124,13 @@ mod tests {
             let record = serde_json::json!({"schema":1, "active":id, "previous":"bundled"});
             write(&pointer, record.to_string().as_bytes());
         };
-        let candidate = [BUNDLED, b"\n"].concat();
-        let id = format!("{:x}", Sha256::digest(&candidate));
+        let candidate = include_bytes!(
+            "../../../tools/dataset-scenarios/checkpoints/sampled-v2/candidate.json"
+        )
+        .as_slice();
+        let id = format!("{:x}", Sha256::digest(candidate));
         let file = dir.join(format!("{id}.json"));
-        write(&file, &candidate);
+        write(&file, candidate);
         select(&id);
         assert_ne!(id, bundled);
         assert_eq!(activate(&mut policy, root).unwrap(), id);

@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Fleetworks](fleetworks.md) · [Storage](storage.md)
 
-BBK is the first Fleetworks **app**. It runs inside the Embedded companion on the companion's existing repository, namespace and database. The native client reaches it over private IPC. There are no distributed components: Distributed gateways have no Apps routes and answer 404.
+BBK is a playable [Fleetworks](../concepts/product-identity.md) application and a controlled environment for policy research. Its Laboratory and trainer evidence apply to the measured game task. [Product readiness](../concepts/product-readiness.md) It runs inside the Embedded companion on the companion's existing repository, namespace and database. The native client reaches it over private IPC. There are no distributed components: Distributed gateways have no Apps routes and answer 404.
 
 [![BBK app flow](../../diagrams/bbk-flow.svg)](../../diagrams/bbk-flow.html)
 

@@ -1,6 +1,12 @@
 # Architecture
 
-[Code route](index.md) · [Wiki](../../index.md)
+[Code route](index.md) · [Wiki](../../index.md) · [Product identity](../concepts/product-identity.md)
+
+## Local intelligence
+
+The [native app](../../../apps/fleetworks-desktop) displays the source, findings and real job state. The Embedded companion owns dataset scope, analysis policy, execution, verification and publication. Its optional Assistant explains permitted evidence. BBK uses its own Embedded engine, registered player views and saved rulesets. [Dataset Intelligence](dataset-analysis.md) · [Assistant chat contract](assistant-chat-contract.md) · [BBK](bbk.md)
+
+For a supporting revision, the Embedded companion owns Vigil activation, authorized file and network observations, deterministic review rules, and bounded history. The native client uses registered private IPC for its view and explicitly authorized actions. [Vigil scope and availability](../concepts/product-identity.md#vigil)
 
 ## Fleetworks service boundaries
 

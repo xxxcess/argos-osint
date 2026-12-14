@@ -41,7 +41,7 @@ Open a file under `docs/diagrams/` in a browser for the HTML page. Matching `.sv
 | Planned Jobs persistence and embedded delivery | Data flow | [jobs-persistence.html](diagrams/jobs-persistence.html) | [jobs-persistence.svg](diagrams/jobs-persistence.svg) |
 | Network storage selections | Architecture | [persistence.html](diagrams/persistence.html) | [persistence.svg](diagrams/persistence.svg) |
 | Durable jobs and terminal operations | State machine | [jobs-lifecycle.html](diagrams/jobs-lifecycle.html) | [jobs-lifecycle.svg](diagrams/jobs-lifecycle.svg) |
-| Fleetworks documentation routes | Hierarchy | [wiki-navigation.html](diagrams/wiki-navigation.html) | [wiki-navigation.svg](diagrams/wiki-navigation.svg) |
+| Fleetworks documentation routes for data, OSINT, and security | Hierarchy | [wiki-navigation.html](diagrams/wiki-navigation.html) | [wiki-navigation.svg](diagrams/wiki-navigation.svg) |
 | Development iteration loops | Process | [dev-loops.html](diagrams/dev-loops.html) | [dev-loops.svg](diagrams/dev-loops.svg) |
 | Build tools, artifacts and persistent-data boundaries | Artifact map | [build-artifacts.html](diagrams/build-artifacts.html) | [build-artifacts.svg](diagrams/build-artifacts.svg) |
 | Native app development loop | Process | [dev-loop-native.html](diagrams/dev-loop-native.html) | [dev-loop-native.svg](diagrams/dev-loop-native.svg) |

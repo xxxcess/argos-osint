@@ -4,6 +4,8 @@
 
 `@tag:dataset-analysis`
 
+Dataset Intelligence is the Embedded data intelligence workflow in [Fleetworks](../concepts/product-identity.md). A learned policy can rank eligible exploration. The companion computes and verifies results, and the optional Assistant explains permitted evidence. Dataset Studio and BBK Studio have separate inputs and navigation. [Qualification and readiness](../concepts/product-readiness.md)
+
 ## Analyze a dataset
 
 Connect an Embedded workstation and open **Data**. Select a row under **Ingested datasets** to open **Dataset Studio**, or select **Ingest CSV** to add a CSV. **Filter datasets by name** matches names in the loaded catalog, which includes up to 100 ingested CSVs. **Collections** opens the Actors catalog and authorized BBK sessions. Open **Workstation Status → Apps** to launch BBK.

@@ -4,6 +4,8 @@ Use this offline tool to exercise Dataset Studio on new CSV structures, compare
 analytical results with known facts, and build synthetic training inputs. Python
 3.12 and the standard library are sufficient. No model, service or network is required.
 
+See [Dataset Intelligence](../../docs/wiki/code/dataset-analysis.md) for runtime behavior and [product readiness](../../docs/wiki/concepts/product-readiness.md) for the independent evaluation goals.
+
 ## Try a single investigation
 
 Run from the repository root. Use a fresh destination for every command.

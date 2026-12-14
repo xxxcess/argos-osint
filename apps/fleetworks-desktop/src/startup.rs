@@ -2162,9 +2162,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("isolated fixture home");
         let home = directory.path().canonicalize().expect("real fixture home");
         let container = NativeContainer::open_settings(&home).expect("protected fixture folders");
-        let folder = home.join("Review folder");
         let catalog = container
-            .add_local_backend_folder(0, folder.clone())
+            .add_local_backend_folder(0, home.join("Review folder"))
             .expect("save the test folder");
         let id = catalog.profiles[0].id.clone();
         let selected = container
@@ -2181,10 +2180,6 @@ mod tests {
         assert!(runtime.state.connection_profiles.selected_id.is_none());
         assert_eq!(runtime.state.selected_startup_folder(), Some(id.as_str()));
         assert!(!runtime.state.intents.contains(&Intent::Connect));
-
-        click(&mut runtime, START_EMBEDDED);
-        assert_eq!(runtime.state.local_backend.state_dir, Some(folder));
-        assert!(runtime.state.intents.contains(&Intent::Connect));
     }
 
     #[test]

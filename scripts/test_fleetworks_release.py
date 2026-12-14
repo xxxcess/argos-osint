@@ -175,6 +175,10 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertFalse(result["backend"] or result["web"] or result["bert"])
         self.assertEqual(result["image_targets"], [])
         self.assertEqual(result["scope"]["scopes"], ["desktop", "local_backend"])
+        worker = self.root / "tools/assistant-bert/Cargo.toml"
+        worker.parent.mkdir(parents=True)
+        worker.touch()
+        self.assertNotIn("inbox_qa", self.plan(branch="nightly"))
         self.publish_tag(result)
         self.assertEqual(self.plan()["tag"], result["tag"])
         self.commit("docs: record the native guidance")

@@ -131,8 +131,9 @@ through `fleetworks-stable-release`. Nightly prereleases use `fleetworks-release
 
 For an explicit desktop-only release, put `Release-Components: native` and the
 matching `Release-As: X.Y.Z` on the trusted release source commit. Publication
-requires the verified native packages and their normal checks. Pending changes
-for other components remain eligible for a later release.
+requires the native packages and their normal verification checks. The verified
+Assistant worker ships inside each package. Pending changes for other components
+remain eligible for a later release.
 
 Historical untyped feature commits conservatively contribute patch impact and
 are reported as `untyped_commits`; they are not silently discarded. Recorded PR

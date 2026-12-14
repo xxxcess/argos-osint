@@ -2573,14 +2573,19 @@ fn finding_row(
                 ),
                 kit,
             )
-            .wrap(),
+            .wrap_anywhere()
+            .shrink(),
             kit,
         ));
     if let Some(coverage) = finding_coverage(run.lens, finding) {
         details = details.child(quiet(coverage, kit).wrap());
     }
     for reason in &finding.limitations {
-        details = details.child(glyph_label(&icons::ALERT, quiet(reason, kit).wrap(), kit));
+        details = details.child(glyph_label(
+            &icons::ALERT,
+            quiet(reason, kit).wrap_anywhere().shrink(),
+            kit,
+        ));
     }
     let selected = state.analysis.product_modal.as_ref().and_then(|modal| {
         if modal.view == ProductView::Evidence

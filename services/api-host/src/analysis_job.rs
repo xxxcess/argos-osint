@@ -26,7 +26,9 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::VerificationReceipt;
 
+const REVISION_UNAVAILABLE_CODE: &str = "analysis_revision_unavailable";
 const REVISION_UNAVAILABLE: &str = "Select the current dataset revision and start a new run.";
 const TEXT_REVIEW_BUDGET: Duration = Duration::from_millis(500);
 
@@ -269,6 +271,11 @@ async fn fail_stage(
         let receipt = &mut run.receipts[index];
         receipt.status = StageStatus::Failed;
         receipt.detail = Some(detail.to_owned());
+        if receipt.stage == Stage::Verify && reason == REVISION_UNAVAILABLE_CODE {
+            receipt
+                .verification
+                .get_or_insert(VerificationReceipt::NotRun);
+        }
     }
     run.status = RunStatus::Failed;
     if !analysis::save_run_for_worker(repo, lease, run, false).await? {
@@ -310,7 +317,7 @@ pub(super) async fn execute(
                 lease,
                 &mut run,
                 work.first().copied(),
-                "analysis_revision_unavailable",
+                REVISION_UNAVAILABLE_CODE,
                 REVISION_UNAVAILABLE,
             )
             .await;
@@ -330,7 +337,7 @@ pub(super) async fn execute(
                     lease,
                     &mut run,
                     None,
-                    "analysis_revision_unavailable",
+                    REVISION_UNAVAILABLE_CODE,
                     REVISION_UNAVAILABLE,
                 )
                 .await
@@ -368,7 +375,7 @@ pub(super) async fn execute(
                         lease,
                         &mut run,
                         Some(index),
-                        "analysis_revision_unavailable",
+                        REVISION_UNAVAILABLE_CODE,
                         REVISION_UNAVAILABLE,
                     )
                     .await;
@@ -505,7 +512,7 @@ pub(super) async fn execute(
                     lease,
                     &mut run,
                     Some(index),
-                    "analysis_revision_unavailable",
+                    REVISION_UNAVAILABLE_CODE,
                     REVISION_UNAVAILABLE,
                 )
                 .await;

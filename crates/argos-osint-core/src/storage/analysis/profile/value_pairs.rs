@@ -3,12 +3,59 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use super::covers;
 use super::Checkpoint;
 use super::SAMPLE_ROWS;
 
 const MIN_BLOCKS: usize = 2;
 const MAX_BLOCK: usize = 24;
+
+#[derive(Default, Serialize)]
+pub(super) struct Diagnostics {
+    available: bool,
+    fields_considered: usize,
+    fields_admitted: usize,
+    field_rejections: BTreeMap<FieldRejection, usize>,
+    pairs_considered: usize,
+    pairs_admitted: usize,
+    pair_rejections: BTreeMap<PairRejection, usize>,
+    examples: Vec<RejectedPair>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FieldRejection {
+    InvalidCounts,
+    ProcessMetadata,
+    Coverage,
+    Temporal,
+    NonIntegerNumeric,
+    NoComparableBlock,
+    Cardinality,
+    UnclassifiedSample,
+    InsufficientRecurringSampleBlocks,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PairRejection {
+    BothInteger,
+    Coverage,
+    NearCopy,
+    InsufficientIndependentBlocks,
+    DirectionalInconsistency,
+    Nesting,
+    IntegerAgreement,
+    InsufficientLift,
+}
+
+#[derive(Serialize)]
+struct RejectedPair {
+    fields: [usize; 2],
+    reason: PairRejection,
+}
 
 struct Field {
     index: usize,
@@ -23,29 +70,45 @@ struct Field {
 }
 
 impl Field {
-    fn read(profile: &Checkpoint, index: usize) -> Option<Self> {
+    fn read(profile: &Checkpoint, index: usize) -> Result<Self, FieldRejection> {
         let field = &profile.columns[index];
         let stats = &field.column;
-        let present = profile.rows_profiled.checked_sub(stats.missing)?;
+        let present = profile
+            .rows_profiled
+            .checked_sub(stats.missing)
+            .ok_or(FieldRejection::InvalidCounts)?;
         let integer = field.integer_values == present;
         // Process metadata can partition records exactly like an entity. A
         // known batch or release is context, not independent identity evidence.
         // Keep these fields available for a directed review.
-        if field.named(&["batch", "lot", "version", "release"])
-            || !covers(present, profile.rows_profiled)
-            || stats.temporal != 0
-            || (stats.numeric != 0 && !integer)
-            || !field.comparable_block()
-            || stats.distinct_at_least < profile.rows_profiled.div_ceil(12).clamp(3, 8)
-        {
-            return None;
+        if field.named(&["batch", "lot", "version", "release"]) {
+            return Err(FieldRejection::ProcessMetadata);
+        }
+        if !covers(present, profile.rows_profiled) {
+            return Err(FieldRejection::Coverage);
+        }
+        if stats.temporal != 0 {
+            return Err(FieldRejection::Temporal);
+        }
+        if stats.numeric != 0 && !integer {
+            return Err(FieldRejection::NonIntegerNumeric);
+        }
+        if !field.comparable_block() {
+            return Err(FieldRejection::NoComparableBlock);
+        }
+        if stats.distinct_at_least < profile.rows_profiled.div_ceil(12).clamp(3, 8) {
+            return Err(FieldRejection::Cardinality);
         }
 
         let mut groups = BTreeMap::<u32, Vec<usize>>::new();
         let mut values = Vec::with_capacity(profile.joint_sample.0.len());
         for (i, row) in profile.joint_sample.0.values().enumerate() {
             let value = if row.has_link_value(index) {
-                Some(*row.fingerprints.get(index)?)
+                Some(
+                    *row.fingerprints
+                        .get(index)
+                        .ok_or(FieldRejection::UnclassifiedSample)?,
+                )
             } else {
                 None
             };
@@ -68,7 +131,10 @@ impl Field {
                 }
             }
         }
-        (recurring >= MIN_BLOCKS).then_some(Self {
+        if recurring < MIN_BLOCKS {
+            return Err(FieldRejection::InsufficientRecurringSampleBlocks);
+        }
+        Ok(Self {
             index,
             integer,
             distinct: groups.len(),
@@ -92,9 +158,9 @@ struct Evidence {
     width_difference: Reverse<u64>,
 }
 
-fn evidence(a: &Field, b: &Field) -> Option<Evidence> {
+fn evidence(a: &Field, b: &Field) -> Result<Evidence, PairRejection> {
     if a.integer && b.integer {
-        return None;
+        return Err(PairRejection::BothInteger);
     }
     let n = a.values.len();
     let mut populated = 0;
@@ -109,8 +175,11 @@ fn evidence(a: &Field, b: &Field) -> Option<Evidence> {
             }
         }
     }
-    if !covers(populated as u64, n as u64) || copies * 10 >= populated * 9 {
-        return None;
+    if !covers(populated as u64, n as u64) {
+        return Err(PairRejection::Coverage);
+    }
+    if copies * 10 >= populated * 9 {
+        return Err(PairRejection::NearCopy);
     }
 
     let mut left = [false; SAMPLE_ROWS];
@@ -139,17 +208,26 @@ fn evidence(a: &Field, b: &Field) -> Option<Evidence> {
     // Two unrelated partitions of a sequence can share many adjacent
     // rows. Require one side to stay intact across most shared blocks.
     let imbalanced = 2 * a.distinct.max(b.distinct) > 3 * a.distinct.min(b.distinct);
-    if independent < MIN_BLOCKS
-        || consistent_left.max(consistent_right) * 10 < joint_blocks * 9
-        // Nested batches can track nearly every row but are not corroborating
-        // identities. Dense matches need consistent blocks in both directions.
-        || ((imbalanced || corroborated * 2 > populated) && consistent_left.min(consistent_right) * 2 < joint_blocks)
-        || ((a.integer || b.integer) && matched * 2 < a.comparisons.max(b.comparisons))
-        || matched * populated * (populated - 1) / 2 <= 3 * a.comparisons * b.comparisons
-    {
-        return None;
+    if independent < MIN_BLOCKS {
+        return Err(PairRejection::InsufficientIndependentBlocks);
     }
-    Some(Evidence {
+    if consistent_left.max(consistent_right) * 10 < joint_blocks * 9 {
+        return Err(PairRejection::DirectionalInconsistency);
+    }
+    // Nested batches can track nearly every row but are not corroborating
+    // identities. Dense matches need consistent blocks in both directions.
+    if (imbalanced || corroborated * 2 > populated)
+        && consistent_left.min(consistent_right) * 2 < joint_blocks
+    {
+        return Err(PairRejection::Nesting);
+    }
+    if (a.integer || b.integer) && matched * 2 < a.comparisons.max(b.comparisons) {
+        return Err(PairRejection::IntegerAgreement);
+    }
+    if matched * populated * (populated - 1) / 2 <= 3 * a.comparisons * b.comparisons {
+        return Err(PairRejection::InsufficientLift);
+    }
+    Ok(Evidence {
         corroborated_rows: corroborated,
         independent_blocks: independent,
         conflicts: Reverse(a.comparisons + b.comparisons - 2 * matched),
@@ -183,7 +261,10 @@ pub(super) fn non_attribute(value: &str) -> bool {
         })
 }
 
-pub(super) fn strongest(profile: &Checkpoint) -> Option<[usize; 2]> {
+pub(super) fn strongest_diagnosed(
+    profile: &Checkpoint,
+    mut diagnostics: Option<&mut Diagnostics>,
+) -> Option<[usize; 2]> {
     let n = profile.joint_sample.0.len();
     if n == 0
         || n > SAMPLE_ROWS
@@ -194,14 +275,47 @@ pub(super) fn strongest(profile: &Checkpoint) -> Option<[usize; 2]> {
     }
     // Consider all columns before reducing to a single candidate. Capping the
     // list by header or marginal frequencies first hides useful pairs on wide CSVs.
-    let fields: Vec<_> = (0..profile.columns.len())
-        .filter_map(|i| Field::read(profile, i))
-        .collect();
+    let mut fields = Vec::new();
+    for i in 0..profile.columns.len() {
+        match Field::read(profile, i) {
+            Ok(field) => fields.push(field),
+            Err(reason) => {
+                if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                    *diagnostics.field_rejections.entry(reason).or_default() += 1;
+                }
+            }
+        }
+    }
+    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+        diagnostics.available = true;
+        diagnostics.fields_considered = profile.columns.len();
+        diagnostics.fields_admitted = fields.len();
+    }
     let mut best = None;
     for (i, a) in fields.iter().enumerate() {
         for b in &fields[i + 1..] {
-            let Some(score) = evidence(a, b) else {
-                continue;
+            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                diagnostics.pairs_considered += 1;
+            }
+            let score = match evidence(a, b) {
+                Ok(score) => {
+                    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                        diagnostics.pairs_admitted += 1;
+                    }
+                    score
+                }
+                Err(reason) => {
+                    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                        *diagnostics.pair_rejections.entry(reason).or_default() += 1;
+                        if diagnostics.examples.len() < 8 {
+                            diagnostics.examples.push(RejectedPair {
+                                fields: [a.index, b.index],
+                                reason,
+                            });
+                        }
+                    }
+                    continue;
+                }
             };
             let mut indices = [a.index, b.index];
             indices.sort_by_key(|&j| &profile.columns[j].column.name);

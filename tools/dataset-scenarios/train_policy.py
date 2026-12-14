@@ -132,12 +132,19 @@ def train(path, out, trainer):
     checkpoint = write(out / 'research.json', frozen)
     result, probes = evaluate(data['test'], forward(params, batch(data['test'])), threshold)
     checks = gates(result, probes, threshold)
+    available_by_lens = Counter(e['input']['fields']['lens'] for case in data['test']
+                                for e in case['examples'] if e['useful'])
+    conditional = {}
+    for lens, useful in zip(LENSES, result['useful'], strict=True):
+        available = available_by_lens[lens]
+        conditional[lens] = dict(useful=useful, available=available,
+                                 recall=useful / available if available else None)
     report = dict(generator=VERSION, partitions=PARTITIONS, fixtures_sha256=digest,
                   research_sha256=checkpoint, threshold=threshold, test=result,
                   ambiguous_training_positives=ambiguous,
                   training_cases_with_proposals=sum(bool(c['examples']) for c in data['train']),
                   training_examples={f'{lens}_{ok}': n for (lens, ok), n in sorted(counts.items())},
-                  checks=checks, qualified=False)
+                  conditional_test_selection=conditional, checks=checks, qualified=False)
     if all(checks.values()):
         artifact = dict(schema='profile-bottom-k-v2', sample_rows=256, fixtures_sha256=digest,
                         training_cases=len(data['train']), held_out_cases=len(data['test']),

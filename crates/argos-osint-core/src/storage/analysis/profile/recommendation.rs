@@ -14,6 +14,7 @@ use fleetworks_contracts::analysis::ProductBuildFact;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::SelectionStage;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -25,6 +26,7 @@ use super::Checkpoint;
 use super::POLICY_VERSION;
 use crate::analysis;
 use crate::analysis::deep_sets;
+use crate::analysis::deep_sets::sampled_policy::Model;
 use crate::analysis::deep_sets::sampled_policy::Observation;
 use crate::analysis::deep_sets::sampled_policy::SAMPLE_ROWS;
 use crate::analysis::deep_sets::CandidateSet;
@@ -41,6 +43,88 @@ const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
 const ROLE_CANDIDATES: usize = 6;
 const MIN_TREND_ROWS: u64 = 5;
 const MIN_LABELED_ROWS: u64 = 40;
+
+#[derive(Default, Serialize)]
+pub(crate) struct SelectionDiagnostics {
+    pub(crate) stage: SelectionStage,
+    pub(crate) sample_count: usize,
+    pub(crate) configurations: usize,
+    pub(crate) plans: usize,
+    pub(crate) observations: usize,
+    pub(crate) score_calls: usize,
+    pub(crate) scores: usize,
+    pub(crate) above_threshold: usize,
+    pub(crate) used_model: Option<String>,
+    pub(crate) selected_lens: Option<Lens>,
+    candidates: Vec<CandidateDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recognition: Option<Recognition>,
+}
+
+#[derive(Serialize)]
+struct CandidateDiagnostic {
+    lens: Lens,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_rejection: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<ObservationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<ScoreDiagnostic>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ObservationStatus {
+    Ready,
+    CompleteProfile,
+    RowCountMismatch,
+    SampleSizeMismatch,
+    CoverageMismatch,
+    MissingRecentPeriod,
+    NonAdjacentRecentPeriods,
+    MissingEvidence,
+    RejectedByScorer,
+}
+
+#[derive(Serialize)]
+struct ScoreDiagnostic {
+    logit: f32,
+    cutoff: f32,
+    margin: f32,
+    above_threshold: bool,
+}
+
+#[derive(Serialize)]
+struct Recognition {
+    recipe: &'static str,
+    profile_policy: &'static str,
+    sample_id_scheme: &'static str,
+    sample_count: usize,
+    source_rows: u64,
+    null_policy: &'static str,
+    required_populated_rows: u64,
+    change_role_limit: usize,
+    change_role_budget_exhausted: bool,
+    fields: Vec<FieldDiagnostic>,
+    link: value_pairs::Diagnostics,
+}
+
+#[derive(Serialize)]
+struct FieldDiagnostic {
+    index: usize,
+    present: u64,
+    numeric: u64,
+    integer: u64,
+    temporal: u64,
+    distinct_at_least: u64,
+    overflow: bool,
+    recurring_values: usize,
+    has_comparable_block: bool,
+    recent_week_counts: Option<Vec<u64>>,
+    change_order: bool,
+    change_group: bool,
+    change_measure: bool,
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ValueKind {
@@ -463,17 +547,31 @@ fn measure_hint(column: &ColumnFacts) -> bool {
 }
 
 /// Training and inference use the same profiled fields and bottom-k sample.
+#[allow(dead_code)] // Also used by the standalone trainer's synthetic replay.
 pub(super) fn sampled_observation(
     profile: &Checkpoint,
     plan: &ProductBuildPlan,
 ) -> Option<Observation> {
+    sampled_observation_result(profile, plan, false).ok()
+}
+
+fn sampled_observation_result(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+    enriched: bool,
+) -> Result<Observation, ObservationStatus> {
     let rows = profile.rows_profiled;
-    if rows <= SAMPLE_ROWS as u64
-        || profile.total_rows != Some(rows)
-        || profile.joint_sample.0.len() != SAMPLE_ROWS
-        || plan.coverage.evaluated_rows != SAMPLE_ROWS as u64
-    {
-        return None;
+    if rows <= SAMPLE_ROWS as u64 {
+        return Err(ObservationStatus::CompleteProfile);
+    }
+    if profile.total_rows != Some(rows) {
+        return Err(ObservationStatus::RowCountMismatch);
+    }
+    if profile.joint_sample.0.len() != SAMPLE_ROWS {
+        return Err(ObservationStatus::SampleSizeMismatch);
+    }
+    if plan.coverage.evaluated_rows != SAMPLE_ROWS as u64 {
+        return Err(ObservationStatus::CoverageMismatch);
     }
     let fields = candidate_features(profile, &plan.config);
     let overflow = profile
@@ -492,19 +590,36 @@ pub(super) fn sampled_observation(
         let dates = profile
             .columns
             .iter()
-            .find(|column| &column.column.name == order)?;
-        let mut weeks = dates.recent_weeks.as_ref()?.iter().rev();
-        let ((last, n), (previous, m)) = weeks.next().zip(weeks.next())?;
+            .find(|column| &column.column.name == order)
+            .ok_or(ObservationStatus::MissingRecentPeriod)?;
+        let mut weeks = dates
+            .recent_weeks
+            .as_ref()
+            .ok_or(ObservationStatus::MissingRecentPeriod)?
+            .iter()
+            .rev();
+        let ((last, n), (previous, m)) = weeks
+            .next()
+            .zip(weeks.next())
+            .ok_or(ObservationStatus::MissingRecentPeriod)?;
         if last.checked_sub(*previous) != Some(1) {
-            return None;
+            return Err(ObservationStatus::NonAdjacentRecentPeriods);
         }
         // Scale within the compared period so long histories do not drown out recent weeks.
         (*n.min(m)) as f32 / (*n + *m) as f32
     } else {
         0.0
     };
-    Some(Observation {
-        evidence: None,
+    let evidence = if enriched {
+        Some(
+            role_evidence::features(profile, &plan.config)
+                .ok_or(ObservationStatus::MissingEvidence)?,
+        )
+    } else {
+        None
+    };
+    Ok(Observation {
+        evidence,
         context: [
             SAMPLE_ROWS as f32 / rows as f32,
             plan.coverage.eligible_rows as f32 / SAMPLE_ROWS as f32,
@@ -516,73 +631,288 @@ pub(super) fn sampled_observation(
     })
 }
 
+#[cfg(test)]
 pub(super) fn enriched_observation(
     profile: &Checkpoint,
     plan: &ProductBuildPlan,
 ) -> Option<Observation> {
-    let mut observation = sampled_observation(profile, plan)?;
-    observation.evidence = Some(role_evidence::features(profile, &plan.config)?);
-    Some(observation)
+    sampled_observation_result(profile, plan, true).ok()
+}
+
+impl SelectionDiagnostics {
+    pub(crate) const SAMPLE_ID_SCHEME: &'static str = "bottom_k_sha256_prefix64_row_id_v1";
+
+    #[allow(dead_code)] // Only the standalone trainer exports per-field diagnostics.
+    pub(super) fn offline(profile: &Checkpoint) -> Self {
+        let rows = profile.rows_profiled;
+        let fields: Vec<_> = profile
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| FieldDiagnostic {
+                index,
+                present: rows.saturating_sub(column.column.missing),
+                numeric: column.column.numeric,
+                integer: column.integer_values,
+                temporal: column.column.temporal,
+                distinct_at_least: column.column.distinct_at_least,
+                overflow: column.distinct_overflow,
+                recurring_values: column.groups(),
+                has_comparable_block: column.comparable_block(),
+                recent_week_counts: column
+                    .recent_weeks
+                    .as_ref()
+                    .map(|weeks| weeks.values().copied().collect()),
+                change_order: column.dated_comparison(rows),
+                change_group: column.eligible_group(rows) && !column.identifier_or_label(),
+                change_measure: measure(column, rows),
+            })
+            .collect();
+        let change_role_budget_exhausted = [
+            fields.iter().filter(|field| field.change_order).count(),
+            fields.iter().filter(|field| field.change_group).count(),
+            fields.iter().filter(|field| field.change_measure).count(),
+        ]
+        .into_iter()
+        .any(|count| count > ROLE_CANDIDATES);
+        Self {
+            recognition: Some(Recognition {
+                recipe: RECIPE_VERSION,
+                profile_policy: POLICY_VERSION,
+                sample_id_scheme: Self::SAMPLE_ID_SCHEME,
+                sample_count: profile.joint_sample.0.len(),
+                source_rows: rows,
+                null_policy: "absent_or_trimmed_empty_v1",
+                required_populated_rows: rows - rows / 5,
+                change_role_limit: ROLE_CANDIDATES,
+                change_role_budget_exhausted,
+                fields,
+                link: value_pairs::Diagnostics::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn candidate(&mut self, lens: Lens) -> Option<&mut CandidateDiagnostic> {
+        self.candidates
+            .iter_mut()
+            .find(|candidate| candidate.lens == lens)
+    }
+
+    fn record_observation(&mut self, lens: Lens, status: ObservationStatus) {
+        self.observations += usize::from(matches!(status, ObservationStatus::Ready));
+        if let Some(candidate) = self.candidate(lens) {
+            candidate.observation = Some(status);
+        }
+    }
+
+    fn record_score(
+        &mut self,
+        lens: Lens,
+        logit: Option<f32>,
+        cutoff: f32,
+        eligible: bool,
+        model: &str,
+    ) {
+        self.score_calls += 1;
+        if let Some(logit) = logit {
+            self.scores += 1;
+            self.used_model.get_or_insert_with(|| model.to_owned());
+            let above_threshold = eligible && logit > cutoff;
+            self.above_threshold += usize::from(above_threshold);
+            if let Some(candidate) = self.candidate(lens) {
+                candidate.score = Some(ScoreDiagnostic {
+                    logit,
+                    cutoff,
+                    margin: logit - cutoff,
+                    above_threshold,
+                });
+            }
+        } else if let Some(candidate) = self.candidate(lens) {
+            candidate.observation = Some(ObservationStatus::RejectedByScorer);
+        }
+    }
+
+    pub(super) fn finish(&mut self, selected_lens: Option<Lens>, encoding: bool) {
+        self.selected_lens = selected_lens;
+        self.stage = if selected_lens.is_some() {
+            SelectionStage::Selected
+        } else if self.configurations == 0 {
+            SelectionStage::NoConfiguration
+        } else if self.plans == 0 {
+            SelectionStage::AllPlansRejected
+        } else if encoding && self.observations != 0 {
+            SelectionStage::Encoded
+        } else if self.scores == 0 {
+            SelectionStage::NoValidObservation
+        } else {
+            SelectionStage::AllScoresBelowThreshold
+        };
+    }
+}
+
+pub(super) fn validated_candidates(
+    profile: &Checkpoint,
+    eligible: impl Fn(Lens) -> bool,
+    mut diagnostics: Option<&mut SelectionDiagnostics>,
+) -> Result<Vec<ProductBuildPlan>> {
+    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+        diagnostics.sample_count = profile.joint_sample.0.len();
+    }
+    let link = diagnostics
+        .as_deref_mut()
+        .and_then(|diagnostics| diagnostics.recognition.as_mut())
+        .map(|recognition| &mut recognition.link);
+    let configs = [change_config(profile), link_config_diagnosed(profile, link)];
+    let mut plans = Vec::new();
+    for config in configs
+        .into_iter()
+        .flatten()
+        .filter(|config| eligible(config.lens))
+    {
+        let lens = config.lens;
+        let result = plan(profile, config)?;
+        if let Some(diagnostics) = diagnostics.as_deref_mut() {
+            diagnostics.configurations += 1;
+            diagnostics.plans += usize::from(result.is_ok());
+            diagnostics.candidates.push(CandidateDiagnostic {
+                lens,
+                plan_rejection: result.as_ref().err().copied(),
+                observation: None,
+                score: None,
+            });
+        }
+        if let Ok(plan) = result {
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+pub(super) fn encode_candidate(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+    enriched: bool,
+    diagnostics: Option<&mut SelectionDiagnostics>,
+) -> Option<Observation> {
+    let result = sampled_observation_result(profile, plan, enriched);
+    if let Some(diagnostics) = diagnostics {
+        let status = result
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or(ObservationStatus::Ready);
+        diagnostics.record_observation(plan.config.lens, status);
+    }
+    result.ok()
+}
+
+pub(super) fn rank_sampled(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+    model: &Model,
+    mut diagnostics: Option<&mut SelectionDiagnostics>,
+) -> Option<f32> {
+    let input = encode_candidate(
+        profile,
+        plan,
+        model.uses_evidence(),
+        diagnostics.as_deref_mut(),
+    )?;
+    let lens = plan.config.lens;
+    let cutoff = model.cutoff(lens);
+    let logit = model.score(&input);
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.record_score(lens, logit, cutoff, true, model.artifact_identity());
+    }
+    logit.filter(|value| *value > cutoff)
 }
 
 /// Rank only validated plans. The full and sampled paths have separate weights.
-pub(super) fn model_ranked(
+pub(super) fn model_ranked_diagnosed(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
     eligible: impl Fn(Lens) -> bool,
+    mut diagnostics: Option<&mut SelectionDiagnostics>,
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
+    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+        diagnostics.sample_count = profile.joint_sample.0.len();
+    }
     if !matches!(profile.scope.dataset, DatasetKey::Csv { .. })
         || profile.rows_profiled == 0
         || profile.joint_sample.0.len() as u64 != profile.rows_profiled.min(SAMPLE_ROWS as u64)
     {
         return Ok(None);
     }
-    let mut plans = Vec::new();
-    for config in combined_configs(profile).filter(|config| eligible(config.lens)) {
-        if let Ok(plan) = plan(profile, config)? {
-            plans.push(plan);
-        }
-    }
-    if profile.rows_profiled > SAMPLE_ROWS as u64 {
+    let plans = validated_candidates(profile, eligible, diagnostics.as_deref_mut())?;
+    let result = if profile.rows_profiled > SAMPLE_ROWS as u64 {
         let Some(model) = policy.sampled() else {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.finish(None, false);
+                if diagnostics.plans != 0 {
+                    diagnostics.stage = SelectionStage::ModelUnavailable;
+                }
+            }
             return Ok(None);
         };
         let mut scored: Vec<_> = plans
             .into_iter()
             .filter_map(|plan| {
-                let observation = if model.uses_evidence() {
-                    enriched_observation(profile, &plan)?
-                } else {
-                    sampled_observation(profile, &plan)?
-                };
-                let score = model.rank(&observation)?;
+                let score = rank_sampled(profile, &plan, model, diagnostics.as_deref_mut())?;
                 Some((score, plan))
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         let lenses = scored.iter().map(|(_, plan)| plan.config.lens).collect();
-        return Ok(scored.into_iter().next().map(|(_, mut plan)| {
+        scored.into_iter().next().map(|(_, mut plan)| {
             plan.reason = format!(
                 "Ranked from a stable {SAMPLE_ROWS}-row sample of {} profiled records. {}",
                 profile.rows_profiled, plan.reason
             );
             (plan, lenses)
-        }));
-    }
-    let candidates: Vec<_> = plans
-        .iter()
-        .map(|plan| candidate_features(profile, &plan.config))
-        .collect();
-    let Some(selected) = policy.choose(&candidates) else {
-        return Ok(None);
+        })
+    } else {
+        let mut best = None;
+        let cutoff = policy.abstain_logit();
+        let mut highest = cutoff;
+        let mut lenses = Vec::new();
+        for plan in plans {
+            let candidate = candidate_features(profile, &plan.config);
+            let lens = candidate.lens;
+            let logit = policy.score(&candidate);
+            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                diagnostics.record_observation(lens, ObservationStatus::Ready);
+                diagnostics.record_score(
+                    lens,
+                    logit,
+                    cutoff,
+                    candidate.eligible,
+                    policy.identity(),
+                );
+            }
+            if let Some(logit) = logit.filter(|&value| candidate.eligible && value > cutoff) {
+                lenses.push(lens);
+                if logit > highest {
+                    highest = logit;
+                    best = Some(plan);
+                }
+            }
+        }
+        best.map(|plan| (plan, lenses))
     };
-    let lenses = plans
-        .iter()
-        .zip(candidates.iter())
-        .filter(|(_, candidate)| policy.choose(std::slice::from_ref(*candidate)).is_some())
-        .map(|(plan, _)| plan.config.lens)
-        .collect();
-    Ok(Some((plans.swap_remove(selected), lenses)))
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.finish(result.as_ref().map(|(plan, _)| plan.config.lens), false);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+pub(super) fn model_ranked(
+    profile: &Checkpoint,
+    policy: &DeepSetsPolicy,
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
+    model_ranked_diagnosed(profile, policy, eligible, None)
 }
 
 pub(super) fn combined_configs(profile: &Checkpoint) -> impl Iterator<Item = ProductBuildConfig> {
@@ -706,8 +1036,15 @@ pub(super) fn profile_products(profile: &Checkpoint, complete: bool) -> Vec<Data
 }
 
 pub(super) fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
+    link_config_diagnosed(profile, None)
+}
+
+fn link_config_diagnosed(
+    profile: &Checkpoint,
+    diagnostics: Option<&mut value_pairs::Diagnostics>,
+) -> Option<ProductBuildConfig> {
     let mut scope = profile.scope.clone();
-    scope.fields = value_pairs::strongest(profile)?
+    scope.fields = value_pairs::strongest_diagnosed(profile, diagnostics)?
         .map(|index| role_name(profile, index))
         .into();
     Some(ProductBuildConfig::new(

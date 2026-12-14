@@ -7,6 +7,7 @@ use std::fmt;
 mod charts;
 mod exploration;
 mod products;
+mod selection;
 
 pub use charts::ChartData;
 pub use charts::ChartKind;
@@ -25,6 +26,14 @@ pub use products::ProductBuildPublication;
 pub use products::ProductStatus;
 pub use products::ProfileColumn;
 pub use products::PublishedProduct;
+pub use selection::ModelActivation;
+pub use selection::ModelActivationStatus;
+pub use selection::ModelRejection;
+pub use selection::SelectionCounts;
+pub use selection::SelectionFunnel;
+pub use selection::SelectionProducer;
+pub use selection::SelectionReceipt;
+pub use selection::SelectionStage;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -405,6 +414,9 @@ pub struct StageReceipt {
     pub coverage: Option<AnalysisCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_millis: Option<u64>,
+    /// Outcome of source recomputation, when recorded by the Verify stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -419,9 +431,24 @@ impl StageReceipt {
             rows_total: None,
             coverage: None,
             elapsed_millis: None,
+            verification: None,
             detail: None,
         }
     }
+}
+
+/// Evidence from the verifier rather than the surrounding job status. Passed
+/// recomputation still requires a separate, committed publication receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum VerificationReceipt {
+    NotRun,
+    Passed {
+        /// Number of distinct row references retained in the verification finding.
+        cited_rows: usize,
+    },
+    Failed,
 }
 
 /// The source-reading method used for a stage.
@@ -987,12 +1014,16 @@ mod tests {
     use super::CsvDelimiter;
     use super::CsvUploadRequest;
     use super::DatasetKey;
+    use super::ExplorationContext;
     use super::Lens;
     use super::ProductBuildAttempt;
     use super::ProductBuildConfig;
     use super::ProductBuildCoverage;
     use super::ProductBuildPlan;
     use super::RunMode;
+    use super::SelectionProducer;
+    use super::SelectionReceipt;
+    use super::StageReceipt;
     use super::MAX_ANALYSIS_CSV_BYTES;
 
     #[test]
@@ -1075,6 +1106,34 @@ mod tests {
             request
         );
         assert!(next("another/job").validate().is_err());
+    }
+
+    #[test]
+    fn older_exploration_and_verify_receipts_leave_provenance_unrecorded() {
+        let context = serde_json::json!({
+            "source_title": "Deliveries",
+            "profile_job_id": "profile-1",
+            "observed_fields": [],
+            "rows_profiled": 10,
+            "eligible_lenses": ["pulse"],
+            "selection_reason": "Usable observations",
+            "policy_version": "rule-based-v1"
+        });
+        let mut decoded: ExplorationContext = serde_json::from_value(context.clone()).unwrap();
+        assert!(decoded.selection_receipt.is_none());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), context);
+        decoded.selection_receipt =
+            Some(SelectionReceipt::new(SelectionProducer::DeterministicRule));
+        assert_eq!(
+            serde_json::from_value::<ExplorationContext>(serde_json::to_value(&decoded).unwrap())
+                .unwrap(),
+            decoded
+        );
+
+        let receipt = serde_json::json!({"stage":"verify", "status":"complete", "rows_read":10});
+        let decoded: StageReceipt = serde_json::from_value(receipt.clone()).unwrap();
+        assert!(decoded.verification.is_none());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), receipt);
     }
 
     #[test]

@@ -16,6 +16,18 @@ python -B tools/watch-trainer/train.py --check
 
 The first command exports four independent JSONL files. The second checks the corpus digests, source and time separation, gradient numerics and frozen holdout scores. The third refits both models and checks exact artifact reproduction in the authoring environment. Floating-point libraries can affect byte parity. Run the trainer without flags only to deliberately replace the [checkpoint](../../crates/argos-osint-core/src/watch/model/v1.json), development probes and [evaluation](evaluation.json). Treat subsequent work on these cases as development and reserve a new holdout before making further claims. A new binary must be built to deploy any changed weights.
 
+### Compiled v1 replay
+
+```sh
+mkdir -p .agent-scratch
+python -B tools/watch-trainer/train.py --native-replay .agent-scratch/vigil-native-v1.jsonl
+FLEETWORKS_VIGIL_REPLAY="$PWD/.agent-scratch/vigil-native-v1.jsonl" \
+  python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features embedded \
+  watch::model::tests::native_replay_parity -- --ignored --exact --nocapture
+```
+
+The isolated test uses an export of all 1,600 legacy holdout cases and additional chronology, retention and eligibility boundaries. It compares the compiled scorer with Python for eligible masks, selected actions and logits. The test prints cold policy initialization and warm multi-choice wall-clock percentiles for feature extraction, ranking and receipts on the selected machine and build profile. The timings exclude deterministic checks, storage and collection. Record the hardware and workload for any comparison.
+
 ## Data contract
 
 One JSON line represents one independent decision. Its metadata contains a split, synthetic source, scenario family and desired action. Only the ordered `observations` array enters the feature encoder. Rows follow [Observation](../../crates/fleetworks-contracts/src/watch.rs) with arrival IDs, millisecond timestamps, optional fields and zero defaults. The last row is the event being investigated. No system identifiers or traffic were collected for training.
@@ -48,3 +60,49 @@ Workstation keys and time windows are disjoint. Each row uses a reserved host or
 Of the 1,600 holdout decisions, 106 had only Wait available. On the remaining 1,494, the model matched the intended action 1,277 times (85.5%). An otherwise identical model retrained with just the focus event matched 902 times (60.4%). Selecting the first eligible action matched 515 times. Always waiting matched 605 times. The Vigil model selected an unnecessary check 6 times, waited when a check was expected 23 times, and chose a different eligible check 188 times. The eligibility mask excluded unsupported checks.
 
 On the 800 new-family cases, Vigil matched 589 decisions versus 431 for the focus-only model. **All 89 rapid-retry cases and all 98 mixed-job host links were misranked.** These are priorities for the next dataset revision. Do not infer a missing relationship from an unselected action. Keep deterministic alerts and manual checks available. No real-world accuracy, latency, resource or safety claim follows from this synthetic exercise.
+
+## Matched development study
+
+```sh
+python -B tools/watch-trainer/test_development.py -v
+python -B tools/watch-trainer/development.py --output .agent-scratch/vigil-e2.json
+```
+
+The study fits the original-feature comparison first. Each arm uses 9,600 training episodes, 1,600 calibration episodes, five matching fitting seeds, 20 epochs and the same eligibility masks. The crossed distribution changes histories for retries, matching-file requests and destination controls while preserving each focus kind, mask and preferred action. It varies burst sizes and timing, competing hosts and file age. `--data-only` stops after this first comparison. `--generator-seed` changes crossing independently of the fitting seeds.
+
+The factorial comparison adds factual summaries only at the focus frame, gathering counts and timing from the same retained rows as the original model. A parameter-matched control adds generic history counts and ages without host/tool relations. Each arm uses its own calibration partition and reports decision counts, wrong actions, waits, ranks and margins on the same open evaluation rows. `holdout` in this report names the historically committed partition. These data and scores are development evidence. The report records the v1 digest alongside the results.
+
+On the open v1 regression cases, generator seed `20261214` produced the following correct-action ranges across the five fitting seeds.
+
+| Training history and features | Rapid retries / 89 | Competing-host links / 98 |
+| --- | ---: | ---: |
+| Original history, original features | 0–89 | 0–50 |
+| Crossed history, original features | 89 | 80–97 |
+| Original history, typed features | 89 | 1–94 |
+| Crossed history, typed features | 89 | 98 |
+| Original history, generic summaries | 0–89 | 0–19 |
+| Crossed history, generic summaries | 89 | 91–98 |
+
+The crossed data stabilized the retry decision and improved host-link recovery with the original feature schema. A data-only replication using generator seed `20261215` also recovered all 89 retry cases in every fit and scored 54–98 of 98 competing-host links. The combined arm recovered all 187 targeted cases in every fit. It missed 37–152 of 889 expected actions and selected 8–38 unnecessary checks among 605 preferred Wait cases. Every combined fit exceeded at least one of the proposed missed-action and unnecessary-check ceilings on these open cases. Keep the bundled v1 checkpoint while qualifying a successor on independently authored cases.
+
+```sh
+python -B tools/watch-trainer/development.py --pooling-ablation --output .agent-scratch/vigil-e3-pooling.json
+```
+
+The pooling comparison fixes the crossed distribution, retained history, typed summaries, fitting seeds and 12-unit GRU width. Both arms add one log-count channel per frame and use 1,387 scalars. The comparison varies only square-root versus mean normalization. The E2 combined arm supplies the square-root reference without the extra count channel.
+
+Both pooling arms recovered all 187 targeted cases in all five fits. Square-root plus count missed 12–95 of 889 expected actions and selected 4–26 unnecessary checks among 605 preferred Wait cases. Mean plus count missed 13–88 and selected 7–59 unnecessary checks. One fit per arm met both proposed error-rate ceilings by point estimate on the open cases. That seed sensitivity leaves the pooling choice unresolved. Relation-specific pooling, an ordered tail, and a separate retention study remain development experiments.
+
+## Independent panel scoring
+
+Prepare the panel in a separate evaluator workspace from independently specified workloads and actual offline collector or replay paths. Freeze labels, templates, splits, eligibility and deterministic result oracles before opening the cases. Freeze the candidate and then collect its native predictions. Run the scorer only when those conditions are met.
+
+```sh
+python -B tools/watch-trainer/holdout_v2.py /path/to/sealed-vigil-run
+```
+
+Provide `manifest.json` with schema `watch-independent-v2`, `candidate_frozen_before_open`, and SHA-256 receipts for `cases`, `runtime`, `checkpoint`, `predictions`, `label_policy`, `evaluator`, and `capability_profiles` under keys ending in `_sha256`. Retain source, recipe, template, capability and freeze provenance with the run. The evaluator checks the exact case, prediction and evaluator bytes. Establish native runtime and custody provenance from the accompanying artifacts.
+
+Provide `cases.jsonl` with one row per case. Rows carry `case_id`, `session_id`, `template_id`, `panel` (`primary` or `contract`), `stratum` for primary cases, the focus observation, `eligible` actions in `scenarios.ACTIONS` order, the uniquely `preferred` action or null, and the predeclared `acceptable` action set. `evidence_arrivals` records IDs, timestamps and session IDs; `result_oracles` supplies `related` IDs in expected output order and `result_contains` literals for every eligible non-Wait action. Keep case labels and oracles separate from the runtime replay input. Native `predictions.jsonl` rows carry `case_id`, `eligible`, `selected`, `related`, and `result`.
+
+The scorer checks 3,200 multi-choice primary cases and 256 Wait-only contract cases. It reports template/episode-clustered intervals, positive target denominators, ambiguity, false and missed actions, and causal or deterministic result discrepancies. Panel passage is one qualification input. Legacy paired regression, session replay utility and redundancy, native resource measurements, and packaging evidence remain separate gates.

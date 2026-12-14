@@ -54,6 +54,7 @@ fn sample() -> Snapshot {
                 model: MODEL.into(),
                 related: (1..id).rev().take(3).collect(),
                 result: format!("{} earlier intervals on this interface.", id - 1),
+                inference: None,
             }),
             ..Default::default()
         });
@@ -79,6 +80,7 @@ fn sample() -> Snapshot {
             model: MODEL.into(),
             result: "No earlier records with the same digest.".into(),
             related: vec![],
+            inference: None,
         }),
         ..Default::default()
     };
@@ -126,6 +128,7 @@ fn sample() -> Snapshot {
                     "Two earlier files reference relay.invalid. The initiating file is unknown."
                         .into(),
                 related: vec![9, 10],
+                inference: None,
             }),
             ..Default::default()
         });

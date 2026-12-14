@@ -12,6 +12,7 @@ use std::path::Path;
 use anyhow::ensure;
 use anyhow::Result;
 use chrono::Utc;
+use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Access;
 use fleetworks_contracts::watch::Command;
 use fleetworks_contracts::watch::Kind;
@@ -92,13 +93,14 @@ impl Session {
         for mut row in rows.drain(..) {
             id += 1;
             row.id = id;
-            if let Some(ip) = row.ip.as_deref().or(row.host.as_deref()) {
+            if let Some(ip) = nonempty(&row.ip).or_else(|| nonempty(&row.host)) {
                 if self.intelligence.matches(ip) {
                     row.warning
                         .get_or_insert_with(|| "Destination matches a listed IP range".into());
                 }
             }
-            evidence::observe(&self.recent, &mut row);
+            let visible = self.recent.len().saturating_sub(HISTORY);
+            evidence::observe(&self.recent[visible..], &mut row);
             self.recent.push(row);
         }
         // Keep uncommitted events out of the cache across cancellation.

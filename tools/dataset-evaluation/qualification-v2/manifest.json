@@ -1,0 +1,42 @@
+{
+  "schema": "sampled-task-qualification-v2",
+  "status": "awaiting_independent_panel",
+  "protocol": {
+    "lenses": ["change_investigation", "entity_link_review"],
+    "modes": ["autonomous", "assisted"],
+    "minimum_positive_cases_per_lens": 30,
+    "minimum_admitted_cases_per_lens": 20,
+    "minimum_positive_clusters_per_lens": 10,
+    "minimum_positive_families_per_lens": 2,
+    "minimum_positive_cases_per_family": 10,
+    "minimum_positive_clusters_per_family": 5,
+    "minimum_negative_families": 2,
+    "minimum_admission_recall": 0.9,
+    "minimum_family_admission_recall": 0.8,
+    "minimum_conditional_selection_recall": 0.7,
+    "bootstrap_resamples": 2000,
+    "bootstrap_seed": 98231
+  },
+  "development_only": {
+    "manifest_sha256": "e13d684e3733ab635093aaec9f53a8e6f45e39e1502e18a4e46448900a9494de",
+    "input_sha256": "71a3e43cc8778765c638d008fe0bc5aa64d3461e7a923a34580f735f6d225c1f",
+    "expected_configurations": {
+      "airports": 0,
+      "carbon": 0,
+      "gdp": 0,
+      "penguins": 0,
+      "population": 0,
+      "weather": 0,
+      "wti": 0
+    },
+    "excluded_complete_profiles": {"events": 168}
+  },
+  "proposed_sources": {
+    "nyc_tlc": "https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page",
+    "treasury_daily_statement": "https://fiscaldata.treasury.gov/datasets/daily-treasury-statement/",
+    "gleif_level1": "https://www.gleif.org/en/lei-data/gleif-golden-copy",
+    "ror_registry": "https://ror.readme.io/docs/data-dump",
+    "neso_demand": "https://www.neso.energy/data-portal/historic-demand-data",
+    "cisa_kev": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+  }
+}

@@ -457,7 +457,9 @@ async fn watch_upgrade_preserves_v21_analysis_and_starts_empty() {
 #[tokio::test]
 async fn watch_preserves_owner_decisions_and_review_state_across_reopen() {
     use argos_osint_core::storage::watch;
-    use fleetworks_contracts::watch::{Action, Decision, Kind, Observation};
+    use fleetworks_contracts::watch::{
+        Action, Decision, InferenceReason, InferenceReceipt, Kind, Observation,
+    };
 
     let Some(mut server) = Server::start() else {
         return;
@@ -469,6 +471,7 @@ async fn watch_preserves_owner_decisions_and_review_state_across_reopen() {
         kind: Kind::File,
         subject: "sources.csv".into(),
         host: Some("relay.invalid".into()),
+        decision: Some(Decision::default()),
         ..Default::default()
     };
     let warning = Observation {
@@ -484,6 +487,13 @@ async fn watch_preserves_owner_decisions_and_review_state_across_reopen() {
             result: "Same host as file".into(),
             model: "fixture".into(),
             related: vec![1],
+            inference: Some(InferenceReceipt {
+                version: 1,
+                feature_schema: "watch-event-features-v1".into(),
+                cutoff_id: 3,
+                reason: InferenceReason::ModelSelected,
+                ..InferenceReceipt::default()
+            }),
         }),
         ..Default::default()
     };

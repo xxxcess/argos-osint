@@ -26,6 +26,8 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELD_BYTES;
+use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
@@ -35,12 +37,14 @@ use rune::Tx;
 use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
+use crate::backend::ActivityJob;
 use crate::connection::RequestTask;
 use crate::data_catalog::CatalogOpener;
 
 const POLL_SECONDS: f64 = 1.0;
 
 pub(crate) const JOB_OPERATION: &str = "dataset_analysis";
+pub(crate) const ASK_PRODUCT: &str = "analysis-product-ask-assistant";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DataPage {
@@ -62,6 +66,7 @@ pub(crate) enum ProductView {
     #[default]
     Overview,
     Evidence,
+    Assistant,
 }
 
 #[derive(Default)]
@@ -85,6 +90,9 @@ pub(crate) struct ProductModal {
     pub(crate) view: ProductView,
     pub(crate) finding: Option<usize>,
     pub(crate) mark: Option<usize>,
+    pub(crate) table: bool,
+    from_inbox: bool,
+    ask_on_load: bool,
     job_id: String,
     scope: Option<AnalysisScope>,
     exact_scope: bool,
@@ -956,6 +964,9 @@ impl State {
                 view: ProductView::Overview,
                 finding: None,
                 mark: None,
+                table: false,
+                from_inbox: false,
+                ask_on_load: false,
                 job_id,
                 scope: self.analysis.scope.clone(),
                 exact_scope: false,
@@ -975,6 +986,9 @@ impl State {
                     view: ProductView::Overview,
                     finding: None,
                     mark: None,
+                    table: false,
+                    from_inbox: false,
+                    ask_on_load: false,
                     job_id,
                     scope: None,
                     exact_scope: false,
@@ -986,6 +1000,75 @@ impl State {
         }
     }
 
+    fn inbox_analysis_job(&self, job_id: &str) -> Option<&ActivityJob> {
+        let context = self.registration.context.as_ref()?;
+        if !self.inbox.open
+            || !self.analysis_supported()
+            || !self.permission(Permission::ReadWorkstationActivity)
+            || !self
+                .scoped_jobs
+                .bound_to(context, self.connection.epoch, self.origin_revision())
+        {
+            return None;
+        }
+        self.scoped_jobs.find_row(job_id).filter(|job| {
+            job.operation == JOB_OPERATION
+                && matches!(job.state.as_str(), "completed" | "succeeded")
+                && job.private_details_available
+                && !job.status_only
+        })
+    }
+
+    pub(crate) fn can_review_inbox_analysis_job(&self, job_id: &str) -> bool {
+        self.inbox_analysis_job(job_id).is_some()
+    }
+
+    pub(crate) fn can_ask_inbox_analysis_job(&self, job_id: &str) -> bool {
+        self.can_review_inbox_analysis_job(job_id) && self.can_start_inbox_explanation()
+    }
+
+    pub(crate) fn review_inbox_analysis_job(&mut self, job_id: &str, opener: String, tx: &mut Tx) {
+        self.open_inbox_analysis_product(job_id, opener, false, tx);
+    }
+
+    pub(crate) fn ask_inbox_analysis_job(&mut self, job_id: &str, opener: String, tx: &mut Tx) {
+        if self.can_ask_inbox_analysis_job(job_id) {
+            self.open_inbox_analysis_product(job_id, opener, true, tx);
+        }
+    }
+
+    fn open_inbox_analysis_product(
+        &mut self,
+        job_id: &str,
+        opener: String,
+        ask: bool,
+        tx: &mut Tx,
+    ) {
+        let Some(job) = self.inbox_analysis_job(job_id) else {
+            return;
+        };
+        let title = job.display_name();
+        self.suspend_inbox_for_destination(opener.clone());
+        self.show_analysis_output(
+            ProductModal {
+                title,
+                run: Load::Loading,
+                view: ProductView::Overview,
+                finding: None,
+                mark: None,
+                table: false,
+                from_inbox: true,
+                ask_on_load: ask,
+                job_id: job_id.to_owned(),
+                scope: None,
+                exact_scope: false,
+                lens: None,
+                opener,
+            },
+            tx,
+        );
+    }
+
     fn show_analysis_output(&mut self, mut modal: ProductModal, tx: &mut Tx) {
         self.analysis.clear_findings();
         self.analysis.picker = None;
@@ -993,15 +1076,19 @@ impl State {
         self.analysis.product_request = None;
         self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
         tx.focus(modal.opener.clone(), tx.focus_visible());
-        if let Some(run) = self.analysis.run.as_ref().filter(|run| modal.accepts(run)) {
-            modal.run = Load::Ready(run.clone());
+        if !modal.from_inbox || self.fixture {
+            if let Some(run) = self.analysis.run.as_ref().filter(|run| modal.accepts(run)) {
+                modal.run = Load::Ready(run.clone());
+            }
         }
         let ready = matches!(&modal.run, Load::Ready(run) if modal.accepts(run));
         if ready {
             self.analysis.expanded.insert(0);
         }
         self.analysis.product_modal = Some(modal);
-        if !ready {
+        if ready {
+            self.open_requested_product_assistant(tx);
+        } else {
             self.refresh_analysis_output();
         }
     }
@@ -1033,6 +1120,13 @@ impl State {
                     Err(error) => Load::Failed(error),
                     _ => Load::Failed("This saved analysis is unavailable.".to_owned()),
                 };
+                if let Some(ui) = state
+                    .services
+                    .as_ref()
+                    .and_then(|services| services.ui.get())
+                {
+                    ui.wake();
+                }
             });
         if self.analysis.product_request.is_none() {
             if let Some(modal) = &mut self.analysis.product_modal {
@@ -1043,6 +1137,9 @@ impl State {
 
     pub(crate) fn close_analysis_output(&mut self) {
         if let Some(modal) = self.analysis.product_modal.take() {
+            if modal.view == ProductView::Assistant {
+                self.hide_product_assistant(modal.from_inbox);
+            }
             self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
             self.analysis.product_request = None;
             self.analysis.restore_product_focus = Some(modal.opener);
@@ -1057,18 +1154,177 @@ impl State {
         }
     }
 
-    pub(crate) fn select_analysis_product_view(&mut self, view: ProductView) {
+    pub(crate) fn dismiss_analysis_output(&mut self, tx: &mut Tx) {
+        if self.analysis_product_assistant() {
+            self.return_from_product_assistant(tx);
+            return;
+        }
+        let from_inbox = self
+            .analysis
+            .product_modal
+            .as_ref()
+            .is_some_and(|modal| modal.from_inbox);
+        self.close_analysis_output();
+        if from_inbox && self.restore_suspended_inbox(tx) {
+            self.analysis.restore_product_focus = None;
+        }
+    }
+
+    pub(crate) fn analysis_product_assistant(&self) -> bool {
+        self.inbox.open
+            && self
+                .analysis
+                .product_modal
+                .as_ref()
+                .is_some_and(|modal| modal.view == ProductView::Assistant)
+    }
+
+    fn hide_product_assistant(&mut self, return_to_inbox: bool) {
+        if return_to_inbox {
+            self.inbox.open = false;
+            self.inbox.clear_chat_popout();
+        } else {
+            self.inbox.close();
+        }
+        self.inbox_qa.cancel_queued_explanation();
+        self.inbox_qa.reset_transcript_view();
+        self.inbox_qa.close_thread_list();
+    }
+
+    pub(crate) fn return_from_product_assistant(&mut self, tx: &mut Tx) {
+        if self.analysis_product_assistant() {
+            if let Some(modal) = &mut self.analysis.product_modal {
+                modal.view = ProductView::Overview;
+                let from_inbox = modal.from_inbox;
+                self.hide_product_assistant(from_inbox);
+            }
+            tx.focus(ASK_PRODUCT, tx.focus_visible());
+            tx.scroll_into_view(ASK_PRODUCT.to_owned());
+        }
+    }
+
+    fn open_requested_product_assistant(&mut self, tx: &mut Tx) -> bool {
+        let Some(modal) = &mut self.analysis.product_modal else {
+            return false;
+        };
+        let Load::Ready(run) = &modal.run else {
+            return false;
+        };
+        if !std::mem::take(&mut modal.ask_on_load) {
+            return false;
+        }
+        let finding = crate::analysis_views::product_overview_index(run, modal.finding);
+        self.open_review_assistant(finding, tx)
+    }
+
+    pub(crate) fn open_review_assistant(&mut self, finding: Option<usize>, tx: &mut Tx) -> bool {
+        let Some(modal) = &self.analysis.product_modal else {
+            return false;
+        };
+        let Load::Ready(run) = &modal.run else {
+            return false;
+        };
+        let Some(source) = self.analysis_assistant_source(run) else {
+            return false;
+        };
+        let title = self
+            .analysis_source_title(run)
+            .unwrap_or_else(|| modal.title.clone());
+        let selected = finding
+            .and_then(|index| run.findings.get(index))
+            .map(|finding| finding.title.as_str());
+        let context = match selected {
+            Some(selected) => format!("{title} · {selected}"),
+            None => title,
+        };
+        self.explain_inbox_source(
+            &source,
+            &context,
+            crate::inbox_qa::ExplainOrigin::Analysis,
+            tx,
+        );
+        if !self.inbox_contextual_surface() {
+            return false;
+        }
+        if let Some(modal) = &mut self.analysis.product_modal {
+            modal.finding = finding;
+            modal.view = ProductView::Assistant;
+        }
+        tx.focus("analysis-product-assistant-return", tx.focus_visible());
+        true
+    }
+
+    pub(crate) fn analysis_assistant_source(
+        &self,
+        run: &AnalysisRun,
+    ) -> Option<ChatSourceReference> {
+        if !self.analysis_supported() || !published(run) || !self.can_start_inbox_explanation() {
+            return None;
+        }
+        let source = ChatSourceReference::new(ChatSourceKind::Job, run.job_id.clone()).ok()?;
+        self.can_ask_about_inbox_source(&source).then_some(source)
+    }
+
+    pub(crate) fn analysis_source_title(&self, run: &AnalysisRun) -> Option<String> {
+        let exact = |dataset: &DatasetRef| {
+            dataset.key == run.scope.dataset && dataset.revision == run.scope.revision
+        };
+        if let Some(title) = self
+            .analysis
+            .exploration
+            .as_ref()
+            .and_then(|exploration| exploration.snapshot.as_ref())
+            .filter(|snapshot| snapshot.run.job_id == run.job_id && snapshot.run.scope == run.scope)
+            .map(|snapshot| snapshot.context.source_title.clone())
+        {
+            return Some(title);
+        }
+        if let Load::Ready(dataset) = &self.analysis.profile {
+            if exact(dataset) {
+                return Some(dataset.title.clone());
+            }
+        }
+        let Load::Ready(datasets) = &self.analysis.datasets else {
+            return None;
+        };
+        datasets
+            .iter()
+            .find(|dataset| exact(dataset))
+            .map(|dataset| dataset.title.clone())
+    }
+
+    pub(crate) fn select_analysis_product_view(&mut self, view: ProductView, tx: &mut Tx) {
+        if self.analysis_product_assistant() {
+            self.return_from_product_assistant(tx);
+        }
         if let Some(modal) = &mut self.analysis.product_modal {
             modal.view = view;
             self.analysis.picker = None;
+            if view == ProductView::Evidence {
+                if let Load::Ready(run) = &modal.run {
+                    if let Some(index) =
+                        crate::analysis_views::product_overview_index(run, modal.finding)
+                    {
+                        self.analysis.expanded.insert(index);
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn select_analysis_product_finding(&mut self, index: usize) {
         if let Some(modal) = &mut self.analysis.product_modal {
+            let from_inbox = modal.from_inbox;
+            let assistant_open = modal.view == ProductView::Assistant;
+            if modal.view == ProductView::Assistant {
+                modal.view = ProductView::Overview;
+            }
             modal.finding = Some(index);
             modal.mark = None;
             self.analysis.picker = None;
+            if assistant_open {
+                self.hide_product_assistant(from_inbox);
+            }
         }
     }
 
@@ -1077,6 +1333,9 @@ impl State {
     }
 
     fn open_analysis_product_evidence(&mut self, index: usize, mark: Option<usize>, tx: &mut Tx) {
+        if self.analysis_product_assistant() {
+            self.return_from_product_assistant(tx);
+        }
         let Some(modal) = &mut self.analysis.product_modal else {
             return;
         };
@@ -1494,10 +1753,12 @@ impl State {
             tx.focus(key.clone(), tx.focus_visible());
             tx.scroll_into_view(key.clone());
         }
+        let start_assistant = self.open_requested_product_assistant(tx);
         if self.fixture {
-            return restore_focus.is_some();
+            return restore_focus.is_some() || start_assistant;
         }
-        let mut changed = self.poll_product_builds(now, tx) || restore_focus.is_some();
+        let mut changed =
+            self.poll_product_builds(now, tx) || restore_focus.is_some() || start_assistant;
         changed |= self.poll_analysis_exploration(now, tx);
         if !self.analysis_supported() {
             return changed;
@@ -1582,6 +1843,7 @@ impl State {
 impl ProductModal {
     fn accepts(&self, run: &AnalysisRun) -> bool {
         run.job_id == self.job_id
+            && (!self.from_inbox || published(run))
             && self.lens.is_none_or(|lens| lens == run.lens)
             && self.scope.as_ref().is_none_or(|scope| {
                 run.scope.dataset == scope.dataset
@@ -2213,7 +2475,7 @@ mod tests {
         assert!(elements.iter().any(|element| {
             element.key.as_deref() == Some("analysis-product-coverage")
                 && element.text.as_deref()
-                    == Some("48000 of 48000 rows examined · Full revision scan")
+                    == Some("Verification · 48000 of 48000 rows examined · Full revision scan")
         }));
     }
 

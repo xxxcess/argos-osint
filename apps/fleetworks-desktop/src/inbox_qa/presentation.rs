@@ -20,10 +20,15 @@ use crate::accessibility::ViewPreferences;
 use crate::icons;
 use crate::inbox;
 use crate::material;
+use crate::ui_components::ActionButton;
 use crate::State;
 
-pub(crate) fn contextual_header(state: &State, kit: &Kit) -> El {
-    rune::row()
+pub(crate) fn contextual_header(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    let analysis = state.inbox_qa.source.as_ref().is_some_and(|source| {
+        source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis)
+            || published_run(state, source).is_some()
+    });
+    let header = rune::row()
         .key("inbox-contextual-header")
         .w_full()
         .center_y()
@@ -43,7 +48,18 @@ pub(crate) fn contextual_header(state: &State, kit: &Kit) -> El {
                 .color(kit.c.std_text)
                 .grow(1.0)
                 .min_w(0.0),
-        )
+        );
+    if analysis {
+        return header.child(
+            ActionButton::new("Review product")
+                .key(inbox::CLOSE_TOGGLE)
+                .icon(&icons::CHEVRON_LEFT)
+                .on_press_tx(State::close_inbox)
+                .build(kit, preferences, None)
+                .autofocus(),
+        );
+    }
+    header
         .children(
             state
                 .supports_inbox_threads()
@@ -76,6 +92,13 @@ fn published_run<'a>(
 ) -> Option<(&'a AnalysisRun, Option<&'a str>)> {
     if source.reference.kind != ChatSourceKind::Job {
         return None;
+    }
+    if let Some(modal) = &state.analysis.product_modal {
+        if let crate::app::Load::Ready(run) = &modal.run {
+            if run.job_id == source.reference.id && crate::analysis::published(run) {
+                return Some((run, None));
+            }
+        }
     }
     if let Some(snapshot) = state
         .analysis
@@ -118,16 +141,22 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
         || kind.to_owned(),
         |(run, _)| format!("{kind} · Revision {}", run.scope.revision),
     );
-    let title = product
-        .map(|(run, _)| run.lens.label())
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| {
-            if source.title.trim().is_empty() {
-                kind
-            } else {
-                &source.title
-            }
-        });
+    let title = if source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis)
+        && !source.title.trim().is_empty()
+    {
+        source.title.as_str()
+    } else {
+        product
+            .map(|(run, _)| run.lens.label())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| {
+                if source.title.trim().is_empty() {
+                    kind
+                } else {
+                    &source.title
+                }
+            })
+    };
     let dataset = product.and_then(|(_, dataset)| dataset);
     Some(
         rune::col()

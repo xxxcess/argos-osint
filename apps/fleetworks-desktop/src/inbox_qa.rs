@@ -1559,7 +1559,7 @@ impl State {
                     .is_some_and(|source| self.can_ask_about_inbox_source(source)))
     }
 
-    fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
+    pub(crate) fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
         matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
             && self.permits_chat_source(source)
             && (source.kind != ChatSourceKind::Job || !self.triage_job_is_shared(&source.id))

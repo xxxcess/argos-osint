@@ -1747,7 +1747,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     let inbox_dock_width = state
         .inbox_dock_width()
-        .filter(|_| !state.has_active_confirmation());
+        .filter(|_| !state.has_active_confirmation() && !state.analysis_product_assistant());
     let workspace_room = workspace_width.map(|width| width - inbox_dock_width.unwrap_or(0.0));
     let assistant_room = if state.assistant.enabled && state.connected() && !gateway_page {
         workspace_room
@@ -1967,8 +1967,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         crate::command_panel::view(state, &kit, preferences, compact_shell, &mut layers);
     }
 
-    if let Some(drawer) = crate::inbox::drawer(state, cx, &kit, preferences) {
-        layers.push(drawer);
+    if !state.analysis_product_assistant() {
+        layers.extend(crate::inbox::drawer(state, cx, &kit, preferences));
     }
     views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
 

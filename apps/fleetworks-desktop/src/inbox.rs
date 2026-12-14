@@ -2378,7 +2378,7 @@ fn body(
                 .grow(1.0)
                 .min_h(0.0)
                 .child(if state.inbox_contextual_surface() {
-                    crate::inbox_qa::contextual_header(state, kit)
+                    crate::inbox_qa::contextual_header(state, kit, preferences)
                 } else {
                     tab_strip(state, kit, preferences, active_job_count)
                 })

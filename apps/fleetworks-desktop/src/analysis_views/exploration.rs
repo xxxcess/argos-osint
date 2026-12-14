@@ -336,7 +336,7 @@ fn progress(
     let sidebar = !exploration.studio.focus && width >= 770.0;
     let inspector = !exploration.studio.focus && width >= 940.0 && !state.inbox_is_docked();
     let visual_width =
-        (width - if sidebar { 184.0 } else { 0.0 } - if inspector { 250.0 } else { 0.0 } - 26.0)
+        (width - if sidebar { 184.0 } else { 0.0 } - if inspector { 300.0 } else { 0.0 } - 26.0)
             .clamp(220.0, 1024.0);
     let visual = match selected {
         Phase::Ingest => ingest(snapshot, kit),
@@ -455,7 +455,7 @@ fn progress(
                             )
                         },
                     )
-                    .w(238.0)
+                    .w(288.0)
             }));
     let title = rune::col()
         .min_w(146.0)
@@ -1058,7 +1058,7 @@ fn finding_step(
         .children(super::published_coverage(run, kit));
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
-            ActionButton::new(format!("{} / {}", step + 1, candidates.len()))
+            ActionButton::new(format!("Findings {} of {}", step + 1, candidates.len()))
                 .key(FINDINGS_KEY)
                 .icon(&icons::CHEVRON_DOWN)
                 .on_press(|state: &mut State| {

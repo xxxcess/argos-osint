@@ -86,6 +86,9 @@ pub(crate) struct Overlay<'a> {
     pub(crate) plan: Option<&'a [Command]>,
     pub(crate) alternative: bool,
     pub(crate) reduced_motion: bool,
+    /// Recent archived positions of the replay's selected unit.
+    pub(crate) previous_positions: &'a [Cell],
+    pub(crate) selected_position: Option<Cell>,
 }
 
 /// Cells caught by this turn's explosions, and units hit by ghosts this turn.
@@ -320,6 +323,9 @@ pub(crate) fn board(
         let mut row = rune::row().gap(0.0);
         for x in 0..rules.board_size {
             let cell = Cell::new(x, y);
+            let selected_position = overlay.selected_position == Some(cell);
+            let previous_position =
+                !selected_position && overlay.previous_positions.contains(&cell);
             let traced = overlay
                 .trace
                 .is_some_and(|trace| trace.cells.contains(&cell));
@@ -390,14 +396,16 @@ pub(crate) fn board(
                 .center()
                 .fill(fill)
                 .border(
-                    if overlay.cursor == Some(cell) {
+                    if selected_position || overlay.cursor == Some(cell) {
                         2.0
                     } else if control {
                         1.0
                     } else {
                         0.5
                     },
-                    if overlay.cursor == Some(cell) {
+                    if selected_position {
+                        kit.c.border_focus
+                    } else if overlay.cursor == Some(cell) {
                         theme::hex(theme::ACCENT_HIGHLIGHT)
                     } else if control {
                         StatusTone::Accent.fg().alpha(0.78)
@@ -406,6 +414,17 @@ pub(crate) fn board(
                     },
                 )
                 .a11y_hidden();
+            if previous_position {
+                tile = tile.child(
+                    rune::row()
+                        .key(format!("{key}-position-{x}-{y}"))
+                        .size(5.0, 5.0)
+                        .radius(2.5)
+                        .absolute(2.0, 2.0)
+                        .fill(StatusTone::Cyan.fg())
+                        .a11y_hidden(),
+                );
+            }
             if structure {
                 tile = tile.child(
                     rune::row()
@@ -1002,7 +1021,7 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
     body
 }
 
-fn clock_label(hour: u8) -> String {
+pub(crate) fn clock_label(hour: u8) -> String {
     let phase = match hour {
         0 => " · Midnight",
         12 => " · Noon",
@@ -1910,6 +1929,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
             plan: preview.map(|(plan, _)| plan),
             alternative: preview.is_some_and(|(_, alternate)| alternate),
             reduced_motion: preferences.reduced_motion,
+            ..Overlay::default()
         },
         size,
         kit,

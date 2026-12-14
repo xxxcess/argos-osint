@@ -1618,6 +1618,7 @@ mod native {
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
+                ("bbk-studio-replay", bbk_scenes::studio_replay),
                 ("bbk-studio-why", bbk_scenes::studio_why),
                 ("bbk-studio-long-name", bbk_scenes::studio_long_name),
                 ("bbk-studio-alternative", bbk_scenes::studio_alternative),

@@ -97,7 +97,9 @@ The `bbk-trainer` command records V4 transitions using the same observation and 
 
 The timeline shows recorded turn-end frames. **Public** shows both sides at each recorded turn end and includes public events and Auto pilot identity and source. V4 player playback uses the acting unit’s closed-turn observation and projected events. Legacy player timelines also step individual events by replaying the recorded effects into the view.
 
-Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. Wide replay windows show playback and the selected turn details side by side. Compact windows stack the details below the board. Use **Focus board** to hide the details while keeping the playback controls. Switching perspective clears the previous projection and restores the selected recorded turn when it is available in the new view.
+The replay shows the saved clock alongside the board. The position panel uses up to six recent snapshots for the selected turn’s unit, including the selected turn itself. Missing snapshots and positions outside the selected perspective appear as gaps. Board marks stop at the first gap. Recorded squares show where the unit appeared at the end of those turns.
+
+Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. The position panel sits beside the board when space permits. Compact windows place the full turn details below the playback area. **Focus board** keeps playback controls in view. Switching perspective clears the previous projection and restores the selected recorded turn when available. **Back to Apps** returns to the launcher without sending a game action.
 
 ### Why this move?
 

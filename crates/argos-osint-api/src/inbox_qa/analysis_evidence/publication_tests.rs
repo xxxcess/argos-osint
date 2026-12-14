@@ -100,7 +100,7 @@ fn follow_up_selects_the_breakdown_and_its_own_stored_examples() {
     let overall_id = run.findings[0].id.as_deref().unwrap();
     let breakdown_id = run.findings[1].id.as_deref().unwrap();
     let selected = finding_explanation(&run, breakdown_id, ProductTopic::Summary).unwrap();
-    assert!(selected.contains("54 to 72 minutes"), "{selected}");
+    assert!(selected.contains("54.0 to 72.0 minutes"), "{selected}");
     assert!(
         selected.contains("4 eligible rows in the breakdown"),
         "{selected}"

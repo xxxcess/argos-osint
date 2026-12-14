@@ -321,6 +321,8 @@ def settled_turn(pages, first, expected_state, *, timing=""):
 
 
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
+    button_roles = (atspi.ROLE_PUSH_BUTTON, atspi.ROLE_TOGGLE_BUTTON)
+
     def find(key, *, button=False, label=None):
         # Match the process we launched, even if another application is registered.
         for window in app_roots(app, registry):
@@ -331,7 +333,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                 state = node.getState()
                 if state.contains(atspi.STATE_DEFUNCT):
                     continue
-                if button and (node.getRole() != atspi.ROLE_PUSH_BUTTON or not state.contains(atspi.STATE_ENABLED)):
+                if button and (node.getRole() not in button_roles or not state.contains(atspi.STATE_ENABLED)):
                     continue
                 return node
         return None
@@ -348,7 +350,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                 state = node.getState()
                 if state.contains(atspi.STATE_DEFUNCT):
                     continue
-                if key in buttons and (node.getRole() != atspi.ROLE_PUSH_BUTTON
+                if key in buttons and (node.getRole() not in button_roles
                                        or not state.contains(atspi.STATE_ENABLED)):
                     continue
                 found[key] = node

@@ -2,6 +2,8 @@
 import React, { useState } from "react";
 import { View, Text, Image, Pressable, StyleSheet } from "react-native";
 import type { Article } from "@argos/api-client";
+import { glassProps } from "@argos/ui";
+import { articleDomainLabel } from "../article-domain-label";
 import { intelColors as c, intelRadius } from "../../shell/intel-theme";
 import { intelFonts } from "../../shell/intel-fonts";
 import { TemperatureTag } from "../temperatureTag";
@@ -37,6 +39,7 @@ export function ArticleCard({
     source && a.author ? `${source} · ${a.author}` : source || a.author;
   return (
     <Pressable
+      {...glassProps.card}
       testID={`article-card-${a.id}`}
       accessibilityRole="button"
       accessibilityLabel={`Open Focus Brief: ${a.title}`}
@@ -47,15 +50,15 @@ export function ArticleCard({
       onHoverOut={() => setHovered(false)}
       style={({ pressed }) => [
         s.card,
+        thumbnail && s.withThumbnail,
         (hovered || focused || pressed) && {
           borderColor: c.accent,
-          backgroundColor: c.panelRaised,
         },
       ]}
     >
       <View style={s.content}>
         <View style={s.meta}>
-          <Text style={s.category}>{a.category.toUpperCase()}</Text>
+          <Text style={s.category}>{articleDomainLabel(a)}</Text>
           <TemperatureTag value={a.temperature} />
           <Text style={s.date}>{a.published_at.slice(0, 10)}</Text>
         </View>
@@ -83,7 +86,6 @@ export function ArticleCard({
 }
 const s = StyleSheet.create({
   card: {
-    minHeight: bulletinCardMinHeight,
     flexDirection: "row",
     alignItems: "stretch",
     gap: 12,
@@ -94,6 +96,7 @@ const s = StyleSheet.create({
     backgroundColor: c.panel,
     minWidth: 0,
   },
+  withThumbnail: { minHeight: bulletinCardMinHeight },
   thumb: {
     width: bulletinThumb,
     height: bulletinThumb,

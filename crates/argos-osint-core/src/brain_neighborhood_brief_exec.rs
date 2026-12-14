@@ -16,15 +16,16 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::brain_neighborhood_brief::{
-    output_schema, validate_generated, NeighborhoodBrief, NeighborhoodInput, PACKET_BYTES_MAX,
+    validate_generated, NeighborhoodBrief, NeighborhoodInput, PACKET_BYTES_MAX,
+};
+use crate::model_exec::{
+    execute_chat, resolve_operation_routes, ModelOperationError, OperationScope, RoleRuntime,
 };
 use crate::provider::ChatMessage;
 use crate::provider_adapters::ResponseContract;
-use crate::recon::model_exec::{
-    execute_chat, resolve_operation_routes, ModelOperationError, OperationScope, RoleRuntime,
-};
 use crate::summarization::{
     sha_hex, CoverageMeta, SummarizationMode, SummaryRequest, SummaryResult,
 };
@@ -139,7 +140,16 @@ pub enum Delivery {
 /// Request identity. `fingerprint` summarizes the effective role
 /// configuration and route chain (no secrets).
 pub fn build_request(input: &NeighborhoodInput, fingerprint: &str) -> SummaryRequest {
+    let started = std::time::Instant::now();
     let text = serde_json::to_string(input).unwrap_or_default();
+    crate::intel_recon::brief_timing::note(
+        crate::intel_recon::brief_timing::Phase::Packet,
+        started.elapsed(),
+    );
+    crate::intel_recon::brief_timing::emit_observation(
+        "neighborhood_request",
+        serde_json::json!({"elapsed_us":started.elapsed().as_micros() as u64,"packet_bytes":text.len()}),
+    );
     SummaryRequest {
         mode: SummarizationMode::TopologyNeighborhood,
         sources: vec![crate::summarization::SummarySource {
@@ -157,9 +167,11 @@ pub fn build_request(input: &NeighborhoodInput, fingerprint: &str) -> SummaryReq
         required_fields: Vec::new(),
         model: fingerprint.to_string(),
         provider: "role-chain".into(),
-        prompt_version: SummarizationMode::TopologyNeighborhood
-            .prompt_version()
-            .into(),
+        prompt_version: format!(
+            "{}:{}",
+            SummarizationMode::TopologyNeighborhood.prompt_version(),
+            crate::provider::structured_text::VERSION
+        ),
         preprocessing: serde_json::json!({"output": "structured_brief"}),
         deterministic: None,
     }
@@ -171,7 +183,7 @@ pub fn route_fingerprint(runtime: &RoleRuntime) -> String {
     let (routes, secrets) = resolve_operation_routes(
         &runtime.auth,
         &runtime.settings,
-        "summarization",
+        "brain_summary",
         Some(OPERATION),
     );
     let rows: Vec<String> = routes
@@ -206,7 +218,20 @@ pub(crate) fn fallback_result(req: &SummaryRequest, fallback: &NeighborhoodBrief
             .unwrap_or_default(),
         model: "deterministic".into(),
         prompt_version: req.prompt_version.clone(),
-        coverage: CoverageMeta::default(),
+        coverage: CoverageMeta {
+            partial: matches!(
+                fallback.coverage.status,
+                crate::brain_neighborhood_brief::CoverageStatus::Limited
+                    | crate::brain_neighborhood_brief::CoverageStatus::Missing
+            ),
+            omitted: vec![format!(
+                "{} nodes and {} relationships omitted; {} payload reads skipped",
+                fallback.coverage.omitted_nodes,
+                fallback.coverage.omitted_edges,
+                fallback.coverage.payload_reads_skipped
+            )],
+            notes: fallback.footer(),
+        },
         fallback: true,
         source_hashes: Vec::new(),
         provider: "local".into(),
@@ -233,6 +258,65 @@ pub(crate) fn delivered(result: &SummaryResult) -> Option<Generated> {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default(),
     })
+}
+
+/// Deliver only an upgrade bound to this exact frozen packet and contract.
+/// A retained cache row cannot authorize a different basis or foreign refs.
+pub(crate) fn delivered_for(req: &SummaryRequest, result: &SummaryResult) -> Option<Generated> {
+    if result.prompt_version != req.prompt_version
+        || result.source_hashes
+            != req
+                .sources
+                .iter()
+                .map(|source| source.hash.clone())
+                .collect::<Vec<_>>()
+    {
+        return None;
+    }
+    let input: NeighborhoodInput = serde_json::from_str(&req.sources.first()?.text).ok()?;
+    let generated = delivered(result)?;
+    if generated.brief.basis_key != input.basis_key || generated.brief.seed != input.seed {
+        return None;
+    }
+    // An explicit empty model answer retains the exact host fallback. Its
+    // references can cover records omitted only from the smaller model packet.
+    if generated.route == "deterministic"
+        && decode_request(req)
+            .ok()
+            .is_some_and(|(_, fallback)| fallback == generated.brief)
+    {
+        return Some(generated);
+    }
+    let nodes: std::collections::BTreeSet<_> = input
+        .nodes
+        .iter()
+        .map(|node| node.node.id.as_str())
+        .collect();
+    let edges: std::collections::BTreeSet<_> = input
+        .edges
+        .iter()
+        .map(|edge| edge.edge.id.as_str())
+        .collect();
+    if generated
+        .brief
+        .references
+        .iter()
+        .any(|reference| match &reference.target {
+            crate::brain_neighborhood_brief::BasisTarget::Node(id) => !nodes.contains(id.as_str()),
+            crate::brain_neighborhood_brief::BasisTarget::Edge(id) => !edges.contains(id.as_str()),
+        })
+        || generated.brief.items().any(|item| {
+            item.node_ids.iter().any(|id| !nodes.contains(id.as_str()))
+                || item.edge_ids.iter().any(|id| !edges.contains(id.as_str()))
+                || item
+                    .basis
+                    .iter()
+                    .any(|index| *index == 0 || *index > generated.brief.references.len())
+        })
+    {
+        return None;
+    }
+    Some(generated)
 }
 
 /// Decode what a worker needs from a stored flush request.
@@ -270,6 +354,28 @@ fn classify(error: &anyhow::Error) -> GenerationFailure {
     }
 }
 
+/// The classified answer of one summary generation.
+enum SummaryAnswer {
+    /// Explicit `Result: none` with its reason: a valid empty result, never
+    /// a rejection. The deterministic brief stays the served content.
+    Empty(String),
+    /// Section blocks converted to the cached Brief DTO.
+    Sections(Value),
+}
+
+fn summary_answer(raw: &str) -> anyhow::Result<SummaryAnswer> {
+    let document =
+        crate::provider::structured_text::parse(raw).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if document.blocks.is_empty() {
+        return Ok(SummaryAnswer::Empty(
+            document.empty_reason.unwrap_or_default(),
+        ));
+    }
+    Ok(SummaryAnswer::Sections(
+        crate::provider::structured_text::summary_value(raw)?,
+    ))
+}
+
 /// Run one generation with the full Summarization role chain. The chain owns
 /// provider retries (Summarization attempt cap, summarization timeouts);
 /// nothing here retries. Output is buffered and validated whole.
@@ -281,12 +387,52 @@ pub async fn generate(
     req: &SummaryRequest,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Generated, GenerationFailure> {
+    let measured_at = std::time::Instant::now();
+    let clock = crate::intel_recon::brief_timing::StageClock::default();
+    // Allocate the large role-chain operation before wrapping it in the
+    // task-local clock, so callers and scope polling keep small frames.
+    let operation = Box::pin(generate_measured(
+        runtime,
+        db_path,
+        operation_id,
+        task,
+        req,
+        cancel,
+    ));
+    let result = crate::intel_recon::brief_timing::with_clock(clock.clone(), operation).await;
+    let (outcome, requests) = match &result {
+        Ok(value) => ("generated", Some(value.requests)),
+        Err(_) => ("failed_or_cancelled", None),
+    };
+    crate::intel_recon::brief_timing::emit(&clock, measured_at.elapsed(), outcome, 0, OPERATION);
+    crate::intel_recon::brief_timing::emit_observation(
+        "neighborhood_provider",
+        serde_json::json!({"provider_calls":requests,"outcome":outcome}),
+    );
+    result
+}
+
+async fn generate_measured(
+    runtime: &RoleRuntime,
+    db_path: Option<&Path>,
+    operation_id: &str,
+    task: Option<(&str, i64)>,
+    req: &SummaryRequest,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Generated, GenerationFailure> {
+    if !req
+        .prompt_version
+        .ends_with(crate::provider::structured_text::VERSION)
+    {
+        return Err(GenerationFailure::new(FailureKind::Rejected,
+            "legacy summary generation superseded; request a current text-contract generation (retained evidence and fallback are unchanged)"));
+    }
     let (input, fallback) = decode_request(req)
         .map_err(|e| GenerationFailure::new(FailureKind::Storage, e.to_string()))?;
     let (routes, _) = resolve_operation_routes(
         &runtime.auth,
         &runtime.settings,
-        "summarization",
+        "brain_summary",
         Some(OPERATION),
     );
     if routes.iter().all(|r| r.skip_reason.is_some()) {
@@ -299,8 +445,9 @@ pub async fn generate(
         ChatMessage {
             role: "system".into(),
             content: format!(
-                "{} Reply with one JSON object with arrays overview, connections, interpretation and limits; each item is {{\"text\": string, \"basis\": [packet refs such as N1 or E2 only; never record ids]}}.",
-                crate::summarization::system_prompt(SummarizationMode::TopologyNeighborhood)
+                "{} Use readable sections Current State, Significant Developments, Actor Relationships, Cross-Domain Implications, Emerging Signals, Conditional Outlook, Evidence, and Limitations. Omit unsupported sections; each supported section is one or two complete text blocks. Text is prose and Basis lists packet references such as N1 or E2, never record IDs. Use the same fields for each section.\n{}",
+                crate::summarization::system_prompt(SummarizationMode::TopologyNeighborhood),
+                crate::provider::structured_text::instructions("current state")
             ),
             tool_call_id: None,
             tool_calls: vec![],
@@ -312,37 +459,67 @@ pub async fn generate(
             tool_calls: vec![],
         },
     ];
-    let mut scope = OperationScope::new(operation_id, "summarization")
+    let mut scope = OperationScope::new(operation_id, "brain_summary")
         .with_operation(OPERATION)
         .with_input_revision(&input.basis_key)
-        .for_summarization(ResponseContract::GeneratedJson {
-            name: "topology_neighborhood_brief".into(),
-            schema: Some(output_schema(&input)),
-        });
+        .for_summarization(ResponseContract::Prose)
+        .with_structured_text();
     if let Some((id, epoch)) = task {
         scope = scope.with_task(id).with_task_epoch(epoch);
     }
-    let (raw, report) = execute_chat(
-        &runtime.auth,
-        &runtime.settings,
-        &scope,
-        &messages,
-        |raw| {
-            validate_generated(&input, &fallback, raw)
-                .map(|_| ())
-                .map_err(|e| format!("brief rejected: {e}"))
-        },
-        cancel,
-        None,
-        None,
-        db_path,
-        false,
+    let (raw, report) = crate::intel_recon::brief_timing::timed(
+        crate::intel_recon::brief_timing::Phase::Model,
+        execute_chat(
+            &runtime.auth,
+            &runtime.settings,
+            &scope,
+            &messages,
+            |raw| match summary_answer(raw) {
+                Ok(SummaryAnswer::Empty(_)) => Ok(()),
+                Ok(SummaryAnswer::Sections(value)) => {
+                    validate_generated(&input, &fallback, &value.to_string())
+                        .map(|_| ())
+                        .map_err(|e| format!("brief rejected: {e}"))
+                }
+                Err(error) => Err(format!("brief rejected: {error}")),
+            },
+            cancel,
+            None,
+            None,
+            db_path,
+            false,
+        ),
     )
     .await
     .map_err(|e| classify(&e))?;
-    let validated = validate_generated(&input, &fallback, &raw).map_err(|e| {
+    let converted = match summary_answer(&raw) {
+        // An explicit `Result: none` summary is a valid empty result, never a
+        // rejection: the deterministic brief remains the cached content and
+        // the audit note records why no generated sections exist.
+        Ok(SummaryAnswer::Empty(reason)) => {
+            return Ok(Generated {
+                brief: fallback,
+                route: "deterministic".into(),
+                requests: report.requests,
+                host_notes: vec![format!("explicit empty summary: {reason}")],
+            });
+        }
+        Ok(SummaryAnswer::Sections(converted)) => converted,
+        Err(error) => {
+            return Err(GenerationFailure::new(
+                FailureKind::Rejected,
+                error.to_string(),
+            ))
+        }
+    };
+    let validation_at = std::time::Instant::now();
+    let validated = validate_generated(&input, &fallback, &converted.to_string()).map_err(|e| {
         GenerationFailure::new(FailureKind::Rejected, format!("brief rejected: {e}"))
     })?;
+    crate::intel_recon::brief_timing::note(
+        crate::intel_recon::brief_timing::Phase::Validation,
+        validation_at.elapsed(),
+    );
     let route = report
         .effective_route
         .and_then(|i| routes.get(i as usize))
@@ -418,5 +595,36 @@ impl WatchLimits {
             max_poll_errors: 5,
             deadline: std::time::Duration::from_secs(per_attempt * cap + 60),
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_answer_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_empty_summary_is_a_valid_empty_result() {
+        let raw = "argos-text-v1\nResult: none\nReason: The neighborhood has no recorded connections yet.";
+        match summary_answer(raw).expect("explicit empty parses") {
+            SummaryAnswer::Empty(reason) => {
+                assert!(reason.contains("no recorded connections"));
+            }
+            SummaryAnswer::Sections(_) => panic!("empty result misread as sections"),
+        }
+    }
+
+    #[test]
+    fn summary_sections_convert_and_malformed_output_is_rejected() {
+        let raw = "argos-text-v1\n## Overview\nText: Two actors connect here.\nBasis: N1; E2\nEnd";
+        match summary_answer(raw).expect("sections parse") {
+            SummaryAnswer::Sections(value) => {
+                assert_eq!(value["overview"][0]["basis"][0], "N1");
+            }
+            SummaryAnswer::Empty(_) => panic!("sections misread as empty"),
+        }
+        // A parse failure is never an empty success.
+        assert!(summary_answer("argos-text-v1\n## Overview\nText: no basis\nEnd").is_err());
+        assert!(summary_answer("not the text contract").is_err());
+        assert!(summary_answer("argos-text-v1").is_err());
     }
 }

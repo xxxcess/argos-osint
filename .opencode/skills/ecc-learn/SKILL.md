@@ -3,4 +3,4 @@ name: ecc-learn
 description: Propose reusable Argos practices from verified work.
 ---
 
-Propose one reusable practice grounded in verified work, with exact wording and target file. Obtain approval before persistent instruction edits unless already authorized. Keep task facts local; curate lasting decisions per `docs/wiki/code/planning-artifacts.md`.
+Run [Fleetworks retro](../fleetworks-retro/SKILL.md) for the requested workflow. Follow the active role’s permissions and assigned paths. Include the proposed wording and its tradeoff when handing off an instruction change.

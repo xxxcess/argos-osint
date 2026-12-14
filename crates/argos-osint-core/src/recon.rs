@@ -11,10 +11,13 @@ pub use graph::{
 };
 pub mod diversity;
 pub(crate) mod investigation;
-pub mod model_exec;
+pub use crate::model_exec;
 mod orchestrate;
+pub(crate) use orchestrate::BudgetedOutcome;
 mod picker;
-pub mod tool_runner;
+pub use crate::osint::tool_runner;
+pub use crate::osint::CreditHold;
+mod tool_budget;
 
 use crate::{
     osint::{self, Executor, ToolResult},
@@ -23,6 +26,11 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use backend::{legacy_side_store_path, ReconStore};
+
+pub use crate::brain_query::{InsightSource, InsightView};
+pub use crate::cancellation::cancel_with_notify;
+use crate::cancellation::wait_cancel;
+pub use crate::storage::thread_history::{Message, Thread};
 use chrono::Utc;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -47,17 +55,6 @@ pub fn id(prefix: &str) -> String {
 }
 fn now() -> String {
     Utc::now().to_rfc3339()
-}
-pub(crate) fn same_budget_month(stored: &str) -> bool {
-    let now = Utc::now().format("%Y-%m").to_string();
-    stored.starts_with(&now)
-}
-#[derive(Clone, Debug)]
-pub struct CreditHold {
-    pub id: String,
-    pub provider: String,
-    pub trial_credits: u32,
-    pub allowance_credits: u32,
 }
 
 /// Title stored until the Recon model names the investigation from the first question.
@@ -130,7 +127,8 @@ async fn investigation_title(
         ),
         chat("user", format!("<user_query>\n{source}\n</user_query>")),
     ];
-    let scope = model_exec::OperationScope::new("investigation-title", "recon");
+    let scope = model_exec::OperationScope::new("investigation-title", "recon_agent")
+        .with_format(model_exec::ResponseFormat::Prose);
     let cancel = Arc::new(AtomicBool::new(false));
     let titled = match model_exec::execute_chat(
         auth,
@@ -168,7 +166,7 @@ fn snapshot_secret(auth: &AuthFile, snapshot: &str) -> Result<crate::secrets::Pr
     secret.model = model.into();
     Ok(secret)
 }
-fn explicit_entities(text: &str) -> Vec<(String, String)> {
+pub(crate) fn explicit_entities(text: &str) -> Vec<(String, String)> {
     let mut found = HashSet::new();
     for token in
         text.split(|c: char| c.is_whitespace() || [',', ';', '(', ')', '[', ']'].contains(&c))
@@ -212,28 +210,6 @@ fn explicit_entities(text: &str) -> Vec<(String, String)> {
         }
     }
     found.into_iter().collect()
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Thread {
-    pub id: String,
-    pub title: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub draft: String,
-    pub scroll: i64,
-    /// When set, synthesis writes Brain claims for answers produced from then on.
-    #[serde(default)]
-    pub recall_insights: bool,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Message {
-    pub id: String,
-    pub thread_id: String,
-    pub sequence: i64,
-    pub role: String,
-    pub content: String,
-    pub run_id: Option<String>,
-    pub created_at: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
@@ -302,56 +278,6 @@ pub struct Call {
     pub result: Option<ToolResult>,
     pub started_at: String,
     pub completed_at: Option<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct InsightSource {
-    pub thread_id: Option<String>,
-    pub run_id: Option<String>,
-    pub answer_id: String,
-    pub call_id: String,
-    pub source_url: Option<String>,
-    pub deleted_origin: bool,
-    /// Publisher time of an Atlas article. Empty for recon tool results.
-    #[serde(default)]
-    pub published_at: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct InsightView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<crate::brain_query::InsightMetadata>,
-    pub memory_id: String,
-    pub entity: String,
-    pub predicate: String,
-    pub object_value: String,
-    pub topic: String,
-    pub classification: String,
-    pub confidence: f64,
-    pub sources: Vec<InsightSource>,
-    pub related: Vec<String>,
-}
-impl InsightView {
-    pub fn presentation(&self) -> String {
-        if let Some(metadata) = &self.metadata {
-            format!(
-                "{} · {} → {} · {} · {} · {}",
-                self.entity,
-                self.predicate,
-                self.object_value,
-                metadata.insight_kind,
-                metadata.lifecycle,
-                metadata.assessment.relation
-            )
-        } else {
-            format!(
-                "{} · {} → {} · legacy/{} · unassessed · {:.0}%",
-                self.entity,
-                self.predicate,
-                self.object_value,
-                self.classification,
-                self.confidence * 100.0
-            )
-        }
-    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecallInsight {
@@ -467,6 +393,9 @@ pub struct Plan {
     /// Latest turn-deadline breakdown (`Deadline 6m 10s: 11 calls, ~52k chars evidence`).
     #[serde(default)]
     pub deadline_note: String,
+    /// Completed replanning passes this turn. At most one material-gap replan runs.
+    #[serde(default, skip_serializing_if = "replans_is_zero")]
+    pub replans: u8,
 }
 
 /// A Recon-derived directive: a goal the turn has to meet, never a tool plan. `targets`
@@ -489,6 +418,18 @@ pub struct Directive {
     /// grounded-query rules; empty means the deterministic query is used.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub query: String,
+    /// Evidence the directive needs, from the plan's `Required evidence` field. Rust
+    /// never regenerates it: discovery and the material-gap decision read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_evidence: Vec<String>,
+    /// Grounded query candidates from the plan's `Queries` field, produced once per
+    /// plan and reused by discovery instead of a second model call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
+    /// Earlier directive ids this directive waits for, from the plan's `Depends on`
+    /// field. Backward references only, so a plan checkpoint can never carry a cycle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 /// Where one tool input came from.
@@ -524,6 +465,27 @@ pub struct Binding {
     /// and derived-question handles. Hunter inputs require a primary-provider source.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_tool: String,
+    /// Catalog actor the value is associated with, when the evidence or the shared
+    /// catalog establishes the pairing. Empty when nothing ties the value to an actor:
+    /// appearance alone never proves ownership.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor: String,
+    /// Half-open byte span of the value's first occurrence in the observation that
+    /// yielded it, when known (both zero otherwise). Evidence stays verifiable.
+    #[serde(default, skip_serializing_if = "span_is_zero")]
+    pub span_start: usize,
+    #[serde(default, skip_serializing_if = "span_is_zero")]
+    pub span_end: usize,
+}
+
+/// Serde skip helper for the default unknown span (`0, 0`).
+fn span_is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Serde skip helper for a zero replan count.
+fn replans_is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 /// One tool-picker request and its outcome.
@@ -1481,6 +1443,14 @@ fn page_needs_compact(value: &Value) -> bool {
     ) && value.to_string().chars().count() > PAGE_CONTEXT_CHARS
 }
 
+/// Whether any gathered result sits past the compaction size threshold. Compaction is
+/// threshold-only: results under the bound reach synthesis as they were observed.
+fn needs_evidence_compaction(results: &[(String, ToolResult)]) -> bool {
+    results
+        .iter()
+        .any(|(_, result)| page_needs_compact(&result.observations))
+}
+
 fn directive_goals_line(plan: &Plan) -> String {
     let goals: Vec<String> = plan
         .directives
@@ -1747,7 +1717,9 @@ async fn compact_page(
             ),
         ),
     ];
-    let scope = model_exec::OperationScope::new("compact-page", "summarization").with_run(run_id);
+    let scope = model_exec::OperationScope::new("compact-page", "recon_agent")
+        .with_run(run_id)
+        .with_format(model_exec::ResponseFormat::Prose);
     match model_exec::execute_chat(
         auth,
         settings,
@@ -1776,6 +1748,7 @@ async fn compact_page(
         Err(_) => Ok(page_excerpt(&result.observations)),
     }
 }
+#[cfg(test)]
 fn parse_json(text: &str) -> Result<Value> {
     let trimmed = text
         .trim()
@@ -2238,7 +2211,7 @@ impl Service {
                     credits_reported: None,
                 },
             },
-            _ = wait_cancel(cancel.clone()) => ToolResult {
+            _ = wait_cancel(&cancel) => ToolResult {
                 tool_id: tool_id.into(),
                 inputs,
                 status: "cancelled".into(),
@@ -2391,8 +2364,8 @@ impl Service {
         mut progress: impl FnMut(TurnEvent) + Send,
     ) -> Result<Run> {
         ensure!(!question.trim().is_empty(), "question is empty");
-        let recon_secret = provider::role_secret(&self.auth, &self.settings, "recon")?;
-        let synthesis_secret = provider::role_secret(&self.auth, &self.settings, "synthesis")?;
+        let recon_secret = provider::role_secret(&self.auth, &self.settings, "recon_agent")?;
+        let synthesis_secret = provider::role_secret(&self.auth, &self.settings, "recon_analyst")?;
         let picker_secret = provider::role_secret(&self.auth, &self.settings, "tool-picker")?;
         let store = ReconStore::open(&self.db_path).await?;
         let turn = store.add_message(tid, "user", question, None).await?;
@@ -2563,9 +2536,9 @@ impl Service {
             .unwrap_or((0, String::new()));
         let resume_gen = prev_gen + 1;
         let _ = store.begin_synthesis(rid, resume_gen, &last_draft).await;
-        let recon_secret = provider::role_secret(&self.auth, &self.settings, "recon")
+        let recon_secret = provider::role_secret(&self.auth, &self.settings, "recon_agent")
             .or_else(|_| snapshot_secret(&self.auth, &run.recon_model))?;
-        let synthesis_secret = provider::role_secret(&self.auth, &self.settings, "synthesis")
+        let synthesis_secret = provider::role_secret(&self.auth, &self.settings, "recon_analyst")
             .or_else(|_| snapshot_secret(&self.auth, &run.synthesis_model))?;
         ensure!(store.restart_run(rid).await?, "run could not restart");
         drop(store);
@@ -2811,7 +2784,7 @@ impl Service {
                                 credits_reported: None,
                             },
                         },
-                        _ = wait_cancel(cancel.clone()) => ToolResult {
+                        _ = wait_cancel(&cancel) => ToolResult {
                             tool_id: call.tool_id.clone(),
                             inputs: call.arguments.clone(),
                             status: "cancelled".into(),
@@ -2926,11 +2899,9 @@ impl Service {
                 withheld
             }))
         };
-        let synthesis_results = if self.settings.nlp.mode != crate::nlp::Mode::Off
-            || results
-                .iter()
-                .any(|(_, result)| page_needs_compact(&result.observations))
-        {
+        let synthesis_results = if needs_evidence_compaction(results) {
+            // Compaction runs only at the size threshold: results under
+            // `PAGE_CONTEXT_CHARS` reach synthesis as they were observed.
             progress(TurnEvent::Stage("compacting evidence".into()));
             ReconStore::open(&self.db_path)
                 .await?
@@ -3041,8 +3012,9 @@ impl Service {
         }
         drop(store);
         let op_id = format!("{}-synthesis", run.id);
-        let scope = model_exec::OperationScope::new(&op_id, "synthesis")
+        let scope = model_exec::OperationScope::new(&op_id, "recon_analyst")
             .with_run(&run.id)
+            .with_format(model_exec::ResponseFormat::Prose)
             .with_generation(generation);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
@@ -3117,7 +3089,8 @@ impl Service {
         if let Err(error) = validate_citations(&answer, results) {
             progress(TurnEvent::AnswerNote("fixing citations…".into()));
             let repair_op_id = format!("{}-synthesis-repair", run.id);
-            let repair_scope = model_exec::OperationScope::new(&repair_op_id, "synthesis")
+            let repair_scope = model_exec::OperationScope::new(&repair_op_id, "recon_analyst")
+                .with_format(model_exec::ResponseFormat::Prose)
                 .with_run(&run.id)
                 .with_generation(generation);
             let repair = [
@@ -3335,7 +3308,7 @@ impl Service {
         }
         drop(store);
         let packet:Vec<_>=evidence.iter().filter(|(_,r)|r.status=="completed").map(|(id,r)|json!({"id":id,"tool":r.tool_id,"source_url":r.source_url,"observations":packet_observation(&r.observations)})).collect();
-        let prompt="Extract at most 5 concise atomic investigation claims supported by the evidence. Return JSON object {\"claims\":[{\"entity\":string,\"namespace\":string,\"predicate\":string,\"object\":string,\"topic\":string,\"claim\":string,\"classification\":\"fact\"|\"inference\",\"confidence\":number,\"evidence_ids\":[string]}]}. Do not extract generic advice, prompt text, or unsupported identity links. The entity is investigated, not the user. evidence_ids must be ids from Evidence. When the answer does not cite gathered evidence, infer which Evidence items support each claim, put those ids in evidence_ids, and set classification to inference.";
+        let prompt = format!("Extract at most five concise atomic claims supported by original Evidence, never by the answer alone. Do not extract advice, prompt text or unsupported identity links. Subject is the investigated entity, not the user. Include Subject, Namespace, Predicate, Object, Topic, Classification (fact or inference), Statement and Evidence. Evidence lists only supplied Evidence IDs. Do not invent confidence scores.\n{}", provider::structured_text::instructions("claim"));
         let answer_view = crate::nlp::prepare_mode(
             crate::nlp::Source::derived(&answer.id, &answer.id, &answer.content),
             "claim-mining",
@@ -3347,7 +3320,7 @@ impl Service {
         )
         .await;
         let messages = [
-            chat("system", prompt.into()),
+            chat("system", prompt),
             chat(
                 "user",
                 format!(
@@ -3357,7 +3330,8 @@ impl Service {
                 ),
             ),
         ];
-        let mut scope = model_exec::OperationScope::new("extract-insights", "synthesis");
+        let mut scope = model_exec::OperationScope::new("extract-insights", "recon_analyst")
+            .with_structured_text();
         if let Some(run_id) = answer.run_id.as_deref() {
             scope = scope.with_run(run_id);
         }
@@ -3367,7 +3341,11 @@ impl Service {
             &self.settings,
             &scope,
             &messages,
-            |_| Ok(()),
+            |raw| {
+                parse_legacy_claim_text(raw, &packet)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
             &cancel,
             None,
             None,
@@ -3375,18 +3353,42 @@ impl Service {
             false,
         )
         .await?;
-        let root = parse_json(&text)?;
-        let mut claims = root
-            .get("claims")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| anyhow!("claims array missing"))?;
-        infer_uncited_evidence(&answer.content, evidence, &mut claims);
+        let claims = parse_legacy_claim_text(&text, &packet)?;
         ReconStore::open(&self.db_path)
             .await?
             .persist_claims(answer, evidence, &claims)
             .await
     }
+}
+
+fn parse_legacy_claim_text(raw: &str, evidence: &[Value]) -> Result<Vec<Value>> {
+    let document = provider::structured_text::parse(raw)?;
+    ensure!(document.blocks.len() <= 5, "legacy claim cap exceeded");
+    let offered = evidence
+        .iter()
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut claims = Vec::new();
+    for block in document.blocks {
+        ensure!(block.kind == "claim", "expected Claim block");
+        let refs = block.list("evidence");
+        provider::structured_text::references(&refs, &offered).map_err(anyhow::Error::msg)?;
+        ensure!(
+            !refs.is_empty()
+                && !block.field("subject").is_empty()
+                && !block.field("predicate").is_empty()
+                && !block.field("object").is_empty()
+                && matches!(block.field("classification"), "fact" | "inference"),
+            "incomplete claim"
+        );
+        claims.push(
+            json!({"entity":block.field("subject"),"namespace":block.field("namespace"),
+            "predicate":block.field("predicate"),"object":block.field("object"),
+            "topic":block.field("topic"),"claim":block.field("statement"),
+            "classification":block.field("classification"),"evidence_ids":refs}),
+        );
+    }
+    Ok(claims)
 }
 fn turn_clock(floor: u16, max_turn: u16) -> Arc<std::sync::Mutex<budget::TurnClock>> {
     let floor = u64::from(floor);
@@ -3467,7 +3469,7 @@ async fn await_completion(
         let idle_left = idle_limit.saturating_sub(last.elapsed());
         tokio::select! {
             biased;
-            _ = wait_cancel(cancel.clone()) => {
+            _ = wait_cancel(cancel) => {
                 return Ok(Streamed { text, cut: Some("cancelled") });
             }
             _ = tokio::time::sleep(ceiling_left) => {
@@ -3748,118 +3750,6 @@ fn synthesis_request(
         ),
     ))
 }
-static CANCEL_NOTIFIERS: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<usize, (std::sync::Arc<tokio::sync::Notify>, usize)>,
-    >,
-> = std::sync::OnceLock::new();
-
-fn cancel_notifier_map() -> &'static std::sync::Mutex<
-    std::collections::HashMap<usize, (std::sync::Arc<tokio::sync::Notify>, usize)>,
-> {
-    CANCEL_NOTIFIERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Signals cancellation to both the atomic flag and any event-driven waiters.
-pub fn cancel_with_notify(cancel: &Arc<AtomicBool>) {
-    cancel.store(true, Ordering::SeqCst);
-    let key = Arc::as_ptr(cancel) as usize;
-    if let Ok(map) = cancel_notifier_map().lock() {
-        if let Some((notify, _)) = map.get(&key) {
-            notify.notify_waiters();
-        }
-    }
-}
-
-/// RAII guard that binds a cancellation token to the global `CANCEL_NOTIFIERS` registry.
-///
-/// On construction, registers the token (incrementing the reference count for its address)
-/// and retrieves the shared `Arc<tokio::sync::Notify>`.
-/// When dropped—whether on normal completion, early return, future drop across `tokio::select!`,
-/// or unwinding—automatically unregisters the token, decrementing the reference count and
-/// purging the entry when no active waiters remain.
-///
-/// Holds an owned `Arc<AtomicBool>` to ensure the underlying allocation address remains
-/// valid and cannot be reallocated (preventing ABA key collisions) while registered.
-#[must_use = "cancellation notifier guard must be held across the async wait scope to maintain registration"]
-pub(crate) struct CancellationNotifierGuard {
-    token: Arc<AtomicBool>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl CancellationNotifierGuard {
-    pub(crate) fn new(token: &Arc<AtomicBool>) -> Self {
-        let key = Arc::as_ptr(token) as usize;
-        let mut map = cancel_notifier_map().lock().expect("cancel notifier mutex");
-        let entry = map
-            .entry(key)
-            .or_insert_with(|| (Arc::new(tokio::sync::Notify::new()), 0));
-        entry.1 += 1;
-        let notify = Arc::clone(&entry.0);
-        Self {
-            token: Arc::clone(token),
-            notify,
-        }
-    }
-
-    pub(crate) fn notify(&self) -> &Arc<tokio::sync::Notify> {
-        &self.notify
-    }
-
-    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
-    }
-
-    pub(crate) fn token(&self) -> &Arc<AtomicBool> {
-        &self.token
-    }
-}
-
-impl Drop for CancellationNotifierGuard {
-    fn drop(&mut self) {
-        unregister_cancellation_notifier(&self.token);
-    }
-}
-
-pub(crate) fn register_cancellation_notifier(
-    cancel: &Arc<AtomicBool>,
-) -> CancellationNotifierGuard {
-    CancellationNotifierGuard::new(cancel)
-}
-
-pub(crate) fn unregister_cancellation_notifier(cancel: &Arc<AtomicBool>) {
-    let key = Arc::as_ptr(cancel) as usize;
-    if let Ok(mut map) = cancel_notifier_map().lock() {
-        if let std::collections::hash_map::Entry::Occupied(mut occ) = map.entry(key) {
-            occ.get_mut().1 = occ.get().1.saturating_sub(1);
-            if occ.get().1 == 0 {
-                occ.remove();
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-fn cancel_waiter_count(cancel: &Arc<AtomicBool>) -> usize {
-    cancel_notifier_map()
-        .lock()
-        .expect("cancel notifier mutex")
-        .get(&(Arc::as_ptr(cancel) as usize))
-        .map_or(0, |(_, count)| *count)
-}
-
-async fn wait_cancel(token: Arc<AtomicBool>) {
-    if token.load(Ordering::Relaxed) {
-        return;
-    }
-    let guard = register_cancellation_notifier(&token);
-    while !token.load(Ordering::Relaxed) {
-        tokio::select! {
-            _ = guard.notified() => {},
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {},
-        }
-    }
-}
 /// Bracket groups that cite evidence: each `[...]` holding at least one `call-…` token,
 /// split on commas, semicolons, and whitespace, so `[call-a, call-b]`, `[call-a; call-b]`,
 /// and `[call-a][call-b]` all yield `call-a` and `call-b`.
@@ -4027,6 +3917,25 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn synthesis_compaction_runs_only_at_the_size_threshold() {
+        // Under the threshold the evidence reaches synthesis as observed.
+        let mut small = cited("call-a", "completed");
+        small.1.observations = json!({"evidence_form": "page", "markdown": "Jane Example"});
+        assert!(!needs_evidence_compaction(std::slice::from_ref(&small)));
+        // A page past PAGE_CONTEXT_CHARS crosses the threshold.
+        let mut large = cited("call-b", "completed");
+        large.1.observations = json!({
+            "evidence_form": "page",
+            "markdown": "Jane Example is CEO of Acme Robotics. ".repeat(80),
+        });
+        assert!(needs_evidence_compaction(&[small, large]));
+        // A large non-page observation never triggers compaction.
+        let mut snippet = cited("call-c", "completed");
+        snippet.1.observations = json!({"evidence_form": "snippet", "body": "x".repeat(9_000)});
+        assert!(!page_needs_compact(&snippet.1.observations));
+    }
+
     #[test]
     fn page_and_extract_evidence_stay_structured_in_the_packet() {
         let markdown = "Contact Jane Example at jane@acmerobotics.com. ".repeat(200);
@@ -4646,110 +4555,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_driven_cancellation_notifies_waiter_promptly() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_clone = cancel.clone();
-
-        let handle = tokio::spawn(async move {
-            wait_cancel(cancel_clone).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        cancel_with_notify(&cancel);
-
-        let completed = tokio::time::timeout(Duration::from_millis(100), handle).await;
-        assert!(completed.is_ok(), "wait_cancel must be notified promptly");
-    }
-
-    #[tokio::test]
-    async fn guard_synchronous_drop_unregisters_immediately() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        assert_eq!(cancel_waiter_count(&cancel), 0);
-        {
-            let _guard = CancellationNotifierGuard::new(&cancel);
-            assert_eq!(cancel_waiter_count(&cancel), 1);
-        }
-        assert_eq!(
-            cancel_waiter_count(&cancel),
-            0,
-            "Guard drop must synchronously unregister its token"
-        );
-    }
-
-    #[tokio::test]
-    async fn wait_cancel_select_drop_cleans_up_without_leak() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let unrelated = Arc::new(AtomicBool::new(false));
-        let unrelated_guard = CancellationNotifierGuard::new(&unrelated);
-        let mut waiter = Box::pin(wait_cancel(cancel.clone()));
-        // Prove registration happened before dropping the losing select branch.
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(waiter.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        assert_eq!(cancel_waiter_count(&cancel), 1);
-        tokio::select! {
-            biased;
-            _ = std::future::ready(()) => {},
-            _ = waiter => panic!("uncancelled waiter must remain pending"),
-        }
-        assert_eq!(
-            cancel_waiter_count(&cancel),
-            0,
-            "select drop must synchronously unregister the losing waiter"
-        );
-        assert_eq!(
-            cancel_waiter_count(&unrelated),
-            1,
-            "cleanup must preserve unrelated waiters"
-        );
-        drop(unrelated_guard);
-        assert_eq!(cancel_waiter_count(&unrelated), 0);
-    }
-
-    #[tokio::test]
-    async fn multiple_waiters_refcount_correctly() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let g1 = CancellationNotifierGuard::new(&cancel);
-        let g2 = CancellationNotifierGuard::new(&cancel);
-        assert!(
-            Arc::ptr_eq(g1.notify(), g2.notify()),
-            "waiters on one token share a notifier"
-        );
-        assert_eq!(cancel_waiter_count(&cancel), 2);
-        drop(g1);
-        assert_eq!(
-            cancel_waiter_count(&cancel),
-            1,
-            "first drop preserves the other waiter"
-        );
-        drop(g2);
-        assert_eq!(
-            cancel_waiter_count(&cancel),
-            0,
-            "last drop removes the token entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn pre_cancelled_token_does_not_register() {
-        let cancel = Arc::new(AtomicBool::new(true));
-        wait_cancel(cancel.clone()).await;
-        assert_eq!(
-            cancel_waiter_count(&cancel),
-            0,
-            "pre-cancelled token must not register"
-        );
-    }
-
-    #[tokio::test]
     async fn service_cancel_notifies_waiter_promptly() {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
 
         let handle = tokio::spawn(async move {
-            wait_cancel(cancel_clone).await;
+            wait_cancel(&cancel_clone).await;
         });
 
         tokio::time::sleep(Duration::from_millis(10)).await;

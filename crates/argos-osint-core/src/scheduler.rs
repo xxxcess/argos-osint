@@ -211,8 +211,8 @@ impl<'a, T> Lazy<'a, T> {
 }
 
 /// The worker's full role runtime (all routes), when auth and settings load.
-fn load_role_runtime() -> Option<crate::recon::model_exec::RoleRuntime> {
-    Some(crate::recon::model_exec::RoleRuntime::new(
+fn load_role_runtime() -> Option<crate::model_exec::RoleRuntime> {
+    Some(crate::model_exec::RoleRuntime::new(
         crate::secrets::AuthFile::load().ok()?,
         crate::provider::SettingsFile::load().ok()?,
     ))
@@ -222,11 +222,11 @@ fn load_summarization_secret() -> Option<crate::secrets::ProviderSecret> {
     let auth = crate::secrets::AuthFile::load().ok()?;
     let settings = crate::provider::SettingsFile::load().ok()?;
     // First prose-capable route in the complete Summarization chain.
-    crate::recon::model_exec::select_role_secret(
+    crate::model_exec::select_role_secret(
         &auth,
         &settings,
         "summarization",
-        crate::recon::model_exec::OperationFormat::Prose,
+        crate::model_exec::OperationFormat::Prose,
     )
 }
 
@@ -255,6 +255,152 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
+    /// Independent derivative ownership; never inherits a collection lease.
+    #[cfg(feature = "surreal")]
+    pub fn spawn_atlas_derivative_drainer(db_path: std::path::PathBuf, owner: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("argos-atlas-derivatives".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    let (worker, cancel) = (owner.clone(), flag.clone());
+                    let result = crate::storage::runtime::blocking(move |repo| async move {
+                        if !surreal_elected(&repo, &worker).await? {
+                            return Ok(0);
+                        }
+                        crate::atlas_derivative_worker::drain_one(&repo, &worker, cancel).await
+                    });
+                    report_drainer(&db_path, "atlas-derivatives", result);
+                    // Always yield between activations, including continuation pages.
+                    for _ in 0..4 {
+                        if flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .expect("spawn Atlas derivative worker");
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Historical admission has an independent owner, stop signal and retained
+    /// thread handle. It never resets another pool's tasks or worker leases.
+    #[cfg(feature = "surreal")]
+    pub fn spawn_admission_maintenance_drainer(
+        db_path: std::path::PathBuf,
+        owner: String,
+        home: Arc<crate::classifier::readiness::ClassifierHome>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("argos-admission-maintenance".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut initial_checked = false;
+                while !flag.load(Ordering::Acquire) {
+                    let (owner, home, cancel) = (owner.clone(), home.clone(), flag.clone());
+                    let should_initialize = !initial_checked;
+                    let diagnostic_path = db_path.clone();
+                    let drained = crate::storage::runtime::blocking(move |repo| async move {
+                        if !surreal_elected(&repo, &owner).await? {
+                            return Ok((false, false));
+                        }
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok((false, false));
+                        }
+                        let initialized = if should_initialize {
+                            match crate::atlas_admission_maintenance::ensure_initial(&repo, &home)
+                                .await
+                            {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    report_drainer::<()>(
+                                        &diagnostic_path,
+                                        "admission-maintenance-startup",
+                                        Err(anyhow::anyhow!("blocked_initial_classifier: {error}")),
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        let worked = crate::atlas_admission_maintenance::drain_one(
+                            &repo, &home, &owner, cancel,
+                        )
+                        .await?;
+                        Ok((worked.is_some(), initialized))
+                    });
+                    let busy = matches!(drained, Ok((true, _)));
+                    if matches!(drained, Ok((_, true))) {
+                        initial_checked = true;
+                    }
+                    report_drainer(
+                        &db_path,
+                        "admission-maintenance",
+                        drained.map(|(worked, _)| usize::from(worked)),
+                    );
+                    if !busy {
+                        for _ in 0..4 {
+                            if flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    /// Calibration has its own bounded pool and never runs on the cycle task.
+    #[cfg(feature = "surreal")]
+    pub fn spawn_classifier_calibration_drainer(
+        db_path: std::path::PathBuf,
+        owner: String,
+        home: Arc<crate::classifier::readiness::ClassifierHome>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("argos-classifier-calibration".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    let (owner, home, cancel) = (owner.clone(), home.clone(), flag.clone());
+                    let result = crate::storage::runtime::blocking(move |repo| async move {
+                        if !surreal_elected(&repo, &owner).await? {
+                            return Ok(0);
+                        }
+                        let monitored = crate::storage::classifier_calibration::drain_one(
+                            &repo, &home, &owner, cancel,
+                        )
+                        .await?;
+                        Ok(monitored)
+                    });
+                    let busy = matches!(result, Ok(count) if count > 0);
+                    report_drainer(&db_path, "classifier-calibration", result);
+                    if !busy {
+                        for _ in 0..4 {
+                            if flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
     pub fn spawn_index_drainer(db_path: std::path::PathBuf, owner: String) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -321,19 +467,43 @@ impl WorkerPool {
 
     /// Spawn the default local pools (index + summary) for one state root.
     pub fn spawn_default(db_path: std::path::PathBuf) -> Vec<WorkerPool> {
+        Self::spawn_pools(db_path, true)
+    }
+
+    /// The network stack runs brief work in its own process.
+    pub fn spawn_network_pools(db_path: std::path::PathBuf) -> Vec<WorkerPool> {
+        Self::spawn_pools(db_path, false)
+    }
+
+    fn spawn_pools(db_path: std::path::PathBuf, include_brief: bool) -> Vec<WorkerPool> {
         let owner = process_owner();
+        let home = Arc::new(crate::classifier::readiness::ClassifierHome::new(
+            db_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf(),
+        ));
         // Under a storage config nothing may open the legacy store: each pool below
         // has a repository drainer.
         #[cfg(feature = "surreal")]
-        return vec![
+        let mut pools = vec![
             Self::spawn_surreal_index_drainer(db_path.clone(), owner.clone()),
+            Self::spawn_atlas_derivative_drainer(db_path.clone(), owner.clone()),
             Self::spawn_summary_flush_drainer(db_path.clone(), owner.clone()),
             Self::spawn_insight_refresh_drainer(db_path.clone(), owner.clone()),
             Self::spawn_brain_backfill_drainer(db_path.clone(), owner.clone()),
             Self::spawn_actor_dedup_drainer(db_path.clone(), owner.clone()),
-            Self::spawn_intel_brief_drainer(db_path.clone(), owner.clone()),
-            Self::spawn_brain_scope_drainer(db_path, owner),
+            Self::spawn_admission_maintenance_drainer(db_path.clone(), owner.clone(), home.clone()),
+            Self::spawn_classifier_calibration_drainer(db_path.clone(), owner.clone(), home),
+            Self::spawn_brain_scope_drainer(db_path.clone(), owner.clone()),
         ];
+        #[cfg(feature = "surreal")]
+        {
+            if include_brief {
+                pools.push(Self::spawn_intel_brief_drainer(db_path, owner));
+            }
+            pools
+        }
         #[cfg(not(feature = "surreal"))]
         vec![Self::spawn_insight_refresh_drainer(db_path, owner)]
     }
@@ -355,17 +525,7 @@ impl WorkerPool {
                 while !flag.load(Ordering::Acquire) {
                     let (owner, embedder) = (owner.clone(), embedder.clone());
                     let drained = crate::storage::runtime::blocking(move |repo| async move {
-                        let elected = crate::storage::jobs::try_elect(
-                            repo.db(),
-                            &owner,
-                            DEFAULT_LEASE_SECS,
-                            chrono::Utc::now(),
-                        )
-                        .await
-                        .map_err(|e| anyhow::anyhow!("elect: {e}"))?
-                        .value
-                        .elected;
-                        if !elected {
+                        if !surreal_elected(&repo, &owner).await? {
                             return Ok(0);
                         }
                         let d =
@@ -511,50 +671,50 @@ impl WorkerPool {
                     }
                 };
                 let config = crate::intel_recon::brief_stages::ExecConfig::default();
+                let mut swept_at: Option<std::time::Instant> = None;
                 while !flag.load(Ordering::Acquire) {
-                    // SurrealDB: elect on the repository's scheduler lease and
-                    // drain the repository's brief chains; never the legacy store file.
+                    // Briefs own their task leases independently of the main scheduler.
+                    let sweep = swept_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
                     let (drain_owner, drain_flag, drain_config) =
                         (owner.clone(), flag.clone(), config.clone());
-                    report_drainer(
-                        &db_path,
-                        "intel-brief",
-                        crate::storage::runtime::blocking(move |repo| async move {
-                            let elected = crate::storage::jobs::try_elect(
+                    let result = crate::storage::runtime::blocking(move |repo| async move {
+                        if sweep {
+                            crate::storage::tx::run_tx(
                                 repo.db(),
-                                &drain_owner,
-                                DEFAULT_LEASE_SECS,
-                                chrono::Utc::now(),
-                            )
-                            .await
-                            .map_err(|e| anyhow::anyhow!("elect: {e}"))?
-                            .value
-                            .elected;
-                            if !elected {
-                                return Ok(0);
-                            }
-                            let r = repo.clone();
-                            crate::storage::brief_stages::drain_parallel(
-                                &repo,
-                                &format!("{drain_owner}:intel-brief"),
-                                move || {
-                                    Box::new(
-                                        crate::storage::brief_stages::SurrealRuntimeBackend::load(
-                                            r.clone(),
-                                        ),
+                                Default::default(),
+                                |tx| async move {
+                                    crate::storage::jobs::interrupt_expired_pool_in(
+                                        &tx,
+                                        crate::storage::jobs::POOL_INTEL_BRIEF,
+                                        chrono::Utc::now(),
                                     )
-                                        as Box<
-                                            dyn crate::intel_recon::brief_stages::StageBackend
-                                                + Send,
-                                        >
+                                    .await
                                 },
-                                &drain_flag,
-                                &drain_config,
-                                crate::intel_recon::brief_stages::STAGE_SLOTS,
                             )
-                            .await
-                        }),
-                    );
+                            .await?;
+                        }
+                        let r = repo.clone();
+                        crate::storage::brief_stages::drain_parallel(
+                            &repo,
+                            &format!("{drain_owner}:intel-brief"),
+                            move || {
+                                Box::new(crate::storage::brief_stages::SurrealRuntimeBackend::load(
+                                    r.clone(),
+                                ))
+                                    as Box<
+                                        dyn crate::intel_recon::brief_stages::StageBackend + Send,
+                                    >
+                            },
+                            &drain_flag,
+                            &drain_config,
+                            crate::intel_recon::brief_stages::STAGE_SLOTS,
+                        )
+                        .await
+                    });
+                    if sweep && result.is_ok() {
+                        swept_at = Some(std::time::Instant::now());
+                    }
+                    report_drainer(&db_path, "intel-brief", result);
                     for _ in 0..3 {
                         if flag.load(Ordering::Acquire) {
                             break;
@@ -588,17 +748,7 @@ impl WorkerPool {
                         &db_path,
                         "insight-refresh",
                         crate::storage::runtime::blocking(move |repo| async move {
-                            let elected = crate::storage::jobs::try_elect(
-                                repo.db(),
-                                &drain_owner,
-                                DEFAULT_LEASE_SECS,
-                                chrono::Utc::now(),
-                            )
-                            .await
-                            .map_err(|e| anyhow::anyhow!("elect: {e}"))?
-                            .value
-                            .elected;
-                            if !elected {
+                            if !surreal_elected(&repo, &drain_owner).await? {
                                 return Ok(());
                             }
                             // Same fence as the legacy store pools' sweep.
@@ -714,13 +864,9 @@ async fn surreal_elected(
     repo: &crate::storage::repo::Repository,
     owner: &str,
 ) -> anyhow::Result<bool> {
-    Ok(
-        crate::storage::jobs::try_elect(repo.db(), owner, DEFAULT_LEASE_SECS, chrono::Utc::now())
-            .await
-            .map_err(|e| anyhow::anyhow!("elect: {e}"))?
-            .value
-            .elected,
-    )
+    repo.scheduler_elected(owner, DEFAULT_LEASE_SECS, chrono::Utc::now())
+        .await
+        .map_err(|error| anyhow::anyhow!("elect: {error}"))
 }
 
 impl Drop for WorkerPool {
@@ -798,7 +944,7 @@ mod tests {
         LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }
-    fn counting_runtime() -> Option<crate::recon::model_exec::RoleRuntime> {
+    fn counting_runtime() -> Option<crate::model_exec::RoleRuntime> {
         LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }

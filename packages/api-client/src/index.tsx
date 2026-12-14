@@ -16,6 +16,22 @@ import {
   keepPreviousData,
 } from "@tanstack/react-query";
 import type { LiveTransport, BriefProgress } from "./live";
+import { connectionNamespace } from "./connection-scope";
+import type {
+  ConnectionRequestScope,
+  RegisteredWebContext,
+} from "./connection-scope";
+import {
+  ACTOR_SEARCH_LIMIT,
+  actorSearchProblem,
+  type ActorSearchResponse,
+} from "./actor-search";
+export * from "./actor-search";
+export { connectionNamespace } from "./connection-scope";
+export type {
+  ConnectionRequestScope,
+  RegisteredWebContext,
+} from "./connection-scope";
 export { decodeLiveEvent } from "./live";
 export type {
   LiveTransport,
@@ -42,6 +58,12 @@ export interface Article {
   source_domain: string;
   published_at: string;
   category: string;
+  /** Ordered memberships; scalar category remains the primary legacy-compatible value. */
+  categories?: string[];
+  taxonomy_version?: string;
+  /** Current publication authority; historical categories alone do not identify domains. */
+  admission_state?: string;
+  publication_version?: string;
   image_url: string;
   url: string;
   author: string;
@@ -95,8 +117,81 @@ export interface Brief {
 export interface Seed {
   [key: string]: unknown;
 }
+export const BRIEF_FACETS = [
+  { id: "current_state", name: "Current State" },
+  { id: "significant_developments", name: "Significant Developments" },
+  { id: "actor_relationships", name: "Actor Relationships" },
+  { id: "cross_domain_implications", name: "Cross-Domain Implications" },
+  { id: "emerging_signals", name: "Emerging Signals" },
+  { id: "conditional_outlook", name: "Conditional Outlook" },
+  { id: "evidence", name: "Evidence" },
+  { id: "limitations", name: "Limitations" },
+] as const;
+export type BriefFacetId = (typeof BRIEF_FACETS)[number]["id"];
+export interface NeighborhoodBriefItem {
+  text: string;
+  epistemic: "recorded" | "stored_inference" | "tentative" | "coverage";
+  node_ids: string[];
+  edge_ids: string[];
+  member_ids: string[];
+  receipts: string[];
+  basis: number[];
+}
+/** Presentation adapter from Rust NeighborhoodBrief; counts remain host owned. */
+export interface NeighborhoodBrief {
+  format_version: number;
+  basis_key: string;
+  seed: Seed;
+  seed_label: string;
+  overview: NeighborhoodBriefItem | null;
+  connections: NeighborhoodBriefItem[];
+  interpretation: NeighborhoodBriefItem[];
+  limits: NeighborhoodBriefItem[];
+  references: {
+    n: number;
+    target: { Node: string } | { Edge: string };
+    label: string;
+  }[];
+  coverage: {
+    status: "ready" | "limited" | "isolated" | "missing";
+    depth: number;
+    cycle_scope: "AllRetained" | { ThisCycle: string };
+    admitted_nodes: number;
+    admitted_edges: number;
+    discovered_nodes: number;
+    discovered_edges: number;
+    omitted_nodes: number;
+    omitted_edges: number;
+    unresolved_endpoints: number;
+    exploration_exhausted: boolean;
+    payload_reads_skipped: number;
+  };
+  facets?: {
+    facet: BriefFacetId;
+    items: NeighborhoodBriefItem[];
+    empty_reason: string | null;
+  }[];
+}
+export type TopologySummaryView =
+  | { kind: "recorded" | "pending"; brief: NeighborhoodBrief }
+  | {
+      kind: "generated";
+      brief: NeighborhoodBrief;
+      route: string;
+      host_notes: string[];
+    }
+  | {
+      kind: "failed";
+      brief: NeighborhoodBrief;
+      diagnostic: { kind: string; message: string };
+    };
+export interface TopologySummaryKey {
+  seed: string;
+  basis: string;
+}
 export interface Topology {
   root_label: string;
+  neighborhood_brief?: NeighborhoodBrief | null;
   nodes: {
     id: string;
     label: string;
@@ -132,7 +227,12 @@ interface Backend {
   setBase: (s: string) => void;
   instance: string;
   connected: boolean;
+  /** True when a previously ready same-scope connection failed its latest readiness refresh. */
+  stale: boolean;
+  /** Timestamp (ms since epoch) of the last successful readiness response for this scope. */
+  lastSyncedAt?: number;
   live?: LiveTransport;
+  scope?: ConnectionRequestScope;
   connecting: boolean;
   health?: Health;
   connectionError?: string;
@@ -224,20 +324,32 @@ async function request<T>(
   body?: unknown,
   signal?: AbortSignal,
   timeoutMs = REQUEST_TIMEOUT_MS,
+  scope?: ConnectionRequestScope,
 ): Promise<T> {
   const combined = combineSignals(signal, timeoutMs);
   let response: Response;
   try {
     response = await fetch(`${base}/api/v1/${path}`, {
       method: body === undefined ? "GET" : "POST",
-      headers: body === undefined ? {} : { "content-type": "application/json" },
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(scope
+          ? {
+              "x-fleetworks-expected-context-revision": String(
+                scope.context.context_revision,
+              ),
+            }
+          : {}),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: combined.signal,
-      credentials: "omit",
+      credentials: base === "" || base.startsWith("/") ? "same-origin" : "omit",
       cache: "no-store",
     });
 
     if (!response.ok) {
+      if (scope && [401, 403, 409].includes(response.status))
+        scope.onInvalidated?.();
       let payload: unknown = undefined;
       let message = `HTTP ${response.status}`;
       try {
@@ -291,10 +403,14 @@ export function BackendProvider({
   children,
   settings,
   live,
+  connection,
+  onConnectionInvalidated,
 }: {
   children: React.ReactNode;
   settings: BackendSettings;
   live?: LiveTransport;
+  connection?: RegisteredWebContext;
+  onConnectionInvalidated?: () => void;
 }) {
   const [client] = useState(
     () =>
@@ -307,7 +423,12 @@ export function BackendProvider({
   );
   return (
     <QueryClientProvider client={client}>
-      <Connection settings={settings} live={live}>
+      <Connection
+        settings={settings}
+        live={live}
+        connection={connection}
+        onConnectionInvalidated={onConnectionInvalidated}
+      >
         {children}
       </Connection>
     </QueryClientProvider>
@@ -315,14 +436,35 @@ export function BackendProvider({
 }
 const READY_POLL_MS = 60_000;
 
+function isHealthReady(data: Health | undefined): data is Health {
+  return Boolean(
+    data &&
+      data.ready &&
+      data.storage &&
+      data.service === "argos-intel" &&
+      data.api_version === 1,
+  );
+}
+
+function isRevocationError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.status === 401 || error.status === 403 || error.status === 409)
+  );
+}
+
 function Connection({
   children,
   settings,
   live,
+  connection,
+  onConnectionInvalidated,
 }: {
   children: React.ReactNode;
   settings: BackendSettings;
   live?: LiveTransport;
+  connection?: RegisteredWebContext;
+  onConnectionInvalidated?: () => void;
 }) {
   const base = useSyncExternalStore(
     settings.subscribe,
@@ -331,20 +473,42 @@ function Connection({
   );
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const client = useQueryClient();
+  const namespace = connectionNamespace(connection);
+  const scope: ConnectionRequestScope | undefined = connection
+    ? { context: connection, onInvalidated: onConnectionInvalidated }
+    : undefined;
   const health = useQuery({
-    queryKey: ["health", base],
+    queryKey: ["health", base, namespace],
     queryFn: ({ signal }) =>
-      request<Health>(base, "health/ready", undefined, signal),
+      request<Health>(
+        base,
+        "health/ready",
+        undefined,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        scope,
+      ),
     refetchInterval: READY_POLL_MS,
     retry: false,
   });
-  const connected =
-    health.isSuccess &&
-    health.data.ready &&
-    health.data.storage &&
-    health.data.service === "argos-intel" &&
-    health.data.api_version === 1;
-  const instance = connected ? health.data.instance_id : "";
+  const revoked = health.isError && isRevocationError(health.error);
+  useEffect(() => {
+    if (!revoked) return;
+    client.removeQueries({
+      predicate: (query) => query.queryKey[0] !== "health",
+    });
+  }, [revoked, client]);
+  const hasReadySnapshot = isHealthReady(health.data) && !revoked;
+  const stale = hasReadySnapshot && health.isError;
+  const connected = hasReadySnapshot;
+  const instance =
+    hasReadySnapshot && health.data
+      ? `${health.data.instance_id}${namespace ? `:${namespace}` : ""}`
+      : "";
+  const lastSyncedAt =
+    hasReadySnapshot && health.dataUpdatedAt > 0
+      ? health.dataUpdatedAt
+      : undefined;
   const setBase = (raw: string) => {
     const next = safeBackend(raw);
     client.clear();
@@ -355,9 +519,12 @@ function Connection({
     setBase,
     instance,
     connected,
+    stale,
+    lastSyncedAt,
     live,
+    scope,
     connecting: health.isFetching,
-    health: health.isSuccess ? health.data : undefined,
+    health: hasReadySnapshot ? health.data : undefined,
     connectionError: health.error?.message,
     createRequestId: settings.createRequestId,
     retry: () => {
@@ -369,6 +536,9 @@ function Connection({
   return (
     <BackendContext.Provider value={value}>{children}</BackendContext.Provider>
   );
+}
+export function useOptionalBackend() {
+  return useContext(BackendContext);
 }
 export function useBackend() {
   const v = useContext(BackendContext);
@@ -384,7 +554,7 @@ export function useRead<T>(
   return useQuery({
     queryKey: [b.base, b.instance, path],
     queryFn: ({ signal }) =>
-      request<T>(b.base, path, undefined, signal, timeoutMs),
+      request<T>(b.base, path, undefined, signal, timeoutMs, b.scope),
     enabled: b.connected && enabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -397,7 +567,14 @@ export function useHostMetrics() {
   const query = useQuery({
     queryKey: [b.base, b.instance, "host/metrics"],
     queryFn: ({ signal }) =>
-      request<HostMetrics>(b.base, "host/metrics", undefined, signal),
+      request<HostMetrics>(
+        b.base,
+        "host/metrics",
+        undefined,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      ),
     enabled: b.connected && !b.live,
     staleTime: Infinity,
     refetchOnWindowFocus: false,
@@ -423,9 +600,43 @@ export function useHostMetrics() {
   return query;
 }
 
-/** REST remains the brief snapshot. Push updates invalidate only this occurrence. */
-export function useBriefLive(article: Article, watch: string) {
-  const { run_id: run, id } = article;
+/**
+ * The operator-chosen backend name from authorized readiness. Keyed apart from
+ * host metrics and by backend instance, so a backend change never shows the
+ * previous name. Absent or invalid input resolves to null, never a guess.
+ */
+export function usePlatformIdentity() {
+  const b = useBackend();
+  return useQuery({
+    queryKey: [b.base, b.instance, "platform-identity"],
+    queryFn: async ({ signal }) => {
+      const readiness = await request<{
+        platform_identity?: { display_name?: unknown } | null;
+      }>(
+        b.base,
+        "workstation/readiness",
+        undefined,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      );
+      const name = readiness.platform_identity?.display_name;
+      return typeof name === "string" && name.trim() ? name.trim() : null;
+    },
+    enabled: b.connected,
+    staleTime: 5 * 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** REST remains the brief snapshot. Push updates invalidate only the selected occurrence. */
+export function useBriefLive(
+  article: Article | null | undefined,
+  watch: string,
+) {
+  const run = article?.run_id;
+  const id = article?.id;
   const b = useBackend();
   const client = useQueryClient();
   const queryKey = [b.base, b.instance, "brief/live", run, id];
@@ -436,7 +647,7 @@ export function useBriefLive(article: Article, watch: string) {
     staleTime: Infinity,
   });
   useEffect(() => {
-    if (!b.connected || !b.live) return;
+    if (!run || !id || !b.connected || !b.live) return;
     const key = [b.base, b.instance, "brief/live", run, id];
     return b.live.subscribe(
       { type: "brief", run: run, id: id, watch },
@@ -484,7 +695,18 @@ export function useAction<T>(path: string, signal?: AbortSignal) {
   return useMutation({
     mutationFn: (body: unknown) => {
       if (!b.connected) throw new Error("API offline");
-      return request<T>(b.base, path, body, signal);
+      if (b.stale && path !== "topology/resolve")
+        throw new Error(
+          "Connection unsynced; retry connection before running this action",
+        );
+      return request<T>(
+        b.base,
+        path,
+        body,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      );
     },
     onSuccess: (_data, variables) => {
       // Resolving an existing identity is read-only; it changes no cached data.
@@ -512,13 +734,22 @@ export function useAction<T>(path: string, signal?: AbortSignal) {
 }
 /** Specific categories supported by v1; "all" selects the server's global feed. */
 export const INTEL_CATEGORIES = [
-  "geopolitical",
+  "governance",
+  "security",
   "economic",
-  "military",
-  "information",
-  "stability",
-  "technology",
+  "human",
+  "environmental",
+  "scientific",
 ] as const;
+export type StrategicDomain = (typeof INTEL_CATEGORIES)[number];
+export const INTEL_DOMAIN_NAMES: Record<StrategicDomain, string> = {
+  governance: "Politics & Governance",
+  security: "Security & Conflict",
+  economic: "Economy & Supply Chains",
+  human: "Health & Public Welfare",
+  environmental: "Environment & Resources",
+  scientific: "Science & Technology",
+};
 // Native "all" uses this same stream: the server owns order and opaque cursors.
 export function useArticles(
   category: string,
@@ -553,8 +784,155 @@ export function useArticles(
           }),
         undefined,
         signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
       ),
     getNextPageParam: (last) => last.next_cursor || undefined,
+  });
+}
+export const ARTICLE_SEARCH_MAX_BYTES = 256;
+export const ARTICLE_SEARCH_MAX_TERMS = 16;
+/** Mirrors the indexed route's plain-query limits so a bad query never leaves the browser. */
+export function articleSearchProblem(raw: string): string | null {
+  const query = raw.trim();
+  if (!query) return "Enter a word or phrase to search.";
+  if (new TextEncoder().encode(query).length > ARTICLE_SEARCH_MAX_BYTES)
+    return `Use at most ${ARTICLE_SEARCH_MAX_BYTES} bytes.`;
+  const terms = new Set(query.toLowerCase().split(/\s+/));
+  if (terms.size > ARTICLE_SEARCH_MAX_TERMS)
+    return `Use at most ${ARTICLE_SEARCH_MAX_TERMS} different words.`;
+  return null;
+}
+export interface ArticleSearchHit {
+  run_id: string;
+  article_id: string;
+  title: string;
+  description: string;
+  excerpt: string;
+  matched_field: "title" | "description";
+  categories: string[];
+  taxonomy_version: string;
+  admission_state: string;
+  publication_version: string;
+  source_name: string;
+  source_domain: string;
+  published_at: string;
+  url: string;
+}
+/** A search hit carries no image or author; the brief loads those from article detail. */
+export function articleFromHit(hit: ArticleSearchHit): Article {
+  return {
+    id: hit.article_id,
+    run_id: hit.run_id,
+    title: hit.title,
+    description: hit.excerpt || hit.description,
+    source_name: hit.source_name,
+    source_domain: hit.source_domain,
+    published_at: hit.published_at,
+    category: hit.categories[0] || "",
+    categories: hit.categories,
+    taxonomy_version: hit.taxonomy_version,
+    admission_state: hit.admission_state,
+    publication_version: hit.publication_version,
+    image_url: "",
+    url: hit.url,
+    author: "",
+  };
+}
+/**
+ * Explicit-submit search over the indexed titles and descriptions. The caller
+ * passes the submitted query; an empty one disables the read and the default
+ * feed shows. The key carries backend and instance, so results never survive
+ * a scope change. No polling: a page is a snapshot until the user resubmits.
+ */
+/** Optional narrowing for article search. These are filters, not full-text fields. */
+export interface ArticleSearchFilters {
+  /** `YYYY-MM-DD` retained day. */
+  day?: string;
+  /** A strategic domain id. */
+  category?: string;
+  /** Exact source domain, such as `example.test`. */
+  source?: string;
+}
+const SOURCE_DOMAIN = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
+/** Keep only well-formed, non-empty filters, in a fixed order, so keys and URLs stay stable. */
+export function cleanArticleSearchFilters(
+  filters: ArticleSearchFilters = {},
+): ArticleSearchFilters {
+  const out: ArticleSearchFilters = {};
+  if (filters.category && filters.category !== "all")
+    out.category = filters.category;
+  if (filters.day && /^\d{4}-\d{2}-\d{2}$/.test(filters.day))
+    out.day = filters.day;
+  const source = filters.source?.trim().toLowerCase();
+  if (source && SOURCE_DOMAIN.test(source)) out.source = source;
+  return out;
+}
+export function useArticleSearch(
+  query: string,
+  filters: ArticleSearchFilters = {},
+) {
+  const b = useBackend();
+  const text = query.trim();
+  const narrow = cleanArticleSearchFilters(filters);
+  return useInfiniteQuery({
+    queryKey: [b.base, b.instance, "article-search", text, narrow],
+    initialPageParam: "",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+    enabled: b.connected && !!text && articleSearchProblem(text) === null,
+    queryFn: ({ pageParam, signal }) =>
+      request<{
+        hits: ArticleSearchHit[];
+        next_cursor: string | null;
+        revision: string;
+        /** The bounded candidate window was filled; more matches may exist than any page reaches. */
+        truncated?: boolean;
+      }>(
+        b.base,
+        "articles/search?" +
+          new URLSearchParams({
+            query: text,
+            limit: "20",
+            ...narrow,
+            ...(pageParam ? { cursor: pageParam } : {}),
+          }),
+        undefined,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      ),
+    getNextPageParam: (last) => last.next_cursor || undefined,
+  });
+}
+/**
+ * Submit-only actor discovery for the same query as article search. It is a
+ * separate read, so a failing actor index never changes the article results.
+ */
+export function useActorSearch(query: string) {
+  const b = useBackend();
+  const text = query.trim();
+  return useQuery({
+    queryKey: [b.base, b.instance, "actor-search", text],
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+    enabled: b.connected && !!text && actorSearchProblem(text) === null,
+    queryFn: ({ signal }) =>
+      request<ActorSearchResponse>(
+        b.base,
+        "actors/search?" +
+          new URLSearchParams({
+            mode: "discovery",
+            query: text,
+            limit: String(ACTOR_SEARCH_LIMIT),
+          }),
+        undefined,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      ),
   });
 }
 export function keyFor(a: Pick<Article, "run_id" | "id">) {
@@ -575,6 +953,63 @@ export function useTopology(seed: string | null) {
         `topology?seed=${encodeURIComponent(seed || "")}`,
         undefined,
         signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      ),
+  });
+}
+
+/** A delivery read never creates a task; only an already pending identity polls. */
+export function useTopologySummary(seed: string | null, basis: string | null) {
+  const b = useBackend();
+  return useQuery({
+    queryKey: [b.base, b.instance, "topology/summary", seed, basis],
+    enabled: b.connected && !!seed && !!basis,
+    queryFn: ({ signal }) =>
+      request<TopologySummaryView>(
+        b.base,
+        `topology/summary?${new URLSearchParams({ seed: seed || "", basis: basis || "" })}`,
+        undefined,
+        signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      ),
+    staleTime: 30_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchInterval: (query) =>
+      !query.state.error &&
+      query.state.data?.kind === "pending" &&
+      query.state.dataUpdateCount < 60
+        ? 1000
+        : false,
+  });
+}
+/** An explicit button action is the sole client generation authorization. */
+export function useGenerateTopologySummary() {
+  const b = useBackend();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (key: TopologySummaryKey) => {
+      if (!b.connected) throw new Error("API offline");
+      if (b.stale)
+        throw new Error(
+          "Connection unsynced; retry connection before generating a summary",
+        );
+      return request<TopologySummaryView>(
+        b.base,
+        "topology/summary/generate",
+        key,
+        undefined,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
+      );
+    },
+    retry: false,
+    onSuccess: (view, key) =>
+      client.setQueryData(
+        [b.base, b.instance, "topology/summary", key.seed, key.basis],
+        view,
       ),
   });
 }
@@ -596,6 +1031,8 @@ export function useRelated(article: Article) {
           (pageParam ? "&" + new URLSearchParams({ cursor: pageParam }) : ""),
         undefined,
         signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
       ),
     getNextPageParam: (last) => last.next_cursor || undefined,
     staleTime: 30_000,
@@ -692,6 +1129,8 @@ export function useActorDossier(id: string | null) {
         `actors/detail?id=${encodeURIComponent(id || "")}`,
         undefined,
         signal,
+        REQUEST_TIMEOUT_MS,
+        b.scope,
       ),
   });
 }

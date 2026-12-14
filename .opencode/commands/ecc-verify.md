@@ -3,6 +3,6 @@ description: Verify affected contracts with scoped checks and required integrati
 agent: tester
 ---
 
-Verify $ARGUMENTS with ecc-verify. Keep ARGOS_EMBED unset; Select checks by affected contracts; no Rust build for docs/config-only changes. Broad Rust gate: `scripts/local_matrix.sh --storage embedded` in the combined tree. Honor exclusions/retry caps; report actual results and pending evidence.
+Follow the canonical [scope and finish-line policy](../../docs/wiki/code/agent-workflow.md#scope-and-finish-line) and this command’s configured role/permissions.
 
-Apply [build cache hygiene](../../docs/wiki/code/contributing.md#build-cache-hygiene) before checks, between large build phases and at handoff; keep the current reusable cache and remove verified obsolete inactive artifacts.
+Verify $ARGUMENTS with `ecc-verify` and the agreed test scope. Follow the [contributor gates](../../docs/wiki/code/contributing.md#full-local-embedded-gate--github-ci-monitoring) for applicable integration checks. Preserve existing authorization/exclusions and required gates; use affected checks, reuse unaffected evidence, and report executed/skipped/pending results. No Rust build for docs/config-only work.

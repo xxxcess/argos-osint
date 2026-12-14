@@ -4,35 +4,41 @@
 //! Dashboard metadata (app, title, provider, model, tool, refs, error text,
 //! durable timing, attempt caps) lives on `job` / `task` / `attempt` and is
 //! written with [`set_job_meta`]; unknown timing stays `None`
-//! ("Unavailable"), never zero-filled. Visibility follows
-//! `job_cleanup::eligible`: created inside the 72-hour execution window and
-//! not retired.
+//! ("Unavailable"), never zero-filled. The execution window starts at
+//! creation or the latest checkpoint action. Paused jobs and pending
+//! individual deletions remain visible for recovery.
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
+use fleetworks_contracts::context::ActivityScope;
+use serde::Serialize;
 use surrealdb::engine::any::Any;
 use surrealdb::types::SurrealValue;
 use surrealdb::Surreal;
 
 use super::jobs::{bump, rid, run, take, ts, EXECUTION_WINDOW_HOURS};
 use super::tx::{run_tx, RetryPolicy, TxError};
+use crate::jobs_view::JobStatusFilter;
 use crate::jobs_view::{task_label, AttemptRow, JobCounts, JobDetail, JobFilter, JobRow, TaskRow};
 
 /// Visible jobs (alias-free; `$cutoff` bound by the caller).
-const ELIGIBLE: &str = "created_at >= <datetime>$cutoff \
-    AND !record::exists(type::record('job_retirement', record::id(id)))";
+pub(crate) const ELIGIBLE: &str =
+    "(((state = 'paused' OR (checkpoint_activity_at ?? created_at) >= <datetime>$cutoff) \
+    AND !record::exists(type::record('job_retirement', record::id(id)))) \
+    OR type::record('job_retirement', record::id(id)).reason = 'operator_delete_pending')";
 
 // Keep the running stack reachable even when active work/history fills the page.
 const RANK: &str = "IF kind = 'service' AND state = 'running' AND operation IN ['api_server', 'web_server'] { -1 } \
     ELSE IF state IN ['running', 'queued', 'retry_scheduled'] AND kind != 'service' { 0 } \
     ELSE IF kind = 'service' { 2 } ELSE { 1 }";
 
-const ROW_FIELDS: &str = "record::id(id) AS key,
+pub(crate) const ROW_FIELDS: &str = "record::id(id) AS key,
     IF parent != NONE { record::id(parent) } ELSE { '' } AS parent_id,
     kind, operation, state, phase, cancel_requested, cancellable AS cancellable_flag,
     app, title, provider, model, tool, run_ref, resource_ref, result_ref, error_category,
     error_summary, correlation_id, stage_coverage_json, active_ms, queue_ms, retry_wait_ms,
     attempts_used, attempt_cap, worker_owner, progress_done, progress_total,
+    upstream_job ?? '' AS upstream_job,
     IF heartbeat_at != NONE { <string>heartbeat_at } ELSE { '' } AS heartbeat_at,
     IF active_since != NONE { <string>active_since } ELSE { '' } AS active_since,
     <string>created_at AS created_at,
@@ -62,8 +68,8 @@ fn row_select() -> String {
 }
 
 #[derive(SurrealValue)]
-struct Raw {
-    key: String,
+pub(crate) struct Raw {
+    pub(crate) key: String,
     parent_id: String,
     kind: String,
     operation: String,
@@ -91,6 +97,7 @@ struct Raw {
     worker_owner: String,
     progress_done: Option<i64>,
     progress_total: Option<i64>,
+    upstream_job: String,
     heartbeat_at: String,
     active_since: String,
     events: i64,
@@ -105,6 +112,8 @@ struct Raw {
 
 fn row(r: Raw) -> JobRow {
     JobRow {
+        priority_class: fleetworks_contracts::PriorityClass::for_operation(&r.operation),
+        upstream_job: r.upstream_job,
         cancellable: r.kind != "service" && (r.cancellable_flag || r.tasks > 0),
         app: r.app,
         title: r.title,
@@ -146,7 +155,7 @@ fn row(r: Raw) -> JobRow {
     }
 }
 
-fn cutoff(now: DateTime<Utc>) -> String {
+pub(crate) fn cutoff(now: DateTime<Utc>) -> String {
     ts(now - Duration::hours(EXECUTION_WINDOW_HOURS))
 }
 
@@ -373,6 +382,452 @@ pub async fn job_apps(db: &Surreal<Any>) -> Result<Vec<String>> {
         .collect();
     apps.truncate(32);
     Ok(apps)
+}
+
+/// A requester-associated row. Membership grants visibility, never control.
+///
+/// Mixed-origin rows contain lifecycle status only. Child/event/task counts
+/// remain unavailable until their owners offer an attribution-aware projection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ActivityJobRow {
+    #[serde(flatten)]
+    pub job: JobRow,
+    pub private_details_available: bool,
+    pub activity_actions_available: bool,
+    pub status_only: bool,
+    pub can_cancel: bool,
+    pub can_stop: bool,
+    pub stop_pauses: bool,
+    pub can_resume: bool,
+    pub can_retry: bool,
+    pub can_delete: bool,
+    pub action_reason_code: String,
+}
+
+// The inner request lookup is indexed by job/scope/node and bounded to one
+// match. A child must have durable causal origin; parent links alone grant no
+// visibility. No pre-pagination ID cap can hide an otherwise eligible job.
+pub(crate) fn activity_membership() -> &'static str {
+    "array::len((SELECT VALUE id FROM job_request WHERE \
+      (job_id = record::id($parent.id) OR \
+       (job_id = type::record('job_origin', record::id($parent.id)).root_id \
+        AND type::record('job_origin', record::id($parent.id)).scope_id = $activity_scope \
+        AND type::record('job_origin', record::id($parent.id)).deployment_id = $activity_deployment)) \
+      AND scope_id = $activity_scope AND deployment_id = $activity_deployment \
+      AND workstation_id = $activity_node \
+      LIMIT 1)) > 0"
+}
+
+pub(crate) fn activity_private() -> &'static str {
+    "type::record('job_origin', record::id(id)).scope_id = $activity_scope \
+     AND type::record('job_origin', record::id(id)).deployment_id = $activity_deployment \
+     AND type::record('job_origin', record::id(id)).workstation_id = $activity_node \
+     AND array::len((SELECT VALUE id FROM job_request \
+       WHERE job_id = (type::record('job_origin', record::id($parent.id)).root_id ?? record::id($parent.id)) \
+       AND (scope_id != $activity_scope OR deployment_id != $activity_deployment \
+         OR workstation_id != $activity_node \
+         ) LIMIT 1)) = 0"
+}
+
+pub(crate) fn validate_activity_scope(authority_scope: &str, scope: &ActivityScope) -> Result<()> {
+    let valid = |value: &str| {
+        !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+    };
+    anyhow::ensure!(
+        valid(authority_scope)
+            && valid(&scope.deployment_id)
+            && valid(&scope.workstation_id)
+            && scope.scope_revision > 0,
+        "current activity authority required"
+    );
+    Ok(())
+}
+
+pub(crate) async fn require_activity_schema(db: &Surreal<Any>) -> Result<()> {
+    db.query("INFO FOR TABLE job_request; INFO FOR TABLE job_origin;")
+        .await?
+        .check()?;
+    Ok(())
+}
+
+pub(crate) const ACTIVITY_RELATIONS_UNAVAILABLE: &str = "0 AS events, 0 AS children, 0 AS tasks, \
+    0 AS attempt_rows, '' AS open_attempt_started, '' AS started_at";
+
+#[derive(SurrealValue)]
+struct ActivityPrivacy {
+    key: String,
+    available: bool,
+}
+
+pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
+    let mut job = row(raw);
+    // Action grants and durable action association are independent of
+    // membership. The activity reader cannot assert either one.
+    job.cancellable = false;
+    if !private {
+        job = JobRow {
+            id: job.id,
+            kind: job.kind,
+            app: job.app,
+            operation: job.operation,
+            state: job.state,
+            created_at: job.created_at,
+            queued_at: job.queued_at,
+            finished_at: job.finished_at,
+            // Derived from the operation, which status-only rows already show.
+            priority_class: job.priority_class,
+            ..JobRow::default()
+        };
+    }
+    ActivityJobRow {
+        job,
+        private_details_available: private,
+        activity_actions_available: false,
+        status_only: !private,
+        can_cancel: false,
+        can_stop: false,
+        stop_pauses: false,
+        can_resume: false,
+        can_retry: false,
+        can_delete: false,
+        action_reason_code: "durable_action_not_enabled".into(),
+    }
+}
+
+/// Page eligible workstation jobs after durable requester membership filtering.
+/// Native callers can select all local children; browser callers should narrow
+/// to their resolved selected child before invoking this storage read.
+pub async fn list_activity_jobs(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    filter: &JobFilter,
+    limit: usize,
+) -> Result<Vec<ActivityJobRow>> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let mut sql = format!(
+        "SELECT id, record::id(id) AS key, updated_at, {RANK} AS rank FROM job \
+        WHERE parent = NONE AND kind != 'service' AND {ELIGIBLE} AND ({})",
+        activity_membership()
+    );
+    let states: Vec<_> = filter
+        .status
+        .states()
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+    if !states.is_empty() {
+        sql.push_str(" AND state IN $states");
+    }
+    if !filter.app.is_empty() {
+        sql.push_str(" AND app = $app");
+    }
+    if !filter.operation.is_empty() {
+        sql.push_str(" AND operation = $op");
+    }
+    let text = filter.text.trim().to_lowercase();
+    if !text.is_empty() {
+        // Private title/error text must not become a cross-origin search oracle.
+        sql.push_str(&format!(
+            " AND (string::contains(string::lowercase(operation), $text) \
+            OR string::contains(string::lowercase(<string>record::id(id)), $text) \
+            OR (({}) AND (string::contains(string::lowercase(title), $text) \
+            OR string::contains(string::lowercase(error_summary), $text))))",
+            activity_private()
+        ));
+    }
+    if !filter.since.is_empty() {
+        sql.push_str(" AND created_at >= <datetime>$since");
+    }
+    sql.push_str(" ORDER BY rank, updated_at DESC, key LIMIT $n");
+    let query = format!("LET $visible = ({sql}); \
+        SELECT {ROW_FIELDS}, {RANK} AS rank, {ACTIVITY_RELATIONS_UNAVAILABLE} FROM job WHERE id IN $visible.id ORDER BY rank, updated_at DESC, key; \
+        SELECT record::id(id) AS key, (({}) ?? false) AS available FROM job WHERE id IN $visible.id;", activity_private());
+    let mut result = db
+        .query(query)
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", scope.deployment_id.clone()))
+        .bind(("activity_node", scope.workstation_id.clone()))
+        .bind(("cutoff", cutoff(Utc::now())))
+        .bind(("states", states))
+        .bind(("app", filter.app.clone()))
+        .bind(("op", filter.operation.clone()))
+        .bind(("text", text))
+        .bind(("since", filter.since.clone()))
+        .bind(("n", limit.clamp(1, 200) as i64))
+        .await?
+        .check()?;
+    let rows: Vec<Raw> = result.take(1)?;
+    let privacy: Vec<ActivityPrivacy> = result.take(2)?;
+    let privacy: std::collections::HashMap<_, _> = privacy
+        .into_iter()
+        .map(|row| (row.key, row.available))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|raw| {
+            let private = privacy.get(&raw.key).copied().unwrap_or(false);
+            activity_row(raw, private)
+        })
+        .collect())
+}
+
+/// Resolve an eligible attributed job before any stage/result/log payload read.
+pub async fn get_activity_job(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    id: &str,
+) -> Result<Option<ActivityJobRow>> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    get_activity_job_checked_schema(db, authority_scope, scope, id).await
+}
+
+pub(crate) async fn get_activity_job_checked_schema(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    id: &str,
+) -> Result<Option<ActivityJobRow>> {
+    validate_activity_scope(authority_scope, scope)?;
+    anyhow::ensure!(
+        !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control),
+        "bounded job ID required"
+    );
+    let query = format!("LET $visible = (SELECT VALUE id FROM job WHERE id = $job AND kind != 'service' AND {ELIGIBLE} AND ({})); \
+        SELECT {ROW_FIELDS}, {RANK} AS rank, {ACTIVITY_RELATIONS_UNAVAILABLE} FROM job WHERE id IN $visible; \
+        SELECT record::id(id) AS key, (({}) ?? false) AS available FROM job WHERE id IN $visible;", activity_membership(), activity_private());
+    let mut result = db
+        .query(query)
+        .bind(("job", rid("job", id)))
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", scope.deployment_id.clone()))
+        .bind(("activity_node", scope.workstation_id.clone()))
+        .bind(("cutoff", cutoff(Utc::now())))
+        .await?
+        .check()?;
+    let rows: Vec<Raw> = result.take(1)?;
+    let privacy: Vec<ActivityPrivacy> = result.take(2)?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|raw| activity_row(raw, privacy.first().is_some_and(|row| row.available))))
+}
+
+#[derive(SurrealValue)]
+struct ActivityCount {
+    state: String,
+    recent: bool,
+    n: i64,
+}
+
+/// Counts use the same membership predicate before aggregation, not a page of IDs.
+pub async fn activity_job_counts(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+) -> Result<JobCounts> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let query = format!("SELECT state, (finished_at ?? d'1970-01-01T00:00:00Z') >= <datetime>$day AS recent, count() AS n \
+        FROM job WHERE parent = NONE AND kind != 'service' AND {ELIGIBLE} AND ({}) GROUP BY state, recent", activity_membership());
+    let now = Utc::now();
+    let rows: Vec<ActivityCount> = db
+        .query(query)
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", scope.deployment_id.clone()))
+        .bind(("activity_node", scope.workstation_id.clone()))
+        .bind(("cutoff", cutoff(now)))
+        .bind(("day", ts(now - Duration::hours(24))))
+        .await?
+        .check()?
+        .take(0)?;
+    let mut counts = JobCounts::default();
+    for row in rows {
+        match row.state.as_str() {
+            "running" => counts.active += row.n,
+            "queued" => counts.queued += row.n,
+            "retry_scheduled" => counts.retrying += row.n,
+            "failed" | "partial" => counts.failed += row.n,
+            "completed" | "succeeded" if row.recent => counts.completed_recent += row.n,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+/// Name data for a private job in the registered workstation's running cohort.
+#[derive(SurrealValue)]
+#[non_exhaustive]
+pub struct RunningActivityJob {
+    pub job_id: String,
+    pub title: String,
+    pub operation: String,
+}
+
+/// A private top-level job's bounded name, status and durable progress.
+#[derive(SurrealValue)]
+#[non_exhaustive]
+pub struct ActiveActivityJob {
+    pub job_id: String,
+    pub title: String,
+    pub operation: String,
+    pub state: String,
+    pub progress_done: Option<i64>,
+    pub progress_total: Option<i64>,
+}
+
+/// Observe the newest private active jobs from one authorized snapshot.
+/// The second result reports whether the full cohort fits without shared rows.
+pub async fn active_activity_jobs(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    limit: usize,
+) -> Result<(Vec<ActiveActivityJob>, bool)> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let limit = limit.clamp(1, 200);
+    let states: Vec<_> = JobStatusFilter::Active
+        .states()
+        .iter()
+        .map(|state| (*state).to_owned())
+        .collect();
+    let matched = format!(
+        "parent = NONE AND kind != 'service' AND state IN $states AND {ELIGIBLE} AND ({})",
+        activity_membership()
+    );
+    let private = activity_private();
+    let query = format!(
+        "SELECT record::id(id) AS job_id,
+           IF string::len(title) <= 256 {{ title }} ELSE {{ '' }} AS title,
+           IF string::len(operation) <= 256 {{ operation }} ELSE {{ '' }} AS operation,
+           state, progress_done, progress_total, updated_at
+         FROM job WHERE {matched} AND ({private}) ORDER BY updated_at DESC, job_id LIMIT $limit;
+         SELECT VALUE true FROM job WHERE {matched} AND !(({private}) ?? false) LIMIT 1;"
+    );
+    let snapshot = run_tx(db, RetryPolicy::default(), |tx| {
+        let query = query.clone();
+        let states = states.clone();
+        async move {
+            let mut response = run(
+                &tx,
+                tx.query(query)
+                    .bind(("activity_scope", authority_scope.to_owned()))
+                    .bind(("activity_deployment", scope.deployment_id.clone()))
+                    .bind(("activity_node", scope.workstation_id.clone()))
+                    .bind(("cutoff", cutoff(Utc::now())))
+                    .bind(("states", states))
+                    .bind(("limit", (limit + 1) as i64)),
+            )
+            .await?;
+            let mut rows: Vec<ActiveActivityJob> = take(&mut response, 0)?;
+            let redacted: Vec<bool> = take(&mut response, 1)?;
+            let complete = rows.len() <= limit && redacted.is_empty();
+            rows.truncate(limit);
+            Ok((rows, complete))
+        }
+    })
+    .await?;
+    Ok(snapshot.value)
+}
+
+/// Read the scoped running total and a bounded page of permitted names from one snapshot.
+pub async fn running_activity_jobs(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    limit: usize,
+) -> Result<(u64, Vec<RunningActivityJob>)> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let matched = format!(
+        "parent = NONE AND kind != 'service' AND state = 'running' AND {ELIGIBLE} AND ({})",
+        activity_membership()
+    );
+    let query = format!(
+        "SELECT VALUE count() FROM job WHERE {matched} GROUP ALL;
+         SELECT record::id(id) AS job_id,
+           IF string::len(title) <= 256 {{ title }} ELSE {{ '' }} AS title,
+           IF string::len(operation) <= 256 {{ operation }} ELSE {{ '' }} AS operation, updated_at
+         FROM job WHERE {matched} AND ({}) ORDER BY updated_at DESC, job_id LIMIT $limit;",
+        activity_private()
+    );
+    let committed = run_tx(db, RetryPolicy::default(), |tx| {
+        let query = query.clone();
+        async move {
+            let mut response = run(
+                &tx,
+                tx.query(query)
+                    .bind(("activity_scope", authority_scope.to_owned()))
+                    .bind(("activity_deployment", scope.deployment_id.clone()))
+                    .bind(("activity_node", scope.workstation_id.clone()))
+                    .bind(("cutoff", cutoff(Utc::now())))
+                    .bind(("limit", limit.clamp(1, 200) as i64)),
+            )
+            .await?;
+            let counts: Vec<i64> = take(&mut response, 0)?;
+            let rows: Vec<RunningActivityJob> = take(&mut response, 1)?;
+            Ok((counts.first().copied().unwrap_or_default(), rows))
+        }
+    })
+    .await?;
+    let (count, rows) = committed.value;
+    Ok((u64::try_from(count)?, rows))
+}
+
+/// Count failed top-level workstation jobs which finished in the 24 hours ending at `at`.
+pub async fn activity_failed_jobs(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    at: DateTime<Utc>,
+) -> Result<i64> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    #[derive(SurrealValue)]
+    struct Count {
+        n: i64,
+    }
+    let query = format!(
+        "SELECT count() AS n FROM job WHERE parent = NONE AND kind != 'service' AND state = 'failed' AND {ELIGIBLE} AND ({}) AND finished_at >= <datetime>$since AND finished_at <= <datetime>$at GROUP ALL;",
+        activity_membership()
+    );
+    let rows: Vec<Count> = db
+        .query(query)
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", scope.deployment_id.clone()))
+        .bind(("activity_node", scope.workstation_id.clone()))
+        .bind(("cutoff", cutoff(at)))
+        .bind(("since", ts(at - Duration::hours(24))))
+        .bind(("at", ts(at)))
+        .await?
+        .check()?
+        .take(0)?;
+    Ok(rows.first().map_or(0, |row| row.n))
+}
+
+/// Bounded app facets from the authorized workstation cohort only.
+pub async fn activity_job_apps(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+) -> Result<Vec<String>> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let query = format!("SELECT VALUE app FROM job WHERE parent = NONE AND kind != 'service' AND app != '' AND {ELIGIBLE} AND ({}) GROUP BY app ORDER BY app LIMIT 32", activity_membership());
+    Ok(db
+        .query(query)
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", scope.deployment_id.clone()))
+        .bind(("activity_node", scope.workstation_id.clone()))
+        .bind(("cutoff", cutoff(Utc::now())))
+        .await?
+        .check()?
+        .take(0)?)
 }
 
 /// Dashboard metadata for a job (`argos_jobs` columns with no executor

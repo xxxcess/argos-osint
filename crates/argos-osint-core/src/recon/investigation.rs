@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::osint;
+use crate::osint::host_policy::{account_platform_host, publisher_host};
+pub(crate) use crate::osint::host_policy::{is_publisher_host, social_or_publisher};
 
 pub const DISCOVERY: &str = "discovery";
 pub const HYPOTHESIS: &str = "hypothesis";
@@ -485,40 +487,6 @@ pub const ACCOUNT_PLATFORMS: &[&str] = &[
     "pinterest",
 ];
 
-/// Sites that host accounts. Their domains are never organizations in a result set.
-fn account_platform_host(host: &str) -> bool {
-    const HOSTS: &[&str] = &[
-        "x.com",
-        "twitter.com",
-        "truthsocial.com",
-        "instagram.com",
-        "facebook.com",
-        "fb.com",
-        "youtube.com",
-        "youtu.be",
-        "tiktok.com",
-        "threads.net",
-        "linkedin.com",
-        "twitch.tv",
-        "github.com",
-        "gitlab.com",
-        "keybase.io",
-        "reddit.com",
-        "pinterest.com",
-        "medium.com",
-        "substack.com",
-        "rumble.com",
-        "gettr.com",
-        "parler.com",
-        "bsky.app",
-        "mastodon.social",
-        "linktr.ee",
-    ];
-    HOSTS
-        .iter()
-        .any(|known| host == *known || host.ends_with(&format!(".{known}")))
-}
-
 /// Deterministic extraction: profile URLs (x.com/<h>, twitter.com/<h>, truthsocial.com/@<h>,
 /// instagram.com/<h>, facebook.com/<h>, github.com/<h>, keybase.io/<h>, youtube.com/@<h>, …)
 /// in result links and text. Keeps only accounts that belong to the subject.
@@ -727,7 +695,6 @@ pub struct DiscoveryQuery {
     pub angle: String,
 }
 
-#[allow(dead_code)]
 pub fn complementary_queries(question: &str, strategy: &str) -> [DiscoveryQuery; 2] {
     let subject = subject_of(question);
     let identity = clip_query(&format!("{subject} official name identifiers"));
@@ -770,6 +737,38 @@ pub fn complementary_queries(question: &str, strategy: &str) -> [DiscoveryQuery;
 
 /// Query role for the associated-accounts search.
 pub const ACCOUNTS: &str = "accounts";
+
+/// The two discovery queries for mandatory broad discovery, reusing the plan's grounded
+/// query candidates first (produced once per plan) and the deterministic complementary
+/// queries only to fill the remaining slot. The first plan query takes the identity
+/// slot, the second the investigative (or accounts) slot with its fallback role and
+/// angle.
+pub fn plan_discovery_queries(
+    question: &str,
+    strategy: &str,
+    plan_queries: &[String],
+) -> [DiscoveryQuery; 2] {
+    let fallback = complementary_queries(question, strategy);
+    let mut queries = fallback.clone();
+    let mut plan = plan_queries
+        .iter()
+        .map(|query| query.trim().to_string())
+        .filter(|query| !query.is_empty());
+    for index in [0usize, 1] {
+        let Some(query) = plan.next() else {
+            break;
+        };
+        queries[index] = DiscoveryQuery {
+            role: fallback[index].role.clone(),
+            query,
+            angle: fallback[index].angle.clone(),
+        };
+    }
+    if !distinct_queries(&queries[0].query, &queries[1].query) {
+        return fallback;
+    }
+    queries
+}
 
 /// Discovery for a person or organization searches for associated online accounts
 /// second and extracts their handles. Topics, events, places, products, and technical
@@ -1493,156 +1492,6 @@ fn subject_type(question: &str, subject: &str, hits: &[SearchHit]) -> &'static s
     } else {
         "organization"
     }
-}
-
-/// News and reference publishers whose pages are citations, never entities.
-fn publisher_host(host: &str) -> bool {
-    const OUTLETS: &[&str] = &[
-        "apnews",
-        "reuters",
-        "cnn",
-        "foxnews",
-        "nbcnews",
-        "cbsnews",
-        "abcnews",
-        "npr",
-        "pbs",
-        "politico",
-        "axios",
-        "thehill",
-        "rollcall",
-        "usatoday",
-        "wsj",
-        "washingtonpost",
-        "nytimes",
-        "bbc",
-        "theguardian",
-        "bloomberg",
-        "forbes",
-        "newsweek",
-        "time",
-        "latimes",
-        "cnbc",
-        "msnbc",
-        "aljazeera",
-        "theatlantic",
-        "vox",
-        "huffpost",
-        "businessinsider",
-        "yahoo",
-        "msn",
-        "britannica",
-        "factcheck",
-        "snopes",
-        "politifact",
-        "ballotpedia",
-        "c-span",
-        "cspan",
-        "vanityfair",
-        "newyorker",
-        "slate",
-        "salon",
-        "independent",
-        "telegraph",
-        "economist",
-        "ft",
-        "nypost",
-        "dailymail",
-        "mediaite",
-        "semafor",
-    ];
-    const NEWS_WORDS: &[&str] = &[
-        "times",
-        "post",
-        "tribune",
-        "herald",
-        "gazette",
-        "journal",
-        "daily",
-        "press",
-        "chronicle",
-        "reporter",
-        "magazine",
-        "radio",
-        "broadcast",
-        "courier",
-        "observer",
-    ];
-    let labels: Vec<&str> = host.split('.').collect();
-    let mut index = labels.len().saturating_sub(2);
-    if labels.len() >= 3 && matches!(labels[index], "co" | "com" | "org" | "net" | "ac" | "gov") {
-        index -= 1;
-    }
-    let site = labels.get(index).copied().unwrap_or(host);
-    // US broadcast call signs such as kark.com or wfaa.com are local news stations.
-    let call_sign = site.starts_with(['k', 'w'])
-        && (site.len() == 4 || (site.len() == 6 && site.ends_with("tv")))
-        && site.chars().all(|ch| ch.is_ascii_lowercase());
-    // Q&A, wiki, aggregator, scraper-marketplace, and other user-generated sites: a page
-    // there is a citation about the subject, never the subject's own site or name.
-    const CITATION_SITES: &[&str] = &[
-        "quora",
-        "reddit",
-        "medium",
-        "fandom",
-        "wikia",
-        "answers",
-        "ask",
-        "wikipedia",
-        "wikiwand",
-        "wikimili",
-        "wikimedia",
-        "wikidata",
-        "everybodywiki",
-        "dbpedia",
-        "famousbirthdays",
-        "celebritynetworth",
-        "imdb",
-        "pinterest",
-        "tumblr",
-        "scribd",
-        "slideshare",
-        "socialblade",
-        "stackexchange",
-        "stackoverflow",
-        "apify",
-        "rapidapi",
-        "brainly",
-        "chegg",
-        "crunchbase",
-        "ranker",
-        "statista",
-        "similarweb",
-        "trustpilot",
-        "glassdoor",
-        "zoominfo",
-        "rocketreach",
-        "linktree",
-        "substack",
-        "blogspot",
-        "wordpress",
-        "weebly",
-        "wix",
-        "tiktokcounter",
-        "livecounts",
-        "socialcounts",
-        "hypeauditor",
-        "noxinfluencer",
-        "influencermarketinghub",
-    ];
-    OUTLETS.contains(&site)
-        || CITATION_SITES.contains(&site)
-        || labels.iter().any(|label| {
-            matches!(
-                *label,
-                "quora" | "fandom" | "wikia" | "wikipedia" | "answers"
-            )
-        })
-        || call_sign
-        || site.contains("news")
-        || NEWS_WORDS
-            .iter()
-            .any(|word| site.ends_with(word) || (site.starts_with(word) && *word != "post"))
 }
 
 /// A shallow page whose title names the site itself, such as a homepage or about page.
@@ -3269,24 +3118,13 @@ pub use tool_io::prompt_dates;
 pub use tool_io::SearchQueryArtifact;
 pub use tool_io::{
     accept_bindings, bind_arguments, catalog_inputs, consumers_of, dependencies, dependency,
-    domains_in, input_kinds, known_kind, output_kinds, packages_in, per_platform_targets, pickable,
+    domains_in, input_kinds, output_kinds, packages_in, per_platform_targets, pickable,
     plausible_person_name, question_platforms, rule_bindings, tool_row, unmet_kinds, unmet_needs,
     vet_model_bindings, BINDING_KINDS, COORDINATES_KIND, URL_KIND,
 };
 pub use tool_io::{allowed_producer, binding_allowed, restricted_sources, GATES};
 pub use tool_io::{bind_step, evidence_kinds};
 pub use tool_io::{context_of, CONTEXT_KINDS, LEGAL_KIND, NEWS_KIND};
-
-pub(crate) fn social_or_publisher(domain: &str) -> bool {
-    let host = domain.trim_start_matches("www.").to_ascii_lowercase();
-    account_platform_host(&host) || publisher_host(&host)
-}
-
-/// News/reference publisher host (citations), used when classifying Brain resource URLs.
-pub(crate) fn is_publisher_host(host: &str) -> bool {
-    let host = host.trim_start_matches("www.").to_ascii_lowercase();
-    publisher_host(&host)
-}
 
 fn first<'a>(bindings: &'a [Binding], kind: &str) -> Option<&'a Binding> {
     bindings.iter().find(|binding| binding.kind == kind)

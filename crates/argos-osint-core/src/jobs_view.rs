@@ -7,6 +7,7 @@
 //! never repeated and unsupported operations expose no Retry.
 
 use anyhow::Result;
+pub use fleetworks_contracts::progress_percentage;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{EventFilter, EventRow, NewEvent};
@@ -23,16 +24,18 @@ pub enum JobStatusFilter {
     Retrying,
     Failed,
     Completed,
+    Paused,
     Stopped,
 }
 
 impl JobStatusFilter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::All,
         Self::Active,
         Self::Retrying,
         Self::Failed,
         Self::Completed,
+        Self::Paused,
         Self::Stopped,
     ];
 
@@ -43,6 +46,7 @@ impl JobStatusFilter {
             Self::Retrying => "Retrying",
             Self::Failed => "Failed",
             Self::Completed => "Completed",
+            Self::Paused => "Paused",
             Self::Stopped => "Stopped",
         }
     }
@@ -54,7 +58,8 @@ impl JobStatusFilter {
             Self::Retrying => &["retry_scheduled"],
             Self::Failed => &["failed", "partial"],
             Self::Completed => &["completed", "succeeded"],
-            Self::Stopped => &["cancelled", "paused", "superseded"],
+            Self::Paused => &["paused"],
+            Self::Stopped => &["cancelled", "superseded"],
         }
     }
 }
@@ -173,6 +178,13 @@ pub struct JobRow {
     pub active_since: String,
     pub cancel_requested: bool,
     pub cancellable: bool,
+    /// Server-derived from `operation`, never from a request field.
+    #[serde(default)]
+    pub priority_class: Option<fleetworks_contracts::PriorityClass>,
+    /// Job whose output this job consumes (`""` when none). Unlike
+    /// `parent_id`, this is a data dependency, not job-tree placement.
+    #[serde(default)]
+    pub upstream_job: String,
 }
 
 impl JobRow {
@@ -199,7 +211,7 @@ impl JobRow {
             "completed" | "succeeded" => "completed",
             "partial" => "partial",
             "failed" => "failed",
-            "cancelled" => "stopped",
+            "cancelled" => "cancelled",
             "superseded" => "superseded",
             "blocked" => "blocked",
             _ => "unknown",
@@ -546,7 +558,15 @@ mod tests {
         row.state = "succeeded".into();
         assert!(completed.matches(&row));
 
-        // Stopped matches cancelled, paused, superseded
+        let paused = JobFilter {
+            status: JobStatusFilter::Paused,
+            ..Default::default()
+        };
+        assert!(!paused.matches(&row));
+        row.state = "paused".into();
+        assert!(paused.matches(&row));
+
+        // Stopped matches cancelled and superseded
         let stopped = JobFilter {
             status: JobStatusFilter::Stopped,
             ..Default::default()
@@ -555,7 +575,7 @@ mod tests {
         row.state = "cancelled".into();
         assert!(stopped.matches(&row));
         row.state = "paused".into();
-        assert!(stopped.matches(&row));
+        assert!(!stopped.matches(&row));
         row.state = "superseded".into();
         assert!(stopped.matches(&row));
     }

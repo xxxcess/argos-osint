@@ -16,6 +16,10 @@ DEFINE FIELD IF NOT EXISTS stopped ON job TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS phase ON job TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS created_at ON job TYPE datetime READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at ON job TYPE datetime;
+-- A retained checkpoint can be resumed after the original execution window.
+DEFINE FIELD IF NOT EXISTS checkpoint_activity_at ON job TYPE option<datetime>;
+-- Explicit persisted marker for a checkpointed job queued to resume (independent of display phase text).
+DEFINE FIELD IF NOT EXISTS resume_queued ON job TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS finished_at ON job TYPE option<datetime>;
 -- Dashboard metadata (jobs_view parity with argos_jobs); '' when unknown.
 DEFINE FIELD IF NOT EXISTS app ON job TYPE string DEFAULT '';
@@ -42,6 +46,11 @@ DEFINE FIELD IF NOT EXISTS retry_wait_ms ON job TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS attempts_used ON job TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS attempt_cap ON job TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS cancellable ON job TYPE bool DEFAULT false;
+-- Job whose output this job consumes ('' when none). A data dependency set
+-- by the server (the actor-index job from its actor_search_cause), separate
+-- from `parent` placement and task `deps`. The priority class is derived from
+-- `operation` at read time (fleetworks_contracts::PriorityClass), not stored.
+DEFINE FIELD IF NOT EXISTS upstream_job ON job TYPE string DEFAULT '';
 DEFINE INDEX IF NOT EXISTS job_app ON job FIELDS app;
 DEFINE INDEX IF NOT EXISTS job_root ON job FIELDS root, stopped;
 DEFINE INDEX IF NOT EXISTS job_parent ON job FIELDS parent;
@@ -67,7 +76,7 @@ DEFINE FIELD IF NOT EXISTS job ON task TYPE record<job>;
 DEFINE FIELD IF NOT EXISTS root ON task TYPE record<job>;
 DEFINE FIELD IF NOT EXISTS pool ON task TYPE string;
 DEFINE FIELD IF NOT EXISTS operation ON task TYPE string;
--- queued | running | completed | failed | cancelled. A scheduled retry is
+-- queued | running | paused | completed | failed | cancelled. A scheduled retry is
 -- `queued` with a later next_eligible_at, so claimable rows share one
 -- equality prefix of task_claim_order.
 DEFINE FIELD IF NOT EXISTS state ON task TYPE string;
@@ -112,6 +121,8 @@ DEFINE FIELD IF NOT EXISTS started_at ON attempt TYPE datetime;
 DEFINE FIELD IF NOT EXISTS finished_at ON attempt TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS outcome ON attempt TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS duration_ms ON attempt TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS pressure_since_ms ON attempt TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS pressure_retry_count ON attempt TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS error_category ON attempt TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS error_message ON attempt TYPE string DEFAULT '';
 DEFINE INDEX IF NOT EXISTS attempt_task ON attempt FIELDS task, number UNIQUE;

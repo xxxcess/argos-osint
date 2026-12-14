@@ -1,0 +1,204 @@
+//! Private IPC controller for a single Embedded installation. Monitoring is
+//! opt-in and tied to the registration that started the companion session.
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use argos_osint_core::storage::repo::Repository;
+use argos_osint_core::watch::Sampler;
+use argos_osint_core::watch::Session;
+use axum::http::StatusCode;
+use fleetworks_contracts::context::CredentialPurpose;
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::context::RegisteredContext;
+use fleetworks_contracts::ipc::IpcPayload;
+use fleetworks_contracts::watch::Command;
+use tokio::sync::oneshot;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time;
+
+use super::DispatchError;
+use super::LocalGateway;
+use crate::request_context::ContextFailure;
+use crate::request_context::ContextRequirement;
+use crate::request_context::ResolvedRequest;
+use crate::AuthenticatedPrincipal;
+
+struct Worker {
+    session_after_id: u64,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+pub(super) struct Controller {
+    registration: RegisteredContext,
+    session: Arc<Mutex<Session>>,
+    worker: Option<Worker>,
+}
+
+impl Controller {
+    async fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.stop.send(());
+            let _ = worker.task.await;
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.task.is_finished())
+    }
+
+    async fn start(&mut self, repo: Repository, root: PathBuf, context: ResolvedRequest) {
+        if self.active() {
+            return;
+        }
+        let session = self.session.clone();
+        let session_after_id = session.lock().await.latest_observation_id();
+        let owner = self.registration.workstation_id.clone();
+        let (stop, mut stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut sampler = Sampler::new(&repo, &owner);
+            let mut timer = time::interval(Duration::from_secs(5));
+            timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = timer.tick() => {}
+                }
+                if context.revalidate(&repo).await.is_err() {
+                    break;
+                }
+                let dir = root.clone();
+                let batch = tokio::task::spawn_blocking(move || {
+                    let rows = sampler.sample(&dir);
+                    (sampler, rows)
+                })
+                .await;
+                let Ok((next, rows)) = batch else { break };
+                sampler = next;
+                if rows.is_empty() {
+                    continue;
+                }
+                let mut state = session.lock().await;
+                if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                    || context.revalidate(&repo).await.is_err()
+                {
+                    break;
+                }
+                if state.record(rows).await.is_err() {
+                    tracing::warn!("Watch stopped after a storage error");
+                    break;
+                }
+            }
+        });
+        self.worker = Some(Worker {
+            session_after_id,
+            stop,
+            task,
+        });
+    }
+}
+
+impl LocalGateway {
+    /// Drain any in-progress sample before the Embedded store closes.
+    pub async fn shutdown_watch(&self) {
+        let mut guard = self.watch.lock().await;
+        if let Some(mut current) = guard.take() {
+            current.stop().await;
+        }
+    }
+
+    pub(super) async fn dispatch_watch(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        registration: Option<&RegisteredContext>,
+        command: Command,
+    ) -> Result<IpcPayload, DispatchError> {
+        let root = self.state.workspace_root.as_ref().ok_or_else(|| {
+            DispatchError::new(
+                StatusCode::NOT_FOUND,
+                "Vigil requires an Embedded workstation",
+            )
+        })?;
+        if principal.purpose() != CredentialPurpose::Native
+            || !principal.permits(Permission::ReadWorkstationActivity)
+        {
+            return Err(ContextFailure::forbidden().into());
+        }
+        let permission = match &command {
+            Command::Status | Command::Run { .. } => Permission::ReadWorkstationActivity,
+            _ => Permission::MaintainBackend,
+        };
+        let mut guard = self.watch.lock().await;
+        let context = self
+            .resolve(
+                principal,
+                registration,
+                permission,
+                ContextRequirement::Registered,
+            )
+            .await?;
+        let registered = context.registered()?.clone();
+        if let Some(previous) = guard.as_mut() {
+            if !previous.registration.same_request_context(&registered) {
+                if previous.active() {
+                    return Err(DispatchError::new(
+                        StatusCode::CONFLICT,
+                        "Another workstation is using Vigil to monitor this folder",
+                    ));
+                }
+                *guard = None;
+            }
+        }
+        if guard.is_none() {
+            let session = Session::load(&self.state.repo, &registered.workstation_id)
+                .await
+                .map_err(|_| DispatchError::unavailable("Vigil collection is unavailable"))?;
+            *guard = Some(Controller {
+                registration: registered,
+                session: Arc::new(Mutex::new(session)),
+                worker: None,
+            });
+        }
+        let current = guard.as_mut().expect("loaded Watch controller");
+        match &command {
+            Command::Start => {
+                current
+                    .start(self.state.repo.clone(), root.clone(), context.clone())
+                    .await;
+            }
+            Command::Stop => current.stop().await,
+            _ => {}
+        }
+        let mut session = current.session.lock().await;
+        context.revalidate(&self.state.repo).await?;
+        let result = session.command(command).await.map_err(|_| {
+            DispatchError::bad_request(
+                "Vigil action unavailable. Refresh and review the selected record and permissions.",
+            )
+        })?;
+        let active = current.active();
+        let status = if active {
+            "Monitoring · 5 s samples"
+        } else if current.worker.is_some() {
+            "Monitoring interrupted · check registration and storage before restarting"
+        } else {
+            "Monitoring off"
+        };
+        let mut snapshot = session
+            .snapshot(active, status, result)
+            .await
+            .map_err(|_| DispatchError::unavailable("Vigil history is unavailable"))?;
+        snapshot.session_after_id = current
+            .worker
+            .as_ref()
+            .filter(|_| active)
+            .map(|worker| worker.session_after_id);
+        context.revalidate(&self.state.repo).await?;
+        super::json_payload(snapshot)
+    }
+}

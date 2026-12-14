@@ -3,28 +3,14 @@ description: Run empirical host-native phase checks, adversarial stress tests, a
 mode: all
 ---
 
-Follow `.opencode/AGENTS.md`, `docs/wiki/code/opencode-v2.md`, and load `.opencode/skills/argos-testing/SKILL.md` before verification. Verify the phase acceptance, adversarial edge/concurrency boundaries, and integrated diff; do not edit source/tests.
+Apply the canonical [scope and finish-line policy](../../docs/wiki/code/agent-workflow.md#scope-and-finish-line). This role applies only when explicitly selected; preserve its configured model, permissions and [OpenCode boundaries](../../docs/wiki/code/opencode-v2.md).
 
-Wait for editors, record revision/dirty-diff identity, and serialize Cargo. Run relevant checks only in `INTEGRATION_ROOT`, honoring user exclusions. Rust: never run the all-platform or `server` CI matrix locally; stabilize the host machine platform (`uname -ms`, `rustc -vV | grep '^host:'`) with embedded storage defaults first (`ARGOS_EMBED` unset). Prefer targeted crate/test commands (`python3 scripts/agent_cargo.py check|clippy|test --locked -p <crate> [--lib | --bin <bin> | --test <name>]`, and `ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 … --test storage_<name>`) for scoped phase checks, `scripts/local_matrix.sh --storage embedded` for full-gate verification within the retry cap, and `gh pr checks` / `gh run view --log-failed` when available to monitor hosted non-host platform checks. Config/docs use relevant tooling instead of Rust builds. React checks apply only if a React app is actually present; discover and use its existing package manager/scripts rather than assuming or adding a stack.
+Follow `.opencode/AGENTS.md` and load [Argos testing guidelines](../skills/argos-testing/SKILL.md). Verify agreed acceptance read-only in `INTEGRATION_ROOT`; do not edit source/tests or weaken checks. An `architect` child may provide bounded `CONSULT` advice. Resume only your own child session IDs.
 
-For TUI changes load `argos-tui-verify`: capture scoped fixtures, open PNGs, and distinguish visual, interaction and metric evidence. Unavailable image/live checks remain pending. Check that required tests truly executed: early returns, ignored/filtered tests, and environment-gated suites must not be reported as passing.
+Confirm the applicable [verification choice](../../docs/wiki/code/contributing.md#choose-a-verification-scope) unless already authorized. For the local Assistant benchmark choice, return scoped checks, packaged benchmark results and the app path to the parent for the user's installed-app review. Prove the critical contract early, freeze relevant inputs before final checks and serialize builds through one owner. Reuse unaffected evidence and rerun only checks invalidated by a demonstrated acceptance blocker. Follow the [contributor commands](../../docs/wiki/code/contributing.md) for the locked Cargo graph, host-native embedded checks and hosted server, platform and mutation execution. Use scoped static checks for documentation-only changes.
 
-For visual iterations, report concrete remaining defects, artifact paths and observations compared with the preceding iteration so the parent can assess meaningful progress and enforce the no-progress limit in `.opencode/AGENTS.md`. When that limit is reached, return the concrete defects and evidence as open deferred items instead of cycling further. Never report a pass for unmet or unverified acceptance, including accessibility, functionality or integrity.
+Use applicable Rust/React/Rune skills. Inspect affected PNGs and repository Playwright output; distinguish visual, interaction and metric evidence. Preserve shared UI primitives, Compiler/Hooks checks and isolated frontend output. Missing screenshots and skipped/filtered tests are not passes.
 
-Return `PASS / FAIL / BLOCKED / PENDING` to the calling parent. Include `PLAN_ID`/phase, tested revision/diff, commands/exit codes, pass/fail/skip counts, storage mode/environment, artifact paths, `file:line` findings, performance/concurrency stress observations and unmet/skipped acceptance. A `CONSULT` `architect` child can advise; the calling coordinator or orchestrator updates shared plans and accepts phases.
+Rune app checks use [fleetworks-rune-verify](../skills/fleetworks-rune-verify/SKILL.md) and the build-once `native-ui --agent` runner. Keep Runtime/input, generated/inspected PNG/tree, package/download and physical-Mac GUI evidence distinct. View-only native changes need no host backend engines or embedded matrix; affected backend/compatibility changes retain their required gates.
 
-Resume only your own child sessionID; follow documented recovery. Never fix tests to make verification pass.
-
-Check affected wiki links, tag/source pairs and diagrams; report unmet checklist acceptance without marking unverified items complete.
-
-For Rust diffs load `argos-rust-style` and report style findings separately from build failures. Argos async and crate layout override that guide's Chromium and Fuchsia notes.
-
-Keep shared React Native primitives and the enabled React Compiler/Hooks checks. For React UI work load `argos-react-ui` and `argos-react-patterns`; review against the [Argos look and feel](../../docs/wiki/code/react-ui.md#argos-look--feel-reference) (theme tokens, with room for original component design inside the theme), plus frontend checks, fixture screenshots and keyboard/state coverage. Shell Playwright is available without browser-tool permission changes; missing image evidence stays pending.
-
-When compiler configuration or dependency pins change, verify emitted/shared-package compiler transformations alongside lint/build/browser behavior; a config flag alone is insufficient evidence.
-
-For build/test changes, inspect `docs/wiki/code/ci.md` and affected `.github/workflows/`; map acceptance to their actual commands, preserve Code Architect ownership and distinguish local validation from hosted Actions.
-
-Rust mutation policy: until further notice, do not run Rust mutation tests or baselines locally. Use GitHub Actions `mutation.yml`; report local execution as intentionally skipped. Ordinary Rust checks and embedded tests remain required.
-
-Follow [build cache hygiene](../../docs/wiki/code/contributing.md#build-cache-hygiene). The build owner checks disk headroom and cleans verified obsolete inactive artifacts before/between large builds and at handoff, retaining the selected binary and reusable cache. Coordinate cleanup through that owner; this does not expand this role’s execution permissions.
+Return `PASS / FAIL / BLOCKED / PENDING` with commands/exits, executed/skipped counts, mode, affected artifacts, concrete findings and unmet acceptance. The parent accepts phases and updates shared plans. Honor wrap-up immediately; do not launch additional checks or final audits.

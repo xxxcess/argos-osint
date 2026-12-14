@@ -1,0 +1,7 @@
+{
+  "events": [
+    { "t": 0.2, "type": "click", "key": "inbox-qa-transcript-toggle" },
+    { "t": 0.48, "type": "mark", "name": "collapsed-threads-shortcut", "key": "inbox-qa-collapsed-threads" },
+    { "t": 0.55, "type": "click", "key": "inbox-qa-collapsed-threads" }
+  ]
+}

@@ -16,7 +16,7 @@ const a: Article = {
   run_id: "run-1",
   title: "Server first",
   description: "First retained occurrence",
-  category: "geopolitical",
+  category: "governance",
   source_name: "Fixture Wire",
   source_domain: "example.test",
   url: "https://example.test/a",
@@ -114,7 +114,9 @@ function cards() {
     .map((element) => element.getAttribute("aria-label"));
 }
 async function openAll(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Open Bulletin" }),
+  );
   expect(screen.queryByRole("button", { name: "All" })).toBeNull();
 }
 async function loadMore(user: ReturnType<typeof userEvent.setup>) {
@@ -142,8 +144,8 @@ beforeEach(() => {
     ),
     http.get(`${testBase}/api/v1/articles`, ({ request }) => {
       const read = record(request);
-      if (read.category !== "geopolitical")
-        return page([{ ...a, category: read.category || "geopolitical" }]);
+      if (read.category !== "governance")
+        return page([{ ...a, category: read.category || "governance" }]);
       if (read.cursor === cursor2) return page([d]);
       if (read.cursor === cursor1) return page([b, c], cursor2);
       return page([a, b], cursor1);
@@ -158,7 +160,7 @@ describe("server-backed global All", () => {
     mswServer.use(
       http.get(`${testBase}/api/v1/articles`, ({ request }) => {
         const read = record(request);
-        if (read.category !== "geopolitical") return page([a]);
+        if (read.category !== "governance") return page([a]);
         return fail
           ? HttpResponse.json(
               { error: "Global feed unavailable" },
@@ -195,9 +197,9 @@ describe("server-backed global All", () => {
     expect(cards()).toEqual(
       [a, b].map((row) => `Open Focus Brief: ${row.title}`),
     );
-    expect(
-      reads.filter((read) => read.category !== "geopolitical"),
-    ).toHaveLength(0);
+    expect(reads.filter((read) => read.category !== "governance")).toHaveLength(
+      0,
+    );
   });
   it("uses one server stream, preserves uneven page order, deduplicates occurrences and exhausts opaque cursors", async () => {
     const user = userEvent.setup();
@@ -211,12 +213,12 @@ describe("server-backed global All", () => {
     expect(cards()).toEqual(
       [a, b].map((row) => `Open Focus Brief: ${row.title}`),
     );
-    expect(reads.filter((read) => read.category === "geopolitical")).toEqual([
-      { category: "geopolitical", day: "2026-10-29", search: "", cursor: null },
+    expect(reads.filter((read) => read.category === "governance")).toEqual([
+      { category: "governance", day: "2026-10-29", search: "", cursor: null },
     ]);
-    expect(
-      reads.filter((read) => read.category !== "geopolitical"),
-    ).toHaveLength(0);
+    expect(reads.filter((read) => read.category !== "governance")).toHaveLength(
+      0,
+    );
     await loadMore(user);
     await waitFor(() =>
       expect(
@@ -237,7 +239,7 @@ describe("server-backed global All", () => {
     );
     expect(
       reads
-        .filter((read) => read.category === "geopolitical")
+        .filter((read) => read.category === "governance")
         .map((read) => read.cursor),
     ).toEqual([null, cursor1, cursor2]);
     expect(
@@ -254,7 +256,7 @@ describe("server-backed global All", () => {
     mswServer.use(
       http.get(`${testBase}/api/v1/articles`, ({ request }) => {
         const read = record(request);
-        if (read.category !== "geopolitical") return page([a]);
+        if (read.category !== "governance") return page([a]);
         if (!read.cursor) return page([a, b], cursor1);
         return fail
           ? HttpResponse.json(
@@ -297,7 +299,7 @@ describe("server-backed global All", () => {
     );
     expect(reads.slice(before)).toEqual([
       {
-        category: "geopolitical",
+        category: "governance",
         day: "2026-10-29",
         search: "",
         cursor: cursor1,
@@ -321,7 +323,7 @@ describe("server-backed global All", () => {
     mswServer.use(
       http.get(`${testBase}/api/v1/articles`, ({ request }) => {
         const read = record(request);
-        if (read.category !== "geopolitical") return page([a]);
+        if (read.category !== "governance") return page([a]);
         return read.cursor
           ? page(generation === 1 ? [c] : [d])
           : page(
@@ -362,7 +364,7 @@ describe("server-backed global All", () => {
     expect(
       reads
         .slice(before)
-        .filter((read) => read.category === "geopolitical")
+        .filter((read) => read.category === "governance")
         .map((read) => read.cursor),
     ).toEqual([null, freshCursor]);
     expect(
@@ -370,26 +372,22 @@ describe("server-backed global All", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("isolates All cursors by search, day and category instead of reusing another scope's pages", async () => {
+  it("isolates All cursors by day and category instead of reusing another scope's pages", async () => {
     const scoped = { ...d, title: "Scoped October 28 result" };
     mswServer.use(
       http.get(`${testBase}/api/v1/articles`, ({ request }) => {
         const read = record(request);
-        if (read.search === "ports")
-          return page(
-            read.day === "2026-10-28"
-              ? [
-                  {
-                    ...scoped,
-                    category:
-                      read.category === "geopolitical"
-                        ? scoped.category
-                        : read.category || "geopolitical",
-                  },
-                ]
-              : [],
-          );
-        if (read.category !== "geopolitical") return page([a]);
+        if (read.day === "2026-10-28")
+          return page([
+            {
+              ...scoped,
+              category:
+                read.category === "governance"
+                  ? scoped.category
+                  : read.category || "governance",
+            },
+          ]);
+        if (read.category !== "governance") return page([a]);
         return read.cursor ? page([c]) : page([a, b], cursor1);
       }),
     );
@@ -407,34 +405,25 @@ describe("server-backed global All", () => {
         screen.getAllByRole("button", { name: /^Open Focus Brief:/ }),
       ).toHaveLength(3),
     );
-    await user.type(
-      screen.getByRole("textbox", { name: "Search articles" }),
-      "ports",
-    );
-    await screen.findByRole("heading", { name: "NO MATCHING INTELLIGENCE" });
-    expect(reads.at(-1)).toEqual({
-      category: "geopolitical",
-      day: "2026-10-29",
-      search: "ports",
-      cursor: null,
-    });
     await user.click(screen.getByRole("button", { name: /Retained day/ }));
     await user.click(screen.getByRole("button", { name: "Day 2026-10-28" }));
     await screen.findByRole("button", {
       name: `Open Focus Brief: ${scoped.title}`,
     });
     expect(reads.at(-1)).toEqual({
-      category: "geopolitical",
+      category: "governance",
       day: "2026-10-28",
-      search: "ports",
+      search: "",
       cursor: null,
     });
-    await user.click(screen.getByRole("button", { name: /^Economic$/ }));
+    await user.click(
+      screen.getByRole("button", { name: /^Economy & Supply Chains$/ }),
+    );
     await waitFor(() =>
       expect(reads.at(-1)).toEqual({
         category: "economic",
         day: "2026-10-28",
-        search: "ports",
+        search: "",
         cursor: null,
       }),
     );
@@ -443,7 +432,7 @@ describe("server-backed global All", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("cancels obsolete All requests on search change and category navigation without showing failure or empty claims", async () => {
+  it("cancels obsolete All requests on day change and category navigation without showing failure or empty claims", async () => {
     const signals: AbortSignal[] = [];
     const originalFetch = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
@@ -456,7 +445,7 @@ describe("server-backed global All", () => {
       );
       if (
         url.pathname.endsWith("/articles") &&
-        url.searchParams.get("category") === "geopolitical"
+        url.searchParams.get("category") === "governance"
       ) {
         const signal = init?.signal;
         if (!signal)
@@ -479,14 +468,14 @@ describe("server-backed global All", () => {
       screen.queryByRole("heading", { name: "NO MATCHING INTELLIGENCE" }),
     ).not.toBeInTheDocument();
     await waitFor(() => expect(signals).toHaveLength(1));
-    await user.type(
-      screen.getByRole("textbox", { name: "Search articles" }),
-      "ports",
-    );
+    await user.click(screen.getByRole("button", { name: /Retained day/ }));
+    await user.click(screen.getByRole("button", { name: "Day 2026-10-28" }));
     await waitFor(() => expect(signals).toHaveLength(2));
     expect(signals[0].aborted).toBe(true);
     expect(signals[1].aborted).toBe(false);
-    await user.click(screen.getByRole("button", { name: /^Economic$/ }));
+    await user.click(
+      screen.getByRole("button", { name: /^Economy & Supply Chains$/ }),
+    );
     await screen.findByRole("button", { name: `Open Focus Brief: ${a.title}` });
     await waitFor(() =>
       expect(signals.every((signal) => signal.aborted)).toBe(true),
@@ -510,16 +499,15 @@ it("sort changes request the server order with an independent first-page cursor"
   render(<App />);
   await openAll(user);
   await waitFor(() => expect(cards()[0]).toContain(a.title));
-  await user.click(
-    screen.getByRole("button", { name: "Hottest" }),
-  );
+  await user.click(screen.getByRole("button", { name: "Hottest" }));
   await waitFor(() => expect(cards()[0]).toContain(b.title));
   expect(
     requests.filter((p) => p.get("sort") === "hottest")[0].get("cursor"),
   ).toBeNull();
   await user.click(screen.getByRole("button", { name: "Latest" }));
   await waitFor(() => expect(cards()[0]).toContain(a.title));
-  expect(
-    screen.getByRole("button", { name: "Latest" }),
-  ).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Latest" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
 });

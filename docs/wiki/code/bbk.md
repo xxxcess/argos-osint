@@ -1,0 +1,119 @@
+# BBK app (Bombs, Banners & Knights)
+
+[Code route](index.md) · [Fleetworks](fleetworks.md) · [Storage](storage.md)
+
+BBK is a playable [Fleetworks](../concepts/product-identity.md) application and a controlled environment for policy research. Its Laboratory and trainer evidence apply to the measured game task. [Product readiness](../concepts/product-readiness.md) It runs inside the Embedded companion on the companion's existing repository, namespace and database. The native client reaches it over private IPC. There are no distributed components: Distributed gateways have no Apps routes and answer 404.
+
+[![BBK app flow](../../diagrams/bbk-flow.svg)](../../diagrams/bbk-flow.html)
+
+## Where it appears
+
+| Surface | Behavior |
+| --- | --- |
+| Workstation Status → **Apps** | On a registered Embedded workstation with activity access, look below **Active work** and **Needs attention**. When BBK is ready, choose **New game** or **Resume game** if a session is available. |
+| Data → **BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
+
+Use **Tab** and **Shift+Tab** to move between the available launchers. **Enter** or **Space** opens a game. **Back to Apps** returns focus to the launcher you used, or to **New game** if the saved session is no longer available. These controls work with macOS Full Keyboard Access off.
+
+The companion reports `AppPhase` through `apps_list` after probing BBK storage. Workstation Status checks readiness periodically and shows a status message until an app is ready.
+
+## Rules
+
+Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Saved Control games remain available in Data → **BBK** for read-only playback.
+
+In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
+
+| Mode | Availability | Objective |
+| --- | --- | --- |
+| Classic | Native play and offline training | Elimination and the inherited sudden-death rules |
+| Control | Offline training | Hold the central 2×2 zone uncontested at the end of a pair of turns. More points wins at turn 60. |
+| Discovery | Offline training | Reveal unique traversable cells. More discovered cells wins at turn 60. |
+
+Elimination can finish any mode. V4 uses the V3 unit roster and costs below, with structure-aware targeting and effects.
+
+| Area | V3 | V1 differences |
+| --- | --- | --- |
+| Board | 14×14 open field, orthogonal steps, Manhattan ranges; units block movement, bombs do not | same |
+| Rosters | 1–3 units per player, any mix; locked order; first player drawn 50/50 once and recorded | same |
+| Turn | 5 AP; one step costs 1 AP; End Turn keeps unused AP unspent. **The match's first unit turn has 3 AP** | 5 AP on every turn |
+| Knight | Starts with **0** shields, max **3**; first step each own turn is free; attack 1 AP, range 1, 1 damage, **at most 2 attacks per own turn** (the count resets at turn start); **+1 shield at own turn end if it made no attack that turn** | starts with 1 shield, max 5; no attack cap; +1 shield if it took no damage |
+| Bomber | Plant **2 AP**, range 2; throw 3 AP, range **3**. Throw: **2** to the target cell, 1 within radius 1. Planted bomb: 2 at center, 1 within radius 1, on entry or when its fuse ends after **3** completed unit turns (placement turn excluded) | plant 3 AP; throw range 2, 1 damage; fuse 2 |
+| Bomb center hit | A Knight on the center cell (planted center or thrown target) **loses all shields before damage**; splash is absorbed by shields as before | shields absorb |
+| Bomb visibility | Both players see it during the planting turn; then only the owner | same |
+| Banner | Field on 3 AP (roots the Banner), off **0 AP**; radius **2**; one starting ghost and one permanent ghost per qualifying defeat. Ready ghosts each have one entry charge and can attack at turn end | off 1 AP; radius 3 |
+| Ghost hit | 1 damage, **25%** Frighten chance and −1 starting AP on the target's next own turn; does not stack | 30% |
+| Sudden death | From global unit turn 60 (the session's `turn` counter), every Banner field radius shrinks by 1 at each round start (every 2 unit turns, minimum 1; event `sudden_death`). If no unit takes damage for 5 rounds (10 unit turns, counted from turn 59 at the earliest), the game ends on total remaining health; equal totals are a draw | none |
+| End | Last player with a surviving unit wins; simultaneous elimination is a draw | same |
+
+V2 starts with two ghosts per Banner, rolls Frighten at 40%, and has no ghost acquisition. V1 also starts with two ghosts and rolls at 30%.
+
+A qualifying defeat can be on either team and from any damage source. Each living Banner with an active field covering the defeat tile gains one ghost. One defeat can reward multiple Banners. The engine resolves simultaneous damage before deciding which field owners survived. A new ghost stays pending until its Banner's next turn, then gets the same entry and turn-end behavior as its other ghosts. Deactivating the field preserves acquired ghosts. `GhostAcquired` records the defeated unit, Banner, new ghost and count for replay.
+
+### Balance calibration
+
+The v2 numbers come from the owner's rulings plus seeded self-play calibration: deterministic top-plan policy, every equal-size mix (82 pairings over 1v1, 2v2 and 3v3), 40 games per pairing (2 initiative orders × 2 seats × 10 seeds), 300-turn limit. Calibration changed four numbers, one per kept iteration: throw damage 1→2, first-turn AP 4→3, Knight start shield 1→0, field radius 3→2.
+
+| Measure | v1 | v2 |
+| --- | --- | --- |
+| Mirror first-player win (all sizes) | 70% | 60% |
+| Cross-mix pairings won >65% (of 63) | 58 | 31 |
+| Every unit type in a top-3 roster of each size | yes, Knight-heavy | yes |
+| Stalled at 300 turns (of 3280) | 103 | 0 |
+| Median length (unit turns) | 19 | 22 |
+
+The documented V2 calibration missed the 45–55% mirror initiative target and still showed dominant matchups. V3 aims for lower opening Banner damage and stronger area control around later defeats. Evaluate Banner 1v1 viability and overlapping fields separately from inherited V2 imbalance. Longer survival also gives a Banner more chances to accumulate ghosts, so the win rate by ghost count measures association.
+
+## Movement and AP spending in the client
+
+- Drag from the active unit to trace a path cell by cell. The panel shows `Path N AP of M` live (Knight free step included). Units block the trace and it stops at the AP budget. Releasing never moves.
+- Clicking a cell traces the straight path to it. Arrow keys trace from the keyboard; Enter opens the confirm card; Escape clears.
+- **Every AP spend** (path, attack, plant, throw, field on/off) opens a confirm card with its cost and the AP left. Only **Confirm** sends. **End turn** is not an AP spend and sends directly.
+- The P1/P2 switch changes only what this client shows.
+
+A third Knight attack is rejected with `attack_limit` and spends nothing. The client disables **Attack** with that reason, and the planner never proposes a third attack.
+
+## Auto pilot
+
+Toggle **Auto pilot** per unit during setup. The Embedded companion prefers Fleetworks MoE for V4 when the hybrid model pack is installed. Its shared encoder and combined dense and routed decision head rank eligible actions from the acting unit’s observations and the public environment. The engine validates and commits one action before the worker advances that unit’s memory. BBK receipts identify the actual model and checkpoint for learned decisions.
+
+The deterministic planner is the training and evaluation baseline. The companion also uses it for legacy rulesets and as a fallback when the model cannot score a V4 decision. Auto pilot runs independently of the Inbox Assistant.
+
+The [neural comparison workflow](../../../.github/workflows/bbk-neural.yml) produces `workstation-models/models/bbk` with the hybrid `fleetworks-moe.pt`, `decision_head.py`, the worker and its manifest. It separately benchmarks the packaged checkpoint against the planner. Use the pack from the companion’s source revision and verify `workstation-models/SHA256SUMS`. Copy `models/bbk` into the Embedded state root, provide a Python virtual environment at `models/bbk/venv` with CPU PyTorch, and restart the companion. An existing pack with `imitated.pt` remains loadable.
+
+The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. Data → BBK reads saved turn snapshots and historical policy receipts.
+
+### Offline simulation
+
+The `bbk-trainer` command records V4 transitions using the same observation and candidate contracts as live play. It supports paired starts in Classic, Control and Discovery, including comparison against the planner. It also retains deterministic V2/V3 balance diagnostics and a synthetic encoder profile. See the [trainer guide](../../../tools/bbk-trainer/README.md).
+
+## Service and storage
+
+- `argos_osint_api::bbk::BbkService` serializes each session, validates turn, controller epoch, AP and rules, and commits each atomic action before acknowledging it. Retrying a committed request ID reconciles its accepted steps with the live board without applying them again. An Auto pilot retry also restores the batch's saved decisions in the requested perspective. A stale revision is rejected without spending AP or drawing RNG.
+- Tables (schema version 17): `bbk_session` (private live head), `bbk_turn` (immutable end-of-turn snapshot + canonical hash), `bbk_action`, `bbk_decision` (one Auto pilot selection per row, keyed by the starting revision and written after action commit), `bbk_event` (ordered causal log), `bbk_entity`, `bbk_relation` (versioned per-turn relations: occupies, relative_to, inside_field, controls_ghost, threatens, blast_exposure, and V3 ghost acquisition).
+- The registered workstation receives projected views. V4 player views follow the acting unit’s observation. **Public** shows both sides’ unit positions on one board, with team colors, terrain and the game clock. The observer board supports live Auto pilot and keeps its perspective between turns. Switch to a player view to issue manual moves. Bombs, private observations and policy input and output stay outside the Public view. Private snapshots retain canonical replay state and V4 skips global entity and relation indexing.
+- BBK tables sit outside the OSINT memory graph and its retention policies.
+
+## Timeline frames
+
+The timeline shows recorded turn-end frames. **Public** shows both sides at each recorded turn end and includes public events and Auto pilot identity and source. V4 player playback uses the acting unit’s closed-turn observation and projected events. Legacy player timelines also step individual events by replaying the recorded effects into the view.
+
+The replay shows the saved clock alongside the board. The position panel uses up to six recent snapshots for the selected turn’s unit, including the selected turn itself. Missing snapshots and positions outside the selected perspective appear as gaps. Board marks stop at the first gap. Recorded squares show where the unit appeared at the end of those turns.
+
+Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. The position panel sits beside the board when space permits. Compact windows place the full turn details below the playback area. **Focus board** keeps playback controls in view. Switching perspective clears the previous projection and restores the selected recorded turn when available. **Back to Apps** returns to the launcher without sending a game action.
+
+### Why this move?
+
+The live inspector and replay use the same local formatter. **Why this move?** reads the unit’s recorded observation, action points, source and selected plan. It checks the session, turn, revision, ruleset, unit and viewer before showing a comparison. It opens no chat and never waits for a language model. The formatter identifies missing reasons and labels a recorded planner fallback. Raw policy scores carry no likelihood interpretation.
+
+Select a decision, then **Compare options** to return to its pre-choice board. Another route previews the saved commands on that same observation. V4 records individual commands. Its AP costs come from the recorded ruleset and remaining free steps. Older routes may also have projected damage and threat. **Back to outcome** restores the saved board. The action log and interruption count describe what actually ran. Changing turn or perspective discards the preview. Public, manual and missing records retain their permitted event history without inventing private options.
+
+### Laboratory
+
+Open **Laboratory** from the sessions list or replay to inspect an offline comparison. Copy the command to run the release trainer separately with the extracted workstation model pack. Import a trainer `benchmark-neural` report against the planner or a workflow `fleetworks-moe-matches.json` report. Review paired starts, mirrored seats, rules, objective and squad settings before comparing results, decision counts, inference latency and Discovery coverage. New reports include shared limits, per-mode elapsed decision time at p95, Control rounds and Discovery coverage percentages. Older reports keep their recorded counts and identify missing metrics. The desktop does not train or activate a model. A better simulation result alone does not establish an improvement in dataset analysis.
+
+## Verification
+
+- `bbk-trainer` tests and the BBK observation simulation workflow exercise the pure engine and deterministic observation policy used by the companion.
+- `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
+- `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
+- Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 1280×800 and 640×480.

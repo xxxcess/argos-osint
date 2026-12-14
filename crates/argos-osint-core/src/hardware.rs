@@ -198,6 +198,174 @@ fn run(args: &[&str]) -> Option<String> {
     }
 }
 
+/// One reading of physical memory headroom for local workers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryReading {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    /// The host reported no headroom or raised memory pressure, so the reading
+    /// understates what becomes available once pressure eases.
+    pub degraded: bool,
+}
+
+/// Fresh physical memory headroom for local workers.
+#[must_use]
+pub fn available_memory_bytes() -> u64 {
+    memory_reading().available_bytes
+}
+
+/// Fresh physical memory headroom, total memory and whether the reading is degraded.
+///
+/// Count reclaimable cache on macOS at normal memory pressure, and constrain
+/// Linux headroom by the cgroup limit when available.
+#[must_use]
+pub fn memory_reading() -> MemoryReading {
+    let mut system = System::new();
+    system.refresh_memory();
+    let total_bytes = system.total_memory();
+    #[cfg(target_os = "macos")]
+    let mut pressured = false;
+    #[cfg(not(target_os = "macos"))]
+    let pressured = false;
+    #[cfg(target_os = "macos")]
+    if let Some(output) = run(&[
+        "/usr/sbin/sysctl",
+        "-n",
+        "kern.memorystatus_vm_pressure_level",
+        "hw.pagesize",
+        "vm.page_free_count",
+        "vm.page_pageable_external_count",
+        "vm.page_purgeable_count",
+    ]) {
+        if let Some(available) = macos_reclaimable_memory_bytes(&output) {
+            let available_bytes = available.min(total_bytes);
+            return MemoryReading {
+                available_bytes,
+                total_bytes,
+                degraded: available_bytes == 0,
+            };
+        }
+        pressured = macos_pressure_degraded(&output);
+    }
+    let available = system.available_memory().min(total_bytes);
+    let available_bytes = if available == 0 {
+        0
+    } else {
+        system
+            .cgroup_limits()
+            .map_or(available, |limits| available.min(limits.free_memory))
+    };
+    MemoryReading {
+        available_bytes,
+        total_bytes,
+        degraded: pressured || available_bytes == 0,
+    }
+}
+
+/// Whether the macOS pressure sysctl reports a level other than normal (1).
+#[cfg(any(target_os = "macos", test))]
+fn macos_pressure_degraded(output: &str) -> bool {
+    output
+        .split_whitespace()
+        .next()
+        .is_some_and(|level| level.parse::<u32>().is_ok_and(|level| level != 1))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_reclaimable_memory_bytes(output: &str) -> Option<u64> {
+    // The pressure sysctl reports the userspace event mask, where normal is 1.
+    // Free, file-backed and purgeable pages can be reclaimed without swapping.
+    let mut values = output.split_whitespace();
+    if values.next()? != "1" {
+        return None;
+    }
+    let page_size: u64 = values.next()?.parse().ok()?;
+    let free: u64 = values.next()?.parse().ok()?;
+    let file_backed: u64 = values.next()?.parse().ok()?;
+    let purgeable: u64 = values.next()?.parse().ok()?;
+    if values.next().is_some() || page_size == 0 {
+        return None;
+    }
+    free.checked_add(file_backed)?
+        .checked_add(purgeable)?
+        .checked_mul(page_size)
+}
+
+/// Free bytes available to the current user on the filesystem containing the path.
+#[must_use]
+pub fn filesystem_available_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut output = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: path is NUL terminated and output is valid syscall storage.
+        if unsafe { libc::statvfs(path.as_ptr(), output.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: successful statvfs initialized the complete output.
+        let output = unsafe { output.assume_init() };
+        // Field widths vary across Unix; retain the u64 overflow boundary.
+        let available = u128::from(output.f_bavail);
+        let fragment_size = u128::from(output.f_frsize);
+        u64::try_from(available * fragment_size).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Current resident bytes of the process on supported Embedded hosts.
+#[must_use]
+pub fn process_resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+
+        let mut bytes = String::new();
+        std::fs::File::open("/proc/self/statm")
+            .ok()?
+            .take(513)
+            .read_to_string(&mut bytes)
+            .ok()?;
+        if bytes.len() > 512 {
+            return None;
+        }
+        let pages = bytes.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        // SAFETY: sysconf has no pointer arguments and reports the page size.
+        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        pages.checked_mul(page_size).filter(|bytes| *bytes > 0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info_data_t>::uninit();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: The task port belongs to this process. Successful task_info
+        // initializes the buffer and reports the number of integers written.
+        #[allow(deprecated)]
+        let status = unsafe {
+            libc::task_info(
+                libc::mach_task_self(),
+                libc::MACH_TASK_BASIC_INFO as libc::task_flavor_t,
+                info.as_mut_ptr().cast::<libc::integer_t>(),
+                &mut count,
+            )
+        };
+        if status != libc::KERN_SUCCESS || count < libc::MACH_TASK_BASIC_INFO_COUNT {
+            return None;
+        }
+        // SAFETY: task_info reported success and the complete result size.
+        let bytes = unsafe { info.assume_init() }.resident_size;
+        (bytes > 0).then_some(bytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 fn disk_totals() -> (f64, f64) {
     let disks = Disks::new_with_refreshed_list();
     let mut total = 0u64;
@@ -424,6 +592,38 @@ fn write_cache(profile: &HardwareProfile) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_headroom_counts_reclaimable_pages_only_in_normal_pressure() {
+        let pages = "4096\n65536\n655360\n196608";
+        assert_eq!(
+            macos_reclaimable_memory_bytes(&format!("1\n{pages}")),
+            Some(3584 * 1024 * 1024),
+        );
+        for pressure in [2, 4] {
+            assert_eq!(
+                macos_reclaimable_memory_bytes(&format!("{pressure}\n{pages}")),
+                None,
+            );
+        }
+        assert_eq!(macos_reclaimable_memory_bytes("1\n4096\n65536"), None);
+        assert_eq!(
+            macos_reclaimable_memory_bytes("1\n4096\n18446744073709551615\n1\n0"),
+            None,
+        );
+    }
+
+    #[test]
+    fn macos_warn_or_critical_pressure_marks_the_reading_degraded() {
+        let pages = "4096\n65536\n655360\n196608";
+        assert!(!macos_pressure_degraded(&format!("1\n{pages}")));
+        for pressure in [2, 4] {
+            assert!(macos_pressure_degraded(&format!("{pressure}\n{pages}")));
+        }
+        // A failed or malformed sysctl read is not a pressure signal.
+        assert!(!macos_pressure_degraded(""));
+        assert!(!macos_pressure_degraded("unknown\n4096"));
+    }
 
     #[test]
     fn metal_budget_tracks_ram_class() {

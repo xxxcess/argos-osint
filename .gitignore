@@ -1,4 +1,5 @@
 /target
+/dist/native/
 **/*.rs.bk
 .DS_Store
 *.db
@@ -11,6 +12,8 @@ task_plan.md
 findings.md
 progress.md
 .agent-scratch/
+/.fleetworks/
+/compose.env
 .agent_scratch/
 .agents/teamwork/
 .planning/**/tui/

@@ -3,16 +3,10 @@ name: ecc-verify
 description: Verify Argos changes in the repository CI order.
 ---
 
-Follow `.opencode/agents/tester.md`. Select checks from the affected contracts first. Documentation/config/scripts-only tasks use their relevant policy or harness tests and do not trigger a Rust rebuild. For Rust changes requiring broad workspace/storage verification, run `scripts/local_matrix.sh --storage embedded` in the combined integration tree with ARGOS_EMBED unset. Feature worktrees edit/format only; server is CI-only. Respect the full-gate cap (normally 1–2, max 3). After architect-directed fixes, target `python3 scripts/agent_cargo.py check --workspace --all-targets --locked` and failing tests before the final gate; preserve embedded defaults.
+Follow the canonical [scope and finish-line policy](../../../docs/wiki/code/agent-workflow.md#scope-and-finish-line) and the active host’s permissions; OpenCode roles apply only when selected.
 
-TUI: use argos-tui-verify and `docs/wiki/code/tui-verification.md`; Profile adds `docs/wiki/code/profile-analytics-dashboard.md`. Report actual image/interaction/metric evidence separately. Refresh affected wiki routes/tags/diagrams after code edits.
+Follow the selected tester role and [Argos testing guidelines](../argos-testing/SKILL.md). Offer the applicable [verification choices](../../../docs/wiki/code/contributing.md#choose-a-verification-scope) unless scope is already authorized. Use the agreed checks and handoff for affected contracts. Use the applicable documentation or configuration checks for changes limited to those files.
 
-Config/commit/release changes: run relevant `node --test .opencode/tests/*.test.mjs`, release `versions`, and prepared-message checks. Check affected docs/diagrams against final behavior. Record commands, results and limitations under `docs/wiki/code/planning-artifacts.md`; planned or skipped checks are not passes.
+Use the stable combined integration tree and [contributor workflow](../../../docs/wiki/code/contributing.md) for required gates, Cargo wrapper, embedded-only local storage, hosted mutation execution and cache ownership. Run early contract proof before the frozen final checks. Rerun only evidence invalidated by a demonstrated acceptance blocker; do not repeat unchanged broad gates.
 
-## Rust mutation execution restriction
-
-Until further notice, agents must not run Rust mutation tests or mutation baselines locally, including `cargo mutants` and cargo-mutants runner invocations. Use the GitHub Actions `mutation.yml` workflow for execution and inspect its hosted results. Local mutation execution is deliberately skipped, not passed; ordinary targeted checks and the embedded gate remain required.
-
-## Build cache hygiene
-
-Follow [cache retention and disk budgets](../../../docs/wiki/code/contributing.md#build-cache-hygiene) before builds, between large checks and at handoff. The build owner proactively removes verified obsolete inactive artifacts, preserves the selected reusable cache and executable, and records free space. Roles without build ownership report cleanup needs to the owner; do not bypass role permissions or use blanket/global cache cleanup.
+For Rune/React UI changes use the corresponding skills and inspect affected screenshots. Report actual commands, exits, executed/skipped counts and unmet acceptance; pending or skipped checks are not passes.

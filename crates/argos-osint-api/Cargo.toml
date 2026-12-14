@@ -6,24 +6,39 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["embedded", "nlp"]
+# Defaults are empty so that workspace-wide builds skip heavy dependencies.
+# The companion (`argos-api-host`) enables the features it needs via its own defaults.
+default = []
 embedded = ["argos-osint-core/embedded"]
 server = ["argos-osint-core/server"]
 nlp = ["argos-osint-core/nlp"]
+classifier = ["argos-osint-core/classifier"]
 
 [dependencies]
 anyhow.workspace = true
 argos-osint-core = { path = "../argos-osint-core", default-features = false }
 axum = { version = "0.8.8", features = ["ws"] }
+chrono.workspace = true
+fleetworks-contracts = { path = "../fleetworks-contracts" }
+reqwest.workspace = true
+futures-util.workspace = true
 tokio.workspace = true
+toml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 sysinfo.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+subtle = "2.6"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
+argos-osint-core = { path = "../argos-osint-core", default-features = false, features = ["legacy-natural-fixtures"] }
+surrealdb.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
-chrono.workspace = true
 futures-util.workspace = true
 tokio-tungstenite = "=0.29.0"

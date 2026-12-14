@@ -3,8 +3,25 @@
 nextjs-portal {
   display: none !important;
 }
+/* One density for the whole browser UI. The layout sets the same value inline from
+   WEB_UI_SCALE; this default only covers pages rendered outside that layout, and a test
+   keeps the two equal. Everything below derives from the variable. */
+:root {
+  --intel-ui-scale: 0.75;
+  --glass-panel: #0b0f14;
+  --glass-chrome: #0b0f14;
+  --glass-control: #121820;
+  --glass-overlay: #19212b;
+  --glass-selected: #10272d;
+  --glass-hairline: #647587;
+  --glass-panel-blur: none;
+  --glass-chrome-blur: none;
+  --glass-overlay-blur: none;
+  --glass-rim: inset 0 1px 0 rgba(213, 220, 229, 0.14);
+  --fleetworks-specular-rim: rgba(213, 220, 229, 0.2);
+}
 html {
-  zoom: var(--intel-ui-scale, 0.75);
+  zoom: var(--intel-ui-scale);
 }
 #intel-web-workspace {
   position: fixed;
@@ -12,30 +29,26 @@ html {
   overflow: hidden;
 }
 #intel-content-frame {
-  max-width: calc(1440px / var(--intel-ui-scale, 0.75));
+  max-width: calc(1440px / var(--intel-ui-scale));
 }
 /* Topology uses full-size type, controls and graph tiles inside the compact shell. */
 #intel-topology-workspace {
-  zoom: calc(1 / var(--intel-ui-scale, 0.75));
+  zoom: calc(1 / var(--intel-ui-scale));
   overflow: hidden;
 }
-/* Intel-only browser canvas; shared Argos/TUI tokens remain unchanged. */
+/* Glass Canvas paint. Geometry and semantic colors are separate. */
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
-  scrollbar-color: #34343a transparent;
+  scrollbar-color: #647587 transparent;
 }
 html,
 body {
   margin: 0;
   height: 100%;
   min-height: 100%;
-  background-color: #0b0b0c;
-  background-image:
-    radial-gradient(ellipse at 15% 10%, #171719 0%, transparent 45%),
-    radial-gradient(ellipse at 85% 90%, #101012 0%, transparent 50%);
-  background-attachment: fixed;
-  color: #ececee;
+  background-color: #060709;
+  color: #d5dce5;
   font-family:
     var(--intel-body, Inter),
     system-ui,
@@ -66,7 +79,7 @@ body {
 #intel-topology-node-scroll,
 #intel-topology-connection-scroll {
   scrollbar-width: thin;
-  scrollbar-color: #34343a transparent;
+  scrollbar-color: #647587 transparent;
 }
 #intel-topology-node-scroll::-webkit-scrollbar,
 #intel-topology-connection-scroll::-webkit-scrollbar {
@@ -76,7 +89,7 @@ body {
 }
 #intel-topology-node-scroll::-webkit-scrollbar-thumb,
 #intel-topology-connection-scroll::-webkit-scrollbar-thumb {
-  background: #34343a;
+  background: #647587;
 }
 /* Keep list wheel/trackpad scrolling inside its panel at either boundary. */
 #intel-topology-node-scroll,
@@ -157,84 +170,65 @@ select {
   font: inherit;
 }
 a {
-  color: #5fd39a;
+  color: #24dce3;
   text-decoration: underline;
 }
 input,
 select {
-  background: #111726;
-  border: 1px solid #2e3850;
+  background: var(--glass-control);
+  border: 1px solid #647587;
   border-radius: 8px;
-  color: #ececee;
+  color: #d5dce5;
   min-width: 0;
 }
 :focus-visible {
-  outline: 2px solid #7fe0b4;
-  outline-offset: -2px;
-  box-shadow: 0 0 0 1px #7fe0b4;
+  outline: 2px solid #72e9ff;
+  outline-offset: 2px;
+  /* A dark gap keeps the focus ring distinct even on a gold primary body. */
+  box-shadow: 0 0 0 2px #060709;
 }
 ::selection {
-  background: #2e3850;
-  color: #ececee;
+  background: #10272d;
+  color: #d5dce5;
 }
-/* Intel views only: browser motion/glow stays outside shared RN primitives. */
+/* Existing view geometry stays fixed; surface finishes remain static. */
 #intel-home {
   min-height: max(320px, calc(100vh - 128px));
   min-height: max(320px, calc(100dvh - 128px));
 }
-#intel-bulletin {
-  animation: intel-enter 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-@keyframes intel-enter {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
 #intel-home [data-testid="intel-launcher-tile"] {
+  transform: translateY(var(--intel-launcher-lift, 0px))
+    scale(var(--intel-launcher-scale, 1));
   transition:
-    transform 120ms,
+    transform 120ms cubic-bezier(0.2, 0.7, 0.2, 1),
     border-color 120ms,
-    box-shadow 120ms;
+    background-color 120ms;
 }
 #intel-home [data-testid="intel-globe"] {
-  filter: drop-shadow(0 0 18px rgba(95, 211, 154, 0.35));
-  transition: filter 120ms;
+  filter: none;
 }
-#intel-home-launcher:is(:hover, :focus-visible)
+#intel-home-launcher:has([role="button"]:is(:hover, :focus-visible))
   [data-testid="intel-launcher-tile"] {
-  box-shadow: 0 0 18px rgba(95, 211, 154, 0.35);
+  --intel-launcher-lift: -2px;
+  background-color: var(--glass-overlay);
+  box-shadow: inset 0 1px 0 var(--fleetworks-specular-rim);
+  -webkit-backdrop-filter: var(--glass-panel-blur);
+  backdrop-filter: var(--glass-panel-blur);
+  border-color: #24dce3;
 }
-#intel-home-launcher:is(:hover, :focus-visible) [data-testid="intel-globe"] {
-  filter: drop-shadow(0 0 24px rgba(95, 211, 154, 0.55));
+#intel-home-launcher:has([role="button"]:active, [data-launcher-pressed="true"])
+  [data-testid="intel-launcher-tile"] {
+  --intel-launcher-scale: 0.98;
 }
 [data-testid^="article-card-"] {
   transition: border-color 120ms;
 }
 #intel-bulletin input:focus-visible {
-  border-color: rgba(95, 211, 154, 0.35);
+  border-color: #68e7eb;
 }
 [data-testid="bulletin-skeleton"] {
-  background-image: linear-gradient(
-    100deg,
-    transparent 25%,
-    rgba(95, 211, 154, 0.06) 50%,
-    transparent 75%
-  );
-  background-size: 200% 100%;
-  animation: intel-skeleton 1.2s linear infinite;
-}
-@keyframes intel-skeleton {
-  from {
-    background-position: 200% 0;
-  }
-  to {
-    background-position: -200% 0;
-  }
+  background-color: #121820;
+  background-image: none;
 }
 @media (prefers-reduced-motion: reduce) {
   [role="progressbar"] svg {
@@ -257,13 +251,11 @@ select {
 /* Topology remains a force-graph canvas; DOM tiles share its camera projection. */
 #intel-topology-grid {
   background-image:
-    linear-gradient(rgba(63, 83, 119, 0.09) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(63, 83, 119, 0.09) 1px, transparent 1px),
-    radial-gradient(ellipse at 50% 45%, rgba(18, 29, 60, 0.35), transparent 70%);
+    linear-gradient(rgba(137, 130, 116, 0.09) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(137, 130, 116, 0.09) 1px, transparent 1px);
   background-size:
     36px 36px,
-    36px 36px,
-    100% 100%;
+    36px 36px;
 }
 .intel-topology-node {
   display: flex !important;
@@ -291,49 +283,6 @@ select {
   }
 }
 
-@keyframes intel-topology-focus {
-  0%,
-  100% {
-    box-shadow:
-      0 0 5px var(--topology-node-color),
-      0 0 18px color-mix(in srgb, var(--topology-node-color) 30%, transparent);
-  }
-  50% {
-    box-shadow:
-      0 0 10px var(--topology-node-color),
-      0 0 36px color-mix(in srgb, var(--topology-node-color) 65%, transparent);
-  }
-}
-.intel-topology-node[data-role="focus"] [data-tile="node"] {
-  animation: intel-topology-focus 2.4s ease-in-out infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .intel-topology-node[data-role="focus"] [data-tile="node"] {
-    animation: none;
-  }
-}
-
-@keyframes intel-topology-arrive {
-  from {
-    transform: scale(0.78);
-    opacity: 0.65;
-  }
-  to {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-.intel-topology-node[data-role="focus"] [data-tile="node"] {
-  animation:
-    intel-topology-arrive 0.7s ease-out both,
-    intel-topology-focus 2.4s ease-in-out infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .intel-topology-node[data-role="focus"] [data-tile="node"] {
-    animation: none;
-  }
-}
-
 /* @tag:intel-brief — matte reading/feed desk and preference-aware motion. */
 #intel-context-rail {
   position: sticky;
@@ -345,14 +294,184 @@ select {
   z-index: 2;
   padding-bottom: 12px;
 }
-@keyframes intel-desk-enter {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
+/* Cards and frequent controls share translucent paint without individual blur
+   layers. Backdrop sampling is reserved for bounded, larger surfaces. */
+@media (prefers-reduced-transparency: no-preference) and (forced-colors: none) {
+  :root {
+    --glass-panel: rgba(11, 15, 20, 0.8);
+    --glass-chrome: rgba(11, 15, 20, 0.82);
+    --glass-control: rgba(18, 24, 32, 0.82);
+    --glass-overlay: rgba(25, 33, 43, 0.88);
+    --glass-selected: rgba(16, 39, 45, 0.84);
+    --glass-hairline: #2b343f;
   }
-  to {
-    opacity: 1;
-    transform: translateY(0);
+  @supports (backdrop-filter: blur(12px)) or
+    (-webkit-backdrop-filter: blur(12px)) {
+    :root {
+      --glass-panel-blur: blur(12px);
+      --glass-chrome-blur: blur(10px);
+      --glass-overlay-blur: blur(16px);
+    }
+  }
+}
+:root :is([data-glass="panel"], [data-glass="frame"]) {
+  background-color: var(--glass-panel);
+  border-inline-color: var(--glass-hairline);
+  border-bottom-color: var(--glass-hairline);
+  box-shadow: var(--glass-rim);
+  -webkit-backdrop-filter: var(--glass-panel-blur);
+  backdrop-filter: var(--glass-panel-blur);
+}
+:root [data-glass="panel"] {
+  border-top-color: var(--glass-hairline);
+}
+[data-glass="card"]:not(:hover, :focus-visible, :active) {
+  background-color: var(--glass-panel);
+  border-color: var(--glass-hairline);
+  box-shadow: var(--glass-rim);
+}
+[data-glass="card"]:is(:hover, :focus-visible, :active) {
+  background-color: var(--glass-overlay);
+  -webkit-backdrop-filter: var(--glass-panel-blur);
+  backdrop-filter: var(--glass-panel-blur);
+}
+[data-glass="card"]:is(:hover, :active):not(:focus-visible) {
+  box-shadow: inset 0 1px 0 var(--fleetworks-specular-rim);
+}
+:root [data-glass="chrome"] {
+  background-color: var(--glass-chrome);
+  border-color: var(--glass-hairline);
+  box-shadow: var(--glass-rim);
+  -webkit-backdrop-filter: var(--glass-chrome-blur);
+  backdrop-filter: var(--glass-chrome-blur);
+}
+#intel-status-bar {
+  background-color: transparent;
+  border-top-color: var(--glass-hairline);
+}
+/* Keep surface paint behind the keyboard controls and their focus rings. */
+#intel-status-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: var(--glass-chrome);
+  box-shadow: var(--glass-rim);
+  -webkit-backdrop-filter: var(--glass-chrome-blur);
+  backdrop-filter: var(--glass-chrome-blur);
+}
+:is(input, select, [data-glass="control"]):not(:focus-visible) {
+  box-shadow: var(--glass-rim);
+}
+:root :is(input, select),
+:root [data-glass="control"]:not([aria-pressed="true"]) {
+  background-color: var(--glass-control);
+}
+:root
+  [data-glass="control"]:is([aria-pressed="true"], :hover):not(
+    [aria-disabled="true"],
+    :active
+  ) {
+  background-color: var(--glass-selected);
+}
+:root [data-glass="overlay"] {
+  background-color: var(--glass-overlay);
+  border-color: var(--glass-hairline);
+  box-shadow: inset 0 1px 0 var(--fleetworks-specular-rim);
+  -webkit-backdrop-filter: var(--glass-overlay-blur);
+  backdrop-filter: var(--glass-overlay-blur);
+}
+#intel-day-overlay {
+  min-width: 144px;
+  max-height: min(320px, 50dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#intel-jobs-pane {
+  --intel-jobs-duration: 180ms;
+  bottom: 96px;
+  width: min(300px, calc(100% - 32px));
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(12px);
+  transition:
+    opacity var(--intel-jobs-duration),
+    transform var(--intel-jobs-duration) cubic-bezier(0.2, 0.7, 0.2, 1),
+    visibility 0s var(--intel-jobs-duration);
+}
+#intel-jobs-pane:not([aria-hidden="true"]) {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition-delay: 0s;
+}
+#intel-jobs-list {
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 1120px) {
+  #intel-workspace-shell:has(> #intel-jobs-pane:not([aria-hidden="true"]))
+    > #intel-content-frame {
+    width: calc(100% - 316px);
+    margin-inline-end: 316px;
+  }
+}
+@media (max-width: 1119px) {
+  #intel-jobs-pane {
+    top: auto;
+    bottom: 76px;
+    max-height: calc(100% - 88px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #intel-jobs-pane {
+    transition: none;
+    transform: none;
+  }
+}
+@media (forced-colors: active) {
+  [data-glass-texture="crescent"] {
+    visibility: hidden;
+  }
+}
+@media (max-width: 599px) {
+  #intel-content-frame[data-testid="intel-bulletin-frame"] {
+    padding: 12px 8px;
+  }
+  #intel-bulletin-header {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  #intel-category-rail {
+    padding: 6px 8px;
+    gap: 2px;
+  }
+  #intel-article-feed {
+    padding: 8px;
+    gap: 4px;
+  }
+  #intel-feed-header {
+    padding-bottom: 4px;
+  }
+}
+@media (max-width: 599px) and (pointer: coarse) {
+  #intel-content-frame[data-testid="intel-bulletin-frame"] {
+    padding-top: 4px;
+  }
+  #intel-article-feed {
+    gap: 2px;
+  }
+}
+@media (pointer: coarse) {
+  #intel-bulletin :is([role="button"], input),
+  #intel-home [role="button"],
+  #intel-jobs-pane [role="button"],
+  #intel-status-bar [role="button"],
+  #intel-landing [role="button"] {
+    /* The desk is zoomed; preserve the measured CSS-pixel target size. */
+    min-width: calc(45px / var(--intel-ui-scale));
+    min-height: calc(45px / var(--intel-ui-scale));
   }
 }
 #intel-article-feed [data-testid^="article-card-"] {
@@ -360,34 +479,6 @@ select {
     background-color 120ms,
     border-color 120ms;
 }
-#intel-feed-cards > :nth-child(-n + 8) {
-  animation: intel-desk-enter 200ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
-}
-#intel-feed-cards > :nth-child(1) {
-  animation-delay: 0ms;
-}
-#intel-feed-cards > :nth-child(2) {
-  animation-delay: 30ms;
-}
-#intel-feed-cards > :nth-child(3) {
-  animation-delay: 60ms;
-}
-#intel-feed-cards > :nth-child(4) {
-  animation-delay: 90ms;
-}
-#intel-feed-cards > :nth-child(5) {
-  animation-delay: 120ms;
-}
-#intel-feed-cards > :nth-child(6) {
-  animation-delay: 150ms;
-}
-#intel-feed-cards > :nth-child(7) {
-  animation-delay: 180ms;
-}
-#intel-feed-cards > :nth-child(8) {
-  animation-delay: 210ms;
-}
-
 .intel-topology-node,
 .intel-topology-node [data-tile="node"] {
   transition:
@@ -411,28 +502,9 @@ select {
   }
 }
 
-@keyframes intel-skeleton-shimmer {
-  from {
-    background-position: 200% 0;
-  }
-  to {
-    background-position: -200% 0;
-  }
-}
 [data-testid="skeleton-line"] {
-  background-image: linear-gradient(
-    100deg,
-    transparent 20%,
-    rgba(255, 255, 255, 0.06) 50%,
-    transparent 80%
-  );
-  background-size: 200% 100%;
-  animation: intel-skeleton-shimmer 1.8s linear infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  [data-testid="skeleton-line"] {
-    animation: none;
-  }
+  background-color: #27313b;
+  background-image: none;
 }
 
 #intel-landing .scene-container,
@@ -441,25 +513,41 @@ select {
   height: 100% !important;
   max-width: 100%;
 }
+#intel-landing:has(.scene-container canvas) #intel-landing-controls {
+  /* The WebGL crescent reaches about 8.2% of scene height below center. */
+  top: max(calc(50% + 40px), calc(59% + 12px));
+  padding-top: 0;
+}
 
-@keyframes intel-landing-status-cycle {
-  0% {
-    opacity: 0;
-  }
-  20%,
-  80% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-  }
+/* Low-energy deep-space ambient backdrop for Intel Web Home and Connect entry. */
+#intel-home,
+#intel-connect-page {
+  background-color: #060709;
+  background-image:
+    radial-gradient(
+      ellipse 56% 52% at 68% 40%,
+      rgba(229, 184, 105, 0.11) 0%,
+      rgba(196, 148, 86, 0.055) 26%,
+      rgba(168, 125, 87, 0.018) 48%,
+      rgba(229, 184, 105, 0) 70%
+    ),
+    radial-gradient(
+      ellipse 50% 48% at 24% 26%,
+      rgba(36, 220, 227, 0.085) 0%,
+      rgba(36, 220, 227, 0.032) 32%,
+      rgba(36, 220, 227, 0) 64%
+    ),
+    radial-gradient(
+      ellipse 46% 44% at 76% 80%,
+      rgba(186, 119, 242, 0.055) 0%,
+      rgba(186, 119, 242, 0.018) 34%,
+      rgba(186, 119, 242, 0) 62%
+    );
+  background-repeat: no-repeat;
 }
-#intel-landing-status {
-  animation: intel-landing-status-cycle 3s linear infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  #intel-landing-status {
-    animation: none;
-    opacity: 1;
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  #intel-home,
+  #intel-connect-page {
+    background-image: none;
   }
 }

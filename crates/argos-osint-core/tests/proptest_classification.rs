@@ -1,31 +1,25 @@
-//! Offline batch classification contracts over varied category assignments.
-use argos_osint_core::atlas::CATEGORY_IDS;
-use argos_osint_core::atlas_classify::{batches, BatchAdapter, BATCH_SIZE};
-use argos_osint_core::recon::model_exec::DecisionsAdapter;
-use argos_osint_core::store::AtlasArticleRow;
+//! Independent raw scores always produce exactly the ranked, passing pair.
+use argos_osint_core::atlas_taxonomy::DomainId;
+use argos_osint_core::classifier::calibration::{
+    self, CalibrationKnot, DomainCalibration, GateSet, CALIBRATION_VERSION,
+};
+use argos_osint_core::classifier::{ClassifyInput, ModelId, RawDomainScore};
 use proptest::prelude::*;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
     #[test]
-    fn classification_order_does_not_change_receipts(categories in prop::collection::vec(0usize..7, 1..25)) {
-        let articles: Vec<_> = categories.iter().enumerate().map(|(i, _)| AtlasArticleRow {
-            id: format!("fixture-{i}"), title: "Offline classification fixture".into(), ..Default::default()
-        }).collect();
-        let rows: Vec<_> = categories.iter().enumerate().map(|(i, category)| serde_json::json!({
-            "article_id": format!("fixture-{i}"), "category": CATEGORY_IDS[*category]
-        })).collect();
-        let first = BatchAdapter::new(articles.clone()).parse_chat(&serde_json::to_string(&rows).expect("rows"));
-        let reversed: Vec<_> = rows.into_iter().rev().collect();
-        let second = BatchAdapter::new(articles.clone()).parse_chat(&serde_json::to_string(&reversed).expect("reversed rows"));
-        let expected: std::collections::BTreeMap<_, _> = categories.iter().enumerate()
-            .map(|(i, category)| (format!("fixture-{i}"), CATEGORY_IDS[*category].to_owned()))
-            .collect();
-        prop_assert_eq!(first.expect("valid classifications"), expected.clone());
-        prop_assert_eq!(second.expect("reordered classifications"), expected);
-        let batches = batches(&articles);
-        prop_assert!(batches.iter().all(|batch| !batch.is_empty() && batch.len() <= BATCH_SIZE));
-        let ids: Vec<_> = batches.iter().flatten().map(|article| &article.id).collect();
-        prop_assert_eq!(ids, articles.iter().map(|article| &article.id).collect::<Vec<_>>());
+    fn exact_pair_tracks_independent_scores_without_probability_normalization(values in prop::array::uniform6(0u8..=100)) {
+        let raw=core::array::from_fn(|index|RawDomainScore {domain:DomainId::ALL[index],present_log_score:f64::from(values[index]),absent_log_score:0.0,raw_log_odds:f64::from(values[index]),known_feature_count:4,oov_count:0});
+        let gates=GateSet {version:CALIBRATION_VERSION.into(),domains:DomainId::ALL.map(|domain|DomainCalibration {sigmoid: None,domain,knots:(0..=100).map(|score|CalibrationKnot {raw_upper:f64::from(score),relevance:f64::from(score)/100.0}).collect(),threshold:0.5,min_informative_features:1})};
+        let input=ClassifyInput::new("property/occurrence","Independent offline fixture","Ballot patrol freight river",Some("en".into()));
+        let receipt=calibration::apply_gates(&input,&raw,&ModelId::parse("property-model").unwrap(),&gates).unwrap();
+        receipt.validate().unwrap();
+        prop_assert!(receipt.selected_domains.len()<=2);
+        for domain in &receipt.selected_domains {let index=DomainId::ALL.iter().position(|id|id==domain).unwrap();prop_assert!(values[index]>=50);}
+        if values.iter().all(|value|*value<50) {prop_assert!(receipt.selected_domains.is_empty());}
+        if receipt.primary_rank_ambiguous {prop_assert_eq!(receipt.selected_domains.len(),2);}
+        for (score,value) in receipt.scores.iter().zip(values) {prop_assert_eq!(score.calibrated_score,f64::from(value)/100.0);}
+        prop_assert_eq!(receipt.occurrence_id,input.occurrence_id);
     }
 }

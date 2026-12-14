@@ -1,20 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 470" role="img" aria-labelledby="title desc">
-<title id="title">Actor catalog seeding and deterministic association</title><desc id="desc">Venture probes seed readiness in a child. A seed child validates CSV and commits actor batches with a completion receipt. Article names and strong aliases match canonical actors; ambiguous and unknown names do not create actors.</desc>
-<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4f5d75"/></marker></defs>
-<rect width="1000" height="470" fill="#f5f5f5"/>
-<style>text{font-family:system-ui,sans-serif;fill:#2d3142}.head{font-size:21px;font-weight:600}.label{font-size:16px}.note{font-size:13px}.line{fill:none;stroke:#4f5d75;stroke-width:2;marker-end:url(#arrow)}.box{fill:#fff;stroke:#4f5d75}</style>
-<text x="32" y="38" class="head">Static actor catalog · Source identity, not evidence of involvement</text>
-<rect x="32" y="75" width="260" height="110" class="box"/><text x="48" y="101" class="label">Venture service root</text><text x="48" y="127" class="note">Short-lived readiness probe</text><text x="48" y="150" class="note">Seed DB if incomplete or empty</text><text x="48" y="172" class="note">No repository retained by parent</text>
-<path d="M292 130H350" class="line"/>
-<rect x="350" y="75" width="280" height="110" class="box"/><text x="366" y="101" class="label">Seed child · local CSV</text><text x="366" y="127" class="note">Validate all records before writes</text><text x="366" y="150" class="note">128 actors per transaction</text><text x="366" y="172" class="note">Progress: committed / total</text>
-<path d="M630 130H690" class="line"/>
-<rect x="690" y="75" width="280" height="110" class="box"/><text x="706" y="101" class="label">Canonical Brain records</text><text x="706" y="127" class="note">Stable actor + memory + alias IDs</text><text x="706" y="150" class="note">Graph nodes + CSV provenance</text><text x="706" y="172" class="note">Complete receipt after last batch</text>
-<path d="M490 185V231H162V185" class="line"/><text x="360" y="219" class="note">Retry committed IDs; exit returns to Venture</text>
-<rect x="32" y="280" width="260" height="105" class="box"/><text x="48" y="308" class="label">Article + cleaned body</text><text x="48" y="335" class="note">Commit metadata; retry body NLP next</text><text x="48" y="359" class="note">Byte spans + clean artifact hash</text>
-<path d="M292 330H350M830 185V250H490V280" class="line"/>
-<rect x="350" y="280" width="280" height="105" class="box"/><text x="366" y="308" class="label">Resolve catalog matches</text><text x="366" y="335" class="note">Body: NLP people / organizations</text><text x="366" y="359" class="note">Strong + curated aliases; no new actors</text>
-<path d="M630 330H690" class="line"/>
-<rect x="690" y="280" width="280" height="105" class="box"/><text x="706" y="308" class="label">Recorded article relationships</text><text x="706" y="335" class="note">Source-revision mention / link receipts</text><text x="706" y="359" class="note">Claims without actor matches retained</text>
-<text x="32" y="422" class="note">Classification, extraction and evidence semantics stay in the existing news pipeline.</text>
-<text x="32" y="448" class="note">Retention retires removed source links; protected and independently retained sources survive.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" role="img" aria-labelledby="actor-catalog-title actor-catalog-desc">
+<title id="actor-catalog-title">Actor catalog seeding and deterministic association</title>
+<desc id="actor-catalog-desc">Workstation readiness observes existing state without seeding. At startup the bundled CSV is validated and staged, then a user confirms Seed actors over an immutable dataset and registered origin through the gateway. A durable backend worker verifies kind, schema, hash and its resource lease, then commits bounded canonical actor and alias batches with source outbox intent. Admission waits for parser headroom sized to the scan and capped at the parser row limit. Worker pressure retries with backoff up to a 30-minute cap; a failed resume shows as Failed and Retry continues from the committed cursor. A completion receipt follows the final committed batch. Search reader visibility is observed separately. Article names, strong aliases and curated short forms match canonical actors; ambiguous and unknown names do not invent actors. Existing source revision and evidence semantics are preserved.</desc>
+<defs><marker id="actor-catalog-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4f5d75"/></marker></defs>
+<style>text{font-family:Geist,system-ui,sans-serif;fill:#2d3142}.head{font-family:'Instrument Serif',Georgia,serif;font-size:24px}.label{font-size:16px;font-weight:600}.note{font-size:13px}.edge,.retry{fill:none;stroke:#4f5d75;stroke-width:2;marker-end:url(#actor-catalog-arrow)}.retry{stroke-dasharray:5 4}.node{fill:#fff;stroke:#4f5d75}.accent{fill:#fff6ed;stroke:#eb6c36}</style>
+<rect width="1000" height="480" fill="#f5f5f5"/>
+<text x="32" y="40" class="head">Actor catalog · source identity and article association</text>
+<path d="M292 128H350" class="edge"/>
+<path d="M630 128H688" class="edge"/>
+<path d="M440 180V208" class="edge"/>
+<path d="M540 208V180" class="retry"/>
+<path d="M350 258H292" class="edge"/>
+<path d="M162 208V194H372V180" class="retry"/>
+<path d="M292 392H350" class="edge"/>
+<path d="M720 180V194H659V380H630" class="edge"/>
+<path d="M630 412H688" class="edge"/>
+
+<rect x="32" y="60" width="260" height="120" rx="6" class="node"/>
+<text x="48" y="86" class="label">Workstation seed action</text>
+<text x="48" y="108" class="note">Readiness observes existing state</text>
+<text x="48" y="128" class="note">Startup: bundled CSV validated</text>
+<text x="48" y="148" class="note">Staged; user confirms Seed actors</text>
+<text x="48" y="168" class="note">Origin + immutable dataset reference</text>
+<rect x="350" y="60" width="280" height="120" rx="6" class="accent"/>
+<text x="366" y="86" class="label">Durable backend seed worker</text>
+<text x="366" y="108" class="note">Job + shared resource lease</text>
+<text x="366" y="128" class="note">Validate kind / schema / hash</text>
+<text x="366" y="148" class="note">Bounded commits + source outbox</text>
+<rect x="688" y="60" width="280" height="120" rx="6" class="accent"/>
+<text x="704" y="86" class="label">Canonical Brain records</text>
+<text x="704" y="108" class="note">Canonical IDs / aliases / provenance</text>
+<text x="704" y="128" class="note">Complete receipt after the final batch</text>
+<text x="704" y="148" class="note">Observe search visibility separately</text>
+
+<rect x="32" y="208" width="260" height="100" rx="6" class="node"/>
+<text x="48" y="234" class="label">Failed seed, then Retry</text>
+<text x="48" y="256" class="note">Failed resume shows as Failed</text>
+<text x="48" y="276" class="note">Retry continues from the cursor</text>
+<text x="48" y="296" class="note">Committed rows + job receipt kept</text>
+<rect x="350" y="208" width="280" height="100" rx="6" class="node"/>
+<text x="366" y="234" class="label">Admission + pressure retry</text>
+<text x="366" y="256" class="note">Admission waits for parser headroom</text>
+<text x="366" y="276" class="note">Sized to scan, capped at row limit</text>
+<text x="366" y="296" class="note">Backoff to 5 min; 30-minute cap</text>
+
+<rect x="32" y="332" width="260" height="100" rx="6" class="node"/>
+<text x="48" y="358" class="label">Article + cleaned body</text>
+<text x="48" y="380" class="note">Commit metadata; retry body NLP next</text>
+<text x="48" y="400" class="note">Byte spans + clean artifact hash</text>
+<rect x="350" y="332" width="280" height="100" rx="6" class="node"/>
+<text x="366" y="358" class="label">Resolve catalog matches</text>
+<text x="366" y="380" class="note">Body: NLP people / organizations</text>
+<text x="366" y="400" class="note">Strong aliases + curated short forms</text>
+<text x="366" y="420" class="note">Ambiguous or unknown: no new actors</text>
+<rect x="688" y="332" width="280" height="100" rx="6" class="node"/>
+<text x="704" y="358" class="label">Recorded article relationships</text>
+<text x="704" y="380" class="note">Source-revision mention / link receipts</text>
+<text x="704" y="400" class="note">Claims without actor matches retained</text>
+<text x="32" y="456" class="note">Classification, extraction and evidence semantics stay in the existing news pipeline.</text>
+<text x="32" y="474" class="note">Retention retires removed source links; protected and independently retained sources survive.</text>
 </svg>

@@ -1,6 +1,8 @@
 ---
-description: Verify terminal layout, components and interactions with actual fixture screenshots
+description: Explain terminal retirement and route current UI verification
 agent: tester
 ---
 
-Verify $ARGUMENTS with argos-tui-verify and `docs/wiki/code/tui-verification.md`: scoped fresh captures, actual PNG review, separate interaction/metric checks and explicit pending evidence.
+Follow the canonical [scope and finish-line policy](../../docs/wiki/code/agent-workflow.md#scope-and-finish-line) and this command’s configured role/permissions.
+
+The terminal executables and their verification command are retired. Do not run historical TUI helpers. For current macOS view work, load `fleetworks-rune-verify` and follow `docs/wiki/code/native-verification.md`; for Intel Web, use the React skills and repository Playwright. Historical evidence is retained at `docs/archive/cli-retirement.md`.

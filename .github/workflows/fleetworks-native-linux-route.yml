@@ -1,0 +1,108 @@
+name: Fleetworks Linux native build and verification
+
+on:
+  workflow_call:
+    inputs:
+      expected-head:
+        required: true
+        type: string
+      mode:
+        required: true
+        type: string
+      profile:
+        required: true
+        type: string
+      provider:
+        type: string
+        default: github
+      base:
+        type: string
+        default: ""
+      capture-ui:
+        type: boolean
+        default: true
+      release-version:
+        required: false
+        type: string
+        default: ""
+      inbox-qa:
+        type: boolean
+        default: false
+      review-pr:
+        type: string
+        default: ''
+    secrets:
+      depot-ci-token:
+        required: false
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inbox_qa_pack:
+    name: Verified Assistant pack for Linux
+    if: inputs.provider == 'github'
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ inputs.expected-head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+      stream-gate: ${{ inputs.inbox-qa }}
+      probe-all-models: ${{ inputs.inbox-qa && inputs.profile != 'release' }}
+
+  github:
+    name: GitHub Linux native build and verification
+    needs: inbox_qa_pack
+    uses: ./.github/workflows/fleetworks-native-linux.yml
+    with:
+      expected-head: ${{ inputs.expected-head }}
+      mode: ${{ inputs.mode }}
+      profile: ${{ inputs.profile }}
+      capture-ui: ${{ inputs.capture-ui }}
+      release-version: ${{ inputs.release-version }}
+      pack-run-id: ${{ github.run_id }}
+
+  depot_pack:
+    name: Verified Assistant pack on Depot
+    if: inputs.provider == 'depot'
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ inputs.base }}
+      head: ${{ inputs.expected-head }}
+      lane: pack
+      arch: amd64
+      inbox-qa: ${{ inputs.inbox-qa }}
+      probe-all-models: ${{ inputs.inbox-qa && inputs.profile != 'release' }}
+    secrets:
+      token: ${{ secrets.depot-ci-token }}
+
+  depot:
+    name: Depot Linux native build and verification
+    needs: depot_pack
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ inputs.base }}
+      head: ${{ inputs.expected-head }}
+      lane: native
+      arch: amd64
+      inbox-qa: ${{ inputs.inbox-qa }}
+      probe-all-models: ${{ inputs.inbox-qa && inputs.profile != 'release' }}
+      capture-ui: ${{ inputs.capture-ui }}
+      full: ${{ inputs.mode == 'full' }}
+      release-version: ${{ inputs.release-version }}
+    secrets:
+      token: ${{ secrets.depot-ci-token }}
+
+  review_labels:
+    name: Synchronize the Linux review package
+    needs: [github, depot]
+    if: ${{ !cancelled() && inputs.review-pr != '' && inputs.profile == 'debug' }}
+    uses: ./.github/workflows/fleetworks-review-labels.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      pr: ${{ inputs.review-pr }}
+      head: ${{ inputs.expected-head }}

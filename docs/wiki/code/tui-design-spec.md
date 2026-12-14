@@ -1,8 +1,10 @@
 # TUI design contract
 
+> Historical reference: Venture, the six terminal clients and the legacy `argos` executable were retired on 2026-11-12. Source paths, commands and verification below describe the earlier implementation and are not current instructions. Use [native verification](native-verification.md) and the [retirement disposition](../../archive/cli-retirement.md).
+
 [Code route](index.md) · [Wiki](../../index.md)
 
-Read this contract and the relevant [component catalog](tui-components.md) entries before changing `crates/argos-osint-bin/src/tui/`. Keep the terminal UI simple: no new chrome, motion, or density modes. React Native presentation follows the [Argos look and feel](react-ui.md#argos-look--feel-reference), where component design may vary inside the theme. That latitude does not transfer here. Profile's current presentation, 20-view inventory and acceptance matrix are specified in [profile-analytics-dashboard.md](profile-analytics-dashboard.md). That document supersedes the older 35-widget and focused-only accordion presentation; telemetry/history and [metric semantics](profile-dashboard-and-search.md#metric-dictionary) remain authoritative.
+Read this contract and the relevant [component catalog](tui-components.md) entries before changing `crates/argos-osint-bin/src/tui/`. Keep the terminal UI simple: no new chrome, motion, or density modes. React Native presentation follows the [Fleetworks look and feel](react-ui.md#fleetworks-look-and-feel), where component design may vary inside the theme. That latitude does not transfer here. Profile's current presentation, 20-view inventory and acceptance matrix are specified in [profile-analytics-dashboard.md](profile-analytics-dashboard.md). That document supersedes the older 35-widget and focused-only accordion presentation; telemetry/history and [metric semantics](profile-dashboard-and-search.md#metric-dictionary) remain authoritative.
 
 Name the selected components and layout preset before editing. Extend shared components where necessary, preserve theme tokens and the 20 primary IDs, and use the same rectangles for drawing, focus and pointer targets. Child prompts carry components/preset, exact owned files, read-only references and viewport/interaction/data checks.
 
@@ -53,7 +55,7 @@ Tab/Shift+Tab follow top-left→bottom-right and reveal focus; arrows select row
 
 ## Venture return and Jobs filters
 
-The no-argument CLI owns a persistent Venture session. Closing its TUI or stopping its owned stack restores the terminal/services and returns to Venture; direct `stack up` commands keep their one-shot behavior. Esc in Venture returns one question and preserves valid values, with incompatible later branch answers invalidated. At the root choice Esc exits. See [Venture navigation](../../diagrams/venture-navigation.html). Each selected session runs in a child process; process exit releases its repository and maintenance workers before the parent menu reopens.
+The no-argument CLI owns a persistent Venture session. Closing its TUI or stopping its owned stack restores the terminal/services and returns to Venture; direct `stack up` commands keep their one-shot behavior. Esc in Venture returns one question and preserves valid values, with incompatible later branch answers invalidated. At the root choice Esc exits. Each selected session runs in a child process; process exit releases its repository and maintenance workers before the parent menu reopens.
 
 Jobs filter changes are cohort transitions: clear old rows/detail/selection/scroll and pending owner navigation, then show loading until a snapshot for the new key arrives. Reject old keys; keep data during same-filter background refresh. Status/app/search and loaded state participate in action geometry invalidation. Keyboard and mouse filters use the same transition; zero matching rows are a successful empty result, not a loading placeholder.
 
@@ -74,7 +76,7 @@ sees the final state deterministically. No re-materialization race.
 
 ## Other application presets
 
-The shared data/render separation, geometry, scrolling and measured input apply throughout Argos. Keep orchestration and navigation; a daemon/IPC rewrite is outside UI work.
+The shared data/render separation, geometry, scrolling and measured input apply across the retained terminal source. Keep orchestration and navigation; a daemon/IPC rewrite is outside UI work.
 
 | Screen | Preset / retained behavior | TUI entry points |
 | --- | --- | --- |
@@ -91,14 +93,13 @@ Retain session state and app identities (`Osint/Providers/System`). Completed tr
 
 ## Agent workflow and acceptance
 
-Follow [tui-verification.md](tui-verification.md) and `argos-tui-verify` for fresh capture and recorded image review. [Session evidence](../../archive/tui-verification-session-2026-10-10.md) demonstrates the procedure. Generated PNGs do not certify actions or metrics.
+Follow the canonical [agent workflow](agent-workflow.md), [TUI verification](tui-verification.md) and `argos-tui-verify` for early labelled previews, proportional capture scope, recorded image inspection and provenance-based reuse. [Session evidence](../../archive/tui-verification-session-2026-10-10.md) demonstrates the visual procedure. Generated PNGs do not certify actions or metrics.
 
-AGENTS.md and the supported existing OpenCode mechanisms (`argos-plan`, `argos-implement`, `ecc-edit`, `ecc-planner`, `ecc-reviewer`, `ecc-verify`) link these contracts. They preserve disjoint file ownership and concise child prompts. No new OpenCode config key, tool permission or model default is needed.
+Root AGENTS.md and the existing OpenCode skills (`argos-plan`, `argos-implement`, `argos-tui-verify`) and commands (`ecc-plan`, `ecc-review`, `ecc-verify`, `tui-verify`) link these contracts. Preserve disjoint ownership and the active host/profile's roles. No new tool permission, model default or delegation layer is required to gather focused evidence.
 
-Verify all 20 primary views, merged details, filters and System/Configs. Render terminal fixtures with `scripts/render_tui_cells.py` at 160×50, 120×40, 100×32, 80×24, 60×18 and too-small, empty, stale and loading states. Check geometry, no wrapping, Unicode, shared scales, denominators, missing/low-N samples, stable colors, owner actions, focus/scroll restoration and mouse parity. Compare actual Summary/Recon snapshots against approved references when available; concept images are not QA.
+Changes to shared Profile geometry or inventory verify all 20 primary views, merged details, filters and System/Configs. Local changes select affected views/states under the verification guide. Use `scripts/tui_review.py capture` for scoped fixtures and `scripts/render_tui_cells.py` for existing cells; choose relevant sizes from 160×50, 120×40, 100×32, 80×24, 60×18 and too-small viewports, plus affected empty, stale and loading states. Check geometry, no wrapping, Unicode, shared scales, denominators, missing/low-N samples, stable colors, owner actions, focus/scroll restoration and mouse parity. Compare actual Summary/Recon snapshots against approved references when available; concept images are not QA.
 
-Run repository fmt → clippy → test with ARGOS_EMBED unset. Agent builds use the isolated wrapper and embedded defaults per [contributor workflow](contributing.md); refresh affected wiki routes/tags/diagrams after code changes. Report actual results and unverified live behavior; acceptance instructions are not evidence that checks have run.
-
+Run authorized focused checks while the contract is runnable, then the required final native embedded gate under the [contributor workflow](contributing.md). Agent builds use the shared isolated wrapper with ARGOS_EMBED unset; local mutation/server/all-platform execution remains excluded. Refresh affected wiki routes/tags/diagrams and report actual results, carried-forward provenance and unverified live behavior. Acceptance instructions are not executed evidence.
 
 ## Shared navigation and portable configuration
 

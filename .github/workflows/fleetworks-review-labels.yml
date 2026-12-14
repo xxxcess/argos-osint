@@ -1,0 +1,57 @@
+name: Synchronize Fleetworks native review labels
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        type: string
+        required: true
+      head:
+        type: string
+        default: ''
+      advisory:
+        type: boolean
+        default: true
+      dry-run:
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  synchronize:
+    name: Synchronize native review labels
+    if: >-
+      (github.event_name == 'workflow_dispatch' ||
+        (inputs.pr != '' && github.event_name == 'pull_request' &&
+          github.event.pull_request.base.ref == 'nightly' &&
+          github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: ${{ inputs.advisory }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts/fleetworks_review_labels.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          lfs: false
+      - name: Reconcile labels with downloadable packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          arguments=(--pr "$PR_NUMBER" --head "$EXPECTED_HEAD")
+          if [[ "$DRY_RUN" == true ]]; then
+            arguments+=(--dry-run)
+          fi
+          python3 .github/scripts/fleetworks_review_labels.py "${arguments[@]}"

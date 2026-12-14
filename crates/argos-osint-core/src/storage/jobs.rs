@@ -82,7 +82,10 @@ pub const STOP_BATCH: usize = 100;
 /// Jobs or tasks handled per reaper / cleanup transaction.
 pub const SWEEP_BATCH: i64 = 64;
 
-const TERMINAL: &[&str] = &[
+pub(super) const DELETE_PENDING: &str = "operator_delete_pending";
+const DELETED: &str = "operator_deleted";
+
+pub(super) const TERMINAL: &[&str] = &[
     "completed",
     "succeeded",
     "failed",
@@ -98,9 +101,12 @@ pub const CLAIM_CANDIDATES_SURQL: &str = "SELECT record::id(id) AS id, priority,
      record::id(job) AS job_id, record::id(root) AS root_id, operation, pool, input_hash, \
      array::len(deps) AS dep_count, deps.state AS dep_states, \
      (job.cancel_requested OR array::any(job.ancestors.cancel_requested)) AS cancelled, \
-     job.created_at >= <datetime>$fresh_after AS fresh, \
+     ((job.checkpoint_activity_at ?? job.created_at) >= <datetime>$fresh_after OR operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn']) AS fresh, \
      record::exists(type::record('job_retirement', record::id(root))) AS retired \
      FROM task WHERE state = 'queued' AND pool = $pool AND next_eligible_at <= <datetime>$now \
+     AND job.state != 'paused' \
+     AND (operation NOT IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] OR \
+       (job.state IN ['queued','running','reconciling'] AND !job.stopped)) \
      ORDER BY priority, created_at LIMIT $k START $start";
 
 /// Order in which one worker tries a page of candidates: eligible rows only,
@@ -139,7 +145,9 @@ pub(crate) async fn run(
 ) -> Result<IndexedResults, TxError> {
     let _ = tx;
     super::tx::QUERY_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(query.await?.check()?)
+    Ok(super::classifier_admission::measured_query(query)
+        .await?
+        .check()?)
 }
 
 pub(crate) fn take<T: SurrealValue>(res: &mut IndexedResults, i: usize) -> Result<T, TxError>
@@ -162,6 +170,7 @@ pub(crate) async fn bump(tx: &Tx, table: &str, key: &str) -> Result<(), TxError>
 /// Apply the job-system schema (idempotent).
 pub async fn apply_schema(db: &Surreal<Any>) -> Result<(), TxError> {
     db.query(SCHEMA).await?.check()?;
+    db.query(super::job_context::SCHEMA).await?.check()?;
     Ok(())
 }
 
@@ -208,6 +217,7 @@ pub fn job_app(operation: &str) -> &'static str {
             "brain"
         }
         "summaries" | "summary" => "intel",
+        super::analysis::POOL | super::analysis::PROFILE_OPERATION => "analysis",
         _ => "jobs",
     }
 }
@@ -226,33 +236,30 @@ pub fn job_title(operation: &str) -> String {
 /// used and cap, active time (sum of closed attempt durations), queue time
 /// (creation to the first task start; NONE when no task started) and the
 /// failure summary from failed tasks.
-pub(crate) async fn rollup_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
-    run(
-        tx,
-        tx.query(
-            "LET $tasks = SELECT VALUE id FROM task WHERE job = $j;
+const ROLLUP: &str = "LET $tasks = SELECT VALUE id FROM task WHERE job = $j;
              LET $att = SELECT VALUE duration_ms FROM attempt WHERE task INSIDE $tasks;
              LET $first = (SELECT VALUE started_at FROM task WHERE job = $j AND started_at != NONE \
                ORDER BY started_at LIMIT 1)[0];
              LET $failed = SELECT VALUE error_category FROM task WHERE job = $j AND state = 'failed';
+             LET $failed_messages = SELECT VALUE error_message FROM task WHERE job = $j AND state = 'failed' AND error_message != '';
              UPDATE $j SET attempts_used = count($att),
                attempt_cap = math::sum((SELECT VALUE max_attempts FROM task WHERE job = $j)),
                active_ms = IF count($att) > 0 { math::sum($att.map(|$d| $d ?? 0)) } ELSE { active_ms },
                queue_ms = IF $first != NONE { duration::millis($first - created_at) } ELSE { queue_ms },
-               error_summary = IF count($failed) > 0 { <string>count($failed) + ' task(s) failed' }
-                 ELSE { error_summary },
+               error_summary = IF count($failed) > 0 {
+                 IF count($failed_messages) > 0 { $failed_messages[0] } ELSE { <string>count($failed) + ' task(s) failed' }
+               } ELSE { error_summary },
                error_category = IF count($failed) > 0 { $failed.find(|$c| $c != '') ?? 'task_failed' }
                  ELSE { error_category }
-             RETURN NONE;",
-        )
-        .bind(("j", rid("job", job_id))),
-    )
-    .await?;
+             RETURN NONE;";
+
+pub(crate) async fn rollup_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
+    run(tx, tx.query(ROLLUP).bind(("j", rid("job", job_id)))).await?;
     Ok(())
 }
 
 /// Lifecycle logs commit with their job/task transition, including API-hosted work.
-async fn log_transition_in(
+pub(crate) async fn log_transition_in(
     tx: &Tx,
     job: &str,
     key: &str,
@@ -260,7 +267,9 @@ async fn log_transition_in(
     message: &str,
     now: &str,
 ) -> Result<(), TxError> {
-    run(tx, tx.query("UPSERT type::record('job_event', $key) SET job_id = $job, app = type::record('job', $job).app ?? 'jobs', event_type = $event, severity = 'info', message = $message, ts = <datetime>$now RETURN NONE")
+    run(tx, tx.query("IF !record::exists(type::record('job_retirement', $job)) {
+          UPSERT type::record('job_event', $key) SET job_id = $job, app = type::record('job', $job).app ?? 'jobs', event_type = $event, severity = 'info', message = $message, ts = <datetime>$now RETURN NONE;
+        };")
         .bind(("key", key.to_owned())).bind(("job", job.to_owned()))
         .bind(("event", event.to_owned())).bind(("message", crate::events::redact(message)))
         .bind(("now", now.to_owned()))).await?;
@@ -268,6 +277,9 @@ async fn log_transition_in(
 }
 
 pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxError> {
+    if job.kind != "service" {
+        super::configuration_reset::fence_new_work_in(tx).await?;
+    }
     let (root, ancestors) = match job.parent {
         None => (rid("job", job.id), Vec::new()),
         Some(parent) => {
@@ -288,7 +300,11 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
     run(
         tx,
         tx.query(
-            "CREATE $id SET kind = $kind, operation = $op, parent = $parent, root = $root, \
+            "UPSERT type::record('job_guard', record::id($root)) SET rev=(rev ?? 0)+1 RETURN NONE;
+             IF record::exists($retired) OR record::exists(type::record('job_retirement', record::id($root))) {
+                 THROW 'job_retired';
+             };
+             CREATE $id SET kind = $kind, operation = $op, parent = $parent, root = $root, \
              ancestors = $ancestors, state = 'running', app = $app, title = $title, \
              created_at = <datetime>$at, \
              updated_at = <datetime>$at RETURN NONE;
@@ -298,6 +314,7 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
              };",
         )
         .bind(("id", rid("job", job.id)))
+        .bind(("retired", rid("job_retirement", job.id)))
         .bind(("kind", job.kind.to_string()))
         .bind(("op", job.operation.to_string()))
         .bind(("app", job_app(job.operation).to_string()))
@@ -308,6 +325,9 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
         .bind(("at", ts(job.created_at))),
     )
     .await?;
+    if let Some(parent) = job.parent {
+        super::job_context::record_child_in(tx, parent, job.id).await?;
+    }
     log_transition_in(
         tx,
         job.id,
@@ -324,7 +344,12 @@ pub(crate) async fn create_task_in(tx: &Tx, task: &NewTask<'_>) -> Result<(), Tx
     run(
         tx,
         tx.query(
-            "CREATE $id SET job = $job, root = $job.root, pool = $pool, operation = $op, \
+            "LET $root = $job.root;
+             UPSERT type::record('job_guard', record::id($root)) SET rev=(rev ?? 0)+1 RETURN NONE;
+             IF record::exists(type::record('job_retirement', record::id($root))) {
+                 THROW 'job_retired';
+             };
+             CREATE $id SET job = $job, root = $root, pool = $pool, operation = $op, \
              state = 'queued', priority = $priority, deps = $deps, input_hash = $input, \
              created_at = <datetime>$at, next_eligible_at = <datetime>$at, \
              updated_at = <datetime>$at RETURN NONE",
@@ -586,7 +611,7 @@ async fn claim(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn claim_in(
+pub(crate) async fn claim_in(
     tx: &Tx,
     pool: &str,
     task_id: Option<&str>,
@@ -757,28 +782,39 @@ pub async fn renew_lease(
     now: DateTime<Utc>,
 ) -> Result<Committed<bool>, TxError> {
     run_tx(db, RetryPolicy::default(), |tx| async move {
-        run(
-            &tx,
-            tx.query(
-                "UPDATE $t SET lease_until = <datetime>$until, heartbeat_at = <datetime>$now, \
-                 updated_at = <datetime>$now WHERE state = 'running' AND lease_owner = $owner \
-                 AND lease_epoch = $e RETURN NONE",
-            )
-            .bind(("t", rid("task", &claimed.id)))
-            .bind(("until", ts(now + ChronoDuration::seconds(lease_secs))))
-            .bind(("now", ts(now)))
-            .bind(("owner", claimed.lease_owner.clone()))
-            .bind(("e", claimed.lease_epoch)),
-        )
-        .await?;
-        let task = load_task(&tx, &claimed.id).await?;
-        Ok(task.is_some_and(|t| {
-            t.state == "running"
-                && t.lease_owner == claimed.lease_owner
-                && t.lease_epoch == claimed.lease_epoch
-        }))
+        renew_owned_in(&tx, claimed, lease_secs, now).await
     })
     .await
+}
+
+/// Existing renewal semantics inside the caller's owned transaction. Callers
+/// requiring live authority first check their publication/cleanup fence.
+pub(crate) async fn renew_owned_in(
+    tx: &Tx,
+    claimed: &ClaimedTask,
+    lease_secs: i64,
+    now: DateTime<Utc>,
+) -> Result<bool, TxError> {
+    run(
+        tx,
+        tx.query(
+            "UPDATE $t SET lease_until = <datetime>$until, heartbeat_at = <datetime>$now, \
+                 updated_at = <datetime>$now WHERE state = 'running' AND lease_owner = $owner \
+                 AND lease_epoch = $e RETURN NONE",
+        )
+        .bind(("t", rid("task", &claimed.id)))
+        .bind(("until", ts(now + ChronoDuration::seconds(lease_secs))))
+        .bind(("now", ts(now)))
+        .bind(("owner", claimed.lease_owner.clone()))
+        .bind(("e", claimed.lease_epoch)),
+    )
+    .await?;
+    let task = load_task(tx, &claimed.id).await?;
+    Ok(task.is_some_and(|t| {
+        t.state == "running"
+            && t.lease_owner == claimed.lease_owner
+            && t.lease_epoch == claimed.lease_epoch
+    }))
 }
 
 #[derive(Debug, SurrealValue)]
@@ -805,19 +841,49 @@ pub async fn interrupt_expired_leases(
 
 /// Reaper body inside an open transaction (exposed for interleaving tests).
 pub async fn interrupt_expired_leases_in(tx: &Tx, now: DateTime<Utc>) -> Result<usize, TxError> {
+    interrupt_expired_matching_in(tx, None, now).await
+}
+
+/// Recovers only this pool's expired work. Independent drainers must not rely
+/// on another pool or a process-wide recovery sweep being scheduled first.
+pub(crate) async fn interrupt_expired_pool_in(
+    tx: &Tx,
+    pool: &str,
+    now: DateTime<Utc>,
+) -> Result<usize, TxError> {
+    interrupt_expired_matching_in(tx, Some(pool), now).await
+}
+
+fn recovery_failure_message(outcome: &str) -> &'static str {
+    match outcome {
+        "lease_expired" => "Task lease expired after maximum worker recoveries",
+        "process_exited" => "Worker process exited before task completed",
+        _ => "Task failed after maximum worker recoveries",
+    }
+}
+
+async fn interrupt_expired_matching_in(
+    tx: &Tx,
+    pool: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<usize, TxError> {
     let now_s = ts(now);
-    bump(tx, "lease_sweep_guard", "singleton").await?;
     let mut res = run(
         tx,
         tx.query(
             "SELECT record::id(id) AS id, record::id(root) AS root_id, lease_epoch, recoveries \
-             FROM task WHERE state = 'running' AND lease_until <= <datetime>$now LIMIT $n",
+             FROM task WHERE state = 'running' AND ($pool=NONE OR pool=$pool) AND lease_until <= <datetime>$now LIMIT $n",
         )
+        .bind(("pool", pool.map(str::to_owned)))
         .bind(("now", now_s.clone()))
         .bind(("n", SWEEP_BATCH)),
     )
     .await?;
     let expired: Vec<Expired> = take(&mut res, 0)?;
+    if expired.is_empty() {
+        return Ok(0);
+    }
+    bump(tx, "lease_sweep_guard", pool.unwrap_or("singleton")).await?;
     let mut recovered = 0;
     for e in expired {
         requeue_running_in(
@@ -853,17 +919,22 @@ pub(crate) async fn requeue_running_in(
     only_expired: bool,
 ) -> Result<(), TxError> {
     let failed = recoveries + 1 >= MAX_WORKER_RECOVERIES;
+    let error_msg = recovery_failure_message(outcome);
     run(
         tx,
         tx.query(
             "UPDATE $t SET state = $next, lease_epoch += 1, lease_owner = '', process_owner = '', \
              lease_until = NONE, recoveries += 1, next_eligible_at = <datetime>$now, \
+             error_category = IF $failed THEN $outcome ELSE error_category END, \
+             error_message = IF $failed THEN $error_msg ELSE error_message END, \
              finished_at = IF $failed THEN <datetime>$now ELSE NONE END, updated_at = <datetime>$now \
              WHERE state = 'running' AND lease_epoch = $e \
              AND (!$only_expired OR lease_until <= <datetime>$now) RETURN NONE;
              LET $open = SELECT VALUE id FROM attempt \
              WHERE task = $t AND epoch = $e AND finished_at = NONE;
-             UPDATE $open SET finished_at = <datetime>$now, duration_ms = duration::millis(<datetime>$now - started_at), outcome = $outcome RETURN NONE;",
+             UPDATE $open SET finished_at = <datetime>$now, duration_ms = duration::millis(<datetime>$now - started_at), outcome = $outcome, \
+             error_category = IF $failed THEN $outcome ELSE error_category END, \
+             error_message = IF $failed THEN $error_msg ELSE error_message END RETURN NONE;",
         )
         .bind(("t", rid("task", id)))
         .bind(("next", if failed { "failed" } else { "queued" }))
@@ -871,6 +942,7 @@ pub(crate) async fn requeue_running_in(
         .bind(("now", now_s.to_string()))
         .bind(("e", epoch))
         .bind(("outcome", outcome.to_string()))
+        .bind(("error_msg", error_msg.to_string()))
         .bind(("only_expired", only_expired)),
     )
     .await?;
@@ -977,59 +1049,70 @@ pub async fn commit_stage(
     now: DateTime<Utc>,
     op_key: &str,
 ) -> Result<Committed<Publish>, TxError> {
-    let now_s = ts(now);
-    run_tx(db, RetryPolicy::default(), |tx| {
-        let now_s = now_s.clone();
-        async move {
-            bump(&tx, "job_guard", &claimed.root_id).await?;
-            if let Some(r) = receipt(&tx, op_key).await? {
-                if r.kind == "stage" && r.task == claimed.id && r.epoch == claimed.lease_epoch {
-                    return Ok(Publish::Committed);
-                }
-                return Err(TxError::Abort(format!("operation key {op_key} reused")));
-            }
-            let Some(f) = fence(&tx, claimed, &now_s).await? else {
-                return Ok(Publish::LeaseLost);
-            };
-            if !holds(&f, claimed) {
-                return Ok(Publish::LeaseLost);
-            }
-            if f.cancelled {
-                return Ok(Publish::Cancelled);
-            }
-            run(
-                &tx,
-                tx.query(
-                    "UPSERT $o SET task = $t, root = $root, stage = $stage, \
-                     output_hash = $hash, output_json = $json, committed_at = <datetime>$now \
-                     RETURN NONE",
-                )
-                .bind(("o", rid("stage_output", &claimed.id)))
-                .bind(("t", rid("task", &claimed.id)))
-                .bind(("root", rid("job", &f.root_id)))
-                .bind(("stage", claimed.operation.clone()))
-                .bind(("hash", output_hash.to_string()))
-                .bind(("json", output_json.to_string()))
-                .bind(("now", now_s.clone())),
-            )
-            .await?;
-            complete_in(&tx, claimed, output_hash, &now_s).await?;
-            write_receipt(
-                &tx,
-                op_key,
-                "stage",
-                &claimed.id,
-                claimed.lease_epoch,
-                &now_s,
-            )
-            .await?;
-            // The job row is created as `running`. Close it once every stage
-            // is terminal so a finished brief is not still "running".
-            settle_finished_job_in(&tx, &claimed.job_id).await?;
-            Ok(Publish::Committed)
-        }
+    run_tx(db, RetryPolicy::default(), |tx| async move {
+        let commit = commit_stage_in(&tx, claimed, output_json, output_hash, now, op_key).await?;
+        Ok(match commit {
+            StageCommit::Applied | StageCommit::Replayed => Publish::Committed,
+            StageCommit::Rejected(outcome) => outcome,
+        })
     })
     .await
+}
+
+pub(super) enum StageCommit {
+    Applied,
+    Replayed,
+    Rejected(Publish),
+}
+
+/// Complete a stage inside the caller's transaction. Only a newly applied
+/// commit may write the stage metadata and retained completion fence.
+pub(super) async fn commit_stage_in(
+    tx: &Tx,
+    claimed: &ClaimedTask,
+    output_json: &str,
+    output_hash: &str,
+    now: DateTime<Utc>,
+    op_key: &str,
+) -> Result<StageCommit, TxError> {
+    let now = ts(now);
+    bump(tx, "job_guard", &claimed.root_id).await?;
+    if let Some(r) = receipt(tx, op_key).await? {
+        if r.kind == "stage" && r.task == claimed.id && r.epoch == claimed.lease_epoch {
+            return Ok(StageCommit::Replayed);
+        }
+        return Err(TxError::Abort(format!("operation key {op_key} reused")));
+    }
+    let Some(f) = fence(tx, claimed, &now).await? else {
+        return Ok(StageCommit::Rejected(Publish::LeaseLost));
+    };
+    if !holds(&f, claimed) {
+        return Ok(StageCommit::Rejected(Publish::LeaseLost));
+    }
+    if f.cancelled {
+        return Ok(StageCommit::Rejected(Publish::Cancelled));
+    }
+    run(
+        tx,
+        tx.query(
+            "UPSERT $o SET task = $t, root = $root, stage = $stage, \
+             output_hash = $hash, output_json = $json, committed_at = <datetime>$now \
+             RETURN NONE",
+        )
+        .bind(("o", rid("stage_output", &claimed.id)))
+        .bind(("t", rid("task", &claimed.id)))
+        .bind(("root", rid("job", &f.root_id)))
+        .bind(("stage", claimed.operation.clone()))
+        .bind(("hash", output_hash.to_string()))
+        .bind(("json", output_json.to_string()))
+        .bind(("now", now.clone())),
+    )
+    .await?;
+    complete_in(tx, claimed, output_hash, &now).await?;
+    write_receipt(tx, op_key, "stage", &claimed.id, claimed.lease_epoch, &now).await?;
+    // The job row is created as `running`. Close it once every stage is terminal.
+    settle_finished_job_in(tx, &claimed.job_id).await?;
+    Ok(StageCommit::Applied)
 }
 
 /// Fenced neighborhood-brief publication: lease check, cache write and task
@@ -1231,7 +1314,7 @@ pub(crate) async fn settle_finished_job_in(tx: &Tx, job_id: &str) -> Result<bool
     let open = |state: &str| {
         matches!(
             state,
-            "queued" | "running" | "retry_scheduled" | "waiting" | "pending"
+            "queued" | "running" | "paused" | "retry_scheduled" | "waiting" | "pending"
         )
     };
     if tasks.iter().any(|task| open(&task.state)) {
@@ -1243,7 +1326,9 @@ pub(crate) async fn settle_finished_job_in(tx: &Tx, job_id: &str) -> Result<bool
     run(
         tx,
         tx.query(
-            "UPDATE $j SET state = $state, finished_at = finished_at ?? time::now(), \
+            "UPDATE $j SET state = $state, \
+             phase = IF $state = 'failed' AND !(phase INSIDE ['Failed', 'Cancelled', 'Completed']) THEN 'Failed' ELSE phase END, \
+             finished_at = finished_at ?? time::now(), \
              updated_at = time::now() WHERE state IN ['running', 'active', 'queued'] RETURN NONE;
              UPDATE brief_run SET state = $state, updated_at = time::now() \
              WHERE job = $j AND state = 'active' RETURN NONE;",
@@ -1351,119 +1436,145 @@ pub async fn ensure_chain(
     stages: &[StageSpec<'_>],
     now: DateTime<Utc>,
 ) -> Result<Committed<Chain>, TxError> {
-    let now_s = ts(now);
-    run_tx(db, RetryPolicy::default(), |tx| {
-        let now_s = now_s.clone();
-        async move {
-            let guard = rid("brief_chain_guard", article_id);
-            let mut res = run(
-                &tx,
-                tx.query(
-                    "UPSERT $g SET rev = (rev ?? 0) + 1, generation = generation ?? 0 RETURN NONE;
-                     SELECT VALUE generation FROM ONLY $g;
-                     SELECT record::id(job) AS job_id, input_revision, state, generation \
-                     FROM brief_run WHERE article_id = $a ORDER BY generation DESC LIMIT 1;",
-                )
-                .bind(("g", guard.clone()))
-                .bind(("a", article_id.to_string())),
-            )
-            .await?;
-            #[derive(SurrealValue)]
-            struct Run {
-                job_id: String,
-                input_revision: String,
-                state: String,
-                generation: i64,
-            }
-            let counter: Option<i64> = take(&mut res, 1)?;
-            let latest: Vec<Run> = take(&mut res, 2)?;
-            if let Some(run_row) = latest.first() {
-                if run_row.input_revision == input_revision && run_row.state != "superseded" {
-                    return Ok(Chain {
-                        job_id: run_row.job_id.clone(),
-                        generation: run_row.generation,
-                        created: false,
-                    });
-                }
-                if run_row.state == "active" {
-                    bump(&tx, "job_guard", &run_row.job_id).await?;
-                    run(
-                        &tx,
-                        tx.query(
-                            "UPDATE $j SET cancel_requested = true, state = 'superseded', \
-                             finished_at = <datetime>$now, updated_at = <datetime>$now RETURN NONE;
-                             UPDATE task SET state = 'cancelled', lease_epoch += 1, \
-                             lease_owner = '', process_owner = '', lease_until = NONE, finished_at = <datetime>$now, \
-                             updated_at = <datetime>$now WHERE job = $j \
-                             AND state IN ['queued', 'running'] RETURN NONE;
-                             UPDATE brief_run SET state = 'superseded', updated_at = <datetime>$now \
-                             WHERE job = $j RETURN NONE;",
-                        )
-                        .bind(("j", rid("job", &run_row.job_id)))
-                        .bind(("now", now_s.clone())),
-                    )
-                    .await?;
-                }
-            }
-            let generation = counter.unwrap_or(0) + 1;
-            let gen_s = generation.to_string();
-            let job_id = codec::encode(&["brief", article_id, &gen_s]);
-            create_job_in(
-                &tx,
-                &NewJob {
-                    id: &job_id,
-                    kind: "task",
-                    operation: POOL_INTEL_BRIEF,
-                    parent: None,
-                    created_at: now,
-                },
-            )
-            .await?;
-            let ids: Vec<String> = stages
-                .iter()
-                .map(|s| codec::encode(&[&job_id, s.operation]))
-                .collect();
-            for (i, stage) in stages.iter().enumerate() {
-                create_task_in(
-                    &tx,
-                    &NewTask {
-                        id: &ids[i],
-                        job: &job_id,
-                        pool: POOL_INTEL_BRIEF,
-                        operation: stage.operation,
-                        priority: i as i64,
-                        deps: stage.deps.iter().map(|d| ids[*d].as_str()).collect(),
-                        input_hash: input_revision,
-                        created_at: now,
-                    },
-                )
-                .await?;
-            }
-            run(
-                &tx,
-                tx.query(
-                    "CREATE $r SET article_id = $a, generation = $gen, job = $j, \
-                     input_revision = $rev, state = 'active', updated_at = <datetime>$now \
-                     RETURN NONE;
-                     UPDATE $g SET generation = $gen RETURN NONE;",
-                )
-                .bind(("r", rid("brief_run", &codec::encode(&[article_id, &gen_s]))))
-                .bind(("a", article_id.to_string()))
-                .bind(("gen", generation))
-                .bind(("j", rid("job", &job_id)))
-                .bind(("rev", input_revision.to_string()))
-                .bind(("now", now_s.clone()))
-                .bind(("g", guard)),
-            )
-            .await?;
-            Ok(Chain {
-                job_id,
-                generation,
-                created: true,
-            })
-        }
+    run_tx(db, RetryPolicy::default(), |tx| async move {
+        let admission =
+            ensure_chain_in(&tx, article_id, input_revision, stages, now, str::eq).await?;
+        Ok(admission.chain)
     })
     .await
+}
+
+#[derive(SurrealValue)]
+pub(crate) struct ChainRun {
+    pub job_id: String,
+    pub generation: i64,
+    pub input_revision: String,
+    pub state: String,
+}
+
+pub(crate) struct ChainAdmission {
+    pub chain: Chain,
+    pub superseded: Option<ChainRun>,
+}
+
+/// Admit a chain inside the caller's transaction, so its input snapshots can
+/// commit with the runnable tasks. The caller defines equivalent revisions.
+pub(crate) async fn ensure_chain_in(
+    tx: &Tx,
+    article_id: &str,
+    input_revision: &str,
+    stages: &[StageSpec<'_>],
+    now: DateTime<Utc>,
+    same_revision: impl FnOnce(&str, &str) -> bool,
+) -> Result<ChainAdmission, TxError> {
+    let now_s = ts(now);
+    let guard = rid("brief_chain_guard", article_id);
+    let mut res = run(
+        tx,
+        tx.query(
+            "UPSERT $g SET rev = (rev ?? 0) + 1, generation = generation ?? 0 RETURN NONE;
+             SELECT VALUE generation FROM ONLY $g;
+             SELECT record::id(job) AS job_id, input_revision, state, generation \
+             FROM brief_run WHERE article_id = $a ORDER BY generation DESC LIMIT 1;",
+        )
+        .bind(("g", guard.clone()))
+        .bind(("a", article_id.to_string())),
+    )
+    .await?;
+    let counter: Option<i64> = take(&mut res, 1)?;
+    let latest: Vec<ChainRun> = take(&mut res, 2)?;
+    let latest = latest.into_iter().next();
+    if let Some(run_row) = latest.as_ref().filter(|run| {
+        run.state != "superseded" && same_revision(&run.input_revision, input_revision)
+    }) {
+        return Ok(ChainAdmission {
+            chain: Chain {
+                job_id: run_row.job_id.clone(),
+                generation: run_row.generation,
+                created: false,
+            },
+            superseded: None,
+        });
+    }
+    let superseded = latest.filter(|run| run.state == "active");
+    if let Some(run_row) = &superseded {
+        bump(tx, "job_guard", &run_row.job_id).await?;
+        run(
+            tx,
+            tx.query(
+                "UPDATE $j SET cancel_requested = true, state = 'superseded',
+                 finished_at = <datetime>$now, updated_at = <datetime>$now RETURN NONE;
+                 UPDATE task SET state = 'cancelled', lease_epoch += 1,
+                 lease_owner = '', process_owner = '', lease_until = NONE, finished_at = <datetime>$now,
+                 updated_at = <datetime>$now WHERE job = $j
+                 AND state IN ['queued', 'running'] RETURN NONE;
+                 UPDATE brief_run SET state = 'superseded', updated_at = <datetime>$now
+                 WHERE job = $j RETURN NONE;",
+            )
+            .bind(("j", rid("job", &run_row.job_id)))
+            .bind(("now", now_s.clone())),
+        )
+        .await?;
+    }
+    let generation = counter.unwrap_or(0) + 1;
+    let gen_s = generation.to_string();
+    let job_id = codec::encode(&["brief", article_id, &gen_s]);
+    create_job_in(
+        tx,
+        &NewJob {
+            id: &job_id,
+            kind: "task",
+            operation: POOL_INTEL_BRIEF,
+            parent: None,
+            created_at: now,
+        },
+    )
+    .await?;
+    let ids: Vec<String> = stages
+        .iter()
+        .map(|s| codec::encode(&[&job_id, s.operation]))
+        .collect();
+    for (i, stage) in stages.iter().enumerate() {
+        create_task_in(
+            tx,
+            &NewTask {
+                id: &ids[i],
+                job: &job_id,
+                pool: POOL_INTEL_BRIEF,
+                operation: stage.operation,
+                priority: i as i64,
+                deps: stage.deps.iter().map(|d| ids[*d].as_str()).collect(),
+                input_hash: input_revision,
+                created_at: now,
+            },
+        )
+        .await?;
+    }
+    run(
+        tx,
+        tx.query(
+            "CREATE $r SET article_id = $a, generation = $gen, job = $j, \
+             input_revision = $rev, state = 'active', updated_at = <datetime>$now \
+             RETURN NONE;
+             UPDATE $g SET generation = $gen RETURN NONE;",
+        )
+        .bind(("r", rid("brief_run", &codec::encode(&[article_id, &gen_s]))))
+        .bind(("a", article_id.to_string()))
+        .bind(("gen", generation))
+        .bind(("j", rid("job", &job_id)))
+        .bind(("rev", input_revision.to_string()))
+        .bind(("now", now_s.clone()))
+        .bind(("g", guard)),
+    )
+    .await?;
+    Ok(ChainAdmission {
+        chain: Chain {
+            job_id,
+            generation,
+            created: true,
+        },
+        superseded,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,17 +1607,37 @@ pub async fn stop_job(
     max_batches: Option<usize>,
 ) -> Result<StopProgress, TxError> {
     let now_s = ts(now);
-    let root_id = run_tx(db, RetryPolicy::default(), |tx| {
+    let (root_id, maintenance) = run_tx(db, RetryPolicy::default(), |tx| {
         let now_s = now_s.clone();
         async move {
             let mut res = run(
                 &tx,
-                tx.query("SELECT VALUE record::id(root) FROM ONLY $j")
+                tx.query("SELECT record::id(root) AS root_id, (operation ?? '') AS operation,
+                            record::exists(type::record('job_retirement',record::id(root))) AS retired
+                          FROM ONLY $j")
                     .bind(("j", rid("job", job_id))),
             )
             .await?;
-            let root: Option<String> = take(&mut res, 0)?;
-            let root = root.ok_or_else(|| TxError::Abort(format!("job {job_id} missing")))?;
+            #[derive(SurrealValue)]
+            struct StopTarget { root_id: String, operation: String, retired: bool }
+            let target: Option<StopTarget> = take(&mut res, 0)?;
+            let target = target.ok_or_else(|| TxError::Abort(format!("job {job_id} missing")))?;
+            if target.retired {
+                return Ok((target.root_id, Some(StopProgress { done: true, ..Default::default() })));
+            }
+            if target.operation == crate::atlas_admission_maintenance::OPERATION {
+                let state = super::atlas_admission_maintenance::cancel_in(&tx, job_id, now).await?;
+                return Ok((target.root_id, Some(StopProgress {
+                    jobs_stopped: usize::from(state == crate::atlas_admission_maintenance::MaintenanceState::Cancelled),
+                    batches: 1,
+                    done: state.terminal(),
+                })));
+            }
+            if target.operation == super::classifier_calibration::OPERATION {
+                let done = super::classifier_calibration::cancel_in(&tx, job_id, now).await?;
+                return Ok((target.root_id, Some(StopProgress { jobs_stopped: usize::from(done), batches: 1, done })));
+            }
+            let root = target.root_id;
             bump(&tx, "job_guard", &root).await?;
             run(
                 &tx,
@@ -1518,11 +1649,14 @@ pub async fn stop_job(
                 .bind(("now", now_s)),
             )
             .await?;
-            Ok(root)
+            Ok((root, None))
         }
     })
     .await?
     .value;
+    if let Some(progress) = maintenance {
+        return Ok(progress);
+    }
     let mut progress = StopProgress::default();
     loop {
         if max_batches.is_some_and(|m| progress.batches >= m) {
@@ -1534,19 +1668,23 @@ pub async fn stop_job(
                 bump(&tx, "job_guard", &root_id).await?;
                 let mut res = run(
                     &tx,
-                    tx.query(STOP_DESCENDANTS_SURQL)
-                        .bind(("j", rid("job", job_id)))
-                        .bind(("n", batch as i64)),
+                    tx.query(format!(
+                        "RETURN record::exists($retired); {STOP_DESCENDANTS_SURQL}"
+                    ))
+                    .bind(("j", rid("job", job_id)))
+                    .bind(("retired", rid("job_retirement", &root_id)))
+                    .bind(("n", batch as i64)),
                 )
                 .await?;
-                let mut ids: Vec<String> = take(&mut res, 0)?;
+                if take::<Option<bool>>(&mut res, 0)? == Some(true) {
+                    return Ok((0, true));
+                }
+                let mut ids: Vec<String> = take(&mut res, 1)?;
                 let last = ids.is_empty();
                 if last {
                     ids.push(job_id.to_string());
                 }
-                for id in &ids {
-                    cancel_one_in(&tx, id, &now_s).await?;
-                }
+                cancel_jobs_in(&tx, &ids, &now_s).await?;
                 Ok((ids.len(), last))
             }
         })
@@ -1564,24 +1702,25 @@ pub async fn stop_job(
 // Attempts are closed by selecting their ids and then updating those records:
 // in SurrealDB 3.3.4 an `UPDATE attempt ... WHERE task ...` inside an
 // interactive transaction matched no rows that the same `SELECT` found.
-async fn cancel_one_in(tx: &Tx, job_id: &str, now: &str) -> Result<(), TxError> {
+pub(super) async fn cancel_jobs_in(tx: &Tx, job_ids: &[String], now: &str) -> Result<(), TxError> {
     run(
         tx,
-        tx.query(
-            "LET $tasks = SELECT VALUE id FROM task WHERE job = $j;
-             LET $open = SELECT VALUE id FROM attempt WHERE task INSIDE $tasks AND finished_at = NONE;
+        tx.query(format!(
+            "LET $cancel_tasks = SELECT VALUE id FROM task WHERE job IN $jobs;
+             LET $open = SELECT VALUE id FROM attempt WHERE task IN $cancel_tasks AND finished_at = NONE;
              UPDATE $open SET finished_at = <datetime>$now, duration_ms = duration::millis(<datetime>$now - started_at), outcome = 'cancelled' RETURN NONE;
              UPDATE task SET state = 'cancelled', lease_epoch += 1, lease_owner = '', process_owner = '', \
              lease_until = NONE, finished_at = <datetime>$now, updated_at = <datetime>$now \
-             WHERE job = $j AND state IN ['queued', 'running'] RETURN NONE;
-             UPDATE $j SET state = 'cancelled', finished_at = <datetime>$now \
-             WHERE state NOTINSIDE $terminal RETURN NONE;
-             UPDATE $j SET cancel_requested = true, stopped = true, phase = 'Stopped by user', \
-             updated_at = <datetime>$now RETURN NONE;
+             WHERE job IN $jobs AND state IN ['queued', 'running'] RETURN NONE;
+             UPDATE job SET state = 'cancelled', finished_at = <datetime>$now \
+             WHERE id IN $jobs AND state NOTINSIDE $terminal RETURN NONE;
+             UPDATE job SET cancel_requested = true, stopped = true, phase = 'Stopped by user', \
+             updated_at = <datetime>$now WHERE id IN $jobs RETURN NONE;
              UPDATE brief_run SET state = 'cancelled', updated_at = <datetime>$now \
-             WHERE job = $j AND state = 'active' RETURN NONE;",
-        )
-        .bind(("j", rid("job", job_id)))
+             WHERE job IN $jobs AND state = 'active' RETURN NONE;
+             FOR $j IN $jobs {{ {ROLLUP} }};",
+        ))
+        .bind(("jobs", job_ids.iter().map(|id| rid("job", id)).collect::<Vec<_>>()))
         .bind(("now", now.to_string()))
         .bind((
             "terminal",
@@ -1589,7 +1728,6 @@ async fn cancel_one_in(tx: &Tx, job_id: &str, now: &str) -> Result<(), TxError> 
         )),
     )
     .await?;
-    rollup_in(tx, job_id).await?;
     Ok(())
 }
 
@@ -1608,14 +1746,16 @@ async fn tree_busy(tx: &Tx, root: &str, protect_active_jobs: bool) -> Result<boo
     // Task jobs start as `running` even before a task is claimed. Only a
     // running task proves that work is in flight; services have no task row
     // and must instead be protected by their own active lifecycle state.
-    // Explicit history clearing also preserves active task-job descendants;
-    // retention expires idle task jobs in any state after the window.
+    // A paused root or descendant still owns its checkpoint, regardless of age.
+    // Explicit history clearing also preserves active task-job descendants.
     let mut res = run(
         tx,
         tx.query(
-            "RETURN count(SELECT id FROM task WHERE root = $r AND state = 'running') \
-             + count(SELECT id FROM job WHERE root = $r AND (kind = 'service' OR $protect_active_jobs) \
-               AND state IN ['running', 'queued', 'retry_scheduled', 'waiting', 'blocked'])",
+            "RETURN count(SELECT id FROM task WHERE root = $r AND state IN ['running','paused']) \
+             + count(SELECT id FROM job WHERE root = $r AND (state = 'paused' OR \
+               ((kind = 'service' OR $protect_active_jobs) AND \
+                state IN ['running', 'queued', 'retry_scheduled', 'waiting', 'blocked']))) \
+             + count(SELECT id FROM job WHERE root=$r AND operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] AND state NOT IN ['completed','failed','cancelled'])",
         )
         .bind(("r", rid("job", root)))
         .bind(("protect_active_jobs", protect_active_jobs)),
@@ -1625,22 +1765,25 @@ async fn tree_busy(tx: &Tx, root: &str, protect_active_jobs: bool) -> Result<boo
     Ok(n.unwrap_or(0) > 0)
 }
 
-async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(), TxError> {
-    bump(tx, "job_guard", root).await?;
-    run(
-        tx,
-        tx.query(
-            "LET $jids = (SELECT VALUE record::id(id) FROM job WHERE root = $r);
-             DELETE job_event WHERE job_id IN $jids;
+const PURGE_TREE: &str = "DELETE job_event WHERE job_id IN $jids;
              DELETE attempt WHERE root = $r;
              DELETE stage_output WHERE root = $r;
+             DELETE brief_publication_work WHERE job_id IN $jids;
              DELETE neighborhood_brief WHERE task.root = $r;
              DELETE task WHERE root = $r;
              DELETE brief_run WHERE job.root = $r;
              DELETE job WHERE root = $r;
-             DELETE job_ancestor WHERE root = $r;
+             DELETE job_ancestor WHERE root = $r;";
+
+async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(), TxError> {
+    bump(tx, "job_guard", root).await?;
+    run(
+        tx,
+        tx.query(format!(
+            "LET $jids = (SELECT VALUE record::id(id) FROM job WHERE root = $r);
+             {PURGE_TREE}
              UPSERT $m SET retired_at = <datetime>$now, reason = $reason RETURN NONE;",
-        )
+        ))
         .bind(("r", rid("job", root)))
         .bind(("m", rid("job_retirement", root)))
         .bind(("reason", reason.to_string()))
@@ -1650,9 +1793,94 @@ async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(
     Ok(())
 }
 
+/// Reserve exact terminal IDs under the caller's already-held root guard.
+pub(super) async fn reserve_delete_in(
+    tx: &Tx,
+    job_ids: &[String],
+    now: &str,
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "FOR $marker IN $markers {
+                CREATE $marker SET retired_at=<datetime>$now,reason=$pending RETURN NONE;
+             };
+             UPDATE job SET cancel_requested=true WHERE id IN $jobs RETURN NONE;",
+        )
+        .bind((
+            "markers",
+            job_ids
+                .iter()
+                .map(|id| rid("job_retirement", id))
+                .collect::<Vec<_>>(),
+        ))
+        .bind((
+            "jobs",
+            job_ids.iter().map(|id| rid("job", id)).collect::<Vec<_>>(),
+        ))
+        .bind(("pending", DELETE_PENDING))
+        .bind(("now", now.to_owned())),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Finish a reserved exact tree under the caller's already-held root guard.
+/// Provenance and action records remain available for guarded audit and replay.
+pub(super) async fn finish_delete_in(
+    tx: &Tx,
+    root: &str,
+    job_ids: &[String],
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "DELETE argos_event WHERE job_id IN $jids;
+             DELETE job_event WHERE job_id IN $jids;
+             DELETE attempt WHERE root=$r;
+             DELETE task WHERE root=$r;
+             DELETE job WHERE root=$r;
+             DELETE job_ancestor WHERE root=$r;
+             UPDATE $markers SET reason=$deleted WHERE reason=$pending RETURN NONE;",
+        )
+        .bind(("r", rid("job", root)))
+        .bind(("jids", job_ids.to_vec()))
+        .bind((
+            "markers",
+            job_ids
+                .iter()
+                .map(|id| rid("job_retirement", id))
+                .collect::<Vec<_>>(),
+        ))
+        .bind(("pending", DELETE_PENDING))
+        .bind(("deleted", DELETED)),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Serialize the fallback event writer with deletion of its job tree.
+pub(super) async fn allow_log_append_in(tx: &Tx, job_id: &str) -> Result<bool, TxError> {
+    let mut response = run(
+        tx,
+        tx.query(
+            "LET $root = $job.root;
+             IF $root != NONE {
+                 UPSERT type::record('job_guard', record::id($root))
+                   SET rev=(rev ?? 0)+1 RETURN NONE;
+             };
+             RETURN (type::record('job_retirement',record::id($job)).reason ?? '') NOT IN $fenced;",
+        )
+        .bind(("job", rid("job", job_id)))
+        .bind(("fenced", vec![DELETE_PENDING, DELETED])),
+    )
+    .await?;
+    Ok(take::<Option<bool>>(&mut response, 2)? == Some(true))
+}
+
 /// One bounded retention batch: delete root job trees older than the 72-hour
-/// execution window (from immutable `created_at`, any status) that have no
-/// running task, leaving a retirement marker. Idempotent.
+/// execution window without active leases or retained paused checkpoints.
+/// Checkpoint actions renew the window without changing `created_at`.
 pub async fn cleanup_batch(
     db: &Surreal<Any>,
     now: DateTime<Utc>,
@@ -1667,10 +1895,14 @@ pub async fn cleanup_batch(
                 &tx,
                 tx.query(
                     "SELECT VALUE record::id(id) FROM job WHERE parent = NONE \
-                     AND kind != 'service' AND created_at < <datetime>$cutoff \
+                     AND kind != 'service' AND state != 'paused' \
+                     AND (checkpoint_activity_at ?? created_at) < <datetime>$cutoff \
+                     AND (type::record('job_retirement',record::id(id)).reason ?? '') != $pending \
+                     AND !(operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] AND state NOT IN ['completed','failed','cancelled']) \
                      ORDER BY created_at LIMIT $n",
                 )
                 .bind(("cutoff", cutoff))
+                .bind(("pending", DELETE_PENDING))
                 .bind(("n", SWEEP_BATCH)),
             )
             .await?;
@@ -1703,7 +1935,14 @@ pub async fn clear_jobs_by_status(
             return Err(TxError::Abort(format!("{s} is not a terminal job state")));
         }
     }
-    let states: Vec<String> = states.iter().map(|s| s.to_string()).collect();
+    let states: Vec<String> = states
+        .iter()
+        .filter(|&&state| state != "paused")
+        .map(|state| state.to_string())
+        .collect();
+    if states.is_empty() {
+        return Ok(CleanupCounts::default());
+    }
     let now_s = ts(now);
     let mut total = CleanupCounts::default();
     let mut skip = 0i64;
@@ -1717,9 +1956,11 @@ pub async fn clear_jobs_by_status(
                     tx.query(
                         "SELECT VALUE record::id(id) FROM job WHERE parent = NONE \
                          AND state IN $states \
+                         AND (type::record('job_retirement',record::id(id)).reason ?? '') != $pending \
                          ORDER BY created_at, id LIMIT $n START $skip",
                     )
                     .bind(("states", states))
+                    .bind(("pending", DELETE_PENDING))
                     .bind(("n", SWEEP_BATCH))
                     .bind(("skip", skip)),
                 )
@@ -1744,5 +1985,684 @@ pub async fn clear_jobs_by_status(
         if seen == 0 {
             return Ok(total);
         }
+    }
+}
+
+/// Cooperative continuation under the exact task/root lease. The caller writes
+/// its safe checkpoint in this same transaction before yielding. Ordinary
+/// pagination never consumes the infrastructure recovery budget.
+pub(crate) async fn yield_owned_in(
+    tx: &Tx,
+    claimed: &ClaimedTask,
+    continuation: &NewTask<'_>,
+    next_eligible_at: DateTime<Utc>,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Publish, TxError> {
+    if continuation.job != claimed.job_id
+        || continuation.pool != claimed.pool
+        || continuation.operation != claimed.operation
+        || continuation.id == claimed.id
+        || continuation.input_hash.is_empty()
+        || continuation.deps != vec![claimed.id.as_str()]
+        || reason.is_empty()
+        || reason.len() > 64
+        || !reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(TxError::Abort("invalid_owned_continuation".into()));
+    }
+    bump(tx, "job_guard", &claimed.root_id).await?;
+    let output = format!("yielded:{}:{}", continuation.id, continuation.input_hash);
+    let mut reply = run(tx,tx.query("LET $next=(SELECT * FROM ONLY $requested);RETURN $next=NONE; RETURN $next!=NONE AND record::id($next.job)=$job AND record::id($next.root)=$root AND $next.pool=$pool AND $next.operation=$op AND $next.priority=$priority AND $next.deps=$deps AND $next.input_hash=$input AND $next.created_at=<datetime>$created;")
+        .bind(("requested",rid("task",continuation.id))).bind(("job",claimed.job_id.clone())).bind(("root",claimed.root_id.clone())).bind(("pool",claimed.pool.clone())).bind(("op",claimed.operation.clone())).bind(("priority",continuation.priority)).bind(("deps",vec![rid("task",&claimed.id)])).bind(("input",continuation.input_hash.to_string())).bind(("created",ts(continuation.created_at)))).await?;
+    let absent = take::<Option<bool>>(&mut reply, 1)? == Some(true);
+    let equivalent = take::<Option<bool>>(&mut reply, 2)? == Some(true);
+    if !absent && !equivalent {
+        return Err(TxError::Abort("continuation_identity_conflict".into()));
+    }
+    let stored = load_task(tx, &claimed.id)
+        .await?
+        .ok_or_else(|| TxError::Abort("continuation_task_missing".into()))?;
+    if stored.job_id != claimed.job_id
+        || stored.root_id != claimed.root_id
+        || stored.operation != claimed.operation
+        || stored.pool != claimed.pool
+        || stored.input_hash != claimed.input_hash
+    {
+        return Err(TxError::Abort("continuation_task_identity".into()));
+    }
+    let Some(actual) = fence(tx, claimed, &ts(now)).await? else {
+        return Ok(Publish::LeaseLost);
+    };
+    if actual.cancelled {
+        return Ok(Publish::Cancelled);
+    }
+    if actual.state == "completed"
+        && actual.lease_epoch == claimed.lease_epoch
+        && actual.output_hash == output
+        && equivalent
+    {
+        return Ok(Publish::Committed);
+    }
+    if !holds(&actual, claimed) {
+        return Ok(Publish::LeaseLost);
+    }
+    complete_in(tx, claimed, &output, &ts(now)).await?;
+    if absent {
+        create_task_in(tx, continuation).await?;
+    }
+    run(tx,tx.query("UPDATE $next SET next_eligible_at=<datetime>$eligible RETURN NONE; UPDATE attempt SET outcome='yielded' WHERE task=$old AND epoch=$epoch RETURN NONE;")
+        .bind(("next",rid("task",continuation.id))).bind(("eligible",ts(next_eligible_at))).bind(("old",rid("task",&claimed.id))).bind(("epoch",claimed.lease_epoch))).await?;
+    log_transition_in(
+        tx,
+        &claimed.job_id,
+        &format!("{}:{}:yielded", claimed.id, claimed.lease_epoch),
+        "task.yielded",
+        reason,
+        &ts(now),
+    )
+    .await?;
+    Ok(Publish::Committed)
+}
+
+#[cfg(all(test, feature = "embedded"))]
+mod cooperative_maintenance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn owned_yield_keeps_resumable_jobs_after_72h_without_consuming_recovery_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::storage::repo::Repository::connect(
+            &crate::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "cooperative_yield",
+        )
+        .await
+        .unwrap();
+        let now: DateTime<Utc> = "2026-11-05T00:00:00Z".parse().unwrap();
+        let old = now - ChronoDuration::hours(80);
+        let initial = "a".repeat(64);
+        create_job(
+            repo.db(),
+            &NewJob {
+                id: "retained-job",
+                kind: "maintenance",
+                operation: "atlas_admission_reclassify",
+                parent: None,
+                created_at: old,
+            },
+            &[NewTask {
+                id: "retained-job:activate:0",
+                job: "retained-job",
+                pool: "atlas_admission_maintenance",
+                operation: "atlas_admission_reclassify",
+                priority: 20,
+                deps: Vec::new(),
+                input_hash: &initial,
+                created_at: old,
+            }],
+        )
+        .await
+        .unwrap();
+        create_job(
+            repo.db(),
+            &NewJob {
+                id: "ordinary-old-job",
+                kind: "task",
+                operation: "ordinary",
+                parent: None,
+                created_at: old,
+            },
+            &[NewTask {
+                id: "ordinary-old",
+                job: "ordinary-old-job",
+                pool: "ordinary",
+                operation: "ordinary",
+                priority: 20,
+                deps: Vec::new(),
+                input_hash: "ordinary",
+                created_at: old,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(
+            claim_next(repo.db(), "ordinary", "w", 30, now, "ordinary-stale-claim")
+                .await
+                .unwrap()
+                .value
+                .is_none()
+        );
+        for activation in 0..5 {
+            let at = now + ChronoDuration::seconds(activation);
+            let claimed = claim_next(
+                repo.db(),
+                "atlas_admission_maintenance",
+                "w",
+                30,
+                at,
+                &format!("maintenance-claim-{activation}"),
+            )
+            .await
+            .unwrap()
+            .value
+            .unwrap();
+            assert_eq!(claimed.id, format!("retained-job:activate:{activation}"));
+            let next = format!("retained-job:activate:{}", activation + 1);
+            let input = format!("{activation:064x}");
+            let old_task = claimed.clone();
+            let output = run_tx(repo.db(), RetryPolicy::default(), move |tx| {
+                let (claimed, next, input) = (old_task.clone(), next.clone(), input.clone());
+                async move {
+                    yield_owned_in(
+                        &tx,
+                        &claimed,
+                        &NewTask {
+                            id: &next,
+                            job: &claimed.job_id,
+                            pool: &claimed.pool,
+                            operation: &claimed.operation,
+                            priority: 20,
+                            deps: vec![&claimed.id],
+                            input_hash: &input,
+                            created_at: at,
+                        },
+                        at,
+                        "page_budget",
+                        at,
+                    )
+                    .await
+                }
+            })
+            .await
+            .unwrap()
+            .value;
+            assert_eq!(output, Publish::Committed);
+        }
+        let mut counts=repo.db().query("SELECT attempts,recoveries,state FROM task WHERE job=type::record('job','retained-job'); RETURN count(SELECT id FROM attempt WHERE outcome='yielded');").await.unwrap().check().unwrap();
+        let rows: Vec<serde_json::Value> = counts.take(0).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert!(rows.iter().all(|row| row["recoveries"] == 0));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["state"] == "completed")
+                .count(),
+            5
+        );
+        assert_eq!(counts.take::<Option<i64>>(1).unwrap(), Some(5));
+        cleanup_batch(repo.db(), now + ChronoDuration::hours(1))
+            .await
+            .unwrap();
+        let mut retained=repo.db().query("RETURN record::exists(type::record('job','retained-job')); UPDATE type::record('job','retained-job') SET state='blocked' RETURN NONE;").await.unwrap().check().unwrap();
+        assert_eq!(retained.take::<Option<bool>>(0).unwrap(), Some(true));
+        let mut preserved=repo.db().query("RETURN record::exists(type::record('task','retained-job:activate:4')); RETURN count(SELECT id FROM attempt WHERE root=type::record('job','retained-job')); RETURN type::record('task','retained-job:activate:5').deps;").await.unwrap().check().unwrap();
+        assert_eq!(
+            preserved.take::<Option<bool>>(0).unwrap(),
+            Some(true),
+            "completed dependency remains available after72h cleanup"
+        );
+        assert_eq!(
+            preserved.take::<Option<i64>>(1).unwrap(),
+            Some(5),
+            "completed attempts/checkpoint lineage are retained"
+        );
+        assert_eq!(
+            preserved.take::<Vec<RecordId>>(2).unwrap(),
+            vec![rid("task", "retained-job:activate:4")]
+        );
+        assert!(claim_next(
+            repo.db(),
+            "atlas_admission_maintenance",
+            "w",
+            30,
+            now + ChronoDuration::seconds(9),
+            "blocked-no-claim"
+        )
+        .await
+        .unwrap()
+        .value
+        .is_none());
+        repo.db()
+            .query("UPDATE type::record('job','retained-job') SET state='paused' RETURN NONE")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(claim_next(
+            repo.db(),
+            "atlas_admission_maintenance",
+            "w",
+            30,
+            now + ChronoDuration::seconds(10),
+            "paused-no-claim"
+        )
+        .await
+        .unwrap()
+        .value
+        .is_none());
+        repo.db()
+            .query("UPDATE type::record('job','retained-job') SET state='running' RETURN NONE")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(claim_next(
+            repo.db(),
+            "atlas_admission_maintenance",
+            "w",
+            30,
+            now + ChronoDuration::seconds(11),
+            "explicit-resumed-claim"
+        )
+        .await
+        .unwrap()
+        .value
+        .is_some());
+    }
+
+    #[tokio::test]
+    async fn owned_yield_rejects_foreign_owner_and_conflicting_continuation_without_completing_current_task(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::storage::repo::Repository::connect(
+            &crate::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "cooperative_fence",
+        )
+        .await
+        .unwrap();
+        let now: DateTime<Utc> = "2026-11-05T00:00:00Z".parse().unwrap();
+        create_job(
+            repo.db(),
+            &NewJob {
+                id: "job",
+                kind: "maintenance",
+                operation: "atlas_admission_reclassify",
+                parent: None,
+                created_at: now,
+            },
+            &[NewTask {
+                id: "job:activate:0",
+                job: "job",
+                pool: "atlas_admission_maintenance",
+                operation: "atlas_admission_reclassify",
+                priority: 20,
+                deps: Vec::new(),
+                input_hash: "first",
+                created_at: now,
+            }],
+        )
+        .await
+        .unwrap();
+        let claimed = claim_next(
+            repo.db(),
+            "atlas_admission_maintenance",
+            "owner",
+            30,
+            now,
+            "first-claim",
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+        let mut foreign = claimed.clone();
+        foreign.lease_owner = "other-owner".into();
+        let denied = run_tx(repo.db(), RetryPolicy::default(), move |tx| {
+            let foreign = foreign.clone();
+            async move {
+                yield_owned_in(
+                    &tx,
+                    &foreign,
+                    &NewTask {
+                        id: "job:activate:1",
+                        job: "job",
+                        pool: "atlas_admission_maintenance",
+                        operation: "atlas_admission_reclassify",
+                        priority: 20,
+                        deps: vec!["job:activate:0"],
+                        input_hash: "next",
+                        created_at: now,
+                    },
+                    now,
+                    "page_budget",
+                    now,
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap()
+        .value;
+        assert_eq!(denied, Publish::LeaseLost);
+        let mut state=repo.db().query("SELECT state,lease_owner FROM ONLY type::record('task','job:activate:0'); RETURN record::exists(type::record('task','job:activate:1'));").await.unwrap().check().unwrap();
+        let current: Option<serde_json::Value> = state.take(0).unwrap();
+        assert_eq!(current.as_ref().unwrap()["state"], "running");
+        assert_eq!(current.unwrap()["lease_owner"], "owner");
+        assert_eq!(state.take::<Option<bool>>(1).unwrap(), Some(false));
+        async fn yield_once(
+            repo: &crate::storage::repo::Repository,
+            claimed: ClaimedTask,
+            input: &str,
+            at: DateTime<Utc>,
+        ) -> Result<Publish, TxError> {
+            let input = input.to_owned();
+            run_tx(repo.db(), RetryPolicy::default(), move |tx| {
+                let (claimed, input) = (claimed.clone(), input.clone());
+                async move {
+                    yield_owned_in(
+                        &tx,
+                        &claimed,
+                        &NewTask {
+                            id: "job:activate:1",
+                            job: "job",
+                            pool: "atlas_admission_maintenance",
+                            operation: "atlas_admission_reclassify",
+                            priority: 20,
+                            deps: vec!["job:activate:0"],
+                            input_hash: &input,
+                            created_at: at,
+                        },
+                        at,
+                        "page_budget",
+                        at,
+                    )
+                    .await
+                }
+            })
+            .await
+            .map(|value| value.value)
+        }
+        let mut wrong_epoch = claimed.clone();
+        wrong_epoch.lease_epoch += 1;
+        assert_eq!(
+            yield_once(&repo, wrong_epoch, "next", now).await.unwrap(),
+            Publish::LeaseLost
+        );
+        run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+            create_task_in(
+                &tx,
+                &NewTask {
+                    id: "job:activate:1",
+                    job: "job",
+                    pool: "atlas_admission_maintenance",
+                    operation: "atlas_admission_reclassify",
+                    priority: 20,
+                    deps: vec!["job:activate:0"],
+                    input_hash: "different",
+                    created_at: now,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert!(yield_once(&repo, claimed.clone(), "next", now)
+            .await
+            .is_err());
+        let mut check=repo.db().query("RETURN type::record('task','job:activate:0').state; RETURN type::record('task','job:activate:1').input_hash;").await.unwrap().check().unwrap();
+        assert_eq!(
+            check.take::<Option<String>>(0).unwrap().as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            check.take::<Option<String>>(1).unwrap().as_deref(),
+            Some("different")
+        );
+        repo.db()
+            .query("DELETE type::record('task','job:activate:1') RETURN NONE")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            yield_once(&repo, claimed.clone(), "next", now)
+                .await
+                .unwrap(),
+            Publish::Committed
+        );
+        assert_eq!(
+            yield_once(&repo, claimed.clone(), "next", now)
+                .await
+                .unwrap(),
+            Publish::Committed,
+            "uncertain reply replays byte-equivalent continuation"
+        );
+        assert!(yield_once(&repo, claimed.clone(), "changed", now)
+            .await
+            .is_err());
+        let mut replay=repo.db().query("RETURN count(SELECT id FROM task WHERE job=type::record('job','job')); RETURN count(SELECT id FROM attempt WHERE task=type::record('task','job:activate:0')); RETURN type::record('task','job:activate:1').input_hash;").await.unwrap().check().unwrap();
+        assert_eq!(replay.take::<Option<i64>>(0).unwrap(), Some(2));
+        assert_eq!(replay.take::<Option<i64>>(1).unwrap(), Some(1));
+        assert_eq!(
+            replay.take::<Option<String>>(2).unwrap().as_deref(),
+            Some("next")
+        );
+    }
+    #[tokio::test]
+    async fn owned_yield_refuses_an_expired_lease_without_creating_a_continuation() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::storage::repo::Repository::connect(
+            &crate::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "cooperative_expiry",
+        )
+        .await
+        .unwrap();
+        let now: DateTime<Utc> = "2026-11-05T00:00:00Z".parse().unwrap();
+        create_job(
+            repo.db(),
+            &NewJob {
+                id: "job",
+                kind: "maintenance",
+                operation: "atlas_admission_reclassify",
+                parent: None,
+                created_at: now,
+            },
+            &[NewTask {
+                id: "job:activate:0",
+                job: "job",
+                pool: "atlas_admission_maintenance",
+                operation: "atlas_admission_reclassify",
+                priority: 20,
+                deps: Vec::new(),
+                input_hash: "first",
+                created_at: now,
+            }],
+        )
+        .await
+        .unwrap();
+        let claimed = claim_next(
+            repo.db(),
+            "atlas_admission_maintenance",
+            "owner",
+            30,
+            now,
+            "expiry-claim",
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+        let expired = now + ChronoDuration::seconds(31);
+        let result = run_tx(repo.db(), RetryPolicy::default(), move |tx| {
+            let claimed = claimed.clone();
+            async move {
+                yield_owned_in(
+                    &tx,
+                    &claimed,
+                    &NewTask {
+                        id: "job:activate:1",
+                        job: "job",
+                        pool: "atlas_admission_maintenance",
+                        operation: "atlas_admission_reclassify",
+                        priority: 20,
+                        deps: vec!["job:activate:0"],
+                        input_hash: "next",
+                        created_at: expired,
+                    },
+                    expired,
+                    "page_budget",
+                    expired,
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap()
+        .value;
+        assert_eq!(result, Publish::LeaseLost);
+        let mut state=repo.db().query("RETURN type::record('task','job:activate:0').state; RETURN record::exists(type::record('task','job:activate:1')); RETURN count(SELECT id FROM attempt WHERE outcome='yielded');").await.unwrap().check().unwrap();
+        assert_eq!(
+            state.take::<Option<String>>(0).unwrap().as_deref(),
+            Some("running")
+        );
+        assert_eq!(state.take::<Option<bool>>(1).unwrap(), Some(false));
+        assert_eq!(state.take::<Option<i64>>(2).unwrap(), Some(0));
+    }
+    #[tokio::test]
+    async fn owned_claim_checkpoint_and_yield_count_actual_query_issues_without_unscoped_leakage() {
+        use crate::storage::classifier_admission::{owned_tx, AdmissionOwner};
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::storage::repo::Repository::connect(
+            &crate::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "cooperative_metrics",
+        )
+        .await
+        .unwrap();
+        let owner = AdmissionOwner::new(repo.clone());
+        let metrics = owner.metrics();
+        let measured = owned_tx(&owner, RetryPolicy::default(), |tx| async move {
+            let mut result = run(&tx, tx.query("RETURN true")).await?;
+            take::<Option<bool>>(&mut result, 0)
+        })
+        .await
+        .unwrap()
+        .value;
+        assert_eq!(measured, Some(true));
+        assert_eq!(
+            (
+                metrics.begins(),
+                metrics.commits(),
+                metrics.rollbacks(),
+                metrics.round_trips()
+            ),
+            (1, 1, 0, 3),
+            "one actual query +actual BEGIN/COMMIT, never a second wrapper count"
+        );
+        let unscoped = run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+            let mut result = run(&tx, tx.query("RETURN true")).await?;
+            take::<Option<bool>>(&mut result, 0)
+        })
+        .await
+        .unwrap()
+        .value;
+        assert_eq!(unscoped, Some(true));
+        assert_eq!(
+            metrics.round_trips(),
+            3,
+            "unscoped work cannot leak into a prior operation-local owner"
+        );
+        let now: DateTime<Utc> = "2026-11-05T00:00:00Z".parse().unwrap();
+        create_job(
+            repo.db(),
+            &NewJob {
+                id: "job",
+                kind: "maintenance",
+                operation: "atlas_admission_reclassify",
+                parent: None,
+                created_at: now,
+            },
+            &[NewTask {
+                id: "job:activate:0",
+                job: "job",
+                pool: "atlas_admission_maintenance",
+                operation: "atlas_admission_reclassify",
+                priority: 20,
+                deps: Vec::new(),
+                input_hash: "initial",
+                created_at: now,
+            }],
+        )
+        .await
+        .unwrap();
+        let claimed = owned_tx(&owner, RetryPolicy::default(), move |tx| async move {
+            claim_in(
+                &tx,
+                "atlas_admission_maintenance",
+                None,
+                "worker",
+                30,
+                now,
+                "owned-metrics-claim",
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+        let after_claim = metrics.round_trips();
+        assert!(
+            after_claim > metrics.begins() + metrics.commits(),
+            "actual claim query issues are attributed"
+        );
+        owned_tx(&owner, RetryPolicy::default(), move |tx| {
+            let claimed = claimed.clone();
+            async move {
+                run(
+                    &tx,
+                    tx.query("UPDATE type::record('job','job') SET progress_done=64 RETURN NONE"),
+                )
+                .await?;
+                yield_owned_in(
+                    &tx,
+                    &claimed,
+                    &NewTask {
+                        id: "job:activate:1",
+                        job: "job",
+                        pool: "atlas_admission_maintenance",
+                        operation: "atlas_admission_reclassify",
+                        priority: 20,
+                        deps: vec!["job:activate:0"],
+                        input_hash: "checkpoint-hash",
+                        created_at: now,
+                    },
+                    now,
+                    "page_budget",
+                    now,
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            metrics.round_trips() > after_claim + 2,
+            "actual checkpoint/yield queries count in addition to transaction boundaries"
+        );
+        assert_eq!(
+            (metrics.begins(), metrics.commits(), metrics.rollbacks()),
+            (3, 3, 0)
+        );
+        let mut checkpoint=repo.db().query("RETURN type::record('job','job').progress_done; RETURN type::record('task','job:activate:1').state;").await.unwrap().check().unwrap();
+        assert_eq!(checkpoint.take::<Option<i64>>(0).unwrap(), Some(64));
+        assert_eq!(
+            checkpoint.take::<Option<String>>(1).unwrap().as_deref(),
+            Some("queued")
+        );
+        owner.shutdown().await.unwrap();
     }
 }

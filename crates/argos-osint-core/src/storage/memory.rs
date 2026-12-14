@@ -243,6 +243,26 @@ pub struct TypedMemory {
 /// write). Use inside a [`MemoryWrite`] so index work joins the same
 /// publication.
 pub async fn put_typed_in(tx: &Tx, m: &TypedMemory) -> Result<(), TxError> {
+    if let Some(crate::memory_metadata::MemoryPayload::Inference(payload)) = &m.payload {
+        payload
+            .validate_attributes()
+            .map_err(|error| TxError::Abort(error.to_string()))?;
+    }
+    if let Some(crate::memory_metadata::MemoryPayload::Link(payload)) = &m.payload {
+        if let Some(receipt) = &payload.validation {
+            receipt
+                .validate_structure()
+                .map_err(|error| TxError::Abort(error.to_string()))?;
+            if receipt.source != payload.source
+                || receipt.target != payload.target
+                || receipt.kind.as_str() != payload.relation
+            {
+                return Err(TxError::Abort(
+                    "curated Link payload does not match its validation receipt".into(),
+                ));
+            }
+        }
+    }
     let payload_json = match &m.payload {
         Some(p) => serde_json::to_string(p)
             .map_err(|e| TxError::Abort(format!("memory {} payload: {e}", m.id)))?,
@@ -261,7 +281,17 @@ pub async fn put_typed_in(tx: &Tx, m: &TypedMemory) -> Result<(), TxError> {
         .bind(("lc", m.lifecycle.clone())),
     )
     .await?;
-    super::graph::project_memory_in(tx, &m.id, m.kind, m.payload.as_ref(), &m.lifecycle).await
+    super::graph::project_memory_in(tx, &m.id, m.kind, m.payload.as_ref(), &m.lifecycle).await?;
+    if m.kind == crate::memory_metadata::MemoryKind::Actor {
+        super::actor_search_outbox::enqueue_actors_in(
+            tx,
+            std::slice::from_ref(&m.id),
+            None,
+            chrono::Utc::now(),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(SurrealValue)]
@@ -297,6 +327,7 @@ pub async fn set_lifecycle_in(
     .await?;
     let rows: Vec<LifecycleRow> = take(&mut r, 0)?;
     let mut changed = Vec::with_capacity(rows.len());
+    let mut actor_changes = Vec::new();
     for row in rows {
         let _ = row.lifecycle;
         let kind = row
@@ -317,7 +348,13 @@ pub async fn set_lifecycle_in(
         )
         .await?;
         super::graph::project_memory_in(tx, &row.id, kind, payload.as_ref(), lifecycle).await?;
+        if kind == crate::memory_metadata::MemoryKind::Actor {
+            actor_changes.push(row.id.clone());
+        }
         changed.push(row.id);
+    }
+    for ids in actor_changes.chunks(500) {
+        super::actor_search_outbox::enqueue_actors_in(tx, ids, None, chrono::Utc::now()).await?;
     }
     Ok(changed)
 }

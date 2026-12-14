@@ -1,32 +1,39 @@
 "use client";
 import React, { useState } from "react";
-import {
-  View,
-  Text,
-  Pressable,
-  StyleSheet,
-  ActivityIndicator,
-} from "react-native";
+import { ROCK_TILE, rockTileImage } from "./rockTile";
+import { Skeleton, type SkeletonTint } from "./Skeleton";
+import { View, Text, Pressable, StyleSheet } from "react-native";
 
-// Dark HUD + glass tokens. Colors are the core TUI palette from
-// crates/argos-osint-bin/src/tui/theme.rs; glass/glow is the web treatment (see docs/wiki/code/react-ui.md).
+// Glass Canvas tokens. Semantic colors and layout remain independent.
 export const colors = {
-  bg: "#141414",
-  panel: "#1e1e1e",
-  raised: "#303030",
-  border: "#535353",
-  text: "#e8e8e8",
-  dim: "#b5b5b5",
-  muted: "#919191",
-  accent: "#87bfff",
+  bg: "#060709",
+  panel: "#0B0F14",
+  raised: "#121820",
+  elevated: "#19212B",
+  inset: "#060709",
+  border: "#647587",
+  borderSubtle: "#2B343F",
+  text: "#D5DCE5",
+  dim: "#A8B6C5",
+  muted: "#8192A4",
+  accent: "#24DCE3",
+  accentPressed: "#1BB8C2",
+  accentHover: "#68E7EB",
+  onAccent: "#060709",
+  selectionSurface: "#10272D",
+  molten: "#E5B869",
+  moltenSurface: "#241D12",
   accent2: "#c678dd",
-  success: "#98c379",
-  warning: "#e5c07b",
-  danger: "#f08a8a",
-  glass: "rgba(30, 30, 30, 0.55)",
-  glassStrong: "rgba(48, 48, 48, 0.72)",
-  glassBorder: "rgba(83, 83, 83, 0.6)",
-  accentSoft: "rgba(135, 191, 255, 0.14)",
+  success: "#23dfa0",
+  warning: "#f1c84b",
+  danger: "#f280a0",
+  // Opaque fills also supply the reduced-transparency and native baselines.
+  glass: "#0B0F14",
+  glassStrong: "#121820",
+  glassBorder: "#647587",
+  cardEdge: "rgba(213, 220, 229, 0.02)",
+  satinControlEdge: "rgba(213, 220, 229, 0.03)",
+  accentSoft: "rgba(36, 220, 227, 0.1)",
 };
 export const fonts = {
   mono: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
@@ -34,16 +41,93 @@ export const fonts = {
 };
 // Web-only style props (RN Web supports them); typed loosely for RN.
 type WebStyle = Record<string, unknown>;
+// RN Web forwards dataSet to data-* attributes. The document stylesheet owns
+// media queries and backdrop filters, so server rendering needs no preferences listener.
+export const glassProps = {
+  panel: { dataSet: { glass: "panel" } },
+  frame: { dataSet: { glass: "frame" } },
+  card: { dataSet: { glass: "card" } },
+  chrome: { dataSet: { glass: "chrome" } },
+  control: { dataSet: { glass: "control" } },
+  overlay: { dataSet: { glass: "overlay" } },
+};
+
 export const glass: WebStyle = {
-  backgroundColor: colors.glass,
+  backgroundColor: colors.panel,
   borderWidth: 1,
-  borderColor: colors.glassBorder,
-  backdropFilter: "blur(12px)",
-  WebkitBackdropFilter: "blur(12px)",
+  borderColor: colors.border,
+};
+export const matteDarkControl: WebStyle = {
+  backgroundColor: colors.raised,
+  borderWidth: 1,
+  borderColor: colors.border,
+};
+export const mutedGoldPrimary: WebStyle = {
+  backgroundColor: colors.accent,
+  borderColor: colors.accent,
 };
 export const glow = (color: string): WebStyle => ({
-  boxShadow: `0 0 12px ${color}55, inset 0 0 0 1px ${color}33`,
+  boxShadow: `inset 0 0 0 1px ${color}`,
 });
+/**
+ * Actions that submit, confirm, create or delete (Connect submits) carry the coarse matte rock
+ * texture; every other control stays smooth. Fills and ink follow docs/design/matte-canvas/theme.md.
+ */
+export type ActionIntent = "submit" | "confirm" | "delete";
+export const actionIntents: Record<
+  ActionIntent,
+  { rest: string; hover: string; pressed: string; ink: string }
+> = {
+  submit: {
+    rest: "#10262C",
+    hover: "#12282E",
+    pressed: "#0E242A",
+    ink: "#24DCE3",
+  },
+  confirm: {
+    rest: "#10281F",
+    hover: "#122A21",
+    pressed: "#0E261D",
+    ink: "#23DFA0",
+  },
+  delete: {
+    rest: "#2B1823",
+    hover: "#2D1A25",
+    pressed: "#291621",
+    ink: "#F280A0",
+  },
+};
+/** Texture opacity per state: rest, hover, pressed, disabled. */
+export const textureOpacity = {
+  rest: 0.12,
+  hover: 0.14,
+  pressed: 0.1,
+  disabled: 0.04,
+};
+/**
+ * The approved crescent rock as a web-only background, anchored to the layer's top-left corner at
+ * a fixed 256 px scale and repeated on both axes. It is drawn on an overlay layer whose own
+ * `opacity` is the state opacity above.
+ */
+export const rockTextureStyle: WebStyle = {
+  backgroundImage: rockTileImage,
+  backgroundSize: `${ROCK_TILE}px ${ROCK_TILE}px`,
+  backgroundPosition: "0 0",
+  backgroundRepeat: "repeat",
+};
+const crescentTexture = { dataSet: { glassTexture: "crescent" } };
+
+/** The texture layer fills the control without taking input or announcing itself. */
+export function RockTexture({ opacity }: { opacity: number }) {
+  return (
+    <View
+      {...crescentTexture}
+      aria-hidden
+      pointerEvents="none"
+      style={[StyleSheet.absoluteFill, rockTextureStyle as object, { opacity }]}
+    />
+  );
+}
 export type Tone = "accent" | "success" | "warning" | "danger" | "purple";
 export const toneColor: Record<Tone, string> = {
   accent: colors.accent,
@@ -68,7 +152,7 @@ export function StatusTag({
     </Text>
   );
 }
-/** Glass container with corner-accent HUD edge; `tone` tints the top rule. */
+/** Glass container retaining the existing tone-tinted top rule. */
 export function Frame({
   children,
   tone = "accent",
@@ -78,6 +162,7 @@ export function Frame({
 }) {
   return (
     <View
+      {...glassProps.frame}
       style={[
         s.frame,
         glass as object,
@@ -98,23 +183,24 @@ export function Copy({ children }: { children: React.ReactNode }) {
 export function LoadingState({
   label,
   compact = false,
+  tint,
 }: {
   label: string;
   compact?: boolean;
+  tint?: SkeletonTint;
 }) {
   return (
     <View
       accessibilityRole="progressbar"
       accessibilityLabel={label}
-      accessibilityState={{ busy: true }}
+      aria-busy
       style={[s.loading, compact && { paddingVertical: 0 }]}
     >
-      <ActivityIndicator
-        size="small"
-        color={colors.accent}
-        aria-hidden={true}
+      <Skeleton
+        width={compact ? 120 : 160}
+        height={compact ? 13 : 16}
+        tint={tint}
       />
-      <Text style={s.copy}>{label}</Text>
     </View>
   );
 }
@@ -142,6 +228,7 @@ export function Button({
   disabled = false,
   label,
   variant = "default",
+  intent,
 }: {
   children: React.ReactNode;
   onPress: () => void;
@@ -149,11 +236,14 @@ export function Button({
   disabled?: boolean;
   label?: string;
   variant?: "default" | "quiet" | "primary";
+  intent?: ActionIntent;
 }) {
   const [hovered, setHovered] = useState(false);
+  const tint = intent ? actionIntents[intent] : undefined;
   return (
     <Pressable
       accessibilityRole="button"
+      {...(!tint && variant !== "primary" && !active && glassProps.control)}
       accessibilityLabel={label}
       accessibilityState={{ disabled }}
       aria-pressed={active}
@@ -163,27 +253,64 @@ export function Button({
       onHoverOut={() => setHovered(false)}
       style={({ pressed }) => [
         s.button,
+        tint && s.action,
+        tint && {
+          backgroundColor: disabled
+            ? colors.raised
+            : pressed
+              ? tint.pressed
+              : hovered
+                ? tint.hover
+                : tint.rest,
+        },
         variant === "quiet" && s.quiet,
         variant === "primary" && s.primary,
-        !disabled && hovered && !pressed && variant === "primary" && s.primaryHover,
-        !disabled && hovered && !pressed && variant !== "primary" && s.hovered,
+        !disabled &&
+          hovered &&
+          !pressed &&
+          variant === "primary" &&
+          s.primaryHover,
+        !tint &&
+          !disabled &&
+          hovered &&
+          !pressed &&
+          variant !== "primary" &&
+          s.hovered,
         !disabled && pressed && variant === "primary" && s.primaryPressed,
-        !disabled && pressed && variant !== "primary" && s.pressed,
-        active && s.active,
-        disabled && s.disabled,
+        !tint && !disabled && pressed && variant !== "primary" && s.pressed,
+        !tint && active && s.active,
+        !tint && disabled && s.disabled,
       ]}
     >
-      <Text
-        style={[
-          s.buttonText,
-          variant === "quiet" && s.quietText,
-          variant === "primary" && s.primaryText,
-          active && s.activeText,
-          disabled && s.disabledText,
-        ]}
-      >
-        {children}
-      </Text>
+      {({ pressed }) => (
+        <>
+          {tint ? (
+            <RockTexture
+              opacity={
+                disabled
+                  ? textureOpacity.disabled
+                  : pressed
+                    ? textureOpacity.pressed
+                    : hovered
+                      ? textureOpacity.hover
+                      : textureOpacity.rest
+              }
+            />
+          ) : null}
+          <Text
+            style={[
+              s.buttonText,
+              variant === "quiet" && s.quietText,
+              variant === "primary" && s.primaryText,
+              tint && { color: disabled ? colors.muted : tint.ink },
+              !tint && active && s.activeText,
+              !tint && disabled && s.disabledText,
+            ]}
+          >
+            {children}
+          </Text>
+        </>
+      )}
     </Pressable>
   );
 }
@@ -195,7 +322,7 @@ export function Panel({
   title?: string;
 }) {
   return (
-    <View style={s.panel}>
+    <View {...glassProps.panel} style={s.panel}>
       {title ? (
         <Text accessibilityRole="header" style={s.panelTitle}>
           {title}
@@ -215,10 +342,6 @@ export function Notice({ children }: { children: React.ReactNode }) {
 export { ErrorBoundary } from "./ErrorBoundary";
 const s = StyleSheet.create({
   loading: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 10,
     paddingVertical: 20,
     minWidth: 0,
   },
@@ -251,8 +374,17 @@ const s = StyleSheet.create({
     paddingHorizontal: 12,
     borderWidth: 1,
     borderRadius: 2,
-    backgroundColor: colors.glass,
+    backgroundColor: colors.raised,
     borderColor: colors.border,
+  },
+  action: {
+    minHeight: 44,
+    paddingHorizontal: 16,
+    borderRadius: 10,
+    borderColor: colors.border,
+    boxShadow:
+      "inset 0 1px 0 var(--fleetworks-specular-rim, rgba(213, 220, 229, 0.2))",
+    overflow: "hidden",
   },
   buttonText: {
     textTransform: "uppercase",
@@ -267,39 +399,42 @@ const s = StyleSheet.create({
   quietText: { color: colors.dim },
   primary: {
     borderColor: colors.accent,
-    backgroundColor: colors.accentSoft,
+    backgroundColor: colors.accent,
   },
-  primaryText: { color: colors.accent },
+  primaryText: { color: colors.onAccent },
   hovered: {
     backgroundColor: colors.accentSoft,
     borderColor: colors.accent,
   },
   primaryHover: {
-    backgroundColor: colors.accentSoft,
-    borderColor: colors.accent,
-    ...(glow(colors.accent) as object),
+    backgroundColor: colors.accentHover,
+    borderColor: colors.accentHover,
   },
   pressed: {
     borderColor: colors.accent,
     backgroundColor: colors.glassStrong,
   },
   primaryPressed: {
-    borderColor: colors.accent,
-    backgroundColor: colors.glassStrong,
-    color: colors.accent,
+    borderColor: colors.accentPressed,
+    backgroundColor: colors.accentPressed,
   },
   active: {
     borderColor: colors.accent,
     backgroundColor: colors.accent,
-    ...(glow(colors.accent) as object),
   },
-  activeText: { color: colors.bg, fontWeight: "700" },
+  activeText: { color: colors.onAccent, fontWeight: "700" },
   disabled: {
     backgroundColor: "transparent",
     borderColor: colors.glassBorder,
   },
   disabledText: { color: colors.muted },
-  panel: { ...(glass as object), padding: 20, gap: 16, minWidth: 0 },
+  panel: {
+    ...glass,
+    borderRadius: 20,
+    padding: 24,
+    gap: 16,
+    minWidth: 0,
+  },
   frame: { padding: 16, gap: 12, minWidth: 0 },
   tag: {
     fontFamily: fonts.mono,
@@ -326,7 +461,7 @@ const s = StyleSheet.create({
     paddingHorizontal: 16,
     borderLeftWidth: 2,
     borderColor: colors.danger,
-    backgroundColor: "rgba(240, 138, 138, 0.1)",
+    backgroundColor: "rgba(242, 128, 160, 0.1)",
     minWidth: 0,
   },
   noticeText: {
@@ -337,4 +472,5 @@ const s = StyleSheet.create({
   },
 });
 
+export { FleetworksMark } from "./FleetworksMark";
 export { Skeleton } from "./Skeleton";

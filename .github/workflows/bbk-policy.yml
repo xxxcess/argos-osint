@@ -1,0 +1,76 @@
+name: BBK observation simulation
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bbk-policy.yml'
+      - 'Cargo.lock'
+      - 'crates/argos-osint-core/src/bbk/**'
+      - 'crates/argos-osint-core/src/graph_policy.rs'
+      - 'crates/fleetworks-contracts/src/bbk.rs'
+      - 'tools/bbk-trainer/**'
+  workflow_dispatch:
+    inputs:
+      games:
+        description: Number of deterministic simulation games
+        type: number
+        default: 24
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bbk-simulation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GAMES: ${{ inputs.games || 24 }}
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Verify source and install the pinned compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-observations
+          workspaces: . -> target/agents
+      - name: Test the standalone simulator and encoder
+        run: |
+          python3 scripts/agent_cargo.py test --locked -p bbk-trainer
+      - name: Simulate games and profile the encoder
+        run: |
+          set -euo pipefail
+          [[ "$GAMES" =~ ^[1-9][0-9]{0,3}$ ]]
+          (( GAMES <= 3600 ))
+          output="$RUNNER_TEMP/bbk-observations"
+          mkdir -p "$output"
+          python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+          simulator=target/agents/release/bbk-trainer
+          "$simulator" simulate --games "$GAMES" --seed 0 > "$output/simulation.json"
+          "$simulator" profile-encoder > "$output/encoder-profile.json"
+      - name: Compare the planner and GNN on paired held-out matches
+        run: |
+          set -euo pipefail
+          target/agents/release/bbk-trainer benchmark-policy \
+            --training-games 96 --pairs 48 --seed 42 \
+            > "$RUNNER_TEMP/bbk-observations/planner-vs-gnn.json"
+      - name: Upload simulation and profiling evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: BBK-observations-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bbk-observations/
+          if-no-files-found: error
+          retention-days: 14

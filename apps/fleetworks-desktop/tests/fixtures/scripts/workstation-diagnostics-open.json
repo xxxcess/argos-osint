@@ -1,0 +1,6 @@
+{
+  "events": [
+    { "t": 0.2, "type": "click", "key": "open-workstation-settings" },
+    { "t": 0.55, "type": "scroll", "key": "settings-scroll", "dy": -240, "dur": 0.18 }
+  ]
+}

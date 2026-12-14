@@ -1,0 +1,7 @@
+{
+  "events": [
+    { "t": 0.05, "focus": true },
+    { "t": 0.1, "type": "scroll", "key": "jobs-body", "dy": -640, "dur": 0.18 },
+    { "t": 0.5, "type": "click", "key": "activity-job-synthetic-tools-job" }
+  ]
+}

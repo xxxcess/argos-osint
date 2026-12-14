@@ -1,0 +1,9 @@
+id,name,address,tax_id,contact_domain
+S01,North Pier Supply,18 Bay St,T-101,pier.example
+S02,North Pier Supplies,18 Bay St,T-208,pier.example
+S03,Atlas Mill,7 Oak St,T-301,atlas.example
+S04,Atlas Mill LLC,7 Oak Street,T-301,atlas.example
+S05,Jetty Goods,18 Bay St,T-811,jetty.example
+S06,Cedar Co,2 Hill Rd,T-605,cedar.example
+S07,Riverbend,10 Hill Rd,T-803,river.example
+S08,South Pier,1 Market Pl,T-104,south.example

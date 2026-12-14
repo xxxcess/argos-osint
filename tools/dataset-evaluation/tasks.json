@@ -1,0 +1,70 @@
+{
+  "penguins.missing": {
+    "datasets": ["penguins"],
+    "question": "How many observations lack body_mass_g? Treat NA as missing."
+  },
+  "penguins.group": {
+    "datasets": ["penguins"],
+    "question": "Which island has the most Gentoo observations? Return its exact name."
+  },
+  "weather.maximum": {
+    "datasets": ["weather"],
+    "question": "On which date was precipitation highest? Return YYYY-MM-DD."
+  },
+  "weather.freeze": {
+    "datasets": ["weather"],
+    "question": "How many days in 2013 had temp_min below 0 degrees Celsius?"
+  },
+  "airports.subset": {
+    "datasets": ["airports"],
+    "question": "How many facilities in MW have type small_airport?"
+  },
+  "airports.quality": {
+    "datasets": ["airports"],
+    "question": "Which country has the largest count of empty elevation_ft values? Include closed facilities and return iso_country."
+  },
+  "carbon.threshold": {
+    "datasets": ["carbon"],
+    "question": "In which month did Average first exceed 400 ppm? Return YYYY-MM."
+  },
+  "carbon.change": {
+    "datasets": ["carbon"],
+    "question": "What is Average in 2025-12 minus Average in 1979-01? Return ppm to two decimal places."
+  },
+  "wti.negative": {
+    "datasets": ["wti"],
+    "question": "How many reported spot prices are negative?"
+  },
+  "wti.minimum": {
+    "datasets": ["wti"],
+    "question": "On which date was Price lowest? Return YYYY-MM-DD."
+  },
+  "population.sum": {
+    "datasets": ["population"],
+    "question": "What was the combined population of MWI and ZMB in 2024?"
+  },
+  "population.maximum": {
+    "datasets": ["population"],
+    "question": "Which Country Code has the highest population in this sample in 2000?"
+  },
+  "gdp.maximum": {
+    "datasets": ["gdp"],
+    "question": "In which year was nominal GDP highest for MWI? Return an integer."
+  },
+  "gdp.threshold": {
+    "datasets": ["gdp"],
+    "question": "How many economies in this sample reported 2024 GDP of at least one trillion current US dollars?"
+  },
+  "events.missing": {
+    "datasets": ["events"],
+    "question": "How many events have an empty felt field? Exclude explicit zeros from this count."
+  },
+  "events.filter": {
+    "datasets": ["events"],
+    "question": "How many events have depth_km greater than 100 and mag at least 4?"
+  },
+  "economies.join": {
+    "datasets": ["population", "gdp"],
+    "question": "Join by Country Code and Year. What was 2024 GDP per person for MWI to the nearest whole US dollar?"
+  }
+}

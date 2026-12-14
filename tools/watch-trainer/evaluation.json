@@ -1,0 +1,953 @@
+{
+  "development": {
+    "by_scenario": {
+      "app_restart": {
+        "abstentions": 70,
+        "correct_actions": 0,
+        "exact": 70,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 71,
+        "unnecessary_actions": 1,
+        "wrong_tool": 0
+      },
+      "changed_app": {
+        "abstentions": 0,
+        "correct_actions": 51,
+        "exact": 51,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 51,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "cold_start": {
+        "abstentions": 67,
+        "correct_actions": 0,
+        "exact": 67,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 67,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "competing_retry": {
+        "abstentions": 0,
+        "correct_actions": 67,
+        "exact": 67,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 67,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "counter_gap": {
+        "abstentions": 57,
+        "correct_actions": 0,
+        "exact": 57,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 57,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "delayed_record": {
+        "abstentions": 0,
+        "correct_actions": 65,
+        "exact": 65,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 65,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "digest_missing": {
+        "abstentions": 57,
+        "correct_actions": 0,
+        "exact": 57,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 57,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "expired_link": {
+        "abstentions": 0,
+        "correct_actions": 57,
+        "exact": 57,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 57,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "file_after_request": {
+        "abstentions": 0,
+        "correct_actions": 59,
+        "exact": 59,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 59,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "host_in_file": {
+        "abstentions": 0,
+        "correct_actions": 58,
+        "exact": 58,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 58,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "import_storm": {
+        "abstentions": 21,
+        "correct_actions": 34,
+        "exact": 34,
+        "ineligible": 0,
+        "missed_actions": 21,
+        "total": 55,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "interface_switch": {
+        "abstentions": 70,
+        "correct_actions": 0,
+        "exact": 70,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 70,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "known_service": {
+        "abstentions": 72,
+        "correct_actions": 0,
+        "exact": 72,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 72,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "new_destination": {
+        "abstentions": 0,
+        "correct_actions": 72,
+        "exact": 72,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 72,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "new_host": {
+        "abstentions": 0,
+        "correct_actions": 60,
+        "exact": 60,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 60,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "new_port": {
+        "abstentions": 30,
+        "correct_actions": 0,
+        "exact": 30,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 54,
+        "unnecessary_actions": 24,
+        "wrong_tool": 0
+      },
+      "partial": {
+        "abstentions": 73,
+        "correct_actions": 0,
+        "exact": 73,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 73,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "path_updated": {
+        "abstentions": 0,
+        "correct_actions": 68,
+        "exact": 68,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 68,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "rate_jump": {
+        "abstentions": 4,
+        "correct_actions": 70,
+        "exact": 70,
+        "ineligible": 0,
+        "missed_actions": 4,
+        "total": 74,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "removal": {
+        "abstentions": 59,
+        "correct_actions": 0,
+        "exact": 59,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 59,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "request_after_file": {
+        "abstentions": 0,
+        "correct_actions": 60,
+        "exact": 60,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 60,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "request_gap": {
+        "abstentions": 0,
+        "correct_actions": 62,
+        "exact": 62,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 62,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "retry": {
+        "abstentions": 0,
+        "correct_actions": 68,
+        "exact": 68,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 69,
+        "unnecessary_actions": 0,
+        "wrong_tool": 1
+      },
+      "routine_file": {
+        "abstentions": 56,
+        "correct_actions": 0,
+        "exact": 56,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 56,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "same_content": {
+        "abstentions": 0,
+        "correct_actions": 79,
+        "exact": 79,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 79,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "split_transfer": {
+        "abstentions": 58,
+        "correct_actions": 0,
+        "exact": 58,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 77,
+        "unnecessary_actions": 19,
+        "wrong_tool": 0
+      },
+      "stale_replaced_file": {
+        "abstentions": 0,
+        "correct_actions": 60,
+        "exact": 60,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 60,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "typical_transfer": {
+        "abstentions": 60,
+        "correct_actions": 0,
+        "exact": 60,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 60,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "unknown_owner": {
+        "abstentions": 0,
+        "correct_actions": 66,
+        "exact": 66,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 66,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "unrelated_host": {
+        "abstentions": 0,
+        "correct_actions": 65,
+        "exact": 65,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 65,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      }
+    },
+    "nontrivial": {
+      "first_eligible": {
+        "abstentions": 0,
+        "correct_actions": 524,
+        "exact": 524,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 1731,
+        "unnecessary_actions": 584,
+        "wrong_tool": 623
+      },
+      "focus_only": {
+        "abstentions": 725,
+        "correct_actions": 636,
+        "exact": 1164,
+        "ineligible": 0,
+        "missed_actions": 197,
+        "total": 1731,
+        "unnecessary_actions": 56,
+        "wrong_tool": 314
+      },
+      "wait": {
+        "abstentions": 1731,
+        "correct_actions": 0,
+        "exact": 584,
+        "ineligible": 0,
+        "missed_actions": 1147,
+        "total": 1731,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "watch": {
+        "abstentions": 565,
+        "correct_actions": 1121,
+        "exact": 1661,
+        "ineligible": 0,
+        "missed_actions": 25,
+        "total": 1731,
+        "unnecessary_actions": 44,
+        "wrong_tool": 1
+      }
+    },
+    "results": {
+      "first_eligible": {
+        "abstentions": 189,
+        "correct_actions": 524,
+        "exact": 713,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 1920,
+        "unnecessary_actions": 584,
+        "wrong_tool": 623
+      },
+      "focus_only": {
+        "abstentions": 914,
+        "correct_actions": 636,
+        "exact": 1353,
+        "ineligible": 0,
+        "missed_actions": 197,
+        "total": 1920,
+        "unnecessary_actions": 56,
+        "wrong_tool": 314
+      },
+      "wait": {
+        "abstentions": 1920,
+        "correct_actions": 0,
+        "exact": 773,
+        "ineligible": 0,
+        "missed_actions": 1147,
+        "total": 1920,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "watch": {
+        "abstentions": 754,
+        "correct_actions": 1121,
+        "exact": 1850,
+        "ineligible": 0,
+        "missed_actions": 25,
+        "total": 1920,
+        "unnecessary_actions": 44,
+        "wrong_tool": 1
+      }
+    },
+    "stress": {
+      "first_eligible": {
+        "abstentions": 0,
+        "correct_actions": 55,
+        "exact": 55,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 384,
+        "unnecessary_actions": 202,
+        "wrong_tool": 127
+      },
+      "focus_only": {
+        "abstentions": 202,
+        "correct_actions": 55,
+        "exact": 257,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 384,
+        "unnecessary_actions": 0,
+        "wrong_tool": 127
+      },
+      "wait": {
+        "abstentions": 384,
+        "correct_actions": 0,
+        "exact": 202,
+        "ineligible": 0,
+        "missed_actions": 182,
+        "total": 384,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "watch": {
+        "abstentions": 179,
+        "correct_actions": 161,
+        "exact": 319,
+        "ineligible": 0,
+        "missed_actions": 21,
+        "total": 384,
+        "unnecessary_actions": 44,
+        "wrong_tool": 0
+      }
+    }
+  },
+  "focus_only_threshold": 0.5,
+  "holdout": {
+    "by_scenario": {
+      "archive_rename": {
+        "abstentions": 2,
+        "correct_actions": 95,
+        "exact": 95,
+        "ineligible": 0,
+        "missed_actions": 2,
+        "total": 97,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "brief_gap": {
+        "abstentions": 108,
+        "correct_actions": 0,
+        "exact": 108,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 108,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "burst_retry": {
+        "abstentions": 0,
+        "correct_actions": 0,
+        "exact": 0,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 89,
+        "unnecessary_actions": 0,
+        "wrong_tool": 89
+      },
+      "changed_app": {
+        "abstentions": 0,
+        "correct_actions": 34,
+        "exact": 34,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 34,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "cold_start": {
+        "abstentions": 28,
+        "correct_actions": 0,
+        "exact": 28,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 28,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "counter_gap": {
+        "abstentions": 29,
+        "correct_actions": 0,
+        "exact": 29,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 29,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "delayed_record": {
+        "abstentions": 0,
+        "correct_actions": 35,
+        "exact": 35,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 35,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "digest_missing": {
+        "abstentions": 33,
+        "correct_actions": 0,
+        "exact": 33,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 33,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "expired_link": {
+        "abstentions": 0,
+        "correct_actions": 34,
+        "exact": 34,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 34,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "file_after_request": {
+        "abstentions": 0,
+        "correct_actions": 42,
+        "exact": 42,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 42,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "host_in_file": {
+        "abstentions": 0,
+        "correct_actions": 29,
+        "exact": 29,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 29,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "interface_switch": {
+        "abstentions": 29,
+        "correct_actions": 0,
+        "exact": 29,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 29,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "ipv6_reappearance": {
+        "abstentions": 118,
+        "correct_actions": 0,
+        "exact": 118,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 124,
+        "unnecessary_actions": 6,
+        "wrong_tool": 0
+      },
+      "known_service": {
+        "abstentions": 24,
+        "correct_actions": 0,
+        "exact": 24,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 24,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "multi_job_link": {
+        "abstentions": 0,
+        "correct_actions": 0,
+        "exact": 0,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 98,
+        "unnecessary_actions": 0,
+        "wrong_tool": 98
+      },
+      "new_destination": {
+        "abstentions": 0,
+        "correct_actions": 29,
+        "exact": 29,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 29,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "new_host": {
+        "abstentions": 0,
+        "correct_actions": 31,
+        "exact": 31,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 31,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "partial": {
+        "abstentions": 31,
+        "correct_actions": 0,
+        "exact": 31,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 31,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "path_updated": {
+        "abstentions": 1,
+        "correct_actions": 29,
+        "exact": 29,
+        "ineligible": 0,
+        "missed_actions": 1,
+        "total": 30,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "rate_jump": {
+        "abstentions": 2,
+        "correct_actions": 30,
+        "exact": 30,
+        "ineligible": 0,
+        "missed_actions": 2,
+        "total": 32,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "removal": {
+        "abstentions": 42,
+        "correct_actions": 0,
+        "exact": 42,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 42,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "request_after_file": {
+        "abstentions": 0,
+        "correct_actions": 32,
+        "exact": 32,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 32,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "request_gap": {
+        "abstentions": 1,
+        "correct_actions": 36,
+        "exact": 36,
+        "ineligible": 0,
+        "missed_actions": 1,
+        "total": 37,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "retry": {
+        "abstentions": 1,
+        "correct_actions": 43,
+        "exact": 43,
+        "ineligible": 0,
+        "missed_actions": 1,
+        "total": 45,
+        "unnecessary_actions": 0,
+        "wrong_tool": 1
+      },
+      "rotated_input": {
+        "abstentions": 100,
+        "correct_actions": 0,
+        "exact": 100,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 100,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "routine_file": {
+        "abstentions": 22,
+        "correct_actions": 0,
+        "exact": 22,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 22,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "same_content": {
+        "abstentions": 0,
+        "correct_actions": 35,
+        "exact": 35,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 35,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "shared_workload": {
+        "abstentions": 16,
+        "correct_actions": 66,
+        "exact": 66,
+        "ineligible": 0,
+        "missed_actions": 16,
+        "total": 82,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "typical_transfer": {
+        "abstentions": 39,
+        "correct_actions": 0,
+        "exact": 39,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 39,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "unknown_owner": {
+        "abstentions": 0,
+        "correct_actions": 34,
+        "exact": 34,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 34,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "unrelated_host": {
+        "abstentions": 0,
+        "correct_actions": 44,
+        "exact": 44,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 44,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "vpn_handoff": {
+        "abstentions": 102,
+        "correct_actions": 0,
+        "exact": 102,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 102,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      }
+    },
+    "nontrivial": {
+      "first_eligible": {
+        "abstentions": 0,
+        "correct_actions": 515,
+        "exact": 515,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 1494,
+        "unnecessary_actions": 605,
+        "wrong_tool": 374
+      },
+      "focus_only": {
+        "abstentions": 660,
+        "correct_actions": 419,
+        "exact": 902,
+        "ineligible": 0,
+        "missed_actions": 177,
+        "total": 1494,
+        "unnecessary_actions": 122,
+        "wrong_tool": 293
+      },
+      "wait": {
+        "abstentions": 1494,
+        "correct_actions": 0,
+        "exact": 605,
+        "ineligible": 0,
+        "missed_actions": 889,
+        "total": 1494,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "watch": {
+        "abstentions": 622,
+        "correct_actions": 678,
+        "exact": 1277,
+        "ineligible": 0,
+        "missed_actions": 23,
+        "total": 1494,
+        "unnecessary_actions": 6,
+        "wrong_tool": 188
+      }
+    },
+    "results": {
+      "first_eligible": {
+        "abstentions": 106,
+        "correct_actions": 515,
+        "exact": 621,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 1600,
+        "unnecessary_actions": 605,
+        "wrong_tool": 374
+      },
+      "focus_only": {
+        "abstentions": 766,
+        "correct_actions": 419,
+        "exact": 1008,
+        "ineligible": 0,
+        "missed_actions": 177,
+        "total": 1600,
+        "unnecessary_actions": 122,
+        "wrong_tool": 293
+      },
+      "wait": {
+        "abstentions": 1600,
+        "correct_actions": 0,
+        "exact": 711,
+        "ineligible": 0,
+        "missed_actions": 889,
+        "total": 1600,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "watch": {
+        "abstentions": 728,
+        "correct_actions": 678,
+        "exact": 1383,
+        "ineligible": 0,
+        "missed_actions": 23,
+        "total": 1600,
+        "unnecessary_actions": 6,
+        "wrong_tool": 188
+      }
+    },
+    "stress": {
+      "first_eligible": {
+        "abstentions": 0,
+        "correct_actions": 268,
+        "exact": 268,
+        "ineligible": 0,
+        "missed_actions": 0,
+        "total": 800,
+        "unnecessary_actions": 434,
+        "wrong_tool": 98
+      },
+      "focus_only": {
+        "abstentions": 416,
+        "correct_actions": 97,
+        "exact": 431,
+        "ineligible": 0,
+        "missed_actions": 82,
+        "total": 800,
+        "unnecessary_actions": 100,
+        "wrong_tool": 187
+      },
+      "wait": {
+        "abstentions": 800,
+        "correct_actions": 0,
+        "exact": 434,
+        "ineligible": 0,
+        "missed_actions": 366,
+        "total": 800,
+        "unnecessary_actions": 0,
+        "wrong_tool": 0
+      },
+      "watch": {
+        "abstentions": 446,
+        "correct_actions": 161,
+        "exact": 589,
+        "ineligible": 0,
+        "missed_actions": 18,
+        "total": 800,
+        "unnecessary_actions": 6,
+        "wrong_tool": 187
+      }
+    }
+  },
+  "model_sha256": "ec42f91af66e82940ade563b378bc36be6580dae858c1c338dee4925f1176fbd",
+  "parameters": 1255,
+  "seed": 913577,
+  "splits": {
+    "calibration": {
+      "episodes": 1600,
+      "first_ms": 1762588986969,
+      "kinds": {
+        "file": 1824,
+        "gap": 120,
+        "interface": 6459,
+        "lookup": 16,
+        "removed": 1117,
+        "request": 2001,
+        "socket": 2142
+      },
+      "last_ms": 1763196602009,
+      "observations": 13679,
+      "sha256": "ef5f1a66edb46c77966246fdddf6cd8faf5fb468fb6a2747e12d3a78ffa9062a"
+    },
+    "development": {
+      "episodes": 1920,
+      "first_ms": 1765181121304,
+      "kinds": {
+        "file": 4368,
+        "gap": 156,
+        "interface": 4184,
+        "lookup": 36,
+        "removed": 2142,
+        "request": 2826,
+        "socket": 3022
+      },
+      "last_ms": 1765788551644,
+      "observations": 16734,
+      "sha256": "7cba316c9818f97dc567e99ff4fd109ec984d953cc47f83646b42bed9eb9f20a"
+    },
+    "holdout": {
+      "episodes": 1600,
+      "first_ms": 1767772325140,
+      "kinds": {
+        "file": 4059,
+        "gap": 193,
+        "interface": 5360,
+        "lookup": 12,
+        "removed": 2789,
+        "request": 3820,
+        "socket": 4832
+      },
+      "last_ms": 1768380670760,
+      "observations": 21065,
+      "sha256": "6345b8c188a4404e555eb4e1f30fff70360deacbc1783f24207fdb7cb07d7648"
+    },
+    "train": {
+      "episodes": 9600,
+      "first_ms": 1759996139458,
+      "kinds": {
+        "file": 10115,
+        "gap": 695,
+        "interface": 37372,
+        "lookup": 145,
+        "removed": 5931,
+        "request": 11583,
+        "socket": 12061
+      },
+      "last_ms": 1760604765760,
+      "observations": 77902,
+      "sha256": "9077121514b29509ef43e3ea52124b992d161de02930611e06b1daf269213679"
+    }
+  },
+  "threshold": 0.5
+}

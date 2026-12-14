@@ -1,64 +1,34 @@
-# Argos — OpenCode Quick Guide
+# Fleetworks OpenCode quick guide
 
-Follow root [AGENTS.md](../AGENTS.md); user instructions take precedence. Preserve unrelated changes.
+Follow root [AGENTS.md](../AGENTS.md) and the [canonical agent workflow](../docs/wiki/code/agent-workflow.md). User instructions take precedence. These role, model and edit boundaries apply to the selected OpenCode team profile. Other hosts use their own roles and tools.
 
-## Agent Operation Chain
+Use the shared [product identity and evidence rules](../docs/wiki/concepts/product-identity.md) for public names, capability availability, and source or verification claims.
 
-**coordinator / orchestrator → architect or rust-coder/react-coder**; the owner delegates implementation, docs and the verification gate.
+## Agent operation chain
 
-Choose the smallest team; existing authorization bypasses repeat intake:
+Choose the smallest team. A clear request or existing contract permits work. Ask only about material unknowns and reuse existing authorization. Use a direct specialist for a cohesive task, an architect for unresolved contracts, or an orchestrator for independent work.
 
-| Agent | Role | Key Constraints |
-|-------|------|-----------------|
-| **coordinator** | Decompose, provide context, select team, record constraints | No source edits; owns `.planning/` intake |
-| **orchestrator** | Split units, select tier, hand off to architects | Only `.planning/` writes; delegate implementation, docs, tests/builds, substantive review and forensic audit |
-| **architect** | Investigate scope, gaps, perf/security | No children or source edits; return decisions |
-| **rust-coder** / **react-coder** | Implement; return contract, docs and verification needs | No children; parent owns gate |
-| **tester** | Host-native embedded checks first (`--storage embedded`) | No full platform CI locally |
-| **auditor** | Binary veto (`INTEGRITY_VIOLATION` blocks completion) | Forensic integrity, no facade code |
-| **reviewer** | Standards review | `APPROVE` required |
-| **scribe** | Docs/wiki at parent checkpoints before verification | Keeps tags/contracts/diagrams current |
-| **utility** | Quick non-code edits (docs, config, instructions) | No source/tests/CI edits; no children |
+| Role | Ownership |
+| --- | --- |
+| Coordinator | User intake and specialist dispatch. Owns `.planning/` intake. No source edits. |
+| Orchestrator | Writes shared plans only. Owns disjoint units and acceptance. Delegates implementation, documentation, verification, review and audit. |
+| Architect | Direct investigation and consultation. No source edits or children. |
+| Rust and React coders | Implement owned code and fixtures. No children. Return review, docs and verification needs. |
+| Tester | Owns authorized checks and the integration build cache. |
+| Reviewer and auditor | Review and integrity. Audit has a binary veto. |
+| Scribe | Maintains affected docs, tags and diagram pairs before final verification. |
+| Utility | Quick non-code edits. No source, test or CI edits and no children. |
 
-Orchestrators own plans and delegate edits, tests and substantive reviews. Architects and coders work directly and never spawn children; coders return documentation, consultation and verification needs to the parent. Shell must not bypass role boundaries. The parent owns acceptance and schedules docs after behavior changes.
+The parent owns shared plans, assigns disjoint paths and appoints one build owner. Shell access follows the same edit boundaries. Pass acceptance, non-goals and verification with each handoff. Follow the [role catalog and continuation rules](../docs/wiki/code/opencode-v2.md) for child sessions, permissions and models. On provider exhaustion preserve completed work and escalate to the coordinator. Model substitution requires user direction.
 
-### Capacity and recovery
+**Final code gate** requires `reviewer: APPROVE`, `tester: PASS` and `auditor: CLEAN`. Review risks early, reuse unaffected evidence and freeze before final checks. Reopen only for demonstrated blockers to agreed acceptance. On wrap-up, stop new work and report gaps.
 
-Follow [provider limits and continuation](../docs/wiki/code/opencode-v2.md#task-wide-provider-concurrency-guidance). Disjoint ownership; reuse evidence; one tester owns builds/logs per integration tree. Models come from JSON config.
+## Quick reference
 
-**Gate:** `reviewer: APPROVE + tester: PASS + auditor: CLEAN`
+- **Visual authority:** use the [approved Glass Canvas guide](../docs/design/matte-canvas/README.md), current native control allowlist and shared React guidance (deep-space `#060709` backdrop, layered smoked/frosted glass across primary surfaces and overlays with static liquid-metal rim highlights, crescent-moon textures on committing/brand surfaces, opaque reduced-transparency fallbacks, no pager chrome or resting animation wake loops).
 
----
 
-## Tier Selection (`.opencode/opencode.json`)
-
-| Tier | Scope | Team |
-|------|-------|------|
-| **Tier 1** | ≤1 file, single crate/package, read-only or docs | Direct specialist (architect/reviewer/tester/scribe/rust-coder/react-coder); quick non-code edit → `utility` |
-| **Tier 2** | ≤3 files, single crate/package, well-defined | architect (if targets unclear) → rust-coder/react-coder → scribe (if docs) → gate |
-| **Tier 3** | >3 files, multi-crate, mixed Rust+React | orchestrator → parallel architect → worktree-isolated coders → scribe → gate |
-
----
-
-## Quick Reference
-
-- **Navigate:** [wiki](../docs/index.md) → concepts/code → source; use [tags](../docs/wiki/tags.md) and scoped search
-- **Disk/cache:** Follow [build cache hygiene](../docs/wiki/code/contributing.md#build-cache-hygiene) before builds, between large checks and at handoff. The build owner removes verified obsolete agent artifacts, preserves the selected reusable cache and reports free space; roles without execution ownership return cleanup needs to that owner.
-- **CI:** Inspect [contracts](../docs/wiki/code/ci.md) and affected `.github/workflows/`; stabilize host-native embedded build first; monitor Actions for other platforms
-- **Plan:** Pin one named task; use [planning format](../docs/wiki/code/planning-artifacts.md#working-format); update phase checkboxes with evidence and Next Step
-- **Test:** Load [Argos testing guidelines](skills/argos-testing/SKILL.md) for Rust/React test rules
-- **Rust:** Load `argos-rust-style` for `crates/`; follow async conventions (Tokio); ignore Chromium/Fuchsia bans
-- **React UI:** Load `argos-react-ui` + `argos-react-patterns`; follow [UI rules](../docs/wiki/code/react-ui.md) and [look & feel](../docs/wiki/code/react-ui.md#argos-look--feel-reference); keep React Compiler/Hooks lint enabled
-- **Maintain:** [Setup/refresh wiki](../docs/wiki/maintenance.md) updates routes, tags, contracts, diagrams in the same change; scratch in `.agent-scratch/`; commits require authorization and exact staging
-
----
-
-## Design contract
-
-Follow the root design contract and [React UI guide](../docs/wiki/code/react-ui.md): terminal desk/HUD tokens, explicit density, accessible focus/selection and `ForceCanvas` (`react-force-graph-3d`) with list twin. TUI retains simpler chrome. Inspect affected visual fixtures before approval.
-
-For UI/TUI visual verification/fix cycles, the owner tracks progress against the prior iteration. After at most three iterations without meaningful progress, stop and automatically defer the defect: record it with evidence as an open item, continue other implementation, and revisit only after implementation ends; the coordinator then asks the customer about each open deferred defect. Deferral never turns an unmet gate into a pass or waives accessibility, functionality or integrity.
-
-## Rust mutation execution restriction
-
-Until further notice, run Rust mutations and baselines only on GitHub Actions (`mutation.yml`), never locally. Report local mutation execution as intentionally skipped; ordinary targeted checks and required embedded gates still apply.
+- **Build and CI.** For Nightly GSD, route affected checks, tests, builds and captures using the [scope-based runner policy](../.agents/skills/gsd/SKILL.md#github-ci-first). Follow the selected [verification scope](../docs/wiki/code/contributing.md#choose-a-verification-scope), [contributor commands](../docs/wiki/code/contributing.md) and [cache hygiene](../docs/wiki/code/contributing.md#build-cache-hygiene). Use affected [Fleetworks scopes](../docs/wiki/code/ci.md#fleetworksyml--scoped-branch-checks) and the embedded gate when verification reaches affected compatibility paths. Local Rust uses the host and embedded storage. Dispatch `embedded.yml` for hosted platform compatibility and `mutation.yml` for hosted mutation evidence.
+- **Testing and design:** Load [repository testing guidelines](skills/argos-testing/SKILL.md). Rune app work uses [fleetworks-rune-verify](skills/fleetworks-rune-verify/SKILL.md) and [native verification](../docs/wiki/code/native-verification.md). The terminal executables and TUI workflow are retired; historical records are not current verification instructions. Preserve Rust conventions, React Compiler/Hooks, shared primitives and web `ForceCanvas` with its list twin. Inspect actual affected figures and fixtures; native views do not own backend lifecycle or topology.
+- **Plan and handoff:** Use the [named planning format](../docs/wiki/code/planning-artifacts.md#working-format). Record checks and Next Step. Scratch and worktrees belong in `.agent-scratch/`. Commit only with authorization and exact staging.
+- **Navigate and maintain:** Start at the [wiki](../docs/index.md) and [tags](../docs/wiki/tags.md). Use [wiki maintenance](../docs/wiki/maintenance.md) for affected routes, contracts and figure pairs.

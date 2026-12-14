@@ -1,18 +1,15 @@
 ---
 name: argos-react-ui
-description: Create, update or review Argos React Native Web UI, layout, styling and accessibility in apps/web-desktop, packages/ui and packages/intel. Excludes Rust terminal UI.
+description: Create, update or review Argos React Native Web UI, layout, styling and accessibility in apps/web-desktop, packages/ui and packages/intel. Excludes the Rust Rune app.
 ---
 
 # Argos React UI
 
-Read `docs/wiki/code/react-ui.md` for the design baseline and evidence workflow; follow `docs/wiki/code/intel-web.md` for product semantics. Paths are relative to the repository root.
+Use the [React UI guide](../../../docs/wiki/code/react-ui.md), [Intel Web semantics](../../../docs/wiki/code/intel-web.md) and [agent workflow](../../../docs/wiki/code/agent-workflow.md). Preserve Intel Web composition, routes, typography and product scope.
 
-- Before editing, run the design process in `docs/wiki/code/react-ui.md#argos-look--feel-reference`: screen type, density (default or compact), nearest primitive, then type, space, accent, component treatment, and states. Stay on the Argos terminal desk plus HUD/glass. Design the component creatively inside that theme; do not switch palette, typeface, or brand.
-- Use React Native primitives and keep the Next React Compiler pipeline and Hooks/compiler lint enabled; fix diagnostics and verify compiled-build behavior.
-- Reuse `@argos/ui`; keep feature composition in `@argos/intel` and browser-only behavior in the web app. For component APIs, remote state or render performance also load `argos-react-patterns`.
-- Cover wide/narrow layouts, long content and relevant loading/empty/error/offline states. Preserve source attribution, evidence distinctions, image fallback and ready-gated actions.
-- Verify keyboard/focus and accessible control names/states. Run appropriate frontend checks and fixture E2E; capture affected states at proportional viewports and inspect the PNGs before reporting visual approval.
-- For reviews, inspect the requested scope (or current UI delta if unspecified) and return concrete `file:line` findings with impact/correction. Report checks and unverified visual evidence separately. Do not turn a review request into unrelated edits.
+- **Design.** Choose the layout, density and nearest shared primitive. Apply the [Glass Canvas theme](../../../docs/design/matte-canvas/theme.md) (deep-space `#060709` backdrop with layered smoked/frosted glass across primary cards, chrome, controls and floating overlays, crisp static liquid-metal rim highlights, opaque reduced-transparency fallbacks, warm molten-gold and cyan accents, fractured crescent-moon textures on committing/brand actions, and calm hairline-grouped glass layouts) and the [interaction-state contract](../../../docs/design/matte-canvas/interaction-state.md). Keep resolved rows and scroll position during refresh. Use localized pending and retry states, reduced-motion alternatives and opaque cursors for continuous lists.
+- **Implement.** Use React Native primitives and `@argos/ui`. Keep feature composition in `@argos/intel` and browser code in the app. Load `argos-react-patterns` for component APIs, remote state or render performance. Keep Compiler and Hooks lint enabled. Use [ForceCanvas and its accessible list twin](../../../docs/wiki/code/react-ui.md#canvas-visualizations) for topology.
+- **Verify.** Cover affected wide/narrow, keyboard/focus, accessibility and loading/empty/error states in the compiled build. Use repo Playwright fixtures. For authorized local browser runs, `ARGOS_WEB_TEST_DEV=1` isolates test output and locks from the user's frontend.
+- **Review.** Run affected Web builds, compiler and Playwright checks, and capture generation in GitHub Actions during pass two. Inspect affected Playwright captures before reporting visual approval. Report findings with file and line references on the open Nightly PR. After it merges, record evidence against the exact promotion candidate for the dev review. [Nightly merge and dev promotion](../../../docs/wiki/code/ci.md#nightly-merge-and-dev-promotion) · [Additional captures](../../../docs/wiki/code/native-verification.md#dispatchable-ui-visual-review)
 
-This skill adapts selected Vercel ideas; provenance and exclusions are in the design baseline. No upstream fetch or dependency installation is required to use it.
-- Topology graphs use the force-graph canvas (`ForceCanvas` / `react-force-graph-3d`) with an accessible list twin and tokens passed into draw code; load it lazily client-only and honor reduced motion (see react-ui.md#canvas-visualizations). Do not add another graph renderer.
+The [React UI design baseline](../../../docs/wiki/code/react-ui.md) records upstream design provenance.

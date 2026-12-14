@@ -1,0 +1,806 @@
+name: Fleetworks Linux Native App
+
+on:
+  workflow_call:
+    inputs:
+      expected-head:
+        required: true
+        type: string
+      mode:
+        required: true
+        type: string
+      profile:
+        required: true
+        type: string
+      capture-ui:
+        type: boolean
+        default: true
+      release-version:
+        required: false
+        type: string
+        default: ""
+      pack-run-id:
+        description: GitHub Actions run that has already prepared the verified Assistant pack
+        type: string
+        default: ""
+      pack-run-attempt:
+        description: Latest eligible attempt of the source run when executing on Depot
+        type: string
+        default: ""
+      pilot-cache-key:
+        required: false
+        type: string
+        default: ""
+      pilot-cache-phase:
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      expected-head:
+        required: false
+        type: string
+        default: ""
+      mode:
+        required: false
+        type: string
+        default: pr
+      profile:
+        required: false
+        type: string
+        default: debug
+      capture-ui:
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  FLEETWORKS_HEAD: ${{ inputs.expected-head }}
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+concurrency:
+  group: fleetworks-native-linux-${{ github.workflow }}-${{ github.ref }}${{ inputs.mode == 'pilot-baseline' && '-pilot-baseline' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  native_linux:
+    name: Build, verify and package Linux native (${{ inputs.profile }})
+    needs: inbox_qa_pack
+    if: ${{ !cancelled() && (needs.inbox_qa_pack.result == 'success' || needs.inbox_qa_pack.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.profile == 'release' && 90 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+    steps:
+      - name: Reject empty head or dirty dispatch
+        if: inputs.expected-head == ''
+        run: |
+          echo "::error::expected-head input must pin the exact revision being verified"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.expected-head }}
+          persist-credentials: false
+          lfs: false
+
+      - name: Verify checked-out exact revision
+        run: |
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "${{ inputs.expected-head }}"
+
+      - name: Install Linux GUI, D-Bus, Vulkan, and ELF inspection dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config binutils libclang-dev \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 libvulkan-dev vulkan-tools mesa-vulkan-drivers
+
+      - name: Install pinned Rust toolchain
+        run: |
+          toolchain="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml | head -n 1)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+          rustup default "$toolchain"
+          python3 scripts/fleetworks_verify.py platform --format json
+
+      - uses: Swatinem/rust-cache@v2
+        if: inputs.pilot-cache-key == '' && inputs.pilot-cache-phase == ''
+        with:
+          key: linux-native-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml', 'rust-toolchain.toml') }}
+          workspaces: . -> target/agents
+          cache-on-failure: true
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Isolate the pilot Cargo cache
+        if: inputs.pilot-cache-key != '' || inputs.pilot-cache-phase != ''
+        env:
+          CACHE_KEY: ${{ inputs.pilot-cache-key }}
+          CACHE_PHASE: ${{ inputs.pilot-cache-phase }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+        shell: bash
+        run: |
+          if [[ ! "$CACHE_KEY" =~ ^linux-native-pilot-v1-[0-9]+-[0-9]+-${EXPECTED_HEAD}$ ]] ||
+             [[ "$CACHE_PHASE" != cold && "$CACHE_PHASE" != warm ]]; then
+            echo '::error::The cache key and phase must identify this pilot run and revision'
+            exit 1
+          fi
+          if [[ -e target/agents ]]; then
+            echo '::error::The pilot requires a fresh Cargo build directory before restore'
+            exit 1
+          fi
+          mkdir -p target/agents/.pilot-cargo
+          printf 'CARGO_HOME=%s/target/agents/.pilot-cargo\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+
+      - name: Restore the exact pilot Cargo cache
+        if: inputs.pilot-cache-key != ''
+        id: pilot_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/agents
+          key: ${{ inputs.pilot-cache-key }}
+
+      - name: Verify the pilot cache state
+        if: inputs.pilot-cache-key != ''
+        env:
+          CACHE_HIT: ${{ steps.pilot_cache.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.pilot_cache.outputs.cache-matched-key }}
+          CACHE_PHASE: ${{ inputs.pilot-cache-phase }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          case "$CACHE_PHASE:${CACHE_HIT:-false}" in
+            cold:false)
+              if [[ -n "$CACHE_MATCHED_KEY" ]]; then
+                echo '::error::The cold pilot restored a partial Cargo cache match'
+                exit 1
+              fi
+              result=miss ;;
+            warm:true)
+              if [[ ! -d "target/agents/$LINUX_TARGET/debug" || ! -d "$CARGO_HOME/registry" ]]; then
+                echo '::error::The restored pilot cache has no Cargo build graph or registry'
+                exit 1
+              fi
+              result=hit ;;
+            *)
+              echo "::error::Unexpected Cargo cache state for the $CACHE_PHASE pilot (cache-hit=${CACHE_HIT:-unset})"
+              exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/linux-native-evidence"
+          printf '%s: Cargo cache %s\n' "$CACHE_PHASE" "$result" \
+            | tee "$RUNNER_TEMP/linux-native-evidence/pilot-cache-state.txt"
+
+      - name: Verify Linux packaging and scope scripts offline
+        run: |
+          mkdir -p "${{ runner.temp }}/linux-native-evidence"
+          python3 scripts/fleetworks_candidate.py verify-engine-free | tee "${{ runner.temp }}/linux-native-evidence/engine-free.json"
+          python3 -B -m unittest discover -s scripts -p 'test_fleetworks*.py'
+          python3 -B -m unittest discover -s deploy -p 'test_native_review.py'
+
+      - name: Format, lint and unit test Linux desktop crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/linux-native-evidence"
+          cargo fmt -p fleetworks-desktop -p fleetworks-workstation -p fleetworks-contracts -- --check
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-clippy -- \
+            python3 scripts/agent_cargo.py clippy --locked --target ${{ matrix.target }} -p fleetworks-contracts -p fleetworks-workstation -p fleetworks-desktop --all-targets -- -D warnings
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-unit-tests -- \
+            python3 scripts/agent_cargo.py test --locked --target ${{ matrix.target }} -p fleetworks-contracts -p fleetworks-workstation -p fleetworks-desktop -- --test-threads=1 \
+            | tee "${{ runner.temp }}/linux-native-evidence/unit-tests.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "${{ runner.temp }}/linux-native-evidence/unit-tests.log"
+          ! grep -Eq 'test result: FAILED\.' "${{ runner.temp }}/linux-native-evidence/unit-tests.log"
+
+      - name: Render headless Linux native UI fixture captures (Lavapipe)
+        if: inputs.capture-ui
+        id: native_ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/linux-native-evidence"
+          ls -la /usr/share/vulkan/icd.d /etc/vulkan/icd.d 2>/dev/null || true
+          icd="$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 \( -type f -o -type l \) \( -name 'lvp_icd*.json' -o -name 'pipe_icd*.json' \) 2>/dev/null | head -n 1 || true)"
+          echo "Selected Lavapipe ICD: ${icd:-<default>}"
+          if [[ -n "$icd" ]]; then
+            export VK_ICD_FILENAMES="$icd"
+            export VK_DRIVER_FILES="$icd"
+            printf 'icd=%s\n' "$icd" >> "$GITHUB_OUTPUT"
+          fi
+          vulkaninfo --summary | tee "${{ runner.temp }}/linux-native-evidence/vulkaninfo-summary.txt"
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-ui-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target ${{ matrix.target }} \
+            --revision "${{ inputs.expected-head }}" \
+            --output "${{ runner.temp }}/linux-native-evidence/ui" \
+            --scene backend-choice \
+            --scene backend-choice-matte \
+            --scene redesign-setup \
+            --scene setup-connected-embedded \
+            --scene setup-connected-distributed \
+            --scene registration-ready \
+            --scene workstation-partial-seed \
+            --scene maintenance-partial-seed-progress \
+            --scene maintenance-running-seed-progress \
+            --scene maintenance-paused-seed-progress \
+            --scene workstation-status-checks-mixed \
+            --scene workstation-offline \
+            --scene atlas-prerequisites \
+            --scene atlas-provider-keys \
+            --scene pairing-waiting \
+            --scene pairing-keychain-denied \
+            --scene assistant-open \
+            --scene inbox-drawer \
+            --scene jobs-related-activity \
+            --scene job-cancel-available \
+            --scene job-cancel-preview \
+            --scene job-cancel-receipt \
+            --scene job-stop-available \
+            --scene job-stop-preview \
+            --scene job-stop-receipt \
+            --scene job-stop-seed-preview \
+            --scene job-stop-seed-receipt \
+            --scene job-resume-preview \
+            --scene job-resume-receipt \
+            --scene job-cancel-paused-preview \
+            --scene job-delete-available \
+            --scene job-delete-preview \
+            --scene job-delete-cancelled-preview \
+            --scene job-delete-receipt \
+            --scene jobs-grouped-list \
+            --scene inbox-related-activity-limited \
+            --scene command-panel \
+            --scene catalog \
+            --scene workstation-status-checks-mixed-matte \
+            --scene workstation-status-checks-mixed-reduced-motion \
+            --scene setup-connected-embedded-matte \
+            --scene setup-connected-embedded-reduced-motion \
+            --scene setup-connected-distributed-matte \
+            --scene setup-connected-distributed-reduced-motion \
+            --scene atlas-provider-keys-matte \
+            --scene atlas-provider-keys-reduced-motion \
+            --scene inbox-drawer-matte \
+            --scene inbox-drawer-reduced-motion \
+            --scene command-panel-opaque \
+            --scene command-panel-reduced-motion \
+            --scene workstation-settings \
+            --scene workstation-settings-matte \
+            --scene workstation-settings-reduced-motion \
+            --scene workstation-resources \
+            --scene tools-catalog-ready \
+            --scene tools-catalog-ready-matte \
+            --scene models-ready \
+            --scene models-ready-matte \
+            --scene brain-search-ready \
+            --scene workstation-seed-action \
+            --scene workstation-index-action \
+            --script "brain-search-ready=$scripts/search-browse-actors.json" \
+            --script "workstation-seed-action=$scripts/workstation-seed-action.json" \
+            --script "workstation-index-action=$scripts/workstation-index-action.json" \
+            --script-expect-key brain-search-ready=actor-hit-synthetic-actor-1 \
+            --script-expect-key workstation-seed-action=maintenance-dataset-validated \
+            --script-expect-key workstation-index-action=maintenance-confirm \
+            --size 1280x800 --size 640x480 --scale 1
+
+      - name: Capture Inbox Assistant views (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-inbox-ui-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/inbox-qa" \
+            --scene inbox-qa-off-embedded \
+            --scene inbox-qa-off-distributed \
+            --scene inbox-qa-pending \
+            --scene inbox-qa-queued \
+            --scene inbox-qa-thinking \
+            --scene inbox-qa-writing \
+            --scene inbox-qa-answered \
+            --scene inbox-qa-trace-writing \
+            --scene inbox-qa-trace-answered \
+            --scene inbox-qa-math-trace \
+            --scene inbox-qa-trace-matte \
+            --scene inbox-qa-trace-reduced-motion \
+            --scene inbox-qa-sources \
+            --scene inbox-qa-job-follow-up \
+            --scene inbox-qa-thread-preview \
+            --scene inbox-qa-thread-conversation \
+            --scene inbox-qa-thread-collapsed \
+            --scene inbox-qa-thread-reopened \
+            --scene inbox-qa-thread-list \
+            --scene inbox-qa-general-starters --scene inbox-qa-general-collapsed \
+            --scene inbox-qa-threads-open-from-strip \
+            --scene inbox-qa-thread-delete-confirm \
+            --scene jobs-assistant-explain \
+            --scene inbox-qa-explain-notification \
+            --scene inbox-qa-stopped \
+            --scene inbox-qa-evidence-expired \
+            --scene inbox-qa-job-expired-worker-failed \
+            --scene inbox-qa-job-expired-retry \
+            --scene inbox-qa-busy-retry \
+            --scene inbox-qa-pack-missing \
+            --scene inbox-qa-pack-invalid \
+            --scene inbox-qa-sandbox-unsupported \
+            --scene inbox-qa-worker-start-failed \
+            --scene gateway-qa-sandbox-unsupported \
+            --scene workstation-settings-assistant \
+            --scene workstation-settings-compute-off \
+            --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
+            --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
+            --script "inbox-qa-job-follow-up=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-job-follow-up=inbox-qa-sources-back \
+            --script "inbox-qa-thread-list=$scripts/inbox-qa-switch-thread.json" \
+            --script-expect-key inbox-qa-thread-list=inbox-qa-live-answer \
+            --script "inbox-qa-thread-conversation=$scripts/inbox-qa-thread-cited.json" \
+            --script-expect-key inbox-qa-thread-conversation=inbox-qa-sources-back \
+            --script "inbox-qa-thread-collapsed=$scripts/inbox-qa-thread-collapse.json" \
+            --script-expect-key inbox-qa-thread-collapsed=inbox-qa-transcript-collapsed \
+            --script "inbox-qa-thread-reopened=$scripts/inbox-qa-thread-reopen.json" \
+            --script-expect-key inbox-qa-thread-reopened=inbox-qa-context \
+            --script "inbox-qa-general-collapsed=$scripts/inbox-qa-thread-collapse.json" \
+            --script-expect-key inbox-qa-general-collapsed=inbox-qa-collapsed-threads \
+            --script "inbox-qa-threads-open-from-strip=$scripts/inbox-qa-threads-open-from-strip.json" \
+            --script-expect-key inbox-qa-threads-open-from-strip=inbox-qa-threads \
+            --script "inbox-qa-thread-delete-confirm=$scripts/inbox-qa-thread-delete-confirm.json" \
+            --script-expect-key inbox-qa-thread-delete-confirm=inbox-qa-thread-job-fixture-actor-seed-progress-delete-confirm \
+            --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
+            --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
+            --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \
+            --script-expect-key inbox-qa-job-expired-retry=inbox-qa-question-recovery-status \
+            --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
+            --script-expect-key jobs-assistant-explain=inbox-qa-live-answer \
+            --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \
+            --script-expect-key inbox-qa-explain-notification=inbox-qa-live-answer \
+            --script "workstation-settings-assistant-pack-error=$scripts/workstation-settings-compute-scroll.json" \
+            --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details \
+            --size 1280x800 --size 640x480 --scale 1
+
+      - name: Capture startup motion and reduced-motion transitions (Lavapipe)
+        if: inputs.capture-ui && inputs.profile == 'debug'
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-startup-motion -- bash -s <<'FLEETWORKS_MOTION'
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          evidence="$RUNNER_TEMP/linux-native-evidence/ui"
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          capture=(python3 scripts/fleetworks_verify.py native-ui --agent --require-clean
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" --size 640x480 --size 1280x800 --scale 1)
+          chooser=(--scene backend-choice-opening --scene backend-choice-reduced-motion)
+          registered=(--scene startup-embedded-registered --scene startup-embedded-registered-reduced-motion)
+
+          "${capture[@]}" "${chooser[@]}" --output "$evidence/startup-dock" --script-at 0.20 \
+            --script "backend-choice-opening=$scripts/startup-dock.json" \
+            --script "backend-choice-reduced-motion=$scripts/startup-dock.json" \
+            --script-expect-key backend-choice-opening=startup-setup-mark \
+            --script-expect-key backend-choice-reduced-motion=startup-setup-mark
+
+          "${capture[@]}" "${chooser[@]}" --output "$evidence/startup-back" --script-at 0.65 \
+            --script "backend-choice-opening=$scripts/startup-dock-back.json" \
+            --script "backend-choice-reduced-motion=$scripts/startup-dock-back.json" \
+            --script-expect-key backend-choice-opening=startup-choose \
+            --script-expect-key backend-choice-reduced-motion=startup-choose
+
+          "${capture[@]}" "${registered[@]}" --output "$evidence/startup-await-workstation" --script-at 8.5 \
+            --script "startup-embedded-registered=$scripts/startup-await-workstation.json" \
+            --script "startup-embedded-registered-reduced-motion=$scripts/startup-await-workstation.json" \
+            --script-expect-key startup-embedded-registered=startup-enter-workstation \
+            --script-expect-key startup-embedded-registered-reduced-motion=startup-enter-workstation
+
+          "${capture[@]}" "${registered[@]}" --output "$evidence/startup-finish" --script-at 9.1 \
+            --script "startup-embedded-registered=$scripts/startup-enter-workstation.json" \
+            --script "startup-embedded-registered-reduced-motion=$scripts/startup-enter-workstation.json" \
+            --script-expect-key startup-embedded-registered=screen-workstation \
+            --script-expect-key startup-embedded-registered-reduced-motion=screen-workstation
+
+          "${capture[@]}" --output "$evidence/startup-health-checks" --at 0.5 \
+            --scene startup-embedded-health --scene startup-health-checks-mixed \
+            --scene startup-embedded-health-unavailable
+          FLEETWORKS_MOTION
+
+      - name: Capture the connected toolbar with populated telemetry
+        if: inputs.capture-ui && inputs.profile == 'debug'
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --scene toolbar-telemetry-populated --size 1180x812 --scale 1 \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/toolbar-telemetry"
+
+      - name: Capture workstation flows (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-workstation-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/workstation-flows" \
+            --scene pairing-connected --scene pairing-denied --scene pairing-expired \
+            --scene pairing-keychain-denied --scene pairing-gateway-unavailable \
+            --scene setup-connected-distributed-advanced-collapsed \
+            --scene workstation-status-checks-mixed --scene workstation-stale --scene workstation-checks-error \
+            --scene workstation-permission-denied --scene workstation-inference-unverified --scene workstation-inference-error \
+            --scene jobs-grouped-list --scene jobs-filters-ready --scene jobs-page-two \
+            --scene jobs-page-expired --scene jobs-no-matches --scene jobs-query-error \
+            --scene jobs-permission-required --scene jobs-status-only \
+            --scene logs-workstation-loaded --scene logs-cursor-changed --scene logs-display-cap \
+            --scene logs-export-partial --scene logs-cohort-unavailable \
+            --scene models-edit-preview --scene redesign-models --scene tool-provider-keys \
+            --scene brain-search-ready --scene brain-dossier --scene brain-connections --scene brain-timeline --scene brain-search-indexing --scene brain-search-error \
+            --script "brain-search-ready=$scripts/brain-search-open.json" \
+            --script-expect-key brain-search-ready=dossier-name \
+            --script "redesign-models=$scripts/models-role-open.json" \
+            --script-expect-key redesign-models=model-primary-provider-trigger \
+            --script "jobs-grouped-list=$scripts/jobs-open-logs.json" \
+            --script-expect-key jobs-grouped-list=scoped-logs-table \
+            --script "workstation-status-checks-mixed=$scripts/workstation-diagnostics-open.json" \
+            --script-expect-key workstation-status-checks-mixed=workstation-connection-details \
+            --script "setup-connected-distributed-advanced-collapsed=$scripts/setup-advanced-toggle.json" \
+            --script-expect-key setup-connected-distributed-advanced-collapsed=backend-readiness-checks \
+            --size 1280x800 --size 640x480 --scale 1
+
+      - name: Capture BBK app views (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-bbk-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/bbk" \
+            --scene bbk-workstation-apps \
+            --scene bbk-apps \
+            --scene bbk-apps-starting \
+            --scene bbk-setup \
+            --scene bbk-v4-setup \
+            --scene bbk-v4-noon \
+            --scene bbk-v4-midnight \
+            --scene bbk-v4-timeline \
+            --scene bbk-studio-why --scene bbk-studio-alternative --scene bbk-studio-unavailable \
+            --scene bbk-studio-laboratory --scene bbk-studio-results \
+            --scene bbk-game \
+            --scene bbk-trace \
+            --scene bbk-confirm \
+            --scene bbk-target \
+            --scene bbk-autopilot \
+            --scene bbk-hidden-bomb-p2 \
+            --scene bbk-ghost-entry \
+            --scene bbk-sessions \
+            --scene bbk-timeline \
+            --scene bbk-showcase \
+            --scene bbk-autopilot-io \
+            --scene bbk-autopilot-io-route \
+            --scene bbk-autopilot-execute \
+            --scene bbk-autopilot-published \
+            --scene bbk-autopilot-fallback \
+            --scene bbk-autopilot-opponent \
+            --scene bbk-autopilot-expanded \
+            --scene bbk-turn-transition \
+            --scene bbk-ghost-acquired \
+            --scene bbk-finished \
+            --scene bbk-autopilot-io-timeline \
+            --size 1280x800 --size 640x480 --scale 1
+
+      - name: Capture Dataset Intelligence views (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-analysis-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/analysis" \
+            --scene watch-app \
+            --scene watch-files \
+            --scene watch-network \
+            --scene watch-investigation \
+            --scene watch-graph \
+            --scene watch-studio \
+            --scene watch-replay \
+            --scene watch-tools \
+            --scene watch-settings \
+            --scene analysis-data-collections \
+            --scene analysis-import \
+            --scene analysis-profile \
+            --scene analysis-apps \
+            --scene analysis-spectrum \
+            --scene analysis-sentinel \
+            --scene analysis-resolve \
+            --scene analysis-nexus \
+            --scene analysis-ensemble \
+            --scene analysis-pulse \
+            --scene analysis-oracle \
+            --scene analysis-stage-blocked \
+            --scene analysis-inline-evidence \
+            --scene analysis-product-text-review \
+            --scene analysis-product-spectrum-projection \
+            --scene analysis-exploration-entry \
+            --scene analysis-exploration-initialize \
+            --scene analysis-exploration-explore \
+            --scene analysis-exploration-verify \
+            --scene analysis-exploration-publish \
+            --scene analysis-studio-delivery \
+            --scene analysis-studio-explore --scene analysis-studio-focus \
+            --scene analysis-studio-compact-evidence \
+            --scene analysis-studio-suppliers \
+            --scene analysis-studio-churn \
+            --scene analysis-studio-assistant \
+            --scene analysis-exploration-no-finding \
+            --scene analysis-exploration-reconnecting \
+            --scene analysis-jobs-running \
+            --scene analysis-jobs-failed \
+            --scene analysis-published \
+            --scene analysis-workstation-status \
+            --scene analysis-assistant-off \
+            --size 1280x800 --size 640x480 --scale 1
+
+      - name: Publish Linux UI captures for early review
+        if: inputs.capture-ui
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Linux-Desktop-UI-Captures-x86_64-${{ inputs.profile }}-${{ inputs.expected-head }}-${{ github.run_id }}.${{ github.run_attempt }}${{ inputs.pilot-cache-phase && format('-{0}', inputs.pilot-cache-phase) || '' }}
+          path: ${{ runner.temp }}/linux-native-evidence/ui/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Select the exact Inbox QA pack for Linux
+        id: inbox_pack
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACK_RUN_ID: ${{ inputs.pack-run-id || github.run_id }}
+          PACK_RUN_ATTEMPT: ${{ inputs.pack-run-attempt || github.run_attempt }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FLEETWORKS_HEAD"
+          python3 -B .github/scripts/inbox_qa_artifact.py \
+            --family "Fleetworks-Inbox-QA-Pack-$LINUX_TARGET" \
+            --run-id "$PACK_RUN_ID" --max-attempt "$PACK_RUN_ATTEMPT"
+
+      - name: Download the exact Inbox QA pack and verify its Actions digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.inbox_pack.outputs.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.pack-run-id || github.run_id }}
+          path: ${{ runner.temp }}/inbox-qa-pack
+          digest-mismatch: error
+
+      - name: Verify the pack receipt matches its GitHub run and selected attempt
+        env:
+          PACK_RUN_ID: ${{ inputs.pack-run-id || github.run_id }}
+          PACK_ATTEMPT: ${{ steps.inbox_pack.outputs.attempt }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          archive="$pack/Fleetworks-Inbox-QA-Pack-$LINUX_TARGET.tar.gz"
+          [[ -f "$archive" && ! -L "$archive" ]]
+          [[ -f "$pack/digests.json" && ! -L "$pack/digests.json" ]]
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$LINUX_TARGET" \
+            --arg run "$PACK_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
+            '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
+            "$pack/digests.json" >/dev/null
+
+      - name: Package and verify relocatable Linux x86_64 tarball
+        id: package
+        env:
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+          LINUX_PROFILE: ${{ inputs.profile }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-package-verification -- bash -s <<'FLEETWORKS_PACKAGE'
+          set -euo pipefail
+          dist="${{ runner.temp }}/linux-native-dist"
+          extracted="${{ runner.temp }}/linux-native-extract"
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          mkdir -p "$dist" "$extracted"
+          version_args=()
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            version_args=(--version "$RELEASE_VERSION")
+          fi
+          python3 scripts/fleetworks_candidate.py build-native --agent --with-companion \
+            --target "$LINUX_TARGET" --profile "$LINUX_PROFILE" \
+            --revision "$EXPECTED_HEAD" --require-clean \
+            --output "$dist" --archive \
+            --workflow "${{ github.workflow }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$LINUX_TARGET.tar.gz" \
+            --inbox-pack-digests "$pack/digests.json" \
+            "${version_args[@]}"
+          DIST_DIR="$dist" EXTRACT_DIR="$extracted" SIZES_OUT="${{ runner.temp }}/linux-native-evidence/package-sizes-$LINUX_TARGET.json" python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from fleetworks_candidate import locked_rune_revision, sha256
+
+          dist = Path(os.environ["DIST_DIR"])
+          archives = list(dist.glob("Fleetworks-*.tar.gz"))
+          if len(archives) != 1:
+              raise SystemExit(f"Expected 1 Linux archive, found {len(archives)}")
+          manifests = list(dist.glob("*.manifest.json"))
+          if len(manifests) != 1:
+              raise SystemExit(f"Expected 1 Linux manifest, found {len(manifests)}")
+          manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+          archive = archives[0]
+          bundle = dist / "Fleetworks-linux-x86_64"
+          exe = bundle / "bin/fleetworks-desktop"
+          companion = bundle / "bin/argos-api-host"
+          unpacked_bytes = sum(path.stat().st_size for path in bundle.rglob("*") if path.is_file())
+          sizes = {
+              "target": os.environ["LINUX_TARGET"],
+              "profile": os.environ["LINUX_PROFILE"],
+              "archive_name": archive.name,
+              "archive_bytes": archive.stat().st_size,
+              "archive_mib": round(archive.stat().st_size / (1024 * 1024), 2),
+              "unpacked_bytes": unpacked_bytes,
+              "unpacked_mib": round(unpacked_bytes / (1024 * 1024), 2),
+              "executable_bytes": exe.stat().st_size,
+              "companion_bytes": companion.stat().st_size if companion.is_file() else None,
+          }
+          Path(os.environ["SIZES_OUT"]).write_text(json.dumps(sizes, indent=2) + "\n", encoding="utf-8")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as handle:
+                  print(
+                      f"- `{sizes['target']}` (`{sizes['profile']}`): archive `{sizes['archive_name']}` = "
+                      f"`{sizes['archive_mib']} MiB` ({sizes['archive_bytes']} B), unpacked = "
+                      f"`{sizes['unpacked_mib']} MiB` ({sizes['unpacked_bytes']} B), "
+                      f"desktop = `{sizes['executable_bytes']} B`, companion = `{sizes['companion_bytes']} B`",
+                      file=handle,
+                  )
+          subprocess.run([
+              sys.executable, "scripts/fleetworks_candidate.py", "verify-native",
+              "--archive", str(archive),
+              "--sha256", sha256(archive),
+              "--revision", os.environ["EXPECTED_HEAD"],
+              "--target", os.environ["LINUX_TARGET"],
+              "--profile", os.environ["LINUX_PROFILE"],
+              "--rune-revision", locked_rune_revision(),
+              "--version", manifest["version"],
+              "--directory", os.environ["EXTRACT_DIR"],
+              "--require-clean",
+          ], check=True)
+          PY
+          python3 scripts/fleetworks_local_backend_smoke.py \
+            --app "$extracted/Fleetworks-linux-x86_64" \
+            --output "${{ runner.temp }}/linux-native-evidence/local-backend-smoke-$LINUX_TARGET.json"
+          FLEETWORKS_PACKAGE
+
+      - name: Upload Linux native candidate archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Linux-Desktop-App-x86_64-${{ inputs.profile }}-${{ inputs.expected-head }}-${{ github.run_id }}.${{ github.run_attempt }}${{ inputs.pilot-cache-phase && format('-{0}', inputs.pilot-cache-phase) || '' }}
+          path: |
+            ${{ runner.temp }}/linux-native-dist/Fleetworks-*.tar.gz
+            ${{ runner.temp }}/linux-native-dist/Fleetworks-*.tar.gz.sha256
+            ${{ runner.temp }}/linux-native-dist/Fleetworks-*.manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Compare distributed HTTP and packaged embedded IPC
+        if: inputs.profile == 'debug'
+        env:
+          ARGOS_SURREAL_MODE: embedded
+          ARGOS_SURREAL_REQUIRED: "1"
+          FLEETWORKS_PARITY_REQUIRE_COMPANION: "1"
+          FLEETWORKS_PARITY_COMPANION_PATH: ${{ runner.temp }}/linux-native-extract/Fleetworks-linux-x86_64/bin/argos-api-host
+          FLEETWORKS_PARITY_REPORT_PATH: ${{ runner.temp }}/linux-native-evidence/http-ipc-parity-${{ matrix.target }}.json
+        run: |
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-http-ipc-parity -- \
+            python3 scripts/agent_cargo.py test --locked --target ${{ matrix.target }} \
+              -p argos-api-host --features embedded --test http_ipc_parity -- --nocapture --test-threads=1
+
+      - name: Verify the three Dataset Studio CSV fixtures with packaged Embedded
+        if: inputs.profile == 'debug'
+        env:
+          ARGOS_SURREAL_MODE: embedded
+          ARGOS_SURREAL_REQUIRED: "1"
+          FLEETWORKS_PARITY_REQUIRE_COMPANION: "1"
+          FLEETWORKS_PARITY_COMPANION_PATH: ${{ runner.temp }}/linux-native-extract/Fleetworks-linux-x86_64/bin/argos-api-host
+        run: |
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-dataset-studio -- \
+            python3 scripts/agent_cargo.py test --locked --target ${{ matrix.target }} \
+              -p argos-api-host --features embedded --test dataset_studio -- --nocapture --test-threads=1
+
+      - name: Include phase timings in Linux native evidence
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/fleetworks-timings.jsonl" ]]; then
+            cp "$RUNNER_TEMP/fleetworks-timings.jsonl" "$RUNNER_TEMP/linux-native-evidence/"
+          fi
+
+      - name: Upload Linux native verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Linux-Desktop-Verification-x86_64-${{ inputs.profile }}-${{ inputs.expected-head }}-${{ github.run_id }}.${{ github.run_attempt }}${{ inputs.pilot-cache-phase && format('-{0}', inputs.pilot-cache-phase) || '' }}
+          path: ${{ runner.temp }}/linux-native-evidence/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save the cold run's exact pilot Cargo cache
+        if: inputs.pilot-cache-phase == 'cold'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/agents
+          key: ${{ inputs.pilot-cache-key }}
+
+  inbox_qa_pack:
+    name: Verified Assistant pack for a standalone Linux app build
+    if: inputs.pack-run-id == '' && inputs.expected-head != ''
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ inputs.expected-head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04

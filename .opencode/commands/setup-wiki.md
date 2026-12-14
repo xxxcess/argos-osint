@@ -1,6 +1,8 @@
 ---
-description: Set up missing Argos wiki navigation
+description: Set up missing Fleetworks repository wiki navigation
 agent: scribe
 ---
 
-Follow `docs/wiki/maintenance.md#setup-wiki` for $ARGUMENTS. This documented workflow supplies the scope for wiki-only work; no separate implementation spec is needed. Use `docs/index.md`, both routes, tags and current source. Preserve unrelated changes; update affected docs/diagrams and planning checkboxes as items finish. Report actual link/tag/figure checks and remaining gaps. Return the documentation delta; authorized commits go through rust-coder.
+Follow the canonical [scope and finish-line policy](../../docs/wiki/code/agent-workflow.md#scope-and-finish-line) and this command’s configured role/permissions.
+
+Apply `docs/wiki/maintenance.md#setup-wiki` to $ARGUMENTS. Its scope supplies the wiki-only spec. Follow relevant routes/tags/current source and add missing navigation/docs/diagrams within that scope. Report actual checks; authorized commits go through the stack coder.

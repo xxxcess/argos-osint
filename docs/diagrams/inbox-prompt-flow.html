@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Inbox prompt flow</title>
+  <style>
+    body{margin:0;padding:clamp(16px,4vw,32px);color:#242424;background:#fff;font:16px/1.6 Geist,Arial,sans-serif}
+    main{max-width:1120px;margin:auto}
+    h1{font:36px/1.2 "Instrument Serif",Georgia,serif;margin:0 0 12px}
+    p{max-width:88ch}
+    figure{margin:24px 0;overflow-x:auto}
+    svg{display:block;width:100%;min-width:760px;height:auto}
+    a{color:#a14b24}
+  </style>
+</head>
+<body>
+<main>
+  <h1>Inbox prompt flow</h1>
+  <p>The Embedded companion freezes authorized evidence, plans a response and verifies the generator's reply before publishing it to Inbox.</p>
+  <figure tabindex="0" aria-label="Scrollable prompt flow diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 848 800" role="img" aria-labelledby="inbox-prompt-flow-title inbox-prompt-flow-desc">
+  <title id="inbox-prompt-flow-title">Inbox prompt flow</title>
+  <desc id="inbox-prompt-flow-desc">The native composer submits a question in General or a saved source thread through the Embedded companion's private Unix socket. Admission requires a ready generator. General uses current Inbox and host observations. A source thread reads only its authorized attachment. After a verified answer, source suggestions stay on that attachment and General suggestions fill the composer. A separate local journal supplies bounded historical evidence. The leased executor shows Queued and then Thinking on a resident GPT-2 worker. It saves the accepted trace and time with Writing. The same worker writes a verified reply from the accepted input. Publication verifies the reply under the active lease and revisions. Inbox recovers active stages by event cursor and reopens authorized saved transcripts.</desc>
+  <style>
+    text{font-family:Geist,Arial,sans-serif;fill:#242424}
+    .label{font-size:22px;font-weight:600}
+    .note{font-size:18px;fill:#555}
+    .node{fill:#fff;stroke:#999;stroke-width:1}
+    .focus{fill:#fff4ee;stroke:#eb6c36;stroke-width:2}
+    .isolated{fill:#fafafa;stroke:#777;stroke-width:1;stroke-dasharray:4 4}
+    .wire{fill:none;stroke:#555;stroke-width:2;marker-end:url(#inbox-prompt-arrow)}
+  </style>
+  <defs>
+    <marker id="inbox-prompt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="848" height="800" fill="#fff"/>
+
+  <g class="wire">
+    <path d="M 556 84 V 116"/>
+    <path d="M 264 172 H 288"/>
+    <path d="M 556 224 V 260"/>
+    <path d="M 556 364 V 400"/>
+    <path d="M 556 508 V 544"/>
+    <path d="M 556 636 V 672"/>
+  </g>
+
+  <g data-card="true">
+    <rect x="288" y="24" width="536" height="60" rx="6" class="node"/>
+    <text x="308" y="52" class="label">Fleetworks Desktop</text>
+    <text x="308" y="74" class="note">Submit a question in General or a source thread</text>
+  </g>
+
+  <g data-card="true">
+    <rect x="16" y="116" width="248" height="108" rx="6" class="node"/>
+    <text x="32" y="144" class="label">Observation journal</text>
+    <text x="32" y="168" class="note">Local SQLite history</text>
+    <text x="32" y="190" class="note">Scoped events with original</text>
+    <text x="32" y="212" class="note">times and coverage</text>
+  </g>
+  <g data-card="true">
+    <rect x="288" y="116" width="536" height="108" rx="6" class="focus"/>
+    <text x="308" y="144" class="label">Embedded companion admission</text>
+    <text x="308" y="168" class="note">Authorize private IPC and require a ready generator</text>
+    <text x="308" y="190" class="note">Use scoped focus and local NLP to route intent</text>
+    <text x="308" y="212" class="note">Freeze fresh or historical evidence for the turn</text>
+  </g>
+
+  <g data-card="true">
+    <rect x="288" y="260" width="536" height="104" rx="6" class="focus"/>
+    <text x="308" y="288" class="label">Leased response planning</text>
+    <text x="308" y="312" class="note">Queued while the executor prepares the turn</text>
+    <text x="308" y="334" class="note">GPT-2 Thinking uses authorized evidence</text>
+    <text x="308" y="356" class="note">Commit the accepted trace and its elapsed time</text>
+  </g>
+  <g data-card="true">
+    <rect x="288" y="400" width="536" height="108" rx="6" class="isolated"/>
+    <text x="308" y="428" class="label">Writing in the sandboxed generator</text>
+    <text x="308" y="452" class="note">The resident GPT-2 worker receives a fresh request</text>
+    <text x="308" y="474" class="note">Fit the trace and evidence to verified capacity</text>
+    <text x="308" y="496" class="note">Provisional text streams as ordered draft events</text>
+  </g>
+
+  <g data-card="true">
+    <rect x="288" y="544" width="536" height="92" rx="6" class="node"/>
+    <text x="308" y="572" class="label">Verify and publish</text>
+    <text x="308" y="596" class="note">Check lease, revisions, exact facts and citations</text>
+    <text x="308" y="620" class="note">Commit the verified reply or terminal status</text>
+  </g>
+
+  <g data-card="true">
+    <rect x="288" y="672" width="536" height="100" rx="6" class="node"/>
+    <text x="308" y="700" class="label">Inbox transcript</text>
+    <text x="308" y="724" class="note">Recover stage, draft or final turn by event cursor</text>
+    <text x="308" y="748" class="note">Reopen saved threads and inspect cited sources</text>
+  </g>
+</svg>
+  </figure>
+  <p><a href="../wiki/code/assistant-chat-contract.md#inbox-qa-v2">Inbox QA contract</a> · <a href="../../deploy/inbox-qa.md">Worker deployment</a> · <a href="../diagrams.md">Diagram catalog</a></p>
+</main>
+</body>
+</html>

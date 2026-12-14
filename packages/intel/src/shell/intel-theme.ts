@@ -1,55 +1,74 @@
-/** Intel-only Nexus Desk tokens. The shared Argos/TUI palette is unchanged. */
+/**
+ * Matte deep-space paint: one #060709 canvas, charcoal tonal steps, cool gray text.
+ * Mirrors native theme.rs; palette-contrast.test.ts keeps the two in step.
+ * Status colors (always paired with a label or icon): cyan live/running, blue info,
+ * mint healthy, amber warning/stale, rose error, violet queued/paused, slate unknown.
+ */
 export const intelColors = {
-  bg: "#0B0B0C",
-  panel: "#141416",
-  panelRaised: "#1B1B1E",
-  inset: "#0F0F11",
-  scrim: "rgba(8,8,9,0.78)",
-  border: "#26262A",
-  borderStrong: "#34343A",
-  divider: "#1E1E21",
-  text: "#ECECEE",
-  dim: "#B4B4BA",
-  muted: "#85858E",
-  faint: "#84848D",
-  accent: "#5FD39A",
-  accentSoft: "rgba(95,211,154,0.10)",
-  accentBorder: "rgba(95,211,154,0.35)",
-  select: "#7FE0B4",
-  textSelection: "#34343A",
-  danger: "#F06A8A",
-  dangerSoft: "rgba(240,106,138,0.12)",
-  cool: "#5AB8F0",
-  warning: "#E5B45B",
-  fab: "#2A2F3A",
+  bg: "#060709",
+  panel: "#0B0F14",
+  panelRaised: "#121820",
+  inset: "#060709",
+  scrim: "rgba(6,7,9,0.9)",
+  border: "rgba(213,220,229,0.02)",
+  borderDecorative: "#2B343F",
+  satinControlEdge: "rgba(213,220,229,0.03)",
+  borderStrong: "#647587",
+  divider: "#2B343F",
+  text: "#D5DCE5",
+  dim: "#A8B6C5",
+  muted: "#8192A4",
+  faint: "#8192A4",
+  accent: "#24DCE3",
+  accentPressed: "#1BB8C2",
+  accentHover: "#68E7EB",
+  onAccent: "#060709",
+  selectionSurface: "#10272D",
+  accentSoft: "rgba(36,220,227,0.10)",
+  accentBorder: "rgba(36,220,227,0.75)",
+  select: "#68E7EB",
+  textSelection: "#10272D",
+  success: "#23DFA0",
+  danger: "#F280A0",
+  dangerSoft: "rgba(242,128,160,0.12)",
+  cool: "#53BAF5",
+  warning: "#F1C84B",
+  fab: "#121820",
 };
-/** Channel identifiers, not severity, confidence or API-health indicators. */
-export const intelMetricColors = {
-  cpu: intelColors.accent,
-  memory: intelColors.cool,
-  disk: "#C08CF5",
-  network: "#E06AA0",
+export const intelHostPressureColors = {
+  normal: intelColors.success,
+  elevated: intelColors.warning,
+  critical: intelColors.danger,
+  unavailable: intelColors.muted,
 };
+/** Network throughput has no utilization ceiling. */
+export const intelNetworkThroughputColor = "#F28C65";
 export const intelKindColors = {
   actor: "#FFB347",
   claim: "#21D9EE",
-  inference: "#AD83FF",
-  link: "#FF5C8A",
+  inference: "#B48EFF",
+  link: "#FF6A96",
   location: "#598BFF",
-  article: intelColors.accent,
+  article: "#5FD39A",
   source: "#CAD9F0",
   topic: "#F5EB5D",
 };
 export const intelKindFills = {
   actor: "rgba(255,179,71,0.12)",
   claim: "rgba(33,217,238,0.12)",
-  inference: "rgba(173,131,255,0.14)",
-  link: "rgba(255,92,138,0.14)",
-  focus: "#132433",
+  inference: "rgba(180,142,255,0.14)",
+  link: "rgba(255,106,150,0.14)",
+  focus: intelColors.selectionSurface,
+};
+export const intelLoadingTints = {
+  search: { baseColor: "#20363D", sheenColor: "rgba(116,216,221,0.06)" },
+  article: { baseColor: "#263831", sheenColor: "rgba(146,215,177,0.06)" },
+  actor: { baseColor: "#382D26", sheenColor: "rgba(221,175,130,0.06)" },
+  dossier: { baseColor: "#2E283F", sheenColor: "rgba(182,156,224,0.06)" },
 };
 export const intelEffects = {
-  accentGlow: "0 0 18px rgba(95,211,154,0.35)",
-  cardShadow: "0 8px 24px rgba(0,0,0,0.35)",
+  accentGlow: "none",
+  cardShadow: "none",
 };
 export const intelSpace = {
   unit: 4,
@@ -73,13 +92,14 @@ export const intelType = {
 
 /** Graph-only treatments, matching the evidence topology reference. */
 export const topologyColors = {
-  bg: "#050506",
-  panel: "rgba(18,18,20,0.94)",
-  grid: "rgba(63,83,119,0.09)",
-  axis: "rgba(86,107,140,0.18)",
-  accent: "#00DFB1",
-  edge: "#167C72",
-  labelBg: "rgba(3,10,22,0.94)",
+  bg: "#060709",
+  panel: "#0B0F14",
+  grid: "rgba(100,117,135,0.09)",
+  axis: "rgba(100,117,135,0.18)",
+  accent: "#24DCE3",
+  edge: "#8E9BB0",
+  labelBg: "#060709",
+  ghost: "#0B0F14",
 };
 
 export const intelMotion = {
@@ -95,12 +115,12 @@ export const intelMotion = {
 export const intelStatus = Object.fromEntries(
   Object.entries({
     idle: intelColors.muted,
-    queued: intelColors.warning,
-    running: intelColors.cool,
-    succeeded: intelColors.accent,
+    queued: "#B48EFF",
+    running: "#24DCE3",
+    succeeded: intelColors.success,
     failed: intelColors.danger,
-    stale: "#C08CF5",
-  }).map(([state, color]) => [state, { color, glow: `0 0 14px ${color}` }]),
+    stale: intelColors.warning,
+  }).map(([state, color]) => [state, { color, glow: "none" }]),
 ) as Record<
   "idle" | "queued" | "running" | "succeeded" | "failed" | "stale",
   { color: string; glow: string }
@@ -108,7 +128,4 @@ export const intelStatus = Object.fromEntries(
 export const landingColors = {
   core: "#FFB347",
   coreGlow: "#FFB347",
-  orbiter: intelColors.accent,
-  orbiterAlt: intelColors.cool,
-  link: topologyColors.edge,
 };

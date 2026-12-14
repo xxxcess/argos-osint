@@ -1,0 +1,5 @@
+{
+  "events": [
+    { "t": 0.25, "type": "scroll", "key": "settings-scroll", "dy": -72, "dur": 0.12 }
+  ]
+}

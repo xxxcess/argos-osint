@@ -1,9 +1,10 @@
+import type { Article } from "@argos/api-client";
 import { installLiveFixture } from "./live-fixture";
 import { test, expect, type Page } from "@playwright/test";
 async function gotoBulletin(page: Page, url = "/") {
   await page.goto(url);
   const launcher = page.getByRole("button", {
-    name: "Open Intel",
+    name: "Open Bulletin",
     exact: true,
   });
   await expect(launcher).toBeVisible({ timeout: 35000 });
@@ -62,7 +63,7 @@ function deferred() {
   });
   return { promise, resolve };
 }
-const a = {
+const a: Article = {
   id: "a1",
   run_id: "r1",
   title: "Harbor negotiations enter a new phase",
@@ -153,6 +154,15 @@ async function fixtures(
               ],
         next_cursor: null,
         revision: "r1",
+      };
+    else if (path === "articles/search")
+      body = { hits: [], next_cursor: null, revision: "search-fixture" };
+    else if (path === "actors/search")
+      body = {
+        rows: [],
+        index: { state: "ready" },
+        truncated: false,
+        continuation: null,
       };
     else if (path === "articles/detail")
       body = {
@@ -493,25 +503,29 @@ test("browse, search, brief, related, topology and reconnect", async ({
     page.getByRole("button", { name: "Jobs", exact: true }),
   ).toHaveCount(0);
   for (const cat of [
-    "Geopolitical",
-    "Economic",
-    "Military",
-    "Information",
-    "Stability",
-    "Technology",
+    "Politics & Governance",
+    "Security & Conflict",
+    "Economy & Supply Chains",
+    "Health & Public Welfare",
+    "Environment & Resources",
+    "Science & Technology",
   ])
     await expect(
       page.getByRole("button", { name: cat, exact: true }),
     ).toBeVisible();
-  await page.getByRole("textbox", { name: "Search articles" }).fill("missing");
+  const headerSearch = page.getByRole("textbox", {
+    name: "Search articles and actors",
+  });
+  await headerSearch.fill("missing");
+  await headerSearch.press("Enter");
   await expect(
-    page.getByText("No articles match this day, category and search."),
+    page.getByText("No article title or description matches this search."),
   ).toBeVisible();
   await page.screenshot({
     path: `${captureDir}/empty-search.png`,
     fullPage: true,
   });
-  await page.getByRole("textbox", { name: "Search articles" }).fill("");
+  await page.getByRole("button", { name: "Clear search" }).click();
   await page.getByRole("button", { name: /^Open Focus Brief:/ }).click();
   await expect.poll(() => f.admissions).toEqual([]);
   await expect(
@@ -568,15 +582,17 @@ test("browse, search, brief, related, topology and reconnect", async ({
   ).toBeVisible();
   f.offline();
   await page.clock.fastForward(60_000);
+  // Transient same-scope readiness failure keeps Workspace mounted and offers local Retry.
   await expect(
-    page.getByRole("alert").filter({ hasText: "Failed to fetch" }),
+    page.getByRole("button", {
+      name: "Select node Port authority, entity",
+      exact: true,
+    }),
   ).toBeVisible();
-  await expect(page.getByLabel("API offline", { exact: true })).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Jobs", exact: true }),
-  ).toHaveCount(0);
+  await expect(page.getByLabel(/^API connection unsynced/)).toBeVisible();
   f.online();
-  await page.getByRole("button", { name: "Connect / retry" }).click();
+  await page.getByRole("button", { name: "Retry connection" }).click();
+  await expect(page.getByLabel("API connected", { exact: true })).toBeVisible();
   await expect(
     page.getByRole("button", {
       name: "Select node Port authority, entity",
@@ -653,28 +669,33 @@ test("selection controls support keyboard activation and visible focus", async (
 }) => {
   await fixtures(page);
   await gotoBulletin(page);
-  const economic = page.getByRole("button", { name: "Economic", exact: true });
+  const economic = page.getByRole("button", {
+    name: "Economy & Supply Chains",
+    exact: true,
+  });
   await economic.focus();
   await economic.press("Enter");
   await expect(economic).toHaveAttribute("aria-pressed", "true");
   await expect(
-    page.getByRole("button", { name: "Geopolitical", exact: true }),
+    page.getByRole("button", { name: "Politics & Governance", exact: true }),
   ).toHaveAttribute("aria-pressed", "false");
   await expect(
     page.getByRole("button", { name: /^Open Focus Brief:/ }),
   ).toBeVisible();
-  const search = page.getByRole("textbox", { name: "Search articles" });
+  const search = page.getByRole("textbox", {
+    name: "Search articles and actors",
+  });
   await search.focus();
   await search.press("Tab");
   // Header search precedes the category rail in the reference layout and DOM.
   // Tab visits controls in that order; it must not jump over the rail.
   for (const name of [
-    "Geopolitical",
-    "Economic",
-    "Military",
-    "Information",
-    "Stability",
-    "Technology",
+    "Politics & Governance",
+    "Security & Conflict",
+    "Economy & Supply Chains",
+    "Health & Public Welfare",
+    "Environment & Resources",
+    "Science & Technology",
   ]) {
     const category = page.getByRole("button", { name, exact: true });
     await expect(category).toBeFocused();
@@ -1008,9 +1029,7 @@ for (const changeCategory of [false, true]) {
       el.scrollTop = el.scrollHeight;
     });
     await expect
-      .poll(
-        () => cursors.filter((c) => c === "geopolitical:opaque-next").length,
-      )
+      .poll(() => cursors.filter((c) => c === "governance:opaque-next").length)
       .toBe(1);
     await expect(
       page.getByRole("progressbar", {
@@ -1020,15 +1039,17 @@ for (const changeCategory of [false, true]) {
     ).toBeVisible();
     for (let i = 0; i < 5; i++)
       await scroller.evaluate((el) => el.dispatchEvent(new Event("scroll")));
-    expect(
-      cursors.filter((c) => c === "geopolitical:opaque-next"),
-    ).toHaveLength(1);
+    expect(cursors.filter((c) => c === "governance:opaque-next")).toHaveLength(
+      1,
+    );
     await page.screenshot({
       path: `${captureDir}/next-page-loading-${changeCategory}.png`,
       fullPage: true,
     });
     if (changeCategory) {
-      await page.getByRole("button", { name: "Economic", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Economy & Supply Chains", exact: true })
+        .click();
       await expect(
         page.getByText("Economic signal", { exact: true }),
       ).toBeVisible();
@@ -1413,10 +1434,16 @@ test("desktop launcher returns to the retained intelligence bulletin", async ({
   await fixtures(page);
   await gotoBulletin(page);
   await expect(page.getByText(a.title)).toBeVisible();
-  await page.getByRole("button", { name: "server", exact: true }).click();
-  await page.getByRole("button", { name: "Open Intel", exact: true }).click();
+  await page.getByRole("button", { name: "Backend", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Open Bulletin", exact: true })
+    .click();
   await expect(page.getByText(a.title)).toBeVisible();
-  await page.getByRole("textbox", { name: "Search articles" }).fill("missing");
+  const search = page.getByRole("textbox", {
+    name: "Search articles and actors",
+  });
+  await search.fill("missing");
+  await search.press("Enter");
   await expect(page.getByText(a.title)).toHaveCount(0);
 });
 
@@ -1462,7 +1489,7 @@ test("global All follows one server cursor stream and retains rows across a fail
     const category = url.searchParams.get("category");
     const next = url.searchParams.get("cursor");
     reads.push({ category, cursor: next });
-    if (category !== "geopolitical") {
+    if (category !== "governance") {
       await route.fulfill({
         json: { rows: [a], next_cursor: null, revision: "specific" },
         headers: fixtureCors,
@@ -1533,14 +1560,12 @@ test("global All follows one server cursor stream and retains rows across a fail
   );
   expect(
     reads.some(
-      (read) => read.category === "geopolitical" && read.cursor === null,
+      (read) => read.category === "governance" && read.cursor === null,
     ),
   ).toBe(true);
   expect(
     reads
-      .filter(
-        (read) => read.category === "geopolitical" && read.cursor !== null,
-      )
+      .filter((read) => read.category === "governance" && read.cursor !== null)
       .every((read) => read.cursor === cursor),
   ).toBe(true);
   await expect(
@@ -1601,14 +1626,14 @@ for (const width of [1536, 1440, 768, 390, 320]) {
     await fixtures(page);
     await page.goto("/");
     await expect(
-      page.getByRole("button", { name: "Open Intel", exact: true }),
+      page.getByRole("button", { name: "Open Bulletin", exact: true }),
     ).toBeVisible();
     await expect(
       page.getByLabel("API connected", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText(a.title)).toHaveCount(0);
     const launcher = page.getByRole("button", {
-      name: "Open Intel",
+      name: "Open Bulletin",
       exact: true,
     });
     await expect(launcher).toHaveCount(1);
@@ -1621,12 +1646,16 @@ for (const width of [1536, 1440, 768, 390, 320]) {
     );
     expect(frame.width).toBeLessThanOrEqual(1440);
     if (width === 1536) expect(frame.width).toBe(1440);
-    const launcherBox = (await launcher.boundingBox())!;
+    const launcherBox = (await page
+      .locator("#intel-home-launcher")
+      .boundingBox())!;
     expect(
       Math.abs(launcherBox.x + launcherBox.width / 2 - width / 2),
     ).toBeLessThanOrEqual(2);
     expect(
-      Math.abs(launcherBox.y + launcherBox.height / 2 - (1000 - 64) / 2),
+      Math.abs(
+        launcherBox.y + launcherBox.height / 2 - (frame.y + frame.height / 2),
+      ),
     ).toBeLessThanOrEqual(8);
     await expect(
       page.getByRole("button", { name: "Bulletin", exact: true }),
@@ -1640,45 +1669,280 @@ for (const width of [1536, 1440, 768, 390, 320]) {
       path: `${captureDir}/web-home-${width}.png`,
       fullPage: true,
     });
+    const tile = page.getByTestId("intel-launcher-tile");
     if (width === 1536) {
       const globe = page.getByTestId("intel-globe");
       expect(
         await globe.evaluate((element) => getComputedStyle(element).filter),
-      ).toContain("18px");
+      ).toBe("none");
       await launcher.hover();
       await expect
         .poll(() =>
-          globe.evaluate((element) => getComputedStyle(element).filter),
+          tile.evaluate((element) => getComputedStyle(element).borderTopColor),
         )
-        .toContain("24px");
+        .toContain("36, 220, 227");
       await page.mouse.move(0, 0);
     }
     await launcher.focus();
     await expect
       .poll(() =>
-        page
-          .getByTestId("intel-globe")
-          .evaluate((element) => getComputedStyle(element).filter),
+        tile.evaluate((element) => getComputedStyle(element).borderTopColor),
       )
-      .toContain("24px");
+      .toContain("36, 220, 227");
+    await expect(tile).toHaveCSS("transform", "none");
+    const homeUrl = page.url();
+    const topology = page.getByRole("button", {
+      name: "Explore Topology",
+      exact: true,
+    });
+    await page.keyboard.press("Tab");
+    await expect(topology).toBeFocused();
+    await page.keyboard.press("Space");
+    await expect(page).toHaveURL(/\/topology$/);
+    await expect(page.locator("#intel-topology-workspace")).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(homeUrl);
+    await expect(launcher).toBeVisible();
+    await launcher.focus();
     await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/bulletin$/);
     await expect(
       page.getByRole("heading", { name: "Intelligence bulletin" }),
     ).toBeVisible();
     await expect(page.getByText(a.title)).toBeVisible();
     await expectFixedStatusBar(page);
-    await page.getByRole("textbox", { name: "Search articles" }).fill("harbor");
-    await page.getByRole("button", { name: "server", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Search articles and actors" })
+      .fill("harbor");
+    await page.goBack();
+    await expect(page).toHaveURL(homeUrl);
+    await expect(launcher).toBeVisible();
+    await page.goForward();
+    await expect(page).toHaveURL(/\/bulletin$/);
+    await page.getByRole("button", { name: "Backend", exact: true }).click();
     const returning = page.getByRole("button", {
-      name: "Open Intel",
+      name: "Open Bulletin",
       exact: true,
     });
     await returning.focus();
     await returning.press("Space");
     await expect(
-      page.getByRole("textbox", { name: "Search articles" }),
+      page.getByRole("textbox", {
+        name: "Search articles and actors",
+      }),
     ).toHaveValue("harbor");
     await expectFixedStatusBar(page);
+  });
+}
+
+test("Home launcher moves only its glass face through hover, press and keyboard focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await fixtures(page);
+  await page.goto("/");
+
+  const button = page.getByRole("button", {
+    name: "Open Bulletin",
+    exact: true,
+  });
+  const tile = page.getByTestId("intel-launcher-tile");
+  await expect(button).toBeVisible();
+  await expect(tile).toHaveCSS("transition-property", /transform/);
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, 0)");
+  const target = await button.boundingBox();
+  await button.hover();
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, -2)");
+  expect(await button.boundingBox()).toEqual(target);
+  await page.mouse.down();
+  await expect(tile).toHaveCSS("transform", "matrix(0.98, 0, 0, 0.98, 0, -2)");
+  expect(await button.boundingBox()).toEqual(target);
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, 0)");
+  expect(await button.boundingBox()).toEqual(target);
+
+  await button.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(button).toBeFocused();
+  await expect(button).toHaveCSS("outline-style", "solid");
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, -2)");
+  expect(await button.boundingBox()).toEqual(target);
+  await page.screenshot({ path: `${captureDir}/web-home-keyboard-focus.png` });
+});
+
+test("Home keeps the footer's status truthful through a readiness outage and recovery", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const state = await fixtures(page);
+  await page.goto("/");
+  const home = page.locator("#intel-home");
+  const connected = page.getByLabel("API connected", { exact: true });
+  const stale = page.getByLabel(/^API connection unsynced/);
+  const oldClaim = home.getByText("Live Relay Ready", { exact: true });
+  await expect(home).toBeVisible();
+  await expect(connected).toBeVisible();
+  await expect(oldClaim).toHaveCount(0);
+  state.offline();
+  await page.clock.fastForward(60_000);
+  await expect(stale).toBeVisible();
+  await expect(connected).toHaveCount(0);
+  await expect(home).toBeVisible();
+  await expect(oldClaim).toHaveCount(0);
+  state.online();
+  await page.getByRole("button", { name: "Retry connection" }).click();
+  await expect(connected).toBeVisible();
+  await expect(stale).toHaveCount(0);
+  await expect(oldClaim).toHaveCount(0);
+});
+
+for (const width of [1440, 390]) {
+  test(`background jobs keeps a scrolled workspace and returns focus at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await fixtures(page);
+    await page.route(/\/api\/v1\/articles\?/, (route) =>
+      route.fulfill({
+        json: {
+          rows: [
+            a,
+            ...Array.from({ length: 12 }, (_, index) => ({
+              ...a,
+              id: `update-${index}`,
+              title: `Desk update ${index}`,
+            })),
+          ],
+          next_cursor: null,
+          revision: "jobs-pane-fixture",
+        },
+        headers: fixtureCors,
+      }),
+    );
+    await gotoBulletin(page);
+    await page
+      .getByRole("button", {
+        name: `Open Focus Brief: ${a.title}`,
+        exact: true,
+      })
+      .click();
+    await page.getByRole("button", { name: "Return to Bulletin" }).click();
+    const sort = page.getByRole("button", { name: "Hottest", exact: true });
+    await sort.click();
+    await expect(page.getByTestId("article-card-update-11")).toBeAttached();
+    const list = page.getByTestId("article-list-scroll");
+    const scrollTop = await list.evaluate((element) => {
+      element.scrollTop = 260;
+      return element.scrollTop;
+    });
+    expect(scrollTop).toBeGreaterThan(0);
+    const statusBar = page.locator("#intel-status-bar");
+    const nav = statusBar.getByRole("button", {
+      name: "Bulletin",
+      exact: true,
+    });
+    const navBox = await nav.boundingBox();
+    const frame = page.locator("#intel-content-frame");
+    const initialFrame = (await frame.boundingBox())!;
+    const trigger = statusBar.getByRole("button", {
+      name: "Background jobs",
+      exact: true,
+    });
+    const jobs = page.getByRole("complementary", { name: "Background jobs" });
+    const close = jobs.getByRole("button", {
+      name: "Close background jobs",
+      exact: true,
+    });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await expect(jobs).toHaveCSS("transform", "none");
+    const openFrame = (await frame.boundingBox())!;
+    const jobsBox = (await jobs.boundingBox())!;
+    if (width === 1440) {
+      expect(openFrame.width).toBeLessThan(initialFrame.width);
+      expect(jobsBox.x).toBeGreaterThanOrEqual(
+        openFrame.x + openFrame.width - 1,
+      );
+    } else {
+      expect(openFrame).toEqual(initialFrame);
+      await expect(jobs).toBeInViewport({ ratio: 1 });
+    }
+    expect(await nav.boundingBox()).toEqual(navBox);
+    await expect(nav).toBeInViewport({ ratio: 1 });
+    await expect(
+      jobs.getByText("Retained days", { exact: true }),
+    ).toBeVisible();
+    const brief = jobs.getByRole("button", {
+      name: "Focus Brief",
+      exact: true,
+    });
+    await brief.click();
+    await expect(brief).toHaveAttribute("aria-pressed", "true");
+    await expect(jobs.getByText("Retained days", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(jobs.getByText("Published", { exact: true })).toBeVisible();
+    await expect(sort).toHaveAttribute("aria-pressed", "true");
+    await page.screenshot({ path: `${captureDir}/web-jobs-pane-${width}.png` });
+    await close.focus();
+    await page.keyboard.press("Enter");
+    await expect(jobs).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(await list.evaluate((element) => element.scrollTop)).toBe(scrollTop);
+    expect(await frame.boundingBox()).toEqual(initialFrame);
+
+    await page.keyboard.press("Space");
+    await expect(brief).toHaveAttribute("aria-pressed", "true");
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(jobs).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    expect(await list.evaluate((element) => element.scrollTop)).toBe(scrollTop);
+
+    const resizedWidth = width === 1440 ? 390 : 1440;
+    await page.setViewportSize({ width: resizedWidth, height: 900 });
+    await expect(nav).toHaveText(resizedWidth < 600 ? "Intel" : "intelligence");
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+
+    const search = page.getByRole("textbox", {
+      name: "Search articles and actors",
+    });
+    await search.focus();
+    await page.setViewportSize({ width, height: 900 });
+    await expect(nav).toHaveText(width < 600 ? "Intel" : "intelligence");
+    await expect(search).toBeFocused();
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
+    await search.fill("retained workspace");
+    await expect(jobs).toBeVisible();
+    await expect(search).toHaveValue("retained workspace");
+    expect(await nav.boundingBox()).toEqual(navBox);
+
+    await page
+      .getByRole("button", {
+        name: `Open Focus Brief: ${a.title}`,
+        exact: true,
+      })
+      .press("Enter");
+    await expect(page).toHaveURL(/\/brief\?run=r1&id=a1$/);
+    await expect(jobs.getByText("Published", { exact: true })).toBeVisible();
+    await expect(brief).toHaveCount(0);
+    expect(await nav.boundingBox()).toEqual(navBox);
+    await nav.click();
+    await expect(search).toHaveValue("retained workspace");
+    await expect(brief).toHaveAttribute("aria-pressed", "true");
+    await expect(jobs).toBeVisible();
   });
 }
 
@@ -1689,7 +1953,7 @@ for (const width of [1440, 768, 390, 320]) {
     await fixtures(page);
     await page.setViewportSize({ width, height: 1100 });
     await gotoBulletin(page);
-    for (const name of ["Geopolitical", "Economic"]) {
+    for (const name of ["Politics & Governance", "Economy & Supply Chains"]) {
       await page.getByRole("button", { name, exact: true }).click();
       const feed = page.locator("#intel-article-feed");
       const day = feed.getByRole("button", { name: /^Retained day / });
@@ -1717,7 +1981,7 @@ for (const width of [1440, 768, 390, 320]) {
         .toBe("absolute");
       const openBox = (await article.boundingBox())!;
       expect(openBox.y).toBe(closedTop);
-      if (name === "Geopolitical")
+      if (name === "Politics & Governance")
         await page.screenshot({
           path: `${captureDir}/bulletin-day-menu-${width}.png`,
           fullPage: false,
@@ -1851,11 +2115,7 @@ for (const referenceWidth of [1440, 1280, 768, 390, 320]) {
     );
     await expect(targetTile).toHaveCSS("animation-name", "none");
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    await expect
-      .poll(() =>
-        targetTile.evaluate((el) => getComputedStyle(el).animationName),
-      )
-      .toContain("intel-topology-focus");
+    await expect(targetTile).toHaveCSS("animation-name", "none");
     await page.emulateMedia({ reducedMotion: "reduce" });
     for (const width of [referenceWidth]) {
       await page.setViewportSize({ width, height: 1100 });
@@ -1999,7 +2259,7 @@ test("brief source image fits its full aspect ratio and bulletin has no details 
   await expect(page.getByText(/VIEW_DETAILS/)).toHaveCount(0);
   const card = page.getByTestId("article-card-a1");
   const category = await card
-    .getByText("GEOPOLITICAL", { exact: true })
+    .getByText("Legacy category · GEOPOLITICAL", { exact: true })
     .boundingBox();
   const date = await card
     .getByText("2026-10-25", { exact: true })
@@ -2042,7 +2302,7 @@ test("brief source image fits its full aspect ratio and bulletin has no details 
   }
 });
 
-test("Rust host metrics reach the status bar and refresh failures remain honest", async ({
+test("Rust host metrics update status bar pressure colors and clear unavailable samples", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -2050,34 +2310,56 @@ test("Rust host metrics reach the status bar and refresh failures remain honest"
   const live = await installLiveFixture(page);
   live.metrics({
     cpu_percent: 37,
-    memory_percent: 62,
-    disk_percent: 48,
+    memory_percent: 85,
+    disk_percent: 95,
     network_kbps: 0,
   });
   await gotoBulletin(page);
   const bar = page.locator("#intel-status-bar");
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU 37%");
-  await expect(bar.locator("#intel-status-metric-memory")).toHaveText(
-    "MEM 62%",
+  const cpu = bar.locator("#intel-status-metric-cpu");
+  const memory = bar.locator("#intel-status-metric-memory");
+  const disk = bar.locator("#intel-status-metric-disk");
+  await expect(cpu).toHaveText("CPU 37%");
+  await expect(memory).toHaveText("MEM 85%");
+  await expect(disk).toHaveText("DSK 95%");
+  await expect(cpu.getByText("37%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
   );
-  await expect(bar.locator("#intel-status-metric-disk")).toHaveText("DSK 48%");
+  await expect(memory.getByText("85%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(241, 200, 75)",
+  );
+  await expect(disk.getByText("95%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(242, 128, 160)",
+  );
   await expect(
     bar.getByRole("group", { name: "NET 0 KB/s", exact: true }),
   ).toBeVisible();
   await bar.screenshot({ path: `${captureDir}/host-metrics-status.png` });
   live.metrics({
     cpu_percent: 0,
-    memory_percent: 62,
-    disk_percent: 48,
+    memory_percent: 91,
+    disk_percent: 81,
     network_kbps: 0,
   });
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU 0%", {
-    timeout: 12000,
-  });
+  await expect(cpu).toHaveText("CPU 0%", { timeout: 12000 });
+  await expect(cpu.getByText("0%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
+  );
+  await expect(disk.getByText("81%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
+  );
   live.disconnect();
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU —", {
-    timeout: 15000,
-  });
+  await expect(cpu).toHaveText("CPU —", { timeout: 15000 });
+  for (const metric of [cpu, memory, disk])
+    await expect(metric.getByText("—", { exact: true })).toHaveCSS(
+      "color",
+      "rgb(129, 146, 164)",
+    );
   await expect(bar.getByLabel("API connected")).toBeVisible();
 });
 
@@ -2168,7 +2450,7 @@ test("Home, Bulletin, Brief and inference Topology routes survive reload and his
     .getByRole("button", { name: "Return to Bulletin", exact: true })
     .click();
   await expect(page).toHaveURL(/\/bulletin$/);
-  await page.getByRole("button", { name: "server", exact: true }).click();
+  await page.getByRole("button", { name: "Backend", exact: true }).click();
   await expect(page).toHaveURL(/\/home$/);
   expect(state.requests).toContain("articles/detail");
 });
@@ -2293,21 +2575,8 @@ test("manual topology zoom survives updates and node drag cancellation stays saf
   await page.goto("/topology?seed=actor1");
   const viewport = page.locator("#intel-topology-viewport");
   const focus = viewport.locator('[data-role="focus"] [data-tile="node"]');
+  const canvas = viewport.locator("canvas").first();
   await expect(focus).toBeVisible({ timeout: 20000 });
-  await expect
-    .poll(() =>
-      focus.evaluate(
-        (el) =>
-          el
-            .getAnimations()
-            .find(
-              (animation) =>
-                (animation as CSSAnimation).animationName ===
-                "intel-topology-arrive",
-            )?.playState,
-      ),
-    )
-    .toBe("finished");
   const zoom = page.locator("#intel-topology-neighborhood").getByText(/^ZOOM:/);
   async function stableZoom() {
     let previous = "";
@@ -2333,6 +2602,8 @@ test("manual topology zoom survives updates and node drag cancellation stays saf
     target.x + target.width / 2,
     target.y + target.height / 2,
   );
+  // Wait for Three's animation tick to register the hover before wheeling.
+  await expect(canvas).toHaveClass(/clickable/);
   await page.mouse.wheel(0, -250);
   await expect(zoom).not.toHaveText(initial);
   const manual = await stableZoom();
@@ -2350,7 +2621,6 @@ test("manual topology zoom survives updates and node drag cancellation stays saf
   await focus.scrollIntoViewIfNeeded();
   const tile = (await focus.boundingBox())!;
   const center = { x: tile.x + tile.width / 2, y: tile.y + tile.height / 2 };
-  const canvas = viewport.locator("canvas").first();
   // Reentrant pointer cancellation can occur while the graph library dispatches
   // its synthetic pointerup during drag-end cleanup (for example on pointer leave).
   await canvas.evaluate((element) => {
@@ -2554,7 +2824,7 @@ test("pending Brief follows push progress, resyncs after reconnect and stops RES
   await page
     .getByRole("button", { name: "Background jobs", exact: true })
     .click();
-  const jobs = page.getByRole("menu");
+  const jobs = page.getByRole("complementary", { name: "Background jobs" });
   await expect(jobs.getByText("Article body", { exact: true })).toBeVisible();
   await expect(jobs.getByText("Completed", { exact: true })).toBeVisible();
   await expect(jobs.getByText("indexed", { exact: true })).toBeVisible();
@@ -2585,28 +2855,33 @@ test.describe("revamp connection scene", () => {
       page.getByRole("status", { name: "Checking local API…" }),
     ).toBeVisible();
     await expect(page.locator("canvas")).toHaveCount(1);
-    await expect
-      .poll(() =>
-        page
-          .locator("#intel-landing-status")
-          .evaluate((node) => Number(getComputedStyle(node).opacity)),
-      )
-      .toBeGreaterThan(0.95);
+    const statusMessage = page.locator("#intel-landing-status");
+    await expect(statusMessage).toHaveCSS("opacity", "1");
+    await expect(statusMessage).toHaveCSS("animation-name", "none");
     const stage = (await page.locator("#intel-landing").boundingBox())!;
     const canvas = (await page.locator("canvas").boundingBox())!;
     const bar = (await page.locator("#intel-status-bar").boundingBox())!;
     expect(stage.x).toBe(0);
-    expect(stage.y).toBe(0);
+    expect(stage.y).toBeGreaterThanOrEqual(0);
     expect(
       Math.abs(stage.width - (await page.evaluate(() => innerWidth))),
     ).toBeLessThanOrEqual(1);
     expect(
       Math.abs(
-        stage.height + bar.height - (await page.evaluate(() => innerHeight)),
+        stage.y +
+          stage.height +
+          bar.height -
+          (await page.evaluate(() => innerHeight)),
       ),
     ).toBeLessThanOrEqual(1);
     expect(Math.abs(canvas.width - stage.width)).toBeLessThanOrEqual(1);
     expect(Math.abs(canvas.height - stage.height)).toBeLessThanOrEqual(1);
+    const status = (await statusMessage.boundingBox())!;
+    const scale = await page
+      .locator("html")
+      .evaluate((element) => Number(getComputedStyle(element).zoom));
+    const markBottom = canvas.y + canvas.height * 0.59;
+    expect(status.y - markBottom).toBeGreaterThanOrEqual(12 * scale - 1);
 
     await page.screenshot({
       path: `${captureDir}/landing-orbit.png`,
@@ -2615,48 +2890,42 @@ test.describe("revamp connection scene", () => {
     await expect(
       page.getByRole("button", { name: "Retry connection checks" }),
     ).toHaveCount(0);
-    // Advance a real scene through arrival and acceleration for the retained video.
-    await page.waitForTimeout(1000);
     ready.resolve();
-    for (const [index, label] of [
-      "Local API reachable",
-      "Intel service identified",
-      "API compatible",
-      "Storage ready",
-      "Workspace readiness passed",
-    ].entries()) {
-      await expect(
-        page.getByRole("status", { name: label, exact: true }),
-      ).toBeVisible({ timeout: 5000 });
-      await expect(
-        page
-          .getByRole("list", { name: "Connection checks" })
-          .getByRole("listitem"),
-      ).toHaveCount(index + 1);
-      await expect(
-        page.getByRole("button", { name: "Open Intel", exact: true }),
-      ).toHaveCount(0);
-    }
     await expect(
-      page.getByRole("status", {
-        name: "All connections healthy",
-        exact: true,
-      }),
-    ).toBeVisible({ timeout: 5000 });
-    await page.screenshot({
-      path: `${captureDir}/landing-core-green.png`,
-      fullPage: true,
+      page.getByRole("button", { name: "Open Bulletin", exact: true }),
+    ).toBeVisible({ timeout: 2000 });
+  });
+  test("authenticated readiness admits Home before an orbit timer fires", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.addInitScript(() => {
+      const timers: Window = window;
+      const schedule = timers.setTimeout.bind(timers);
+      // Freeze just the orbit sequence. Query notifications and React's
+      // scheduler still need ordinary browser time to deliver readiness.
+      timers.setTimeout = (handler, delay, ...args) =>
+        schedule(handler, delay === 3000 ? 60_000 : delay, ...args);
     });
-    await expect(
-      page.getByRole("status", { name: "Workspace ready", exact: true }),
-    ).toBeVisible({ timeout: 5000 });
-    await page.screenshot({
-      path: `${captureDir}/landing-core-blue.png`,
-      fullPage: true,
+    await fixtures(page);
+    const ready = deferred();
+    await page.route("**/api/v1/health/ready", async (route) => {
+      await ready.promise;
+      await route.fallback();
     });
+    await page.goto("/");
+    await expect(page.locator("#intel-landing")).toBeVisible();
+    const launch = page.getByRole("button", {
+      name: "Open Bulletin",
+      exact: true,
+    });
+    await expect(launch).toHaveCount(0);
+    ready.resolve();
+    await expect(launch).toBeVisible({ timeout: 2000 });
+    await launch.click();
     await expect(
-      page.getByRole("button", { name: "Open Intel", exact: true }),
-    ).toBeVisible({ timeout: 10000 });
+      page.getByRole("heading", { name: "Intelligence bulletin" }),
+    ).toBeVisible();
   });
   test("landing fallback honors reduced motion without WebGL", async ({
     page,
@@ -2692,14 +2961,23 @@ test.describe("revamp connection scene", () => {
     });
     ready.resolve();
     await expect(
-      page.getByRole("button", { name: "Open Intel", exact: true }),
+      page.getByRole("button", { name: "Open Bulletin", exact: true }),
     ).toBeVisible();
   });
 });
 
-test("bulletin skeleton reserves the loaded card height", async ({ page }) => {
+test("bulletin skeleton reserves the loaded image card height", async ({
+  page,
+}) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await fixtures(page);
+  const image = "http://images.fixture.test/skeleton.svg";
+  await page.route(image, (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="#243f50"/></svg>',
+    }),
+  );
+  await fixtures(page, true, image, { image_url: image });
   const ready = deferred();
   await page.route(/\/api\/v1\/articles\?/, async (route) => {
     await ready.promise;
@@ -2715,6 +2993,62 @@ test("bulletin skeleton reserves the loaded card height", async ({ page }) => {
   expect(
     Math.abs((await card.boundingBox())!.height - height),
   ).toBeLessThanOrEqual(1);
+});
+
+test.describe("coarse pointer at the narrowest Bulletin width", () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 1000 } });
+  test("keeps the first text-only article close and primary controls reachable", async ({
+    page,
+  }) => {
+    await fixtures(page, true, undefined, {
+      title: "Short retained article",
+      description: "",
+      source_name: "",
+      source_domain: "",
+      author: "",
+    });
+    await gotoBulletin(page);
+    const card = page
+      .getByRole("button", { name: "Open Focus Brief: Short retained article" })
+      .first();
+    await expect(card).toBeVisible();
+    const [box, scale] = await Promise.all([
+      card.boundingBox(),
+      page
+        .locator("html")
+        .evaluate((element) => Number(getComputedStyle(element).zoom)),
+    ]);
+    expect(box!.y).toBeLessThanOrEqual(270);
+    expect(box!.height).toBeLessThan(154 * scale);
+    await expect(card.getByRole("img")).toHaveCount(0);
+
+    const workstation = page.getByRole("group", {
+      name: "Workstation actions",
+    });
+    const feed = page.getByRole("group", { name: "Feed controls" });
+    const category = page.getByRole("group", { name: "Categories" });
+    const controls = [
+      workstation.getByRole("button", { name: "Backend", exact: true }),
+      workstation.getByRole("button", { name: "Bulletin", exact: true }),
+      workstation.getByRole("button", { name: "Background jobs", exact: true }),
+      page.getByRole("textbox", { name: "Search articles and actors" }),
+      category.getByRole("button", {
+        name: "Politics & Governance",
+        exact: true,
+      }),
+      feed.getByRole("button", { name: /^Retained day/ }),
+      feed.getByRole("button", { name: "Latest", exact: true }),
+      feed.getByRole("button", { name: "Hottest", exact: true }),
+      feed.getByRole("button", { name: "Refresh feed", exact: true }),
+    ];
+    for (const control of controls) {
+      await expect(control).toBeVisible();
+      const target = (await control.boundingBox())!;
+      expect(target.width).toBeGreaterThanOrEqual(44);
+      expect(target.height).toBeGreaterThanOrEqual(44);
+    }
+    await page.screenshot({ path: `${captureDir}/bulletin-coarse-320.png` });
+  });
 });
 
 for (const width of [1440, 390]) {
@@ -2799,3 +3133,233 @@ test("HTTP article images are allowed by the image CSP and render", async ({
     .poll(() => img.evaluate((el) => (el as HTMLImageElement).naturalWidth))
     .toBe(80);
 });
+
+for (const width of [1440, 320]) {
+  test(`topology summary requires explicit generation and keeps eight evidence facets at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await fixtures(page);
+    const facets = [
+      ["current_state", "Current State"],
+      ["significant_developments", "Significant Developments"],
+      ["actor_relationships", "Actor Relationships"],
+      ["cross_domain_implications", "Cross-Domain Implications"],
+      ["emerging_signals", "Emerging Signals"],
+      ["conditional_outlook", "Conditional Outlook"],
+      ["evidence", "Evidence"],
+      ["limitations", "Limitations"],
+    ];
+    const item = {
+      text: "The retained claim reports the port closure.",
+      epistemic: "recorded",
+      node_ids: ["claim1"],
+      edge_ids: [],
+      member_ids: [],
+      receipts: [],
+      basis: [1],
+    };
+    const brief = {
+      format_version: 2,
+      basis_key: "captured-evidence-route-v1",
+      seed: { Claim: "claim1" },
+      seed_label: "Port closure",
+      overview: item,
+      connections: [],
+      interpretation: [],
+      limits: [],
+      references: [
+        {
+          n: 1,
+          target: { Node: "claim1" },
+          label: "Retained claim from Fixture Wire",
+        },
+      ],
+      coverage: {
+        status: "limited",
+        depth: 1,
+        cycle_scope: "AllRetained",
+        admitted_nodes: 2,
+        admitted_edges: 1,
+        discovered_nodes: 3,
+        discovered_edges: 2,
+        omitted_nodes: 1,
+        omitted_edges: 1,
+        unresolved_endpoints: 0,
+        exploration_exhausted: true,
+        payload_reads_skipped: 0,
+      },
+      facets: facets.map(([facet]) => ({
+        facet,
+        items: facet === "current_state" ? [item] : [],
+        empty_reason:
+          facet === "current_state"
+            ? null
+            : "No supported retained evidence for this facet.",
+      })),
+    };
+    let state = "recorded";
+    const actions: unknown[] = [];
+    await page.route("**/api/v1/topology?**", (route) =>
+      route.fulfill({
+        json: {
+          root_label: "Port closure",
+          nodes: [
+            {
+              id: "claim1",
+              label: "Port closure",
+              kind: "Claim",
+              detail: "Retained evidence",
+              topology_seed: { Claim: "claim1" },
+              is_root: true,
+            },
+            {
+              id: "actor1",
+              label: "Harbor Authority",
+              kind: "Entity",
+              detail: "Recorded source actor",
+              topology_seed: { Actor: "actor1" },
+            },
+          ],
+          edges: [
+            { id: "edge1", from: "actor1", to: "claim1", label: "concerns" },
+          ],
+          findings: { gaps: [] },
+          has_continuation: false,
+          neighborhood_brief: brief,
+        },
+      }),
+    );
+    const delivery = () =>
+      state === "failed"
+        ? {
+            kind: "failed",
+            brief,
+            diagnostic: {
+              kind: "rejected",
+              message:
+                "The generated interpretation cited an unknown record. Recorded evidence was retained.",
+            },
+          }
+        : state === "generated"
+          ? {
+              kind: "generated",
+              brief,
+              route: "fixture/summarization",
+              host_notes: [],
+            }
+          : { kind: state, brief };
+    await page.route("**/api/v1/topology/summary?**", (route) =>
+      route.fulfill({ json: delivery() }),
+    );
+    await page.route("**/api/v1/topology/summary/generate", async (route) => {
+      actions.push(route.request().postDataJSON());
+      state = actions.length === 1 ? "pending" : "generated";
+      await route.fulfill({ json: delivery() });
+    });
+    await page.goto("/topology?seed=claim1");
+    const title = page.getByRole("heading", {
+      name: "Neighborhood summary",
+      exact: true,
+    });
+    await expect(title).toBeVisible();
+    for (const [, name] of facets)
+      await expect(
+        page.getByRole("heading", { name, exact: true }),
+      ).toBeVisible();
+    expect(actions).toEqual([]);
+    await title.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: `${captureDir}/topology-summary-recorded-${width}.png`,
+      fullPage: true,
+    });
+    await page
+      .getByRole("button", { name: "Generate summary", exact: true })
+      .click();
+    await expect(
+      page.getByRole("button", { name: "Generation pending", exact: true }),
+    ).toBeDisabled();
+    expect(actions).toEqual([{ seed: "claim1", basis: brief.basis_key }]);
+    await page.screenshot({
+      path: `${captureDir}/topology-summary-pending-${width}.png`,
+      fullPage: true,
+    });
+    state = "failed";
+    await page
+      .getByRole("button", { name: "Refresh summary status", exact: true })
+      .click();
+    await expect(page.getByText(/Generation unavailable:/)).toBeVisible();
+    await expect(
+      page.getByText(/retained claim reports the port closure/),
+    ).toBeVisible();
+    expect(actions).toHaveLength(1);
+    await page.screenshot({
+      path: `${captureDir}/topology-summary-failed-${width}.png`,
+      fullPage: true,
+    });
+    await page
+      .getByRole("button", { name: "Retry summary", exact: true })
+      .click();
+    await expect(
+      page.getByText("Generated with fixture/summarization", { exact: true }),
+    ).toBeVisible();
+    expect(actions).toHaveLength(2);
+    await page.screenshot({
+      path: `${captureDir}/topology-summary-generated-${width}.png`,
+      fullPage: true,
+    });
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+  });
+}
+
+for (const width of [320, 1440]) {
+  test(`article domain authority keeps historical Economic explicit at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await fixtures(page, true, "", {
+      category: "economic",
+      categories: ["economic", "human"],
+      taxonomy_version: "strategic-domains-v1",
+      admission_state: "admitted",
+      publication_version: "atlas-admission-publication-v3",
+    });
+    await gotoBulletin(page);
+    await expect(
+      page
+        .getByTestId("article-card-a1")
+        .getByText("Legacy category · ECONOMIC", { exact: true }),
+    ).toBeVisible();
+    await page.screenshot({
+      path: `${captureDir}/article-domain-legacy-${width}.png`,
+      fullPage: true,
+    });
+    await fixtures(page, true, "", {
+      category: "economic",
+      categories: ["economic"],
+      taxonomy_version: "strategic-domains-v1",
+      admission_state: "admitted",
+      publication_version: "atlas-admission-publication-v4",
+    });
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Intelligence bulletin", exact: true }),
+    ).toBeVisible();
+    const card = page.getByTestId("article-card-a1");
+    await expect(
+      card.getByText("Economy & Supply Chains", { exact: true }),
+    ).toBeVisible();
+    const overflow = await card.evaluate(
+      (el) => el.scrollWidth > el.clientWidth + 1,
+    );
+    expect(overflow).toBe(false);
+    await page.screenshot({
+      path: `${captureDir}/article-domain-current-${width}.png`,
+      fullPage: true,
+    });
+  });
+}

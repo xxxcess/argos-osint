@@ -2025,9 +2025,9 @@ async fn ask_claims(
         "atlas-claims:{}",
         crate::nlp::cache::key(&serde_json::json!([system, user, settings.defaults]))
     );
-    let scope = crate::recon::model_exec::OperationScope::new(&id, "claim_assessor");
+    let scope = crate::model_exec::OperationScope::new(&id, "claim_assessor");
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (text, report) = crate::recon::model_exec::execute_chat(
+    let (text, report) = crate::model_exec::execute_chat(
         &auth,
         &settings,
         &scope,
@@ -2040,8 +2040,7 @@ async fn ask_claims(
         false,
     )
     .await?;
-    let (_, secrets) =
-        crate::recon::model_exec::resolve_role_routes(&auth, &settings, "claim_assessor");
+    let (_, secrets) = crate::model_exec::resolve_role_routes(&auth, &settings, "claim_assessor");
     let history: Vec<String> = report
         .history
         .iter()
@@ -2211,6 +2210,8 @@ mod tests {
             seen_at: String::new(),
             author: String::new(),
             image_url: String::new(),
+            categories: Vec::new(),
+            admitted_at: String::new(),
         }
     }
 
@@ -2416,7 +2417,7 @@ mod tests {
     fn significance_keeps_every_tier_and_ignores_domain_and_provider() {
         let origins = vec![origin("us", 1, 1.0), origin("de", 3, 0.4)];
         let articles = vec![
-            article("hot", "military", "us", "One", "", 1.0),
+            article("hot", "security", "us", "One", "", 1.0),
             article("cold", "economic", "de", "Two", "", 0.2),
             article("wire", "unk", "us", "Three", "", 1.0),
         ];
@@ -2442,7 +2443,7 @@ mod tests {
             .map(|index| {
                 article(
                     &format!("a{index:02}"),
-                    "military",
+                    "security",
                     "us",
                     "Title",
                     "",

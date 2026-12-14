@@ -8,11 +8,11 @@ On-demand analytical refresh requires complete retained acquisition coverage, ma
 
 **Intel brief cleanup (Stage 1).** The order is local baseline → NLP annotation (cached by prose hash) → conditional Classifier → local verbatim removals → revalidation, span maps and content hash (`intel_recon::clean_body`). NLP mentions in the body that the title or description also names become **keep-anchors** (`nlp_anchors`), along with title/description proper-noun tokens. A short block naming such an entity (for example "the harbour master said…") is kept without a model decision. Anchors only add keep-confidence; they never make a block removable. Without NLP, title/description tokens remain the anchors and Stage 1 completes with a diagnostic.
 
-Argos embeds pinned Compromise 14.18.0 and dates 3.9.0 through rquickjs 0.14.0. No Node, browser, loader, network or subprocess is used at runtime. Candidate tags rank source passages; existing identifier, ownership, claim and publication gates remain authoritative.
+Fleetworks embeds pinned Compromise 14.18.0 and dates 3.9.0 through rquickjs 0.14.0. No Node, browser, loader, network or subprocess is used at runtime. Candidate tags rank source passages; existing identifier, ownership, claim and publication gates remain authoritative. The Embedded companion, built with NLP support, runs this engine on macOS and Linux and warms it at startup; a Distributed Mac app receives gateway results.
 
 Standalone calendar months tagged Person are excluded in temporal contexts (for example “in August” or a matching retained date span). Full names such as August Wilson and May Chen remain eligible. The guard applies to article Actors, ingest Related overlap and investigation entity preparation. Failed article metadata retains bounded parser flags as well as status, so unavailable inventory can be diagnosed without triggering a model fallback. Explicit NLP cache connections use initialized lightweight Stores and never repeat migrations or attach vectors.
 
-[![NLP evidence flow](../../diagrams/nlp-preprocessing.svg)](../../diagrams/nlp-preprocessing.html)
+![NLP evidence flow](../../diagrams/nlp-preprocessing.svg)
 
 ## Actor label maintenance
 
@@ -87,7 +87,7 @@ Historical measurements below concern the earlier three-mode implementation. The
 
 These are single observations from a concurrent offline test suite on the local host. They establish byte/count and evidence acceptance, not throughput or latency targets. No live provider token usage was available. The small gold set exercises clean/noisy English, missing entities, numerical disputes, multilingual prose, code and structured extracts; it does not establish broad entity accuracy or production workload savings.
 
-The earlier implementation validation passed `cargo fmt --all --check`, both locked no-default-features Clippy lanes with `-D warnings`, and both workspace test lanes with `ARGOS_EMBED` unset. NLP enabled: 187 binary, 724 core and 3 fixture checks passed. NLP disabled: 187 binary, 719 core and 3 fixture checks passed. Each lane retained eight ignored tests. CI includes both lanes on the existing macOS Intel/ARM and Linux x86/ARM matrix; those remote runs are separate from this local validation.
+The earlier implementation validation passed `cargo fmt --all --check`, both locked no-default-features Clippy lanes with `-D warnings`, and both workspace test lanes with `ARGOS_EMBED` unset. Both the NLP-enabled and NLP-disabled lanes passed. CI includes both lanes on the existing macOS Intel/ARM and Linux x86/ARM matrix; those remote runs are separate from this local validation.
 
 ## Investigative coverage and publication
 
@@ -99,7 +99,7 @@ Semantic assessments submit at most eight ID-addressed items with a shared dicti
 
 Model proposals cite compact evidence IDs and **source-absolute**, half-open UTF-8 byte spans (not window-relative offsets), or exact JSON pointers. Native pointer windows include their byte span in the canonical JSON artifact, including preceding siblings; entity mentions validate within that window and decode JSON escapes. Rust hydrates acquisition metadata, provenance, canonical IDs, snapshot identity and initial assessments, and rejects unknown IDs or citations outside supplied windows. Proposal text is concise; the original source is never prefix-cut. Multi-window reconciliation revisits each original window with bounded retained proposals, preserving prior limitations and late corrections. Its checkpoints are derivations, not new evidence roots.
 
-Request measurements, compatibility migration and scoped visual checks are recorded in the [insight reliability acceptance](../../../.planning/2026-10-12-insight-reliability/acceptance.md).
+Request measurements, compatibility migration and scoped visual checks are recorded in the [insight reliability acceptance](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-10-12-insight-reliability/acceptance.md).
 
 Atlas collection-v1 supplies complete original title and description to local candidate inventory only. It makes no claims, fidelity, inference or publication requests; see [Atlas classification and Related](atlas-classification-and-related-articles.md). Full article reasoning requires retained acquisition evidence, complete Claim Assessor coverage and complete Synthesis coverage; rewritten display text cannot certify completeness. Recon requires completed required tasks, at least two substantive roots with different artifacts, and a faithful cited premise. Search snippets and duplicate acquisitions do not satisfy the gate. Caps disclose partial enumeration and do not stop window coverage.
 
@@ -115,7 +115,7 @@ Typed passed support/contradiction receipts identify exact retained passages and
 
 The following measurements describe the earlier 2026-10-11 implementation, rather than validation of the current policy.
 
-The final locked feature lanes passed formatting, strict Clippy and workspace tests with `ARGOS_EMBED` unset: 188 binary tests in each lane, 739 core tests with NLP disabled, 744 with NLP enabled, and three search fixtures in each. Each lane has nine ignored tests. Scoped visual review inspected 44 current Intel confidence/lifecycle captures and nine Brain captures. Existing map/icon font fallback and live terminal/provider behavior remain outside that visual certification.
+The final locked feature lanes passed formatting, strict Clippy and workspace tests with `ARGOS_EMBED` unset, with NLP both disabled and enabled. Scoped visual review covered the Intel confidence/lifecycle and Brain captures. Existing map/icon font fallback and live terminal/provider behavior remain outside that visual certification.
 
 Historical pre-SurrealDB verification: the separate default-feature vector lane passed both cached MiniLM tests: paraphrase ranking and LanceDB/Store retrieval of the expected memory ID. The restored LanceDB-only Atlas publication rollback/retry fixture also passed; its missing test imports/helper alias were repaired without changing production behavior.
 
@@ -140,7 +140,7 @@ For the 53,711-byte scripted summary source, serialized request bodies were 12,8
 
 ## Classifier-owned cleanup and mode decisions (2026-10-13)
 
-Article/prompt mode classification and page cleanup run through the complete Classifier chain. With a native Jev route they are bounded decisions (questions keyed by stable mode / block IDs, strict labels); otherwise the first chat-capable fallback receives the equivalent JSON contract. Cleanup answers keep/remove per known block ID and Rust computes the irrelevant ranges, so retained text stays verbatim. Memory predicate/time relevance runs on Evidence Curator; identity checks on Entity Resolver; assessment batches are partitioned by owning role (≤8). Figure: [recon-turn](../../diagrams/recon-turn.html).
+Article/prompt mode classification and page cleanup run through the complete Classifier chain. With a native Jev route they are bounded decisions (questions keyed by stable mode / block IDs, strict labels); otherwise the first chat-capable fallback receives the equivalent JSON contract. Cleanup answers keep/remove per known block ID and Rust computes the irrelevant ranges, so retained text stays verbatim. Memory predicate/time relevance runs on Evidence Curator; identity checks on Entity Resolver; assessment batches are partitioned by owning role (≤8).
 
 ## Claim-specific Intel inference evidence (2026-10-16)
 

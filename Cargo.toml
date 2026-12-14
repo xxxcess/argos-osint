@@ -2,15 +2,29 @@
 resolver = "2"
 members = [
     "crates/argos-osint-core",
-    "crates/argos-osint-bin",
     "crates/argos-osint-api",
-    "crates/argos-api-host",
+    "services/api-host",
+    "services/search-index",
+    "crates/fleetworks-contracts",
+    "crates/fleetworks-workstation",
+    "crates/fleetworks-broker",
+    "crates/fleetworks-jobs",
+    "apps/fleetworks-desktop",
+    "tools/bbk-trainer",
 ]
+
+# Default to the desktop app only. IDE "Run Tests" (F9) builds the entire workspace,
+# but `cargo build` / `cargo check` without `-p` or `--workspace` flags only touches
+# the default member. `argos-osint-core` has `default = []` (storage tests require
+# `--features embedded` or `--features server`), while `argos-api-host` enables
+# `embedded,nlp,classifier` by default and `fleetworks-jobs` unconditionally links
+# `surrealdb-rocksdb` — leaving only the desktop crates RocksDB-free.
+default-members = ["apps/fleetworks-desktop"]
 
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-version = "0.2.1"
+version = "1.0.0"
 authors = ["the Argos OSINT authors"]
 rust-version = "1.95"
 
@@ -18,22 +32,22 @@ rust-version = "1.95"
 anyhow = "1"
 chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
+csv = "1.4"
 dirs = "5"
 futures-util = "0.3"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28", "all-widgets", "layout-cache", "macros", "underline-color"] }
 regex = "1"
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
-rpassword = "7"
+rune = { git = "https://github.com/anomalyco/rune", rev = "205b8d4f7e60fa6248b83bfbbb4c6a06096c59ff", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "native-file-dialog", "svg"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "205b8d4f7e60fa6248b83bfbbb4c6a06096c59ff", default-features = false, features = ["markdown"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 strsim = "0.11"
-# Remote-only SurrealDB client pinned to server 3.3.4. Loopback WebSocket only:
-# no embedded kv engines, no TLS (the server binds 127.0.0.1).
-# Engines/protocols come from the crates' `embedded` (RocksDB, default) and
-# `server` (WebSocket client) features.
+# SurrealDB client pinned to server 3.3.4 with default features disabled.
+# Engines/protocols come from crate features: `embedded` (in-process RocksDB,
+# opt-in on `argos-osint-core` where `default = []`, enabled by default on
+# `argos-api-host`) and `server` (WebSocket client).
 surrealdb = { version = "=3.3.4", default-features = false }
 sysinfo = "0.33"
 tempfile = "3"
@@ -44,11 +58,53 @@ tract-onnx = "0.23"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+unicode-normalization = "=0.1.25"
 scraper = "0.27"
+
+# Rune's vendor fixes must be selected by the application workspace; patches
+# declared by a Git dependency do not propagate. Keep these at the Rune pin.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "205b8d4f7e60fa6248b83bfbbb4c6a06096c59ff" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "205b8d4f7e60fa6248b83bfbbb4c6a06096c59ff" }
+# SurrealDB 3.3.4 drops RocksDB-specific options passed by its Embedded SDK.
+surrealdb-kvs-any = { path = "patches/surrealdb-kvs-any" }
 
 # The embedded JS engine must meet local interrupt deadlines in debug builds too.
 [profile.dev.package.rquickjs-sys]
 opt-level = 3
+
+# The Embedded companion hashes the complete offline QA pack before loading it.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# The bundled Embedded import executes SurrealQL and persists every row in
+# debug packages as well. Optimize the database executor and value conversion.
+[profile.dev.package.surrealdb-core]
+opt-level = 1
+
+[profile.dev.package.surrealdb-types]
+opt-level = 1
+
+# The debug companion also serializes catalog rows and writes them through
+# the datastore transaction and RocksDB adapter. Optimize the Rust write path
+# while sharing the existing native RocksDB archive.
+[profile.dev.package.argos-osint-core]
+opt-level = 1
+
+[profile.dev.package.surrealdb-datastore]
+opt-level = 1
+
+[profile.dev.package.surrealdb-kvs-rocksdb]
+opt-level = 1
+
+# Rune's full debug information can exceed the native development host's
+# memory budget. Preserve backtrace line tables without rebuilding unrelated
+# backend dependencies with a different global profile.
+[profile.dev.package.rune]
+debug = "line-tables-only"
+
+[profile.dev.package.rune-kit]
+debug = "line-tables-only"
 
 # RocksDB's C++ (built by cc in librocksdb-sys' build script) is the single
 # biggest compile; skip -g for it in dev/test builds (local and CI).

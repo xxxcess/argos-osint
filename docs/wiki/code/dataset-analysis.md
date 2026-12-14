@@ -1,0 +1,132 @@
+# Dataset Intelligence
+
+[Code route](index.md) · [Storage](storage.md) · [BBK](bbk.md) · [Native verification](native-verification.md)
+
+`@tag:dataset-analysis`
+
+Dataset Intelligence is the Embedded data intelligence workflow in [Fleetworks](../concepts/product-identity.md). A learned policy can rank eligible exploration. The companion computes and verifies results, and the optional Assistant explains permitted evidence. Dataset Studio and BBK Studio have separate inputs and navigation. [Qualification and readiness](../concepts/product-readiness.md)
+
+## Analyze a dataset
+
+Connect an Embedded workstation and open **Data**. Select a row under **Ingested datasets** to open **Dataset Studio**, or select **Ingest CSV** to add a CSV. **Filter datasets by name** matches names in the loaded catalog, which includes up to 100 ingested CSVs. **Collections** opens the Actors catalog and authorized BBK sessions. Open **Workstation Status → Apps** to launch BBK.
+
+The Studio investigation workspace keeps **Ingest**, **Understand**, **Explore**, **Verify** and **Products** on one horizontal rail. The findings rail lists saved computations and identifies each distribution by its column name. The compact list and screen readers use the full finding title. Selecting **Group by** switches between groupings the backend has already computed. A filter hides other groups in the current view and preserves the run and saved product. **Chart** or **Graph** shows the result at a glance. **Table** exposes the equivalent values and supports evidence selection. The evidence inspector reports the selected data, method, limitations and available source references for the pinned revision. Compact layouts open the inspector as a separate view and **Back to analysis** retains the selected finding. **Focus** expands the analysis area by hiding its side panels. Save the current stage and finding with **Save place**, and choose **Resume saved place** to return. **More** provides the supporting run and navigation controls.
+
+The file picker previews tentative products from the column headers. In Dataset Studio, **Dataset profile** shows the profiled count and columns for the stored revision. **Recommended products** updates as the profile finds usable columns and roles. Expand **Other products** to see additional products, including those that need input. Unavailable products are hidden and saved outputs remain accessible. Select **Build recommended product** to review its fields, roles, method, and coverage. Edit the choices or select **Confirm and build** to submit them. **Cancel** closes the draft and leaves active work intact. Individual product Build buttons use the same review. Confirm the target yourself for Oracle.
+
+The originating button shows its own job as it queues, builds, verifies, and publishes. Select **Ready · View product** to open that job's **Overview** and **Evidence**. If it fails, **Review and retry** opens the previous configuration. Overview uses the result's data shape to show a distribution, comparison, trend, or small relationship graph. Select a chart mark or edge to open associated evidence. Both views retain the pinned revision and rows scanned. For a saved result that predates chart values, open its table or use **Open analysis setup** to build an updated product from the same scope.
+
+**Open runbook** opens a private exploration for a completed profile. Select **Initialize**, **Explore**, **Verify**, or **Publish** to review available steps, their saved receipts, and the evidence. **View job** opens the matching job. **Return to runbook** restores the exploration when it is still loaded for that job and dataset revision. The Embedded companion includes Fleetworks Dense, a Deep Sets model for compatible Change Investigation and Entity Link Review recommendations. The profile supplies field summaries and candidate-pair evidence. Eligibility comes from the saved schema, coverage, and role checks. The rules baseline covers configurations outside the model's scope. The companion can load another validated checkpoint from `models/analysis-deep-sets.json` in the Embedded state root. The exploration records the policy version and opens the verified product when publication succeeds. **Explore next lens** starts a distinct lens when a verified publication leaves one available. A journey covers up to three lenses, with each continuation started by the operator. Return to the same dataset revision to reopen its latest run.
+
+For CSV profiles with more than 256 rows, Embedded uses a separate [sampled Deep Sets checkpoint](../../../services/api-host/models/analysis-sampled.json). It combines full-column statistics with the 256 smallest stable row-ID hashes, joint coverage, sketch overflow, pair recurrence and recent week balance. Sampling affects plan choice only. The normal analysis, verification and publication stages retain their own coverage. A sampled choice records the sample size, population and the checkpoint digest prefixed with `deep-sets-sample-v1` or `deep-sets-sample-v2`. Missing evidence, invalid weights or abstention leave the rules available. An older profile without the latest two week counts cannot receive a learned change recommendation until profiled again. The complete-profile override does not supply sampled weights.
+
+Completed CSV profiles use the observed values to propose fields before ranking. Numeric measures with variation are preferred over binary flags and unique integer counters. When more than one date field qualifies, comparison dates with stronger support in the less populated week rank first. Dates do not double as categorical groups. Field names still help break ties and protect explicit outcome choices.
+
+Automatic Entity Link Review considers field pairs across the full schema. It checks joint coverage, distinct co-occurring blocks of 2–24 records, consistency and how often values repeat together relative to independent assignments. At least one field must be textual. Copies, low-cardinality flags, long attributes, durations and nested batches can be poor identifiers. The 256-row sample may miss rare corroboration. Automatic discovery skips version tokens such as `v1.2` and fields explicitly labeled batch, lot, release or version. Unlabeled batches can still mimic entities. No proposed pair proves identity. Older profiles that lack complete link-value classification skip automatic pair ranking. Manual field selection and verification against the stored source remain available.
+
+The native Embedded companion bundles [complete-profile weights](../../../services/api-host/models/analysis-deep-sets.json) and sampled weights at build time. Startup checks for a complete-profile override at `<state>/models/analysis-deep-sets.json` first. A missing file uses bundled weights. An invalid override disables learned ranking for that session. The sampled policy defaults to the compiled weights. An operator can [install, inspect, roll back or reset a sampled policy](../../../tools/dataset-scenarios/sampled-policy.md). Embedded checks the selected digest, qualification and inference probes at startup. A broken sampled installation falls back to the bundled sampled model. Offline training and CI artifacts do not update installed apps. After profiling, choose **Start exploration** or **Explore up to 3 lenses**. Open **Run details** and read **Policy** to distinguish a model decision from a rule or follow-up.
+
+A verified predecessor can reorder remaining eligible plans. Changed weekly means favor Change Investigation. A paired change can lead back to Pulse for the same roles. Displayed missingness, flat weekly means or unresolved candidate links can lead to Sentinel. The receipt records `findings-based-v1`, the previous job and a fixed explanation. Unpublished or stale jobs cannot advance.
+
+Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run stage** requires the completed steps before the selected stage. **Build product** works through Publish for the selected product. **Run all lenses** evaluates the seven primitive lenses within the selected scope.
+
+| Lens | Produces |
+| --- | --- |
+| Spectrum | Field types, missingness, numeric statistics, bounded distributions, and a principal component for a strongly correlated group of measures |
+| Sentinel | Quality findings, with bounded duplicate, leakage and outlier checks |
+| Resolve | Ranked reviewable pairs and candidate links using comparable fields and deterministic similarity |
+| Nexus | Bounded recorded or shared-attribute links, node metrics and paths |
+| Ensemble | Group profiles and numerical comparisons using a grouping field and an optional measure |
+| Pulse | Ordered observations and temporal baselines where the history qualifies, with weekly rollups for large dated sources |
+| Oracle | Outcome baselines and eligible held-out model evaluation using an explicit target |
+
+### Combined products
+
+The stored profile suggests these products as it accumulates evidence for their roles. Each builds as a distinct private Jobs run and verifies the result against the same SurrealDB revision.
+
+| Product | Qualifying data and result |
+| --- | --- |
+| Change investigation | A dated field, categorical group, and numeric measure. Compares the latest two observed consecutive UTC weeks and shows eligible counts, within-group change, and the effect of changing group shares. Select one additional categorical field to break down the recurring group with the largest contribution. |
+| Entity link review | Shared comparable attributes. Combines field quality, ranked candidate pairs, a side-by-side comparison, and the highest-ranked pair's bounded neighborhood. With selected prose, **Similar text for review** can surface additional pairs with source row links. |
+| Model readiness | An explicitly chosen target. Shows target and split-key coverage, leakage checks, and the proposed holdout. When the order field is a prediction cutoff, the check screens date features whose populated values all come later. It reports feature coverage by target value and blocks evaluation until the future feature is excluded. A baseline is evaluated when the split qualifies. |
+
+After source verification, the text review samples up to 12 rows and clips excerpts from one selected prose field at 384 bytes. It uses MiniLM when the local model is already loaded and falls back to word overlap. The saved **Inferred** review retains scores and source row references. Open both rows to compare IDs, amounts, dates, and conflicting wording before resolving identity.
+
+## Source and storage boundaries
+
+The workstation gets typed operations over the companion’s private IPC. Every operation uses the current registered native authority. A run stores the authorized source key, immutable revision, field choices, algorithm revision, and Jobs origin. Distributed supplies no analysis route.
+
+Companions with `analysis-recommendations-v1` provide separate Recommend, ValidateBuild, Build and BuildStatus requests alongside the original analysis operations. Recommend and ValidateBuild read the completed profile without admitting product work. Build pins the validated recipe, canonical field roles, selected fields and profile revision in the same transaction as the Jobs request. BuildStatus looks up the original request and registration under the workstation's current authority. The saved publication names the exact job and configuration and records the verified input coverage.
+
+The `analysis-exploration-v1` capability adds a pinned exploration run. Admission saves the graph context, eligible lenses, and selection reason with the existing analysis checkpoint. Exact request and job reads recover the bound run. Revision lookup filters results under current workstation activity authority. The existing pipeline owns execution, cancellation, source checks, and final publication.
+
+With `analysis-exploration-next-v1`, an explicit continuation refers to an authorized published run and its pinned profile. Its successor removes the completed lens from the saved eligible choices and submits a normal Jobs analysis. Repeated requests resolve to the same successor. The existing request status lookup recovers an interrupted submission.
+
+CSV data is hashed and sent in bounded chunks. Import validates UTF-8, header uniqueness, delimiter and row widths. Pick a delimiter to resolve ambiguous headers. The companion removes the temporary transfer after validation, and stores parsed original cell values with logical source row IDs in SurrealDB. Repeating identical bytes and parsing options on the same workstation returns the same revision. The declared transfer maximum is 1 GiB. A bounded parser, staged disk checks, and an owner-specific collection cap also apply.
+
+The Actors adapter reads active canonical catalog rows under the catalog revision. BBK reads workstation-owned session summaries or fields from closed turns pinned through a turn number. Source fields are allowlisted. Bomb placement, board state, action candidates, unreleased decisions, policy internals, and RNG never enter these analysis records. Downstream recomputation is tied to the same source revision. An obsolete mutable-source revision can require a fresh selection.
+
+The companion reuses the Jobs outbox and native worker. Jobs enter analysis when their CPU, RAM, and disk reservations fit the shared host allowance. Checkpoints update under delivery leases, and final publication commits with job completion. The shared profile belongs to the owning workstation and pinned source revision. Reopening that revision resumes or reads the same profile. Product runs retain their confirmed field choices and job history.
+
+## Scope and evidence
+
+Profiling and full-source reducers scan the pinned SurrealDB records in bounded pages. A large-source statistical output reports its scanned and eligible populations separately. Chart values, counts, units, and evidence references are stored with the verified findings. For large distributions beyond the bounded distinct-value tracker, Spectrum retains numeric summaries and coverage tables. Algorithms that use a 4,096-row or 16 MiB input window report the window and their local limits. Shared attributes and similar records produce candidate observations, while recorded edges require source identifiers.
+
+New stage receipts identify the input method and actual rows examined. A source window can contain the entire revision when the data fits within its limits. Check the examined count against the recorded total when available. The finding denominator describes the population used in a particular calculation and can be smaller. New findings have stable IDs assigned at computation and retained by continuations. Resolve an ID within an authorized run. Historical findings remain readable without these links.
+
+Spectrum uses the first eight scanned records to choose up to six numeric measures. It keeps explicitly assigned group, order and target fields, and headers that indicate IDs or categories, outside the projection. The online covariance reducer includes every complete row in the scan. It reports a component when at least eight rows and three quarters of scanned records are complete and the first component explains at least 80% of standardized variance. The component reports those counts, field weights and examples from the original revision. Raw values and typed summaries remain visible.
+
+Profile v2 evaluates order, grouping and measure roles together across up to 256 deterministically sampled records. The plan reports the directly evaluated population, usable rows, method and display limits. The date-based Pulse recipe uses Monday UTC weeks and arithmetic means when a measure is selected. It can scan the full source and display up to 12 series-week combinations. Complete, qualified measured series within the analysis window can also produce a forecast.
+
+Verify checks candidate findings and cited row IDs against the pinned revision and recorded coverage. It preserves the distinction between observed values, estimates, inferred relationships, unsupported inputs, and rejected results. Publish records a deterministic summary. The analysis pipeline is available with backend inference disabled. With inference enabled, **Ask Assistant** on a completed analysis job can explain bounded facts from that job's verified publication.
+
+## CPU model qualification
+
+Oracle can fit a small numeric regression network on an eligible CSV with an explicit numeric target and one to eight selected numeric features. It requires complete coverage within the analysis window and rejects repeated feature vectors and direct or affine target copies. It keeps deterministic training, validation, and test partitions, and learns scaling on the training partition. A model must beat both the training-mean and fitted linear baselines by at least five percent RMSE on validation and test. The receipt records the method version, parameter hash, held-out errors, and source evidence. Training runs inside the Oracle job without a GPU or a model download.
+
+Oracle uses a separate held-out majority baseline for eligible categorical targets. It preserves group and time boundaries when selected and uses completed session-level observations for BBK. Pulse evaluates temporal baselines against later observations when its ordered field and history qualify. Actor catalog rows provide static records.
+
+## Verification
+
+Run the scoped analysis tests on the shared agent graph. Embedded tests use isolated local storage and synthetic data.
+
+```sh
+ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
+  python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features embedded \
+  --lib analysis
+python3 scripts/agent_cargo.py test --locked -p fleetworks-contracts analysis
+python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features embedded \
+  --lib analysis::qualified_mlp::tests
+python3 scripts/agent_cargo.py test --locked -p argos-api-host --features embedded \
+  --test http_ipc_parity analysis_jobs_publish_over_embedded_ipc_and_survive_restart -- --exact
+python3 scripts/agent_cargo.py test --locked -p argos-api-host --features embedded \
+  --test local_ipc_binary dataset_visual_products_publish_and_reopen_after_restart -- --exact
+python3 scripts/fleetworks_verify.py native-ui --agent --list-scenes
+```
+
+For an installed-app walkthrough, open **Workstation → Choose folder** and use **Choose folder** in the launch view to register an empty directory. Select that folder and choose **Start Embedded**. Open **Data → Ingest CSV**. Try a synthetic CSV with `event_time,region,carrier,shipment_id,delivery_minutes,final_status`, 12 dated weeks and four carriers. Put a measurable change in the last week's records beyond row 4,096. Check the tentative options in **Ingest CSV**, the profile's row counts, and the reasons for the recommended and available products. Build the trend brief and change investigation. Select the last week's point and inspect its highlighted evidence. Compare the grouped changes with the eligible totals from both weeks. Restart Embedded in the same folder and reopen both products from **Data**. Return to **Workstation Status** and check for the BBK launcher under **Apps**, below **Active work** and **Needs attention**.
+
+The Linux native CI lane runs the real private IPC parity harness and captures the production Rune views at 1280×800 and 640×480. Keep the source revision, workflow run and artifact together when reporting results.
+
+The scoped Linux x86-64 Embedded PR check imports a synthetic 200 MiB CSV. It uses the same importer as the full benchmark, verifies the row count, and records bytes, rows, elapsed time and sampled peak resident memory in the Actions job summary. The initial size targets about five minutes for the import itself, not including builds or runner setup. Other platforms and full compatibility runs do not repeat the import.
+
+Run [Embedded compatibility](../../../.github/workflows/embedded.yml) with `csv-import-profile=benchmark-1gib` for the exact 1 GiB import. This is a manual diagnostic, not part of routine checks. Use `smoke` to time just the 200 MiB profile on demand. Both options use one Linux x86-64 runner rather than the compatibility matrix.
+
+```sh
+gh workflow run embedded.yml --ref <branch> -f csv-import-profile=benchmark-1gib
+```
+
+For local diagnostics, set `FLEETWORKS_ANALYSIS_BENCH_BYTES` from 1 KiB to 1 GiB according to available storage:
+
+```sh
+FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \
+  python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features embedded \
+  --lib storage::analysis::tests::csv_import_resource_measurement \
+  -- --exact --ignored --nocapture
+```
+
+## Offline datasets for training and evaluation
+
+Use the [synthetic generator](../../../tools/dataset-scenarios/README.md) for reproducible
+CSV cases with separate expected facts. Keep the [public evaluation snapshots](../../../tools/dataset-evaluation/README.md)
+reserved for frozen candidates. The generator and grader run independently of Embedded.

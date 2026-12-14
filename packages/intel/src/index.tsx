@@ -1,18 +1,24 @@
 "use client";
 import React, {
-  useEffect,
   useCallback,
+  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
-import { View, ScrollView, StyleSheet } from "react-native";
+import { View, ScrollView, StyleSheet, type Pressable } from "react-native";
 import {
   useActorDossier,
   useAssociationLive,
   ApiError,
   useBackend,
   useHostMetrics,
+  usePlatformIdentity,
+  useActorSearch,
+  useArticleSearch,
+  articleSearchProblem,
+  type ArticleSearchFilters,
   useBriefLive,
   useRead,
   useAction,
@@ -37,11 +43,20 @@ import {
   ErrorBoundary,
 } from "@argos/ui";
 import { OrbitScene } from "./landing/OrbitScene";
-import { IntelStatusBar, JobDropUp, type StatusJob } from "./shell/IntelShell";
+import {
+  IntelStatusBar,
+  isHostPercentage,
+  JobsPanel,
+  JobsTrigger,
+  type StatusJob,
+} from "./shell/IntelShell";
+import { hasBrowserFocus } from "./shell/focus.web";
+import { intelLoadingTints } from "./shell/intel-theme";
 import { ActorDossierView } from "./views/actor/ActorDossierView";
 import { Topology } from "./topology/Topology";
 import { HomeView } from "./views/HomeView";
 import { BulletinView } from "./views/BulletinView";
+import { CategoryCountsSyncContext } from "./views/bulletin/CategoryRail";
 import { BriefProgressStepper } from "./views/brief/BriefProgressStepper";
 import { ContextRail } from "./views/brief/ContextRail";
 import { BriefSkeleton } from "./views/brief/BriefSkeleton";
@@ -54,8 +69,10 @@ import { ScreenTransition } from "./shell/ScreenTransition";
 import { BriefView, RelatedBriefCard } from "./views/BriefView";
 const categories = [...INTEL_CATEGORIES];
 import {
+  actorRouteFor,
   createMemoryNavigation,
   type IntelNavigation,
+  type IntelRoute,
   type ArticleLocation,
 } from "./navigation";
 export type { IntelNavigation, IntelRoute } from "./navigation";
@@ -70,17 +87,17 @@ export function IntelApp({
     navigator.getServerSnapshot,
   );
   const b = useBackend();
-  const [introComplete, setIntroComplete] = useState(false);
-  const completeIntro = useCallback(() => setIntroComplete(true), []);
-  if (route.screen !== "home" && !introComplete) setIntroComplete(true);
-  const playLanding = route.screen === "home" && !introComplete;
+  const [introDismissed, setIntroDismissed] = useState(false);
+  // The orbit is only an initial waiting view. Readiness owns admission.
+  if (!introDismissed && (b.connected || route.screen !== "home"))
+    setIntroDismissed(true);
+  const playLanding =
+    route.screen === "home" && !introDismissed && !b.connected;
   return (
     <View style={s.shell}>
-      <ScreenTransition fill screen={playLanding ? "connection" : "home"}>
+      <ScreenTransition fill fade screen={playLanding ? "connection" : "home"}>
         {playLanding ? (
           <OrbitScene
-            onComplete={completeIntro}
-            ready={b.connected}
             health={b.health}
             connecting={b.connecting}
             error={b.connectionError}
@@ -116,8 +133,26 @@ export function IntelApp({
 function WorkspaceStatusBar(
   props: Omit<React.ComponentProps<typeof IntelStatusBar>, "clock">,
 ) {
+  const b = useBackend();
   const metrics = useHostMetrics();
-  const host = metrics.isError ? undefined : metrics.data;
+  const identity = usePlatformIdentity();
+  const host = props.connected ? metrics.data : undefined;
+  const hasSample =
+    host != null &&
+    ([host.cpu_percent, host.memory_percent, host.disk_percent].some(
+      isHostPercentage,
+    ) ||
+      (host.network_kbps != null &&
+        Number.isFinite(host.network_kbps) &&
+        host.network_kbps >= 0));
+  const metricsUnsynced =
+    props.connected && hasSample && (metrics.isError || b.stale)
+      ? {
+          updatedAt: metrics.dataUpdatedAt || b.lastSyncedAt,
+          reason:
+            metrics.error?.message || (b.stale ? b.connectionError : undefined),
+        }
+      : undefined;
   const [clock, setClock] = useState("");
   useEffect(() => {
     const update = () => setClock(new Date().toLocaleTimeString("en-US"));
@@ -128,6 +163,8 @@ function WorkspaceStatusBar(
     <IntelStatusBar
       {...props}
       clock={clock}
+      backendName={props.connected ? identity.data : undefined}
+      metricsUnsynced={metricsUnsynced}
       metrics={
         props.connected && host
           ? {
@@ -135,8 +172,6 @@ function WorkspaceStatusBar(
               memoryPercent: host.memory_percent,
               diskPercent: host.disk_percent,
               networkKBps: host.network_kbps,
-              platform: host.platform,
-              chipset: host.chipset,
             }
           : undefined
       }
@@ -144,6 +179,7 @@ function WorkspaceStatusBar(
   );
 }
 function Workspace({ navigation }: { navigation: IntelNavigation }) {
+  const b = useBackend();
   const route = useSyncExternalStore(
     navigation.subscribe,
     navigation.getSnapshot,
@@ -152,13 +188,11 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
   const [category, setCategory] = useState<string>(INTEL_CATEGORIES[0]);
   const [day, setDay] = useState("");
   const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedSearch(search);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [search]);
+  // Search runs only on submit; clearing it returns to the default feed.
+  const [submittedSearch, setSubmittedSearch] = useState("");
+  const [searchFilters, setSearchFilters] = useState<ArticleSearchFilters>({});
+  const searchResults = useArticleSearch(submittedSearch, searchFilters);
+  const actorResults = useActorSearch(submittedSearch);
   const [retainedArticle, setArticle] = useState<Article | null>(null);
   const location: Partial<ArticleLocation> | undefined =
     route.screen === "brief"
@@ -257,8 +291,8 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
   const list = useArticles(
     category,
     selectedDay,
-    debouncedSearch,
-    screen === "bulletin",
+    "",
+    screen === "bulletin" && !submittedSearch,
     feedSort,
   );
   const articles = [
@@ -311,8 +345,34 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
     );
   }
   return (
-    <>
-      <View nativeID="intel-content-frame" style={s.contentFrame}>
+    <WorkspaceShell
+      jobs={{
+        screen,
+        actorFetching: dossier.isFetching || actorBrief.isFetching,
+        actorError: dossier.error?.message || actorBrief.error?.message,
+        article:
+          screen === "brief"
+            ? article
+            : screen === "bulletin"
+              ? lastArticle
+              : null,
+        daysPending: days.isLoading,
+        daysError: days.error?.message,
+        feedFetching: list.isFetching,
+        feedLoading: list.isLoading,
+        feedError: list.error?.message,
+        resolving: resolveTopology.isPending,
+        resolveError: resolveTopology.error?.message,
+        seed,
+      }}
+      onHome={() => navigate({ screen: "home" })}
+      onBulletin={() => navigate({ screen: "bulletin" })}
+    >
+      <View
+        nativeID="intel-content-frame"
+        testID={screen === "bulletin" ? "intel-bulletin-frame" : undefined}
+        style={s.contentFrame}
+      >
         {resolveTopology.isPending ? (
           <LoadingState label="Finding retained Brain memory…" compact />
         ) : null}
@@ -321,7 +381,12 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
         ) : null}
         <ScreenTransition fill screen={screen}>
           {screen === "home" ? (
-            <HomeView onOpen={() => navigate({ screen: "bulletin" })} />
+            <HomeView
+              onOpenBulletin={() => navigate({ screen: "bulletin" })}
+              onExploreTopology={() =>
+                navigate({ screen: "topology", seed: null })
+              }
+            />
           ) : screen === "topology" ? (
             <View
               nativeID="intel-topology-workspace"
@@ -360,7 +425,14 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
                       : "Return to Bulletin"}
                 </Button>
                 <View
-                  style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    flexShrink: 1,
+                    minWidth: 0,
+                    maxWidth: "100%",
+                    gap: 8,
+                  }}
                 >
                   {(
                     [
@@ -371,12 +443,17 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
                   ).map(([label, id]) => (
                     <Button
                       key={id}
-                      onPress={() =>
+                      onPress={() => {
+                        const reduced =
+                          typeof window !== "undefined" &&
+                          window.matchMedia?.(
+                            "(prefers-reduced-motion: reduce)",
+                          )?.matches;
                         document.getElementById(id)?.scrollIntoView({
-                          behavior: "smooth",
+                          behavior: reduced ? "auto" : "smooth",
                           block: "start",
-                        })
-                      }
+                        });
+                      }}
                     >
                       {label}
                     </Button>
@@ -485,67 +562,156 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
               )}
             </ScrollView>
           ) : (
-            <BulletinView
-              sort={feedSort}
-              onSort={setFeedSort}
-              categories={categories}
-              category={category}
-              onCategory={setCategory}
-              search={search}
-              onSearch={setSearch}
-              days={days.data?.days || []}
-              selectedDay={selectedDay}
-              onDay={setDay}
-              daysPending={days.isLoading}
-              daysSuccess={days.isSuccess}
-              daysError={days.error}
-              onRetryDays={() => {
-                void days.refetch();
+            <CategoryCountsSyncContext.Provider
+              value={{
+                unsynced: Boolean(counts.data && (counts.isError || b.stale)),
+                updatedAt: counts.dataUpdatedAt || b.lastSyncedAt,
+                reason:
+                  counts.error?.message ||
+                  (b.stale ? b.connectionError : undefined),
               }}
-              articles={articles}
-              counts={counts.data?.counts}
-              list={list}
-              onArticle={openArticle}
-              onReset={() => {
-                setCategory(INTEL_CATEGORIES[0]);
-                setDay("");
-                setSearch("");
-              }}
-            />
+            >
+              <BulletinView
+                sort={feedSort}
+                onSort={setFeedSort}
+                categories={categories}
+                category={category}
+                onCategory={setCategory}
+                search={search}
+                onSearch={setSearch}
+                submittedSearch={submittedSearch}
+                searchResults={searchResults}
+                actorResults={actorResults}
+                onActor={(actorId) => navigate(actorRouteFor(actorId))}
+                searchFilters={searchFilters}
+                onSearchFilters={setSearchFilters}
+                onSubmitSearch={() => {
+                  if (articleSearchProblem(search) !== null) return;
+                  const trimmed = search.trim();
+                  if (trimmed === submittedSearch) {
+                    void searchResults.refetch();
+                    void actorResults.refetch();
+                  } else {
+                    setSubmittedSearch(trimmed);
+                  }
+                }}
+                onClearSearch={() => {
+                  setSearch("");
+                  setSubmittedSearch("");
+                  setSearchFilters({});
+                }}
+                days={days.data?.days || []}
+                selectedDay={selectedDay}
+                onDay={setDay}
+                daysPending={days.isLoading}
+                daysSuccess={days.isSuccess}
+                daysError={days.error}
+                onRetryDays={() => {
+                  void days.refetch();
+                }}
+                articles={articles}
+                counts={counts.data?.counts}
+                list={list}
+                onArticle={openArticle}
+                onReset={() => {
+                  setCategory(INTEL_CATEGORIES[0]);
+                  setDay("");
+                  setSearch("");
+                  setSubmittedSearch("");
+                  setSearchFilters({});
+                }}
+              />
+            </CategoryCountsSyncContext.Provider>
           )}
         </ScreenTransition>
       </View>
+    </WorkspaceShell>
+  );
+}
+
+function WorkspaceShell({
+  children,
+  jobs,
+  onHome,
+  onBulletin,
+}: {
+  children: React.ReactNode;
+  jobs: PageJobsContext;
+  onHome: () => void;
+  onBulletin: () => void;
+}) {
+  const b = useBackend();
+  const hasJobs = jobs.screen !== "home";
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const jobsTrigger = useRef<React.ComponentRef<typeof Pressable>>(null);
+  const restoreJobsFocus = useRef(false);
+  const bindJobsTrigger = useCallback(
+    (button: React.ComponentRef<typeof Pressable> | null) => {
+      // A resize changes the trigger's footer group. React detaches its ref
+      // before removing the focused element from the document.
+      if (!button)
+        restoreJobsFocus.current = hasBrowserFocus(jobsTrigger.current);
+      jobsTrigger.current = button;
+      if (button && restoreJobsFocus.current) {
+        restoreJobsFocus.current = false;
+        button.focus();
+      }
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    if (!hasJobs) restoreJobsFocus.current = false;
+  }, [hasJobs]);
+  const { viewJobs, briefJobs } = usePageJobs(jobs);
+  if (!hasJobs && jobsOpen) setJobsOpen(false);
+  function closeJobs() {
+    setJobsOpen(false);
+    jobsTrigger.current?.focus();
+  }
+  function handleJobsEscape(event: React.KeyboardEvent) {
+    if (event.key !== "Escape" || event.defaultPrevented || !jobsOpen) return;
+    event.preventDefault();
+    closeJobs();
+  }
+  return (
+    <View
+      nativeID="intel-workspace-shell"
+      {...{ onKeyDown: handleJobsEscape }}
+      style={s.workspace}
+    >
+      {children}
+      {hasJobs ? (
+        <JobsPanel
+          open={jobsOpen}
+          onClose={closeJobs}
+          viewJobs={viewJobs}
+          briefJobs={briefJobs}
+        />
+      ) : null}
       <WorkspaceStatusBar
-        connected
-        job={
-          screen === "home" ? undefined : (
-            <PageJobs
-              screen={screen}
-              actorFetching={dossier.isFetching || actorBrief.isFetching}
-              actorError={dossier.error?.message || actorBrief.error?.message}
-              article={screen === "brief" ? article : lastArticle}
-              daysPending={days.isLoading}
-              daysError={days.error?.message}
-              feedFetching={list.isFetching}
-              feedLoading={list.isLoading}
-              feedError={
-                list.isError && !list.isFetchNextPageError
-                  ? list.error?.message
-                  : list.isFetchNextPageError
-                    ? list.error?.message
-                    : undefined
-              }
-              resolving={resolveTopology.isPending}
-              resolveError={resolveTopology.error?.message}
-              seed={seed}
-            />
-          )
+        connected={b.connected}
+        connectionUnsynced={
+          b.stale
+            ? { updatedAt: b.lastSyncedAt, reason: b.connectionError }
+            : undefined
         }
-        activeApp={screen !== "home"}
-        onHome={() => navigate({ screen: "home" })}
-        onIntel={() => navigate({ screen: "bulletin" })}
+        connectionRetrying={b.connecting}
+        onRetryConnection={b.retry}
+        job={
+          hasJobs ? (
+            <JobsTrigger
+              jobs={[...viewJobs, ...briefJobs]}
+              open={jobsOpen}
+              onPress={jobsOpen ? closeJobs : () => setJobsOpen(true)}
+              triggerRef={bindJobsTrigger}
+            />
+          ) : undefined
+        }
+        activeApp={hasJobs}
+        onHome={onHome}
+        onIntel={onBulletin}
       />
-    </>
+    </View>
   );
 }
 
@@ -558,7 +724,22 @@ function stageJob(state: string, active: boolean): JobState {
   return "idle";
 }
 
-function PageJobs({
+type PageJobsContext = {
+  screen: IntelRoute["screen"];
+  actorFetching: boolean;
+  actorError?: string;
+  article?: Article | null;
+  daysPending: boolean;
+  daysError?: string;
+  feedFetching: boolean;
+  feedLoading: boolean;
+  feedError?: string;
+  resolving: boolean;
+  resolveError?: string;
+  seed: string | null;
+};
+
+function usePageJobs({
   screen,
   actorFetching,
   actorError,
@@ -571,28 +752,17 @@ function PageJobs({
   resolving,
   resolveError,
   seed,
-}: {
-  screen: "bulletin" | "brief" | "actor" | "topology" | "home";
-  actorFetching: boolean;
-  actorError?: string;
-  article?: Article | null;
-  daysPending: boolean;
-  daysError?: string;
-  feedFetching: boolean;
-  feedLoading: boolean;
-  feedError?: string;
-  resolving: boolean;
-  resolveError?: string;
-  seed: string | null;
-}) {
-  const local: StatusJob[] =
+}: PageJobsContext) {
+  const viewJobs: StatusJob[] =
     screen === "bulletin"
       ? [
           {
             id: "days",
             label: "Retained days",
             state: daysError ? "failed" : daysPending ? "running" : "succeeded",
-            detail: daysError ?? (daysPending ? "Loading" : "Ready"),
+            detail: daysError ?? "Ready",
+            loading:
+              daysPending && !daysError ? "Loading retained days…" : undefined,
           },
           {
             id: "feed",
@@ -602,9 +772,13 @@ function PageJobs({
               : feedFetching
                 ? "running"
                 : "succeeded",
-            detail:
-              feedError ??
-              (feedLoading ? "Loading" : feedFetching ? "Refreshing" : "Ready"),
+            detail: feedError ?? "Ready",
+            loading:
+              !feedError && feedFetching
+                ? feedLoading
+                  ? "Loading article feed…"
+                  : "Refreshing article feed…"
+                : undefined,
           },
         ]
       : screen === "topology"
@@ -619,83 +793,65 @@ function PageJobs({
                   : seed
                     ? "succeeded"
                     : "idle",
-              detail:
-                resolveError ??
-                (resolving ? "Finding memory" : seed ? "Open" : "No selection"),
+              detail: resolveError ?? (seed ? "Open" : "No selection"),
+              loading:
+                resolving && !resolveError
+                  ? "Finding retained Brain memory…"
+                  : undefined,
             },
           ]
-        : [];
-  if (screen === "actor")
-    return (
-      <JobDropUp
-        jobs={[
-          {
-            id: "actor-read",
-            label: "Actor dossier",
-            state: actorError
-              ? "failed"
-              : actorFetching
-                ? "running"
-                : "succeeded",
-            detail: actorError || (actorFetching ? "Reading actor" : "Ready"),
-          },
-        ]}
-      />
-    );
-  if (!article) return <JobDropUp jobs={local} />;
-  return (
-    <PageJobsWithBrief
-      article={article}
-      local={local}
-      includeBrief={screen === "brief" || screen === "bulletin"}
-    />
-  );
-}
-
-function PageJobsWithBrief({
-  article,
-  local,
-  includeBrief,
-}: {
-  article: Article;
-  local: StatusJob[];
-  includeBrief: boolean;
-}) {
+        : screen === "actor"
+          ? [
+              {
+                id: "actor-read",
+                label: "Actor dossier",
+                state: actorError
+                  ? "failed"
+                  : actorFetching
+                    ? "running"
+                    : "succeeded",
+                detail: actorError || "Ready",
+                loading:
+                  actorFetching && !actorError
+                    ? "Reading actor dossier…"
+                    : undefined,
+              },
+            ]
+          : [];
   const detail = useRead<Brief>(
-    "articles/detail?" + keyFor(article),
-    includeBrief,
+    article ? "articles/detail?" + keyFor(article) : "articles/detail",
+    !!article,
   );
   const live = useBriefLive(article, detail.data?.job_id ?? "");
+  if (!article) return { viewJobs, briefJobs: [] };
   const progress = live?.progress;
-  const brief: StatusJob[] = !includeBrief
-    ? []
-    : progress?.stages.length
-      ? [
-          ...progress.stages.map((stage) => ({
-            id: stage.operation,
-            label: stage.label,
-            detail: stage.detail || stage.row || stage.state,
-            state: stageJob(stage.state, stage.active),
-          })),
-          {
-            id: "indexing",
-            label: "Indexing",
-            detail:
-              progress.indexing?.reason ||
-              progress.indexing?.state ||
-              "Not indexed",
-            state: indexingJobState(progress.indexing?.state),
-          },
-        ]
-      : [
-          {
-            id: "brief",
-            label: "Brief",
-            detail: detail.data?.status || article.title,
-            state: deriveBriefJobState({ live, detail: detail.data }),
-          },
-        ];
-  return <JobDropUp jobs={[...local, ...brief]} />;
+  const briefJobs: StatusJob[] = progress?.stages.length
+    ? [
+        ...progress.stages.map((stage) => ({
+          id: stage.operation,
+          label: stage.label,
+          detail: stage.detail || stage.row || stage.state,
+          state: stageJob(stage.state, stage.active),
+        })),
+        {
+          id: "indexing",
+          label: "Indexing",
+          detail:
+            progress.indexing?.reason ||
+            progress.indexing?.state ||
+            "Not indexed",
+          state: indexingJobState(progress.indexing?.state),
+        },
+      ]
+    : [
+        {
+          id: "brief",
+          label: "Brief",
+          detail: detail.data?.status || article.title,
+          state: deriveBriefJobState({ live, detail: detail.data }),
+        },
+      ];
+  return { viewJobs, briefJobs };
 }
 function Focus({
   article: a,
@@ -723,7 +879,8 @@ function Focus({
   const admit = ensure.mutate;
   const alreadyRan = Boolean(detail.data?.job_id || detail.data?.publication);
   useEffect(() => {
-    if (!backend.connected || !detail.isSuccess || alreadyRan) return;
+    if (!backend.connected || backend.stale || !detail.isSuccess || alreadyRan)
+      return;
     const key = JSON.stringify([
       backend.base,
       backend.instance,
@@ -742,6 +899,7 @@ function Focus({
     backend.base,
     backend.instance,
     backend.connected,
+    backend.stale,
     detail.isSuccess,
     admit,
   ]);
@@ -755,7 +913,11 @@ function Focus({
   const relatedContent = (
     <View style={{ gap: 16, minWidth: 0 }}>
       {!related.data && related.isLoading ? (
-        <LoadingState label="Loading related leads…" compact />
+        <LoadingState
+          label="Loading related leads…"
+          compact
+          tint={intelLoadingTints.article}
+        />
       ) : null}
       {related.error && <Notice>{related.error.message}</Notice>}
       <View style={{ gap: 12, minWidth: 0, width: "100%" }}>
@@ -784,7 +946,11 @@ function Focus({
         <EmptyState title="No related leads">No retained leads.</EmptyState>
       ) : null}
       {related.isFetchingNextPage ? (
-        <LoadingState label="Loading more related leads…" compact />
+        <LoadingState
+          label="Loading more related leads…"
+          compact
+          tint={intelLoadingTints.article}
+        />
       ) : null}
       {related.hasNextPage && (
         <Button
@@ -902,6 +1068,7 @@ const s = StyleSheet.create({
   },
   bulletinContent: { flex: 1, minWidth: 0, gap: 16 },
   shell: { height: "100%", minHeight: 0, position: "relative" },
+  workspace: { flex: 1, minHeight: 0, position: "relative" },
   contentFrame: {
     flex: 1,
     minHeight: 0,

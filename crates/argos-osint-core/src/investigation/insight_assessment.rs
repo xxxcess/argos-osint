@@ -7,19 +7,20 @@ use std::sync::{
 };
 
 use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::decisions::{
-    templates::template_insight_batch, ContractAdapter, DecisionPolicy, DecisionService,
-    DecisionState,
+    templates::template_insight_batch, ContractAdapter, DecisionPolicy, DecisionState,
 };
 use super::insights::{Assessment, EvidenceLocation, EvidenceRef, PipelineInput, REQUEST_BYTES};
-use crate::recon::model_exec::{DecisionsAdapter, ModelOperationError, OperationScope};
+use crate::model_exec::{DecisionsAdapter, ModelOperationError, OperationScope};
 
 pub(super) const BATCH_LIMIT: usize = 8;
 
-#[derive(Clone)]
-pub(super) struct Item {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Item {
     pub id: String,
     pub kind: String,
     pub text: String,
@@ -89,7 +90,8 @@ fn compile(
             == ids.len(),
         "duplicate assessment item IDs"
     );
-    let contract = template_insight_batch(&ids, &mut policy);
+    let mut contract = template_insight_batch(&ids, &mut policy);
+    contract.role_id = role_for_kind(&input.snapshot.owner_kind, "assessment").into();
     let refs: Vec<_> = items.iter().flat_map(|i| i.refs.clone()).collect();
     let dictionary = dictionary(input, &refs)?;
     let candidates: Vec<_> = items.iter().enumerate().map(|(index,i)| json!({"id":format!("q{index}"),"item_id":i.id,"kind":i.kind,"text":i.text,"evidence_ids":i.refs.iter().map(|r|crate::nlp::cache::key(&json!(r))).collect::<Vec<_>>()})).collect();
@@ -188,22 +190,22 @@ fn partition_item(input: &PipelineInput, item: &Item) -> Result<Vec<Item>> {
 /// recalled-memory identity admission → Entity Resolver; memory
 /// predicate/time relevance → Evidence Curator; source claim fidelity,
 /// relation and publication checks → Claim Assessor.
-pub(crate) fn role_for_kind(kind: &str) -> &'static str {
-    match kind {
-        "identity" | "memory_identity" => "entity_resolver",
-        "memory_relevance" => "evidence_curator",
-        _ => "claim_assessor",
+pub(crate) fn role_for_kind(owner: &str, _kind: &str) -> &'static str {
+    if owner == "recon" {
+        "recon_decisions"
+    } else {
+        "atlas_evaluator"
     }
 }
 
 /// End of the bounded batch starting at `offset`: at most [`BATCH_LIMIT`]
-/// items, all requiring the same role.
-pub(super) fn role_batch_end(items: &[Item], offset: usize) -> usize {
-    let role = role_for_kind(&items[offset].kind);
+/// items, all requiring the same owner's decision role.
+pub(super) fn role_batch_end(owner: &str, items: &[Item], offset: usize) -> usize {
+    let role = role_for_kind(owner, &items[offset].kind);
     offset
         + items[offset..(offset + BATCH_LIMIT).min(items.len())]
             .iter()
-            .take_while(|item| role_for_kind(&item.kind) == role)
+            .take_while(|item| role_for_kind(owner, &item.kind) == role)
             .count()
 }
 
@@ -222,8 +224,147 @@ pub(super) fn operation_scope<'a>(
     scope
 }
 
-/// Serial bounded batches share provider admission; optional model unavailability settles
-/// items as withheld, while local/stale/persistence/cancellation errors remain terminal.
+const CHECKPOINT_VERSION: &str = "insight-assessment-proof-v1";
+const CHECKPOINT_BYTES: usize = 128 * 1024;
+
+/// Only a hash of the configured model route/variants is retained; account names,
+/// credentials, headers and complete settings never enter the receipt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RouteIdentity {
+    role: String,
+    route_policy_sha256: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssessmentCheckpoint {
+    schema_version: String,
+    items: Vec<Item>,
+    route: RouteIdentity,
+    assessments: BTreeMap<String, Assessment>,
+}
+
+fn checkpoint_key(input: &PipelineInput, items: &[Item], route: &RouteIdentity) -> Result<String> {
+    let (contract, state, policy) = compile(input, items)?;
+    Ok(crate::nlp::cache::key(&json!([
+        input.snapshot.owner_kind,
+        input.snapshot.owner_id,
+        CHECKPOINT_VERSION,
+        contract,
+        state,
+        policy,
+        route
+    ])))
+}
+
+/// Exact proof envelope shared by actual evaluator persistence and offline
+/// decision fixtures. A key alone never establishes a passed relationship.
+pub(super) fn checkpoint_proof(
+    input: &PipelineInput,
+    items: &[Item],
+    settings: &crate::provider::SettingsFile,
+    assessments: &BTreeMap<String, Assessment>,
+) -> Result<(String, String)> {
+    ensure!(
+        !items.is_empty() && items.len() <= BATCH_LIMIT,
+        "assessment proof batch exceeds bound"
+    );
+    let role = role_for_kind(&input.snapshot.owner_kind, &items[0].kind);
+    let route = RouteIdentity {
+        role: role.into(),
+        route_policy_sha256: crate::nlp::cache::key(&json!([
+            settings.defaults.resolve_role(role).0,
+            settings.defaults.model_variants
+        ])),
+    };
+    let key = checkpoint_key(input, items, &route)?;
+    let checkpoint = AssessmentCheckpoint {
+        schema_version: CHECKPOINT_VERSION.into(),
+        items: items.to_vec(),
+        route,
+        assessments: assessments.clone(),
+    };
+    let raw = serde_json::to_string(&checkpoint)?;
+    ensure!(
+        raw.len() <= CHECKPOINT_BYTES,
+        "assessment proof exceeds bounded envelope"
+    );
+    Ok((key, raw))
+}
+
+/// Reconstructs a complete current batch before accepting its persisted result.
+/// This is used again by the publishing transaction, never a supplied hash alone.
+pub(crate) fn receipt_assessment(
+    input: &PipelineInput,
+    key: &str,
+    raw: &str,
+    expected: &Item,
+) -> Result<Assessment> {
+    ensure!(
+        raw.len() <= CHECKPOINT_BYTES,
+        "assessment proof exceeds bounded envelope"
+    );
+    let checkpoint: AssessmentCheckpoint = serde_json::from_str(raw)?;
+    ensure!(
+        checkpoint.schema_version == CHECKPOINT_VERSION
+            && !checkpoint.items.is_empty()
+            && checkpoint.items.len() <= BATCH_LIMIT,
+        "invalid assessment proof version/count"
+    );
+    ensure!(
+        checkpoint.route.route_policy_sha256.len() == 64
+            && checkpoint
+                .route
+                .route_policy_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit()),
+        "invalid route identity"
+    );
+    ensure!(
+        checkpoint
+            .items
+            .iter()
+            .all(|item| role_for_kind(&input.snapshot.owner_kind, &item.kind)
+                == checkpoint.route.role),
+        "assessment role changed"
+    );
+    let (contract, state, _) = compile(input, &checkpoint.items)?;
+    ensure!(
+        fits(&contract, &state),
+        "complete assessment proof exceeds request ceiling"
+    );
+    ensure!(
+        checkpoint_key(input, &checkpoint.items, &checkpoint.route)? == key,
+        "assessment proof key mismatch"
+    );
+    ensure!(
+        checkpoint
+            .items
+            .iter()
+            .any(|item| serde_json::to_value(item).ok() == serde_json::to_value(expected).ok()),
+        "assessment proof belongs to another proposition"
+    );
+    ensure!(
+        checkpoint.assessments.len() == checkpoint.items.len()
+            && checkpoint
+                .items
+                .iter()
+                .all(|item| checkpoint.assessments.contains_key(&item.id)),
+        "incomplete assessment proof"
+    );
+    checkpoint
+        .assessments
+        .get(&expected.id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("assessment item absent"))
+}
+
+pub(super) struct AssessedItems {
+    pub assessments: BTreeMap<String, Assessment>,
+    pub receipts: BTreeMap<String, String>,
+}
+
+/// Existing callers receive assessments; new curated links also retain proof keys.
 pub(super) async fn assess(
     input: &PipelineInput,
     items: &[Item],
@@ -232,14 +373,32 @@ pub(super) async fn assess(
     cancel: &Arc<AtomicBool>,
     db_path: &Path,
 ) -> Result<BTreeMap<String, Assessment>> {
+    Ok(
+        assess_with_receipts(input, items, auth, settings, cancel, db_path)
+            .await?
+            .assessments,
+    )
+}
+
+/// Serial bounded batches share provider admission; optional model unavailability settles
+/// items as withheld, while local/stale/persistence/cancellation errors remain terminal.
+pub(super) async fn assess_with_receipts(
+    input: &PipelineInput,
+    items: &[Item],
+    auth: &crate::secrets::AuthFile,
+    settings: &crate::provider::SettingsFile,
+    cancel: &Arc<AtomicBool>,
+    db_path: &Path,
+) -> Result<AssessedItems> {
     let mut output = BTreeMap::new();
+    let mut receipts = BTreeMap::new();
     let mut offset = 0;
     while offset < items.len() {
         ensure!(!cancel.load(Ordering::Acquire), "cancelled");
         // Partition batches by the role each item requires so a mixed batch
         // never resolves Claim Assessor for identity/relevance items.
-        let role = role_for_kind(&items[offset].kind);
-        let mut end = role_batch_end(items, offset);
+        let role = role_for_kind(&input.snapshot.owner_kind, &items[offset].kind);
+        let mut end = role_batch_end(&input.snapshot.owner_kind, items, offset);
         let (contract, state, policy) = loop {
             let compiled = compile(input, &items[offset..end])?;
             if fits(&compiled.0, &compiled.1) {
@@ -250,6 +409,12 @@ pub(super) async fn assess(
             }
             end -= 1;
         };
+        if !fits(&contract, &state) && items[offset].kind == "curated_link" {
+            let item = &items[offset];
+            output.insert(item.id.clone(),Assessment {gaps:vec!["Complete two-sided relationship context exceeds bounded request; relation withheld".into()],..Default::default()});
+            offset = end;
+            continue;
+        }
         if !fits(&contract, &state) {
             let item = &items[offset];
             let parts = partition_item(input, item)?;
@@ -278,22 +443,25 @@ pub(super) async fn assess(
             offset = end;
             continue;
         }
-        let key = crate::nlp::cache::key(&json!([
-            input.snapshot.owner_kind,
-            input.snapshot.owner_id,
-            "assessment-batch",
-            contract,
-            state,
-            policy,
-            settings.defaults.resolve_role(role).0
-        ]));
+        let route_identity = RouteIdentity {
+            role: role.into(),
+            route_policy_sha256: crate::nlp::cache::key(&json!([
+                settings.defaults.resolve_role(role).0,
+                settings.defaults.model_variants
+            ])),
+        };
+        let key = checkpoint_key(input, &items[offset..end], &route_identity)?;
         let store = super::exec_store::ExecStore::open(db_path).await?;
         store.validate_dispatch(input).await?;
         let saved = store.checkpoint(&key).await?;
         if let Some((status, json, error)) = saved {
             if status == "completed" {
                 store.record_reuse(&key, input).await?;
-                output.extend(serde_json::from_str::<BTreeMap<String, Assessment>>(&json)?);
+                for item in &items[offset..end] {
+                    let assessment = receipt_assessment(input, &key, &json, item)?;
+                    output.insert(item.id.clone(), assessment);
+                    receipts.insert(item.id.clone(), key.clone());
+                }
                 offset = end;
                 continue;
             }
@@ -329,11 +497,10 @@ pub(super) async fn assess(
         if input.snapshot.owner_kind == "recon" {
             scope = scope.with_run(&input.snapshot.owner_id);
         }
-        let evaluated = DecisionService::new()
-            .evaluate_shared(
-                auth, settings, &scope, &contract, &state, &policy, cancel, telemetry,
-            )
-            .await;
+        let evaluated = crate::model_exec::evaluate_text_choices(
+            auth, settings, &scope, &contract, &state, &policy, cancel, telemetry,
+        )
+        .await;
         let mut assessments = BTreeMap::new();
         let (status, error, route) = match evaluated {
             Ok((result, outcomes)) => {
@@ -342,6 +509,7 @@ pub(super) async fn assess(
                         "corroboration" => "claim_relation",
                         "identity" => "entity_binding",
                         "memory_relevance" => "evidence_relevance",
+                        "curated_link" => "curated_link",
                         _ => "publication",
                     };
                     let qid = format!("q{index}:{question}");
@@ -373,7 +541,11 @@ pub(super) async fn assess(
                     if !passed
                         || matches!(
                             answer.label.as_str(),
-                            "overstated" | "contradictory" | "different_entity" | "irrelevant"
+                            "overstated"
+                                | "unfaithful"
+                                | "contradictory"
+                                | "different_entity"
+                                | "irrelevant"
                         )
                     {
                         assessment.gaps.push(format!(
@@ -413,11 +585,17 @@ pub(super) async fn assess(
         };
         let store = super::exec_store::ExecStore::open(db_path).await?;
         store.validate_dispatch(input).await?;
+        let (saved_key, checkpoint_json) =
+            checkpoint_proof(input, &items[offset..end], settings, &assessments)?;
+        ensure!(
+            saved_key == key,
+            "resolved assessment route changed before persistence"
+        );
         store
             .finish(
                 &key,
                 status,
-                Some(serde_json::to_string(&assessments)?),
+                Some(checkpoint_json),
                 Some(route.to_string()),
                 &error,
             )
@@ -438,11 +616,17 @@ pub(super) async fn assess(
             },
             json!({"operation":execution_id,"items":end-offset,"compiled_bytes":crate::nlp::message_bytes(&ContractAdapter {contract:&contract,state:&state}.compile_chat(),&Value::Null)}),
         )?;
+        for item in &items[offset..end] {
+            receipts.insert(item.id.clone(), key.clone());
+        }
         output.extend(assessments);
         offset = end;
         tokio::task::yield_now().await;
     }
-    Ok(output)
+    Ok(AssessedItems {
+        assessments: output,
+        receipts,
+    })
 }
 
 #[cfg(test)]
@@ -451,11 +635,9 @@ mod role_partition_tests {
 
     #[test]
     fn assessment_kinds_route_to_their_owning_roles() {
-        assert_eq!(role_for_kind("identity"), "entity_resolver");
-        assert_eq!(role_for_kind("memory_identity"), "entity_resolver");
-        assert_eq!(role_for_kind("memory_relevance"), "evidence_curator");
         for kind in ["claim", "inference", "link", "corroboration", "publication"] {
-            assert_eq!(role_for_kind(kind), "claim_assessor", "{kind}");
+            assert_eq!(role_for_kind("recon", kind), "recon_decisions", "{kind}");
+            assert_eq!(role_for_kind("atlas", kind), "atlas_evaluator", "{kind}");
         }
     }
 
@@ -477,23 +659,15 @@ mod role_partition_tests {
         let mut offset = 0;
         let mut batches = vec![];
         while offset < items.len() {
-            let end = role_batch_end(&items, offset);
-            batches.push((role_for_kind(&items[offset].kind), end - offset));
+            let end = role_batch_end("recon", &items, offset);
+            batches.push((role_for_kind("recon", &items[offset].kind), end - offset));
             offset = end;
         }
-        assert_eq!(
-            batches,
-            vec![
-                ("claim_assessor", 2),
-                ("entity_resolver", 2),
-                ("evidence_curator", 1),
-                ("claim_assessor", 1)
-            ]
-        );
+        assert_eq!(batches, vec![("recon_decisions", 6)]);
         let many: Vec<Item> = (0..19)
             .map(|i| Item::new(&format!("c{i}"), "claim", "t", &[]))
             .collect();
-        assert_eq!(role_batch_end(&many, 0), BATCH_LIMIT);
-        assert_eq!(role_batch_end(&many, 16), 19);
+        assert_eq!(role_batch_end("recon", &many, 0), BATCH_LIMIT);
+        assert_eq!(role_batch_end("recon", &many, 16), 19);
     }
 }

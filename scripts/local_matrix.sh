@@ -3,12 +3,11 @@
 #
 #   scripts/local_matrix.sh --storage embedded|server [--surreal-bin PATH]
 #
-# embedded (the default build): default-features clippy, the whole
-#   workspace test suite (unit + storage contract tests on the embedded
-#   engine), then `test_surreal.py --mode embedded`.
-# server (opt-in): `--no-default-features --features server,nlp` clippy for
-#   core and bin, then the storage contract tests against a local SurrealDB
-#   3.3.4 server (`test_surreal.py --mode server`, using --surreal-bin or
+# embedded: explicit `embedded,nlp,classifier` features for clippy and workspace
+#   tests (including service-host help), then `test_surreal.py --mode embedded`.
+# server (opt-in): `--no-default-features --features server,nlp,classifier`
+#   clippy for core and service host, then the storage contract tests against a local
+#   SurrealDB 3.3.4 server (`test_surreal.py --mode server`, using --surreal-bin or
 #   `surreal` on PATH). Non-storage tests run only in the embedded leg.
 #
 # Any failure exits nonzero. Builds go through scripts/agent_cargo.py.
@@ -39,10 +38,11 @@ step() {
 case "$storage" in
   embedded)
     step cargo fmt --all -- --check
-    step "${cargo[@]}" clippy --workspace --all-targets --locked -- -D warnings
-    step "${cargo[@]}" test --workspace --locked
-    # Smoke: the built bin must carry the storage CLI (catches feature wiring gaps).
-    step "${cargo[@]}" run -q -p argos-osint-bin --locked -- storage init --help
+    step "${cargo[@]}" clippy --workspace --all-targets --locked \
+      --no-default-features --features embedded,nlp,classifier -- -D warnings
+    # Collect independent runtime failures after the compile/lint preflight.
+    step "${cargo[@]}" test --workspace --locked --no-fail-fast \
+      --no-default-features --features embedded,nlp,classifier
     step python3 scripts/test_surreal.py --mode embedded --no-fail-fast
     ;;
   server)
@@ -50,10 +50,10 @@ case "$storage" in
       surreal_bin="$(command -v surreal || true)"
     fi
     [ -n "$surreal_bin" ] || { echo "local_matrix: no surreal binary (pass --surreal-bin or put surreal on PATH)" >&2; exit 2; }
-    step "${cargo[@]}" clippy -p argos-osint-core -p argos-osint-bin --all-targets --locked \
-      --no-default-features --features server,nlp -- -D warnings
-    step "${cargo[@]}" run -q -p argos-osint-bin --locked --no-default-features --features server,nlp \
-      -- storage init --help
+    step "${cargo[@]}" clippy -p argos-osint-core -p argos-api-host --all-targets --locked \
+      --no-default-features --features server,nlp,classifier -- -D warnings
+    step "${cargo[@]}" run -p argos-api-host --locked --no-default-features --features server,nlp,classifier \
+      -- --help
     step python3 scripts/test_surreal.py --mode server --bin "$surreal_bin" --no-fail-fast
     ;;
   *)

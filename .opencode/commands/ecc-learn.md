@@ -1,5 +1,7 @@
 ---
-description: Propose a reusable Argos practice for approval
+description: Suggest an evidenced Argos practice and apply it within existing authorization
 ---
 
-Use ecc-learn for $ARGUMENTS: propose one verified reusable practice with wording and target; get approval unless already authorized.
+Follow the canonical [scope and finish-line policy](../../docs/wiki/code/agent-workflow.md#scope-and-finish-line) and this command’s configured role/permissions.
+
+Use `ecc-learn` for $ARGUMENTS within requested process scope. Ground the exact proposal in observed evidence; apply only already-authorized instruction changes and defer unrelated improvements.

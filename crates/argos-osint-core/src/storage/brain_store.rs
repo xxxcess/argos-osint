@@ -20,12 +20,13 @@ use super::tx::TxError;
 use crate::brain::{Memory, MemorySource};
 use crate::brain_actors::BindRequest;
 use crate::brain_browse::{ActorGroup, Associations, BrowseRow};
+use crate::brain_graph::MemoryGraph;
 use crate::brain_topology::{TopologyOptions, TopologySeed, TopologySnapshot};
 use crate::memory_metadata::{MemoryKind, MemoryPayload};
 
 /// Whether the `Store` Brain methods run on SurrealDB.
 pub fn on() -> bool {
-    crate::recon::backend::surreal_selected()
+    runtime::configured()
 }
 
 fn tx_err(e: TxError) -> anyhow::Error {
@@ -82,7 +83,7 @@ pub fn actor_group_associations_scoped(
     })
 }
 
-pub fn actor_group_graph(group: &ActorGroup) -> Result<crate::recon::MemoryGraph> {
+pub fn actor_group_graph(group: &ActorGroup) -> Result<MemoryGraph> {
     let group = group.clone();
     runtime::blocking(
         |repo| async move { super::browse_assoc::actor_group_graph(&repo, &group).await },
@@ -159,7 +160,7 @@ pub fn add_user_claim(text: &str, category: &str, source: MemorySource) -> Resul
 pub fn record_thread_actor(thread: &str, name: &str, kind: &str) -> Result<()> {
     let (thread, name, kind) = (thread.to_string(), name.to_string(), kind.to_string());
     runtime::blocking(|repo| async move {
-        let Some(t) = super::recon::get_thread(&repo, &thread)
+        let Some(t) = super::thread_history::get_thread(&repo, &thread)
             .await?
             .filter(|t| t.recall_insights)
         else {
@@ -171,6 +172,7 @@ pub fn record_thread_actor(thread: &str, name: &str, kind: &str) -> Result<()> {
         let write: MemoryWrite = Arc::new(move |tx| {
             let (thread, name, kind, tid) =
                 (thread.clone(), name.clone(), kind.clone(), t.id.clone());
+            let support_batch = super::lifecycle::SupportBatch::new(&tx);
             Box::pin(async move {
                 let now = chrono::Utc::now().to_rfc3339();
                 let scope = format!("recon-thread:{tid}");
@@ -188,7 +190,7 @@ pub fn record_thread_actor(thread: &str, name: &str, kind: &str) -> Result<()> {
                 )
                 .await?;
                 changed.extend(
-                    super::lifecycle::record_mention_in(
+                    super::lifecycle::record_mention_in_batch(
                         &tx,
                         &bound.actor_id,
                         "thread",
@@ -197,6 +199,7 @@ pub fn record_thread_actor(thread: &str, name: &str, kind: &str) -> Result<()> {
                         "thread-associations-v1",
                         "[]",
                         &now,
+                        &support_batch,
                     )
                     .await?,
                 );

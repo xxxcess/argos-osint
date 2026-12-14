@@ -1,0 +1,1320 @@
+name: Fleetworks
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
+    format('Fleetworks second pass #{0}', inputs.pr) ||
+    github.event_name == 'workflow_dispatch' && inputs.components == 'macos' && inputs.pr &&
+    format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
+    github.event.head_commit.message || 'Fleetworks' }}
+
+# Nightly PRs start selected Mac packages alongside the Linux first pass.
+# Linux gates the first pass. The second pass verifies or reuses the Mac packages.
+# Branch publication keeps the complete release gates.
+on:
+  push:
+    branches: [dev, nightly, main]
+  pull_request:
+    branches: [dev, nightly, main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Standard verification or second pass after first-pass CI succeeds
+        type: choice
+        options: [standard, second]
+        default: standard
+      pr:
+        description: Open pull request number for second pass, early Mac packages, or review labels
+        type: string
+      mode:
+        description: Run every hosted check or compare an exact base
+        type: choice
+        options: [full, pr]
+        default: full
+      base:
+        description: Exact comparison commit for pr mode
+        type: string
+      head:
+        description: Expected checked-out commit for an exact dispatch
+        type: string
+      components:
+        description: Standard dispatch component selection
+        type: choice
+        options: [auto, native, backend, intel-web, all, macos, review-labels]
+        default: auto
+      review_labels_dry_run:
+        description: Show eligible native review packages without updating labels
+        type: boolean
+        default: false
+      image_builder:
+        description: Use the repository CI provider, or override image builds for this exact-head dispatch
+        type: choice
+        options: [auto, buildx, depot]
+        default: auto
+      native_embedded_image:
+        description: Build a Linux x86_64 Embedded development image from the native package
+        type: boolean
+        default: false
+      depot_linux_native_pilot:
+        description: Compare Depot cold and warm Linux native builds with a same-revision GitHub baseline
+        type: boolean
+        default: false
+      inbox_qa_evaluation:
+        description: Compare pinned Inbox reply candidates on GitHub Linux without building or publishing packages
+        type: choice
+        options: [none, flan-t5-small, flan-t5-base, all]
+        default: none
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+env:
+  FLEETWORKS_STAGE: ${{ github.event_name == 'pull_request' && 'first' || inputs.stage == 'second' && 'second' || 'standard' }}
+  FLEETWORKS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  review_labels:
+    name: Check current native review labels
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
+        inputs.components == 'review-labels' && !inputs.depot_linux_native_pilot &&
+        (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none'))
+    uses: ./.github/workflows/fleetworks-review-labels.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      pr: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || inputs.pr }}
+      head: ${{ github.event.pull_request.head.sha || inputs.head }}
+      advisory: ${{ github.event_name == 'pull_request' }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.review_labels_dry_run }}
+
+  inbox_qa_evaluation:
+    name: Compare Inbox reply candidates
+    if: github.event_name == 'workflow_dispatch' && inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'
+    uses: ./.github/workflows/fleetworks-inbox-qa-evaluation.yml
+    with:
+      selection: ${{ inputs.inbox_qa_evaluation }}
+      head: ${{ inputs.head || github.sha }}
+
+  linux_native_depot_pilot:
+    name: Linux native Depot pilot
+    if: github.event_name == 'workflow_dispatch' && inputs.depot_linux_native_pilot && (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none')
+    uses: ./.github/workflows/fleetworks-native-linux-depot-pilot.yml
+    with:
+      expected-head: ${{ inputs.head }}
+    secrets:
+      depot-ci-token: ${{ secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN }}
+
+  macos_preview_scope:
+    name: Verify the early Mac source
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
+      inputs.components == 'macos' && !inputs.depot_linux_native_pilot &&
+      (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.source.outputs.head }}
+      review_pr: ${{ inputs.pr || steps.review_pr.outputs.number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          lfs: false
+      - name: >-
+          ${{ inputs.pr && format('Pin nightly PR #{0} at {1} for early Mac review', inputs.pr, inputs.head)
+            || 'Pin the candidate independently of the Linux first pass' }}
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          STANDARD_BASE: ${{ inputs.base }}
+          IMAGE_BUILDER: ${{ inputs.image_builder }}
+          EMBEDDED_IMAGE: ${{ inputs.native_embedded_image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$STANDARD_BASE" || "$IMAGE_BUILDER" != auto || "$EMBEDDED_IMAGE" == true ]]; then
+            echo '::error::Early Mac packages accept an exact head and an optional nightly PR number'
+            exit 1
+          fi
+          python3 .github/scripts/fleetworks_ci.py macos-preview --output "$GITHUB_OUTPUT"
+      - name: Find the open nightly PR for a branch preview
+        if: inputs.pr == ''
+        id: review_pr
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          number="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
+            -f base=nightly -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')"
+          printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+
+  macos_preview:
+    name: Early Mac package / ${{ matrix.target }}
+    needs: macos_preview_scope
+    strategy:
+      fail-fast: false
+      matrix: &macos_matrix
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    uses: ./.github/workflows/fleetworks-native.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      expected-head: ${{ needs.macos_preview_scope.outputs.head }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      inbox-qa: true
+      review-pr: ${{ needs.macos_preview_scope.outputs.review_pr }}
+
+  scope:
+    name: Select verification scopes
+    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.release.outputs.head }}
+      review_pr: >-
+        ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          format('{0}', github.event.pull_request.number) ||
+          github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
+          steps.promotion.outputs.base_ref == 'nightly' && inputs.pr || '' }}
+      promotion_base: ${{ steps.promotion.outputs.base }}
+      promotion_base_ref: ${{ steps.promotion.outputs.base_ref }}
+      first_run_id: ${{ steps.promotion.outputs.first_run_id }}
+      desktop_linux: ${{ steps.verification.outputs.desktop_linux }}
+      core_native_linux: ${{ steps.verification.outputs.core_native_linux }}
+      desktop_macos: ${{ steps.verification.outputs.desktop_macos }}
+      backend_matrix: ${{ steps.verification.outputs.backend_matrix }}
+      backend_arch: ${{ steps.verification.outputs.backend_arch }}
+      review_image_matrix: ${{ steps.verification.outputs.review_image_matrix }}
+      review_images: ${{ steps.verification.outputs.review_images }}
+      review_image_builder: ${{ steps.image_execution.outputs.builder }}
+      review_image_skip_reason: ${{ steps.image_execution.outputs.skip_reason }}
+      trusted_nightly_release: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' }}
+      automatic_image_builder: ${{ steps.builders.outputs.automatic }}
+      review_runner: ${{ steps.builders.outputs.review_runner }}
+      review_base: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha || steps.depot_base.outputs.sha }}
+      selected_image_builder: ${{ steps.builders.outputs.selected }}
+      local_backend: ${{ steps.verification.outputs.local_backend }}
+      server: ${{ steps.verification.outputs.server }}
+      compose: ${{ steps.verification.outputs.compose }}
+      queue: ${{ steps.verification.outputs.queue }}
+      storage: ${{ steps.verification.outputs.storage }}
+      bert: ${{ steps.verification.outputs.bert }}
+      inbox_qa: ${{ steps.verification.outputs.inbox_qa }}
+      web: ${{ steps.verification.outputs.web }}
+      web_dev: ${{ steps.verification.outputs.web_dev }}
+      images: ${{ steps.verification.outputs.images }}
+      image_targets: ${{ steps.verification.outputs.image_targets }}
+      full: ${{ steps.verification.outputs.full }}
+      publish: ${{ steps.release.outputs.publish }}
+      release_version: ${{ steps.release.outputs.version }}
+      release_tag: ${{ steps.release.outputs.tag }}
+      release_image_tag: ${{ steps.release.outputs.image_tag }}
+      release_plan: ${{ steps.release.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.FLEETWORKS_HEAD }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate second pass against the open PR and green first pass
+        if: inputs.stage == 'second'
+        id: promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          STANDARD_BASE: ${{ inputs.base }}
+          COMPONENTS: ${{ inputs.components }}
+        run: python3 .github/scripts/fleetworks_ci.py promote --output "$GITHUB_OUTPUT"
+
+      - name: Select CI build providers
+        id: builders
+        env:
+          REPOSITORY_CI_PROVIDER: >-
+            ${{ github.event_name == 'push' &&
+                contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref) &&
+                'github' || vars.FLEETWORKS_CI_PROVIDER }}
+          REQUESTED_IMAGE_BUILDER: ${{ inputs.image_builder }}
+          FIRST_PASS_PROVIDER: ${{ vars.FLEETWORKS_FIRST_PASS_PROVIDER }}
+          SECOND_PASS_PROVIDER: ${{ vars.FLEETWORKS_SECOND_PASS_PROVIDER }}
+          FIRST_PASS_IMAGE_BUILDER: ${{ vars.FLEETWORKS_FIRST_PASS_IMAGE_BUILDER }}
+          SECOND_PASS_IMAGE_BUILDER: ${{ vars.FLEETWORKS_SECOND_PASS_IMAGE_BUILDER }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          NIGHTLY_REVIEW: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
+                (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') }}
+        run: python3 .github/scripts/fleetworks_ci.py providers --output "$GITHUB_OUTPUT"
+      - name: Resolve the trusted base for a Depot release or manual run
+        id: depot_base
+        if: steps.builders.outputs.review_runner == 'depot' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.stage == 'standard'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base="$GITHUB_SHA"
+          else
+            base="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq '.object.sha')"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ && ! "$base" =~ ^0+$ ]]
+          printf 'sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
+      - name: Validate explicitly requested image build
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          (inputs.components == 'intel-web' || inputs.image_builder != 'auto' || inputs.native_embedded_image)
+        env:
+          DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          NATIVE_EMBEDDED_IMAGE: ${{ inputs.native_embedded_image }}
+          IMAGE_BUILDER: ${{ inputs.image_builder }}
+          SELECTED_BUILDER: ${{ steps.builders.outputs.selected }}
+          MODE: ${{ inputs.mode }}
+          STAGE: ${{ inputs.stage }}
+          COMPONENTS: ${{ inputs.components }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/* || "$EXPECTED_HEAD" != "$GITHUB_SHA" ]]; then
+            echo '::error::An explicitly requested image build requires an exact head on a repository branch'
+            exit 1
+          fi
+          if [[ "$SELECTED_BUILDER" == depot && -z "$DEPOT_REVIEW_PROJECT_ID" ]]; then
+            echo '::error::Depot image builds require DEPOT_REVIEW_PROJECT_ID'
+            exit 1
+          fi
+          if [[ "$IMAGE_BUILDER" == buildx && "$STAGE" != standard ]]; then
+            echo '::error::Buildx image benchmarks require a standard manual dispatch'
+            exit 1
+          fi
+          if [[ "$NATIVE_EMBEDDED_IMAGE" == true && ( "$MODE" != full || "$STAGE" != standard || ( "$COMPONENTS" != native && "$COMPONENTS" != all ) ) ]]; then
+            echo '::error::The native Embedded image requires a standard full dispatch with components=native or all'
+            exit 1
+          fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Check documentation and repository policy
+        run: |
+          python3 scripts/fleetworks_doc_links.py
+          node scripts/release_check.mjs versions
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            node scripts/release_check.mjs event
+          fi
+          node --test .opencode/tests/*.test.mjs
+          python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Classify changes at the event head
+        id: plan
+        env:
+          FLEETWORKS_BASE: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha || github.event.before }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          DISPATCH_BASE: ${{ inputs.base }}
+          DISPATCH_HEAD: ${{ inputs.head }}
+          DISPATCH_COMPONENTS: ${{ inputs.components }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$DISPATCH_HEAD" && "$DISPATCH_HEAD" != "$FLEETWORKS_HEAD" ]]; then
+            echo '::error::Dispatch ref moved away from the requested revision'
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${DISPATCH_COMPONENTS:-auto}" != auto ]]; then
+            if [[ ! "$DISPATCH_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+              echo '::error::Explicit component dispatch requires an exact expected head SHA'
+              exit 1
+            fi
+          fi
+          python3 -B -m unittest discover -s scripts -p 'test_fleetworks_*.py'
+          rm -f "$RUNNER_TEMP/trusted-planner-ready"
+          mode=pr
+          event="$GITHUB_EVENT_NAME"
+          base="$FLEETWORKS_BASE"
+          components="${DISPATCH_COMPONENTS:-auto}"
+          if [[ "$FLEETWORKS_STAGE" != standard ]]; then
+            if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0+$ ]]; then
+              echo '::error::Pull request comparison requires a valid base SHA'
+              exit 1
+            fi
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$base"
+            fi
+            planner_root="$RUNNER_TEMP/trusted-planner"
+            rm -rf "$planner_root"
+            if git cat-file -e "${base}:scripts/fleetworks_verify.py" 2>/dev/null \
+              && git cat-file -e "${base}:scripts/fleetworks_native_verify.py" 2>/dev/null \
+              && git cat-file -e "${base}:scripts/fleetworks_release.py" 2>/dev/null; then
+              mkdir -p "$planner_root"
+              git archive "$base" scripts | tar -x -C "$planner_root"
+              touch "$RUNNER_TEMP/trusted-planner-ready"
+              PYTHONPATH="$planner_root/scripts" python3 .github/scripts/fleetworks_ci.py compare \
+                --base "$base" --head "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/scope.json"
+            else
+              BASE="$base" HEAD_SHA="$FLEETWORKS_HEAD" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          scopes = [
+              "bert",
+              "compose",
+              "desktop",
+              "images",
+              "local_backend",
+              "queue",
+              "server",
+              "storage",
+              "web",
+              "web_dev",
+          ]
+          image_targets = ["runtime", "search-index", "surrealdb", "web"]
+          image_arches = ["amd64", "arm64"]
+          scope = {
+              "base": os.environ["BASE"],
+              "components": "all",
+              "event": "pull_request",
+              "format": 1,
+              "full": False,
+              "head": os.environ["HEAD_SHA"],
+              "image_arches": image_arches,
+              "image_targets": image_targets,
+              "reason": "Trusted base does not include the planner; selecting all scopes for this pass",
+              "scopes": scopes,
+          }
+          Path(os.environ["RUNNER_TEMP"], "scope.json").write_text(
+              json.dumps(scope, indent=2, sort_keys=True) + "\n"
+          )
+
+          PY
+            fi
+          else
+            if [[ "$event" == schedule || ( "$event" == workflow_dispatch && "$DISPATCH_MODE" != pr ) ]]; then
+              mode=full
+            elif [[ "$event" == workflow_dispatch ]]; then
+              if [[ ! "$DISPATCH_BASE" =~ ^[0-9a-f]{40}$ || "$DISPATCH_BASE" =~ ^0+$ ]]; then
+                echo '::error::Scoped dispatch requires an exact comparison SHA'
+                exit 1
+              fi
+              event=pull_request
+              base="$DISPATCH_BASE"
+            fi
+            python3 scripts/fleetworks_verify.py "$mode" \
+              --event "$event" --base "$base" \
+              --head "$FLEETWORKS_HEAD" --components "$components" \
+              --github-output "$GITHUB_OUTPUT" --json-output "$RUNNER_TEMP/scope.json"
+          fi
+          printf 'head=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Plan source-scoped branch publication
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          scope = json.loads((temporary / "scope.json").read_text())
+          event = os.environ["GITHUB_EVENT_NAME"]
+          # A scoped manual dispatch compares like a PR, but cannot publish.
+          scope["event"] = event
+          (temporary / "release-scope.json").write_text(json.dumps(scope))
+          trusted_marker = temporary / "trusted-planner-ready"
+          staged = os.environ["FLEETWORKS_STAGE"] != "standard"
+          if staged and not trusted_marker.exists():
+              plan = {
+                  "backend": True,
+                  "base": scope["base"] or "",
+                  "bert": True,
+                  "channel": "",
+                  "event": event,
+                  "format": 1,
+                  "head": os.environ["FLEETWORKS_HEAD"],
+                  "image_tag": "",
+                  "image_targets": scope["image_targets"],
+                  "native": True,
+                  "prerelease": False,
+                  "publish": False,
+                  "ref": os.environ["GITHUB_REF"],
+                  "release_base": "",
+                  "scope": scope,
+                  "tag": "",
+                  "untyped_commits": 0,
+                  "version": "",
+                  "web": True,
+              }
+              (temporary / "release.json").write_text(
+                  json.dumps(plan, indent=2, sort_keys=True) + "\n"
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print("publish=false", file=output)
+                  print(f"head={plan['head']}", file=output)
+                  print(f"base={plan['base']}", file=output)
+                  print("release_base=", file=output)
+                  print("version=", file=output)
+                  print("tag=", file=output)
+                  print("image_tag=", file=output)
+                  print("channel=", file=output)
+                  print("prerelease=false", file=output)
+                  print("native=true", file=output)
+                  print("backend=true", file=output)
+                  print("untyped_commits=0", file=output)
+                  print("release_web=true", file=output)
+          else:
+              if staged:
+                  planner_scripts = str(temporary / "trusted-planner" / "scripts")
+                  env = dict(os.environ, PYTHONPATH=planner_scripts)
+                  args = [
+                      "plan",
+                      "--event", scope["event"], "--ref", os.environ["GITHUB_REF"],
+                      "--head", os.environ["FLEETWORKS_HEAD"], "--base", scope["base"] or "",
+                      "--scope-plan", str(temporary / "release-scope.json"),
+                      "--json-output", str(temporary / "release.json"),
+                      "--github-output", os.environ["GITHUB_OUTPUT"],
+                  ]
+                  subprocess.run([
+                      sys.executable, "-c",
+                      "import sys, pathlib, fleetworks_release; "
+                      "fleetworks_release.ROOT = pathlib.Path.cwd(); "
+                      "sys.argv = ['fleetworks_release.py', *sys.argv[1:]]; "
+                      "raise SystemExit(fleetworks_release.main())",
+                      *args,
+                  ], check=True, env=env)
+              else:
+                  subprocess.run([sys.executable, "scripts/fleetworks_release.py", "plan",
+                      "--event", scope["event"], "--ref", os.environ["GITHUB_REF"],
+                      "--head", os.environ["FLEETWORKS_HEAD"], "--base", scope["base"] or "",
+                      "--scope-plan", str(temporary / "release-scope.json"),
+                      "--json-output", str(temporary / "release.json"),
+                      "--github-output", os.environ["GITHUB_OUTPUT"]], check=True)
+              plan = json.loads((temporary / "release.json").read_text())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("plan=" + json.dumps(plan, separators=(",", ":")), file=output)
+          PY
+
+      - name: Select jobs for the current pass
+        id: verification
+        env:
+          EARLY_MACOS: >-
+            ${{ github.event_name == 'pull_request' &&
+                github.event.pull_request.base.ref == 'nightly' &&
+                github.event.pull_request.head.repo.full_name == github.repository }}
+          INBOX_QA_ELIGIBLE: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
+                (github.event_name == 'workflow_dispatch' && inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') ||
+                github.ref == 'refs/heads/nightly' ||
+                (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.head == github.sha) }}
+        run: |
+          python3 .github/scripts/fleetworks_ci.py select --stage "$FLEETWORKS_STAGE" \
+            --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT"
+
+      - name: Require a separate Depot project for release images
+        if: steps.builders.outputs.automatic == 'depot' && github.event_name == 'push' && steps.release.outputs.publish == 'true' && steps.verification.outputs.images == 'true'
+        env:
+          DEPOT_RELEASE_PROJECT_ID: ${{ vars.DEPOT_RELEASE_PROJECT_ID }}
+          DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+        shell: bash
+        run: |
+          if [[ -z "$DEPOT_RELEASE_PROJECT_ID" || "$DEPOT_RELEASE_PROJECT_ID" == "$DEPOT_REVIEW_PROJECT_ID" ]]; then
+            echo '::error::Set DEPOT_RELEASE_PROJECT_ID to a Depot project separate from DEPOT_REVIEW_PROJECT_ID for nightly release images'
+            exit 1
+          fi
+
+      - name: Route selected review image builds
+        id: image_execution
+        if: steps.verification.outputs.review_images == 'true'
+        env:
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          SELECTED_BUILDER: ${{ steps.builders.outputs.selected }}
+          REVIEW_ELIGIBLE: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly')
+              || (github.event_name == 'workflow_dispatch'
+                && ((inputs.stage == 'standard' &&
+                    (github.ref == 'refs/heads/nightly' || inputs.components == 'intel-web'))
+                  || (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly')
+                  || inputs.image_builder == 'depot' || inputs.image_builder == 'buildx'))
+              || (github.event_name == 'push' && github.ref == 'refs/heads/nightly') }}
+          DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$FORK_PR" == true ]]; then
+            printf '%s\n' 'skip_reason=fork' >> "$GITHUB_OUTPUT"
+          elif [[ "$REVIEW_ELIGIBLE" == true ]]; then
+            if [[ "$SELECTED_BUILDER" == depot && -z "$DEPOT_REVIEW_PROJECT_ID" ]]; then
+              echo '::error::Depot review images require DEPOT_REVIEW_PROJECT_ID'
+              exit 1
+            fi
+            printf 'builder=%s\n' "$SELECTED_BUILDER" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' 'skip_reason=outside_nightly' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clean up trusted planner checkout
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/trusted-planner" "$RUNNER_TEMP/trusted-planner-ready"
+
+  reuse_macos:
+    name: Verify first-pass Mac packages
+    needs: scope
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
+      needs.scope.outputs.desktop_macos == 'true' && needs.scope.outputs.promotion_base_ref == 'nightly'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.scope.outputs.head }}
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: .github/scripts/fleetworks_ci.py
+          sparse-checkout-cone-mode: false
+      - name: ${{ format('Await first-pass run {0} at {1}', needs.scope.outputs.first_run_id, needs.scope.outputs.promotion_base) }}
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ needs.scope.outputs.head }}
+          EXPECTED_BASE: ${{ needs.scope.outputs.promotion_base }}
+          FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}
+          MACOS_QA_REQUIRED: ${{ needs.scope.outputs.inbox_qa }}
+        run: python3 .github/scripts/fleetworks_ci.py reuse-macos --output "$GITHUB_OUTPUT"
+
+  gsd_core:
+    name: "GSD Nightly: Core"
+    needs: scope
+    if: >-
+      needs.scope.outputs.core_native_linux == 'true' || needs.scope.outputs.server == 'true' ||
+      needs.scope.outputs.storage == 'true' || needs.scope.outputs.bert == 'true'
+    uses: ./.github/workflows/gsd-nightly-core.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      review-runner: ${{ needs.scope.outputs.review_runner }}
+      review-base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
+      full: ${{ needs.scope.outputs.full == 'true' }}
+      publish: ${{ needs.scope.outputs.publish == 'true' }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      linux-native: ${{ needs.scope.outputs.core_native_linux == 'true' }}
+      backend-arch: ${{ needs.scope.outputs.backend_arch }}
+      backend-matrix: ${{ needs.scope.outputs.backend_matrix }}
+      server: ${{ needs.scope.outputs.server == 'true' }}
+      storage: ${{ needs.scope.outputs.storage == 'true' }}
+      queue: ${{ needs.scope.outputs.queue == 'true' }}
+      bert: ${{ needs.scope.outputs.bert == 'true' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+    secrets:
+      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+
+  gsd_ui:
+    name: "GSD Nightly: UI"
+    needs: scope
+    if: >-
+      ${{ !cancelled() && needs.scope.result == 'success' &&
+        ((needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
+         needs.scope.outputs.web == 'true') }}
+    uses: ./.github/workflows/gsd-nightly-ui.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      review-runner: ${{ needs.scope.outputs.review_runner }}
+      review-base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
+      full: ${{ needs.scope.outputs.full == 'true' }}
+      publish: ${{ needs.scope.outputs.publish == 'true' }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      linux-native: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
+      macos: false
+      web: ${{ needs.scope.outputs.web == 'true' }}
+      web-dev: ${{ needs.scope.outputs.web_dev == 'true' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+    secrets:
+      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+
+  gsd_ui_macos:
+    name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
+    needs: [scope, reuse_macos]
+    if: >-
+      ${{ !cancelled() && needs.scope.result == 'success' &&
+        needs.scope.outputs.desktop_macos == 'true' &&
+        ((needs.reuse_macos.result == 'success' && needs.reuse_macos.outputs.reused == 'false') ||
+         (needs.reuse_macos.result == 'skipped' &&
+          (inputs.stage != 'second' || contains(fromJSON('["dev","main"]'), needs.scope.outputs.promotion_base_ref)))) }}
+    strategy:
+      fail-fast: false
+      matrix: *macos_matrix
+    uses: ./.github/workflows/fleetworks-native.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      expected-head: ${{ needs.scope.outputs.head }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+
+  inbox_qa_embedded_linux:
+    name: Inbox QA Embedded / x86_64-unknown-linux-gnu
+    needs: [scope, gsd_ui]
+    if: >-
+      ${{ !cancelled() && needs.scope.result == 'success' &&
+        needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_linux == 'true' &&
+        needs.gsd_ui.outputs.desktop_linux_result == 'success' }}
+    uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      release-asset: ${{ fromJson(needs.scope.outputs.release_plan).inbox_qa == true }}
+
+  inbox_qa_embedded_macos:
+    name: Inbox QA Embedded / ${{ matrix.target }}
+    needs: [scope, gsd_ui_macos]
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.inbox_qa == 'true' && needs.gsd_ui_macos.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: *macos_matrix
+    uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      release-asset: ${{ fromJson(needs.scope.outputs.release_plan).inbox_qa == true }}
+
+  images_buildx:
+    name: Image checks (Buildx) / Linux ${{ matrix.arch }}
+    needs: scope
+    if: needs.scope.outputs.review_image_builder == 'buildx'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.review_image_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      IMAGE_BUILDER: buildx
+    steps: &image_check_steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.scope.outputs.head }}
+          persist-credentials: false
+          lfs: false
+      - name: Test selected private search contracts
+        if: contains(matrix.targets, 'search-index')
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          python3 scripts/agent_cargo.py test --locked --no-default-features -p fleetworks-search-index
+      - &install_depot
+        name: Install pinned Depot CLI
+        if: env.IMAGE_BUILDER == 'depot'
+        uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1
+        with:
+          version: 2.103.29
+      - name: Build selected image closure and smoke exact container IDs
+        env:
+          IMAGE_TARGETS: ${{ matrix.targets }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+          OWNER: ${{ github.repository_owner }}
+          COMPOSE_SELECTED: ${{ matrix.compose }}
+          DEV_SMOKE: ${{ matrix.dev }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke=()
+          if [[ "$COMPOSE_SELECTED" == true ]]; then smoke+=(--compose); fi
+          if [[ "$DEV_SMOKE" == true ]]; then smoke+=(--dev-smoke); fi
+          builder=(--builder "$IMAGE_BUILDER")
+          if [[ "$IMAGE_BUILDER" == depot ]]; then
+            builder+=(--depot-project "${DEPOT_REVIEW_PROJECT_ID:?Depot review project is required}")
+          fi
+          python3 -B -m unittest discover -s deploy -p 'test_*.py'
+          python3 .github/scripts/release_images.py --revision "$FLEETWORKS_HEAD" \
+            --version "$(cat version.txt)" --image-tag "review-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --targets "$IMAGE_TARGETS" --arch "$IMAGE_ARCH" --registry "ghcr.io/${OWNER,,}" \
+            --directory "$RUNNER_TEMP/image-checks" "${builder[@]}" "${smoke[@]}"
+      - name: Retain exact image smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Docker-Smoke-and-Timings-${{ env.IMAGE_BUILDER }}-Linux-${{ matrix.arch }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/image-checks/*.json
+            .agent-scratch/native-review/images-*/public-smoke-*.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  images_depot:
+    name: Image checks (Depot) / Linux ${{ matrix.arch }}
+    needs: scope
+    if: needs.scope.outputs.review_image_builder == 'depot'
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.review_image_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      IMAGE_BUILDER: depot
+      DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+    steps: *image_check_steps
+
+  native_embedded_image:
+    name: Embedded desktop development image (${{ needs.scope.outputs.selected_image_builder }}) / Linux x86_64
+    needs: [scope, gsd_ui]
+    if: >-
+      always() && needs.scope.result == 'success' && github.event_name == 'workflow_dispatch' &&
+      inputs.native_embedded_image && needs.gsd_ui.outputs.desktop_linux_result == 'success' &&
+      needs.scope.outputs.publish != 'true'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IMAGE_BUILDER: ${{ needs.scope.outputs.selected_image_builder }}
+      DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.scope.outputs.head }}
+          persist-credentials: false
+          lfs: false
+      - name: Select exact Linux native package artifact
+        id: native_candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="Fleetworks-Linux-Desktop-App-x86_64-debug-$FLEETWORKS_HEAD-$GITHUB_RUN_ID."
+          artifact="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+            jq -er --arg prefix "$prefix" --argjson max_attempt "$GITHUB_RUN_ATTEMPT" '
+              [ .[].artifacts[]
+                | select(.expired == false and (.id | type == "number") and (.name | startswith($prefix)))
+                | . + {attempt: (.name | ltrimstr($prefix) | select(test("^[1-9][0-9]*$")) | tonumber)}
+                | select(.attempt <= $max_attempt) ]
+              | (group_by(.attempt) | last) // []
+              | if length == 1 then .[0] | [.id, .attempt] | @tsv
+                else error("Expected exactly one Linux native package artifact at the latest eligible attempt") end
+            ')"
+          IFS=$'\t' read -r artifact_id candidate_attempt <<< "$artifact"
+          printf 'artifact_id=%s\ncandidate_attempt=%s\n' "$artifact_id" "$candidate_attempt" >> "$GITHUB_OUTPUT"
+      - name: Download and verify selected artifact digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.native_candidate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/native-embedded-candidate
+          digest-mismatch: error
+      - *install_depot
+      - name: Build, smoke, and export the Embedded development image
+        env:
+          CANDIDATE_ATTEMPT: ${{ steps.native_candidate.outputs.candidate_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          candidate="$RUNNER_TEMP/native-embedded-candidate"
+          archives=("$candidate"/Fleetworks-*.tar.gz)
+          manifests=("$candidate"/Fleetworks-*.manifest.json)
+          if (( ${#archives[@]} != 1 || ${#manifests[@]} != 1 )); then
+            echo '::error::The Linux native package must contain one archive and one manifest'
+            exit 1
+          fi
+          archive="${archives[0]}"
+          if [[ ! -f "$archive.sha256" ]]; then
+            echo '::error::The Linux native package must contain the archive SHA-256 sidecar'
+            exit 1
+          fi
+          version="$(cat version.txt)"
+          if ! jq -e --arg revision "$FLEETWORKS_HEAD" --arg version "$version" --arg run_id "$GITHUB_RUN_ID" --arg attempt "$CANDIDATE_ATTEMPT" '
+            .revision == $revision and .version == $version and .run_id == $run_id and .run_attempt == $attempt
+            and .platform == "linux" and .target == "x86_64-unknown-linux-gnu" and .profile == "debug" and .dirty == false
+            and .companion.relative_path == "bin/argos-api-host"
+            and .inbox_qa_pack.relative_path == "share/fleetworks/resources/inbox-qa-pack"
+            and .inbox_qa_pack.model_target == "gpt2-small"
+          ' "${manifests[0]}" >/dev/null; then
+            echo '::error::The Linux native package manifest does not match the requested Embedded build'
+            exit 1
+          fi
+          read -r digest _ < "$archive.sha256"
+          output="$RUNNER_TEMP/native-embedded-image"
+          image_archive="$output/fleetworks-native-embedded-linux-x86_64-${FLEETWORKS_HEAD:0:12}.tar.gz"
+          mkdir -p "$output"
+          builder=(--builder "$IMAGE_BUILDER")
+          if [[ "$IMAGE_BUILDER" == depot ]]; then
+            builder+=(--depot-project "${DEPOT_REVIEW_PROJECT_ID:?Depot review project is required}")
+          fi
+          python3 scripts/fleetworks_native_embedded_image.py --archive "$archive" --sha256 "$digest" \
+            --revision "$FLEETWORKS_HEAD" --version "$version" --profile debug \
+            --tag "fleetworks-native-embedded:dev-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" \
+            --output "$image_archive" "${builder[@]}" | tee "$output/image.json"
+          test -s "$image_archive"
+          test -s "$image_archive.sha256"
+      - name: Upload development image archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Embedded-Desktop-Docker-Archive-Linux-x86_64-${{ needs.scope.outputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-embedded-image/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  source_checks:
+    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
+    needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require success for every selected scope
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          CORE_LINUX_SELECTED: ${{ needs.scope.outputs.core_native_linux }}
+          UI_LINUX_SELECTED: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
+          LOCAL_BACKEND_SELECTED: ${{ needs.scope.outputs.local_backend }}
+          SERVER_SELECTED: ${{ needs.scope.outputs.server }}
+          BERT_SELECTED: ${{ needs.scope.outputs.bert }}
+          WEB_SELECTED: ${{ needs.scope.outputs.web }}
+          WEB_DEV_SELECTED: ${{ needs.scope.outputs.web_dev }}
+          REVIEW_IMAGES_AFFECTED: ${{ needs.scope.outputs.review_images }}
+          BUILDX_IMAGES_SELECTED: ${{ needs.scope.outputs.review_image_builder == 'buildx' }}
+          DEPOT_IMAGES_SELECTED: ${{ needs.scope.outputs.review_image_builder == 'depot' }}
+          REVIEW_IMAGE_SKIP_REASON: ${{ needs.scope.outputs.review_image_skip_reason }}
+          NATIVE_EMBEDDED_IMAGE_SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs.native_embedded_image }}
+          IMAGE_TARGETS: ${{ needs.scope.outputs.image_targets }}
+          QUEUE_SELECTED: ${{ needs.scope.outputs.queue }}
+          STORAGE_SELECTED: ${{ needs.scope.outputs.storage }}
+          CORE_LINUX_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.desktop_linux_result }}
+          UI_LINUX_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.desktop_linux_result }}
+          SERVER_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.server_result }}
+          EMBEDDED_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.embedded_result }}
+          BERT_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.bert_result }}
+          WEB_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.web_result }}
+          BUILDX_IMAGES_RESULT: ${{ needs.images_buildx.result }}
+          DEPOT_IMAGES_RESULT: ${{ needs.images_depot.result }}
+          NATIVE_EMBEDDED_IMAGE_RESULT: ${{ needs.native_embedded_image.result }}
+          INBOX_QA_LINUX_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_linux == 'true' }}
+          INBOX_QA_LINUX_RESULT: ${{ needs.inbox_qa_embedded_linux.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Fleetworks revision `%s`\n\n' "$FLEETWORKS_HEAD" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$SCOPE_RESULT" != success ]]; then
+            echo "::error::Scope planning finished with $SCOPE_RESULT"
+            printf 'Scope planning: %s\n' "${SCOPE_RESULT:-missing}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          verify() {
+            printf '%s: selected=%s result=%s\n' "$1" "${2:-missing}" "${3:-missing}" >> "$GITHUB_STEP_SUMMARY"
+            case "$2:$3" in
+              true:success|false:skipped) ;;
+              *) echo "::error::$1 selected=${2:-missing} result=${3:-missing}"; return 1 ;;
+            esac
+          }
+          failed=0
+          for value in "$QUEUE_SELECTED" "$STORAGE_SELECTED"; do
+            case "$value:$SERVER_SELECTED" in
+              true:true|false:true|false:false) ;;
+              *) echo '::error::Queue and storage scopes need the server gate'; failed=1 ;;
+            esac
+          done
+          case "$WEB_DEV_SELECTED:$WEB_SELECTED" in
+            true:true|false:true|false:false) ;;
+            *) echo '::error::Development browser scope needs the web gate'; failed=1 ;;
+          esac
+          verify "Core Linux native" "$CORE_LINUX_SELECTED" "$CORE_LINUX_RESULT" || failed=1
+          verify "UI Linux native" "$UI_LINUX_SELECTED" "$UI_LINUX_RESULT" || failed=1
+          verify server "$SERVER_SELECTED" "$SERVER_RESULT" || failed=1
+          verify embedded "$STORAGE_SELECTED" "$EMBEDDED_RESULT" || failed=1
+          verify bert "$BERT_SELECTED" "$BERT_RESULT" || failed=1
+          verify web "$WEB_SELECTED" "$WEB_RESULT" || failed=1
+          case "$REVIEW_IMAGES_AFFECTED:$BUILDX_IMAGES_SELECTED:$DEPOT_IMAGES_SELECTED:$REVIEW_IMAGE_SKIP_REASON" in
+            false:false:false:|true:true:false:|true:false:true:|true:false:false:fork|true:false:false:outside_nightly) ;;
+            *) echo '::error::Review image scope and build provider disagree'; failed=1 ;;
+          esac
+          verify images_buildx "$BUILDX_IMAGES_SELECTED" "$BUILDX_IMAGES_RESULT" || failed=1
+          verify images_depot "$DEPOT_IMAGES_SELECTED" "$DEPOT_IMAGES_RESULT" || failed=1
+          verify native_embedded_image "$NATIVE_EMBEDDED_IMAGE_SELECTED" "$NATIVE_EMBEDDED_IMAGE_RESULT" || failed=1
+          verify "Inbox QA Embedded / Linux" "$INBOX_QA_LINUX_SELECTED" "$INBOX_QA_LINUX_RESULT" || failed=1
+          case "$REVIEW_IMAGE_SKIP_REASON" in
+            fork) reason='fork pull request' ;;
+            outside_nightly) reason='outside the nightly review scope; use an exact-head manual image-builder dispatch to verify' ;;
+            *) reason='' ;;
+          esac
+          if [[ -n "$reason" ]]; then
+            printf '::notice::Docker review images skipped: %s\n' "$reason"
+            printf 'Docker review images: skipped (%s).\n' "$reason" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          printf 'Server images: %s\n' "${IMAGE_TARGETS:-none}" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Queue selected: %s. Storage selected: %s. Local backend selected: %s. Development browser selected: %s.\n' \
+            "${QUEUE_SELECTED:-missing}" "${STORAGE_SELECTED:-missing}" \
+            "${LOCAL_BACKEND_SELECTED:-missing}" "${WEB_DEV_SELECTED:-missing}" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  required:
+    name: ${{ github.event_name == 'pull_request' && 'Fleetworks required' || 'Fleetworks first pass' }}
+    needs: source_checks
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # Linked PR metadata can reflect a base that moved after the run started.
+      - name: Require first-pass checks at ${{ github.event.pull_request.base.sha }}
+        env:
+          SOURCE_RESULT: ${{ needs.source_checks.result }}
+        run: test "$SOURCE_RESULT" = success
+
+  macos_checks:
+    name: Fleetworks Mac checks
+    needs: [scope, reuse_macos, gsd_ui_macos, inbox_qa_embedded_macos]
+    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify the selected Mac packages and offline inference checks
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          PUBLISH_SELECTED: ${{ needs.scope.outputs.publish }}
+          MAC_SELECTED: ${{ needs.scope.outputs.desktop_macos }}
+          MAC_RESULT: ${{ needs.gsd_ui_macos.result }}
+          QA_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_macos == 'true' }}
+          QA_RESULT: ${{ needs.inbox_qa_embedded_macos.result }}
+          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.promotion_base_ref == 'nightly' && needs.scope.outputs.desktop_macos == 'true' }}
+          REUSE_RESULT: ${{ needs.reuse_macos.result }}
+          REUSED: ${{ needs.reuse_macos.outputs.reused }}
+          FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          verify() {
+            printf '%s: selected=%s result=%s\n' "$1" "${2:-missing}" "${3:-missing}" >> "$GITHUB_STEP_SUMMARY"
+            case "$2:$3" in
+              true:success|false:skipped) ;;
+              *) echo "::error::$1 selected=${2:-missing} result=${3:-missing}"; return 1 ;;
+            esac
+          }
+          case "$REUSE_SELECTED:$REUSE_RESULT:$REUSED" in
+            true:success:true)
+              verify "Mac packages in this run" false "$MAC_RESULT"
+              verify "Mac offline inference in this run" false "$QA_RESULT"
+              printf 'Verified Mac packages from first-pass run %s. Offline inference selected=%s.\n' \
+                "$FIRST_RUN_ID" "$QA_SELECTED" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            true:success:false|false:skipped:) ;;
+            *) echo "::error::Mac reuse selected=$REUSE_SELECTED result=$REUSE_RESULT reused=${REUSED:-missing}"; exit 1 ;;
+          esac
+          if [[ "$MAC_SELECTED:$FLEETWORKS_STAGE:$PUBLISH_SELECTED:$QA_SELECTED" == true:standard:false:false ]]; then
+            printf 'Mac package result for this standard run: %s\n' "${MAC_RESULT:-missing}" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$MAC_RESULT" != success ]]; then
+              echo "::warning::Mac app checks finished with ${MAC_RESULT:-missing}"
+            fi
+          else
+            verify "Mac app" "$MAC_SELECTED" "$MAC_RESULT"
+          fi
+          verify "Inbox QA Embedded / macOS" "$QA_SELECTED" "$QA_RESULT"
+
+  release_images:
+    name: Verified release image staging / Linux ${{ matrix.arch }}
+    needs: [scope, source_checks, macos_checks]
+    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
+    permissions:
+      contents: read
+      packages: write
+    environment: fleetworks-stable-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      IMAGE_BUILDER: ${{ needs.scope.outputs.automatic_image_builder }}
+      DEPOT_RELEASE_PROJECT_ID: ${{ vars.DEPOT_RELEASE_PROJECT_ID }}
+      DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+    steps: &release_image_steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.scope.outputs.head }}
+          persist-credentials: false
+          lfs: false
+      - *install_depot
+      - name: Test selected private search contracts
+        if: contains(needs.scope.outputs.image_targets, 'search-index')
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          python3 scripts/agent_cargo.py test --locked --no-default-features -p fleetworks-search-index
+      - name: Authenticate trusted image staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build once, smoke exact IDs, stage digests and export archives
+        env:
+          HEAD: ${{ needs.scope.outputs.head }}
+          VERSION: ${{ needs.scope.outputs.release_version }}
+          IMAGE_TAG: ${{ needs.scope.outputs.release_image_tag }}
+          IMAGE_TARGETS: ${{ needs.scope.outputs.image_targets }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+          OWNER: ${{ github.repository_owner }}
+          COMPOSE_SELECTED: ${{ needs.scope.outputs.compose == 'true' }}
+          DEPOT_TOKEN: ${{ env.IMAGE_BUILDER == 'depot' && secrets.DEPOT_RELEASE_TOKEN || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          registry="ghcr.io/${OWNER,,}"
+          compose=()
+          if [[ "$COMPOSE_SELECTED" == true ]]; then compose=(--compose); fi
+          builder=(--builder "$IMAGE_BUILDER")
+          if [[ "$IMAGE_BUILDER" == depot ]]; then
+            if [[ -z "$DEPOT_RELEASE_PROJECT_ID" || "$DEPOT_RELEASE_PROJECT_ID" == "$DEPOT_REVIEW_PROJECT_ID" || -z "$DEPOT_TOKEN" ]]; then
+              echo '::error::Depot release staging requires a distinct release project and its protected environment token'
+              exit 1
+            fi
+            builder+=(--depot-project "$DEPOT_RELEASE_PROJECT_ID")
+          fi
+          python3 .github/scripts/release_images.py --revision "$HEAD" --version "$VERSION" \
+            --image-tag "$IMAGE_TAG" --targets "$IMAGE_TARGETS" --arch "$IMAGE_ARCH" \
+            --registry "$registry" --directory "$RUNNER_TEMP/release-images" --push "${builder[@]}" "${compose[@]}"
+      - name: Retain exact staged digest identities and exported image archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Release-Docker-Images-Linux-${{ matrix.arch }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release-images/release-images-*.json
+            ${{ runner.temp }}/release-images/fleetworks-images-linux-*.tar.gz
+            ${{ runner.temp }}/release-images/fleetworks-images-linux-*.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Retain actual image smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Release-Docker-Smoke-Linux-${{ matrix.arch }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: .agent-scratch/native-review/images-*/public-smoke-*.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release_images_nightly:
+    name: Verified nightly release image staging (${{ needs.scope.outputs.automatic_image_builder }}) / Linux ${{ matrix.arch }}
+    needs: [scope, source_checks, macos_checks]
+    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
+    permissions:
+      contents: read
+      packages: write
+    environment: fleetworks-release-images
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      IMAGE_BUILDER: ${{ needs.scope.outputs.automatic_image_builder }}
+      DEPOT_RELEASE_PROJECT_ID: ${{ vars.DEPOT_RELEASE_PROJECT_ID }}
+      DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+    steps: *release_image_steps
+
+  prepublish:
+    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || inputs.stage == 'second' && 'Fleetworks second pass artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
+    needs: [scope, source_checks, macos_checks, release_images, release_images_nightly]
+    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require source checks and every selected release image
+        env:
+          SOURCE_RESULT: ${{ needs.source_checks.result }}
+          MAC_RESULT: ${{ needs.macos_checks.result }}
+          BUILDX_SELECTED: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release != 'true' }}
+          NIGHTLY_SELECTED: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true' }}
+          BUILDX_RESULT: ${{ needs.release_images.result }}
+          NIGHTLY_RESULT: ${{ needs.release_images_nightly.result }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_RESULT" = success
+          test "$MAC_RESULT" = success
+          verify_staging() {
+            case "$2:$3" in
+              true:success|false:skipped) ;;
+              *) echo "::error::$1 staging selected=$2 result=$3"; return 1 ;;
+            esac
+          }
+          verify_staging Buildx "$BUILDX_SELECTED" "$BUILDX_RESULT"
+          verify_staging Nightly "$NIGHTLY_SELECTED" "$NIGHTLY_RESULT"
+
+  publish:
+    name: Publish verified version and channel
+    needs: [scope, prepublish]
+    if: always() && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
+    environment: ${{ github.ref == 'refs/heads/nightly' && 'fleetworks-release-images' || 'fleetworks-stable-release' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.scope.outputs.head }}
+          persist-credentials: false
+      - name: Select exact verified native release archives
+        if: fromJson(needs.scope.outputs.release_plan).native
+        id: native_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_LINUX: ${{ fromJson(needs.scope.outputs.release_plan).native_linux == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          linux=()
+          if [[ "$NATIVE_LINUX" == true ]]; then
+            linux=(--family Fleetworks-Linux-Desktop-App-x86_64-release)
+          fi
+          python3 -B .github/scripts/inbox_qa_artifact.py "${linux[@]}" \
+            --family Fleetworks-macOS-Desktop-App-x86_64-apple-darwin \
+            --family Fleetworks-macOS-Desktop-App-aarch64-apple-darwin
+      - name: Download the exact verified native archives by ID
+        if: fromJson(needs.scope.outputs.release_plan).native
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.native_release.outputs.ids }}
+          path: ${{ runner.temp }}/release
+          digest-mismatch: error
+      - name: Download current-run verified Linux digests and image archives
+        if: needs.scope.outputs.images == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: Fleetworks-Release-Docker-Images-Linux-*-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+          digest-mismatch: error
+      - name: Download current-run verified Atlas BERT Linux worker bundles
+        if: fromJson(needs.scope.outputs.release_plan).bert
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-*-${{ needs.scope.outputs.head }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+          digest-mismatch: error
+      - name: Select the three smoke-verified nightly Inbox QA pack pairs
+        if: fromJson(needs.scope.outputs.release_plan).inbox_qa == true
+        id: inbox_qa_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/inbox_qa_artifact.py \
+            --family Fleetworks-Inbox-QA-Embedded-Release-x86_64-unknown-linux-gnu \
+            --family Fleetworks-Inbox-QA-Embedded-Release-x86_64-apple-darwin \
+            --family Fleetworks-Inbox-QA-Embedded-Release-aarch64-apple-darwin
+      - name: Download the exact smoke-verified Inbox QA pack pairs by ID
+        if: fromJson(needs.scope.outputs.release_plan).inbox_qa == true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.inbox_qa_release.outputs.ids }}
+          path: ${{ runner.temp }}/release
+          digest-mismatch: error
+      - name: Promote only the verified source plan
+        env:
+          RELEASE_PLAN: ${{ needs.scope.outputs.release_plan }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          mkdir -p "$RUNNER_TEMP/release"
+          printf '%s\n' "$RELEASE_PLAN" > "$RUNNER_TEMP/release-plan.json"
+          python3 .github/scripts/publish_release.py --plan "$RUNNER_TEMP/release-plan.json" \
+            --directory "$RUNNER_TEMP/release"
+
+  verification:
+    name: ${{ github.event_name == 'pull_request' && 'Fleetworks branch verification' || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
+    needs: [scope, prepublish, publish]
+    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: ${{ inputs.stage == 'second' && format('Require second-pass checks at {0}', needs.scope.outputs.promotion_base) || 'Require every selected check and publication' }}
+        env:
+          CHECKS_RESULT: ${{ needs.prepublish.result }}
+          PUBLISH_SELECTED: ${{ needs.scope.outputs.publish }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          test "$CHECKS_RESULT" = success
+          case "$PUBLISH_SELECTED:$PUBLISH_RESULT" in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac

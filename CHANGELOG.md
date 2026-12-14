@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0
+
+- Start the Embedded companion explicitly from a selected workstation folder. Home highlights active work and items that need attention.
+- Review dataset findings, evidence and import recovery from Inbox. Dataset Studio keeps saved publications and Assistant conversations tied to the selected source revision and finding.
+- Opt in to Vigil for local security awareness. Follow a finding through recorded observations and check history, then return to the same finding.
+- Follow recorded positions, turns and the game clock in BBK Studio replay.
+
 ## [0.2.1](https://github.com/xxxcess/argos-osint/compare/v0.2.0...v0.2.1) (2026-10-26)
 
 

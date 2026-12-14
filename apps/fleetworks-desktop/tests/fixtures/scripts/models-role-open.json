@@ -1,0 +1,5 @@
+{
+  "events": [
+    { "t": 0.15, "type": "click", "key": "model-role-edit-recon_agent" }
+  ]
+}

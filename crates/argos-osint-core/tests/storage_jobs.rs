@@ -20,6 +20,296 @@ const LEASE: i64 = 30;
 /// Per pool, one claim in eight (jobs::HEAD_EVERY) starts at the head.
 const HEAD_BOUND: usize = 8;
 
+#[tokio::test]
+async fn v15_job_attempts_survive_pressure_retry_schema_upgrade() {
+    use argos_osint_core::storage::bootstrap;
+    use argos_osint_core::storage::job_dispatch;
+    use job_dispatch::{DeliveryClaim, DeliveryFinish, DeliveryOutcome, PressureStreak};
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.root("argos", "legacy_pressure_attempts").await;
+    bootstrap::ensure_network_identity(&db).await.unwrap();
+    let pool = "actor_seed";
+    job_dispatch::enable_pool(&db, pool).await.unwrap();
+    let start = Utc::now();
+    let job = NewJob {
+        id: "seed-job-upgrade",
+        kind: "task",
+        operation: pool,
+        parent: None,
+        created_at: start,
+    };
+    let task = NewTask {
+        id: "seed-task-upgrade",
+        job: job.id,
+        pool,
+        operation: pool,
+        priority: 100,
+        deps: vec![],
+        input_hash: "seed-fingerprint",
+        created_at: start,
+    };
+    assert!(job_dispatch::submit(&db, &job, &task).await.unwrap());
+    let claim = |round, now| {
+        let db = &db;
+        async move {
+            let queued = job_dispatch::claim_ready(db, pool, "fixture-relay", now)
+                .await
+                .unwrap()
+                .expect("queued delivery");
+            let DeliveryClaim::Claimed(lease) = job_dispatch::claim_delivery(
+                db,
+                &queued.envelope,
+                "fixture-worker",
+                120,
+                now,
+                &format!("pressure-upgrade-{round}"),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected the delivery to be leased");
+            };
+            lease
+        }
+    };
+    let mut now = start;
+    let pressure_reason = "setup_worker_memory_pressure";
+    for (round, reason) in [(1, "ordinary_failure"), (2, pressure_reason)] {
+        let lease = claim(round, now).await;
+        now += Duration::seconds(30);
+        assert_eq!(
+            job_dispatch::finish_delivery(
+                &db,
+                &lease,
+                DeliveryOutcome::Retry {
+                    reason,
+                    delay_secs: 0
+                },
+                now
+            )
+            .await
+            .unwrap(),
+            DeliveryFinish::Requeued,
+        );
+    }
+    db.query(
+        "REMOVE FIELD pressure_since_ms ON attempt;
+         REMOVE FIELD pressure_retry_count ON attempt;
+         UPSERT storage_meta:schema SET version=15 RETURN NONE;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    assert!(bootstrap::verify_schema(&db).await.is_err());
+    let upgraded = bootstrap::ensure_schema(&db).await.unwrap();
+    assert_eq!(upgraded.previous, 15);
+    assert_eq!(upgraded.version, bootstrap::SCHEMA_VERSION);
+
+    let held = claim(3, now).await;
+    let attempts = job_dispatch::recent_attempts(&db, &held, 10, now)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 3);
+    let ordinary = &attempts[2];
+    let legacy = &attempts[1];
+    assert_eq!(ordinary.error_message, "ordinary_failure");
+    assert_eq!(ordinary.finished_age_ms, Some(30_000));
+    assert_eq!(legacy.error_message, pressure_reason);
+    assert_eq!(legacy.finished_age_ms, Some(0));
+    for attempt in [ordinary, legacy] {
+        assert_eq!(attempt.outcome, "retry_scheduled");
+        assert_eq!(attempt.pressure_since_ms, None);
+        assert_eq!(attempt.pressure_retry_count, None);
+    }
+
+    let streak = PressureStreak {
+        since_ms: now.timestamp_millis(),
+        retries: 2,
+    };
+    let retry = DeliveryOutcome::PressureRetry {
+        reason: pressure_reason,
+        delay_secs: 60,
+        streak,
+    };
+    assert_eq!(
+        job_dispatch::finish_delivery(&db, &held, retry, now)
+            .await
+            .unwrap(),
+        DeliveryFinish::Requeued,
+    );
+    now += Duration::seconds(60);
+    let next = claim(4, now).await;
+    assert_eq!(
+        job_dispatch::finish_delivery(&db, &held, retry, now)
+            .await
+            .unwrap(),
+        DeliveryFinish::Stale,
+    );
+    let attempts = job_dispatch::recent_attempts(&db, &next, 10, now)
+        .await
+        .unwrap();
+    assert!(attempts[0].outcome.is_empty());
+    assert_eq!(attempts[1].pressure_since_ms, Some(streak.since_ms));
+    assert_eq!(attempts[1].pressure_retry_count, Some(streak.retries));
+    assert_eq!(attempts[2].error_message, pressure_reason);
+    assert_eq!(attempts[2].pressure_since_ms, None);
+}
+
+#[tokio::test]
+async fn dispatch_pool_configuration_upgrades_legacy_records() {
+    use argos_osint_core::storage::job_dispatch;
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.raw_root("argos", "legacy_dispatch_pool").await;
+    jobs::apply_schema(&db).await.unwrap();
+    // Persist a pool before the required transport revision field existed.
+    db.query(
+        "DEFINE TABLE storage_meta SCHEMALESS;
+        CREATE storage_meta:identity SET instance_id='fixture-store';
+        DEFINE TABLE job_dispatch_pool SCHEMAFULL;
+        DEFINE FIELD enabled ON job_dispatch_pool TYPE bool;
+        CREATE job_dispatch_pool:atlas_cycle SET enabled=true;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    db.query(job_dispatch::SCHEMA)
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+    job_dispatch::configure_pool(&db, job_dispatch::ATLAS_POOL, false)
+        .await
+        .unwrap();
+    assert!(
+        !scalar::<bool>(
+            &db,
+            "RETURN (SELECT VALUE enabled FROM ONLY job_dispatch_pool:atlas_cycle)"
+        )
+        .await
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            "RETURN (SELECT VALUE transport_revision FROM ONLY job_dispatch_pool:atlas_cycle)"
+        )
+        .await,
+        0
+    );
+
+    job_dispatch::ensure_queue_transport(&db, job_dispatch::ATLAS_POOL)
+        .await
+        .unwrap();
+    db.query("UPDATE job_dispatch_pool:atlas_cycle SET transport_revision=7")
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    for enabled in [true, false, true] {
+        job_dispatch::configure_pool(&db, job_dispatch::ATLAS_POOL, enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar::<bool>(
+                &db,
+                "RETURN (SELECT VALUE enabled FROM ONLY job_dispatch_pool:atlas_cycle)"
+            )
+            .await,
+            enabled
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &db,
+                "RETURN (SELECT VALUE transport_revision FROM ONLY job_dispatch_pool:atlas_cycle)"
+            )
+            .await,
+            7
+        );
+        assert_eq!(
+            scalar::<String>(
+                &db,
+                "RETURN (SELECT VALUE transport FROM ONLY job_dispatch_pool:atlas_cycle)"
+            )
+            .await,
+            "jobs_rocksdb_v1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn embedded_queue_transport_requires_legacy_tasks_to_drain() {
+    use argos_osint_core::storage::job_dispatch;
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = fresh(&server, "queue_transport_cutover").await;
+    let now = Utc::now();
+    jobs::create_job(
+        &db,
+        &job("legacy", None, now),
+        &[task(
+            "legacy-task",
+            "legacy",
+            job_dispatch::ATLAS_POOL,
+            0,
+            now,
+        )],
+    )
+    .await
+    .unwrap();
+    db.query(job_dispatch::SCHEMA)
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(matches!(
+        job_dispatch::ensure_queue_transport(&db, job_dispatch::ATLAS_POOL).await,
+        Err(TxError::Abort(reason)) if reason == "drain_existing_atlas_jobs_before_queue_cutover"
+    ));
+    db.query("UPDATE $task SET state='completed'")
+        .bind((
+            "task",
+            surrealdb::types::RecordId::new("task", "legacy-task"),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(
+        job_dispatch::ensure_queue_transport(&db, job_dispatch::ATLAS_POOL)
+            .await
+            .is_err(),
+        "a finished task does not prove its job has drained"
+    );
+    db.query("UPDATE job:legacy SET state='completed'")
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    job_dispatch::ensure_queue_transport(&db, job_dispatch::ATLAS_POOL)
+        .await
+        .unwrap();
+    job_dispatch::ensure_queue_transport(&db, job_dispatch::ATLAS_POOL)
+        .await
+        .unwrap();
+    db.query("UPDATE job_dispatch_pool:atlas_cycle SET transport='future_transport'")
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(
+        job_dispatch::ensure_queue_transport(&db, job_dispatch::ATLAS_POOL)
+            .await
+            .is_err()
+    );
+}
+
 /// Held by every test that runs many concurrent clients. Their bounds
 /// (retry p99, the oldest-task claim position) are defined for one test's
 /// 8 clients; run in parallel, three such tests put 24 clients on the box,
@@ -1086,6 +1376,33 @@ async fn exactly_one_scheduler_wins_and_takes_over_after_expiry() {
         .unwrap()
         .value;
     assert!(take.elected && take.epoch == 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_repository_scheduler_election_avoids_self_contention() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "sched_shared_repo").await;
+    let now = Utc::now();
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let repo = repo.clone();
+        handles.push(tokio::spawn(async move {
+            repo.scheduler_elected("shared-owner", LEASE, now).await
+        }));
+    }
+    for handle in handles {
+        assert!(handle.await.unwrap().unwrap());
+    }
+    assert_eq!(
+        scalar::<String>(
+            repo.db(),
+            "SELECT VALUE owner FROM ONLY scheduler_lease:singleton",
+        )
+        .await,
+        "shared-owner"
+    );
 }
 
 // --- claim window: approximately FIFO, never across a priority level ---------

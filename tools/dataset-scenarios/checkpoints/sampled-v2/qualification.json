@@ -1,0 +1,40 @@
+{
+  "generator": "studio-synthetic-v1",
+  "partitions": {
+    "train": 80000,
+    "calibration": 10000,
+    "test": 10000
+  },
+  "fixtures_sha256": "f7a3a846c4f3cbf653a96c72243bcb687f8809cca88dce0d645182dd2a9e9a7d",
+  "research_sha256": "6228c8877e0c689d45d7e667700e5f4709e22bb845d5e860147ab1f4ff4a33f7",
+  "threshold": [
+    4.999055649805743,
+    1.0
+  ],
+  "test": {
+    "available": 1055,
+    "useful": [
+      90,
+      957
+    ],
+    "unsupported": 0,
+    "abstained": 8953
+  },
+  "ambiguous_training_positives": 526,
+  "training_cases_with_proposals": 66817,
+  "training_examples": {
+    "change_investigation_False": 65085,
+    "change_investigation_True": 687,
+    "entity_link_review_False": 192,
+    "entity_link_review_True": 7989
+  },
+  "checks": {
+    "zero_unsupported": true,
+    "both_lenses": true,
+    "coverage": true,
+    "probe_coverage": true,
+    "threshold": true
+  },
+  "qualified": true,
+  "candidate_sha256": "9aac4cea9555cd6067eed5847283e5fd3076585e3bb52c862adbfeca22a99c12"
+}

@@ -3,8 +3,8 @@ name: argos-plan
 description: Start or resume architect planning with planning-with-files
 ---
 
-Follow `.opencode/agents/architect.md`. Rust phases load `argos-rust-style`. Load planning-with-files (fallback: `~/.agents/skills/planning-with-files/SKILL.md`); pin one named PLAN_ID. Audit wiki/current source, write phases with actionable checkbox items and acceptance, and maintain shared plans under `docs/wiki/code/planning-artifacts.md`. Update item checkboxes as work completes, plus evidence and Next Step. Delegate via `docs/wiki/code/opencode-v2.md`; plan-only requests stop before implementation.
+Follow the canonical [scope and finish-line policy](../../../docs/wiki/code/agent-workflow.md#scope-and-finish-line) and the active host’s permissions; OpenCode roles apply only when selected.
 
-## Build cache hygiene
+Follow the selected `architect` role and [planning format](../../../docs/wiki/code/planning-artifacts.md#working-format). Load planning-with-files (fallback `~/.agents/skills/planning-with-files/SKILL.md`) for multi-phase work; recover the named plan before rediscovery.
 
-Follow [cache retention and disk budgets](../../../docs/wiki/code/contributing.md#build-cache-hygiene) before builds, between large checks and at handoff. The build owner proactively removes verified obsolete inactive artifacts, preserves the selected reusable cache and executable, and records free space. Roles without build ownership report cleanup needs to the owner; do not bypass role permissions or use blanket/global cache cleanup.
+Pin the requested outcome, non-goals, acceptance and verification scope. Verify only relevant wiki/source/callers, resolve critical contracts early, and list exact code/test/doc ownership. Include affected routes, tags and diagrams; Rust phases load `argos-rust-style`. Maintain completed checkboxes, evidence and one Next Step. Plan-only requests stop before implementation.

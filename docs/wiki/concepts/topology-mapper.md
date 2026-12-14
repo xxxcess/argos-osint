@@ -112,20 +112,27 @@ policy or schema.
 
 ## Neighborhood summary
 
-Each seed shows a deterministic **neighborhood brief** at once, generates a
-better explanation in the background with the Summarization role from a frozen
-typed packet, and replaces the fallback only after the complete answer
-validates. Failure keeps the fallback. Only summary cache, task and log rows are
-written; there is no migration and no canonical write.
+Each seed shows a deterministic **neighborhood brief** at once. Ordinary
+navigation, GET and polling read the fallback/cache without authorizing model
+work. The explicit **Generate summary** action alone queues an upgrade from its
+frozen typed packet. Only a complete validated answer replaces the fallback;
+failure keeps it. Eight additive facets cover current state, developments,
+actor relationships, cross-domain implications, emerging signals, conditional
+outlook, evidence and limitations. Sparse facets stay explicitly limited or
+empty. Compatible Overview/Connections/Interpretation/Limits prose remains
+readable. Generation writes summary cache/task/log rows, never canonical facts.
 
 ### Flow
 
 1. **Fallback and frozen input.** During the topology background load
    (`brain_neighborhood_brief.rs`) bounded typed payloads (at most 160 reads)
    yield an immutable `NeighborhoodBrief` and `NeighborhoodInput` packet, owned
-   by the snapshot. Nothing is parsed from labels or IDs.
-2. **Queued generation.** `brain_neighborhood_brief_exec.rs` publishes the
-   fallback and enqueues one deduplicated `topology_neighborhood` request
+   by the snapshot. A summary packet admits at most 100 nodes/200 edges, or a
+   stricter caller limit. Count/byte reduction retains closed edge endpoints
+   and recalculates loaded/omitted coverage. Nothing is parsed from labels or IDs.
+2. **Explicit generation.** Only the existing Generate/Retry mutation calls
+   `brain_neighborhood_brief_exec.rs` to enqueue one deduplicated
+   `topology_neighborhood` request
    (`POOL_SUMMARY`). `storage/summary_flush.rs` stores results in `derived_summary` and queued request envelopes in `summary_flush_request`. Request identity is the
    `basis_key` (seed, options, hydrated content and revisions, coverage, format
    version; node labels are part of it, so a rename produces a new request), the
@@ -136,7 +143,8 @@ written; there is no migration and no canonical write.
    known typed references, kind/epistemic compatibility, relation direction,
    preserved qualifications and unsupported assertions. Only a valid result is
    cached and delivered by `TopologySummaryLoaded`, fenced by summary generation,
-   seed, options and `basis_key`; it is assigned in one step and never moves
+   seed, options and `basis_key`; a changed basis requires a new explicit
+   action rather than navigation-triggered regeneration. It is assigned in one step and never moves
    focus. Every other outcome completes the task with a typed `topology_failed`
    tag.
 4. **Bounded watching.** A background watcher polls every 750 ms (one read in
@@ -208,10 +216,10 @@ is required.
 
 ## Verification and ownership
 
-Core owns typed resolution/traversal and scope eligibility. The TUI app owns
-request generations, typed entries, origin/history and actions. Layout owns pure
-geometry; renderers consume immutable snapshots. Shared density helpers preserve
-spaced defaults. See the [architecture figure](../../diagrams/brain-topology.html).
+Core owns typed resolution/traversal and scope eligibility. The terminal app
+that owned request generations, typed entries, origin/history and actions, and
+its layout and renderer split, was retired on 2026-11-12; that description is
+historical. See the [architecture figure](../../diagrams/brain-topology.html).
 
 The offline gate is fmt → strict Clippy → workspace tests through the
 [agent Cargo wrapper](../code/contributing.md#build-and-test), with locked dependencies,
@@ -221,10 +229,10 @@ provenance, inference/topic relations, source identity, budgets and path closure
 Interaction fixtures cover generation races, selection/recenter, stable focus,
 origin restoration, filters, compact pages and keyboard/pointer parity.
 
-Use fresh actual TestBackend captures per [TUI verification](../code/tui-verification.md):
+Historical (terminal clients retired 2026-11-12; not current instructions): the earlier review used fresh actual TestBackend captures per [TUI verification](../code/tui-verification.md). For current native checks use [native verification](../code/native-verification.md). The earlier captures were:
 `dump_brain_topology_screens` / `topology-*` and `topology-summary-*` (committed in `screens/topology-summary/`),
 `dump_topology_density_and_entries_screens` / `density-*` and `intel-topology-*`.
-Review 160×50, 120×40, 100×32, 80×24, 60×20, 60×18 and 40×20,
-plus 132/131-column and 100×34/100×33 height split boundaries. Include selected edges, controls, crowded,
-isolated, loading, stale and error states. Record image observations separately
-from interaction and data results; generation alone does not complete review.
+Those reviews covered 160×50, 120×40, 100×32, 80×24, 60×20, 60×18 and 40×20,
+plus 132/131-column and 100×34/100×33 height split boundaries, with selected edges, controls, crowded,
+isolated, loading, stale and error states. Image observations were recorded separately
+from interaction and data results; generation alone did not complete review.

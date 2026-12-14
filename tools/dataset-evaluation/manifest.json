@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "usage": "evaluation_only",
+  "datasets": {
+    "penguins": {
+      "file": "snapshots/penguins.csv",
+      "rows": 344,
+      "columns": [
+        "species",
+        "island",
+        "bill_length_mm",
+        "bill_depth_mm",
+        "flipper_length_mm",
+        "body_mass_g",
+        "sex",
+        "year"
+      ],
+      "sha256": "f204db2c753b0937caac3cb35258562c14f073e4bbc76be24b4c51ce22767a93",
+      "credit": "Palmer Station Antarctica LTER, K. Gorman and colleagues. Horst AM, Hill AP & Gorman KB (2020), palmerpenguins, doi:10.5281/zenodo.3960218.",
+      "source": "https://allisonhorst.github.io/palmerpenguins/",
+      "license": "CC0 1.0",
+      "snapshot": "https://github.com/allisonhorst/palmerpenguins/blob/8957207b78d6ccd1b4654a9dd9c9041b657478ab/inst/extdata/penguins.csv",
+      "source_sha256": "f204db2c753b0937caac3cb35258562c14f073e4bbc76be24b4c51ce22767a93",
+      "selection": "All rows. NA denotes missing measurements and sex."
+    },
+    "weather": {
+      "file": "snapshots/weather.csv",
+      "rows": 1461,
+      "columns": [
+        "date",
+        "precipitation",
+        "temp_max",
+        "temp_min",
+        "wind"
+      ],
+      "sha256": "f5ae7dee19d689a4e5294ef3d56d8ba04a58afdde756779b35f671d5ba635e80",
+      "credit": "NOAA National Climatic Data Center via Vega Datasets, Seattle daily observations 2012–2015.",
+      "source": "https://www.ncei.noaa.gov/cdo-web/",
+      "license": "U.S. public domain",
+      "snapshot": "https://github.com/vega/vega-datasets/blob/664c6e41292e9f0338f2f56f19c251e5766d0c3f/data/seattle-weather.csv",
+      "source_sha256": "0845078a290b48e3149ab8639966824110a251db4e06fc144c06ebb534af23be",
+      "selection": "All rows. Omit the derived weather label. Precipitation in mm, temperatures in degrees C."
+    },
+    "airports": {
+      "file": "snapshots/airports.csv",
+      "rows": 479,
+      "columns": [
+        "type",
+        "name",
+        "elevation_ft",
+        "continent",
+        "iso_country",
+        "iso_region",
+        "municipality",
+        "coordinates"
+      ],
+      "sha256": "dba373bf19b6e23f8532b82d6ef348ead7d1a6cd99571b51a11b6c4ac4a86582",
+      "credit": "OurAirports via DataHub. OurAirports makes no guarantee of accuracy or fitness for use.",
+      "source": "https://ourairports.com/data/",
+      "license": "Public domain + ODC PDDL 1.0",
+      "snapshot": "https://github.com/datasets/airport-codes/blob/d47cde9b3e1dcf01bafbabdfd57bf9174df7be7f/data/airport-codes.csv",
+      "source_sha256": "9c75eb3cc8d15412880aaef7ac73e66f7e5a9957b985a9aaa6bc507dcb27fcd2",
+      "selection": "MW, ZM, MZ and TZ only. Omit airport code fields. Coordinates give latitude then longitude in one quoted cell. Includes closed facilities."
+    },
+    "carbon": {
+      "file": "snapshots/carbon.csv",
+      "rows": 564,
+      "columns": [
+        "Date",
+        "Decimal Date",
+        "Average",
+        "Average Uncertainty",
+        "Trend",
+        "Trend Uncertainty"
+      ],
+      "sha256": "79b246ebb7f0ece16d58ecf476bc30d859a40c0abfccad3fdf830649ba0db103",
+      "credit": "NOAA Global Monitoring Laboratory, Boulder, Colorado, USA. Marine surface global monthly carbon dioxide, via DataHub, November 2026 snapshot.",
+      "source": "https://gml.noaa.gov/ccgg/trends/global.html",
+      "license": "U.S. public domain",
+      "snapshot": "https://github.com/datasets/co2-ppm/blob/997851089aedbae4d688afa32b3fb4a828c01032/data/co2-mm-gl.csv",
+      "source_sha256": "690932c11a60e7d55f0569c7a3039eb87e0af59bf6df01b19ee9717da13b4b8e",
+      "selection": "All global monthly records from 1979 through 2025. Concentrations in ppm. Values may be revised."
+    },
+    "wti": {
+      "file": "snapshots/wti.csv",
+      "rows": 1002,
+      "columns": [
+        "Date",
+        "Price"
+      ],
+      "sha256": "e8d0e93eb4d7ae4aa8dd9cb68c0377fa3e2cbec68289b9607bd83991f6a93b01",
+      "credit": "U.S. Energy Information Administration (December 2026) via DataHub, Cushing WTI spot price FOB, US dollars per barrel.",
+      "source": "https://www.eia.gov/dnav/pet/hist/RWTCD.htm",
+      "license": "U.S. public domain + ODC PDDL 1.0",
+      "snapshot": "https://github.com/datasets/oil-prices/blob/0ce7b9a8429af64ed4e67cf8cad6da64d1d01c7c/data/wti-daily.csv",
+      "source_sha256": "13deb79a185b46551a43e89fd2c70c2945f7652107d3179f50d07514bf24af5c",
+      "selection": "All reported daily observations from 2018 through 2021. Missing days are not zero-price days."
+    },
+    "population": {
+      "file": "snapshots/population.csv",
+      "rows": 325,
+      "columns": [
+        "Country Name",
+        "Country Code",
+        "Year",
+        "Value"
+      ],
+      "sha256": "fb2a5d87314925b19326c1c1856192d0eb424c0fc1df877973692c8751cf7c9e",
+      "credit": "World Bank, World Development Indicators, Total population (SP.POP.TOTL) via DataHub.",
+      "source": "https://data.worldbank.org/indicator/SP.POP.TOTL",
+      "license": "CC BY 4.0 + ODC PDDL 1.0",
+      "snapshot": "https://github.com/datasets/population/blob/e4add90c036201a59e6d31b684386e43568c6600/data/population.csv",
+      "source_sha256": "6d7c008acfdb28e920e268b10a15e64839d4308c3e24d767e84635e5a5e895f6",
+      "selection": "2000–2024 for AUS, BRA, CAN, DEU, IND, JPN, KEN, MWI, MEX, NGA, USA, ZAF, ZMB only. Unreported years omitted."
+    },
+    "gdp": {
+      "file": "snapshots/gdp.csv",
+      "rows": 325,
+      "columns": [
+        "Country Name",
+        "Country Code",
+        "Year",
+        "Value"
+      ],
+      "sha256": "44500f5858870534f795e5bdbfdf2420813d9e0516c0d5e80d43dda3d29ed5cc",
+      "credit": "World Bank, World Development Indicators, GDP, current US dollars (NY.GDP.MKTP.CD) via DataHub.",
+      "source": "https://data.worldbank.org/indicator/NY.GDP.MKTP.CD",
+      "license": "CC BY 4.0",
+      "snapshot": "https://github.com/datasets/gdp/blob/915bfb1a47433860c7194244fc32d6fdc457db88/data/gdp.csv",
+      "source_sha256": "163b0b60d993566b2ab6266e527c0f66d9215660de457d1794c06d0e9fae1c61",
+      "selection": "2000–2024 for AUS, BRA, CAN, DEU, IND, JPN, KEN, MWI, MEX, NGA, USA, ZAF, ZMB only. Unreported years omitted."
+    },
+    "events": {
+      "file": "snapshots/events.csv",
+      "rows": 168,
+      "columns": [
+        "event_id",
+        "time_utc",
+        "longitude",
+        "latitude",
+        "depth_km",
+        "mag",
+        "magType",
+        "place",
+        "type",
+        "status",
+        "felt",
+        "tsunami"
+      ],
+      "sha256": "264ea57126e8452e49e417ed0733b383460b8b2d28e1ee4db479a6b54c476cf6",
+      "credit": "US Geological Survey, February 2018 weekly earthquake feed via Vega Datasets.",
+      "source": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+      "license": "U.S. public domain",
+      "snapshot": "https://github.com/vega/vega-datasets/blob/664c6e41292e9f0338f2f56f19c251e5766d0c3f/data/earthquakes.json",
+      "source_sha256": "a42702a83ffbae679f95d1fa53e2cae0bae13b21e599a68cdd50a44fc52129f7",
+      "selection": "All features reported by network us in this weekly snapshot. Flatten id, UTC time from Unix milliseconds, point coordinates, and selected event properties. Empty felt means unreported. Tsunami is a flag, not confirmation."
+    }
+  }
+}

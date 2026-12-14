@@ -9,14 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub const CATEGORIES: [&str; 6] = [
-    "geopolitical",
-    "economic",
-    "military",
-    "information",
-    "stability",
-    "technology",
-];
+pub const CATEGORIES: [&str; 6] = crate::atlas_taxonomy::DOMAIN_IDS;
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && !id.chars().any(|c| c.is_control())
@@ -35,7 +28,9 @@ pub struct ArticleQuery {
 }
 impl ArticleQuery {
     pub fn validate(&self) -> Result<()> {
-        if self.category != "all" && !CATEGORIES.contains(&self.category.as_str()) {
+        if self.category != "all"
+            && crate::atlas_taxonomy::DomainId::parse(&self.category).is_none()
+        {
             bail!("invalid category");
         }
         if chrono::NaiveDate::parse_from_str(&self.day, "%Y-%m-%d").is_err() || self.day.len() != 10
@@ -64,13 +59,72 @@ impl ArticleQuery {
 
 #[derive(Debug, Serialize)]
 pub struct ArticlePage {
+    #[serde(serialize_with = "serialize_current_articles")]
     pub rows: Vec<AtlasArticleRow>,
     pub next_cursor: Option<String>,
     pub revision: String,
+    pub coverage: crate::storage::classifier_admission::TaxonomyCoverage,
 }
 
-/// Keyset pagination over article occurrences, ordered deterministically. No
-/// list_runs/list_articles loop and no offset scan. Search stays inside the selected day and category.
+/// Adds indexed classification identity without expanding the retained row DTO.
+fn serialize_current_articles<S: serde::Serializer>(
+    rows: &[AtlasArticleRow],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct CurrentArticle<'a> {
+        #[serde(flatten)]
+        article: &'a AtlasArticleRow,
+        taxonomy_version: &'static str,
+        admission_state: &'static str,
+        publication_version: &'static str,
+    }
+    rows.iter()
+        .map(|article| CurrentArticle {
+            article,
+            taxonomy_version: crate::atlas_taxonomy::TAXONOMY_VERSION,
+            admission_state: "admitted",
+            publication_version: crate::storage::classifier_admission::PUBLICATION_VERSION,
+        })
+        .collect::<Vec<_>>()
+        .serialize(serializer)
+}
+
+/// Deduplicate article occurrences by identity, newest occurrence first
+/// (published/seen descending, then id): the deduplicated All/catalog order.
+pub(crate) fn dedup_newest(mut rows: Vec<AtlasArticleRow>) -> Vec<AtlasArticleRow> {
+    rows.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.seen_at.cmp(&a.seen_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut identities = std::collections::HashSet::new();
+    rows.retain(|row| identities.insert(row.id.clone()));
+    rows
+}
+
+/// Membership counts over deduplicated identities: per-category counts
+/// overlap (one article counts in every tag it carries) and the `all` key is
+/// the distinct admitted total.
+pub(crate) fn overlap_counts(rows: &[AtlasArticleRow]) -> std::collections::BTreeMap<String, u64> {
+    let mut counts = std::collections::BTreeMap::new();
+    for row in rows {
+        for tag in &row.categories {
+            *counts.entry(tag.clone()).or_default() += 1;
+        }
+        if !row.categories.is_empty() {
+            *counts.entry("all".to_string()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+/// Keyset pagination over one retained day's admitted articles, deduplicated
+/// by identity (the newest occurrence of an article id wins), ordered
+/// deterministically. A day's rows are bounded by retention, so the fetch
+/// loads the day once and dedupes in Rust; category filters use ordered-array
+/// membership, and per-category counts overlap while All totals deduplicate.
 pub async fn articles(repo: &Repository, q: &ArticleQuery) -> Result<ArticlePage> {
     q.validate()?;
     let hottest = q.sort == "hottest";
@@ -93,57 +147,87 @@ pub async fn articles(repo: &Repository, q: &ArticleQuery) -> Result<ArticlePage
         )
     };
     let n = q.limit.unwrap_or(30);
-    // Keep the single-category predicate separate rather than hiding it in an
-    // OR, so the category-first index remains available to the query planner.
-    let category_filter = if q.category == "all" {
-        ""
-    } else {
-        "AND category = $category"
+    let scope = crate::storage::classifier_admission::CoverageFilter {
+        run_day: Some(q.day.clone()),
+        text: Some(q.search.trim().to_lowercase()),
+        ..Default::default()
     };
-    let time_after = "published_at < $p OR (published_at = $p AND seen_at < $s)
-           OR (published_at = $p AND seen_at = $s AND article_id > $a)
-           OR (published_at = $p AND seen_at = $s AND article_id = $a AND run_id > $r)";
-    let (after_filter, ordering) = if hottest {
-        (
-            format!("temperature < $heat OR (temperature = $heat AND ({time_after}))"),
-            "temperature DESC, published_at DESC, seen_at DESC, article_id, run_id",
-        )
-    } else {
-        (
-            time_after.to_owned(),
-            "published_at DESC, seen_at DESC, article_id, run_id",
-        )
-    };
-    let sql = format!(
-        "SELECT * FROM atlas_article WHERE
-          run_id IN (SELECT VALUE record::id(id) FROM atlas_run WHERE started_at >= $start AND started_at < $end)
-          {category_filter}
-         AND ($search = '' OR string::contains(string::lowercase(string::concat(title, ' ', description, ' ', source_name, ' ', source_domain, ' ', url)), $search))
-         AND ($first OR {after_filter})
-          ORDER BY {ordering} LIMIT $limit"
-    );
+    let coverage = crate::storage::classifier_admission::coverage_filtered(repo, &scope).await?;
+    let sql=format!("SELECT * FROM atlas_article WHERE ({}) AND ({}) AND ($category='all' OR category=$category OR categories CONTAINS $category) ORDER BY published_at DESC,seen_at DESC,article_id,run_id", scope.predicate(),atlas::CURRENT_ADMISSION_FILTER);
     let mut response = repo
         .db()
         .query(sql)
+        .bind(("scope_started", q.day.clone()))
+        .bind(("scope_started_end", format!("{}~", q.day)))
+        .bind(("scope_text", q.search.trim().to_lowercase()))
         .bind(("category", q.category.clone()))
-        .bind(("start", q.day.clone()))
-        .bind(("end", format!("{}~", q.day)))
-        .bind(("search", q.search.trim().to_lowercase()))
-        .bind(("first", q.cursor.is_none()))
-        .bind(("heat", heat))
-        .bind(("p", after.0))
-        .bind(("s", after.1))
-        .bind(("a", after.2))
-        .bind(("r", after.3))
-        .bind(("limit", (n + 1) as i64))
+        .bind(("taxonomy", crate::atlas_taxonomy::TAXONOMY_VERSION))
+        .bind((
+            "publication",
+            crate::storage::classifier_admission::PUBLICATION_VERSION,
+        ))
         .await?
         .check()?;
     let raw: Vec<crate::storage::atlas::ArticleRow> = response.take(0)?;
-    let mut rows: Vec<AtlasArticleRow> = raw.into_iter().map(Into::into).collect();
-    let more = rows.len() > n;
-    rows.truncate(n);
+    let mut rows: Vec<AtlasArticleRow> = dedup_newest(raw.into_iter().map(Into::into).collect());
+    if hottest {
+        // The fetch orders newest-first; the hot ordering re-sorts the
+        // deduplicated page set by temperature first, ties deterministic.
+        rows.sort_by(|a, b| {
+            b.temperature
+                .partial_cmp(&a.temperature)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.published_at.cmp(&a.published_at))
+                .then_with(|| b.seen_at.cmp(&a.seen_at))
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+    }
+    // The keyset cursor is the last emitted row's sort tuple; a row passes
+    // when it sorts strictly after it. Hot ordering puts temperature first.
+    use std::cmp::Reverse;
+    let mut page: Vec<AtlasArticleRow> = Vec::new();
+    for row in &rows {
+        let passed = if q.cursor.is_none() {
+            true
+        } else if hottest {
+            (
+                Reverse(row.temperature),
+                Reverse(row.published_at.as_str()),
+                Reverse(row.seen_at.as_str()),
+                row.id.as_str(),
+                row.run_id.as_str(),
+            ) > (
+                Reverse(heat),
+                Reverse(after.0.as_str()),
+                Reverse(after.1.as_str()),
+                after.2.as_str(),
+                after.3.as_str(),
+            )
+        } else {
+            (
+                Reverse(row.published_at.as_str()),
+                Reverse(row.seen_at.as_str()),
+                row.id.as_str(),
+                row.run_id.as_str(),
+            ) > (
+                Reverse(after.0.as_str()),
+                Reverse(after.1.as_str()),
+                after.2.as_str(),
+                after.3.as_str(),
+            )
+        };
+        if passed {
+            page.push(row.clone());
+        }
+        if page.len() > n {
+            break;
+        }
+    }
+    let more = page.len() > n;
+    page.truncate(n);
     let next_cursor = if more {
-        rows.last()
+        page.last()
             .map(|a| {
                 if hottest {
                     serde_json::to_string(&(
@@ -161,15 +245,19 @@ pub async fn articles(repo: &Repository, q: &ArticleQuery) -> Result<ArticlePage
     } else {
         None
     };
-    let revision = crate::nlp::cache::hash(&serde_json::to_string(&rows)?);
+    let revision = crate::nlp::cache::hash(&serde_json::to_string(&(&page, &coverage))?);
     Ok(ArticlePage {
-        rows,
+        rows: page,
         next_cursor,
         revision,
+        coverage,
     })
 }
 
-/// Article totals for one retained day, keyed by stored category.
+/// Article totals for one retained day, deduplicated by identity (the newest
+/// occurrence of an article id wins). Per-category counts overlap — an
+/// article with several tags counts in each; the `all` key is the distinct
+/// admitted total.
 pub async fn category_counts(
     repo: &Repository,
     day: &str,
@@ -180,19 +268,17 @@ pub async fn category_counts(
     let mut response = repo
         .db()
         .query(
-            "SELECT VALUE category FROM atlas_article WHERE
-              run_id IN (SELECT VALUE record::id(id) FROM atlas_run WHERE started_at >= $start AND started_at < $end)",
+            format!("SELECT * FROM atlas_article WHERE run_id IN (SELECT VALUE record::id(id) FROM atlas_run WHERE started_at >= $start AND started_at < $end) AND ({})",atlas::CURRENT_ADMISSION_FILTER),
         )
+        .bind(("taxonomy", crate::atlas_taxonomy::TAXONOMY_VERSION))
+        .bind(("publication", crate::storage::classifier_admission::PUBLICATION_VERSION))
         .bind(("start", day.to_string()))
         .bind(("end", format!("{day}~")))
         .await?
         .check()?;
-    let rows: Vec<String> = response.take(0)?;
-    let mut counts = std::collections::BTreeMap::new();
-    for category in rows {
-        *counts.entry(category).or_default() += 1;
-    }
-    Ok(counts)
+    let raw: Vec<crate::storage::atlas::ArticleRow> = response.take(0)?;
+    let rows: Vec<AtlasArticleRow> = dedup_newest(raw.into_iter().map(Into::into).collect());
+    Ok(overlap_counts(&rows))
 }
 
 pub async fn article(repo: &Repository, run: &str, id: &str) -> Result<Option<AtlasArticleRow>> {
@@ -200,6 +286,16 @@ pub async fn article(repo: &Repository, run: &str, id: &str) -> Result<Option<At
         bail!("invalid article identifier");
     }
     Ok(atlas::article(repo.db(), run, id).await?)
+}
+
+/// `search_articles`: discovery-compatible article search (Phase 4). The
+/// storage service owns the indexed query; this wrapper is the validation
+/// and projection seam for the API.
+pub async fn article_search(
+    repo: &Repository,
+    q: &crate::storage::article_discovery::ArticleSearchQuery,
+) -> Result<crate::storage::article_discovery::ArticleSearchPage> {
+    crate::storage::article_discovery::search_articles(repo, q).await
 }
 
 /// Immutable projection shared by any non-terminal client. Retained publication,
@@ -408,6 +504,16 @@ pub async fn brief(repo: &Repository, article: &AtlasArticleRow) -> Result<Value
     if catalog_enabled {
         crate::intel_topology::decorate_catalog_actors(repo, &mut value).await?;
     }
+    value["classification"] = serde_json::to_value(
+        crate::storage::classifier_admission::classification_view(
+            repo,
+            &crate::atlas_classify::OccurrenceKey::new(&article.run_id, &article.id),
+        )
+        .await?,
+    )?;
+    value["coverage"] = serde_json::to_value(
+        crate::storage::classifier_admission::coverage(repo, Some(&article.run_id), None).await?,
+    )?;
     let revision = crate::nlp::cache::hash(&serde_json::to_string(&value)?);
     value["revision"] = json!(revision);
     Ok(value)
@@ -465,15 +571,11 @@ pub async fn reload_brief(
         return Ok(job);
     }
     let settings = crate::provider::SettingsFile::load()?;
-    let bs = &crate::intel_recon::brief_stages::input_revision(article, &settings);
-    let inputs = crate::intel_recon::brief_pipeline::BriefInputs {
-        article_id: article.id.clone(),
-        input_revision: format!("{bs}:reload:{key}"),
-        role_snapshot: serde_json::to_string(&settings.defaults)?,
-        title: article.title.clone(),
-        stage_revisions: Vec::new(),
-        metadata: crate::intel_recon::brief_stages::metadata_snapshot(article),
-    };
+    let mut inputs = brief_stages::inputs_for_article(repo, article, &settings).await?;
+    inputs.input_revision = format!("{}:reload:{key}", inputs.input_revision);
+    // An explicit reload reruns nodes, while retaining the captured immutable
+    // domain/source packet produced by the shared builder.
+    inputs.stage_revisions.clear();
     Ok(brief_stages::ensure(repo, &inputs).await?.job_id)
 }
 
@@ -648,9 +750,87 @@ pub(crate) fn extracted_graph(
 }
 
 #[cfg(test)]
+mod membership_tests {
+    use super::*;
+
+    fn row(id: &str, run: &str, seen: &str, categories: &[&str]) -> AtlasArticleRow {
+        AtlasArticleRow {
+            run_id: run.into(),
+            id: id.into(),
+            title: "Headline".into(),
+            description: String::new(),
+            url: "https://example.com".into(),
+            country: "us".into(),
+            source_name: "Wire".into(),
+            source_domain: "example.com".into(),
+            published_at: "2026-11-03T00:00:00+00:00".into(),
+            provider: "newsapi".into(),
+            temperature: 1.0,
+            category: categories.first().copied().unwrap_or("unk").into(),
+            seen_at: seen.into(),
+            author: String::new(),
+            image_url: String::new(),
+            categories: categories.iter().map(|tag| tag.to_string()).collect(),
+            admitted_at: "2026-11-03T01:00:00+00:00".into(),
+        }
+    }
+
+    #[test]
+    fn dedup_keeps_the_newest_occurrence_of_each_identity() {
+        let rows = vec![
+            row(
+                "a",
+                "run-1",
+                "2026-11-03T02:00:00+00:00",
+                &["science", "health"],
+            ),
+            row("b", "run-1", "2026-11-03T02:00:00+00:00", &["military"]),
+            // The same article retained again by a newer run: dedup drops it.
+            row("a", "run-2", "2026-11-03T03:00:00+00:00", &["science"]),
+        ];
+        let deduped = dedup_newest(rows);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].id, "a");
+        assert_eq!(deduped[0].run_id, "run-2", "the newest occurrence wins");
+        assert_eq!(deduped[0].categories, ["science"]);
+    }
+
+    #[test]
+    fn per_category_counts_overlap_and_all_deduplicates_identity() {
+        let rows = vec![
+            row("a", "run-1", "t1", &["science", "health"]),
+            row("b", "run-1", "t2", &["science", "technology", "military"]),
+            // A second occurrence of `a` never inflates any count.
+            row("a", "run-2", "t3", &["science", "health"]),
+        ];
+        let deduped = dedup_newest(rows);
+        let counts = overlap_counts(&deduped);
+        assert_eq!(counts["science"], 2);
+        assert_eq!(counts["health"], 1);
+        assert_eq!(counts["military"], 1);
+        assert_eq!(counts["technology"], 1);
+        assert_eq!(counts["all"], 2, "All deduplicates identity");
+        // Legacy rows without tags are pending migration: never counted.
+        let legacy = vec![row("c", "run-1", "t4", &[])];
+        let counts = overlap_counts(&dedup_newest(legacy));
+        assert!(!counts.contains_key("all"));
+    }
+
+    #[test]
+    fn membership_filters_use_array_tags_not_the_scalar() {
+        let article = row("a", "run-1", "t1", &["science", "health"]);
+        assert!(article.categories.iter().any(|tag| tag == "science"));
+        assert!(!article.categories.iter().any(|tag| tag == "information"));
+        // The scalar projects the first tag for existing readers.
+        assert_eq!(article.projected_category(), "science");
+        let legacy = row("c", "run-1", "t4", &[]);
+        assert_eq!(legacy.projected_category(), "unk");
+    }
+}
+
+#[cfg(test)]
 mod extracted_graph_tests {
     use super::extracted_graph;
-
     #[test]
     fn extracted_items_are_navigable_before_indexing() {
         let graph = extracted_graph(

@@ -161,6 +161,29 @@ pub(super) fn product_topic(question: &str) -> Option<ProductTopic> {
     }
 }
 
+pub(super) fn finding_topic(question: &str) -> Option<ProductTopic> {
+    if let Some(topic) = product_topic(question) {
+        return Some(topic);
+    }
+    let normalized = normalized_question(question);
+    let text = without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized)));
+    if matches!(
+        text,
+        "explain this finding"
+            | "what evidence supports this finding"
+            | "what did this finding show"
+    ) {
+        Some(ProductTopic::Summary)
+    } else if text.starts_with("what caused ")
+        || text.starts_with("why did ")
+        || (text.starts_with("how did ") && text.ends_with(" change"))
+    {
+        Some(ProductTopic::Change)
+    } else {
+        None
+    }
+}
+
 /// A selected anchor is the whole scope. A name or qualifier for a different
 /// subject cannot redirect the request or turn it into an explanation of the anchor.
 pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Question {

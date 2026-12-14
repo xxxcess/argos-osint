@@ -1554,6 +1554,62 @@ mod native {
                 ("analysis-assistant-off", |state| {
                     analysis_scene(state, "assistant-off")
                 }),
+                ("watch-app", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("app");
+                }),
+                ("watch-off", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("off");
+                }),
+                ("watch-denied", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("denied");
+                }),
+                ("watch-stale", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("stale");
+                }),
+                ("watch-files", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("files");
+                }),
+                ("watch-network", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("network");
+                }),
+                ("watch-investigation", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("investigation");
+                }),
+                ("watch-missing-evidence", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("missing-evidence");
+                }),
+                ("watch-graph", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("graph");
+                }),
+                ("watch-studio", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("studio");
+                }),
+                ("watch-studio-finding", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("studio-finding");
+                }),
+                ("watch-replay", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("replay");
+                }),
+                ("watch-tools", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("tools");
+                }),
+                ("watch-settings", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("settings");
+                }),
                 ("bbk-workstation-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps-starting", bbk_scenes::apps_starting),
@@ -1562,6 +1618,7 @@ mod native {
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
+                ("bbk-studio-replay", bbk_scenes::studio_replay),
                 ("bbk-studio-why", bbk_scenes::studio_why),
                 ("bbk-studio-long-name", bbk_scenes::studio_long_name),
                 ("bbk-studio-alternative", bbk_scenes::studio_alternative),
@@ -1721,6 +1778,9 @@ mod native {
                     state.setup_advanced_open = false;
                 }),
                 ("inbox-drawer", inbox),
+                ("inbox-import-recovery", |state| {
+                    analysis_scene(state, "inbox-import-recovery")
+                }),
                 ("inbox-qa-off-embedded", |state| {
                     inbox_qa_off(state, BackendKind::Local);
                 }),

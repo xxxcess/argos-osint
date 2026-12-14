@@ -6,7 +6,7 @@ Use the Docker CLI from the selected operator shell and inspect the active conte
 
 Rust image builds use one Cargo job and 256 core code-generation units to limit memory use. The runtime Dockerfile defaults to core optimization level 3; pass `--build-arg FLEETWORKS_CORE_OPT_LEVEL=1` for a faster local runtime build as shown below. If memory is exhausted, increase Docker Desktop's memory under Settings → Resources → Memory and retry. BuildKit retains completed dependencies.
 
-The native app can also run the [Embedded companion](../docs/wiki/code/native-connections.md#backend-types-and-parity) from **Setup Gateway**. Choose **Distributed** for the Compose deployment even when the gateway listens on this computer.
+The native app can also run the [Embedded companion](../docs/wiki/code/native-connections.md#backend-types-and-parity) from **Setup Gateway**. Choose **Distributed** for the Compose deployment even when the gateway listens on this computer. See the [product capability table](../docs/wiki/concepts/product-identity.md#capabilities-and-evidence) for features that run on the private companion.
 
 ## Choose a development loop
 

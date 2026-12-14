@@ -1,0 +1,277 @@
+//! Passive, bounded observations. Each interface has an independent counter
+//! series. Tunnel bytes can also appear on the physical interface, so these
+//! deltas are never summed across interfaces or attributed to a socket.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use fleetworks_contracts::watch::{Kind, Observation};
+use sha2::{Digest, Sha256};
+use sysinfo::{IpNetwork, Networks};
+
+use crate::storage::repo::Repository;
+
+#[cfg(target_os = "linux")]
+mod linux;
+mod requests;
+pub(crate) use requests::{attempt, ToolEvents};
+
+const MAX_INTERFACES: usize = 8;
+const MAX_INTERVAL_MS: u64 = 30_000;
+
+/// Network state for a single active workstation session on the blocking pool.
+#[derive(Default)]
+pub struct Collector {
+    counters: BTreeMap<String, Counters>,
+    inbox: Option<Arc<requests::Inbox>>,
+    #[cfg(target_os = "linux")]
+    sockets: linux::Sockets,
+    #[cfg(not(target_os = "linux"))]
+    reported_unsupported: bool,
+}
+
+impl Collector {
+    /// Start a fresh session for a registered workstation. Dropping the
+    /// collector also drops its queue and detaches ongoing requests.
+    #[must_use]
+    pub fn subscribe(repo: &Repository, owner: &str) -> Self {
+        Self {
+            inbox: Some(repo.watch_requests().subscribe(owner)),
+            ..Self::default()
+        }
+    }
+
+    /// Run on the blocking pool. Only delta intervals after a valid first
+    /// reading count towards a baseline. At most 64 observations per pass.
+    pub fn sample(&mut self, now_ms: u64) -> Vec<Observation> {
+        let mut events = Vec::new();
+        if let Some(inbox) = &self.inbox {
+            inbox.drain(now_ms, &mut events);
+        }
+        // Refresh from a new list to drop disconnected interfaces, including
+        // interfaces whose old counters would mask an unreadable current sample.
+        let networks = Networks::new_with_refreshed_list();
+        let mut current = BTreeMap::new();
+        let mut truncated = false;
+        for (name, data) in &networks {
+            if name == "lo" || name == "lo0" {
+                continue;
+            }
+            let Some(key) = context(name, data.ip_networks()) else {
+                continue;
+            };
+            current.insert(
+                key,
+                Counters {
+                    at_ms: now_ms,
+                    sent: data.total_transmitted(),
+                    received: data.total_received(),
+                    packets_in: data.total_packets_received(),
+                    packets_out: data.total_packets_transmitted(),
+                },
+            );
+            if current.len() > MAX_INTERFACES {
+                current.pop_last();
+                truncated = true;
+            }
+        }
+        self.observe_counters(current, truncated, now_ms, &mut events);
+        #[cfg(target_os = "linux")]
+        self.sockets.sample(now_ms, &mut events);
+        #[cfg(not(target_os = "linux"))]
+        if !self.reported_unsupported {
+            self.reported_unsupported = true;
+            events.push(gap(
+                now_ms,
+                "TCP snapshots",
+                "Application attribution and socket visibility unavailable on this platform",
+            ));
+        }
+        events
+    }
+
+    fn observe_counters(
+        &mut self,
+        current: BTreeMap<String, Counters>,
+        truncated: bool,
+        now_ms: u64,
+        events: &mut Vec<Observation>,
+    ) {
+        if current.is_empty() {
+            events.push(gap(
+                now_ms,
+                "Interfaces",
+                "No observable non-loopback interface",
+            ));
+        } else if truncated {
+            events.push(gap(
+                now_ms,
+                "Interfaces",
+                "Interface observation limit reached",
+            ));
+        }
+        let dropped = self
+            .counters
+            .keys()
+            .filter(|key| !current.contains_key(*key))
+            .count();
+        if dropped > 0 {
+            let mut row = gap(
+                now_ms,
+                "Interfaces",
+                "Previous network context no longer visible",
+            );
+            row.count = dropped as u64;
+            events.push(row);
+        }
+        for (key, current_reading) in &current {
+            if let Some(last) = self.counters.get(key) {
+                events.push(current_reading.interval(key, last).unwrap_or_else(|| {
+                    gap(
+                        now_ms,
+                        key,
+                        "Counter reset or time gap · baseline restarted",
+                    )
+                }));
+            }
+        }
+        self.counters = current;
+    }
+}
+
+fn gap(at_ms: u64, subject: &str, detail: &str) -> Observation {
+    Observation {
+        kind: Kind::Gap,
+        at_ms,
+        subject: subject.to_owned(),
+        detail: detail.to_owned(),
+        ..Observation::default()
+    }
+}
+
+// This is a context hint, not an SSID or a guarantee that two subnets are
+// distinct networks. Ignore host bits, temporary IPv6 addresses and MACs.
+fn context(name: &str, networks: &[IpNetwork]) -> Option<String> {
+    let prefix = networks
+        .iter()
+        .filter_map(|network| {
+            let bits = network.prefix;
+            let subnet = match network.addr {
+                IpAddr::V4(ip) if (1..=32).contains(&bits) && !ip.is_link_local() => IpAddr::V4(
+                    std::net::Ipv4Addr::from_bits(ip.to_bits() & (u32::MAX << (32 - bits))),
+                ),
+                IpAddr::V6(ip) if (1..=128).contains(&bits) && !ip.is_unicast_link_local() => {
+                    IpAddr::V6(std::net::Ipv6Addr::from_bits(
+                        ip.to_bits() & (u128::MAX << (128 - bits)),
+                    ))
+                }
+                _ => return None,
+            };
+            (!network.addr.is_loopback() && !network.addr.is_unspecified())
+                .then_some((subnet, bits))
+        })
+        .min()?;
+    let digest = Sha256::digest(format!("{name}/{}/{}", prefix.0, prefix.1));
+    let tag = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix"));
+    Some(format!("{name} · {:012x}", tag >> 16))
+}
+
+struct Counters {
+    at_ms: u64,
+    sent: u64,
+    received: u64,
+    packets_in: u64,
+    packets_out: u64,
+}
+
+impl Counters {
+    fn interval(&self, subject: &str, before: &Self) -> Option<Observation> {
+        let duration_ms = self.at_ms.checked_sub(before.at_ms)?;
+        if !(1..=MAX_INTERVAL_MS).contains(&duration_ms) {
+            return None;
+        }
+        let sent = self.sent.checked_sub(before.sent)?;
+        let received = self.received.checked_sub(before.received)?;
+        let count = self
+            .packets_in
+            .checked_sub(before.packets_in)?
+            .saturating_add(self.packets_out.checked_sub(before.packets_out)?);
+        Some(Observation {
+            at_ms: self.at_ms,
+            kind: Kind::Interface,
+            subject: subject.to_owned(),
+            detail: format!("{sent} B sent · {received} B received · {count} packets"),
+            sent,
+            received,
+            count,
+            duration_ms,
+            ..Observation::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_can_move_to_the_blocking_pool() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Collector>();
+    }
+
+    #[test]
+    fn addresses_in_one_subnet_share_a_context_and_host_bits_are_omitted() {
+        let key = |name: &str, text: &str, prefix| {
+            context(
+                name,
+                &[IpNetwork {
+                    addr: text.parse().unwrap(),
+                    prefix,
+                }],
+            )
+        };
+        let first = key("en0", "192.0.2.3", 24).unwrap();
+        assert!(first.starts_with("en0 · "));
+        assert!(!first.contains("192.0.2."));
+        assert_eq!(first, key("en0", "192.0.2.12", 24).unwrap());
+        assert_ne!(first, key("en0", "198.51.100.3", 24).unwrap());
+        assert_ne!(first, key("utun0", "192.0.2.3", 24).unwrap());
+        assert_eq!(key("en0", "2001:db8::3", 64), key("en0", "2001:db8::5", 64));
+        assert_eq!(key("en0", "::1", 128), None);
+    }
+
+    #[test]
+    fn boot_counts_resets_and_missing_time_do_not_become_transfer_bursts() {
+        let mut collector = Collector::default();
+        let mut observe = |at_ms, sent| {
+            let mut events = Vec::new();
+            let reading = Counters {
+                at_ms,
+                sent,
+                received: 500,
+                packets_in: sent / 10,
+                packets_out: 0,
+            };
+            collector.observe_counters(
+                BTreeMap::from([("en0".into(), reading)]),
+                false,
+                at_ms,
+                &mut events,
+            );
+            events
+        };
+        assert!(observe(1000, 1_000_000).is_empty());
+        let row = &observe(6000, 1_000_070)[0];
+        assert_eq!(
+            (row.kind, row.sent, row.received, row.count, row.duration_ms),
+            (Kind::Interface, 70, 0, 7, 5000)
+        );
+        assert_eq!(observe(11000, 10)[0].kind, Kind::Gap);
+        assert_eq!(observe(16000, 60)[0].sent, 50);
+        assert_eq!(observe(16000, 80)[0].kind, Kind::Gap);
+        assert_eq!(observe(60_000, 200_000)[0].kind, Kind::Gap);
+        assert_eq!(observe(65_000, 200_000)[0].sent, 0);
+    }
+}

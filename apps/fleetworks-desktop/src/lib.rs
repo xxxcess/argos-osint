@@ -58,6 +58,7 @@ pub mod theme;
 pub mod transfer;
 pub mod ui_components;
 mod views;
+mod watch;
 mod workspace_lifecycle;
 pub mod workspaces;
 mod workstation_activity;

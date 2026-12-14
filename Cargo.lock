@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "argos-api-host"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argos-osint-api",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "argos-osint-api"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argos-osint-core",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "argos-osint-core"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -433,6 +433,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rquickjs",
+ "rustix 1.1.5",
  "rustls",
  "scraper",
  "serde",
@@ -882,7 +883,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bbk-trainer"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2549,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "fleetworks-broker"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "lapin",
@@ -2559,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "fleetworks-contracts"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "csv",
  "futures-util",
@@ -2575,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "fleetworks-desktop"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2603,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "fleetworks-jobs"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -2616,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "fleetworks-search-index"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2637,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "fleetworks-workstation"
-version = "0.2.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "fleetworks-contracts",

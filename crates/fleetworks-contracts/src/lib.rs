@@ -24,6 +24,7 @@ pub mod qa_worker;
 pub mod readiness;
 pub mod resource_admission;
 pub mod search;
+pub mod watch;
 
 pub use client::Client;
 pub use client::ClientError;

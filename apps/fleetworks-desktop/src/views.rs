@@ -108,6 +108,8 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
         return workstation(state, cx, kit, layers);
     }
     match state.page {
+        Page::Watch => crate::watch::view(state, cx, kit),
+        Page::Brain | Page::Tools if state.watch.visible() => crate::watch::view(state, cx, kit),
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
         Page::Brain if state.analysis_supported() && state.analysis.data.is_some() => {
             crate::analysis_views::data_page(state, cx, kit, layers)
@@ -1297,6 +1299,7 @@ impl State {
 
     pub(crate) fn restore_workstation_scroll(&self, tx: &mut rune::Tx) {
         self.workstation_status.restore_scroll(tx);
+        self.workstation_activity.restore_scroll(tx);
     }
 
     /// Show the expanded Connect actions in an effects-disabled fixture.
@@ -1360,10 +1363,9 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         ))
         .child(workstation_actions(state, preferences, kit))
         .children(
-            state
-                .connection_profiles
-                .embedded_target_selected
-                .then(|| workstation_connection_control(state, preferences, kit)),
+            (state.connection_profiles.embedded_target_selected
+                || (state.connected() && !state.is_local_backend()))
+            .then(|| workstation_connection_control(state, preferences, kit)),
         )
 }
 

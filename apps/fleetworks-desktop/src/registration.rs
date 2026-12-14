@@ -55,8 +55,10 @@ impl State {
         self.origin_revision = self.origin_revision.wrapping_add(1);
         self.reset_inbox_for_authority();
         self.close_actor_catalog();
+        self.watch = Default::default();
         self.analysis = Default::default();
         self.data_catalog = Default::default();
+        self.close_bbk_data();
         self.reveal = None;
         self.tool_key_dialog = false;
         self.registration.request = None;
@@ -161,6 +163,7 @@ impl State {
                     self.reset_inbox_for_authority();
                     self.analysis = Default::default();
                     self.data_catalog = Default::default();
+                    self.close_bbk_data();
                 }
                 self.registration.context = Some(registered.context);
                 self.sync_jobs_binding();
@@ -175,6 +178,7 @@ impl State {
                     self.reset_inbox_for_authority();
                     self.analysis = Default::default();
                     self.data_catalog = Default::default();
+                    self.close_bbk_data();
                 }
                 self.registration.context = None;
                 self.sync_jobs_binding();

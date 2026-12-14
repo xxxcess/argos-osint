@@ -48,6 +48,10 @@ Terminal checks must reconstruct current cells/state, not concatenate ANSI histo
 
 Record actual commands, exits, executed/skipped counts and limitations. Queued, interrupted, skipped or unreached phases, zero matches and generated-but-uninspected screenshots are not passes. Keep implementation and verification status separate; link final outcomes to the task's acceptance record.
 
+Use the [product identity](../concepts/product-identity.md) and the owning operational guide. State the revision and evidence for a capability claim. Track source implementation, merged availability, packaged availability and installed verification. Describe learned selection, deterministic computation and verification, and Assistant explanation as distinct roles. Bind synthetic qualification to the measured task.
+
+Identify whether a visual claim comes from a generated concept, a CI capture of production views, or an installed interaction. Record the exact source and state, and reserve claims about OS dialogs, platform credential stores, lifecycle, and live accessibility for matching installed evidence.
+
 Bind performance evidence to the relevant corpus/model, workload, binary and environment. Do not repeat measurements or hash large unrelated artifacts merely because prose or another independent file changed. Capture affected UI states early; reuse inspected evidence only when relevant inputs match.
 
 Select Fleetworks checks with the [shared scope planner](ci.md#fleetworksyml--scoped-branch-checks). Run affected local checks in the integration checkout and record selected hosted results separately. Use an isolated pinned domain server or embedded queue fixture for an authorized targeted network contract. Pull requests into `dev`, `nightly` and `main` run selected checks on creation and pushed updates. Linux embedded compatibility is selected for affected storage; direct dispatch retains the four-platform diagnostic. Trusted integration pushes publish only verified, commit-versioned [channel artifacts](versioning.md#release-automation). Dispatch mutation separately; do not run it locally.

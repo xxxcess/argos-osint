@@ -321,6 +321,8 @@ def settled_turn(pages, first, expected_state, *, timing=""):
 
 
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
+    button_roles = (atspi.ROLE_PUSH_BUTTON, atspi.ROLE_TOGGLE_BUTTON)
+
     def find(key, *, button=False, label=None):
         # Match the process we launched, even if another application is registered.
         for window in app_roots(app, registry):
@@ -331,7 +333,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                 state = node.getState()
                 if state.contains(atspi.STATE_DEFUNCT):
                     continue
-                if button and (node.getRole() != atspi.ROLE_PUSH_BUTTON or not state.contains(atspi.STATE_ENABLED)):
+                if button and (node.getRole() not in button_roles or not state.contains(atspi.STATE_ENABLED)):
                     continue
                 return node
         return None
@@ -348,7 +350,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                 state = node.getState()
                 if state.contains(atspi.STATE_DEFUNCT):
                     continue
-                if key in buttons and (node.getRole() != atspi.ROLE_PUSH_BUTTON
+                if key in buttons and (node.getRole() not in button_roles
                                        or not state.contains(atspi.STATE_ENABLED)):
                     continue
                 found[key] = node
@@ -415,6 +417,12 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     require(len(windows) == 1, "expected one visible Fleetworks window on the fixture display")
     subprocess.run(["xdotool", "windowfocus", "--sync", windows[0]], check=True, timeout=5)
     button("startup-local")
+    wait_for(lambda: focused_button("startup-start-embedded", "Start Embedded"),
+             app, "explicit Embedded start after selecting a folder")
+    require(not journal.is_file() or not any(
+        "companion_pid" in row for row in read_journal(journal)
+    ), "selecting an Embedded folder started its companion")
+    button("startup-start-embedded", "Start Embedded")
 
     enter_key = "startup-enter-workstation"
 

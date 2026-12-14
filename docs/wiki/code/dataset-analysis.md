@@ -4,6 +4,8 @@
 
 `@tag:dataset-analysis`
 
+Dataset Intelligence is the Embedded data intelligence workflow in [Fleetworks](../concepts/product-identity.md). A learned policy can rank eligible exploration. The companion computes and verifies results, and the optional Assistant explains permitted evidence. Dataset Studio and BBK Studio have separate inputs and navigation. [Qualification and readiness](../concepts/product-readiness.md)
+
 ## Analyze a dataset
 
 Connect an Embedded workstation and open **Data**. Select a row under **Ingested datasets** to open **Dataset Studio**, or select **Ingest CSV** to add a CSV. **Filter datasets by name** matches names in the loaded catalog, which includes up to 100 ingested CSVs. **Collections** opens the Actors catalog and authorized BBK sessions. Open **Workstation Status → Apps** to launch BBK.
@@ -102,7 +104,7 @@ python3 scripts/agent_cargo.py test --locked -p argos-api-host --features embedd
 python3 scripts/fleetworks_verify.py native-ui --agent --list-scenes
 ```
 
-For an installed-app walkthrough, select **Workstation → Choose folder → Add folder** and use a new empty directory. Start Embedded there and open **Data → Ingest CSV**. Try a synthetic CSV with `event_time,region,carrier,shipment_id,delivery_minutes,final_status`, 12 dated weeks and four carriers. Put a measurable change in the last week's records beyond row 4,096. Check the tentative options in **Ingest CSV**, the profile's row counts, and the reasons for the recommended and available products. Build the trend brief and change investigation. Select the last week's point and inspect its highlighted evidence. Compare the grouped changes with the eligible totals from both weeks. Restart Embedded in the same folder and reopen both products from **Data**. Return to **Workstation Status** and check for the BBK launcher under **Apps**, directly below **Health**.
+For an installed-app walkthrough, open **Workstation → Choose folder** and use **Choose folder** in the launch view to register an empty directory. Select that folder and choose **Start Embedded**. Open **Data → Ingest CSV**. Try a synthetic CSV with `event_time,region,carrier,shipment_id,delivery_minutes,final_status`, 12 dated weeks and four carriers. Put a measurable change in the last week's records beyond row 4,096. Check the tentative options in **Ingest CSV**, the profile's row counts, and the reasons for the recommended and available products. Build the trend brief and change investigation. Select the last week's point and inspect its highlighted evidence. Compare the grouped changes with the eligible totals from both weeks. Restart Embedded in the same folder and reopen both products from **Data**. Return to **Workstation Status** and check for the BBK launcher under **Apps**, below **Active work** and **Needs attention**.
 
 The Linux native CI lane runs the real private IPC parity harness and captures the production Rune views at 1280×800 and 640×480. Keep the source revision, workflow run and artifact together when reporting results.
 

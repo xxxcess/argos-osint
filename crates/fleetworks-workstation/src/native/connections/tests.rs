@@ -160,6 +160,15 @@ fn edit_selection_and_duplicate_names_obey_catalog_revision() {
     assert_eq!(edited.profiles[0].id, id);
     assert_eq!(edited.profiles[0].revision, edited.revision);
     assert_eq!(edited.profiles.len(), 2);
+    assert!(container
+        .clear_connection_profile_selection(selected.revision)
+        .is_err());
+    let defaults = container
+        .clear_connection_profile_selection(edited.revision)
+        .expect("remember the default folder");
+    assert!(defaults.selected_profile_id.is_none());
+    assert_eq!(defaults.profiles, edited.profiles);
+    assert_eq!(container.connection_profiles().unwrap(), defaults);
 }
 
 #[test]

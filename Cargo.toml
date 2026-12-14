@@ -24,7 +24,7 @@ default-members = ["apps/fleetworks-desktop"]
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-version = "0.2.1"
+version = "1.0.0"
 authors = ["the Argos OSINT authors"]
 rust-version = "1.95"
 

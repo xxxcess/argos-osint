@@ -31,6 +31,8 @@ use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::resource_admission::JobResources;
@@ -75,6 +77,14 @@ fn table(columns: &[&str], rows: &[&[&str]]) -> FindingData {
             .map(|row| row.iter().map(|value| (*value).to_owned()).collect())
             .collect(),
     }
+}
+
+fn change_table(rows: &[&[&str]]) -> FindingData {
+    let columns: Vec<_> = CHANGE_COMPARISON_COLUMNS
+        .into_iter()
+        .chain(CHANGE_COMPARISON_TOTALS)
+        .collect();
+    table(&columns, rows)
 }
 
 fn finding(lens: Lens) -> Finding {
@@ -431,20 +441,18 @@ fn change_finding() -> Finding {
     )
     .with_stage(Stage::Analyze);
     finding.denominator = Some(960);
-    finding.data = Some(table(
+    finding.data = Some(change_table(&[
         &[
-            "Group",
-            "Earlier mean",
-            "Later mean",
-            "Usable each week",
-            "Contribution",
+            "Overall", "54", "72", "480", "480", "18", "0", "18", "25920", "34560",
         ],
         &[
-            &["Overall", "54", "72", "480", "18"],
-            &["Atlas", "50", "56", "240", "3"],
-            &["Boreal", "58", "88", "240", "15"],
+            "Atlas", "50", "56", "240", "240", "3", "0", "3", "12000", "13440",
         ],
-    ));
+        &[
+            "Boreal", "58", "88", "240", "240", "15", "0", "15", "13920", "21120",
+        ],
+    ]));
+    finding.evidence.push("csv-7".to_owned());
     let marks = [
         ("Overall", 54, 72, 960),
         ("Atlas", 50, 56, 480),
@@ -542,10 +550,12 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
                     ("West", 56, 56),
                 ]
                 .into_iter()
-                .map(|(region, first, second)| {
+                .enumerate()
+                .map(|(index, (region, first, second))| {
                     let mut mark = ChartMark::new(region, second.into());
                     mark.comparison = Some(first.into());
                     mark.count = Some(12_000);
+                    mark.table_row = Some(index);
                     mark
                 })
                 .collect(),
@@ -554,6 +564,20 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
             chart.x_label = Some("region".to_owned());
             overall.chart = Some(chart);
             overall.denominator = Some(48_000);
+            overall.data = Some(change_table(&[
+                &[
+                    "North", "54", "72", "6000", "6000", "4.5", "0", "4.5", "324000", "432000",
+                ],
+                &[
+                    "South", "52", "54", "6000", "6000", "0.5", "0", "0.5", "312000", "324000",
+                ],
+                &[
+                    "East", "48", "47", "6000", "6000", "-0.25", "0", "-0.25", "288000", "282000",
+                ],
+                &[
+                    "West", "56", "56", "6000", "6000", "0", "0", "0", "336000", "336000",
+                ],
+            ]));
             overall
                 .limitations
                 .push("Duration records cannot establish the cause of the increase.".into());
@@ -582,13 +606,32 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
             chart.x_label = Some("carrier".to_owned());
             carriers.chart = Some(chart);
             carriers.denominator = Some(12_000);
-            carriers.data = Some(table(
-                &["Carrier", "Aug 17", "Aug 24", "Contribution"],
+            carriers.data = Some(change_table(&[
                 &[
-                    &["A", "50 min", "60 min", "+5 min"],
-                    &["B", "58 min", "84 min", "+13 min"],
+                    "Carrier A",
+                    "50",
+                    "60",
+                    "3000",
+                    "3000",
+                    "5",
+                    "0",
+                    "5",
+                    "150000",
+                    "180000",
                 ],
-            ));
+                &[
+                    "Carrier B",
+                    "58",
+                    "84",
+                    "3000",
+                    "3000",
+                    "13",
+                    "0",
+                    "13",
+                    "174000",
+                    "252000",
+                ],
+            ]));
             vec![overall, carriers]
         }
         Lens::EntityLinkReview => {
@@ -943,6 +986,7 @@ impl State {
         self.analysis.datasets = Load::Ready(vec![actors.clone(), bbk, csv.clone(), bbk_session]);
         match scene {
             "data-collections" | "data-filtered" => {
+                self.advertise_watch_fixture();
                 self.page = Page::Brain;
                 self.analysis.data = None;
                 if let Load::Ready(datasets) = &mut self.analysis.datasets {
@@ -968,7 +1012,7 @@ impl State {
                 });
                 return true;
             }
-            "import" => {
+            "import" | "inbox-import-recovery" => {
                 let source = delivery_fixture();
                 self.page = Page::Brain;
                 self.analysis.data = Some(DataPage::Import);
@@ -976,6 +1020,15 @@ impl State {
                 self.analysis.csv.path = Some(source.title.into());
                 self.analysis.csv.delimiter = CsvDelimiter::Auto;
                 self.analysis.csv.headers = Load::Ready(source.fields);
+                if scene == "inbox-import-recovery" {
+                    self.analysis.data = None;
+                    self.analysis.csv.headers =
+                        Load::Failed(super::import_preview::INVALID_ENCODING.to_owned());
+                    self.record_analysis_import_issue();
+                    self.page = Page::Workstation;
+                    self.observe_inbox_snapshot();
+                    self.open_inbox();
+                }
                 return true;
             }
             "actors-profile" => {
@@ -1272,6 +1325,10 @@ impl State {
                         },
                         finding: evidence.then_some(0).or(reviewed_finding),
                         mark: evidence.then_some(1),
+                        table: false,
+                        from_inbox: false,
+                        ask_on_load: false,
+                        require_publication: true,
                     });
                 }
             }

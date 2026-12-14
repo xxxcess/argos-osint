@@ -28,6 +28,19 @@ pub use configuration_transfer::ConfigurationTransferReceipt;
 
 mod analysis;
 mod bbk;
+
+impl Client {
+    /// Watch is available only over a registered Embedded transport.
+    pub async fn watch(
+        &self,
+        command: &crate::watch::Command,
+    ) -> Result<crate::watch::Snapshot, ClientError> {
+        if !self.is_local_ipc() || self.registered_context.is_none() {
+            return Err(ClientError::InvalidRequest);
+        }
+        self.post(crate::watch::WATCH_PATH, command).await
+    }
+}
 mod inbox_qa;
 mod resource_admission;
 

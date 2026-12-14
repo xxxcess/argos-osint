@@ -6,6 +6,8 @@ The collection contains 4,668 source rows and 17 questions. It measures exact fa
 answers on small, varied tables. It cannot by itself establish large-file throughput,
 ranking quality, free-form explanation quality or prior exposure in third-party models.
 
+See [product readiness](../../docs/wiki/concepts/product-readiness.md) for the separate installed investigation and resource measurements.
+
 | Snapshot | Rows | Evaluation focus |
 | --- | ---: | --- |
 | Palmer penguins | 344 | Missing measurements and species groups |

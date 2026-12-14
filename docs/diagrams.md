@@ -12,7 +12,7 @@ Open a file under `docs/diagrams/` in a browser for the HTML page. Matching `.sv
 | Fleetworks service boundaries | Architecture | [fleetworks.html](diagrams/fleetworks.html) | [fleetworks.svg](diagrams/fleetworks.svg) |
 | Native app and bundled Unix socket companion | Architecture | [local-ipc-companion.html](diagrams/local-ipc-companion.html) | [local-ipc-companion.svg](diagrams/local-ipc-companion.svg) |
 | Inbox prompt, evidence, and inference | Data flow | [inbox-prompt-flow.html](diagrams/inbox-prompt-flow.html) | [inbox-prompt-flow.svg](diagrams/inbox-prompt-flow.svg) |
-| Native shell, context rail and settings | Layout | [native-workstation-layout.html](diagrams/native-workstation-layout.html) | [native-workstation-layout.svg](diagrams/native-workstation-layout.svg) |
+| Native Home, context rail and settings | Layout | [native-workstation-layout.html](diagrams/native-workstation-layout.html) | [native-workstation-layout.svg](diagrams/native-workstation-layout.svg) |
 | Native identity and shared backend | Architecture | [workspace.html](diagrams/workspace.html) | [workspace.svg](diagrams/workspace.svg) |
 | Backend resources and workstation origin | Architecture | [workspace-scope.html](diagrams/workspace-scope.html) | [workspace-scope.svg](diagrams/workspace-scope.svg) |
 | Protected workstation setup and recovery | Process | [workspace-lifecycle.html](diagrams/workspace-lifecycle.html) | [workspace-lifecycle.svg](diagrams/workspace-lifecycle.svg) |
@@ -41,7 +41,7 @@ Open a file under `docs/diagrams/` in a browser for the HTML page. Matching `.sv
 | Planned Jobs persistence and embedded delivery | Data flow | [jobs-persistence.html](diagrams/jobs-persistence.html) | [jobs-persistence.svg](diagrams/jobs-persistence.svg) |
 | Network storage selections | Architecture | [persistence.html](diagrams/persistence.html) | [persistence.svg](diagrams/persistence.svg) |
 | Durable jobs and terminal operations | State machine | [jobs-lifecycle.html](diagrams/jobs-lifecycle.html) | [jobs-lifecycle.svg](diagrams/jobs-lifecycle.svg) |
-| Fleetworks documentation routes | Hierarchy | [wiki-navigation.html](diagrams/wiki-navigation.html) | [wiki-navigation.svg](diagrams/wiki-navigation.svg) |
+| Fleetworks documentation routes for data, OSINT, and security | Hierarchy | [wiki-navigation.html](diagrams/wiki-navigation.html) | [wiki-navigation.svg](diagrams/wiki-navigation.svg) |
 | Development iteration loops | Process | [dev-loops.html](diagrams/dev-loops.html) | [dev-loops.svg](diagrams/dev-loops.svg) |
 | Build tools, artifacts and persistent-data boundaries | Artifact map | [build-artifacts.html](diagrams/build-artifacts.html) | [build-artifacts.svg](diagrams/build-artifacts.svg) |
 | Native app development loop | Process | [dev-loop-native.html](diagrams/dev-loop-native.html) | [dev-loop-native.svg](diagrams/dev-loop-native.svg) |

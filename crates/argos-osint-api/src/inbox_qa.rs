@@ -882,7 +882,16 @@ pub(crate) async fn submit_request(
             .as_ref()
             .is_some_and(|route| route.route_id == decision::INDEX_HISTORY_ROUTE);
     let routing_question = &request.question;
-    let intent = if compare_job {
+    let intent = if thread
+        .and_then(QaThreadScope::analysis_finding_id)
+        .is_some()
+    {
+        if question::finding_topic(routing_question).is_some() {
+            Question::ExplainSelected
+        } else {
+            Question::Unsupported
+        }
+    } else if compare_job {
         Question::ContextStatus(ChatSourceKind::Job)
     } else if index_history {
         Question::ReadinessExplanation(ReadinessCheckId::ActorSearch)
@@ -1606,6 +1615,10 @@ async fn snapshot(
     let boundary = terminal_boundary.max(now - 1);
     let intent = runtime.intent;
     let source = request.source.as_ref();
+    let finding_id = request
+        .thread
+        .as_ref()
+        .and_then(QaThreadScope::analysis_finding_id);
     if runtime.historical.is_some() {
         return historical_snapshot(state, context, target, actor, request, runtime, boundary)
             .await;
@@ -1617,11 +1630,19 @@ async fn snapshot(
     let product_topic = if intent == Question::ExplainSelected
         && source.is_some_and(|source| source.kind == ChatSourceKind::Job)
     {
-        question::product_topic(runtime.current_question.unwrap_or(&request.question))
+        let question = runtime.current_question.unwrap_or(&request.question);
+        if finding_id.is_some() {
+            question::finding_topic(question)
+        } else {
+            question::product_topic(question)
+        }
     } else {
         None
     };
     let collect_selected_activity = async {
+        if finding_id.is_some() && intent != Question::ExplainSelected {
+            return Ok(None);
+        }
         let Some(source) = source else {
             return Ok(None);
         };
@@ -1630,7 +1651,7 @@ async fn snapshot(
                 let observed_at = observation_start(boundary).await;
                 let mut activity = tokio::time::timeout_at(
                     deadline,
-                    triage::activity(state, context, source, product_topic),
+                    triage::activity(state, context, source, product_topic, finding_id),
                 )
                 .await
                 .map_err(|_| current_health_unavailable())??;
@@ -1678,7 +1699,7 @@ async fn snapshot(
     };
     let collect_job_log_tail = async {
         // A publication question requests computed findings, never raw job logs.
-        if general || product_topic.is_some() {
+        if general || product_topic.is_some() || finding_id.is_some() {
             return None;
         }
         let source = runtime.job_log_source?;
@@ -2701,7 +2722,11 @@ pub(crate) async fn open_thread_request(
         context.permits(Permission::ReadWorkstationActivity),
     );
     let actor = require(context, permission, None)?;
-    let thread = store::threads::open_scope(&state.repo, &actor, &request.scope())
+    let scope = request.scope();
+    if let Some(finding_id) = scope.analysis_finding_id() {
+        triage::activity(state, context, &request.source, None, Some(finding_id)).await?;
+    }
+    let thread = store::threads::open_scope(&state.repo, &actor, &scope)
         .await
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;

@@ -716,6 +716,7 @@ mod embedded {
             .await;
             report_shutdown_phase("ipc_drained");
             // No new shutdown phase name: smoke tooling tracks a fixed phase set.
+            self.gateway.shutdown_watch().await;
             self.bbk.stop();
             if let Some(remeasure) = remeasure {
                 remeasure.abort();

@@ -235,7 +235,7 @@ impl Tools {
             .unwrap_or_default();
         let result = match settings {
             Ok(Ok(settings)) => {
-                super::run_tool_with_cancel(
+                let run = super::run_tool_with_cancel(
                     repo,
                     &self.runner,
                     &task.job_id,
@@ -244,8 +244,10 @@ impl Tools {
                     settings,
                     &cancel,
                     Some(keys.clone()),
-                )
-                .await
+                );
+                repo.watch_requests()
+                    .scope(&origin.workstation_id, &task.job_id, Box::pin(run))
+                    .await
             }
             _ => Err(anyhow::anyhow!("Could not read provider configuration")),
         };

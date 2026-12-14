@@ -778,6 +778,7 @@ pub enum IpcOperation {
         bytes_b64: String,
     },
     AppsList,
+    Watch(crate::watch::Command),
     BbkSessionCreate(SessionCreateRequest),
     BbkSessionsList(SessionsQuery),
     BbkSessionView(SessionQuery),
@@ -897,6 +898,7 @@ impl fmt::Debug for IpcOperation {
                 .field("encoded_len", &bytes_b64.len())
                 .finish(),
             Self::AppsList => f.write_str("AppsList"),
+            Self::Watch(_) => f.write_str("Watch(..)"),
             Self::BbkSessionCreate(_) => f.write_str("BbkSessionCreate(..)"),
             Self::BbkSessionsList(q) => f.debug_tuple("BbkSessionsList").field(q).finish(),
             Self::BbkSessionView(q) => f.debug_tuple("BbkSessionView").field(q).finish(),
@@ -983,6 +985,7 @@ impl IpcOperation {
         "configuration_export",
         "configuration_import",
         "apps_list",
+        "watch",
         "bbk_session_create",
         "bbk_sessions_list",
         "bbk_session_view",
@@ -1106,6 +1109,7 @@ impl IpcOperation {
             Self::ConfigurationExport { .. } => "configuration_export",
             Self::ConfigurationImport { .. } => "configuration_import",
             Self::AppsList => "apps_list",
+            Self::Watch(_) => "watch",
             Self::BbkSessionCreate(_) => "bbk_session_create",
             Self::BbkSessionsList(_) => "bbk_sessions_list",
             Self::BbkSessionView(_) => "bbk_session_view",
@@ -1192,6 +1196,7 @@ impl IpcOperation {
             Self::ConfigurationExport { .. } => (IpcMethod::Post, PROFILE_EXPORT_PATH),
             Self::ConfigurationImport { .. } => (IpcMethod::Post, PROFILE_IMPORT_PATH),
             Self::AppsList => (IpcMethod::Get, APPS_PATH),
+            Self::Watch(_) => (IpcMethod::Post, crate::watch::WATCH_PATH),
             Self::BbkSessionCreate(_) => (IpcMethod::Post, BBK_SESSION_CREATE_PATH),
             Self::BbkSessionsList(_) => (IpcMethod::Post, BBK_SESSIONS_PATH),
             Self::BbkSessionView(_) => (IpcMethod::Post, BBK_SESSION_PATH),
@@ -1302,6 +1307,7 @@ impl IpcOperation {
             PROFILE_ACCOUNTS_UPSERT_PATH => decode_body(body_bytes).map(Self::ProfileAccountUpsert),
             PROFILE_ACCOUNTS_DELETE_PATH => decode_body(body_bytes).map(Self::ProfileAccountDelete),
             PROFILE_TOOLS_SET_PATH => decode_body(body_bytes).map(Self::ProfileToolsSet),
+            crate::watch::WATCH_PATH => decode_body(body_bytes).map(Self::Watch),
             BBK_SESSION_CREATE_PATH => decode_body(body_bytes).map(Self::BbkSessionCreate),
             BBK_SESSIONS_PATH => decode_body(body_bytes).map(Self::BbkSessionsList),
             BBK_SESSION_PATH => decode_body(body_bytes).map(Self::BbkSessionView),
@@ -3275,6 +3281,21 @@ mod tests {
                 "ALL_OPERATION_NAMES must include {expected}"
             );
         }
+    }
+
+    #[test]
+    fn watch_uses_only_the_registered_post_route() {
+        let command = crate::watch::Command::Lookup {
+            id: 93,
+            sha256: "a".repeat(64),
+        };
+        let op = IpcOperation::Watch(command.clone());
+        assert!(IpcOperation::ALL_OPERATION_NAMES.contains(&op.operation_name()));
+        let (method, route) = op.into_typed_route();
+        assert!(matches!(method, IpcMethod::Post));
+        let body = serde_json::to_value(command).expect("watch request");
+        assert_eq!(IpcOperation::from_post(route, &body), Ok(op));
+        assert!(IpcOperation::from_get(route).is_err());
     }
 
     #[test]

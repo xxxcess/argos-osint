@@ -17,6 +17,7 @@ use super::bootstrap::{self, Bootstrap};
 use super::home::{self, Hold, Layout, Mode};
 use super::open::{self, Target};
 use super::tx::TxError;
+use crate::watch::net::ToolEvents;
 
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -44,6 +45,7 @@ struct Inner {
     mode: Option<Mode>,
     publisher: std::sync::OnceLock<super::publisher::Publisher>,
     matcher: MatcherCache,
+    watch_requests: ToolEvents,
     inbox_qa_writer: tokio::sync::Mutex<()>,
     analysis_csv_import: tokio::sync::Mutex<()>,
     scheduler_lease: tokio::sync::Mutex<Option<SchedulerLeaseRenewal>>,
@@ -108,6 +110,7 @@ impl Repository {
                 bootstrap,
                 mode,
                 publisher: std::sync::OnceLock::new(),
+                watch_requests: ToolEvents::default(),
                 matcher: MatcherCache {
                     served: std::sync::RwLock::new(None),
                     served_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -125,6 +128,11 @@ impl Repository {
     /// The client, for the `storage::*` repository functions.
     pub fn db(&self) -> &Surreal<Any> {
         &self.inner.db
+    }
+
+    /// Per-repository subscriptions exist only while Watch is enabled.
+    pub(crate) fn watch_requests(&self) -> &ToolEvents {
+        &self.inner.watch_requests
     }
 
     /// Queue Inbox writes across clones of this repository.

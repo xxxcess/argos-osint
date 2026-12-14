@@ -12,10 +12,13 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from fleetworks_qa_pack import GENERATOR_REVISION, MAX_COMPRESSED, MAX_MANIFEST
+from fleetworks_candidate import LINUX_MANIFEST, NATIVE_MANIFEST
 from inbox_qa_smoke_receipt import require_embedded_smoke
 
 IDENTITY_FIELDS = ("head", "version", "tag", "channel", "prerelease", "native", "backend", "web", "bert", "image_tag", "image_targets")
 INBOX_QA_TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin")
+LINUX_DESKTOP = "x86_64-unknown-linux-gnu"
+MAC_DESKTOPS = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
 
 
 def run(*command, capture=False):
@@ -160,34 +163,54 @@ def inbox_qa_payload(plan, directory, native_digests):
                 or sha256(archive) != evidence["archive_sha256"]):
             raise ValueError("Inbox QA pack digest or packaged smoke provenance differs from the release plan")
         require_embedded_smoke(evidence, target=target, head=plan["head"])
-        if target.endswith("-apple-darwin") and evidence["native_archive_sha256"] != native_digests.get(target):
-            raise ValueError("Inbox QA smoke used a different macOS archive from the release payload")
+        if target in native_digests and evidence["native_archive_sha256"] != native_digests[target]:
+            raise ValueError("Inbox QA smoke used a different native archive from the release payload")
     return [*archives, *receipts]
 
 
-def prepare_current(plan, directory, assets, image_paths):
-    native = []
-    native_digests = {}
-    for manifest_path in directory.rglob("Fleetworks.app.manifest.json"):
+def native_payload(plan, directory, *, inventory=False):
+    selected = set(MAC_DESKTOPS) if plan["native"] else set()
+    if plan.get("native_linux", False):
+        selected.add(LINUX_DESKTOP)
+    manifests = (directory.glob("Fleetworks-*.manifest.json") if inventory else
+                 (path for name in (NATIVE_MANIFEST, LINUX_MANIFEST) for path in directory.rglob(name)))
+    payload = {}
+    digests = {}
+    for manifest_path in manifests:
         manifest = json.loads(manifest_path.read_text())
-        if (manifest["revision"] != plan["head"] or manifest["version"] != plan["version"]
-                or manifest["dirty"] is not False or manifest["profile"] != "release"):
+        target = manifest.get("target")
+        if (manifest.get("revision") != plan["head"] or manifest.get("version") != plan["version"]
+                or manifest.get("dirty") is not False or manifest.get("profile") != "release"):
             raise ValueError("Native artifact provenance differs from release plan")
-        native.append(manifest["target"])
-        archives = list(manifest_path.parent.glob("Fleetworks-*.zip"))
-        if len(archives) != 1:
-            raise ValueError("One app ZIP per architecture required")
-        archive = archives[0]
+        if target not in selected or target in digests:
+            raise ValueError("Native artifact selection incomplete or unexpected")
+        extension = ".tar.gz" if target == LINUX_DESKTOP else ".zip"
+        if inventory:
+            archive = manifest_path.with_name(manifest_path.name.removesuffix(".manifest.json") + extension)
+        else:
+            archives = list(manifest_path.parent.glob(f"Fleetworks-{plan['version']}-*-{target}{extension}"))
+            if len(archives) != 1:
+                raise ValueError("One native archive per selected target required")
+            archive = archives[0]
         checksum = archive.with_name(archive.name + ".sha256")
+        if not archive.is_file() or not checksum.is_file():
+            raise ValueError("Native archive or checksum missing")
         digest = sha256(archive)
-        if checksum.read_text().split()[0] != digest:
-            raise ValueError("Downloaded app ZIP checksum mismatch")
-        native_digests[manifest["target"]] = digest
-        shutil.copy2(archive, assets / archive.name)
-        shutil.copy2(checksum, assets / checksum.name)
-        shutil.copy2(manifest_path, assets / f"{archive.stem}.manifest.json")
-    if (plan["native"] and sorted(native) != ["aarch64-apple-darwin", "x86_64-apple-darwin"]) or (not plan["native"] and native):
+        if checksum.read_text().split()[:1] != [digest]:
+            raise ValueError("Native archive checksum differs")
+        digests[target] = digest
+        payload[archive.name] = archive
+        payload[checksum.name] = checksum
+        payload[archive.name.removesuffix(extension) + ".manifest.json"] = manifest_path
+    if set(digests) != selected:
         raise ValueError("Native artifact selection incomplete or unexpected")
+    return payload, digests
+
+
+def prepare_current(plan, directory, assets, image_paths):
+    native, native_digests = native_payload(plan, directory)
+    for name, path in native.items():
+        shutil.copy2(path, assets / name)
     for path in [*image_paths, *inbox_qa_payload(plan, directory, native_digests)]:
         shutil.copy2(path, assets / path.name)
     prepare_bert(plan, directory, assets)
@@ -215,6 +238,7 @@ def load_existing(plan, info, assets):
     inventory = json.loads((assets / "release.json").read_text())
     if (inventory.get("format") != 2
             or any(inventory["plan"].get(key) != plan.get(key) for key in IDENTITY_FIELDS)
+            or inventory["plan"].get("native_linux", False) is not plan.get("native_linux", False)
             or inventory["plan"].get("inbox_qa", False) is not plan.get("inbox_qa", False)):
         raise ValueError("Existing release inventory identifies another source or selection")
     hashes = inventory["assets"]
@@ -268,25 +292,8 @@ def validate_payload_inventory(plan, assets, hashes):
                     or checksum_path.read_text().split()[0] != archive_meta.get("sha256")):
                 raise ValueError("Original Atlas BERT inventory provenance differs")
             known.update((evidence_path.name, archive_path.name, checksum_path.name))
-    native = []
-    native_digests = {}
-    for path in assets.glob("Fleetworks-*.manifest.json"):
-        manifest = json.loads(path.read_text())
-        if (manifest.get("revision") != plan["head"] or manifest.get("version") != plan["version"]
-                or manifest.get("dirty") is not False or manifest.get("profile") != "release"):
-            raise ValueError("Original native inventory provenance differs")
-        native.append(manifest["target"])
-        archive = path.with_name(path.name.removesuffix(".manifest.json") + ".zip")
-        checksum = archive.with_name(archive.name + ".sha256")
-        if not archive.is_file() or not checksum.is_file():
-            raise ValueError("Original native inventory bytes are incomplete")
-        digest = sha256(archive)
-        if checksum.read_text().split()[0] != digest:
-            raise ValueError("Original native archive checksum differs")
-        native_digests[manifest["target"]] = digest
-        known.update((path.name, archive.name, checksum.name))
-    if (plan["native"] and sorted(native) != ["aarch64-apple-darwin", "x86_64-apple-darwin"]) or (not plan["native"] and native):
-        raise ValueError("Original native architecture inventory differs")
+    native, native_digests = native_payload(plan, assets, inventory=True)
+    known.update(native)
     known.update(path.name for path in inbox_qa_payload(plan, assets, native_digests))
     if set(hashes) != known or any(sha256(assets / name) != digest for name, digest in hashes.items()):
         raise ValueError("Original payload inventory differs")

@@ -5,7 +5,7 @@ description: Review a Fleetworks design or recent change, propose deeper modules
 
 # Fleetworks architecture review
 
-Start with the requested behavior and a concrete scenario. If no area is named, use a cluster of recent changes or a recurring failure. Record the revision you inspected. Read the relevant [architecture](../../../docs/wiki/code/architecture.md), [domain terms](../../../docs/wiki/concepts/glossary.md), and existing decisions before proposing changes.
+Start with the requested behavior and a concrete scenario. If no area is named, use a cluster of recent changes or a recurring failure. Record the revision you inspected. Read the relevant [architecture](../../../docs/wiki/code/architecture.md), [domain terms](../../../docs/wiki/concepts/glossary.md), the [product identity and evidence rules](../../../docs/wiki/concepts/product-identity.md), and existing decisions before proposing changes.
 
 After reading the relevant repository docs and before inspecting code, ask the user whether to post findings as PR comments or apply improvements directly, unless the current session already specifies how to proceed. When instructed to apply improvements, implement the agreed changes and watch and address any high-impact CI issues on the target PR or branch until all or nearly all issues are resolved.
 

@@ -129,6 +129,9 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         "analysis_graph_edge",
         "analysis_bbk_head",
         "analysis_run",
+        "watch_head",
+        "watch_entry",
+        "watch_hour",
     ] {
         assert!(info.contains(&format!("\"{table}\"")), "missing {table}");
     }
@@ -137,8 +140,8 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
     assert_eq!(again.previous, SCHEMA_VERSION);
     // The 48 v6 modules plus pairing, registry, cycle history, reset, origin,
     // actions, setup, classifier activation, actor search, uploads, Inbox QA,
-    // BBK and dataset analysis.
-    assert_eq!(bootstrap::schemas().len(), 61);
+    // BBK, dataset analysis and Watch.
+    assert_eq!(bootstrap::schemas().len(), 62);
     for (table, index) in [
         ("native_pairing", "native_pairing_token"),
         ("native_pairing", "native_pairing_credential"),
@@ -192,6 +195,9 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         ("bbk_relation", "bbk_relation_session_turn"),
         ("analysis_dataset", "analysis_dataset_owner"),
         ("analysis_run", "analysis_run_scope"),
+        ("watch_entry", "watch_entry_history"),
+        ("watch_entry", "watch_entry_review"),
+        ("watch_hour", "watch_hour_history"),
     ] {
         let mut result = db
             .query(format!("INFO FOR TABLE {table}"))
@@ -363,7 +369,7 @@ async fn ensure_schema_upgrades_v17_without_rewriting_actor_or_bbk_records() {
     let db = server.raw_root("argos", "bootstrap_v17_upgrade").await;
     for (_, schema) in bootstrap::schemas()
         .into_iter()
-        .filter(|(name, _)| *name != "analysis")
+        .filter(|(name, _)| !matches!(*name, "analysis" | "watch"))
     {
         db.query(schema).await.unwrap().check().unwrap();
     }
@@ -405,4 +411,328 @@ async fn ensure_schema_upgrades_v17_without_rewriting_actor_or_bbk_records() {
         .take::<Vec<surrealdb::types::RecordId>>(2usize)
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn watch_upgrade_preserves_v21_analysis_and_starts_empty() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.raw_root("argos", "watch_upgrade").await;
+    for (name, schema) in bootstrap::schemas() {
+        if name != "watch" {
+            db.query(schema).await.unwrap().check().unwrap();
+        }
+    }
+    db.query(
+        "CREATE analysis_run:before_watch SET owner='one',scope_hash='scope',lens='history',covered=1,
+            saved_at=time::now(),payload='retained',exploration='earlier' RETURN NONE;
+         UPSERT storage_meta:schema SET version=21,applied_at='before' RETURN NONE;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    let upgrade = ensure_schema(&db).await.unwrap();
+    assert_eq!((upgrade.previous, upgrade.version), (21, SCHEMA_VERSION));
+    let mut result = db
+        .query(
+            "SELECT VALUE exploration FROM ONLY analysis_run:before_watch;
+             SELECT VALUE id FROM watch_entry;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(
+        result.take::<Option<String>>(0usize).unwrap().as_deref(),
+        Some("earlier")
+    );
+    assert!(result
+        .take::<Vec<surrealdb::types::RecordId>>(1usize)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn watch_preserves_owner_decisions_and_review_state_across_reopen() {
+    use argos_osint_core::storage::watch;
+    use fleetworks_contracts::watch::{Action, Decision, Kind, Observation};
+
+    let Some(mut server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "watch_reopen").await;
+    let file = Observation {
+        id: 1,
+        at_ms: 5000,
+        kind: Kind::File,
+        subject: "sources.csv".into(),
+        host: Some("relay.invalid".into()),
+        ..Default::default()
+    };
+    let warning = Observation {
+        id: 3,
+        at_ms: 4999, // A clock adjustment must not reorder the decision cutoff.
+        kind: Kind::Request,
+        subject: "tool-1".into(),
+        host: file.host.clone(),
+        warning: Some("Host matched rule".into()),
+        decision: Some(Decision {
+            ranked: vec![Action::LinkHost, Action::Wait],
+            selected: Action::LinkHost,
+            result: "Same host as file".into(),
+            model: "fixture".into(),
+            related: vec![1],
+        }),
+        ..Default::default()
+    };
+    let batch = [file.clone(), warning.clone()];
+    watch::append(&repo, "one", &batch).await.unwrap();
+    assert!(watch::review(&repo, "two", 3, true).await.is_err());
+    assert!(watch::review(&repo, "one", 1, true).await.is_err());
+    assert!(watch::latest(&repo, "two", 10).await.unwrap().is_empty());
+    watch::append(&repo, "two", &batch).await.unwrap();
+    watch::review(&repo, "one", 3, true).await.unwrap();
+    assert!(watch::append(&repo, "one", &batch).await.is_err());
+    let duplicate = Observation {
+        id: 4,
+        ..file.clone()
+    };
+    assert!(watch::append(&repo, "one", &[duplicate.clone(), duplicate])
+        .await
+        .is_err());
+    drop(repo);
+    server.restart();
+    let repo = server.repo("argos", "watch_reopen").await;
+    let reviewed = Observation {
+        reviewed: true,
+        ..warning.clone()
+    };
+    assert_eq!(
+        watch::latest(&repo, "one", 2).await.unwrap(),
+        [file, reviewed.clone()]
+    );
+    assert_eq!(watch::warnings(&repo, "one", 1).await.unwrap(), [reviewed]);
+    assert_eq!(watch::latest(&repo, "two", 2).await.unwrap(), batch);
+    watch::review(&repo, "one", 3, false).await.unwrap();
+    assert_eq!(watch::latest(&repo, "one", 1).await.unwrap(), [warning]);
+}
+
+#[tokio::test]
+async fn watch_rotates_warning_slots_without_reusing_review_status() {
+    use argos_osint_core::storage::watch;
+    use fleetworks_contracts::watch::{Kind, Observation};
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "watch_rotate").await;
+    let batch: Vec<_> = (1..=257u64)
+        .map(|id| Observation {
+            id,
+            kind: Kind::Interface,
+            subject: "fixture".into(),
+            sent: id * 1024,
+            warning: Some("Above baseline".into()),
+            ..Default::default()
+        })
+        .collect();
+    assert!(watch::append(&repo, "one", &batch).await.is_err());
+    assert!(watch::latest(&repo, "one", 1).await.unwrap().is_empty());
+    watch::append(&repo, "one", &batch[..256]).await.unwrap();
+    watch::review(&repo, "one", 1, true).await.unwrap();
+    watch::append(&repo, "one", &batch[256..]).await.unwrap();
+    assert_eq!(
+        watch::warnings(&repo, "one", usize::MAX).await.unwrap(),
+        batch[1..]
+    );
+    let history = watch::latest(&repo, "one", 257).await.unwrap();
+    assert_eq!(history.len(), 257);
+    assert!(history[0].reviewed);
+    assert!(!history[256].reviewed);
+}
+
+#[tokio::test]
+async fn watch_rolls_up_only_committed_interface_deltas_in_a_bounded_window() {
+    use argos_osint_core::storage::watch;
+    use fleetworks_contracts::watch::{Hour, Kind, Observation};
+
+    const HOUR: u64 = 3_600_000;
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "watch_hours").await;
+    let split = Observation {
+        id: 1,
+        kind: Kind::Interface,
+        at_ms: HOUR + 3000,
+        duration_ms: 5000,
+        sent: 11,
+        received: 5,
+        subject: "en0".into(),
+        ..Default::default()
+    };
+    let tunnel = Observation {
+        id: 2,
+        at_ms: HOUR + 5000,
+        subject: "utun0".into(),
+        ..split.clone()
+    };
+    let gap = Observation {
+        id: 3,
+        kind: Kind::Gap,
+        at_ms: HOUR + 5000,
+        ..split.clone()
+    };
+    let batch = [split.clone(), tunnel, gap];
+    watch::append(&repo, "one", &batch).await.unwrap();
+    assert!(watch::append(&repo, "one", &batch).await.is_err());
+    assert!(watch::hours(&repo, "two", 4).await.unwrap().is_empty());
+    let sample = Observation {
+        id: 4,
+        at_ms: HOUR + 8000,
+        ..split.clone()
+    };
+    watch::append(&repo, "one", &[sample]).await.unwrap();
+    let expected = [
+        Hour {
+            start_ms: 0,
+            subject: "en0".into(),
+            duration_ms: 2000,
+            sent: 4,
+            received: 2,
+            samples: 1,
+        },
+        Hour {
+            start_ms: HOUR,
+            subject: "en0".into(),
+            duration_ms: 8000,
+            sent: 18,
+            received: 8,
+            samples: 2,
+        },
+        Hour {
+            start_ms: HOUR,
+            subject: "utun0".into(),
+            duration_ms: 5000,
+            sent: 11,
+            received: 5,
+            samples: 1,
+        },
+    ];
+    assert_eq!(watch::hours(&repo, "one", 10).await.unwrap(), expected);
+    assert_eq!(watch::hours(&repo, "one", 2).await.unwrap(), expected[1..]);
+
+    // The interval ends exactly on an hour. A late event outside the
+    // watermark must not resurrect retired buckets.
+    let fresh = Observation {
+        id: 5,
+        at_ms: HOUR * 700,
+        ..split.clone()
+    };
+    let late = Observation { id: 6, ..split };
+    watch::append(&repo, "one", &[fresh, late]).await.unwrap();
+    assert_eq!(
+        watch::hours(&repo, "one", usize::MAX).await.unwrap(),
+        [Hour {
+            start_ms: 699 * HOUR,
+            subject: "en0".into(),
+            duration_ms: 5000,
+            sent: 11,
+            received: 5,
+            samples: 1,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn watch_session_replays_prior_evidence_and_defaults_to_offline() {
+    use argos_osint_core::watch::Session;
+    use fleetworks_contracts::watch::{Access, Action, Command, Kind, Observation};
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "watch_session").await;
+    let mut session = Session::load(&repo, "one").await.unwrap();
+    let file = Observation {
+        at_ms: 5000,
+        kind: Kind::File,
+        subject: "notes.txt".into(),
+        host: Some("relay.invalid".into()),
+        sha256: Some("a".repeat(64)),
+        ..Default::default()
+    };
+    let request = Observation {
+        at_ms: 6000,
+        kind: Kind::Request,
+        subject: "research".into(),
+        host: file.host.clone(),
+        job_id: Some("research-job".into()),
+        ..Default::default()
+    };
+    let changed = Observation {
+        at_ms: 7000,
+        ..file.clone()
+    };
+    session.record(vec![file, request, changed]).await.unwrap();
+    assert!(session.command(Command::Refresh).await.is_err());
+    assert!(session
+        .command(Command::Lookup {
+            id: 1,
+            sha256: "a".repeat(64)
+        })
+        .await
+        .is_err());
+    assert!(session
+        .command(Command::Run {
+            id: 2,
+            action: Action::Baseline
+        })
+        .await
+        .is_err());
+    session
+        .command(Command::Configure {
+            access: Access::Review,
+        })
+        .await
+        .unwrap();
+    assert!(session
+        .command(Command::Lookup {
+            id: 1,
+            sha256: "b".repeat(64)
+        })
+        .await
+        .is_err());
+    let mut restored = Session::load(&repo, "one").await.unwrap();
+    assert_eq!(restored.latest_observation_id(), 3);
+    let snapshot = restored.snapshot(false, "off", None).await.unwrap();
+    assert_eq!(snapshot.access, Access::Offline);
+    assert_eq!(snapshot.observations.len(), 3);
+    assert_eq!(
+        snapshot.observations[1].job_id.as_deref(),
+        Some("research-job")
+    );
+    for row in snapshot.observations {
+        let decision = row.decision.as_ref().unwrap();
+        assert!(row.eligible().contains(&decision.selected));
+        assert!(decision.related.iter().all(|id| *id < row.id));
+    }
+    let result = restored
+        .command(Command::Run {
+            id: 2,
+            action: Action::LinkHost,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.starts_with("1 matching"));
+    let mut other = Session::load(&repo, "two").await.unwrap();
+    assert!(other
+        .command(Command::Run {
+            id: 2,
+            action: Action::LinkHost
+        })
+        .await
+        .is_err());
 }

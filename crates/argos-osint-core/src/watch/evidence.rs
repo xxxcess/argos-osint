@@ -1,0 +1,320 @@
+//! Deterministic checks and temporal joins. Never treat a host mention as
+//! execution or assign interface counters to an application.
+use super::model;
+use fleetworks_contracts::watch::Action;
+use fleetworks_contracts::watch::Decision;
+use fleetworks_contracts::watch::Kind;
+use fleetworks_contracts::watch::Observation;
+use std::collections::BTreeSet;
+
+const SECOND: u64 = 1000;
+const MINUTE: u64 = 60 * SECOND;
+const HOUR: u64 = 60 * MINUTE;
+const MAX_LINKS: usize = 8;
+
+fn within(earlier: &Observation, event: &Observation, duration: u64) -> bool {
+    earlier.id < event.id
+        && event
+            .at_ms
+            .checked_sub(earlier.at_ms)
+            .is_some_and(|ms| ms <= duration)
+}
+
+fn same_destination(a: &Observation, b: &Observation) -> bool {
+    a.host.is_some() && a.host == b.host || a.ip.is_some() && a.ip == b.ip
+}
+
+fn baseline(history: &[Observation], row: &Observation) -> (u64, u64, Vec<u64>) {
+    let mut sent = 0_u64;
+    let mut ms = 0_u64;
+    let mut ids = Vec::new();
+    for old in history.iter().rev() {
+        if !within(old, row, HOUR) {
+            continue;
+        }
+        if old.kind == Kind::Gap && (old.subject == row.subject || old.subject == "Interfaces") {
+            break;
+        }
+        if old.kind == Kind::Interface && old.subject == row.subject && old.duration_ms > 0 {
+            ms = ms.saturating_add(old.duration_ms);
+            sent = sent.saturating_add(old.sent);
+            if ids.len() < MAX_LINKS {
+                ids.push(old.id);
+            }
+        }
+    }
+    (sent, ms, ids)
+}
+
+pub(super) fn check(
+    history: &[Observation],
+    row: &Observation,
+    action: Action,
+) -> (String, Vec<u64>) {
+    let past = history.iter().rev().filter(|old| within(old, row, HOUR));
+    let mut links = Vec::new();
+    let mut note = |old: &Observation| {
+        if links.len() < MAX_LINKS {
+            links.push(old.id);
+        }
+    };
+    let result = match action {
+        Action::FileHistory => {
+            let mut paths = BTreeSet::new();
+            let mut revisions = BTreeSet::new();
+            for old in past.filter(|old| old.kind == Kind::File && old.sha256.is_some()) {
+                if old.sha256 == row.sha256 {
+                    paths.insert(&old.subject);
+                    note(old);
+                } else if old.subject == row.subject {
+                    revisions.insert(&old.sha256);
+                    note(old);
+                }
+            }
+            format!(
+                "Same digest at {} earlier paths · {} other digests at this path in the retained hour.",
+                paths.len(), revisions.len()
+            )
+        }
+        Action::LinkHost => {
+            let mut matches = 0;
+            for old in past.filter(|old| {
+                matches!(
+                    (old.kind, row.kind),
+                    (Kind::File, Kind::Request) | (Kind::Request, Kind::File)
+                ) && within(old, row, 10 * MINUTE)
+                    && old.host.is_some()
+                    && old.host == row.host
+            }) {
+                note(old);
+                matches += 1;
+            }
+            format!(
+                "{matches} matching file/request observations within 10 minutes. Cause unknown."
+            )
+        }
+        Action::Baseline => {
+            let (sent, ms, ids) = baseline(history, row);
+            if ms < MINUTE || row.duration_ms == 0 {
+                return (
+                    format!(
+                        "Learning · {} seconds of prior interface coverage",
+                        ms / SECOND
+                    ),
+                    ids,
+                );
+            }
+            return (
+                format!(
+                    "Sent {} B/s vs {} B/s across {} observed seconds on this interface.",
+                    row.sent.saturating_mul(SECOND) / row.duration_ms,
+                    sent.saturating_mul(SECOND) / ms,
+                    ms / SECOND
+                ),
+                ids,
+            );
+        }
+        Action::Applications => {
+            let mut known = BTreeSet::new();
+            let mut unknown = 0;
+            for old in past.filter(|old| old.kind == Kind::Socket && within(old, row, MINUTE)) {
+                note(old);
+                if let Some(name) = &old.app {
+                    known.insert(name);
+                } else {
+                    unknown += 1;
+                }
+            }
+            format!("Previous minute · {} application identities, {unknown} unattributed socket records. Per-app bytes unavailable.",known.len())
+        }
+        Action::Destination => {
+            let mut count = 0;
+            for old in past.filter(|old| same_destination(old, row)) {
+                note(old);
+                count += 1;
+            }
+            format!(
+                "{count} prior destination observations in the retained hour. Reputation unknown."
+            )
+        }
+        Action::ReviewJob => {
+            let mut attempts = 0;
+            for old in past.filter(|old| {
+                old.kind == Kind::Request
+                    && old.subject == row.subject
+                    && same_destination(old, row)
+            }) {
+                note(old);
+                attempts += 1;
+            }
+            format!(
+                "{} earlier attempts by the same tool at this destination. Response unknown.",
+                attempts
+            )
+        }
+        Action::Wait => "No additional local check selected. Resume on new evidence.".to_owned(),
+    };
+    (result, links)
+}
+
+pub(super) fn observe(history: &[Observation], row: &mut Observation) {
+    // Low-volume traffic near zero must not generate huge ratio warnings.
+    if row.kind == Kind::Interface && row.sent >= 8 * 1024 * 1024 && row.duration_ms > 0 {
+        let (sent, ms, _) = baseline(history, row);
+        if ms >= MINUTE
+            && u128::from(row.sent) * u128::from(ms)
+                > u128::from(sent) * u128::from(row.duration_ms) * 6
+            && !history.iter().rev().any(|old| {
+                old.kind == Kind::Interface
+                    && old.subject == row.subject
+                    && old.warning.is_some()
+                    && within(old, row, 10 * MINUTE)
+            })
+        {
+            row.warning.get_or_insert_with(|| {
+                "Outbound rate exceeds 6× the recent interface baseline".into()
+            });
+        }
+    }
+    if row.kind == Kind::Request && row.host.is_some() {
+        let same = history.iter().rev().filter(|old| {
+            old.kind == Kind::Request && same_destination(old, row) && within(old, row, MINUTE)
+        });
+        if same.take(10).count() == 9 {
+            row.warning.get_or_insert_with(|| {
+                "Ten requests to the same host in one minute · review retries".into()
+            });
+        }
+    }
+    if matches!(row.kind, Kind::Gap | Kind::Lookup | Kind::Removed) {
+        return;
+    }
+    let eligible = row.eligible();
+    let mut input = history[history.len().saturating_sub(32)..].to_vec();
+    input.push(row.clone());
+    let ranked = model::rank(&input, &eligible);
+    let selected = ranked
+        .first()
+        .copied()
+        .filter(|a| eligible.contains(a))
+        .unwrap_or(Action::Wait);
+    let (result, related) = check(history, row, selected);
+    row.decision = Some(Decision {
+        ranked,
+        selected,
+        result,
+        related,
+        model: model::VERSION.to_owned(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(id: u64, kind: Kind) -> Observation {
+        Observation {
+            id,
+            kind,
+            at_ms: id * SECOND,
+            subject: "profile".into(),
+            ..Observation::default()
+        }
+    }
+
+    #[test]
+    fn correlation_is_bounded_by_arrival_and_observation_time() {
+        let file = Observation {
+            host: Some("files.example".into()),
+            ..event(2, Kind::File)
+        };
+        let request = Observation {
+            host: file.host.clone(),
+            ..event(3, Kind::Request)
+        };
+        let future_time = Observation {
+            at_ms: 5000,
+            ..file.clone()
+        };
+        let future_id = Observation {
+            id: 4,
+            ..file.clone()
+        };
+        let history = [file, future_time, future_id];
+        assert_eq!(check(&history, &request, Action::LinkHost).1, vec![2]);
+        let late = Observation {
+            at_ms: 11 * MINUTE,
+            ..request
+        };
+        assert!(check(&history, &late, Action::LinkHost).1.is_empty());
+    }
+
+    #[test]
+    fn compares_both_prior_revisions_and_duplicate_paths() {
+        let file = Observation {
+            sha256: Some("a".repeat(64)),
+            ..event(3, Kind::File)
+        };
+        let duplicate = Observation {
+            id: 1,
+            subject: "copy".into(),
+            ..file.clone()
+        };
+        let prior = Observation {
+            id: 2,
+            sha256: Some("b".repeat(64)),
+            ..file.clone()
+        };
+        let (result, ids) = check(&[duplicate, prior], &file, Action::FileHistory);
+        assert_eq!(ids, vec![2, 1]);
+        assert!(result.contains("1 earlier paths · 1 other digests"));
+    }
+
+    #[test]
+    fn rate_requires_continuous_same_interface_coverage() {
+        let prior = Observation {
+            sent: 100,
+            duration_ms: MINUTE,
+            ..event(1, Kind::Interface)
+        };
+        let mut spike = Observation {
+            sent: 10 << 20,
+            duration_ms: 5000,
+            ..event(70, Kind::Interface)
+        };
+        let other = Observation {
+            subject: "another".into(),
+            ..prior.clone()
+        };
+        observe(&[other], &mut spike);
+        assert!(spike.warning.is_none());
+        observe(&[prior.clone(), event(65, Kind::Gap)], &mut spike);
+        assert!(spike.warning.is_none());
+        observe(&[prior], &mut spike);
+        assert!(spike.warning.is_some());
+    }
+
+    #[test]
+    fn overlapping_activity_cannot_suppress_retry_rules() {
+        let mut history = vec![Observation {
+            host: Some("a.example".into()),
+            ..event(1, Kind::File)
+        }];
+        for id in 2..=12 {
+            let mut row = Observation {
+                host: Some("a.example".into()),
+                ..event(id, Kind::Request)
+            };
+            observe(&history, &mut row);
+            assert_eq!(row.warning.is_some(), id == 11);
+            assert!(row
+                .eligible()
+                .contains(&row.decision.as_ref().unwrap().selected));
+            assert_eq!(check(&history, &row, Action::LinkHost).1, vec![1]);
+            history.push(row);
+        }
+        let mut gap = event(13, Kind::Gap);
+        observe(&history, &mut gap);
+        assert!(gap.decision.is_none());
+    }
+}

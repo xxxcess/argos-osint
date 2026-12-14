@@ -363,3 +363,6 @@ pub static CHECK: Icon = Icon {
     view: 16.0,
     body: r#"<path d="m3.6 8.4 2.8 2.8 6-6.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+/// Eye symbol for Fleetworks Vigil.
+pub use OBSERVE as WATCH;

@@ -69,6 +69,10 @@ impl RegistryAuthority {
     pub fn access_epoch(&self) -> &str {
         &self.access_epoch
     }
+
+    pub(crate) fn credential_id(&self) -> &str {
+        &self.credential_id
+    }
 }
 
 /// Persisted deployment identity and independently rotated user-config epoch.

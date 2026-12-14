@@ -760,7 +760,7 @@ fn assistant_check_row(
             row_icon(&icons::SETTINGS, "Open Assistant settings")
                 .on_press_tx(|state: &mut State, tx| {
                     if state.can_manage_inbox_qa() {
-                        state.open_computer_settings();
+                        state.open_assistant_settings();
                         tx.focus("settings-section-title", tx.by_keys() || tx.focus_visible());
                     }
                 })
@@ -838,15 +838,18 @@ fn workstation_row_action(state: &State, row: &StatusCheckRow<'_>, kit: &Kit) ->
     if let Some(job_id) = active_job.filter(|_| can_read_jobs) {
         let job_id = job_id.to_owned();
         let label = if id == ReadinessCheckId::ActorSearch {
-            "View actor index job"
+            "View actor index job logs"
         } else {
-            "View actor seed job"
+            "View actor seed job logs"
         };
         return Some(
             row_icon(&icons::JOBS, label)
                 .on_press(move |state: &mut State| {
                     if state.permission(Permission::ReadWorkstationActivity) {
                         state.open_job(&job_id);
+                        if state.backend.selected_job.as_deref() == Some(job_id.as_str()) {
+                            state.reveal_operational_logs();
+                        }
                     }
                 })
                 .build(kit)
@@ -1693,6 +1696,7 @@ mod tests {
         );
         runtime.poll = crate::app::spec().poll;
         runtime.set_system_reduced_motion(true);
+        runtime.update(|state, tx| state.expand_today_health(tx));
         let assert_health =
             |runtime: &mut rune::Runtime<State>, summary, tone: StatusTone, open| {
                 runtime.settle_all();

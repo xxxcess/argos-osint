@@ -1,28 +1,38 @@
 # Fleetworks product workspace
 
-[Product identity](../wiki/concepts/product-identity.md) · [Glass Canvas theme](matte-canvas/theme.md) · [Product readiness](../wiki/concepts/product-readiness.md)
+[Product identity](../wiki/concepts/product-identity.md) · [Native control allowlist](../wiki/code/native-design-system.md) · [Glass Canvas theme](matte-canvas/theme.md) · [Native verification](../wiki/code/native-verification.md)
 
-The revision 3 design uses Overview for Home, the Investigation desk for findings and evidence, and Activity journal patterns for history. This page records the design target. Read the [native guide](../wiki/code/fleetworks.md) for available controls and [native verification](../wiki/code/native-verification.md) for the evidence required to confirm behavior.
+Revision 3 defines the native workspace target for macOS and Linux. Each route opens with one primary takeaway, visual and next action. Focus or hover reveals context. Explicit selection reveals evidence or an authorized action. Fresh analytical results open with the Inspector closed; opening one needs no investigation case.
 
-## Reference alternatives
+## Navigation and reveal
 
-| Concept | Hierarchy | Decision |
+| Destination | First view and next action | Available detail |
 | --- | --- | --- |
-| A · Overview | Labeled navigation, compact Health, Active work and Needs attention, visible launchers, then Activity | Use as the Home pattern. Preserve selection and position when returning from work. |
-| B · Investigation desk | Focused finding plus a side inspector and deeper context | Use a flexible finding canvas with Evidence or Assistant beside it. A permanent work list and multiple session tabs are deferred. |
-| C · Activity journal | Time-ordered events, filters, and an event inspector | Reuse ordering, grouping, filters and review links in Activity and Inbox. |
+| Today | Computed briefing and health, scoped queue counts, three attention items at most, active work. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
+| Inbox | Full-page Needs attention, Active work and Reviewed queue with labeled source filtering. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
+| Studio | Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases group references and keep source ownership. |
+| Vigil | Observations and current timeline with actual collection state, freshness and coverage. | Current, Files, Network, History and Tools lenses. Inspect exact observation IDs, open interval details, review and ask from authorized source actions. |
+| BBK | Board-first Classic or replay. | Turn and clock selection, authorized perspectives, recorded decisions and Laboratory. |
+| Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
+| System | Collapsed group containing Jobs, Tools, Roles and Vault. | Scoped logs, tool configuration, model assignment capabilities and guarded keys. |
+| Assistant | General starters. | The shared source-scoped conversation opens from an admitted source. |
+| Settings | Secondary native window with General, Appearance and Workstation. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
 
-The concepts are generated designs with example values. The revision 3 handoff ZIP places them in `references/ui/` and records their hashes in `references/manifest.json`. Historical Rune captures at PR #132 commit `02cec585a8381a3289385867ef93568835b2f492` show Workstation, Dataset Studio and Vigil under its former name at 1280×800 and 640×480. They render production views with synthetic state. The handoff ZIP preserves the four capture bytes in `references/ci/` and identifies their original members and hashes. [CI capture provenance](https://github.com/xxxcess/argos-osint/actions/runs/49205662277/artifacts/16716155643)
+The original symbol remains the accessible Today action. Workstation selection and deliberate start/stop live in the labeled Workstation switcher. The toolbar keeps one command entry, Host Pulse, the unread notice count and a contextual Inspector toggle. Cmd/Ctrl+1–5 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
 
-## Proposed navigation
+## Scope and continuity
 
-- **Launch and Home.** Offer folder choice, storage scope and deliberate Embedded start, with a Distributed route. Keep Health, Active work, Needs attention, Apps and Activity in reading order. Condense healthy checks and retain visible warnings and recovery actions.
-- **Inbox.** Group by originating record and time. Show Review product, Ask Assistant, Fix import or Investigate when the target is authorized and current. Retain unread counts independent of filters and Vigil review.
-- **Investigation.** Keep the source, revision and selected finding visible. Present the takeaway, method, period, units, chart and table, scanned and eligible row counts, supporting records, and limits. Inspect details in a side pane at wide widths and a named return route on compact windows. Assistant follows the selected permitted evidence and uses actual backend phases. Direct evidence stays available when inference is disabled. [Dataset Intelligence](../wiki/code/dataset-analysis.md)
-- **Reopen.** Resolve the publication by authorized workstation, source revision, run and finding. Display saved status after backend acknowledgement. Save place governs navigation. Keep a newer revision an explicit choice.
-- **Vigil.** Keep observation state, coverage and review distinct. Require opt-in and preserve Stop. Show observation time and warning time. Link the finding to permitted history and label missing evidence and unknown send outcomes. Mark reviewed is a separate authorized operation. [Vigil scope and availability](../wiki/concepts/product-identity.md#vigil)
-- **BBK Studio.** Keep the read-only board beside the selected turn, clock, and available recent positions. Use the authorized replay perspective and show gaps when an intermediate position is unknown. Keep the existing session, game, and Laboratory routes. [BBK](../wiki/code/bbk.md)
+- Revalidate a selected target by authority, registration, source and revision before private detail appears. Preserve same-scope position, drafts and focus through normal navigation and return. Clear privileged presentation state when authority changes.
+- Keep notice unread, human review, verification and publication separate. Deduplicate review by exact source and update it after backend acknowledgement. Cases keep their ordered references, including safe expired or unavailable states.
+- A timeline distinguishes an exact observation from an aggregate interval. It keeps per-stream sequence and actual timestamps and gaps. A bounded graph preserves the meanings of recorded, shared and candidate relationships. Source limits, unavailable measures and stale reads remain visible.
+- Attach Assistant only to supported authorized sources. Evidence remains available independently of inference. Reopen a matching exact finding or observation conversation; display source and revision/run or observation ID throughout. Preserve general starters, explicit source actions and existing work confirmation.
 
-Use existing production controls and icons. Maintain the established palette, settings for motion and transparency, and active selection while activity arrives. Keep Jobs, Brain, administrative tools, and connection settings reachable. Restore selection, scroll and keyboard focus after a validated return to the same authorized scope.
+## Measured layouts
 
-At 1280×800, target a 280–360 px evidence side panel and allow extra width for readable Assistant text. At 640×480, use a focused view with a named return control and reachable composer. Test Tab and Shift+Tab, visible focus, activation, Escape and focus restoration. Review partial coverage, access denial, failure and retry, stale evidence and completed publication using [native verification](../wiki/code/native-verification.md).
+Use a rail and at most two working panes by default. Measure available result width after chrome, padding and dividers. Keep the result at least 440 logical pixels and prefer 520 or more where it fits. On request, add a 280–360 logical pixel Inspector, collapsing the Findings & Sources navigator first if necessary. At 640×480, use Areas and one focused pane with a named Back control, pinned source and reachable composer. Keep selection and focus through resize, wrap critical text and contain table scrolling.
+
+Use production controls and approved colors. Keyboard focus reaches the same actions as pointer input. Reduced Motion removes pane transitions and Reduced Transparency preserves geometry with opaque surfaces.
+
+## Design and evidence
+
+The R3 handoff refers to wide and compact concepts, a progressive storyboard and earlier shell explorations. They illustrate the design using sample readings. Historical Rune captures show the pre-revamp production views with synthetic state and are retained as historical evidence. Record verification with exact-revision production views and separately identify installed-app, capability and platform evidence. [Historical CI artifact](https://github.com/xxxcess/argos-osint/actions/runs/49205662277/artifacts/16716155643)

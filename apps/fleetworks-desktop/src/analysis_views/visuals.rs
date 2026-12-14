@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
@@ -13,8 +14,11 @@ use rune::Align;
 use rune::Color;
 use rune::Cursor;
 use rune::El;
+use rune::Key;
+use rune::KeyEvent;
 use rune::LineCap;
 use rune::Shape;
+use rune::Tx;
 use rune_kit::Kit;
 use serde_json::Number;
 
@@ -29,10 +33,13 @@ use crate::views::quiet;
 const INSET: f32 = 8.0;
 const MAX_MARKS: usize = 32;
 
-#[derive(Clone, Copy)]
+type MarkSelection = Rc<dyn Fn(&mut State, usize, &str, &mut Tx)>;
+
+#[derive(Clone)]
 enum MarkAction {
     None,
     Product,
+    Source(MarkSelection),
     Studio {
         single: Option<usize>,
         open_inspector: bool,
@@ -43,6 +50,7 @@ struct Marks<'a> {
     finding: usize,
     selected: Option<usize>,
     action: MarkAction,
+    chart_count: Option<usize>,
     kit: &'a Kit,
 }
 
@@ -63,28 +71,66 @@ impl Marks<'_> {
                 .role("group")
                 .label(label);
         }
-        let action = self.action;
-        let source_index = match action {
+        let action = self.action.clone();
+        let source_index = match &action {
             MarkAction::Studio {
                 single: Some(index),
                 ..
-            } => index,
+            } => *index,
             _ => index,
         };
-        let key = format!("analysis-visual-{finding}-{source_index}");
+        let prefix = if matches!(action, MarkAction::Source(_)) {
+            "source"
+        } else {
+            "analysis"
+        };
+        let key = format!("{prefix}-visual-{finding}-{source_index}");
+        let count = self.chart_count;
+        let may_step = count.is_some()
+            && !matches!(
+                action,
+                MarkAction::Studio {
+                    single: Some(_),
+                    ..
+                }
+            );
         rune::row()
             .key(key.clone())
             .role("button")
-            .label(label)
+            .label(label.clone())
+            .help(label)
             .description("View evidence")
             .checked(self.selected == Some(index))
             .focusable(true)
-            .focus_ring(2.0, -1.0, self.kit.c.border_focus)
+            .focus_ring(2.0, 2.0, self.kit.c.border_focus)
             .radius(4.0)
             .cursor(Cursor::Pointer)
             .hover(self.kit.c.hover)
             .press(self.kit.c.pressed)
-            .on_press_tx(move |state: &mut State, tx| match action {
+            .on_key(move |_: &mut State, event: &KeyEvent, tx| {
+                if !may_step
+                    || event.mods.alt
+                    || event.mods.ctrl
+                    || event.mods.cmd
+                    || event.mods.shift
+                {
+                    return false;
+                }
+                let step = match event.key {
+                    Key::Left => index.checked_sub(1),
+                    Key::Right => (index + 1 < count.unwrap_or_default()).then_some(index + 1),
+                    Key::Escape => {
+                        tx.focus(format!("analysis-chart-{finding}"), true);
+                        return true;
+                    }
+                    _ => return false,
+                };
+                if let Some(step) = step {
+                    tx.focus(format!("{prefix}-visual-{finding}-{step}"), true);
+                }
+                true
+            })
+            .on_press_tx(move |state: &mut State, tx| match &action {
                 MarkAction::Product => {
                     state.select_analysis_product_mark(finding, source_index, tx)
                 }
@@ -96,6 +142,7 @@ impl Marks<'_> {
                         tx,
                     );
                 }
+                MarkAction::Source(select) => select(state, source_index, &key, tx),
                 MarkAction::None => {}
             })
     }
@@ -286,6 +333,25 @@ pub(super) fn studio_chart(
     }
 }
 
+/// Render chart marks whose snapshot-scoped indexes are resolved by the owning surface.
+pub(crate) fn chart_with_selection(
+    data: &ChartData,
+    target: usize,
+    width: f32,
+    selected: Option<usize>,
+    select: MarkSelection,
+    kit: &Kit,
+) -> Option<El> {
+    chart_with_action(
+        data,
+        target,
+        width,
+        selected,
+        MarkAction::Source(select),
+        kit,
+    )
+}
+
 fn chart_with_action(
     data: &ChartData,
     finding: usize,
@@ -300,6 +366,7 @@ fn chart_with_action(
     let marks = Marks {
         finding,
         selected,
+        chart_count: Some(data.marks.len()),
         action,
         kit,
     };
@@ -317,6 +384,8 @@ fn chart_with_action(
         .key(format!("analysis-chart-{finding}"))
         .role("group")
         .label(label)
+        .focusable(!matches!(marks.action, MarkAction::None))
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
         .w_full()
         .min_w(0.0)
         .gap(5.0)
@@ -789,29 +858,44 @@ pub(crate) fn relationship_graph(
         } else {
             MarkAction::None
         },
+        None,
         kit,
     )
 }
 
-pub(super) fn studio_graph(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GraphSelection {
+    Node(usize),
+    Edge(usize),
+}
+
+type GraphSelectionHandler = Rc<dyn Fn(&mut State, GraphSelection, &str, &mut Tx)>;
+
+/// Resolve node and edge indexes within the graph supplied by the owning surface.
+pub(crate) fn graph_with_selection(
     nodes: &[GraphNode],
     edges: &[GraphEdge],
-    finding: usize,
+    target: usize,
     width: f32,
-    selected: Option<usize>,
-    open_inspector: bool,
+    selected: Option<GraphSelection>,
+    select: GraphSelectionHandler,
     kit: &Kit,
 ) -> Option<El> {
+    let edge_selected = match selected {
+        Some(GraphSelection::Edge(index)) => Some(index),
+        _ => None,
+    };
+    let edge_select = Rc::clone(&select);
     graph_with_action(
         nodes,
         edges,
-        finding,
+        target,
         width,
-        selected,
-        MarkAction::Studio {
-            single: None,
-            open_inspector,
-        },
+        edge_selected,
+        MarkAction::Source(Rc::new(move |state, index, key, tx| {
+            edge_select(state, GraphSelection::Edge(index), key, tx);
+        })),
+        Some((select, selected)),
         kit,
     )
 }
@@ -823,6 +907,7 @@ fn graph_with_action(
     width: f32,
     selected: Option<usize>,
     action: MarkAction,
+    node_selection: Option<(GraphSelectionHandler, Option<GraphSelection>)>,
     kit: &Kit,
 ) -> Option<El> {
     if !(260.0..=1024.0).contains(&width)
@@ -854,6 +939,7 @@ fn graph_with_action(
         finding,
         selected,
         action,
+        chart_count: None,
         kit,
     };
     let plot_width = width - INSET * 2.0;
@@ -901,21 +987,33 @@ fn graph_with_action(
             .absolute(0.0, 0.0)
             .a11y_hidden(),
     );
-    for (node, &[x, y]) in nodes.iter().zip(&layout.centers) {
-        frame = frame.child(
-            rune::row()
-                .size(layout.node_width, GraphLayout::NODE_HEIGHT)
-                .absolute(
-                    x - layout.node_width * 0.5,
-                    y - GraphLayout::NODE_HEIGHT * 0.5,
-                )
-                .center()
-                .px(5.0)
-                .radius(5.0)
-                .fill(kit.c.layer_02)
-                .border(1.0, kit.c.border_base)
-                .child(rune::text(&node.label).font(kit.ty.small).truncate()),
-        );
+    for (index, (node, &[x, y])) in nodes.iter().zip(&layout.centers).enumerate() {
+        let mut target = rune::row()
+            .size(layout.node_width, GraphLayout::NODE_HEIGHT)
+            .absolute(
+                x - layout.node_width * 0.5,
+                y - GraphLayout::NODE_HEIGHT * 0.5,
+            )
+            .center()
+            .px(5.0)
+            .radius(5.0)
+            .fill(kit.c.layer_02)
+            .border(1.0, kit.c.border_base)
+            .child(rune::text(&node.label).font(kit.ty.small).truncate());
+        if let Some((select, selected)) = &node_selection {
+            let node = GraphSelection::Node(index);
+            let key = format!("source-graph-{finding}-node-{index}");
+            let select = Rc::clone(select);
+            target = target
+                .role("button")
+                .key(key.clone())
+                .help(format!("Inspect {}", nodes[index].label))
+                .focusable(true)
+                .checked(*selected == Some(node))
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .on_press_tx(move |state: &mut State, tx| select(state, node, &key, tx));
+        }
+        frame = frame.child(target);
     }
     let mut legend = rune::row().gap(10.0).flex_wrap();
     for kind in [

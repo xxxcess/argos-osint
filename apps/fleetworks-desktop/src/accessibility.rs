@@ -1,6 +1,7 @@
 //! Native display preferences, sampled only on the UI thread. Fixture callers
 //! supply explicit values and never read or modify the machine's preferences.
 
+use fleetworks_workstation::native::AppearancePreferences;
 use std::cell::Cell;
 use std::time::Duration;
 use std::time::Instant;
@@ -55,6 +56,7 @@ impl ViewPreferences {
 pub struct Accessibility {
     pub fixture_override: Option<FixtureAccessibility>,
     transparency: Cell<Option<(Instant, bool)>>,
+    pub(crate) appearance: AppearancePreferences,
 }
 
 impl Accessibility {
@@ -63,6 +65,18 @@ impl Accessibility {
     }
 
     pub(crate) fn for_view(&self, fixture: bool, rune_reduced_motion: bool) -> ViewPreferences {
+        let mut effective = self.system_preferences(fixture, rune_reduced_motion);
+        effective.reduced_motion |= self.appearance.reduced_motion;
+        effective.reduced_transparency |= self.appearance.reduced_transparency;
+        effective.matte_fallback |= self.appearance.opaque_material;
+        effective
+    }
+
+    pub(crate) fn system_preferences(
+        &self,
+        fixture: bool,
+        rune_reduced_motion: bool,
+    ) -> ViewPreferences {
         #[cfg(target_os = "macos")]
         {
             self.resolve(fixture, rune_reduced_motion, Instant::now(), || {

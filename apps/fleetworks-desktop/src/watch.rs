@@ -1,6 +1,7 @@
 //! Registered Embedded Vigil client. Monitoring is owned by the companion.
 //! Navigation and poll reads never start collectors or authorize internet requests.
 
+mod current;
 mod fixtures;
 mod panels;
 mod presentation;
@@ -17,6 +18,7 @@ use fleetworks_contracts::watch::Access;
 use fleetworks_contracts::watch::Command;
 use fleetworks_contracts::watch::Observation;
 use fleetworks_contracts::watch::Snapshot;
+use rune::TextEdit;
 use rune::Tx;
 
 use crate::app::Page;
@@ -25,9 +27,16 @@ use crate::connection::RequestTask;
 use crate::data_catalog::VIGIL_COLLECTION;
 
 pub(crate) use presentation::collection;
-pub(crate) use presentation::launcher;
 pub(crate) use presentation::tools_entry;
 pub(crate) use presentation::view;
+
+pub(crate) const ASK_VIGIL: &str = "watch-ask-assistant";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum InspectorTarget {
+    Observation(u64),
+    Interval { start_ms: u64, interface: String },
+}
 
 const SCROLL: &str = "watch-scroll";
 const REFRESH_SECONDS: f64 = 5.0;
@@ -93,6 +102,18 @@ struct LaunchPoint {
 pub(crate) struct WatchState {
     screen: Option<Screen>,
     selected: Option<u64>,
+    workspace: bool,
+    search: TextEdit,
+    warnings_only: bool,
+    inspector: Option<InspectorTarget>,
+    graph_origin: Option<u64>,
+    graph_field: Option<&'static str>,
+    inspector_assistant: bool,
+    inspector_opener: Option<String>,
+    exact_observation: Option<Observation>,
+    exact_request: Option<RequestTask>,
+    exact_revision: u64,
+    exact_unavailable: bool,
     offset: usize,
     scroll: Rc<Cell<f32>>,
     return_path: Vec<ReturnPoint>,
@@ -123,7 +144,18 @@ impl WatchState {
 
     pub(crate) fn leave(&mut self) {
         self.screen = None;
+        self.workspace = false;
         self.selected = None;
+        self.search = TextEdit::new("");
+        self.warnings_only = false;
+        self.inspector = None;
+        self.graph_origin = None;
+        self.graph_field = None;
+        self.inspector_assistant = false;
+        self.exact_observation = None;
+        self.exact_request = None;
+        self.exact_revision = self.exact_revision.wrapping_add(1);
+        self.exact_unavailable = false;
         self.offset = 0;
         self.scroll.set(0.0);
         self.return_path.clear();
@@ -172,10 +204,9 @@ impl WatchState {
 
     fn record(&self, id: u64) -> Option<&Observation> {
         self.snapshot
-            .as_ref()?
-            .observations
-            .iter()
-            .find(|item| item.id == id)
+            .as_ref()
+            .and_then(|snapshot| snapshot.observations.iter().find(|item| item.id == id))
+            .or_else(|| self.exact_observation.as_ref().filter(|item| item.id == id))
     }
 
     fn valid_confirmation(&self, intent: &Confirmation) -> bool {
@@ -247,7 +278,7 @@ impl State {
         self.watch.retained(self.registration.context.as_ref())
     }
 
-    fn watch_snapshot(&self) -> Option<&Snapshot> {
+    pub(crate) fn watch_snapshot(&self) -> Option<&Snapshot> {
         if self.watch_supported() && self.watch_scope_matches() {
             self.watch.snapshot.as_ref()
         } else {
@@ -263,6 +294,227 @@ impl State {
             .filter(|record| record.warning.is_some() && !record.reviewed)
     }
 
+    pub(crate) fn retained_watch_observation(&self, id: u64) -> Option<&Observation> {
+        (self.watch_supported() && self.watch_scope_matches())
+            .then(|| self.watch.record(id))
+            .flatten()
+    }
+
+    pub(crate) fn reviewed_watch_warnings(&self) -> impl Iterator<Item = &Observation> {
+        self.watch_snapshot()
+            .map_or(&[][..], |snapshot| snapshot.observations.as_slice())
+            .iter()
+            .rev()
+            .filter(|record| record.warning.is_some() && record.reviewed)
+    }
+
+    pub(crate) fn can_review_triage_watch(&self, id: u64) -> bool {
+        self.watch_can_write()
+            && !self.watch.writing()
+            && !self.has_active_confirmation()
+            && self
+                .unreviewed_watch_warnings()
+                .any(|warning| warning.id == id)
+    }
+
+    pub(crate) fn review_triage_watch(&mut self, id: u64) -> bool {
+        if !self.can_review_triage_watch(id) {
+            return false;
+        }
+        self.watch_command(Command::Review { id, reviewed: true });
+        self.fixture || self.watch.writing()
+    }
+
+    pub(crate) fn open_vigil_destination(&mut self, tx: &mut Tx) {
+        if !self.watch_supported() || !self.watch_scope_matches() {
+            return;
+        }
+        if !self.watch.workspace || self.watch.screen.is_none() {
+            self.watch.leave();
+            self.watch.workspace = true;
+            self.watch.screen = Some(Screen::Warnings);
+        }
+        self.watch_command(Command::Status);
+        tx.focus("watch-current-view", tx.focus_visible());
+    }
+
+    pub(crate) fn open_retained_watch_observation(
+        &mut self,
+        id: u64,
+        opener: &str,
+        tx: &mut Tx,
+    ) -> bool {
+        if id == 0 || !self.watch_supported() || !self.watch_scope_matches() {
+            return false;
+        }
+        let origin = self.workspace_route();
+        if self.page != Page::Watch {
+            self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+            self.set_workspace_return(origin, opener.to_owned());
+        }
+        self.watch.workspace = true;
+        self.watch.screen = Some(Screen::Warnings);
+        self.select_vigil_observation(id, "toolbar-inspector", tx);
+        true
+    }
+
+    pub(crate) fn vigil_inspector_available(&self) -> bool {
+        self.watch.visible()
+            && self.watch_supported()
+            && self.watch_scope_matches()
+            && !self.watch.confirming()
+            && (self.watch.inspector.is_some()
+                || self.watch.selected.is_some()
+                || self
+                    .watch_snapshot()
+                    .is_some_and(|snapshot| !snapshot.observations.is_empty()))
+    }
+
+    pub(crate) fn vigil_inspector_open(&self) -> bool {
+        self.vigil_inspector_available() && self.watch.inspector.is_some()
+    }
+
+    pub(crate) fn vigil_inspector_assistant_active(&self) -> bool {
+        self.vigil_inspector_open()
+            && matches!(self.watch.inspector, Some(InspectorTarget::Observation(id)) if self.vigil_assistant_matches(id))
+    }
+
+    pub(crate) fn toggle_vigil_inspector(&mut self, tx: &mut Tx) {
+        if !self.vigil_inspector_available() {
+            return;
+        }
+        if self.vigil_inspector_open() {
+            self.close_vigil_inspector(tx);
+        } else if let Some(id) = self.watch.selected.or_else(|| {
+            self.watch_snapshot()?
+                .observations
+                .last()
+                .map(|observation| observation.id)
+        }) {
+            self.select_vigil_observation(id, "toolbar-inspector", tx);
+        }
+    }
+
+    fn close_vigil_inspector(&mut self, tx: &mut Tx) {
+        self.watch.inspector = None;
+        self.watch.inspector_assistant = false;
+        self.close_vigil_assistant(tx);
+        if let Some(key) = self.watch.inspector_opener.take() {
+            tx.focus(key, tx.focus_visible());
+        }
+    }
+
+    fn show_vigil_evidence(&mut self, _: &mut Tx) {
+        self.watch.inspector_assistant = false;
+    }
+
+    fn select_vigil_observation(&mut self, id: u64, key: &str, tx: &mut Tx) {
+        if !self.watch_supported() || !self.watch_scope_matches() || self.watch.confirming() {
+            return;
+        }
+        if self.watch.selected != Some(id) {
+            self.close_vigil_assistant(tx);
+            self.watch.exact_observation = None;
+            self.watch.exact_request = None;
+            self.watch.exact_revision = self.watch.exact_revision.wrapping_add(1);
+            self.watch.exact_unavailable = false;
+        }
+        self.watch.selected = Some(id);
+        self.watch.graph_field = None;
+        self.watch.inspector = Some(InspectorTarget::Observation(id));
+        self.watch.inspector_assistant = false;
+        self.watch.inspector_opener = Some(key.to_owned());
+        if self.watch.record(id).is_none() {
+            self.read_exact_vigil_observation(id);
+        }
+        tx.focus(crate::evidence_inspector::RETURN_KEY, tx.focus_visible());
+    }
+
+    fn select_vigil_interval(&mut self, start_ms: u64, interface: &str, key: &str, tx: &mut Tx) {
+        if !self.watch_snapshot().is_some_and(|snapshot| {
+            snapshot
+                .hours
+                .iter()
+                .any(|hour| hour.start_ms == start_ms && hour.subject == interface)
+        }) {
+            return;
+        }
+        self.close_vigil_assistant(tx);
+        self.watch.selected = None;
+        self.watch.inspector_assistant = false;
+        self.watch.inspector = Some(InspectorTarget::Interval {
+            start_ms,
+            interface: interface.to_owned(),
+        });
+        self.watch.inspector_opener = Some(key.to_owned());
+        tx.focus(crate::evidence_inspector::RETURN_KEY, tx.focus_visible());
+    }
+
+    fn read_exact_vigil_observation(&mut self, id: u64) {
+        if self.watch.exact_request.is_some() {
+            return;
+        }
+        let capable = self.connection.capabilities.as_ref().is_some_and(|caps| {
+            caps.features
+                .iter()
+                .any(|feature| feature == fleetworks_contracts::watch::WATCH_OBSERVATION_FEATURE)
+        });
+        let Some(context) = self.registration.context.clone().filter(|_| capable) else {
+            self.watch.exact_unavailable = true;
+            return;
+        };
+        let (Some(client), Some(services)) = (self.client.as_ref(), self.services.as_ref()) else {
+            self.watch.exact_unavailable = true;
+            return;
+        };
+        let Ok(client) = client.with_registered_context(&context) else {
+            self.watch.exact_unavailable = true;
+            return;
+        };
+        let Some(ui) = services.ui.get().cloned() else {
+            return;
+        };
+        self.watch.exact_unavailable = false;
+        self.watch.exact_revision = self.watch.exact_revision.wrapping_add(1);
+        let revision = self.watch.exact_revision;
+        let origin = self.origin_revision();
+        let epoch = self.connection.epoch;
+        let task = services.runtime.spawn(async move {
+            let result = client.watch_observation(id).await;
+            ui.update(move |state, tx| {
+                let watch = &state.watch;
+                if state.origin_revision() != origin
+                    || state.connection.epoch != epoch
+                    || watch.exact_revision != revision
+                    || watch.selected != Some(id)
+                    || state.registration.context.as_ref() != Some(&context)
+                    || !state.watch_supported()
+                {
+                    return;
+                }
+                state.watch.exact_request = None;
+                state.watch.exact_unavailable = result.is_err();
+                state.watch.exact_observation = result.ok();
+                if state.watch.exact_unavailable {
+                    state.close_vigil_assistant(tx);
+                    state.watch.inspector_assistant = false;
+                }
+            });
+        });
+        self.watch.exact_request = Some(RequestTask(task.abort_handle()));
+    }
+
+    pub(crate) fn activate_vigil_assistant(&mut self, id: u64, tx: &mut Tx) {
+        if self.watch.inspector != Some(InspectorTarget::Observation(id))
+            || self.retained_watch_observation(id).is_none()
+        {
+            return;
+        }
+        if self.vigil_assistant_matches(id) || self.ask_vigil_assistant(id, tx) {
+            self.watch.inspector_assistant = true;
+        }
+    }
+
     pub(crate) fn investigate_watch_warning(&mut self, id: u64, opener: &str, tx: &mut Tx) -> bool {
         if !self.watch_snapshot().is_some_and(|snapshot| {
             snapshot
@@ -272,20 +524,38 @@ impl State {
         }) {
             return false;
         }
+        if self.watch.workspace
+            || matches!(
+                self.workspace_route(),
+                crate::workspace_navigation::WorkspaceRoute::Today
+                    | crate::workspace_navigation::WorkspaceRoute::Inbox
+            ) && self.workspace_destination.is_some()
+        {
+            return self.open_retained_watch_observation(id, opener, tx);
+        }
         self.open_watch(Screen::Investigation, Some(id), opener, tx);
         self.watch.screen == Some(Screen::Investigation) && self.watch.selected == Some(id)
     }
 
     fn show_watch(&mut self, screen: Screen, selected: Option<u64>, tx: &mut Tx) -> bool {
-        if self.page != screen.page() {
+        let page = if self.watch.workspace {
+            Page::Watch
+        } else {
+            screen.page()
+        };
+        if self.page != page {
             let watch = std::mem::take(&mut self.watch);
-            self.navigate_destination(screen.page(), tx);
+            self.navigate_destination(page, tx);
             if !self.watch_supported() || !watch.retained(self.registration.context.as_ref()) {
                 return false;
             }
             self.watch = watch;
         }
+        if self.watch.inspector.is_some() && self.watch.selected != selected {
+            self.close_vigil_inspector(tx);
+        }
         self.watch.screen = Some(screen);
+        self.watch.graph_origin = (screen == Screen::Graph).then_some(selected).flatten();
         self.watch.selected = selected;
         self.watch.result = None;
         self.watch.confirm = None;
@@ -341,6 +611,14 @@ impl State {
             tx.focus(intent.opener(), tx.focus_visible());
             return;
         }
+        if self.watch.inspector.is_some() {
+            self.close_vigil_inspector(tx);
+            return;
+        }
+        if self.watch.workspace && self.workspace_return.is_some() {
+            self.return_to_workspace_route(tx);
+            return;
+        }
         if let Some(index) = self.watch.finding_return() {
             self.watch.return_path.truncate(index + 1);
         }
@@ -360,7 +638,7 @@ impl State {
             let (page, opener) = match self.page {
                 Page::Brain => (Page::Brain, VIGIL_COLLECTION),
                 Page::Tools => (Page::Tools, "watch-device-tools"),
-                _ => (Page::Workstation, "watch-open"),
+                _ => (Page::Workstation, self.shell_focus_anchor()),
             };
             LaunchPoint {
                 page,
@@ -382,7 +660,7 @@ impl State {
                         .unreviewed_watch_warnings()
                         .any(|warning| warning.id == id)
                 }) {
-                "watch-open"
+                self.shell_focus_anchor()
             } else {
                 &launch.opener
             };
@@ -393,11 +671,9 @@ impl State {
 
     pub(crate) fn poll_watch(&mut self, now: f64, tx: &mut Tx) -> bool {
         if !self.watch_supported() || !self.watch_scope_matches() {
-            if self.watch.visible() || self.watch.scope.is_some() || self.page == Page::Watch {
+            if self.watch.visible() || self.watch.scope.is_some() {
+                self.close_vigil_assistant(tx);
                 self.watch = Default::default();
-                if self.page == Page::Watch {
-                    self.page = Page::Workstation;
-                }
                 return true;
             }
             return false;
@@ -452,7 +728,9 @@ impl State {
 
     fn watch_command(&mut self, command: Command) {
         let write = !matches!(command, Command::Status);
-        if (write && !self.watch.visible())
+        let source_review = matches!(command, Command::Review { id, reviewed: true }
+            if self.unreviewed_watch_warnings().any(|record| record.id == id));
+        if (write && !self.watch.visible() && !source_review)
             || (!write && !self.watch_read_visible())
             || !self.watch_permitted(&command)
             || !self.watch_scope_matches()
@@ -504,7 +782,7 @@ impl State {
                 .watch(&command)
                 .await
                 .map_err(|error| error.to_string());
-            ui.update(move |state, _| {
+            ui.update(move |state, tx| {
                 if state.connection.epoch == epoch
                     && state.origin_revision() == origin
                     && state.watch.revision == revision
@@ -513,6 +791,16 @@ impl State {
                     && state.watch_scope_matches()
                 {
                     state.watch.receive(result, state.clock);
+                    if let Some(InspectorTarget::Observation(id)) = state.watch.inspector {
+                        if state.watch_snapshot().is_some_and(|snapshot| {
+                            !snapshot.observations.iter().any(|record| record.id == id)
+                        }) {
+                            state.read_exact_vigil_observation(id);
+                        }
+                    }
+                    if state.watch.confirming() {
+                        state.close_vigil_assistant(tx);
+                    }
                 }
             });
         });

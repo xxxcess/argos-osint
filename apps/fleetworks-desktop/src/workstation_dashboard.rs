@@ -6,6 +6,8 @@ use crate::app::{Load, State};
 use crate::connection::RequestTask;
 use crate::theme::StatusTone;
 
+const HOST_METRICS_MAX_AGE_SECS: f64 = 15.0;
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct HostMetrics {
     pub cpu_percent: Option<f64>,
@@ -75,7 +77,7 @@ impl State {
         };
         values.map(|sample| HostResourceReading {
             value: sample.filter(|value| (0.0..=100.0).contains(value)),
-            stale: self.host_metrics_error.is_some(),
+            stale: self.host_metrics_stale(),
         })
     }
 
@@ -97,16 +99,30 @@ impl State {
         }
     }
 
-    /// Observation age and refresh error for retained host telemetry.
+    fn host_metrics_stale(&self) -> bool {
+        self.host_metrics_error.is_some()
+            || self
+                .host_metrics_observed_at
+                .is_some_and(|at| self.clock - at > HOST_METRICS_MAX_AGE_SECS)
+    }
+
+    /// Observation age and optional refresh error for retained host telemetry.
     pub fn host_metrics_stale_notice(&self) -> Option<String> {
-        let error = self.host_metrics_error.as_ref()?;
-        let age = self
-            .host_metrics_observed_at
-            .map(|at| format_metrics_age((self.clock - at).max(0.0)));
-        Some(match age {
-            Some(age) => format!("Stale: last read {age} ago. Latest refresh failed: {error}"),
-            None => format!("Stale: latest refresh failed: {error}"),
-        })
+        if !self.host_metrics_stale() {
+            return None;
+        }
+        let observation = self.host_metrics_observed_at.map(|at| {
+            format!(
+                "Stale: last read {} ago.",
+                format_metrics_age((self.clock - at).max(0.0))
+            )
+        });
+        match (observation, &self.host_metrics_error) {
+            (Some(age), Some(error)) => Some(format!("{age} Latest refresh failed: {error}")),
+            (Some(age), None) => Some(age),
+            (None, Some(error)) => Some(format!("Stale: latest refresh failed: {error}")),
+            (None, None) => None,
+        }
     }
 
     pub fn refresh_host_metrics(&mut self) {

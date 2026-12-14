@@ -275,14 +275,14 @@ impl VisibleRun {
     }
 }
 
+const READ_RUN: &str = "SELECT payload, $job.state AS state FROM ONLY $row
+     WHERE owner=$owner AND record::exists($job) AND !record::exists($retired)";
+
 /// Project current Jobs lifecycle state onto this registered owner's receipt.
 pub async fn read_run(repo: &Repository, owner: &str, job_id: &str) -> Result<Option<AnalysisRun>> {
     let mut output = repo
         .db()
-        .query(
-            "SELECT payload, $job.state AS state FROM ONLY $row
-             WHERE owner=$owner AND record::exists($job) AND !record::exists($retired)",
-        )
+        .query(READ_RUN)
         .bind(("row", rid("analysis_run", job_id)))
         .bind(("job", rid("job", job_id)))
         .bind(("retired", rid("job_retirement", job_id)))
@@ -291,6 +291,26 @@ pub async fn read_run(repo: &Repository, owner: &str, job_id: &str) -> Result<Op
         .check()?;
     let row: Option<VisibleRun> = output.take(0)?;
     row.map(VisibleRun::decode).transpose()
+}
+
+pub(in crate::storage) async fn read_run_in(
+    tx: &Tx,
+    owner: &str,
+    job_id: &str,
+) -> Result<Option<AnalysisRun>, TxError> {
+    let mut output = query(
+        tx,
+        tx.query(READ_RUN)
+            .bind(("row", rid("analysis_run", job_id)))
+            .bind(("job", rid("job", job_id)))
+            .bind(("retired", rid("job_retirement", job_id)))
+            .bind(("owner", owner.to_owned())),
+    )
+    .await?;
+    let row: Option<VisibleRun> = take(&mut output, 0)?;
+    row.map(VisibleRun::decode)
+        .transpose()
+        .map_err(|_| TxError::Abort("invalid stored analysis run".to_owned()))
 }
 
 #[derive(SurrealValue)]

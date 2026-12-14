@@ -64,6 +64,7 @@ CUTOVER_CONTRACTS = (
     "storage_actor_seed_execution",
     "storage_classifier_activation",
     "storage_operational_logs",
+    "storage_studio",
 )
 # Disk profile from the storage audit appendix (section 4).
 PROFILE = {

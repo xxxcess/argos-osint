@@ -757,7 +757,7 @@ impl State {
         }
         let expected_key = key.clone();
         let request_id = saved.request_id.clone();
-        let request = self.analysis_launch(
+        let request = self.registered_analysis_launch(
             move |client| async move { Ok(client.analysis(request).await) },
             move |state, result| {
                 state.receive_product_build(

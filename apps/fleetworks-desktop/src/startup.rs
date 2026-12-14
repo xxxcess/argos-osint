@@ -1003,7 +1003,9 @@ impl State {
             return_focus,
             ..Startup::default()
         };
-        self.settings_open = false;
+        if !self.settings_window.installed() {
+            self.settings_open = false;
+        }
         self.setup_gateway = false;
         self.workstation_menu = None;
         tx.instant();
@@ -1049,10 +1051,15 @@ impl State {
     }
 
     fn focus_workstation_return(&mut self, key: &'static str, tx: &mut Tx) {
-        let key = if key == views::WORKSTATION_CONNECTION_TOGGLE
-            && !self.connection_profiles.embedded_target_selected
-        {
-            views::WORKSTATION_FOLDER_TOGGLE
+        let key = if matches!(
+            key,
+            views::WORKSTATION_CONNECTION_TOGGLE | views::WORKSTATION_FOLDER_TOGGLE
+        ) {
+            if self.workspace_uses_areas && !self.workspace_areas_open {
+                "workspace-areas"
+            } else {
+                views::WORKSTATION_FOLDER_TOGGLE
+            }
         } else {
             key
         };
@@ -1094,13 +1101,16 @@ impl State {
     fn can_open_workstation_backend_dialog(&self) -> bool {
         !self.startup.active()
             && !self.has_active_confirmation()
-            && !self.settings_open
+            && !self.settings_modal_open()
             && !self.commands.open
             && !self.local_backend.stopping
             && self.connection.status != ConnectionStatus::Connecting
     }
 
     pub(crate) fn open_distributed_dialog(&mut self, tx: &mut Tx) {
+        if self.open_pairing_settings() {
+            return;
+        }
         if !self.can_open_workstation_backend_dialog() {
             return;
         }
@@ -1556,7 +1566,7 @@ impl State {
             return;
         }
         self.setup_gateway = false;
-        if self.settings_open {
+        if self.settings_open && !self.settings_window.installed() {
             self.settings_open = false;
             tx.focus("open-workstation-settings", tx.by_keys());
         }
@@ -1814,12 +1824,17 @@ mod tests {
         runtime.on_key = crate::app::spec().on_key;
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
+        runtime.frame(0.02);
         let opener = views::WORKSTATION_FOLDER_TOGGLE;
         for (time, exit_key) in [
             (0.1, Some(Key::Escape)),
             (1.1, Some(Key::Enter)),
             (2.1, None),
         ] {
+            if runtime.find(opener).is_none() {
+                click(&mut runtime, "workspace-areas");
+                runtime.frame(time - 0.04);
+            }
             click(&mut runtime, opener);
             runtime.frame(time);
             click(&mut runtime, "workstation-folder-choose");
@@ -1856,9 +1871,12 @@ mod tests {
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.connection.epoch, epoch);
             assert!(runtime.state.registration.context.is_some());
-            assert!(runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some(opener) && element.focused && !element.exiting
-            }));
+            let restored = if runtime.find(opener).is_some() {
+                opener
+            } else {
+                "workspace-areas"
+            };
+            assert_focused(&runtime, restored);
         }
         assert!(!runtime.state.intents.contains(&Intent::Connect));
         assert!(!runtime.state.intents.contains(&Intent::StopLocalBackend));
@@ -1873,10 +1891,7 @@ mod tests {
             (BackendKind::Local, DEFAULT_LOCAL_ORIGIN),
             (BackendKind::Remote, "https://existing.example.test/"),
         ] {
-            let opener = match kind {
-                BackendKind::Local => views::WORKSTATION_FOLDER_TOGGLE,
-                _ => views::WORKSTATION_CONNECTION_TOGGLE,
-            };
+            let opener = views::WORKSTATION_FOLDER_TOGGLE;
             let mut state = crate::tests::registered_fixture();
             state.backend_kind = kind;
             state.connection.origin = TextEdit::new(active_origin);
@@ -1928,8 +1943,7 @@ mod tests {
             runtime.frame(0.5);
             assert!(!runtime.state.startup.active());
             assert!(runtime.find("distributed-connection-dialog").is_none());
-            assert!(runtime.find("workstation-folder-options").is_none());
-            assert!(runtime.find("workstation-connection-options").is_none());
+            assert!(runtime.find("workstation-status-actions").is_none());
             assert_focused(&runtime, opener);
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.connection.epoch, epoch);
@@ -1981,9 +1995,11 @@ mod tests {
     }
 
     #[test]
-    fn folder_selection_reveals_connect_while_embedded_is_offline() {
+    fn startup_and_reentry_keep_start_embedded_explicit_while_offline() {
         const CHOOSE_FOLDER: &str = "workstation-folder-choose";
-        const FOLDER_CHEVRON: &str = "workstation-folder-chevron";
+        const AREAS: &str = "workspace-areas";
+        const SWITCHER: &str = views::WORKSTATION_FOLDER_TOGGLE;
+        const ACTIONS: &str = "workstation-status-actions";
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.frame(0.0);
         assert!(runtime.find(DISTRIBUTED).is_some());
@@ -1993,26 +2009,19 @@ mod tests {
         assert!(runtime.find("screen-workstation").is_some());
         assert!(runtime.state.local_backend.state_dir.is_none());
         assert!(!runtime.state.intents.contains(&Intent::Connect));
-        assert_focused(&runtime, views::WORKSTATION_FOLDER_TOGGLE);
-        assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
         assert!(runtime.find("inbox-toggle").is_none());
-
-        click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        assert!(runtime.find(ACTIONS).is_none());
+        if runtime.find(SWITCHER).is_none() {
+            click(&mut runtime, AREAS);
+            runtime.frame(0.12);
+        }
+        click(&mut runtime, SWITCHER);
         runtime.frame(0.15);
         assert_focused(&runtime, CHOOSE_FOLDER);
-        assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
-        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_none());
-        let workstation = runtime
-            .presented(views::WORKSTATION_FOLDER_TOGGLE)
-            .expect("Workstation avatar")
-            .0;
-        let choose = runtime.presented(CHOOSE_FOLDER).expect("Choose folder").0;
-        let chevron = runtime.presented(FOLDER_CHEVRON).expect("upward chevron").0;
-        let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
-        assert_eq!(center_x(choose), center_x(workstation));
-        assert_eq!(center_x(chevron), center_x(workstation));
-        assert!(choose[1] + choose[3] <= chevron[1]);
-        assert!(chevron[1] + chevron[3] <= workstation[1]);
+        assert!(runtime.find(ACTIONS).is_some());
+        assert!(runtime.find(views::CONNECT_EMBEDDED).is_some());
+        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_some());
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
 
         click(&mut runtime, CHOOSE_FOLDER);
         runtime.frame(0.2);
@@ -2028,12 +2037,14 @@ mod tests {
         assert!(runtime.find("screen-workstation").is_some());
         assert!(runtime.find("inbox-toggle").is_none());
         let epoch = runtime.state.connection.epoch;
-        assert!(runtime.find("workstation-folder-options").is_none());
-        assert!(runtime.find("workstation-connection-options").is_none());
-        click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
+        assert!(runtime.find(ACTIONS).is_none());
+        if runtime.find(SWITCHER).is_none() {
+            click(&mut runtime, AREAS);
+            runtime.frame(0.4);
+        }
+        click(&mut runtime, SWITCHER);
         runtime.frame(0.45);
-        assert_focused(&runtime, views::CONNECT_EMBEDDED);
-        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_none());
+        assert!(runtime.find(views::CONNECT_EMBEDDED).is_some());
         click(&mut runtime, views::CONNECT_EMBEDDED);
         runtime.frame(0.5);
         assert!(runtime.state.startup.active());
@@ -2044,9 +2055,13 @@ mod tests {
         runtime.frame(0.55);
         assert!(!runtime.state.startup.active());
         assert!(runtime.find("screen-workstation").is_some());
-        assert!(runtime.find("workstation-folder-options").is_none());
-        assert!(runtime.find("workstation-connection-options").is_none());
-        assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
+        assert!(runtime.find(ACTIONS).is_none());
+        let restored = if runtime.find(SWITCHER).is_some() {
+            SWITCHER
+        } else {
+            AREAS
+        };
+        assert_focused(&runtime, restored);
     }
 
     #[test]
@@ -2069,9 +2084,11 @@ mod tests {
             );
             runtime.set_system_reduced_motion(true);
             runtime.frame(0.0);
+            runtime.frame(0.02);
+            click(&mut runtime, "workspace-areas");
+            runtime.frame(0.04);
             click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
-            runtime.frame(0.05);
-            assert!(runtime.find("workstation-connection-options").is_none());
+            runtime.frame(0.06);
             click(&mut runtime, views::CONNECT_DISTRIBUTED);
             runtime.frame(0.2);
             assert!(runtime.state.connected());

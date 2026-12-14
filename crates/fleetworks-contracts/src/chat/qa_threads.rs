@@ -24,6 +24,13 @@ pub const QA_MAX_THREADS: usize = 16;
 /// Private Embedded Assistant can resolve the exact finding in a published analysis job.
 pub const QA_ANALYSIS_FINDINGS_FEATURE: &str = "inbox-qa-analysis-findings-v1";
 
+/// Private Embedded Assistant can resolve an exact retained Vigil observation.
+pub const QA_VIGIL_OBSERVATIONS_FEATURE: &str = "inbox-qa-vigil-observations-v1";
+/// Opt in to thread entries using source kinds introduced by the Vigil capability.
+pub const QA_VIGIL_THREADS_PATH: &str = "/api/v2/workstation/chat/threads/vigil-v1";
+/// Resume a current turn that may be anchored to an exact Vigil observation.
+pub const QA_VIGIL_LATEST_PATH: &str = "/api/v2/workstation/chat/latest/vigil-v1";
+
 // This identity is outside the original launch-ID length and cannot alias an
 // existing job thread. The backend still verifies the identified finding.
 const ANALYSIS_FINDING_PREFIX: &str = "finding-";
@@ -72,12 +79,28 @@ impl QaThreadScope {
 
     /// Check the scope shape before the backend independently resolves its source.
     pub fn validate(&self) -> Result<(), ChatInputError> {
-        if let Self::SourceInstance { instance_id, .. } = self {
+        if let Self::SourceInstance {
+            source,
+            instance_id,
+        } = self
+        {
+            if source.kind == ChatSourceKind::VigilObservation {
+                return Err(ChatInputError::InvalidThreadScope);
+            }
             if self.analysis_finding_id().is_none() && !super::request_id(instance_id) {
                 return Err(ChatInputError::InvalidRequestId);
             }
         }
         self.source().map_or(Ok(()), validate_source)
+    }
+
+    /// Resolve a canonical, positive arrival ID. The registration supplies the owner.
+    #[must_use]
+    pub fn vigil_observation_id(&self) -> Option<u64> {
+        match self {
+            Self::Source { source } => vigil_observation_id(source),
+            _ => None,
+        }
     }
 
     /// Resolve the selected finding within this instance's authorized publication job.
@@ -99,8 +122,18 @@ impl QaThreadScope {
     }
 }
 
+fn vigil_observation_id(source: &ChatSourceReference) -> Option<u64> {
+    if source.kind != ChatSourceKind::VigilObservation {
+        return None;
+    }
+    let id = source.id.parse::<i64>().ok()?;
+    (id > 0 && source.id == id.to_string()).then_some(id as u64)
+}
+
 fn validate_source(source: &ChatSourceReference) -> Result<(), ChatInputError> {
-    if !matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness) {
+    if !matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
+        && vigil_observation_id(source).is_none()
+    {
         return Err(ChatInputError::InvalidThreadScope);
     }
     source.validate()
@@ -123,7 +156,7 @@ impl fmt::Debug for QaOpenThreadRequest {
 }
 
 impl QaOpenThreadRequest {
-    /// Construct a request for one job or readiness check.
+    /// Construct a request for one supported source.
     pub fn new(source: ChatSourceReference) -> Result<Self, ChatInputError> {
         let request = Self {
             source,
@@ -172,6 +205,27 @@ impl QaOpenThreadRequest {
 #[cfg(test)]
 mod finding_scope_tests {
     use super::*;
+
+    #[test]
+    fn vigil_scope_is_canonical_and_deterministic() {
+        let request = |id: &str| {
+            QaOpenThreadRequest::new(
+                ChatSourceReference::new(ChatSourceKind::VigilObservation, id.into()).unwrap(),
+            )
+        };
+        let first = request("64").unwrap();
+        let scoped = first.scope();
+        let decoded: QaThreadScope =
+            serde_json::from_str(&serde_json::to_string(&scoped).unwrap()).unwrap();
+        assert_eq!(scoped, decoded);
+        assert_eq!(decoded.vigil_observation_id(), Some(64));
+        assert_eq!(request("64").unwrap().scope(), scoped);
+        assert_ne!(request("65").unwrap().scope(), scoped);
+        assert!(first.with_launch_id("fixture-launch-123".into()).is_err());
+        assert!(request("064").is_err());
+        assert!(request("0").is_err());
+        assert!(request("9223372036854775808").is_err());
+    }
 
     #[test]
     fn finding_instances_keep_the_exact_job_and_selection() {

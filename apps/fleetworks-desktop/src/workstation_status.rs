@@ -49,15 +49,15 @@ const CONTENT_TOP_PADDING: f32 = 12.0;
 const PANEL_PADDING: f32 = 8.0;
 const SIDE_BY_SIDE_WIDTH: f32 = 840.0;
 const COMPACT_HEALTH_WIDTH: f32 = 600.0;
-const CONTROLS_SPACE: f32 = 78.0;
-const WORK_PANEL_HEIGHT_FRACTION: f32 = 0.30;
-const ATTENTION_PREVIEW_LIMIT: usize = 4;
+const ATTENTION_PREVIEW_LIMIT: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct WorkstationStatus {
     scroll: Rc<Cell<f32>>,
     work_scroll: Rc<Cell<f32>>,
     pub(crate) health_anchor: Option<HealthCard>,
+    pub(crate) activity_open: bool,
+    health_open: bool,
     pub(crate) folder_size: crate::workstation_folder_size::FolderSize,
     pub(crate) active_jobs: JobsQueryState,
     pub(crate) next_read_at: f64,
@@ -81,6 +81,8 @@ impl WorkstationStatus {
     pub(crate) fn invalidate_origin(&mut self) {
         self.active_jobs.invalidate_origin();
         self.health_anchor = None;
+        self.activity_open = false;
+        self.health_open = false;
         self.scroll.set(0.0);
         self.work_scroll.set(0.0);
         self.next_read_at = 0.0;
@@ -133,67 +135,143 @@ pub(crate) fn view(
     kit: &Kit,
     health_notice: Option<El>,
 ) -> El {
-    let health_size = cx.layout_size(HEALTH);
-    let content_width = health_size.map(|size| size[0]).unwrap_or_else(|| {
-        cx.layout_size("page-content")
-            .map_or(0.0, |size| (size[0] - 2.0 * CONTENT_PADDING).max(0.0))
-    });
-    let side_by_side = content_width >= SIDE_BY_SIDE_WIDTH;
-    let health = material::glass_panel(
+    let content_width = cx
+        .layout_size("page-content")
+        .map_or(580.0, |size| (size[0] - 2.0 * CONTENT_PADDING).max(0.0));
+    let active_count = state
+        .workstation_status
+        .active_jobs
+        .page
+        .as_ref()
+        .filter(|_| active_work_authorized(state))
+        .and_then(|page| page.matched_total);
+    let warning_count = state.unreviewed_watch_warnings().count();
+    let retained_review_count = state.reviewed_watch_warnings().count()
+        + state
+            .studio_reviews()
+            .filter(|review| review.reviewed)
+            .count();
+    let briefing = match (state.connected(), active_count, warning_count) {
+        (false, _, _) => {
+            "Choose a workstation to see its latest work and attention items.".to_owned()
+        }
+        (true, _, 1..) => format!(
+            "{warning_count} loaded Vigil {} need review.",
+            if warning_count == 1 {
+                "warning"
+            } else {
+                "warnings"
+            }
+        ),
+        (true, Some(0), _) => {
+            "There are no active jobs in the current workstation queue.".to_owned()
+        }
+        (true, Some(count), _) => format!(
+            "{count} {} active in the current workstation queue.",
+            if count == 1 { "job is" } else { "jobs are" }
+        ),
+        _ => "Review the latest work available to this workstation.".to_owned(),
+    };
+    let health = crate::readiness_cards::connect_health(state).0;
+    let orientation = material::glass_panel(
         rune::col()
             .key(HEALTH)
             .w_full()
             .min_w(0.0)
             .gap(6.0)
-            .padding(PANEL_PADDING)
+            .padding(12.0)
             .radius(12.0)
-            .child(crate::readiness_cards::workstation_section(
-                state,
-                (content_width - 2.0 * PANEL_PADDING).max(0.0),
-                content_width <= COMPACT_HEALTH_WIDTH,
-                preferences,
-                kit,
-            ))
-            .children(health_notice),
+            .child(crate::views::heading(briefing, kit))
+            .children(state.connected().then(|| {
+                rune::row()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(queue_count(
+                        format!("{warning_count} Vigil warnings loaded"),
+                        crate::inbox::TriageFilter::Attention,
+                        kit,
+                    ))
+                    .children(active_count.map(|count| {
+                        queue_count(
+                            format!("{count} active jobs"),
+                            crate::inbox::TriageFilter::Active,
+                            kit,
+                        )
+                    }))
+                    .child(queue_count(
+                        format!("{retained_review_count} reviewed sources loaded"),
+                        crate::inbox::TriageFilter::Reviewed,
+                        kit,
+                    ))
+            }))
+            .child(quiet(format!("Workstation · {health}"), kit))
+            .children(health_notice)
+            .children(state.connected().then(|| {
+                Button::new("Health details")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|state: &mut State| {
+                        state.workstation_status.health_open =
+                            !state.workstation_status.health_open;
+                    })
+                    .build(kit)
+                    .key("today-health-details")
+                    .self_start()
+                    .expanded(state.workstation_status.health_open)
+            }))
+            .children(
+                (state.workstation_status.health_open
+                    || state.fixture && state.workstation_status_checks_open
+                    || !state.connected()
+                    || state.workstation_status.health_anchor.is_some())
+                .then(|| {
+                    crate::readiness_cards::workstation_section(
+                        state,
+                        (content_width - 2.0 * PANEL_PADDING).max(0.0),
+                        content_width <= COMPACT_HEALTH_WIDTH,
+                        preferences,
+                        kit,
+                    )
+                }),
+            ),
         preferences,
     );
-    let apps = crate::bbk_views::apps_row(state, preferences, kit);
-    let window_height = cx
-        .layout_size("native-canvas")
-        .map_or(480.0, |size| size[1]);
-    let panel_height = window_height * WORK_PANEL_HEIGHT_FRACTION;
-    let active = active_work(state, preferences, kit).h(panel_height);
+    let active = active_work(state, preferences, kit);
     let attention = needs_attention(state, preferences, kit);
-    let work = if side_by_side {
-        let active_width = content_width * 0.53;
+    let work = if content_width >= SIDE_BY_SIDE_WIDTH {
+        let column = (content_width - GAP) / 2.0;
         rune::row()
             .items_start()
-            .child(active.w(active_width).min_w(0.0).shrink())
-            .child(
-                attention
-                    .w(content_width - active_width - GAP)
-                    .min_w(0.0)
-                    .shrink(),
-            )
+            .child(attention.w(column).min_w(0.0).shrink())
+            .child(active.w(column).min_w(0.0).shrink())
     } else {
-        rune::col().child(active).child(attention)
+        rune::col().child(attention).child(active)
     }
     .w_full()
     .min_w(0.0)
     .gap(GAP);
-    let activity = crate::workstation_activity::section(state, preferences, kit).h(panel_height);
+    let height = cx
+        .layout_size("native-canvas")
+        .map_or(480.0, |size| size[1]);
+    let activity_height = (height - 210.0).clamp(270.0, 300.0);
+    let count = state.workstation_activity.loaded_count();
+    let activity = Button::new(format!("Recent activity ({count})"))
+        .variant(ButtonVariant::Ghost)
+        .on_press(|state: &mut State| {
+            state.workstation_status.activity_open = !state.workstation_status.activity_open
+        })
+        .build(kit)
+        .key("workstation-activity-toggle")
+        .self_start()
+        .expanded(state.workstation_status.activity_open);
     let offset = Rc::clone(&state.workstation_status.scroll);
 
     rune::col()
         .key(SCROLL)
-        // Reserve the fixed controls outside the scroll viewport. Padding the last
-        // item alone lets earlier rows and their focus targets slide under the buttons.
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(CONTROLS_SPACE))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        // Leave room for the focus ring when Tab reveals a control at the viewport edge.
         .scroll_margin(4.0)
         .scroll_anchor()
         .on_scroll_offset(move |position| offset.set(position.offset[1]))
@@ -201,16 +279,104 @@ pub(crate) fn view(
             rune::col()
                 .key("workstation-status-content")
                 .role("region")
-                .label("Workstation Status")
+                .label("Today")
                 .w_full()
                 .px(CONTENT_PADDING)
                 .pt(CONTENT_TOP_PADDING)
+                .pb(12.0)
                 .gap(GAP)
-                .child(health)
+                .child(orientation)
                 .child(work)
-                .children(apps)
-                .child(activity),
+                .children(continue_working(state, preferences, kit))
+                .child(activity)
+                .children(state.workstation_status.activity_open.then(|| {
+                    crate::workstation_activity::section(state, preferences, kit).h(activity_height)
+                })),
         )
+}
+
+impl State {
+    pub(crate) fn expand_today_health(&mut self, tx: &mut Tx) {
+        self.workstation_status.health_open = true;
+        self.workstation_status_checks_open = true;
+        tx.scroll_into_view("today-health-details");
+        tx.focus("today-health-details", tx.focus_visible());
+    }
+}
+
+fn queue_count(label: String, filter: crate::inbox::TriageFilter, kit: &Kit) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .on_press_tx(move |state: &mut State, tx| state.open_triage_filter(filter, tx))
+        .build(kit)
+}
+
+fn continue_working(state: &State, preferences: ViewPreferences, kit: &Kit) -> Option<El> {
+    let mut cards = Vec::new();
+    for (id, title) in state.studio_case_targets().take(3) {
+        let id = id.to_owned();
+        cards.push(
+            Button::new(format!("{title} · Case"))
+                .variant(ButtonVariant::Ghost)
+                .icon(&icons::DATA)
+                .on_press_tx(move |state: &mut State, tx| state.open_studio_case(id.clone(), tx))
+                .build(kit),
+        );
+    }
+    if cards.len() < 3 && state.apps_supported() {
+        if let Some(app) = crate::bbk::listed_apps(&state.bbk.apps)
+            .into_iter()
+            .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+        {
+            if let Some(session) = app.resume_session {
+                cards.push(
+                    Button::new("Resume BBK · Board")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(&icons::BBK)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.open_bbk(Some(session.clone()), tx)
+                        })
+                        .build(kit)
+                        .key("workstation-app-resume"),
+                );
+            }
+        }
+    }
+    if cards.len() < 3 && state.analysis_supported() {
+        if let crate::app::Load::Ready(datasets) = &state.analysis.datasets {
+            for dataset in datasets.iter().take(3 - cards.len()) {
+                let key = dataset.key.clone();
+                let revision = dataset.revision.clone();
+                cards.push(
+                    Button::new(format!("{} · Dataset", dataset.title))
+                        .variant(ButtonVariant::Ghost)
+                        .icon(&icons::DATA)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            use crate::workspace_navigation::WorkspaceRoute;
+                            state.open_workspace_route(WorkspaceRoute::Studio, tx);
+                            state.set_workspace_return(
+                                WorkspaceRoute::Today,
+                                "workstation-continue".into(),
+                            );
+                            state.open_pinned_studio_dataset(key.clone(), revision.clone(), tx);
+                        })
+                        .build(kit),
+                );
+            }
+        }
+    }
+    (!cards.is_empty()).then(|| {
+        material::glass_panel(
+            rune::col()
+                .key("workstation-continue")
+                .padding(10.0)
+                .radius(12.0)
+                .gap(6.0)
+                .child(crate::views::heading("Continue working", kit))
+                .child(rune::row().gap(6.0).flex_wrap().children(cards)),
+            preferences,
+        )
+    })
 }
 
 // Rune reveals the next control in its nearest scroll view. Keep the lists
@@ -378,7 +544,7 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
     }
     if let Some(page) = &query.page {
-        let rows: Vec<_> = query.iter_rows().collect();
+        let rows: Vec<_> = query.iter_rows().take(8).collect();
         if rows.is_empty() && !page.has_more && page.matched_total.unwrap_or_default() == 0 {
             content = content.child(quiet("No active work.", kit).px(8.0).py(4.0));
         } else {
@@ -438,13 +604,20 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             opener.clone(),
             StatusTone::Info,
             kit,
-            move |state, tx| state.review_inbox_analysis_job(&id, opener.clone(), tx),
+            move |state, tx| {
+                use crate::workspace_navigation::WorkspaceRoute;
+                if state.can_review_inbox_analysis_job(&id) {
+                    state.open_workspace_route(WorkspaceRoute::Studio, tx);
+                    state.set_workspace_return(WorkspaceRoute::Today, opener.clone());
+                    state.review_inbox_analysis_job(&id, opener.clone(), tx);
+                }
+            },
         ));
     }
     let offset = Rc::clone(&preview.work_scroll);
     let rows = rune::col()
         .key(ACTIVE_SCROLL)
-        .grow(1.0)
+        .max_h(276.0)
         .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec {
@@ -487,13 +660,7 @@ fn failed_jobs(state: &State) -> impl Iterator<Item = &ActivityJob> {
 }
 
 fn open_attention_inbox(state: &mut State, tx: &mut Tx) {
-    if state.inbox_available() {
-        state.open_inbox_from(ATTENTION_INBOX);
-        tx.focus(
-            crate::inbox::CLOSE_TOGGLE,
-            tx.by_keys() || tx.focus_visible(),
-        );
-    }
+    state.open_triage_filter(crate::inbox::TriageFilter::Attention, tx);
 }
 
 fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -527,7 +694,7 @@ fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .wrap(),
                 )
                 .children(state.inbox_available().then(|| {
-                    Button::new("Inbox")
+                    Button::new("Show all")
                         .variant(ButtonVariant::Ghost)
                         .on_press_tx(open_attention_inbox)
                         .build(kit)
@@ -560,7 +727,10 @@ fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             },
         ));
     }
-    if let Some(warning) = state.unreviewed_watch_warnings().next() {
+    for warning in state
+        .unreviewed_watch_warnings()
+        .take(ATTENTION_PREVIEW_LIMIT - count)
+    {
         count += 1;
         let id = warning.id;
         let opener = format!("workstation-attention-watch-{id}");
@@ -572,11 +742,19 @@ fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             StatusTone::Warn,
             kit,
             move |state, tx| {
-                state.investigate_watch_warning(id, &opener, tx);
+                if state
+                    .unreviewed_watch_warnings()
+                    .any(|warning| warning.id == id)
+                {
+                    state.open_retained_watch_observation(id, &opener, tx);
+                }
             },
         ));
     }
-    if let Some(job) = failed_jobs(state).next() {
+    if let Some(job) = (count < ATTENTION_PREVIEW_LIMIT)
+        .then(|| failed_jobs(state).next())
+        .flatten()
+    {
         count += 1;
         let id = job.id.clone();
         panel = panel.child(attention_row(

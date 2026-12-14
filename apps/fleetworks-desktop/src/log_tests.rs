@@ -408,7 +408,7 @@ fn shell() -> crate::app::State {
         resources: Default::default(),
         maintenance_result: None,
     });
-    state.sync_log_visibility();
+    state.select_activity_tab(crate::logs::ActivityTab::Logs);
     state.intents.clear();
     state
 }
@@ -571,9 +571,10 @@ fn fake_reply(state: &mut crate::app::State, intent: &crate::app::Intent) {
     }
 }
 #[test]
-fn actual_shell_job_selection_automatically_reads_safe_logs_and_fences_hidden_replies() {
+fn actual_shell_log_disclosure_reads_safe_logs_and_fences_hidden_replies() {
     let mut state = shell();
     state.back_to_jobs();
+    state.workspace_system_open = true;
     state.fixture_effect = Some(fake_reply);
     let mut runtime = Runtime::new(
         state,
@@ -605,7 +606,10 @@ fn actual_shell_job_selection_automatically_reads_safe_logs_and_fences_hidden_re
         .expect("actual selected-job control");
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
-    runtime.frame(2.0 / 60.0);
+    runtime.frame(0.5);
+    assert!(!runtime.state.scoped_logs.visible);
+    assert!(runtime.state.scoped_logs.rows.is_empty());
+    open_job_log_disclosure(&mut runtime, 0.55);
     assert_eq!(runtime.state.scoped_logs.rows[0].id, "event-0");
     assert!(
         matches!(&runtime.state.scoped_logs.target,LogTarget::Job { id, descendants:false } if id=="fixture-job")
@@ -624,13 +628,13 @@ fn actual_shell_job_selection_automatically_reads_safe_logs_and_fences_hidden_re
             | crate::app::Intent::SaveLogExport { .. }
     )));
     runtime.window_focus(true);
-    runtime.frame(3.0 / 60.0);
+    runtime.frame(0.6);
     runtime.state.scoped_logs.set_following(true);
     runtime.window_focus(false);
-    runtime.frame(4.0 / 60.0);
+    runtime.frame(0.65);
     assert!(!runtime.state.scoped_logs.following && !runtime.state.scoped_logs.visible);
     runtime.window_focus(true);
-    runtime.frame(5.0 / 60.0);
+    runtime.frame(0.7);
     runtime.state.scoped_logs.set_following(true);
     let pending = runtime
         .state
@@ -638,11 +642,11 @@ fn actual_shell_job_selection_automatically_reads_safe_logs_and_fences_hidden_re
         .follow()
         .expect("visible finite follow");
     let (x, y) = runtime
-        .find("nav-models")
+        .find("nav-roles")
         .expect("current sidebar navigation");
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
-    runtime.frame(6.0 / 60.0);
+    runtime.frame(0.75);
     assert_eq!(runtime.state.page, crate::app::Page::Models);
     assert!(!runtime.state.scoped_logs.following && !runtime.state.scoped_logs.busy());
     runtime.state.complete_scoped_logs(
@@ -653,6 +657,15 @@ fn actual_shell_job_selection_automatically_reads_safe_logs_and_fences_hidden_re
         runtime.state.scoped_logs.rows[0].id, "event-0",
         "hidden-view completion cannot repopulate safe summaries"
     );
+}
+
+fn open_job_log_disclosure(runtime: &mut Runtime<crate::app::State>, time: f64) {
+    let (x, y) = runtime
+        .find("job-logs-disclosure")
+        .expect("Logs disclosure");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(time);
 }
 #[test]
 fn production_navigation_origin_and_disconnect_hooks_fence_log_reads_without_cancelling_jobs() {
@@ -868,7 +881,7 @@ fn completed_job_stops_live_and_keeps_a_late_summary_while_focused() {
 }
 
 #[test]
-fn opening_a_terminal_job_reads_a_snapshot_without_starting_live_follow() {
+fn opening_terminal_job_logs_reads_a_snapshot_without_starting_live_follow() {
     let mut state = shell();
     let Load::Ready(jobs) = &mut state.backend.jobs else {
         panic!("expected a loaded job list");
@@ -876,6 +889,8 @@ fn opening_a_terminal_job_reads_a_snapshot_without_starting_live_follow() {
     jobs.rows[0].state = "completed".into();
     state.back_to_jobs();
     state.select_job("fixture-job");
+    assert!(state.scoped_logs.active_ticket().is_none());
+    state.reveal_operational_logs();
     let initial = state
         .scoped_logs
         .active_ticket()
@@ -1697,6 +1712,8 @@ fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
         } else {
             assert!(entering[0] > settled[0] + 1.0);
         }
+        assert!(!runtime.state.scoped_logs.visible);
+        open_job_log_disclosure(&mut runtime, 0.6);
         assert_eq!(runtime.state.scoped_logs.rows[0].id, "event-0");
         assert!(runtime.find("scoped-logs-table").is_some());
         let pending = runtime

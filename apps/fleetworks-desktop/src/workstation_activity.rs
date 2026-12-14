@@ -217,6 +217,10 @@ pub(crate) struct ActivityState {
 }
 
 impl ActivityState {
+    pub(crate) fn loaded_count(&self) -> usize {
+        self.events.len()
+    }
+
     pub(crate) fn restore_scroll(&self, tx: &mut Tx) {
         if let Some(scroll) = self.scroll.get() {
             tx.scroll_to_y(FEED_SCROLL, scroll.offset);

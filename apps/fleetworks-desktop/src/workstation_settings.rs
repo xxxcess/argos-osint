@@ -31,15 +31,25 @@ pub(crate) const PRODUCT_NAME: &str = "Fleetworks";
 pub(crate) enum SettingsSection {
     #[default]
     General,
+    Appearance,
     Resources,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 2] = [Self::General, Self::Resources];
+    pub(crate) const ALL: [Self; 3] = [Self::General, Self::Appearance, Self::Resources];
+    const FIXTURE_SECTIONS: [Self; 2] = [Self::General, Self::Resources];
+
+    pub(crate) fn toolbar_title(self) -> &'static str {
+        match self {
+            Self::Resources => "Workstation",
+            _ => self.title(),
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Resources => "Computer",
         }
     }
@@ -47,13 +57,14 @@ impl SettingsSection {
     fn key(self) -> &'static str {
         match self {
             Self::General => "settings-category-general",
+            Self::Appearance => "settings-category-appearance",
             Self::Resources => "settings-category-resources",
         }
     }
 
     fn icon(self) -> &'static Icon {
         match self {
-            Self::General => &icons::SETTINGS,
+            Self::General | Self::Appearance => &icons::SETTINGS,
             Self::Resources => &icons::WORKSTATION,
         }
     }
@@ -61,23 +72,34 @@ impl SettingsSection {
     fn summary(self) -> Option<&'static str> {
         match self {
             Self::General => Some("About and workstation readiness"),
-            Self::Resources => None,
+            Self::Appearance | Self::Resources => None,
         }
     }
 }
 
 impl State {
+    pub(crate) fn settings_modal_open(&self) -> bool {
+        self.settings_open && !self.settings_window.installed()
+    }
+
     pub(crate) fn connection_setup_active(&self) -> bool {
-        self.setup_gateway
+        self.setup_gateway || self.settings_window.owns_pairing(self.connection.epoch)
     }
 
     pub(crate) fn open_workstation_settings(&mut self) {
+        if self.has_active_confirmation() {
+            return;
+        }
         self.settings_open = true;
         self.select_settings_section(self.settings_section);
+        self.publish_settings_window();
+        self.settings_window
+            .open(self.settings_section, false, None);
     }
 
     pub(crate) fn close_workstation_settings(&mut self) {
         self.settings_open = false;
+        self.settings_window.close();
     }
 
     pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
@@ -88,8 +110,19 @@ impl State {
     }
 
     pub(crate) fn open_computer_settings(&mut self) {
+        self.open_workstation_settings_at("settings-secondary-resources");
+    }
+
+    pub(crate) fn open_assistant_settings(&mut self) {
+        self.open_workstation_settings_at("settings-secondary-assistant");
+    }
+
+    fn open_workstation_settings_at(&mut self, key: &'static str) {
         self.settings_open = true;
         self.select_settings_section(SettingsSection::Resources);
+        self.publish_settings_window();
+        self.settings_window
+            .open(SettingsSection::Resources, false, Some(key));
     }
 
     /// Open Settings in the synthetic review session.
@@ -372,7 +405,7 @@ fn section_content(
     kit: &Kit,
 ) -> El {
     match section {
-        SettingsSection::General => rune::col()
+        SettingsSection::General | SettingsSection::Appearance => rune::col()
             .w_full()
             .gap(22.0)
             .child(setting_group(
@@ -449,7 +482,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .gap(4.0)
         .fill(kit.c.surface_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
-    for section in SettingsSection::ALL {
+    for section in SettingsSection::FIXTURE_SECTIONS {
         let selected = current_section == section;
         let ink = theme::hex(if selected {
             theme::MOLTEN_ACCENT
@@ -724,7 +757,13 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(!runtime.state.settings_open);
 
-        let (x, y) = runtime.find("nav-models").expect("Roles in navigation");
+        let (x, y) = runtime
+            .find("workspace-group-system")
+            .expect("System in navigation");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        let (x, y) = runtime.find("nav-roles").expect("Roles in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);

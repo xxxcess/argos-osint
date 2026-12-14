@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fleetworks_contracts::capabilities::Capabilities;
+use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::ReadinessCheck;
 use fleetworks_contracts::readiness::ReadinessCheckId;
@@ -104,18 +105,75 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     if state.showing_gateway_setup_page() {
         return setup_gateway(state, cx, kit);
     }
-    if !state.connected() {
-        return workstation(state, cx, kit, layers);
+    use crate::workspace_navigation::WorkspaceRoute;
+    let route = state.workspace_route();
+    let preferences = state
+        .accessibility
+        .for_view(state.fixture, cx.is_reduced_motion());
+    if route == WorkspaceRoute::Inbox {
+        return crate::inbox::triage_page(state, preferences, kit);
+    }
+    if route == WorkspaceRoute::Assistant {
+        return crate::inbox::general_assistant_page(state, cx, preferences, kit);
+    }
+    if !state.connected() && route != WorkspaceRoute::Today {
+        return scroll(
+            rune::col()
+                .child(heading(route.title(), kit))
+                .child(quiet("Connect a workstation to access this area.", kit))
+                .child(
+                    rune_kit::Button::new("Workstation setup")
+                        .variant(rune_kit::ButtonVariant::Ghost)
+                        .on_press_tx(State::open_workstation_setup)
+                        .build(kit),
+                ),
+            "workspace-unavailable",
+        );
     }
     match state.page {
         Page::Watch => crate::watch::view(state, cx, kit),
         Page::Brain | Page::Tools if state.watch.visible() => crate::watch::view(state, cx, kit),
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
-        Page::Brain if state.analysis_supported() && state.analysis.data.is_some() => {
+        Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
+        Page::Brain if state.actor_catalog_open => actors_view(
+            state,
+            cx,
+            kit,
+            state.workspace_destination != Some(WorkspaceRoute::Actors),
+        ),
+        Page::Brain if route == WorkspaceRoute::Studio => {
+            if let Some(result) =
+                crate::analysis_views::pinned_product_workspace(state, cx, kit, layers)
+            {
+                return result;
+            }
+            if state.analysis_supported()
+                && state.analysis.data.is_some()
+                && !state.studio_workspace.show_cases
+            {
+                crate::analysis_views::data_page(state, cx, kit, layers)
+            } else {
+                crate::studio_workspace::view(state, cx, kit)
+            }
+        }
+        Page::Brain if route == WorkspaceRoute::Collections => {
+            crate::data_catalog::collections_view(state, preferences, kit)
+        }
+        Page::Brain
+            if state.analysis.data.is_some()
+                && route == WorkspaceRoute::Datasets
+                && !matches!(
+                    state.analysis.data,
+                    Some(crate::analysis::DataPage::Lens(_))
+                ) =>
+        {
             crate::analysis_views::data_page(state, cx, kit, layers)
         }
-        Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
-        Page::Brain => brain(state, cx, kit),
+        Page::Brain if route == WorkspaceRoute::Actors => actors_view(state, cx, kit, false),
+        Page::Brain if state.fixture && state.workspace_destination.is_none() => {
+            brain(state, cx, kit)
+        }
+        Page::Brain => crate::data_catalog::datasets_view(state, preferences, kit),
         Page::Bbk => crate::bbk_views::bbk_page(state, cx, kit),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
@@ -1232,13 +1290,7 @@ fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -
 pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
 pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
-const WORKSTATION_CHEVRON: &str = "workstation-folder-chevron";
-const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
 const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
-const WORKSTATION_AVATAR_SIZE: f32 = 44.0;
-const WORKSTATION_ACTION_GAP: f32 = 6.0;
-const WORKSTATION_CONTROL_INSET: f32 = 20.0;
-const WORKSTATION_CONTROL_BOTTOM: f32 = 14.0;
 pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
@@ -1252,17 +1304,10 @@ pub(crate) enum WorkstationMenu {
 impl State {
     fn toggle_workstation_menu(&mut self, menu: WorkstationMenu, tx: &mut rune::Tx) {
         let opening = self.workstation_menu != Some(menu);
-        let focus = match (menu, opening) {
-            (WorkstationMenu::Folder, true) => CHOOSE_WORKSTATION_FOLDER,
-            (WorkstationMenu::Folder, false) => WORKSTATION_FOLDER_TOGGLE,
-            (WorkstationMenu::Connection, true) if !self.connection_action_pending() => {
-                if self.is_local_backend() {
-                    CONNECT_EMBEDDED
-                } else {
-                    CONNECT_DISTRIBUTED
-                }
-            }
-            (WorkstationMenu::Connection, _) => WORKSTATION_CONNECTION_TOGGLE,
+        let focus = if opening {
+            CHOOSE_WORKSTATION_FOLDER
+        } else {
+            WORKSTATION_FOLDER_TOGGLE
         };
         self.workstation_menu = opening.then_some(menu);
         tx.focus(focus, tx.by_keys() || tx.focus_visible());
@@ -1280,12 +1325,6 @@ impl State {
         self.local_backend.stopping || self.connection.status == ConnectionStatus::Connecting
     }
 
-    fn uses_embedded_workstation_layout(&self) -> bool {
-        // The initial offline view defaults to the workstation folder chooser.
-        self.is_local_backend()
-            || (!self.connected() && !self.connection_profiles.embedded_target_selected)
-    }
-
     fn toggle_embedded_from_status(&mut self, tx: &mut rune::Tx) {
         if self.connection_action_pending() {
             return;
@@ -1293,7 +1332,7 @@ impl State {
         if self.active_embedded_backend() {
             self.request_stop_embedded_confirmation(tx);
         } else {
-            self.open_workstation_setup_from(Some(WORKSTATION_CONNECTION_TOGGLE), tx);
+            self.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx);
         }
     }
 
@@ -1314,11 +1353,7 @@ impl State {
 pub(crate) fn shows_workstation_status(state: &State) -> bool {
     !state.fixture_catalog
         && !state.showing_gateway_setup_page()
-        && (!state.connected()
-            || matches!(
-                state.page,
-                Page::Workstation | Page::Workspaces | Page::Profile
-            ))
+        && state.workspace_route() == crate::workspace_navigation::WorkspaceRoute::Today
 }
 
 fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -1361,12 +1396,6 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
             kit,
             assistant_settings_warning(state, preferences, kit),
         ))
-        .child(workstation_actions(state, preferences, kit))
-        .children(
-            (state.connection_profiles.embedded_target_selected
-                || (state.connected() && !state.is_local_backend()))
-            .then(|| workstation_connection_control(state, preferences, kit)),
-        )
 }
 
 fn workstation_button(
@@ -1389,242 +1418,134 @@ fn workstation_button(
         })
 }
 
-fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let expanded = state.workstation_menu == Some(WorkstationMenu::Folder);
-    let tone = match crate::readiness_cards::connect_health(state).1 {
-        StatusTone::Ok => StatusTone::Info,
-        StatusTone::Err => StatusTone::Warn,
-        tone => tone,
+pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let backend = if state.is_local_backend() {
+        "Embedded"
+    } else {
+        "Distributed"
     };
-    let avatar = workstation_button(
-        ActionButton::icon_only("Workstation", &icons::WORKSTATION)
-            .key(WORKSTATION_FOLDER_TOGGLE)
-            .finish(MetalFinish::FracturedAvatar(tone)),
-        preferences,
-        kit,
-        |state, tx| state.toggle_workstation_menu(WorkstationMenu::Folder, tx),
-    )
-    .help("Workstation")
-    .expanded(expanded);
-    let controls = rune::row()
-        .key("workstation-folder-controls")
-        .role("group")
-        .label("Workstation controls")
-        .gap(WORKSTATION_ACTION_GAP)
-        .center_y()
-        .child(avatar)
-        .children(expanded.then(|| {
-            if state.uses_embedded_workstation_layout() {
-                embedded_folder_options(state, preferences, kit)
-            } else {
-                workstation_folder_options(preferences, kit)
+    let (health, _) = crate::readiness_cards::connect_health(state);
+    let folder = state
+        .selected_workspace
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    let status = if state.connected() || state.selected_workspace.is_some() {
+        format!("{backend} · {health}")
+    } else {
+        "Offline".to_owned()
+    };
+    let expanded = state.workstation_menu.is_some();
+    let switcher = rune::col()
+        .key(WORKSTATION_FOLDER_TOGGLE)
+        .role("button")
+        .label("Workstation")
+        .description(folder.map_or_else(|| status.clone(), |name| format!("{name} · {status}")))
+        .expanded(expanded)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .grow(1.0)
+        .min_w(0.0)
+        .radius(7.0)
+        .padding(4.0)
+        .hover(kit.c.layer_03)
+        .on_press_tx(|state: &mut State, tx| {
+            state.toggle_workstation_menu(WorkstationMenu::Folder, tx)
+        })
+        .on_key(|state: &mut State, event, tx| {
+            if event.key != Key::Enter || event.mods != Mods::default() {
+                return false;
             }
-        }));
-    rune::el()
-        .key("workstation-control-strip")
-        .pin(
-            Some(WORKSTATION_CONTROL_INSET),
-            None,
-            None,
-            Some(WORKSTATION_CONTROL_BOTTOM),
-        )
+            if !tx.key_repeat() {
+                state.toggle_workstation_menu(WorkstationMenu::Folder, tx);
+            }
+            true
+        })
         .child(
             rune::row()
-                .key("workstation-status-actions")
-                .padding(WORKSTATION_ACTION_GAP)
-                .child(controls),
+                .gap(3.0)
+                .center_y()
+                .child(
+                    rune::text("Workstation")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_base),
+                )
+                .child(rune::icon(kit.glyph.chevron_down, 10.0).color(kit.c.icon_muted)),
         )
+        .child(
+            rune::text(status)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate(),
+        );
+    material::glass_control(switcher, preferences)
 }
 
-fn workstation_connection_control(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let (health, tone) = crate::readiness_cards::connect_health(state);
-    let expanded = state.workstation_menu == Some(WorkstationMenu::Connection);
-    let label = format!("Connect · {health}");
-    let avatar = workstation_button(
-        ActionButton::icon_only(&label, &icons::CONNECT)
-            .key(WORKSTATION_CONNECTION_TOGGLE)
-            .finish(MetalFinish::FracturedAvatar(tone)),
-        preferences,
-        kit,
-        |state, tx| state.toggle_workstation_menu(WorkstationMenu::Connection, tx),
-    )
-    .help(label)
-    .expanded(expanded);
-    floating_action_avatar("workstation-connect-strip", avatar)
-        .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
-}
-
-fn floating_action_avatar(key: &str, avatar: El) -> El {
-    rune::el()
-        .key(key)
-        .pin(
-            None,
-            None,
-            Some(WORKSTATION_CONTROL_INSET + WORKSTATION_ACTION_GAP),
-            Some(WORKSTATION_CONTROL_BOTTOM + WORKSTATION_ACTION_GAP),
-        )
-        .size(WORKSTATION_AVATAR_SIZE, WORKSTATION_AVATAR_SIZE)
-        .child(avatar)
-}
-
-fn workstation_connection_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let (power_label, power_tone) = if state.local_backend.stopping {
-        ("Stopping Embedded", StatusTone::Err)
-    } else if state.active_embedded_backend() {
-        ("Stop Embedded", StatusTone::Err)
-    } else {
-        ("Start Embedded", StatusTone::Ok)
-    };
-    let power = workstation_button(
-        ActionButton::icon_only(power_label, &icons::POWER)
-            .key(CONNECT_EMBEDDED)
-            .finish(MetalFinish::FracturedAvatar(power_tone))
-            .disabled(state.connection_action_pending()),
-        preferences,
-        kit,
-        State::toggle_embedded_from_status,
-    )
-    .help(power_label);
-    let distributed = !state.is_local_backend();
-    rune::col()
-        .key("workstation-connection-options")
-        .role("group")
-        .label(if distributed {
-            "Backend and actor actions"
-        } else {
-            "Embedded backend actions"
-        })
-        .pin(Some(0.0), None, None, Some(WORKSTATION_AVATAR_SIZE))
-        .pb(WORKSTATION_ACTION_GAP)
-        .items_center()
-        .gap(WORKSTATION_ACTION_GAP)
-        .focus_return(WORKSTATION_CONNECTION_TOGGLE)
-        .transition(crate::app::surface_transition(
-            preferences.reduced_motion,
-            Transition::offset(0.0, 12.0).combined(Transition::opacity()),
-        ))
-        .children(distributed.then(|| distributed_connection_button(state, preferences, kit)))
-        .children(
-            distributed
-                .then(|| seed_actors_button(state, preferences, kit, WORKSTATION_CONNECTION_TOGGLE))
-                .flatten(),
-        )
-        .child(power)
-        .child(workstation_chevron(
-            CONNECT_CHEVRON,
-            kit.glyph.chevron_up,
-            kit,
-        ))
-}
-
-fn embedded_folder_options(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    rune::col()
-        .key("workstation-folder-options")
-        .role("group")
-        .label("Workstation actions")
-        .pin(Some(0.0), None, None, Some(WORKSTATION_AVATAR_SIZE))
-        .pb(WORKSTATION_ACTION_GAP)
-        .items_center()
-        .gap(WORKSTATION_ACTION_GAP)
-        .focus_return(WORKSTATION_FOLDER_TOGGLE)
-        .transition(crate::app::surface_transition(
-            preferences.reduced_motion,
-            Transition::offset(0.0, 12.0).combined(Transition::opacity()),
-        ))
-        .children(
-            (state.connected() && state.connection_profiles.embedded_target_selected)
-                .then(|| distributed_connection_button(state, preferences, kit)),
-        )
-        .child(choose_workstation_folder_button(preferences, kit))
-        .children(seed_actors_button(
-            state,
-            preferences,
-            kit,
-            WORKSTATION_FOLDER_TOGGLE,
-        ))
-        .child(workstation_chevron(
-            WORKSTATION_CHEVRON,
-            kit.glyph.chevron_up,
-            kit,
-        ))
-}
-
-fn workstation_folder_options(preferences: ViewPreferences, kit: &Kit) -> El {
-    rune::row()
-        .key("workstation-folder-options")
-        .role("group")
-        .label("Workstation actions")
-        .center_y()
-        .gap(WORKSTATION_ACTION_GAP)
-        .focus_return(WORKSTATION_FOLDER_TOGGLE)
-        .transition(crate::app::surface_transition(
-            preferences.reduced_motion,
-            rune::Transition::offset(-12.0, 0.0).combined(rune::Transition::opacity()),
-        ))
-        .child(workstation_chevron(
-            WORKSTATION_CHEVRON,
-            &icons::CHEVRON_RIGHT,
-            kit,
-        ))
-        .child(choose_workstation_folder_button(preferences, kit))
-}
-
-fn workstation_chevron(key: &'static str, glyph: &'static rune::Icon, kit: &Kit) -> El {
-    rune::icon(glyph, 14.0)
-        .key(key)
-        .color(kit.c.icon_muted)
-        .a11y_hidden()
-}
-
-fn choose_workstation_folder_button(preferences: ViewPreferences, kit: &Kit) -> El {
-    workstation_button(
-        ActionButton::icon_only("Choose folder", &rune_kit::glyphs::FOLDER)
-            .key(CHOOSE_WORKSTATION_FOLDER)
-            .finish(MetalFinish::FracturedAvatar(StatusTone::Accent)),
-        preferences,
-        kit,
-        |state, tx| state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx),
-    )
-    .help("Choose folder")
-}
-
-fn seed_actors_button(
+pub(crate) fn workstation_switcher_options(
     state: &State,
     preferences: ViewPreferences,
     kit: &Kit,
-    focus_return: &'static str,
 ) -> Option<El> {
-    crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
-        workstation_button(
-            ActionButton::icon_only("Seed actors", &icons::SEED)
-                .key(CONNECT_SEED_ACTORS)
-                .finish(MetalFinish::FracturedAvatar(StatusTone::Ok))
-                .disabled(!crate::readiness_cards::can_seed_actor_catalog(state)),
-            preferences,
-            kit,
-            |state, tx| {
-                if crate::readiness_cards::can_seed_actor_catalog(state) {
-                    state.open_actor_seed_wizard(tx);
-                }
-            },
-        )
-        .help("Seed actors")
-        .focus_return(focus_return)
+    use rune_kit::{Button, ButtonVariant};
+    state.workstation_menu.map(|_| {
+        let power_label = if state.local_backend.stopping {
+            "Stopping Embedded"
+        } else if state.active_embedded_backend() {
+            "Stop Embedded"
+        } else {
+            "Start Embedded"
+        };
+        let action = |label| Button::new(label).variant(ButtonVariant::Ghost);
+        let panel = rune::col()
+            .key("workstation-status-actions")
+            .role("group")
+            .label("Workstation actions")
+            .w_full()
+            .padding(4.0)
+            .gap(2.0)
+            .radius(8.0)
+            .focus_return(WORKSTATION_FOLDER_TOGGLE)
+            .child(
+                action("Choose folder")
+                    .on_press_tx(|state: &mut State, tx| {
+                        state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx);
+                    })
+                    .build(kit)
+                    .key(CHOOSE_WORKSTATION_FOLDER),
+            )
+            .child(
+                action(power_label)
+                    .disabled(state.connection_action_pending())
+                    .on_press_tx(State::toggle_embedded_from_status)
+                    .build(kit)
+                    .key(CONNECT_EMBEDDED),
+            )
+            .child(
+                action("Connect to Distributed")
+                    .disabled(state.connection_action_pending())
+                    .on_press_tx(|state: &mut State, tx| {
+                        if !state.open_pairing_settings() {
+                            state.open_distributed_dialog(tx);
+                        }
+                    })
+                    .build(kit)
+                    .key(CONNECT_DISTRIBUTED),
+            )
+            .children(
+                crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
+                    action("Seed actors")
+                        .disabled(!crate::readiness_cards::can_seed_actor_catalog(state))
+                        .on_press_tx(|state: &mut State, tx| {
+                            if crate::readiness_cards::can_seed_actor_catalog(state) {
+                                state.open_actor_seed_wizard(tx);
+                            }
+                        })
+                        .build(kit)
+                        .key(CONNECT_SEED_ACTORS)
+                }),
+            );
+        material::glass_panel(panel, preferences)
     })
-}
-
-fn distributed_connection_button(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let label = "Connect to a Distributed backend";
-    workstation_button(
-        ActionButton::icon_only(label, &icons::CLOUD)
-            .key(CONNECT_DISTRIBUTED)
-            .finish(MetalFinish::FracturedAvatar(StatusTone::Accent))
-            .disabled(state.connection_action_pending()),
-        preferences,
-        kit,
-        State::open_distributed_dialog,
-    )
-    .help(label)
 }
 
 pub(crate) fn workstation_connection_diagnostics(
@@ -1933,19 +1854,32 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
 mod actors;
 
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
+    if !state.actor_catalog_open {
+        let preferences = state
+            .accessibility
+            .for_view(state.fixture, cx.is_reduced_motion());
+        return crate::data_catalog::view(state, preferences, kit);
+    }
+    actors_view(state, cx, kit, true)
+}
+
+pub(crate) fn actors_view(
+    state: &State,
+    cx: &mut Cx<State>,
+    kit: &Kit,
+    from_collection: bool,
+) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    if !state.actor_catalog_open {
-        return crate::data_catalog::view(state, preferences, kit);
-    }
-
-    let back = ActionButton::new("Back to Data")
-        .key("search-back")
-        .icon(&icons::CHEVRON_LEFT)
-        .finish(MetalFinish::Gunmetal)
-        .on_press_tx(State::return_from_actor_catalog)
-        .build(kit, preferences, None);
+    let back = from_collection.then(|| {
+        ActionButton::new("Back to Collections")
+            .key("search-back")
+            .icon(&icons::CHEVRON_LEFT)
+            .finish(MetalFinish::Gunmetal)
+            .on_press_tx(State::return_from_actor_catalog)
+            .build(kit, preferences, None)
+    });
     let browsing = matches!(state.brain.results, Load::Idle);
     let width = cx.layout_size("page-content").map_or(440.0, |size| size[0]);
     let compact = (width < 810.0).then_some(width);
@@ -1954,8 +1888,8 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .center_y()
         .gap(8.0)
         .flex_wrap()
-        .child(back)
-        .child(heading("Actors Studio", kit).role("heading").grow(1.0))
+        .children(back)
+        .child(heading("Actors", kit).role("heading").grow(1.0))
         .children(browsing.then(|| {
             ActionButton::new("Refresh records")
                 .key("actor-catalog-refresh")
@@ -1973,6 +1907,17 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 preferences,
                 kit,
             )
+        }))
+        .children(state.permission(Permission::MaintainBackend).then(|| {
+            ActionButton::new("Actor maintenance")
+                .key("actors-maintenance")
+                .finish(MetalFinish::Gunmetal)
+                .on_press_tx(|state: &mut State, tx| {
+                    if state.connected() && state.permission(Permission::MaintainBackend) {
+                        state.navigate_destination(Page::Seed, tx);
+                    }
+                })
+                .build(kit, preferences, None)
         }));
     let search = TextInput::new(&state.brain.query)
         .label("Search actors")
@@ -1991,13 +1936,19 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         actor_search_results(state, preferences, kit, compact)
     };
     let rows = actors::loaded(state);
-    let results = if compact.is_some() && !rows.is_empty() {
+    let results = if !state.brain.showing_detail && !rows.is_empty() {
         rune::col()
             .child(
-                Collapsible::new(format!("Coverage · {} loaded", rows.len()), false)
-                    .ghost()
-                    .child(actors::coverage(state, kit))
-                    .build(kit),
+                Collapsible::new(
+                    format!("Coverage · {} loaded", rows.len()),
+                    state.brain.coverage_open,
+                )
+                .ghost()
+                .child(actors::coverage(state, kit))
+                .on_toggle(|state: &mut State| {
+                    state.brain.coverage_open = !state.brain.coverage_open;
+                })
+                .build(kit),
             )
             .child(records)
     } else {
@@ -2016,15 +1967,11 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             state.load_actor_catalog();
         }
     });
-    let body = if compact.is_some() {
+    let body = if compact.is_some() || !state.brain.showing_detail {
         list
     } else {
         let rail = (width * 0.29).clamp(260.0, 344.0);
-        let pane = if state.brain.showing_detail {
-            dossier(state, preferences, kit, width - rail)
-        } else {
-            actors::coverage(state, kit)
-        };
+        let pane = dossier(state, preferences, kit, width - rail);
         rune::row()
             .w_full()
             .min_h(0.0)
@@ -2199,13 +2146,13 @@ fn actor_record(
                         rune::text(hit.label.clone())
                             .font(kit.ty.ui_medium)
                             .color(kit.c.text_base)
-                            .truncate(),
+                            .wrap_anywhere(),
                     )
                     .child(
                         rune::text(hit.actor_id.clone())
                             .font(kit.ty.small)
                             .color(kit.c.text_muted)
-                            .truncate(),
+                            .wrap_anywhere(),
                     ),
             )
             .child(
@@ -2441,159 +2388,126 @@ mod tests {
     }
 
     #[test]
-    fn status_exposes_the_checklist_and_fixed_controls_at_both_sizes() {
-        let assert_health = |runtime: &Runtime<State>, label| {
-            let elements = runtime.elements();
-            let trigger = elements
-                .iter()
-                .find(|element| {
-                    !element.exiting && element.path.ends_with("/status-checks-toggle/trigger")
-                })
-                .expect("Health disclosure");
-            assert_eq!(trigger.role, "button");
-            assert_eq!(trigger.label.as_deref(), Some(label));
-            let trigger_path = format!("{}/", trigger.path);
-            assert!(elements.iter().any(|element| {
-                !element.exiting
-                    && element.path.starts_with(&trigger_path)
-                    && element.key.as_deref() == Some("workstation-health-icon")
-                    && !element.focusable
-                    && element.visible[2] > 0.0
-                    && element.visible[3] > 0.0
-            }));
-            assert!(elements.iter().any(|element| {
-                !element.exiting
-                    && element.path.starts_with(&trigger_path)
-                    && element.text.as_deref() == Some("Health")
-                    && element.visible[2] > 0.0
-                    && element.visible[3] > 0.0
-            }));
-        };
+    fn today_discloses_activity_and_keeps_workstation_setup_reachable_at_both_sizes() {
+        use crate::workspace_navigation::WorkspaceRoute;
+
         for size in [(1180.0, 780.0), (640.0, 480.0)] {
-            let runtime = runtime(Page::Workstation, false, size);
-            let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains("Workstation Status"));
-            assert_health(&runtime, "Health · Backend offline");
-            let elements = runtime.elements();
-            let status = elements
-                .iter()
-                .find(|element| element.key.as_deref() == Some("workstation-status-content"))
-                .expect("Workstation Status region");
-            let status_path = format!("{}/", status.path);
-            for key in [
-                "workstation-health-card",
-                "workstation-active-work",
-                "workstation-activity",
-            ] {
-                assert!(
-                    elements.iter().any(|element| {
-                        element.key.as_deref() == Some(key)
-                            && element.path.starts_with(&status_path)
-                    }),
-                    "{key} must be in the main Status display"
-                );
-            }
-            assert!(!elements
-                .iter()
-                .filter_map(|element| element.text.as_deref())
-                .any(|text| {
-                    text.eq_ignore_ascii_case("Workstation Status")
-                        || text == "Embedded · Connected"
-                }));
-            assert!(runtime.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
-            assert!(runtime.find(super::WORKSTATION_CONNECTION_TOGGLE).is_none());
-            assert!(runtime.find("backend-readiness-checks").is_none());
-            assert!(runtime.find("gateway-backend-card").is_none());
-            assert!(runtime.find("workstation-services").is_none());
-            assert!(runtime.find("workstation-jobs-counts").is_none());
-            assert!(runtime.find("readiness-status-table").is_none());
+            let mut offline = runtime(Page::Workstation, false, size);
+            offline.set_system_reduced_motion(true);
+            let mut clock = 0.05;
+            offline.frame(clock);
+            assert_eq!(offline.state.workspace_route(), WorkspaceRoute::Today);
+            let tree = offline.accessibility_json().to_string();
+            assert!(tree.contains("Health · Backend offline"));
             assert!(!tree.contains("Workstation activity: registration required"));
             assert!(!tree.contains("Permitted shared backend reads"));
             for key in [
+                "workstation-health-card",
+                "workstation-active-work",
+                "workstation-attention",
+                "workstation-activity-toggle",
+            ] {
+                assert!(offline.find(key).is_some(), "{key} is part of Today");
+            }
+            for key in [
+                "workstation-activity",
+                "backend-readiness-checks",
+                "gateway-backend-card",
+                "workstation-services",
+                "workstation-jobs-counts",
+                "readiness-status-table",
                 "gateway-origin",
-                "workstation-diagnostics-toggle",
                 "gateway-token-file",
                 "disconnect",
-                "registration-ensure",
                 "workspace-create",
-                "refresh-checks",
                 "dataset-upload",
                 "sidebar-context-footer",
-                "workstation-setup-gateway",
-                "workstation-overview",
                 "nav-seed",
             ] {
-                assert!(runtime.find(key).is_none(), "retired status control {key}");
+                assert!(
+                    offline.find(key).is_none(),
+                    "{key} stays out of offline Today"
+                );
             }
-            assert!(runtime.find("nav-workstation").is_some());
-            assert!(runtime.find("nav-setup").is_some());
+            click_within(
+                &mut offline,
+                "workstation-activity-toggle",
+                size,
+                &mut clock,
+            );
+            assert!(offline.find("workstation-activity").is_some());
+            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
+                click_within(&mut offline, "workspace-areas", size, &mut clock);
+            }
+            assert!(offline.find("nav-workstation").is_some());
+            assert!(offline.find("nav-datasets").is_some());
+            click_within(
+                &mut offline,
+                super::WORKSTATION_FOLDER_TOGGLE,
+                size,
+                &mut clock,
+            );
+            assert!(offline.find("workstation-folder-choose").is_some());
+            assert!(offline.find("workstation-status-actions").is_some());
             assert!(
-                runtime.state.intents.is_empty(),
-                "rendering status cannot submit work"
+                offline.state.intents.is_empty(),
+                "disclosure does not submit work"
             );
 
-            let mut stale_page = crate::State::fixture();
-            stale_page.page = Page::Brain;
-            let mut guarded = Runtime::new(
-                stale_page,
-                crate::app::view,
-                size,
-                Env {
-                    system_dark: true,
-                    scale: 1.0,
-                },
-            );
-            guarded.frame(0.0);
-            let guarded_tree = guarded.accessibility_json().to_string();
-            assert!(guarded_tree.contains("Workstation Status"));
-            assert!(guarded.find("nav-brain").is_none());
+            let guarded = runtime(Page::Brain, false, size);
+            assert_eq!(guarded.state.workspace_route(), WorkspaceRoute::Datasets);
+            assert!(guarded.find("workspace-unavailable").is_some());
+            assert!(guarded.state.intents.is_empty());
 
             let mut connected = Runtime::new(
                 crate::tests::registered_fixture(),
-                crate::app::view,
+                app::view,
                 size,
-                Env {
-                    system_dark: true,
-                    scale: 1.0,
-                },
+                Env::new(true, 1.0),
             );
+            connected.set_system_reduced_motion(true);
             connected.frame(0.0);
-            assert!(connected
-                .accessibility_json()
-                .to_string()
-                .contains("Workstation Status"));
-            assert_health(&connected, "Health · Health unchecked");
-            assert!(connected.find("workstation-status-header").is_none());
-            assert!(connected.find("workstation-registration-id").is_none());
-            assert!(connected.find("workstation-health").is_none());
-            assert!(connected.find("workstation-services").is_none());
-            assert!(connected.find("workstation-jobs-counts").is_none());
-            assert!(connected.find("host-resources-card").is_none());
+            clock = 0.05;
+            connected.frame(clock);
+            for key in [
+                "gateway-backend-card",
+                "workstation-registration-id",
+                "workstation-services",
+                "workstation-jobs-counts",
+                "host-resources-card",
+            ] {
+                assert!(connected.find(key).is_none(), "{key} stays outside Today");
+            }
             assert!(connected.find("toolbar-telemetry").is_some());
-
             connected.update(|state, _| state.navigate(Page::Brain));
-            connected.frame(1.0 / 60.0);
-            assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_none());
-            let elements = connected.elements();
-            let home = elements
-                .iter()
+            clock += 1.0 / 60.0;
+            connected.frame(clock);
+            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
+                click_within(&mut connected, "workspace-areas", size, &mut clock);
+            }
+            assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
+            let home = connected
+                .elements()
+                .into_iter()
                 .find(|element| element.key.as_deref() == Some("nav-workstation"))
-                .expect("brand Home button");
+                .expect("brand Today button");
             assert_eq!(home.role, "button");
-            assert_eq!(home.label.as_deref(), Some("Home"));
-            let logo_path = format!("{}/startup-rail-mark-slot", home.path);
-            assert!(elements.iter().any(|element| element.path == logo_path));
-            assert!(connected.find("sidebar-workstation-heading").is_none());
+            assert_eq!(home.label.as_deref(), Some("Return to Today"));
+            assert!(connected.find("brand-mark").is_some());
             connected.update(|_, tx| tx.focus("nav-workstation", true));
-            connected.frame(2.0 / 60.0);
+            clock += 1.0 / 60.0;
+            connected.frame(clock);
             connected.key(KeyEvent {
                 key: Key::Enter,
                 mods: Mods::default(),
             });
-            connected.frame(3.0 / 60.0);
-            assert_eq!(connected.state.page, Page::Workstation);
-            let mut clock = 3.0 / 60.0;
-            assert!(connected.find("gateway-backend-card").is_none());
+            clock += 1.0 / 60.0;
+            connected.frame(clock);
+            assert_eq!(connected.state.workspace_route(), WorkspaceRoute::Today);
+
+            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
+                click_within(&mut connected, "workspace-areas", size, &mut clock);
+            }
             click_within(
                 &mut connected,
                 "open-workstation-settings",
@@ -2601,8 +2515,6 @@ mod tests {
                 &mut clock,
             );
             assert!(connected.find("gateway-backend-card").is_some());
-            assert!(connected.find("status-checks-toggle/trigger").is_some());
-            assert!(connected.find("workstation-runtime-card").is_none());
             let diagnostics_tree = connected.accessibility_json().to_string();
             for label in [
                 "Backend connection",
@@ -3173,43 +3085,21 @@ mod tests {
             if reduced_motion {
                 let mut clock = 3.0 / 60.0;
                 let size = (640.0, 480.0);
-                let connect_key = super::WORKSTATION_CONNECTION_TOGGLE;
-                assert!(runtime.find(super::CONNECT_CHEVRON).is_none());
-                let collapsed_connect = runtime.presented(connect_key).expect("Connect avatar").0;
-                click_within(&mut runtime, connect_key, size, &mut clock);
-                let elements = runtime.elements();
-                let element = |key: &str| {
-                    elements
-                        .iter()
-                        .find(|item| item.key.as_deref() == Some(key))
-                        .unwrap_or_else(|| panic!("expected expanded Connect control {key}"))
-                };
-                let seed = element(super::CONNECT_SEED_ACTORS);
-                assert_eq!(seed.label.as_deref(), Some("Seed actors"));
-                assert_eq!(seed.visible, seed.rect);
-                let chevron = element(super::CONNECT_CHEVRON);
-                let power = element(super::CONNECT_EMBEDDED);
-                let connect = element(connect_key);
-                let center_x = |rect: [f32; 4]| rect[0] + rect[2] * 0.5;
-                assert_eq!(
-                    (seed.rect[2], seed.rect[3], seed.radius),
-                    (44.0, 44.0, 22.0)
+                click_within(&mut runtime, "workspace-areas", size, &mut clock);
+                click_within(
+                    &mut runtime,
+                    super::WORKSTATION_FOLDER_TOGGLE,
+                    size,
+                    &mut clock,
                 );
-                assert!((center_x(seed.rect) - center_x(connect.rect)).abs() < 0.5);
-                assert_eq!(connect.rect, collapsed_connect);
-                assert_eq!(chevron.visible, chevron.rect);
-                assert!((center_x(chevron.rect) - center_x(connect.rect)).abs() < 0.5);
-                assert!((center_x(chevron.rect) - center_x(power.rect)).abs() < 0.5);
-                assert!(power.rect[1] + power.rect[3] <= chevron.rect[1]);
-                assert!(chevron.rect[1] + chevron.rect[3] <= connect.rect[1]);
-                assert!(!chevron.focusable);
-                assert!(!runtime
-                    .accessibility_json()
-                    .to_string()
-                    .contains(super::CONNECT_CHEVRON));
-                click_within(&mut runtime, connect_key, size, &mut clock);
-                assert!(runtime.find(super::CONNECT_CHEVRON).is_none());
-                click_within(&mut runtime, connect_key, size, &mut clock);
+                let seed = runtime
+                    .elements()
+                    .into_iter()
+                    .find(|item| item.key.as_deref() == Some(super::CONNECT_SEED_ACTORS))
+                    .expect("scoped Workstation Seed actors action");
+                assert_eq!(seed.label.as_deref(), Some("Seed actors"));
+                assert!(seed.focusable);
+                assert!(seed.path.contains("/workstation-status-actions/"));
                 click_within(&mut runtime, super::CONNECT_SEED_ACTORS, size, &mut clock);
             } else {
                 runtime.key(KeyEvent {
@@ -3385,21 +3275,31 @@ mod tests {
                     scale: 1.0,
                 },
             );
+            rt.on_key = app::spec().on_key;
             let mut clock = 0.0;
             rt.frame(clock);
             clock += 1.0 / 60.0;
             rt.frame(clock);
 
-            if size.0 < 820.0 {
-                assert!(
-                    rt.find("compact-icon-rail").is_some(),
-                    "640x480 must collapse sidebar into compact-icon-rail"
-                );
+            assert!(rt.find("compact-icon-rail").is_none());
+            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
+                assert!(rt.find("nav-jobs").is_none());
+                assert!(rt.find("nav-workstation").is_some());
+                click_within(&mut rt, "workspace-areas", size, &mut clock);
+                assert!(rt.find("nav-workstation").is_some());
+                assert!(rt.find("nav-jobs").is_some());
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                clock += 1.0 / 60.0;
+                rt.frame(clock);
+                assert!(rt.find("workspace-areas-menu").is_none());
             } else {
-                assert!(rt.find("compact-icon-rail").is_none());
+                assert!(rt.find("workspace-areas").is_none());
+                assert!(rt.find("nav-workstation").is_some());
+                assert!(rt.find("nav-jobs").is_some());
             }
-            assert!(rt.find("nav-workstation").is_some());
-            assert!(rt.find("nav-jobs").is_some());
             assert!(rt.find("inbox-toggle").is_some());
             let jobs_tree = rt.accessibility_json().to_string();
             assert!(jobs_tree.contains("1 job") && !jobs_tree.contains("1 jobs"));

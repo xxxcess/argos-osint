@@ -132,6 +132,9 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         "watch_head",
         "watch_entry",
         "watch_hour",
+        "studio_case",
+        "studio_review",
+        "studio_request",
     ] {
         assert!(info.contains(&format!("\"{table}\"")), "missing {table}");
     }
@@ -140,8 +143,8 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
     assert_eq!(again.previous, SCHEMA_VERSION);
     // The 48 v6 modules plus pairing, registry, cycle history, reset, origin,
     // actions, setup, classifier activation, actor search, uploads, Inbox QA,
-    // BBK, dataset analysis and Watch.
-    assert_eq!(bootstrap::schemas().len(), 62);
+    // BBK, dataset analysis, Watch and Studio.
+    assert_eq!(bootstrap::schemas().len(), 63);
     for (table, index) in [
         ("native_pairing", "native_pairing_token"),
         ("native_pairing", "native_pairing_credential"),
@@ -369,7 +372,7 @@ async fn ensure_schema_upgrades_v17_without_rewriting_actor_or_bbk_records() {
     let db = server.raw_root("argos", "bootstrap_v17_upgrade").await;
     for (_, schema) in bootstrap::schemas()
         .into_iter()
-        .filter(|(name, _)| !matches!(*name, "analysis" | "watch"))
+        .filter(|(name, _)| !matches!(*name, "analysis" | "watch" | "studio"))
     {
         db.query(schema).await.unwrap().check().unwrap();
     }
@@ -420,7 +423,7 @@ async fn watch_upgrade_preserves_v21_analysis_and_starts_empty() {
     };
     let db = server.raw_root("argos", "watch_upgrade").await;
     for (name, schema) in bootstrap::schemas() {
-        if name != "watch" {
+        if !matches!(name, "watch" | "studio") {
             db.query(schema).await.unwrap().check().unwrap();
         }
     }
@@ -452,6 +455,45 @@ async fn watch_upgrade_preserves_v21_analysis_and_starts_empty() {
         .take::<Vec<surrealdb::types::RecordId>>(1usize)
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn studio_v23_upgrade_preserves_existing_watch_history() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.raw_root("argos", "studio_upgrade").await;
+    for (name, schema) in bootstrap::schemas() {
+        if name != "studio" {
+            db.query(schema).await.unwrap().check().unwrap();
+        }
+    }
+    db.query(
+        "CREATE watch_entry:retained SET owner='one', warning_ring=false, observation_id=3,
+            is_warning=false, reviewed=false, payload='retained' RETURN NONE;
+         UPSERT storage_meta:schema SET version=22, applied_at='before' RETURN NONE;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    let upgrade = ensure_schema(&db).await.unwrap();
+    assert_eq!((upgrade.previous, upgrade.version), (22, SCHEMA_VERSION));
+    let mut result = db
+        .query(
+            "SELECT VALUE observation_id FROM ONLY watch_entry:retained;
+             SELECT VALUE case_id FROM studio_case;
+             SELECT VALUE payload FROM studio_review;
+             SELECT VALUE target_id FROM studio_request;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(result.take::<Option<i64>>(0usize).unwrap(), Some(3));
+    for index in 1usize..=3 {
+        assert!(result.take::<Vec<String>>(index).unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -490,6 +532,12 @@ async fn watch_preserves_owner_decisions_and_review_state_across_reopen() {
     let batch = [file.clone(), warning.clone()];
     watch::append(&repo, "one", &batch).await.unwrap();
     assert!(watch::review(&repo, "two", 3, true).await.is_err());
+    assert_eq!(watch::observation(&repo, "two", 3).await.unwrap(), None);
+    assert_eq!(watch::observation(&repo, "one", 2).await.unwrap(), None);
+    assert_eq!(
+        watch::observation(&repo, "one", 1).await.unwrap(),
+        Some(file.clone())
+    );
     assert!(watch::review(&repo, "one", 1, true).await.is_err());
     assert!(watch::latest(&repo, "two", 10).await.unwrap().is_empty());
     watch::append(&repo, "two", &batch).await.unwrap();
@@ -512,6 +560,14 @@ async fn watch_preserves_owner_decisions_and_review_state_across_reopen() {
     assert_eq!(
         watch::latest(&repo, "one", 2).await.unwrap(),
         [file, reviewed.clone()]
+    );
+    assert_eq!(
+        watch::observation(&repo, "one", 3).await.unwrap(),
+        Some(reviewed.clone())
+    );
+    assert_eq!(
+        watch::observation(&repo, "two", 3).await.unwrap(),
+        Some(warning.clone())
     );
     assert_eq!(watch::warnings(&repo, "one", 1).await.unwrap(), [reviewed]);
     assert_eq!(watch::latest(&repo, "two", 2).await.unwrap(), batch);

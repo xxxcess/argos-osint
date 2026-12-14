@@ -1,6 +1,8 @@
 //! Native launch arguments and the one application-owned asynchronous runtime.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -168,9 +170,12 @@ pub fn run() -> anyhow::Result<()> {
     let init_services = services.clone();
     // Explicit gateway launches bypass the interactive Embedded folder picker.
     let interactive_startup = options.api_origin.is_none() && options.api_token_file.is_none();
-    let app = App::new(app::spec())
+    let settings_window = Rc::new(Cell::new(None));
+    let initial_settings = settings_window.clone();
+    let mut app = App::new(app::spec())
         .init(move || {
             let mut state = State::with_services(init_services.clone());
+            state.settings_window = initial_settings.take().unwrap_or_default();
             state.connection_profiles.operator_token_override = options.api_token_file.is_some();
             state.connection_profiles.launch_override =
                 options.api_origin.is_some() || options.api_token_file.is_some();
@@ -210,13 +215,16 @@ pub fn run() -> anyhow::Result<()> {
             }
         })
         .on_focus(|state, focused, _| {
-            state.pairing_focus(focused);
+            if !state.settings_window.owns_pairing(state.connection.epoch) {
+                state.pairing_focus(focused);
+            }
             if focused {
                 state.accessibility.invalidate();
             }
         })
         .on_close(|state, _| state.close_window_cleanup())
         .on_quit(|state, _| state.quit_cleanup());
+    settings_window.set(Some(crate::settings_window::install(&mut app)));
     services
         .install_ui(app.handle())
         .map_err(anyhow::Error::msg)?;

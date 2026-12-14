@@ -1,5 +1,7 @@
 {
   "events": [
-    { "t": 0.2, "type": "click", "key": "open-workstation-settings" }
+    { "t": 0.1, "type": "click", "key": "workspace-command-trigger" },
+    { "t": 0.25, "type": "type", "text": "settings", "every": 0.015 },
+    { "t": 0.45, "type": "key", "name": "Enter" }
   ]
 }

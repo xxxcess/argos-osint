@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 700" role="img" aria-labelledby="bbk-flow-title bbk-flow-desc">
 <title id="bbk-flow-title">BBK app: native client, Embedded service, engine and storage</title>
-<desc id="bbk-flow-desc">The native app renders BBK and confirms AP spends in the right-side Unit Controls section. Private IPC carries commands and revision-scoped progress to the registered workstation. The Embedded BBK service builds a view for the active unit. The deterministic planner selects a primitive from the active unit’s observation in V4. The rules engine commits actions, ghost acquisition and other causal events to the shared datastore. The right panel narrates committed actions and Data → BBK replays recorded turns.</desc>
+<desc id="bbk-flow-desc">The native app renders BBK and confirms AP spends in the right-side Unit Controls section. Private IPC carries commands and revision-scoped progress to the registered workstation. The Embedded BBK service builds a view for the active unit. The deterministic planner selects a primitive from the active unit’s observation in V4. The rules engine commits actions, ghost acquisition and other causal events to the shared datastore. The right panel narrates committed actions and Collections → BBK replays recorded turns.</desc>
 <defs><marker id="bbk-flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4f5d75"/></marker></defs>
 <style>text{font-family:Geist,system-ui,sans-serif;fill:#2d3142}.label{font-size:20px;font-weight:600}.note{font-size:16px}.zone{font-size:13px;font-weight:600;letter-spacing:1px}.node{fill:#fff;stroke:#4f5d75}.accent{fill:#fff6ed;stroke:#eb6c36}.edge{fill:none;stroke:#4f5d75;stroke-width:2;marker-end:url(#bbk-flow-arrow)}.minor{fill:#4f5d75;font-size:14px}.code{font-family:'Geist Mono',ui-monospace,monospace;font-size:14px}</style>
 <rect width="1320" height="700" fill="#f5f5f5"/>
@@ -15,8 +15,8 @@
 <path d="M928 392H868" class="edge"/>
 
 <rect x="48" y="96" width="360" height="164" rx="6" class="accent"/>
-<text x="64" y="128" class="label">Workstation Status → Apps</text>
-<text x="64" y="158" class="note">Launch BBK below Health when ready</text>
+<text x="64" y="128" class="label">Work → BBK</text>
+<text x="64" y="158" class="note">Start or resume an available game</text>
 <text x="64" y="186" class="note">Drag traces a path, priced live in AP</text>
 <text x="64" y="214" class="note">Confirm AP spends in Unit Controls</text>
 <text x="64" y="242" class="note">End Turn sends directly</text>
@@ -50,7 +50,7 @@
 <text x="944" y="466" class="note">One revision-guarded tx per action</text>
 
 <rect x="48" y="320" width="360" height="164" rx="6" class="node"/>
-<text x="64" y="352" class="label">Data → BBK timeline</text>
+<text x="64" y="352" class="label">Collections → BBK timeline</text>
 <text x="64" y="382" class="note">Paged sessions, newest first</text>
 <text x="64" y="410" class="note">Turn snapshots + event log</text>
 <text x="64" y="438" class="note">Replay never rolls or spends AP</text>

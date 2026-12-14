@@ -16,6 +16,7 @@ use crate::app;
 use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
+use crate::workspace_navigation::WorkspaceRoute;
 
 fn runtime(page: Page, preferences: FixtureAccessibility) -> Runtime<State> {
     let mut state = State::fixture();
@@ -55,6 +56,15 @@ fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access()
                 runtime.presented("workspace-body").unwrap().0[2],
                 "{page:?} uses the full workspace at {width}"
             );
+            if width < crate::workspace_navigation::COMPACT_WIDTH {
+                assert!(runtime.find("open-workstation-settings").is_none());
+                let (x, y) = runtime
+                    .find("workspace-areas")
+                    .expect("Areas at compact width");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.1);
+            }
             assert!(runtime.find("open-workstation-settings").is_some());
             assert!(runtime.find("nav-workstation").is_some());
         }
@@ -75,7 +85,7 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
     for mut rt in [disconnected_satin, disconnected_matte] {
         rt.frame(0.0);
         assert!(rt.find("nav-workstation").is_some());
-        assert!(rt.find("nav-setup").is_some());
+        assert!(rt.find("nav-datasets").is_some());
         assert!(rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
         assert!(rt
             .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
@@ -110,10 +120,10 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         matte.frame(0.0);
         assert!(satin.find("nav-seed").is_none());
         assert!(matte.find("nav-seed").is_none());
-        let page_tab = (page != Page::Seed).then(|| format!("nav-{}", page.key()));
+        let page_tab = format!("nav-{}", WorkspaceRoute::from_page(page).key());
         for key in ["inbox-toggle".to_owned(), "nav-workstation".to_owned()]
             .into_iter()
-            .chain(page_tab)
+            .chain([page_tab])
         {
             let satin_box = satin
                 .presented(&key)
@@ -218,8 +228,14 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         .find("readiness-trigger-classifier_inference")
         .is_some());
 
-    runtime.update(|_, tx| tx.focus("status-checks-toggle", true));
+    let (x, y) = runtime
+        .find("today-health-details")
+        .expect("Today health details");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
     runtime.frame(1.0 / 60.0);
+    runtime.update(|_, tx| tx.focus("status-checks-toggle", true));
+    runtime.frame(2.0 / 60.0);
     assert!(runtime.elements().iter().any(|element| {
         element.focused && element.path.ends_with("/status-checks-toggle/trigger")
     }));
@@ -228,12 +244,12 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         mods: Mods::default(),
     };
     runtime.key(space());
-    runtime.frame(2.0 / 60.0);
+    runtime.frame(3.0 / 60.0);
     let collapsed = runtime.accessibility_json().to_string();
     assert!(collapsed.contains("Health · Checks unresolved"));
     assert!(runtime.find("readiness-trigger-gateway").is_none());
     runtime.key(space());
-    runtime.frame(3.0 / 60.0);
+    runtime.frame(4.0 / 60.0);
 
     let tree = runtime.accessibility_json().to_string();
     let unsynced_glyph = runtime
@@ -257,7 +273,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.update(|state, _| {
         state.connection.status = crate::connection::ConnectionStatus::Disconnected;
     });
-    runtime.frame(4.0 / 60.0);
+    runtime.frame(5.0 / 60.0);
     let offline = runtime.accessibility_json().to_string();
     assert!(offline.contains("Health · Backend offline"));
     assert!(offline.contains("Connect a backend to see status checks."));
@@ -415,8 +431,9 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
                 "nav-workstation",
                 "status-checks-toggle/trigger",
                 "workstation-folder-toggle",
-                "workstation-connection-toggle",
                 "workstation-folder-choose",
+                "workstation-connection-embedded",
+                "workstation-connection-distributed",
             ],
         ),
         (
@@ -474,32 +491,23 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
                     .fill
                     .a
             };
-            assert_eq!(alpha(&satin, "workstation-status-actions"), 0.0);
-            assert_eq!(alpha(&matte, "workstation-status-actions"), 0.0);
-            let avatar = crate::views::WORKSTATION_FOLDER_TOGGLE;
-            let satin_alpha = alpha(&satin, avatar);
+            let switcher = crate::views::WORKSTATION_FOLDER_TOGGLE;
+            let satin_alpha = alpha(&satin, switcher);
             assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
-            assert_eq!(alpha(&matte, avatar), 1.0);
-            let connect = crate::views::WORKSTATION_CONNECTION_TOGGLE;
-            let satin_alpha = alpha(&satin, connect);
-            assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
-            assert_eq!(alpha(&matte, connect), 1.0);
+            assert_eq!(alpha(&matte, switcher), 1.0);
             for runtime in [&mut satin, &mut matte] {
-                assert!(runtime.find("workstation-connection-options").is_none());
+                assert!(runtime.find("workstation-status-actions").is_none());
                 runtime.set_system_reduced_motion(true);
-                let (x, y) = runtime
-                    .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
-                    .expect("Workstation avatar");
+                let (x, y) = runtime.find(switcher).expect("Workstation switcher");
                 runtime.pointer_down(x, y);
                 runtime.pointer_up(x, y);
                 runtime.frame(0.25);
-                assert!(runtime.find("workstation-folder-options").is_some());
-                assert!(runtime.find("workstation-connection-options").is_none());
-                assert!(!runtime
-                    .accessibility_json()
-                    .to_string()
-                    .contains("workstation-folder-chevron"));
+                assert!(runtime.find("workstation-status-actions").is_some());
+                assert!(runtime.find("workstation-connection-toggle").is_none());
             }
+            let satin_panel = alpha(&satin, "workstation-status-actions");
+            assert!(satin_panel > 0.0 && satin_panel < 1.0);
+            assert_eq!(alpha(&matte, "workstation-status-actions"), 1.0);
         }
 
         for key in keys {

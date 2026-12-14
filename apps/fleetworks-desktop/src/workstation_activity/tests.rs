@@ -94,6 +94,7 @@ fn readiness(state: &mut State, condition: ReadinessState) {
 fn status_runtime(mut state: State, size: (f32, f32)) -> Runtime<State> {
     state.page = crate::Page::Workstation;
     state.workstation_status_checks_open = false;
+    state.workstation_status.activity_open = true;
     let mut runtime = Runtime::new(
         state,
         crate::app::view,
@@ -111,13 +112,9 @@ fn status_runtime(mut state: State, size: (f32, f32)) -> Runtime<State> {
     let (panel, _) = runtime
         .presented("workstation-activity")
         .expect("Activity panel");
-    let (active, _) = runtime
-        .presented("workstation-active-work")
-        .expect("Active work panel");
-    assert_eq!(panel[3], active[3], "work panels at {size:?}");
     assert!(
-        (panel[3] - size.1 * 0.30).abs() < 0.1,
-        "Activity panel {panel:?} at {size:?}"
+        panel[3] <= size.1 - 48.0,
+        "activity fits below the toolbar at {size:?}"
     );
     runtime
 }
@@ -228,7 +225,9 @@ fn activity_fitting_page_waits_for_wheel_or_keyboard_and_caps_the_viewport() {
 
 #[test]
 fn activity_scroll_appends_five_then_the_remaining_older_rows() {
-    for size in [(1280.0, 480.0), (640.0, 800.0), (1100.0, 755.0)] {
+    // The same height constrains the feed across compact, medium and wide layouts.
+    // The separate fitting-page test covers a tall window and its explicit paging.
+    for size in [(1280.0, 480.0), (640.0, 480.0), (1100.0, 480.0)] {
         let state = activity_fixture(12, Source::Connection);
         let mut runtime = status_runtime(state, size);
         let (viewport, _) = runtime.presented(FEED_SCROLL).expect("Activity viewport");

@@ -148,6 +148,7 @@ pub(super) fn view(
         .iter()
         .position(|row| Some(row.index) == selection.evidence)
         .unwrap_or(0);
+    let inspection_open = selection.evidence == Some(rows[position].index);
     let selected = &rows[position];
     let start = position / PAGE * PAGE;
     let end = (start + PAGE).min(rows.len());
@@ -191,7 +192,7 @@ pub(super) fn view(
     if show_map && !selection.list {
         return body
             .child(map(actor, page, selected.index, width, kit))
-            .child(inspector(selected, timeline, preferences, kit));
+            .children(inspection_open.then(|| inspector(selected, timeline, preferences, kit)));
     }
     let mut undated = false;
     for row in page {
@@ -238,7 +239,7 @@ pub(super) fn view(
             );
         }
         body = body.child(tile);
-        if active {
+        if active && inspection_open {
             body = body.child(inspector(row, timeline, preferences, kit));
         }
     }
@@ -522,8 +523,10 @@ mod tests {
                     scale: 1.0,
                 },
             );
+            runtime.set_system_reduced_motion(true);
             runtime.frame(0.0);
             runtime.frame(0.25);
+            assert!(runtime.find("actor-inspector").is_none());
             let elements = runtime.elements();
             let panel = |key: &str| {
                 elements
@@ -547,7 +550,23 @@ mod tests {
                 })
                 .expect("the map tile retains the full evidence label");
             assert!(contained(&tile_text.rect, &tile.rect));
-            let record_text = elements
+
+            runtime.update(|_, tx| tx.scroll_into_view("actor-evidence-0"));
+            runtime.frame(0.35);
+            let (x, y) = runtime
+                .find("actor-evidence-0")
+                .expect("inspectable record");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.45);
+            assert_eq!(runtime.state.brain.studio.evidence, Some(0));
+
+            let inspected = runtime.elements();
+            let inspector = inspected
+                .iter()
+                .find(|element| element.key.as_deref() == Some("actor-inspector"))
+                .expect("activation opens the actor inspector");
+            let record_text = inspected
                 .iter()
                 .find(|element| {
                     element.text.as_deref().is_some_and(|text| {
@@ -555,7 +574,7 @@ mod tests {
                     })
                 })
                 .expect("the inspector preserves the full linked record ID");
-            assert!(contained(&record_text.rect, &panel("actor-inspector").rect));
+            assert!(contained(&record_text.rect, &inspector.rect));
             assert!(
                 record_text.rect[3] > 24.0,
                 "the linked record ID wraps at {size:?}"

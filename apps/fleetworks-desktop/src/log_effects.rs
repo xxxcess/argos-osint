@@ -23,11 +23,15 @@ use crate::logs::LogTicket;
 
 impl State {
     pub fn reveal_operational_logs(&mut self) {
+        let opening = self.activity_tab != ActivityTab::Logs;
         if self.page != Page::Jobs {
             self.backend.animate_jobs_pane = false;
         }
         self.page = Page::Jobs;
         self.select_activity_tab(ActivityTab::Logs);
+        if opening {
+            self.refresh_operational_logs();
+        }
         if matches!(&self.backend.detail, Load::Ready(_)) {
             self.reveal_control(logs::SECTION_KEY);
         }
@@ -94,6 +98,7 @@ impl State {
         self.scoped_logs.set_visible(
             self.page == Page::Jobs
                 && self.backend.selected_job.is_some()
+                && self.activity_tab == ActivityTab::Logs
                 && self.scoped_logs.window_focused,
         );
     }

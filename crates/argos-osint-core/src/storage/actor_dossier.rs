@@ -8,10 +8,34 @@ use surrealdb::types::SurrealValue;
 
 use super::jobs::{rid, run, take};
 use super::repo::Repository;
-use super::tx::{run_tx, RetryPolicy};
+use super::tx::{run_tx, RetryPolicy, Tx, TxError};
 use crate::actor_catalog::Actor;
 use crate::brain_topology::{TopologyEdge, TopologyEdgeKind, TopologyNode, TopologyNodeKind};
 use crate::store::AtlasArticleRow;
+
+/// Resolve the current title of an exact active actor for case membership.
+/// A redirected identity remains unavailable in the case until explicitly replaced.
+pub async fn exact_title(repo: &Repository, actor_id: &str) -> Result<Option<String>> {
+    Ok(run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+        exact_title_in(&tx, actor_id).await
+    })
+    .await?
+    .value)
+}
+
+pub(super) async fn exact_title_in(tx: &Tx, actor_id: &str) -> Result<Option<String>, TxError> {
+    let mut response = run(
+        tx,
+        tx.query(
+            "SELECT VALUE display_name FROM ONLY $actor
+             WHERE $memory.lifecycle='active' AND $memory.memory_kind='actor'",
+        )
+        .bind(("actor", rid("brain_actor", actor_id)))
+        .bind(("memory", rid("memory", actor_id))),
+    )
+    .await?;
+    take(&mut response, 0)
+}
 
 #[derive(SurrealValue)]
 struct ProfileRow {

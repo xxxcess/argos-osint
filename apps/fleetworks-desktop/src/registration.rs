@@ -57,8 +57,11 @@ impl State {
         self.close_actor_catalog();
         self.watch = Default::default();
         self.analysis = Default::default();
+        self.studio_workspace = Default::default();
+        self.workspace_return = None;
+        self.commands.close();
         self.data_catalog = Default::default();
-        self.close_bbk_data();
+        self.reset_bbk_authority();
         self.reveal = None;
         self.tool_key_dialog = false;
         self.registration.request = None;
@@ -162,8 +165,11 @@ impl State {
                 {
                     self.reset_inbox_for_authority();
                     self.analysis = Default::default();
+                    self.studio_workspace = Default::default();
+                    self.workspace_return = None;
+                    self.commands.close();
                     self.data_catalog = Default::default();
-                    self.close_bbk_data();
+                    self.reset_bbk_authority();
                 }
                 self.registration.context = Some(registered.context);
                 self.sync_jobs_binding();
@@ -177,8 +183,11 @@ impl State {
                 if self.registration.context.is_some() {
                     self.reset_inbox_for_authority();
                     self.analysis = Default::default();
+                    self.studio_workspace = Default::default();
+                    self.workspace_return = None;
+                    self.commands.close();
                     self.data_catalog = Default::default();
-                    self.close_bbk_data();
+                    self.reset_bbk_authority();
                 }
                 self.registration.context = None;
                 self.sync_jobs_binding();

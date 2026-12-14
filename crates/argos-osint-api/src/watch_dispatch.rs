@@ -202,3 +202,35 @@ impl LocalGateway {
         super::json_payload(snapshot)
     }
 }
+
+/// Resolve one retained observation from the authenticated Embedded registration.
+pub(crate) async fn exact_observation(
+    state: &crate::ApiState,
+    context: &ResolvedRequest,
+    id: u64,
+) -> Result<fleetworks_contracts::watch::Observation, crate::ApiError> {
+    if state.workspace_root.is_none() || id == 0 || i64::try_from(id).is_err() {
+        return Err(crate::missing());
+    }
+    if context.purpose() != CredentialPurpose::Native
+        || !context.permits(Permission::ReadWorkstationActivity)
+    {
+        return Err(ContextFailure::forbidden().into());
+    }
+    let registration = context.registered()?;
+    context.revalidate(&state.repo).await?;
+    let observation = argos_osint_core::storage::watch::observation(
+        &state.repo,
+        &registration.workstation_id,
+        id,
+    )
+    .await
+    .map_err(|_| {
+        crate::ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Vigil history is unavailable",
+        )
+    })?;
+    context.revalidate(&state.repo).await?;
+    observation.ok_or_else(crate::missing)
+}

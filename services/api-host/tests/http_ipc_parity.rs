@@ -880,6 +880,15 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             "intentional_exception",
             "Watch starts disabled on private Embedded IPC",
         );
+        assert_eq!(
+            client.watch_observation(1).await.unwrap_err(),
+            ClientError::Status(404)
+        );
+        report.record_ipc(
+            "watch_observation",
+            "intentional_exception",
+            "An absent scoped observation is unavailable over private IPC",
+        );
         let apps = client.apps().await.expect("apps over IPC");
         let bbk = apps
             .apps
@@ -1050,6 +1059,21 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             "watch",
             "intentional_exception",
             "Device monitoring is absent from Distributed HTTP",
+        );
+        assert_eq!(
+            client
+                .get_with_query::<serde_json::Value>(
+                    fleetworks_contracts::watch::WATCH_OBSERVATION_PATH,
+                    &fleetworks_contracts::watch::ObservationQuery { id: 1 },
+                )
+                .await
+                .unwrap_err(),
+            missing,
+        );
+        report.record_http(
+            "watch_observation",
+            "intentional_exception",
+            "Retained Watch observation lookup is absent from Distributed HTTP",
         );
         assert_eq!(client.apps().await.unwrap_err(), missing);
         assert_eq!(
@@ -2981,6 +3005,16 @@ async fn run_shared_flow(
             .expect("threads while Off")
             .is_empty());
         assert!(client
+            .qa_threads_with_vigil()
+            .await
+            .expect("versioned threads while Off")
+            .is_empty());
+        assert!(client
+            .latest_vigil_qa_turn()
+            .await
+            .expect("versioned latest while Off")
+            .is_none());
+        assert!(client
             .qa_thread_history(&QaThreadScope::General)
             .await
             .expect("general thread history while Off")
@@ -3227,6 +3261,8 @@ async fn run_shared_flow(
         assert_eq!(client.latest_qa_turn().await.unwrap_err(), missing);
         assert_eq!(client.qa_history().await.unwrap_err(), missing);
         assert_eq!(client.qa_threads().await.unwrap_err(), missing);
+        assert_eq!(client.qa_threads_with_vigil().await.unwrap_err(), missing);
+        assert_eq!(client.latest_vigil_qa_turn().await.unwrap_err(), missing);
         assert_eq!(
             client.open_qa_thread(&open_thread).await.unwrap_err(),
             missing
@@ -3280,6 +3316,8 @@ async fn run_shared_flow(
         "qa_latest",
         "qa_history",
         "qa_threads",
+        "qa_vigil_threads",
+        "qa_vigil_latest",
         "qa_open_thread",
         "qa_thread_history",
         "qa_delete_thread",

@@ -253,7 +253,7 @@ fn collapsed_threads_shortcut_opens_general_or_the_saved_thread_list() {
             visible(&runtime, THREAD_TITLE).label.as_deref(),
             Some("General")
         );
-        assert!(runtime.find(COMPOSER).is_some());
+        assert!(runtime.find(COMPOSER).is_none());
         assert!(runtime.find("inbox-qa-threads").is_none());
         assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
 

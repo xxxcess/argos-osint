@@ -40,9 +40,30 @@ impl Client {
         }
         self.post(crate::watch::WATCH_PATH, command).await
     }
+
+    /// Read exactly one retained observation from the registered Embedded workstation.
+    pub async fn watch_observation(
+        &self,
+        id: u64,
+    ) -> Result<crate::watch::Observation, ClientError> {
+        if !self.is_local_ipc() || self.registered_context.is_none() || id == 0 {
+            return Err(ClientError::InvalidRequest);
+        }
+        let observation: crate::watch::Observation = self
+            .get_with_query(
+                crate::watch::WATCH_OBSERVATION_PATH,
+                &crate::watch::ObservationQuery { id },
+            )
+            .await?;
+        if observation.id != id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(observation)
+    }
 }
 mod inbox_qa;
 mod resource_admission;
+mod studio;
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_QUERY_BYTES: usize = 8 * 1024;

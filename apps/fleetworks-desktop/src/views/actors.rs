@@ -232,16 +232,16 @@ pub(super) fn detail(
             ),
         );
     }
-    for (label, tab) in [
-        ("Dossier", DossierFacet::Overview),
-        ("Connections", DossierFacet::Associations),
-        ("Timeline", DossierFacet::Timeline),
-        ("Compare", DossierFacet::Compare),
-        ("Brief", DossierFacet::Brief),
+    for (key, label, tab) in [
+        ("Dossier", "Overview", DossierFacet::Overview),
+        ("Connections", "Graph", DossierFacet::Associations),
+        ("Timeline", "Timeline", DossierFacet::Timeline),
+        ("Brief", "Evidence", DossierFacet::Brief),
+        ("Compare", "Compare", DossierFacet::Compare),
     ] {
         tabs = tabs.child(
             control(
-                &format!("actor-tab-{label}"),
+                &format!("actor-tab-{key}"),
                 label,
                 tab == state.brain_facet,
                 kit,

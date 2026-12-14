@@ -14,6 +14,7 @@ use crate::app::Page;
 use crate::app::State;
 use crate::connection::RequestTask;
 use crate::data_catalog::CatalogOpener;
+use crate::workspace_navigation::WorkspaceRoute;
 
 pub(crate) const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
 pub(crate) const ACTOR_SEARCH: &str = "actor-search";
@@ -57,19 +58,37 @@ impl State {
         self.page == Page::Brain
             && self.actor_catalog_open
             && !self.bbk.data_open
-            && self.analysis.data.is_none()
+            && (self.analysis.data.is_none()
+                || matches!(
+                    self.workspace_destination,
+                    Some(WorkspaceRoute::Actors | WorkspaceRoute::Collections)
+                ))
     }
 
     pub(crate) fn open_actor_catalog(&mut self, tx: &mut Tx) {
         if !self.data_catalog_open() {
             return;
         }
+        self.enter_actor_catalog();
+        tx.focus("search-back", tx.focus_visible());
+    }
+
+    pub(crate) fn open_actor_catalog_from_library(&mut self, tx: &mut Tx) {
+        if self.page != Page::Brain || !self.connected() {
+            return;
+        }
+        if !self.actor_catalog_open {
+            self.enter_actor_catalog();
+        }
+        tx.focus(ACTOR_SEARCH, tx.focus_visible());
+    }
+
+    fn enter_actor_catalog(&mut self) {
         self.actor_catalog_open = true;
         self.load_actor_catalog();
         if !self.fixture && !self.readiness_pending() {
             self.refresh_readiness();
         }
-        tx.focus("search-back", tx.focus_visible());
     }
 
     pub(crate) fn open_actor_search(&mut self, tx: &mut Tx) {

@@ -24,14 +24,14 @@ selected source before generating final evidence. A dirty checkout is recorded
 as dirty and does not establish immutable commit-only provenance.
 
 Scenes `assistant-open`, `assistant-opaque`, `command-panel` and
-`command-panel-opaque` draw the Assistant dock (with a synthetic conversation)
+`command-panel-opaque` are baseline fixture names for a synthetic Assistant conversation
 and the command overlay in their glass and opaque forms, and `catalog` and
 `catalog-opaque` draw the component catalog. The Mac lane captures all six; the
 Linux lane captures the glass ones. They send nothing and use no
 backend.
 
 The `inbox-qa-ready` scene renders the empty production Inbox transcript
-and enough synthetic notifications to overflow the compact drawer. Capture
+and enough synthetic notifications to exercise compact overflow. Capture
 it at compact and wide sizes to check that the composer remains visible
 and the transcript stays empty until the generator returns reply text.
 
@@ -84,36 +84,26 @@ real protected native settings or preserved legacy folder containers. The defaul
 scratch or an output directory outside the checkout to keep clean-source checks
 meaningful. `--revision SHA --require-clean` is available for exact CI evidence.
 
-For Workstation Status and the centered Assistant transcript, select the mixed,
-in-progress, stale, and failed Status fixtures and the queued, thinking, writing,
-worker-start-failed, evidence-expired, busy-retry, and stopped Assistant fixtures.
-Use the writing scene at a wide size to exercise the 400-point chat popout.
-`inbox-qa-writing-matte`, `inbox-qa-writing-reduced-motion`, and
-`inbox-qa-stopped-restored` cover appearance preferences and an unknown restored
-phase. Check that Health spans the content with a small gap above it. In
-`bbk-workstation-apps` and `bbk-apps-starting`, inspect Apps below
-Active work and Needs attention. Check that only ready apps offer launch controls.
-Use `inbox-import-recovery` to inspect the current import error and its **Fix import** action.
+For the R3 workspace, select production views at 1280×800 and 640×480
+and compare the measured result width and focus order. The compact test
+must keep Areas, a named return, pinned source and reachable composer.
+Review entering and leaving context at both sizes, including after a resize.
 
-Measure **Active work** and **Activity** in the Rune tree, including each
-panel's header. Each should occupy 30% of the full window height. At 1280×800
-Active work sits beside Needs attention. At 640×480 the two stack. Both sizes place
-Apps before the full-width Activity journal. Active work and Activity are
-240 points tall at 1280×800 and 144 points tall at 640×480. Expand and collapse Health and verify both heights
-stay the same. Scroll each list independently. Check that **View jobs** remains
-reachable by pointer and keyboard while the preview scrolls. Scroll the outer
-Status page to the bottom and check that the fixed **Workstation** and
-**Connect** controls leave the last row and its focus indicator clear.
+| Revamp slice | Evidence to record |
+| --- | --- |
+| Shell, Today and Inbox | All destination groups, disconnected recovery, scoped queue and unread counts, capped attention and continuation, quiet live arrivals, and focus restoration. Verify review only changes on acknowledgement. Check J/K, Enter and E in the queue and while focus belongs to input, dialog, chart or composer. |
+| Studio and durable review | Restart and paging, retry and conflict, owner isolation, stable finding/observation identities, revoked or expired member states, and exact return to originating result. Measure that a fresh result has one canvas and a closed Inspector. |
+| Visual selection | Pointer and keyboard selection across supported representations, matching exact-source evidence and table/list fallback, available-only values, stream ordering and actual coverage gaps. Follow compact Back and verify critical qualifiers with panes closed. |
+| Vigil and Assistant | Exact observation versus interval, permission loss and expiration, old capability behavior, same-thread reopen, distinct observation identity, stale response fencing, evidence with inference off, explicit retry and collection controls. |
+| Secondary Settings and pairing | Real window open/focus/hide/reopen and main exit, isolated draft before request, valid focus transfer, explicit storage recovery, scoped reconnect and real platform secret-store behavior. |
+| Library, System and BBK | All route entries and existing operations, compact scroll and disclosure behavior, accurate unavailable states, BBK replay and authorized perspectives. |
+| Appearance | Visible source-order keyboard focus and 2px ring, long critical text wrapping, bounded table scroll, opaque/reduced-motion state parity, and inspected production images and accessibility trees. |
 
-Activity shows local AM/PM time above a short elapsed label.
-Verify the initial five Activity records, paging at the bottom of the feed,
-and search across records that have yet to appear. At compact widths, check
-that retained events remain readable when a refresh fails and **Retry** appears.
-Check the selected Embedded datastore folder size, the actor catalog total,
-and the indexed record count on the Health cards when those samples are available.
-Exercise the Health chevrons and page dots and check the fixed bottom controls.
-Compare the question, execution block, recovery actions, and pinned composer
-within the measured transcript viewport.
+Exercise startup, unavailable/degraded and loading states. Include clean
+exact-head platform package and CI results where applicable, along with the
+[packaged Assistant benchmark](../../../deploy/inbox-qa.md#workstation-question-benchmark).
+Record commands, nonzero test counts, inspected artifacts and separate
+platform results. A pre-change capture cannot close an R3 case.
 
 ## Read the evidence correctly
 
@@ -163,13 +153,13 @@ Inbox QA batches alongside its startup, accessibility and settings captures.
 | Entry point | Interactions covered by the native suites |
 | --- | --- |
 | Startup and workstation folders | Backend choice, Default and saved folders, first launch, registration checks, recovery and reduced motion. [Startup tests](../../../apps/fleetworks-desktop/src/startup.rs) · [Folder tests](../../../apps/fleetworks-desktop/src/connection_profiles/tests.rs) |
-| Workstation Status, Settings and Commands | Shell and keyboard navigation, readiness disclosure and handoffs, diagnostics, modal focus, Embedded start and stop, and independent CPU and memory presets. [Shell tests](../../../apps/fleetworks-desktop/src/tests.rs) · [Settings tests](../../../apps/fleetworks-desktop/src/workstation_settings.rs) · [Embedded tests](../../../apps/fleetworks-desktop/src/local_backend/tests.rs) · [Command tests](../../../apps/fleetworks-desktop/src/command_panel.rs) |
+| Today, Settings and Commands | Shell and keyboard navigation, readiness disclosure and handoffs, diagnostics, secondary-window and pairing-sheet focus, Embedded start and stop, and independent CPU and memory presets. [Shell tests](../../../apps/fleetworks-desktop/src/tests.rs) · [Settings tests](../../../apps/fleetworks-desktop/src/workstation_settings.rs) · [Embedded tests](../../../apps/fleetworks-desktop/src/local_backend/tests.rs) · [Command tests](../../../apps/fleetworks-desktop/src/command_panel.rs) |
 | Distributed connection | URL entry, pending approval, retry and re-pair, registration, and explicit session-only access. [Pairing Runtime tests](../../../apps/fleetworks-desktop/src/views.rs) · [Pairing transport tests](../../../apps/fleetworks-desktop/src/pairing/tests.rs) |
-| Data catalog | Dataset-name filtering, direct profile navigation, the Ingest CSV action beside the filter, and restoration of catalog focus and scroll. Use the `analysis-data-collections`, `analysis-data-filtered`, `analysis-data-opaque`, `analysis-data-reduced-motion`, and `analysis-import` Rune scenes. |
+| Datasets and Collections | Dataset-name filtering, direct profile navigation, the Ingest CSV action beside the filter, and restoration of catalog focus and scroll. Use the `analysis-data-collections`, `analysis-data-filtered`, `analysis-data-opaque`, `analysis-data-reduced-motion`, and `analysis-import` Rune scenes. |
 | Actor Maintenance and Search | CSV selection and review, seed and index eligibility, ambiguous request recovery, search editing and stale results, and actor dossier disclosure. [Maintenance tests](../../../apps/fleetworks-desktop/src/maintenance/tests.rs) · [Search tests](../../../apps/fleetworks-desktop/src/tests.rs) |
 | Tools, Vault, and Roles | Tool and key filtering, full tool names and description previews, masked key drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
 | Jobs | Continuous paging and restart after expiry, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |
-| Inbox and Assistant | Notification and job thread entry, attachment preview, independent General turns grounded in current workstation facts, saved thread restore and deletion, scoped history recovery, collapsed thread shortcuts, draft retention, Thinking context, Sources, and return to the reply. [Activity actions](../../../apps/fleetworks-desktop/src/activity_triage.rs) · [Assistant Runtime tests](../../../apps/fleetworks-desktop/src/inbox_qa.rs) · [Saved thread tests](../../../apps/fleetworks-desktop/src/inbox_qa/threads.rs) |
+| Inbox and Assistant | Notification and source thread entry, exact attachment preview, supported General starters grounded in current workstation facts, saved thread restore and deletion, scoped history recovery, collapsed thread shortcuts, draft retention, Thinking context, Sources, and return to the reply. [Activity actions](../../../apps/fleetworks-desktop/src/activity_triage.rs) · [Assistant Runtime tests](../../../apps/fleetworks-desktop/src/inbox_qa.rs) · [Saved thread tests](../../../apps/fleetworks-desktop/src/inbox_qa/threads.rs) |
 
 Record the run and commit with each result. Use the real packaged Assistant
 benchmark for intent, evidence freshness and inference performance. Verify native
@@ -230,8 +220,8 @@ behavior, then inspect captures and real temporal sequences separately.
 
 | Target | Focused review |
 | --- | --- |
-| [Workstation](../../design/matte-canvas/mockups/01-workstation-status.png) and [compact Workstation](../../design/matte-canvas/mockups/04-compact-workstation.png) | Match approved hierarchy and spacing; layered smoked/frosted glass cards/rows with crisp static liquid-metal rim highlights over the `#060709` deep-space canvas (plus deterministic opaque fallback under `ViewPreferences::matte()`), cool text, molten-gold and cyan accents, semantic status and stable compact grids. Loading and settled telemetry must share the measured row/column decision. |
-| [Gateway setup](../../design/matte-canvas/mockups/02-setup-gateway.png) | Preserve real setup, focus and credential/pairing behavior while matching the composition. Utility controls use raised frosted glass (or deterministic opaque fallback under `ViewPreferences::matte()`). Only committing Submit/Confirm/Create/Delete/Connect actions receive fractured crescent-moon rock material. |
+| [Today and the workspace shell](../../design/product-workspace.md) | Check three bands, conditional authorized queue bar, single Host Pulse, compact Areas and named return. Inspect semantic status and opaque fallback at the same bounds. |
+| [Gateway setup](native-connections.md#pairing-and-keychain-agreed-target) | Preserve approval, credential and focus boundaries. Inspect the attached Settings sheet and read **Not requested** before submission. Restrict fractured material to eligible committing actions. |
 | [Jobs and Logs](../../design/matte-canvas/mockups/03-jobs-logs.png) | Continuous scrolling replaces Previous/Next/page numbers without changing opaque cursor/authorization contracts. Verify stable row identity, anchor/focus/selection, boundary loading/retry, finite cache behavior and no extra log toolbar. |
 | Backend chooser → setup → service loading/live state | Complete fractured crescent + molten-core logo materials (no orbit triangles) and two keyboard-usable choices from the first frame. Check the three-second orbit for clearance, settled and reduced-motion poses, Back focus without replay, explicit Start and Connect, and the shared deep-space Glass Canvas throughout. |
 

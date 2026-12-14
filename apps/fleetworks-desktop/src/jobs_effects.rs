@@ -126,7 +126,7 @@ impl State {
 
     fn workstation_active_jobs_visible(&self) -> bool {
         !self.startup.active()
-            && !self.settings_open
+            && !self.settings_modal_open()
             && self.scoped_logs.window_focused
             && crate::views::shows_workstation_status(self)
             && self.workstation_status.active_jobs.connected()

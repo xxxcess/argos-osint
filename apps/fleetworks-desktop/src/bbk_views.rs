@@ -670,75 +670,49 @@ fn not_ready_text(state: &State) -> String {
     }
 }
 
-/// Workstation Status section below Health. Lists healthy apps only.
-pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -> Option<El> {
-    if !state.apps_supported() {
-        return None;
-    }
-    let apps = bbk::listed_apps(&state.bbk.apps);
-    let mut body = rune::col()
-        .key("workstation-apps")
-        .role("region")
-        .label("Apps")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .padding(12.0)
-        .radius(12.0)
-        .child(ui_components::section_header(
-            &icons::APPS,
-            "Apps",
-            None,
-            None,
-            None,
-            kit,
-        ));
-    if apps.is_empty() {
-        body = body.child(quiet(not_ready_text(state), kit).key("workstation-apps-empty"));
-        if matches!(state.bbk.apps, Load::Failed(_)) {
-            body = body.child(launch_button(
-                ActionButton::new("Retry")
-                    .key("apps-retry")
-                    .icon(&icons::REFRESH),
-                preferences,
-                kit,
-                |state, _| state.refresh_apps(),
-            ));
-        }
-    }
-    let mut list = rune::col().role("list").w_full().gap(8.0);
-    for app in &apps {
-        list = list.child(app_tile(app, preferences, kit));
-    }
-    if state.watch_supported() {
-        list = list.child(crate::watch::launcher(state, preferences, kit));
-    }
-    Some(material::glass_panel(body.child(list), preferences))
-}
-
 pub(crate) fn bbk_page(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let body = match state.bbk.screen {
+        Screen::Catalog => return crate::bbk_timeline::view(state, cx, kit),
         Screen::Setup => setup(state, cx, preferences, kit),
         Screen::Game => game(state, cx, preferences, kit),
     };
     crate::views::scroll(body, "bbk-scroll")
 }
 
-fn back_button(kit: &Kit, preferences: ViewPreferences, compact: bool) -> El {
-    let button = if compact {
-        ActionButton::icon_only("Back to Apps", &icons::CHEVRON_LEFT)
-    } else {
-        ActionButton::new("Back to Apps").icon(&icons::CHEVRON_LEFT)
-    };
+fn back_button(kit: &Kit, preferences: ViewPreferences) -> El {
+    let button = ActionButton::new("Back to BBK").icon(&icons::CHEVRON_LEFT);
     launch_button(
         button.key("bbk-back"),
         preferences,
         kit,
         State::bbk_back_to_apps,
     )
+}
+
+pub(crate) fn classic_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let apps = bbk::listed_apps(&state.bbk.apps);
+    if let Some(app) = apps
+        .iter()
+        .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+    {
+        return app_tile(app, preferences, kit);
+    }
+    rune::col()
+        .gap(8.0)
+        .child(quiet(not_ready_text(state), kit).key("workstation-apps-empty"))
+        .children(matches!(state.bbk.apps, Load::Failed(_)).then(|| {
+            launch_button(
+                ActionButton::new("Retry")
+                    .key("apps-retry")
+                    .icon(&icons::REFRESH),
+                preferences,
+                kit,
+                |state, _| state.refresh_apps(),
+            )
+        }))
 }
 
 fn roster_panel(
@@ -977,7 +951,7 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .gap(12.0)
                 .center_y()
                 .flex_wrap()
-                .child(back_button(kit, preferences, false))
+                .child(back_button(kit, preferences))
                 .child(heading("New Classic BBK game", kit).role("heading"))
                 .child(launch_button(
                     ActionButton::new("Start game")
@@ -1821,7 +1795,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .gap(12.0)
         .center_y()
         .flex_wrap()
-        .child(back_button(kit, preferences, compact));
+        .child(back_button(kit, preferences));
     let Some(view) = state.bbk.view.as_ref() else {
         let mut body = rune::col().key("bbk-game").gap(12.0).child(header);
         body = body.child(if let Some(error) = &state.bbk.error {

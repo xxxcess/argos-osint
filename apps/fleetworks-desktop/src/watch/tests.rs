@@ -219,3 +219,50 @@ fn read_only_access_prevents_mutation_and_scope_loss_hides_the_snapshot() {
     assert!(!state.watch_supported());
     assert!(state.unreviewed_watch_warnings().next().is_none());
 }
+
+#[test]
+fn direct_vigil_timeline_opens_evidence_without_starting_a_conversation() {
+    let mut app = runtime("app", (640.0, 480.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+    });
+    app.frame(0.2);
+    assert!(app.find("evidence-inspector").is_none());
+    let key = "watch-timeline-21";
+    press(&mut app, key);
+    assert_eq!(app.state.watch.selected, Some(21));
+    assert!(app.find("evidence-inspector").is_some());
+    let (scroll, _) = app
+        .presented("evidence-inspector-scroll")
+        .expect("Evidence scroll body");
+    assert!(
+        scroll[3] >= 200.0,
+        "compact Evidence has room for its source fields: {scroll:?}"
+    );
+    app.update(|_, tx| tx.scroll_into_view("watch-inspector-review"));
+    app.frame(0.3);
+    let (x, y) = app
+        .find("watch-inspector-review")
+        .expect("source review action");
+    assert!(app.contains("evidence-inspector-scroll", x, y));
+    assert!(app.contains("watch-inspector-review", x, y));
+    assert!(!app.state.vigil_inspector_assistant_active());
+    assert!(app.state.watch.pending.is_none());
+    press(&mut app, crate::evidence_inspector::RETURN_KEY);
+    assert!(app.find("evidence-inspector").is_none());
+    assert_eq!(app.state.watch.selected, Some(21));
+}
+
+#[test]
+fn direct_vigil_search_stays_inside_the_measured_navigator() {
+    let mut app = runtime("app", (1280.0, 800.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+    });
+    app.frame(0.2);
+    app.frame(0.5);
+    let (navigator, _) = app.presented("watch-observations").unwrap();
+    let (search, _) = app.presented("watch-search").unwrap();
+    assert!(search[0] >= navigator[0]);
+    assert!(search[0] + search[2] <= navigator[0] + navigator[2]);
+}

@@ -42,7 +42,7 @@ impl State {
             || self.page != Page::Jobs
             || self.activity_tab != ActivityTab::Jobs
             || self.inbox.open
-            || self.settings_open
+            || self.settings_modal_open()
             || self.setup_gateway
         {
             return None;
@@ -108,36 +108,48 @@ pub(crate) fn explain_job_button(
 ) -> Option<El> {
     let source = state.triage_job_source()?;
     let guided = state.guided_inbox();
-    Some(
-        ActionButton::new(if guided {
-            "Ask Assistant"
-        } else {
-            "Go to thread"
-        })
-        .icon(&icons::ASSISTANT_EXPLAIN)
-        .key(JOB_EXPLAIN)
-        .finish(MetalFinish::Fractured)
-        .disabled(!state.can_start_inbox_explanation())
-        .on_press_tx(move |state: &mut State, tx| {
-            let Load::Ready(detail) = &state.backend.detail else {
-                return;
-            };
-            if state.triage_job_source().as_ref() == Some(&source) {
-                let title = detail.job.display_name();
-                state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
-            }
-        })
-        .build(
-            kit,
-            preferences,
-            (!preferences.matte()).then_some(&state.pointer_offset),
-        )
-        .help(if guided {
-            "Start a new conversation about this job"
-        } else {
-            THREAD_TOOLTIP
-        }),
+    let available = state.can_start_inbox_explanation();
+    let button = ActionButton::new(if guided {
+        "Ask Assistant"
+    } else {
+        "Go to thread"
+    })
+    .icon(&icons::ASSISTANT_EXPLAIN)
+    .key(JOB_EXPLAIN)
+    .finish(MetalFinish::Fractured)
+    .disabled(!available)
+    .on_press_tx(move |state: &mut State, tx| {
+        let Load::Ready(detail) = &state.backend.detail else {
+            return;
+        };
+        if state.triage_job_source().as_ref() == Some(&source) {
+            let title = detail.job.display_name();
+            state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
+        }
+    })
+    .build(
+        kit,
+        preferences,
+        (!preferences.matte()).then_some(&state.pointer_offset),
     )
+    .help(if guided {
+        "Start a new conversation about this job"
+    } else {
+        THREAD_TOOLTIP
+    });
+    // Restore focus to the action's position even while an in-flight request disables it.
+    Some(if available {
+        button
+    } else {
+        rune::row()
+            .key(JOB_EXPLAIN)
+            .role("group")
+            .label("Job Assistant action")
+            .focusable(true)
+            .tab_index(-1)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .child(button.key("unavailable-action"))
+    })
 }
 
 fn explain_icon(state: &State) -> IconButton {
@@ -249,8 +261,8 @@ mod tests {
         assert!(tree.contains("View status"));
         assert!(tree.contains("Preparing the selected Assistant generator"));
         assert!(!tree.contains(QUESTION));
-        assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some("inbox-qa-composer") && !element.focusable
+        assert!(!runtime.elements().iter().any(|element| {
+            element.path.contains("inbox-qa-composer") && element.focusable && !element.exiting
         }));
         assert!(runtime.find("inbox-qa-send").is_none());
         assert!(runtime.find("inbox-qa-exchange").is_none());

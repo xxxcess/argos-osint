@@ -70,6 +70,7 @@ pub(crate) const PLAYBACK_SECS: f64 = 1.2;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Screen {
     #[default]
+    Catalog,
     Setup,
     Game,
 }
@@ -610,11 +611,21 @@ impl State {
         let ui = services.ui.get().cloned()?;
         let client = self.bbk_client()?;
         let epoch = self.connection.epoch;
+        let origin = self.origin_revision();
+        let registration = self.registration.context.clone()?;
         let future = op(client);
         let task = services.runtime.spawn(async move {
             let result = future.await.map_err(|error| error.to_string());
             ui.update(move |state, _| {
-                if state.connection.epoch == epoch {
+                if state.connection.epoch == epoch
+                    && state.origin_revision() == origin
+                    && state.apps_supported()
+                    && state
+                        .registration
+                        .context
+                        .as_ref()
+                        .is_some_and(|current| current.same_request_context(&registration))
+                {
                     apply(state, result);
                 }
             });
@@ -746,7 +757,12 @@ impl State {
             }
             tx.wake_after(std::time::Duration::from_secs_f64(PROGRESS_POLL_SECS));
         }
+        let replay_visible = self.bbk_canvas_focused();
         if let Some(timeline) = self.bbk.timeline.as_mut() {
+            if !replay_visible && timeline.playing {
+                timeline.playing = false;
+                changed = true;
+            }
             if timeline.playing {
                 if now >= timeline.next_step_at {
                     if timeline.at_end() {
@@ -773,6 +789,8 @@ impl State {
         }
         self.bbk.launched_from_resume = resume.is_some();
         self.navigate_destination(crate::app::Page::Bbk, tx);
+        self.bbk.timeline = None;
+        self.bbk.lab = lab::Lab::default();
         self.bbk.clear_board_input();
         self.bbk.notice = None;
         self.bbk.error = None;
@@ -794,8 +812,34 @@ impl State {
         }
     }
 
+    /// Browse the registered workstation's BBK sessions without starting a game.
+    pub(crate) fn open_bbk_destination(&mut self, tx: &mut rune::Tx) {
+        if self.page != crate::app::Page::Bbk {
+            self.navigate_destination(crate::app::Page::Bbk, tx);
+        }
+        self.bbk.screen = Screen::Catalog;
+        self.bbk.timeline = None;
+        self.bbk.lab = lab::Lab::default();
+        if self.apps_supported() {
+            self.refresh_apps();
+            if matches!(self.bbk.sessions, Load::Idle) {
+                self.bbk.sessions = Load::Loading;
+                self.bbk_load_sessions();
+            }
+        }
+    }
+
+    /// Live Classic and the recorded board use the available window canvas.
+    pub(crate) fn bbk_canvas_focused(&self) -> bool {
+        let direct = self.page == crate::app::Page::Bbk;
+        let legacy_replay = self.page == crate::app::Page::Brain && self.bbk.data_open;
+        !self.bbk.lab.open
+            && ((direct && self.bbk.screen == Screen::Game)
+                || ((direct || legacy_replay) && self.bbk.timeline.is_some()))
+    }
+
     pub(crate) fn bbk_back_to_apps(&mut self, tx: &mut rune::Tx) {
-        self.bbk.screen = Screen::Setup;
+        self.bbk.screen = Screen::Catalog;
         self.bbk.clear_board_input();
         self.bbk.game_request = None;
         self.bbk.busy = false;
@@ -806,11 +850,23 @@ impl State {
     }
 
     pub(crate) fn bbk_replay_back_to_apps(&mut self, tx: &mut rune::Tx) {
+        let session = self
+            .bbk
+            .timeline
+            .as_ref()
+            .map(|timeline| timeline.session.clone());
         self.show_bbk_apps(true, tx);
+        if let (Some(id), Load::Ready(sessions)) = (session, &self.bbk.sessions) {
+            if sessions.iter().any(|session| session.session == id) {
+                let opener = format!("bbk-session-{id}");
+                tx.scroll_into_view(&opener);
+                tx.focus(opener, tx.focus_visible());
+            }
+        }
     }
 
     fn show_bbk_apps(&mut self, prefer_resume: bool, tx: &mut rune::Tx) {
-        self.navigate_destination(crate::app::Page::Workstation, tx);
+        self.open_bbk_destination(tx);
         // The catalog can change while a game is open.
         let apps = listed_apps(&self.bbk.apps);
         let target = match apps
@@ -820,13 +876,10 @@ impl State {
         {
             Some(app) if prefer_resume && app.resume_session.is_some() => "workstation-app-resume",
             Some(_) => "workstation-app-open",
-            None => "nav-workstation",
+            None if matches!(self.bbk.apps, Load::Failed(_)) => "apps-retry",
+            None => "bbk-destination-heading",
         };
-        if target != "nav-workstation" {
-            // Home restores its saved offsets. Back to Apps places the Apps heading
-            // using the new layout, after that restoration.
-            tx.scroll_key_to("workstation-apps", 8.0);
-        }
+        tx.scroll_to_y("bbk-data-scroll", 0.0);
         tx.focus(target, tx.focus_visible());
     }
 
@@ -1484,6 +1537,10 @@ impl State {
         self.bbk.sessions_request_generation = self.bbk.sessions_request_generation.wrapping_add(1);
         self.bbk.history_request = None;
         self.bbk.history_request_generation = self.bbk.history_request_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn reset_bbk_authority(&mut self) {
+        self.bbk = BbkState::default();
     }
 
     pub(crate) fn bbk_load_sessions(&mut self) {
@@ -2228,11 +2285,18 @@ impl State {
                 self.advertise_watch_fixture();
                 self.page = crate::app::Page::Workstation;
             }
+            "catalog" => {
+                self.page = crate::app::Page::Bbk;
+                self.bbk.screen = Screen::Catalog;
+                self.bbk.sessions = Load::Ready(Vec::new());
+            }
             "apps-starting" => {
                 self.bbk.apps = Load::Ready(AppsStatus {
                     apps: vec![app(AppPhase::Starting)],
                 });
-                self.page = crate::app::Page::Workstation;
+                self.page = crate::app::Page::Bbk;
+                self.bbk.screen = Screen::Catalog;
+                self.bbk.sessions = Load::Ready(Vec::new());
             }
             "setup" => {
                 self.page = crate::app::Page::Bbk;
@@ -3237,32 +3301,15 @@ mod tests {
     }
 
     #[test]
-    fn workstation_apps_follow_work_and_only_ready_apps_can_launch() {
+    fn bbk_destination_exposes_launch_controls_only_when_classic_is_ready() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let workstation = runtime("workstation", size);
-            let elements = workstation.elements();
-            let rect = |key: &str| {
-                elements
-                    .iter()
-                    .find(|el| el.key.as_deref() == Some(key))
-                    .unwrap_or_else(|| panic!("missing {key}"))
-                    .rect
-            };
-            let health = rect("workstation-health-card");
-            let apps = rect("workstation-apps");
-            assert!(health[1] + health[3] <= apps[1], "{size:?}");
-            for key in ["workstation-active-work", "workstation-attention"] {
-                let work = rect(key);
-                assert!(work[1] + work[3] <= apps[1], "{key} at {size:?}");
-            }
-            assert!(
-                apps[1] + apps[3] <= rect("workstation-activity")[1],
-                "{size:?}"
-            );
-            assert!(workstation.find("nav-apps").is_none());
-            assert!(workstation.find("nav-bbk").is_none());
-            assert!(workstation.find("workstation-app-open").is_some());
-            assert!(workstation.find("workstation-app-resume").is_some());
+            let catalog = runtime("catalog", size);
+            assert_eq!(catalog.state.page, crate::app::Page::Bbk);
+            assert_eq!(catalog.state.bbk.screen, Screen::Catalog);
+            assert!(catalog.find("workstation-app-open").is_some());
+            assert!(catalog.find("workstation-app-resume").is_some());
+            assert!(catalog.find("bbk-lab-open").is_some());
+            assert!(catalog.state.bbk.fixture_sent.is_empty());
 
             let mut starting = runtime("apps-starting", size);
             assert!(starting.find("workstation-app-open").is_none());
@@ -3276,14 +3323,32 @@ mod tests {
     }
 
     #[test]
-    fn back_returns_keyboard_focus_to_the_workstation_launcher() {
+    fn authority_change_retires_the_ready_resume_and_visible_game() {
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_bbk_fixture("game"));
+        assert!(state.bbk.view.is_some());
+        assert!(listed_apps(&state.bbk.apps)
+            .iter()
+            .any(|app| { app.resume_session.is_some() }));
+
+        state.invalidate_origin();
+
+        assert!(listed_apps(&state.bbk.apps).is_empty());
+        assert!(state.bbk.view.is_none());
+        assert!(state.bbk.timeline.is_none());
+        assert_eq!(state.bbk.screen, Screen::Catalog);
+    }
+
+    #[test]
+    fn back_returns_keyboard_focus_to_the_bbk_catalog() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             for opener in ["workstation-app-open", "workstation-app-resume"] {
-                let mut app = runtime("workstation", size);
+                let mut app = runtime("catalog", size);
                 press_with_keyboard(&mut app, opener);
                 assert_eq!(app.state.page, crate::app::Page::Bbk);
                 press_with_keyboard(&mut app, "bbk-back");
-                assert_eq!(app.state.page, crate::app::Page::Workstation);
+                assert_eq!(app.state.page, crate::app::Page::Bbk);
+                assert_eq!(app.state.bbk.screen, Screen::Catalog);
                 assert!(
                     app.elements()
                         .iter()
@@ -3323,56 +3388,21 @@ mod tests {
     }
 
     #[test]
-    fn apps_keep_their_place_in_tab_order_without_full_keyboard_access() {
-        use fleetworks_contracts::readiness::ReadinessCheck;
-        use fleetworks_contracts::readiness::ReadinessCheckId;
-        use fleetworks_contracts::readiness::ReadinessState;
-        use fleetworks_contracts::readiness::WorkstationReadiness;
+    fn bbk_modes_keep_keyboard_focus_without_full_keyboard_access() {
         use rune::Key;
 
-        const NEXT: &str = "workstation-health-next";
         const OPEN: &str = "workstation-app-open";
         const RESUME: &str = "workstation-app-resume";
-        const JOBS: &str = "workstation-active-work-view-jobs";
-        const INBOX: &str = "workstation-attention-inbox";
-        const OBSERVED: &str = "2026-01-01T00:00:00Z";
         for size in [(1200.0, 800.0), (640.0, 480.0)] {
-            let mut app = runtime("workstation", size);
+            let mut app = runtime("catalog", size);
             app.set_full_keyboard_access(false);
             app.set_system_reduced_motion(true);
-            app.update(|state, tx| {
-                state.sync_jobs_binding();
-                state.workstation_status_checks_open = true;
-                let checks = ReadinessCheckId::ALL
-                    .into_iter()
-                    .filter(|id| !id.requires_distributed_backend())
-                    .map(|id| {
-                        ReadinessCheck::new(
-                            id,
-                            ReadinessState::Running,
-                            "checking".into(),
-                            "Checking service".into(),
-                            OBSERVED.into(),
-                        )
-                    })
-                    .collect();
-                state.complete_readiness(Ok(WorkstationReadiness::new(
-                    state.connection.deployment_label().to_owned(),
-                    OBSERVED.into(),
-                    checks,
-                )));
-                tx.focus(NEXT, true);
-                tx.scroll_into_view(NEXT);
+            app.update(|_, tx| {
+                tx.focus(OPEN, true);
+                tx.scroll_into_view(OPEN);
             });
             app.frame(0.1);
-            assert_launcher_focus(&app, NEXT);
-            launcher_key(&mut app, Key::Tab, false, JOBS);
-            let has_inbox = app.state.inbox_available();
-            if has_inbox {
-                launcher_key(&mut app, Key::Tab, false, INBOX);
-            }
-            launcher_key(&mut app, Key::Tab, false, OPEN);
-            launcher_key(&mut app, Key::Enter, true, OPEN);
+            assert_launcher_focus(&app, OPEN);
             app.repeat_key(rune::KeyEvent {
                 key: Key::Enter,
                 mods: rune::Mods::default(),
@@ -3386,7 +3416,7 @@ mod tests {
             launcher_key(&mut app, Key::Text(" ".into()), false, OPEN);
             launcher_key(&mut app, Key::Tab, false, RESUME);
             launcher_key(&mut app, Key::Text(" ".into()), false, "bbk-back");
-            assert_eq!(app.state.bbk.screen, Screen::Game);
+            assert!(app.state.bbk_canvas_focused());
             app.repeat_key(rune::KeyEvent {
                 key: Key::Text(" ".into()),
                 mods: rune::Mods::default(),
@@ -3397,36 +3427,17 @@ mod tests {
             app.frame(0.1);
             assert_launcher_focus(&app, "bbk-back");
             launcher_key(&mut app, Key::Enter, false, RESUME);
+            assert!(!app.state.bbk_canvas_focused());
             launcher_key(&mut app, Key::Tab, true, OPEN);
-            if has_inbox {
-                launcher_key(&mut app, Key::Tab, true, INBOX);
-            }
-            launcher_key(&mut app, Key::Tab, true, JOBS);
-            let elements = app.elements();
-            let rect = |key: &str| {
-                elements
-                    .iter()
-                    .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
-                    .unwrap_or_else(|| panic!("missing {key}"))
-                    .rect
-            };
-            let [_, viewport_top, _, viewport_height] = rect("workstation-body");
-            let [_, jobs_top, _, jobs_height] = rect(JOBS);
-            let focus_clearance = (viewport_top + viewport_height) - (jobs_top + jobs_height);
-            assert!(
-                focus_clearance >= 3.5,
-                "View jobs focus ring is clipped at {size:?}: {focus_clearance}"
-            );
-            launcher_key(&mut app, Key::Tab, true, NEXT);
         }
     }
 
     #[test]
-    fn apps_keyboard_handles_missing_sessions_and_failed_health_reads() {
+    fn bbk_keyboard_handles_missing_sessions_and_failed_health_reads() {
         use rune::Key;
 
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut app = runtime("workstation", size);
+            let mut app = runtime("catalog", size);
             app.set_full_keyboard_access(false);
             app.set_system_reduced_motion(true);
             press_with_keyboard(&mut app, "workstation-app-resume");
@@ -3442,28 +3453,11 @@ mod tests {
             launcher_key(&mut app, Key::Tab, true, "bbk-back");
             app.update(|state, _| state.bbk.apps = Load::Failed("Unavailable".into()));
             app.frame(0.1);
-            launcher_key(&mut app, Key::Enter, false, "nav-workstation");
-            app.update(|state, tx| {
-                state.sync_jobs_binding();
-                state.bbk.apps_refresh_at = 0.0;
-                tx.focus("workstation-active-work-view-jobs", true);
-            });
+            launcher_key(&mut app, Key::Enter, false, "apps-retry");
+            app.update(|state, _| state.bbk.apps_refresh_at = 0.0);
             app.frame(0.1);
-            if app.state.inbox_available() {
-                launcher_key(&mut app, Key::Tab, false, "workstation-attention-inbox");
-            }
-            launcher_key(&mut app, Key::Tab, false, "apps-retry");
             launcher_key(&mut app, Key::Enter, false, "apps-retry");
             assert!(app.state.bbk.apps_refresh_at > app.state.clock);
-            if app.state.inbox_available() {
-                launcher_key(&mut app, Key::Tab, true, "workstation-attention-inbox");
-            }
-            launcher_key(
-                &mut app,
-                Key::Tab,
-                true,
-                "workstation-active-work-view-jobs",
-            );
         }
     }
 
@@ -3858,7 +3852,8 @@ mod tests {
             assert!(replay.find("bbk-position-6-value").is_some());
 
             press_with_keyboard(&mut replay, "bbk-replay-back-to-apps");
-            assert_eq!(replay.state.page, crate::app::Page::Workstation);
+            assert_eq!(replay.state.page, crate::app::Page::Bbk);
+            assert_eq!(replay.state.bbk.screen, Screen::Catalog);
             assert!(replay.state.bbk.timeline.is_none());
             assert_launcher_focus(&replay, "workstation-app-resume");
             assert!(replay.state.bbk.fixture_sent.is_empty());

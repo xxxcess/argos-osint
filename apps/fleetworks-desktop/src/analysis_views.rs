@@ -747,7 +747,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
         .gap(8.0)
         .child(
             data_header(state, "Dataset Studio", &icons::DATA, preferences, kit).children(
-                actors.then(|| {
+                (actors && !state.analysis_pinned_dataset()).then(|| {
                     ActionButton::new("Refresh dataset")
                         .key("analysis-refresh-actors")
                         .icon(&icons::REFRESH)
@@ -878,7 +878,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 "analysis-workspace-error",
                 error,
                 "Retry profile",
-                if actors {
+                if actors && !state.analysis_pinned_dataset() {
                     State::refresh_actor_dataset
                 } else {
                     State::refresh_dataset_profile
@@ -886,6 +886,14 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 preferences,
                 kit,
             ))
+            .child(manual),
+        Load::Idle if state.analysis_pinned_dataset() => body
+            .child(
+                ActionButton::new("Load profile for this revision")
+                    .key("analysis-load-pinned-profile")
+                    .on_press(State::refresh_dataset_profile)
+                    .build(kit, preferences, None),
+            )
             .child(manual),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
@@ -915,14 +923,94 @@ pub(crate) fn published_dialog(
     kit: &Kit,
     layers: &mut Vec<El>,
 ) {
+    if state.analysis_pinned_product_visible() {
+        return;
+    }
+    let Some((width, body, pickers)) = product_layout(state, cx, preferences, kit, false) else {
+        return;
+    };
     let Some(modal) = &state.analysis.product_modal else {
         return;
     };
-    if !state.analysis_supported() {
-        return;
+    layers.extend(ui_components::glass_dialog(
+        "analysis-product",
+        &modal.title,
+        width,
+        body,
+        true,
+        State::dismiss_analysis_output,
+        preferences,
+        kit,
+    ));
+    layers.extend(pickers);
+}
+
+pub(crate) fn pinned_product_workspace(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    layers: &mut Vec<El>,
+) -> Option<El> {
+    if !state.analysis_pinned_product_visible() {
+        return None;
+    }
+    let preferences = state
+        .accessibility
+        .for_view(state.fixture, cx.is_reduced_motion());
+    let (_, body, pickers) = product_layout(state, cx, preferences, kit, true)?;
+    layers.extend(pickers);
+    let back = if state.studio_workspace.has_selected_case() {
+        "Back to investigation"
+    } else {
+        "Back to Studio"
+    };
+    Some(
+        rune::col()
+            .key("studio-pinned-result")
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .gap(8.0)
+            .px(12.0)
+            .child(
+                rune::row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        ActionButton::new(back)
+                            .key("studio-pinned-result-back")
+                            .icon(&icons::CHEVRON_LEFT)
+                            .on_press(State::close_analysis_output)
+                            .build(kit, preferences, None),
+                    )
+                    .child(
+                        heading("Analysis result", kit)
+                            .key("studio-pinned-result-title")
+                            .focusable(true)
+                            .focus_ring(2.0, 2.0, kit.c.border_focus)
+                            .role("heading"),
+                    ),
+            )
+            .child(body),
+    )
+}
+
+fn product_layout(
+    state: &State,
+    cx: &Cx<State>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    inline: bool,
+) -> Option<(f32, El, Vec<El>)> {
+    let modal = state.analysis.product_modal.as_ref()?;
+    if !state.analysis_supported() || !state.analysis_product_visible() {
+        return None;
     }
     let [shell_width, shell_height] = cx.layout_size("app-shell").unwrap_or([656.0, 480.0]);
-    let wide = shell_width >= 1050.0;
+    let [workspace_width, workspace_height] = cx
+        .layout_size("page-content")
+        .unwrap_or([shell_width, shell_height - 55.0]);
     let view = if state.analysis_product_assistant() {
         ProductView::Assistant
     } else if modal.view == ProductView::Assistant {
@@ -931,12 +1019,27 @@ pub(crate) fn published_dialog(
         modal.view
     };
     let has_inspector = view != ProductView::Overview;
-    let width =
-        (shell_width - 36.0).clamp(240.0, if wide && has_inspector { 1150.0 } else { 760.0 });
-    let body_height = (shell_height - 112.0).clamp(156.0, 660.0);
+    let wide = if inline {
+        use crate::workspace_navigation::WorkspacePanes;
+        matches!(
+            WorkspacePanes::measure(shell_width, workspace_width, has_inspector),
+            WorkspacePanes::All | WorkspacePanes::ResultAndInspector
+        )
+    } else {
+        shell_width >= 1050.0
+    };
+    let width = if inline {
+        (workspace_width - 24.0).max(240.0)
+    } else {
+        (shell_width - 36.0).clamp(240.0, if wide && has_inspector { 1150.0 } else { 760.0 })
+    };
+    let body_height = if inline {
+        (workspace_height - 52.0).max(180.0)
+    } else {
+        (shell_height - 112.0).clamp(156.0, 660.0)
+    };
     let inspector_width = match view {
-        ProductView::Assistant => 410.0,
-        ProductView::Evidence => 324.0,
+        ProductView::Assistant | ProductView::Evidence => 320.0,
         ProductView::Overview => 0.0,
     };
     let product_width = if wide && has_inspector {
@@ -1019,18 +1122,14 @@ pub(crate) fn published_dialog(
                     &mut pickers,
                 ));
             }
-            if view == ProductView::Evidence {
+            if has_inspector {
                 let mut evidence = rune::col()
                     .key("analysis-product-inspector")
                     .w_full()
                     .min_w(0.0)
-                    .gap(7.0);
-                evidence = evidence.child(heading("Evidence", kit).role("heading"));
-                let selected = modal.finding.or(finding);
-                let indices = selected
-                    .into_iter()
-                    .chain((0..run.findings.len()).filter(|&index| Some(index) != selected));
-                for index in indices {
+                    .gap(7.0)
+                    .child(heading("Evidence", kit).role("heading"));
+                if let Some(index) = modal.finding.or(finding) {
                     evidence = evidence.child(finding_row(
                         state,
                         run,
@@ -1041,19 +1140,31 @@ pub(crate) fn published_dialog(
                         kit,
                     ));
                 }
-                if wide {
-                    inspector = Some(crate::views::scroll_contents(
-                        evidence,
-                        "analysis-product-evidence-scroll",
-                    ));
+                let assistant = (view == ProductView::Assistant).then(|| {
+                    crate::inbox_qa::assistant_tab_panel(state, cx, kit, preferences, false)
+                });
+                let source = quiet(
+                    format!("Revision {} · Run {}", run.scope.revision, run.job_id),
+                    kit,
+                )
+                .wrap_anywhere();
+                let tab = if view == ProductView::Assistant {
+                    crate::evidence_inspector::Tab::Assistant
                 } else {
-                    content = content.child(evidence);
-                }
-            } else if view == ProductView::Assistant {
-                inspector = Some(product_assistant_panel(
-                    state,
-                    cx,
-                    finding,
+                    crate::evidence_inspector::Tab::Evidence
+                };
+                inspector = Some(crate::evidence_inspector::view_with_keys(
+                    "Back to result",
+                    source,
+                    evidence,
+                    assistant,
+                    tab,
+                    |state, tx| state.select_analysis_product_view(ProductView::Overview, tx),
+                    |state, tx| state.select_analysis_product_view(ProductView::Evidence, tx),
+                    (
+                        "analysis-product-assistant-return",
+                        "analysis-product-assistant-evidence",
+                    ),
                     preferences,
                     kit,
                 ));
@@ -1085,65 +1196,15 @@ pub(crate) fn published_dialog(
         Some(inspector) => inspector.h(body_height),
         None => scroll,
     };
-    layers.extend(ui_components::glass_dialog(
-        "analysis-product",
-        &modal.title,
+    Some((
         width,
         rune::col()
             .w_full()
             .min_w(0.0)
             .children(controls)
             .child(body),
-        true,
-        State::dismiss_analysis_output,
-        preferences,
-        kit,
-    ));
-    layers.extend(pickers);
-}
-
-fn product_assistant_panel(
-    state: &State,
-    cx: &Cx<State>,
-    finding: Option<usize>,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    rune::col()
-        .w_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(
-            rune::row()
-                .px(10.0)
-                .py(6.0)
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    ActionButton::new("Review product")
-                        .key("analysis-product-assistant-return")
-                        .icon(&icons::CHEVRON_LEFT)
-                        .on_press_tx(State::return_from_product_assistant)
-                        .build(kit, preferences, None),
-                )
-                .children(finding.map(|finding| {
-                    ActionButton::new("Review evidence")
-                        .key("analysis-product-assistant-evidence")
-                        .icon(&icons::SOURCES)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            state.select_analysis_product_evidence(finding, tx);
-                        })
-                        .build(kit, preferences, None)
-                })),
-        )
-        .child(crate::inbox_qa::assistant_tab_panel(
-            state,
-            cx,
-            kit,
-            preferences,
-            false,
-        ))
+        pickers,
+    ))
 }
 
 fn product_views(
@@ -1378,6 +1439,13 @@ fn product_overview(
                 finding_coverage(run.lens, finding).map(|coverage| quiet(coverage, kit).wrap()),
             ),
     );
+    summary = summary.child(crate::studio_workspace::review_action(
+        state,
+        run,
+        finding,
+        preferences,
+        kit,
+    ));
     summary = summary.child(quiet(counts::detail(finding, run.lens), kit).wrap());
     summary = summary.child(quiet(&finding.method, kit).wrap_anywhere());
 

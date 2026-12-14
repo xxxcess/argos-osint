@@ -16,7 +16,7 @@ All materials are visible in the first frame. The [static SVG](../../../assets/b
 | --- | --- |
 | Native folder picker | Show the complete static mark and folder tiles on the first frame. |
 | Setup | Selecting a folder starts Embedded and opens setup with the static mark in its header. Progress dots mark connection, registration, and Embedded health checks. Completed connection and registration slides advance within one second. Back returns focus to the selected tile. |
-| Enter workstation | Offer Enter Workstation as soon as the final checklist opens. Activating it opens Workstation Status with the static mark in the wide or compact sidebar. |
+| Enter workstation | Offer Enter Workstation as soon as the final checklist opens. Activating it opens Today with the static brand mark. |
 | Ambient motion | One distant comet layer spans the native window from folder selection through every destination. Slow comets with faint trails burn out in flight. Faster comets pass beyond the window edge. The nebula and logo stay static. |
 | Reduced motion | The background holds a still starfield and setup stages swap directly. The one-second connection and registration limit still applies. |
 
@@ -52,7 +52,7 @@ The [verifier notes](../../../assets/brand/reference/quiet-orbit/source/clearanc
 
 ## In-app transitions
 
-Destination navigation lands the new page on the input frame. The center pane starts at 88% opacity and fades in place with an 80 ms spring when motion is enabled. The outgoing page is removed from pointer and keyboard interaction immediately. Data details open from the selected result with a four-point shift. Jobs slides the selected job’s logs in from the right and brings the list back from the left. The Inbox opens in place as a right-hand dock or a compact modal on a dimmed workspace. On tab changes, only the new content shifts by twelve points and settles on an 80 ms spring. The tab strip and search stay in place. Assistant and Commands enter with short four- to six-point slides and fades. Chat threads slide in from the left. Returning to a conversation fades it in place. Refreshes keep the same view identity, scroll and selection. With reduced motion the views swap directly and keep focus and status cues.
+Destination navigation lands the new page on the input frame. The center pane starts at 88% opacity and fades in place with an 80 ms spring when motion is enabled. The outgoing page is removed from pointer and keyboard interaction immediately. Data details open from the selected result with a four-point shift. Jobs slides the selected job’s logs in from the right and brings the list back from the left. Inbox opens as a normal destination. The contextual Inspector enters only on request and uses a focused route in compact layouts. On tab changes, only the new content shifts by twelve points and settles on an 80 ms spring. The tab strip and search stay in place. Assistant and Commands enter with short four- to six-point slides and fades. Chat threads slide in from the left. Returning to a conversation fades it in place. Refreshes keep the same view identity, scroll and selection. With reduced motion the views swap directly and keep focus and status cues.
 
 ## Acceptance
 

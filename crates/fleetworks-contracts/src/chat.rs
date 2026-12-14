@@ -169,6 +169,8 @@ pub enum ChatSourceKind {
     HostMetric,
     /// A count from the registered workstation's activity scope.
     JobCount,
+    /// An exact observation in the registered owner’s retained Vigil stream.
+    VigilObservation,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]

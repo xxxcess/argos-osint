@@ -10,16 +10,16 @@ BBK is a playable [Fleetworks](../concepts/product-identity.md) application and 
 
 | Surface | Behavior |
 | --- | --- |
-| Workstation Status → **Apps** | On a registered Embedded workstation with activity access, look below **Active work** and **Needs attention**. When BBK is ready, choose **New game** or **Resume game** if a session is available. |
-| Data → **BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
+| **BBK** | From Work on a registered Embedded workstation, start or resume Classic, open a saved replay, or enter Laboratory. |
+| **Collections → BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
 
-Use **Tab** and **Shift+Tab** to move between the available launchers. **Enter** or **Space** opens a game. **Back to Apps** returns focus to the launcher you used, or to **New game** if the saved session is no longer available. These controls work with macOS Full Keyboard Access off.
+Use **Tab** and **Shift+Tab** to move between the available launchers. **Enter** or **Space** opens a game. **Back to BBK** returns focus to the launcher you used, or to **New game** if the saved session is no longer available. These controls work with macOS Full Keyboard Access off.
 
-The companion reports `AppPhase` through `apps_list` after probing BBK storage. Workstation Status checks readiness periodically and shows a status message until an app is ready.
+The companion reports `AppPhase` through `apps_list` after probing BBK storage. The native app checks readiness periodically and shows a status message until an app is ready.
 
 ## Rules
 
-Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Saved Control games remain available in Data → **BBK** for read-only playback.
+Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Saved Control games remain available in **Collections → BBK** for read-only playback.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
@@ -80,7 +80,7 @@ The deterministic planner is the training and evaluation baseline. The companion
 
 The [neural comparison workflow](../../../.github/workflows/bbk-neural.yml) produces `workstation-models/models/bbk` with the hybrid `fleetworks-moe.pt`, `decision_head.py`, the worker and its manifest. It separately benchmarks the packaged checkpoint against the planner. Use the pack from the companion’s source revision and verify `workstation-models/SHA256SUMS`. Copy `models/bbk` into the Embedded state root, provide a Python virtual environment at `models/bbk/venv` with CPU PyTorch, and restart the companion. An existing pack with `imitated.pt` remains loadable.
 
-The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. Data → BBK reads saved turn snapshots and historical policy receipts.
+The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. The BBK route and its collection read saved turn snapshots and historical policy receipts.
 
 ### Offline simulation
 
@@ -99,7 +99,7 @@ The timeline shows recorded turn-end frames. **Public** shows both sides at each
 
 The replay shows the saved clock alongside the board. The position panel uses up to six recent snapshots for the selected turn’s unit, including the selected turn itself. Missing snapshots and positions outside the selected perspective appear as gaps. Board marks stop at the first gap. Recorded squares show where the unit appeared at the end of those turns.
 
-Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. The position panel sits beside the board when space permits. Compact windows place the full turn details below the playback area. **Focus board** keeps playback controls in view. Switching perspective clears the previous projection and restores the selected recorded turn when available. **Back to Apps** returns to the launcher without sending a game action.
+Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. The position panel sits beside the board when space permits. Compact windows place the full turn details below the playback area. **Focus board** keeps playback controls in view. Switching perspective clears the previous projection and restores the selected recorded turn when available. **Back to BBK** returns to the launcher without sending a game action.
 
 ### Why this move?
 

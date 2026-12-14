@@ -813,10 +813,6 @@ mod native {
             turn.provisional_reply = Some("Let me check actor search readiness.".into());
         }
         turn.limitation = limitation;
-        if limitation == Some(QaTurnLimitation::ObservationExpired) {
-            turn.completed_at = Some(1_767_225_605);
-            turn.response_time_ms = Some(5_000);
-        }
         let profile = QaInferenceProfile::default();
         if work == Some(QaTurnStage::Writing)
             || matches!(stage, QaTurnState::Answered | QaTurnState::Canceled)
@@ -925,6 +921,28 @@ mod native {
 
     fn inbox_qa_answered(state: &mut State) {
         inbox_qa_turn(state, QaTurnState::Answered, None, None);
+    }
+
+    fn inbox_qa_evidence_expired(state: &mut State) {
+        inbox_qa_ready(state);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        let source = ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+            .expect("fixture search readiness source");
+        let scope = QaThreadScope::Source { source };
+        let mut turn = QaTurn::queued(
+            "fixture-readiness-expiry-turn".into(),
+            "fixture-readiness-expiry-request".into(),
+            "Why isn’t actor search ready?".into(),
+        );
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::InsufficientContext;
+        turn.limitation = Some(QaTurnLimitation::ObservationExpired);
+        turn.cursor = 3;
+        turn.accepted_at = Some(1_767_225_600);
+        turn.completed_at = Some(1_767_225_605);
+        turn.response_time_ms = Some(5_000);
+        let thread = QaThread::new(scope.clone(), "Actor Search".into(), 1_767_225_605_000);
+        state.seed_inbox_threads_fixture(vec![thread], vec![turn], scope);
     }
 
     fn inbox_qa_answer_trace(state: &mut State) {
@@ -1513,7 +1531,11 @@ mod native {
                 ("analysis-product-spectrum-projection", |state| {
                     analysis_scene(state, "product-spectrum-projection-selected")
                 }),
-                ("analysis-apps", |state| analysis_scene(state, "apps")),
+                // Preserve hosted scene selectors for direct destinations.
+                ("analysis-apps", |state| {
+                    analysis_scene(state, "apps");
+                    state.page = Page::Bbk;
+                }),
                 ("analysis-spectrum", |state| {
                     analysis_scene(state, "spectrum")
                 }),
@@ -1553,6 +1575,21 @@ mod native {
                 }),
                 ("analysis-assistant-off", |state| {
                     analysis_scene(state, "assistant-off")
+                }),
+                ("revamp-inbox", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("investigation");
+                    state.seed_inbox_drawer_fixture();
+                    assert!(state.fixture_open_review_workspace("inbox"));
+                }),
+                ("revamp-vigil", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("investigation");
+                    assert!(state.fixture_open_review_workspace("vigil"));
+                }),
+                ("revamp-assistant", |state| {
+                    inbox_qa_general_starters(state);
+                    assert!(state.fixture_open_review_workspace("assistant"));
                 }),
                 ("watch-app", |state| {
                     readiness_scenes::embedded_status_checks(state);
@@ -1610,9 +1647,18 @@ mod native {
                     readiness_scenes::embedded_status_checks(state);
                     state.seed_watch_fixture("settings");
                 }),
-                ("bbk-workstation-apps", bbk_scenes::workstation_apps),
-                ("bbk-apps", bbk_scenes::workstation_apps),
-                ("bbk-apps-starting", bbk_scenes::apps_starting),
+                ("bbk-workstation-apps", |state| {
+                    bbk_scenes::workstation_apps(state);
+                    state.page = Page::Bbk;
+                }),
+                ("bbk-apps", |state| {
+                    bbk_scenes::workstation_apps(state);
+                    state.page = Page::Bbk;
+                }),
+                ("bbk-apps-starting", |state| {
+                    bbk_scenes::apps_starting(state);
+                    state.page = Page::Bbk;
+                }),
                 ("bbk-setup", bbk_scenes::setup),
                 ("bbk-v4-setup", bbk_scenes::simulation_setup),
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
@@ -1860,14 +1906,7 @@ mod native {
                 ("inbox-qa-stopped-restored", |state| {
                     inbox_qa_turn(state, QaTurnState::Canceled, None, None);
                 }),
-                ("inbox-qa-evidence-expired", |state| {
-                    inbox_qa_turn(
-                        state,
-                        QaTurnState::InsufficientContext,
-                        None,
-                        Some(QaTurnLimitation::ObservationExpired),
-                    );
-                }),
+                ("inbox-qa-evidence-expired", inbox_qa_evidence_expired),
                 ("inbox-qa-busy-retry", inbox_qa_busy_retry),
                 ("inbox-qa-job-expired-worker-failed", |state| {
                     inbox_qa_job_recovery(state, Some(QaTurnLimitation::ObservationExpired), true);

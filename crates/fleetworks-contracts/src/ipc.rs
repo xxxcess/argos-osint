@@ -77,6 +77,8 @@ use crate::chat::QA_THREADS_PATH;
 use crate::chat::QA_THREAD_DELETE_PATH;
 use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
+use crate::chat::QA_VIGIL_LATEST_PATH;
+use crate::chat::QA_VIGIL_THREADS_PATH;
 use crate::classifier_activation::ActivationRequest;
 use crate::classifier_activation::ACTIVATION_PATH;
 use crate::classifier_activation::ACTIVATION_RESULT_PATH;
@@ -759,8 +761,10 @@ pub enum IpcOperation {
     QaTurnSubmit(QaTurnRequest),
     QaRelatedActivity(QaRelatedActivityRequest),
     QaLatest,
+    QaVigilLatest,
     QaHistory,
     QaThreads,
+    QaVigilThreads,
     QaOpenThread(QaOpenThreadRequest),
     QaThreadHistory(QaThreadScope),
     QaDeleteThread(QaDeleteThreadRequest),
@@ -779,6 +783,7 @@ pub enum IpcOperation {
     },
     AppsList,
     Watch(crate::watch::Command),
+    WatchObservation(crate::watch::ObservationQuery),
     BbkSessionCreate(SessionCreateRequest),
     BbkSessionsList(SessionsQuery),
     BbkSessionView(SessionQuery),
@@ -790,6 +795,7 @@ pub enum IpcOperation {
     BbkPause(ControlRequest),
     BbkResume(ControlRequest),
     Analysis(AnalysisRequest),
+    Studio(crate::studio::StudioRequest),
     ResourceAdmission(ResourceAdmissionRequest),
 }
 
@@ -870,8 +876,10 @@ impl fmt::Debug for IpcOperation {
             Self::QaTurnSubmit(_) => f.write_str("QaTurnSubmit(..)"),
             Self::QaRelatedActivity(_) => f.write_str("QaRelatedActivity(..)"),
             Self::QaLatest => f.write_str("QaLatest"),
+            Self::QaVigilLatest => f.write_str("QaVigilLatest"),
             Self::QaHistory => f.write_str("QaHistory"),
             Self::QaThreads => f.write_str("QaThreads"),
+            Self::QaVigilThreads => f.write_str("QaVigilThreads"),
             Self::QaOpenThread(_) => f.write_str("QaOpenThread(..)"),
             Self::QaThreadHistory(_) => f.write_str("QaThreadHistory(..)"),
             Self::QaDeleteThread(_) => f.write_str("QaDeleteThread(..)"),
@@ -899,6 +907,7 @@ impl fmt::Debug for IpcOperation {
                 .finish(),
             Self::AppsList => f.write_str("AppsList"),
             Self::Watch(_) => f.write_str("Watch(..)"),
+            Self::WatchObservation(_) => f.write_str("WatchObservation(..)"),
             Self::BbkSessionCreate(_) => f.write_str("BbkSessionCreate(..)"),
             Self::BbkSessionsList(q) => f.debug_tuple("BbkSessionsList").field(q).finish(),
             Self::BbkSessionView(q) => f.debug_tuple("BbkSessionView").field(q).finish(),
@@ -912,6 +921,7 @@ impl fmt::Debug for IpcOperation {
             Self::BbkPause(_) => f.write_str("BbkPause(..)"),
             Self::BbkResume(_) => f.write_str("BbkResume(..)"),
             Self::Analysis(_) => f.write_str("Analysis(..)"),
+            Self::Studio(_) => f.write_str("Studio(..)"),
             Self::ResourceAdmission(_) => f.write_str("ResourceAdmission(..)"),
         }
     }
@@ -971,8 +981,10 @@ impl IpcOperation {
         "qa_turn_submit",
         "qa_related_activity",
         "qa_latest",
+        "qa_vigil_latest",
         "qa_history",
         "qa_threads",
+        "qa_vigil_threads",
         "qa_open_thread",
         "qa_thread_history",
         "qa_delete_thread",
@@ -986,6 +998,7 @@ impl IpcOperation {
         "configuration_import",
         "apps_list",
         "watch",
+        "watch_observation",
         "bbk_session_create",
         "bbk_sessions_list",
         "bbk_session_view",
@@ -1095,8 +1108,10 @@ impl IpcOperation {
             Self::QaTurnSubmit(_) => "qa_turn_submit",
             Self::QaRelatedActivity(_) => "qa_related_activity",
             Self::QaLatest => "qa_latest",
+            Self::QaVigilLatest => "qa_vigil_latest",
             Self::QaHistory => "qa_history",
             Self::QaThreads => "qa_threads",
+            Self::QaVigilThreads => "qa_vigil_threads",
             Self::QaOpenThread(_) => "qa_open_thread",
             Self::QaThreadHistory(_) => "qa_thread_history",
             Self::QaDeleteThread(_) => "qa_delete_thread",
@@ -1110,6 +1125,7 @@ impl IpcOperation {
             Self::ConfigurationImport { .. } => "configuration_import",
             Self::AppsList => "apps_list",
             Self::Watch(_) => "watch",
+            Self::WatchObservation(_) => "watch_observation",
             Self::BbkSessionCreate(_) => "bbk_session_create",
             Self::BbkSessionsList(_) => "bbk_sessions_list",
             Self::BbkSessionView(_) => "bbk_session_view",
@@ -1121,6 +1137,7 @@ impl IpcOperation {
             Self::BbkPause(_) => "bbk_pause",
             Self::BbkResume(_) => "bbk_resume",
             Self::Analysis(_) => "analysis",
+            Self::Studio(_) => "studio",
             Self::ResourceAdmission(_) => "resource_admission",
         }
     }
@@ -1182,8 +1199,10 @@ impl IpcOperation {
             Self::QaTurnSubmit(_) => (IpcMethod::Post, QA_TURNS_PATH),
             Self::QaRelatedActivity(_) => (IpcMethod::Post, QA_RELATED_ACTIVITY_PATH),
             Self::QaLatest => (IpcMethod::Get, QA_LATEST_PATH),
+            Self::QaVigilLatest => (IpcMethod::Get, QA_VIGIL_LATEST_PATH),
             Self::QaHistory => (IpcMethod::Get, QA_HISTORY_PATH),
             Self::QaThreads => (IpcMethod::Get, QA_THREADS_PATH),
+            Self::QaVigilThreads => (IpcMethod::Get, QA_VIGIL_THREADS_PATH),
             Self::QaOpenThread(_) => (IpcMethod::Post, QA_THREADS_PATH),
             Self::QaThreadHistory(_) => (IpcMethod::Post, QA_THREAD_HISTORY_PATH),
             Self::QaDeleteThread(_) => (IpcMethod::Post, QA_THREAD_DELETE_PATH),
@@ -1197,6 +1216,7 @@ impl IpcOperation {
             Self::ConfigurationImport { .. } => (IpcMethod::Post, PROFILE_IMPORT_PATH),
             Self::AppsList => (IpcMethod::Get, APPS_PATH),
             Self::Watch(_) => (IpcMethod::Post, crate::watch::WATCH_PATH),
+            Self::WatchObservation(_) => (IpcMethod::Get, crate::watch::WATCH_OBSERVATION_PATH),
             Self::BbkSessionCreate(_) => (IpcMethod::Post, BBK_SESSION_CREATE_PATH),
             Self::BbkSessionsList(_) => (IpcMethod::Post, BBK_SESSIONS_PATH),
             Self::BbkSessionView(_) => (IpcMethod::Post, BBK_SESSION_PATH),
@@ -1208,6 +1228,7 @@ impl IpcOperation {
             Self::BbkPause(_) => (IpcMethod::Post, BBK_PAUSE_PATH),
             Self::BbkResume(_) => (IpcMethod::Post, BBK_RESUME_PATH),
             Self::Analysis(_) => (IpcMethod::Post, ANALYSIS_ROUTE_LABEL),
+            Self::Studio(_) => (IpcMethod::Post, crate::studio::STUDIO_PATH),
             Self::ResourceAdmission(_) => (IpcMethod::Post, RESOURCE_ADMISSION_PATH),
         }
     }
@@ -1229,8 +1250,10 @@ impl IpcOperation {
             LOGS_PATH => Ok(Self::LogsPage(LogQuery::default())),
             QA_SETTINGS_PATH => Ok(Self::QaSettings),
             QA_LATEST_PATH => Ok(Self::QaLatest),
+            QA_VIGIL_LATEST_PATH => Ok(Self::QaVigilLatest),
             QA_HISTORY_PATH => Ok(Self::QaHistory),
             QA_THREADS_PATH => Ok(Self::QaThreads),
+            QA_VIGIL_THREADS_PATH => Ok(Self::QaVigilThreads),
             APPS_PATH => Ok(Self::AppsList),
             _ => Err(ClientError::InvalidRoute),
         }
@@ -1268,6 +1291,7 @@ impl IpcOperation {
             CANDIDATE_DETAIL_PATH => decode_query(value).map(Self::ClassifierCandidateDetail),
             ACTIVATION_RESULT_PATH => decode_query(value).map(Self::ClassifierActivationResult),
             QA_EVENTS_PATH => decode_query(value).map(Self::QaEvents),
+            crate::watch::WATCH_OBSERVATION_PATH => decode_query(value).map(Self::WatchObservation),
             _ => Err(ClientError::InvalidRoute),
         }
     }
@@ -1308,6 +1332,7 @@ impl IpcOperation {
             PROFILE_ACCOUNTS_DELETE_PATH => decode_body(body_bytes).map(Self::ProfileAccountDelete),
             PROFILE_TOOLS_SET_PATH => decode_body(body_bytes).map(Self::ProfileToolsSet),
             crate::watch::WATCH_PATH => decode_body(body_bytes).map(Self::Watch),
+            crate::studio::STUDIO_PATH => decode_body(body_bytes).map(Self::Studio),
             BBK_SESSION_CREATE_PATH => decode_body(body_bytes).map(Self::BbkSessionCreate),
             BBK_SESSIONS_PATH => decode_body(body_bytes).map(Self::BbkSessionsList),
             BBK_SESSION_PATH => decode_body(body_bytes).map(Self::BbkSessionView),
@@ -1345,6 +1370,7 @@ pub enum IpcPayload {
     Json(serde_json::Value),
     DatasetUpload(DatasetUpload),
     Analysis(AnalysisResponse),
+    Studio(crate::studio::StudioResponse),
     DatasetUploadProgress {
         received_bytes: u64,
     },
@@ -1366,6 +1392,7 @@ impl fmt::Debug for IpcPayload {
             Self::Json(value) => f.debug_tuple("Json").field(value).finish(),
             Self::DatasetUpload(upload) => f.debug_tuple("DatasetUpload").field(upload).finish(),
             Self::Analysis(_) => f.write_str("Analysis(..)"),
+            Self::Studio(_) => f.write_str("Studio(..)"),
             Self::DatasetUploadProgress { received_bytes } => f
                 .debug_struct("DatasetUploadProgress")
                 .field("received_bytes", received_bytes)
@@ -2231,6 +2258,9 @@ impl LocalIpcClient {
             IpcPayload::Json(value) => value,
             IpcPayload::DatasetUpload(upload) => {
                 serde_json::to_value(upload).map_err(|_| ClientError::InvalidResponse)?
+            }
+            IpcPayload::Studio(response) => {
+                serde_json::to_value(response).map_err(|_| ClientError::InvalidResponse)?
             }
             IpcPayload::Empty => serde_json::Value::Null,
             IpcPayload::DatasetUploadProgress { .. }

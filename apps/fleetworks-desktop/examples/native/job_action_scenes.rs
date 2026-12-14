@@ -59,7 +59,7 @@ fn setup(state: &mut State, action: JobAction) {
             JobAction::Resume => "Actor seed checkpoint recorded",
             _ => "Collection finished",
         };
-        state.sync_log_binding();
+        state.select_activity_tab(fleetworks_desktop::logs::ActivityTab::Logs);
         state.scoped_logs.select_target(LogTarget::Job {
             id: "synthetic-job".into(),
             descendants: false,

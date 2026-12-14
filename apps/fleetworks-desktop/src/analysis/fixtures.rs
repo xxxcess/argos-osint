@@ -897,6 +897,11 @@ impl State {
             }
             _ => {}
         }
+        self.workspace_destination = Some(if exploration.open {
+            crate::workspace_navigation::WorkspaceRoute::Studio
+        } else {
+            crate::workspace_navigation::WorkspaceRoute::Datasets
+        });
         self.analysis.exploration = Some(exploration);
         true
     }

@@ -82,6 +82,7 @@ pub(crate) struct CsvImport {
 enum ImportReturn {
     Inbox(Page),
     Workstation(String),
+    Studio,
 }
 
 pub(crate) struct ProductModal {
@@ -132,11 +133,15 @@ pub(crate) struct AnalysisState {
     catalog_request: Option<RequestTask>,
     profile_request: Option<RequestTask>,
     profile_key: Option<DatasetKey>,
+    profile_pin: Option<String>,
     import_request: Option<RequestTask>,
     preview_request: Option<RequestTask>,
     workspace_request: Option<RequestTask>,
     product_request: Option<RequestTask>,
     product_generation: u64,
+    product_pin: Option<String>,
+    product_inline: bool,
+    product_route: Option<crate::workspace_navigation::WorkspaceRoute>,
     restore_product_focus: Option<String>,
     command_request: Option<RequestTask>,
     retry_run: Option<AnalysisRequest>,
@@ -380,7 +385,7 @@ impl State {
             }
     }
 
-    fn analysis_launch<T, Fut>(
+    pub(crate) fn registered_analysis_launch<T, Fut>(
         &self,
         call: impl FnOnce(Client) -> Fut,
         apply: impl FnOnce(&mut State, Result<T, String>) + Send + 'static,
@@ -389,7 +394,7 @@ impl State {
         T: Send + 'static,
         Fut: Future<Output = Result<T, String>> + Send + 'static,
     {
-        if !self.analysis_supported() || self.fixture {
+        if self.fixture {
             return None;
         }
         let services = self.services.as_ref()?;
@@ -430,7 +435,10 @@ impl State {
         if self.fixture {
             self.analysis.last_request = Some(request.clone());
         }
-        self.analysis_launch(
+        if !self.analysis_supported() {
+            return None;
+        }
+        self.registered_analysis_launch(
             move |client| async move {
                 client
                     .analysis(request)
@@ -481,7 +489,14 @@ impl State {
         match &self.analysis.import_return {
             Some(ImportReturn::Inbox(_)) => "Back to Inbox",
             Some(ImportReturn::Workstation(_)) => "Back to Workstation",
-            None => "Back to Data",
+            Some(ImportReturn::Studio) => "Back to investigation",
+            None if self.workspace_route()
+                == crate::workspace_navigation::WorkspaceRoute::Studio
+                && self.studio_workspace.has_selected_case() =>
+            {
+                "Back to investigation"
+            }
+            None => "Back to Datasets",
         }
     }
 
@@ -515,7 +530,21 @@ impl State {
                     tx.focus("nav-workstation", tx.by_keys() || tx.focus_visible());
                 }
             }
-            None => self.restore_data_catalog(opener.as_ref(), tx),
+            Some(ImportReturn::Studio) => {
+                self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Studio, tx);
+                self.show_studio_cases(tx);
+            }
+            None => {
+                use crate::workspace_navigation::WorkspaceRoute;
+                if self.workspace_route() == WorkspaceRoute::Studio
+                    && self.studio_workspace.has_selected_case()
+                {
+                    self.show_studio_cases(tx);
+                } else {
+                    self.workspace_destination = Some(WorkspaceRoute::Datasets);
+                    self.restore_data_catalog(opener.as_ref(), tx);
+                }
+            }
         }
     }
 
@@ -567,11 +596,15 @@ impl State {
         self.show_analysis_import(None, tx);
     }
 
+    pub(crate) fn open_studio_case_import(&mut self, tx: &mut Tx) {
+        self.show_analysis_import(Some(ImportReturn::Studio), tx);
+    }
+
     fn show_analysis_import(&mut self, return_to: Option<ImportReturn>, tx: &mut Tx) {
         if !self.analysis_can_import() {
             return;
         }
-        self.navigate_destination(Page::Brain, tx);
+        self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Datasets, tx);
         self.close_bbk_data();
         self.data_catalog.analysis_opener = Some(CatalogOpener::Ingest);
         self.analysis.data = Some(DataPage::Import);
@@ -645,7 +678,7 @@ impl State {
         let delimiter = self.analysis.csv.delimiter;
         let generation = self.analysis.preview_generation;
         self.analysis.csv.headers = Load::Loading;
-        self.analysis.preview_request = self.analysis_launch(
+        self.analysis.preview_request = self.registered_analysis_launch(
             |_| import_preview::read(path, delimiter),
             move |state, result| {
                 if state.analysis.preview_generation != generation
@@ -692,7 +725,7 @@ impl State {
         self.analysis.csv.uploading = true;
         self.analysis.csv.error = None;
         self.analysis.csv.issue_revision = None;
-        self.analysis.import_request = self.analysis_launch(
+        self.analysis.import_request = self.registered_analysis_launch(
             move |client| async move {
                 let file = tokio::fs::OpenOptions::new()
                     .read(true)
@@ -719,10 +752,24 @@ impl State {
                             && state.analysis.import_generation == generation
                         {
                             state.analysis.profile_key = Some(profile.key.clone());
+                            let for_case =
+                                matches!(state.analysis.import_return, Some(ImportReturn::Studio));
+                            if for_case {
+                                state.studio_workspace.select_imported_source(&profile);
+                            }
                             state.analysis.use_profile(profile);
-                            state.analysis.data = Some(DataPage::Profile);
-                            state.refresh_dataset_profile();
-                            state.reveal_control("analysis-profile-title");
+                            if for_case {
+                                state.analysis.import_return = None;
+                                state.analysis.data = None;
+                                state.workspace_destination =
+                                    Some(crate::workspace_navigation::WorkspaceRoute::Studio);
+                                state.reveal_control("studio-submit-case");
+                            } else {
+                                state.analysis.data = Some(DataPage::Profile);
+                                state.studio_workspace.show_cases = false;
+                                state.refresh_dataset_profile();
+                                state.reveal_control("analysis-profile-title");
+                            }
                         }
                         state.analysis.csv = CsvImport::default();
                         state.refresh_analysis_catalog();
@@ -764,7 +811,8 @@ impl State {
         if !self.analysis_supported() {
             return;
         }
-        self.navigate_destination(Page::Brain, tx);
+        use crate::workspace_navigation::WorkspaceRoute;
+        self.open_workspace_route(WorkspaceRoute::Datasets, tx);
         self.close_bbk_data();
         self.data_catalog.analysis_opener = Some(CatalogOpener::Dataset(key.clone()));
         self.analysis.data = Some(DataPage::Profile);
@@ -773,11 +821,13 @@ impl State {
     }
 
     pub(crate) fn select_analysis_dataset(&mut self, key: DatasetKey) {
+        self.analysis.profile_pin = None;
         self.read_analysis_dataset(key, false);
     }
 
     pub(crate) fn refresh_actor_dataset(&mut self) {
         if self.analysis.data == Some(DataPage::Profile)
+            && self.analysis.profile_pin.is_none()
             && matches!(&self.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors)
             && !self.analysis.profile_pending()
         {
@@ -807,6 +857,14 @@ impl State {
         }
         self.analysis.profile_key = Some(key.clone());
         self.analysis.profile_refresh_error = None;
+        if self
+            .analysis
+            .exploration
+            .as_ref()
+            .is_some_and(|exploration| exploration.scope.dataset != key)
+        {
+            self.hide_analysis_exploration();
+        }
         if !retain {
             self.analysis.profile = Load::Loading;
         }
@@ -818,6 +876,7 @@ impl State {
             }
             return;
         }
+        let pinned = self.analysis.profile_pin.clone();
         self.analysis.profile_request =
             self.analysis_request(AnalysisRequest::Dataset(key), move |state, result| {
                 if state.analysis.profile_generation != generation {
@@ -825,9 +884,32 @@ impl State {
                 }
                 state.analysis.profile_request = None;
                 match result {
-                    Ok(AnalysisResponse::Dataset(profile)) => {
+                    Ok(AnalysisResponse::Dataset(profile))
+                        if pinned
+                            .as_ref()
+                            .is_none_or(|revision| revision == &profile.revision) =>
+                    {
+                        if state
+                            .analysis
+                            .exploration
+                            .as_ref()
+                            .is_some_and(|exploration| {
+                                exploration.scope.dataset != profile.key
+                                    || exploration.scope.revision != profile.revision
+                            })
+                        {
+                            state.hide_analysis_exploration();
+                        }
                         state.analysis.use_profile(profile);
-                        state.refresh_dataset_profile();
+                        if pinned.is_none() {
+                            state.refresh_dataset_profile();
+                        }
+                    }
+                    Ok(AnalysisResponse::Dataset(_)) => {
+                        state.fail_analysis_dataset(
+                            retain,
+                            "This exact dataset revision is unavailable.".into(),
+                        );
                     }
                     Err(error) => state.fail_analysis_dataset(retain, error),
                     _ => state.fail_analysis_dataset(retain, "Dataset profile unavailable".into()),
@@ -848,8 +930,12 @@ impl State {
 
     pub(crate) fn retry_analysis_profile(&mut self) {
         if let Some(key) = self.analysis.profile_key.clone() {
-            self.select_analysis_dataset(key);
+            self.read_analysis_dataset(key, false);
         }
+    }
+
+    pub(crate) fn analysis_pinned_dataset(&self) -> bool {
+        self.analysis.profile_pin.is_some()
     }
 
     /// Read the persisted profile or admit its single durable job on first access.
@@ -1073,16 +1159,94 @@ impl State {
             },
             tx,
         );
+        if self.workspace_route() == crate::workspace_navigation::WorkspaceRoute::Studio {
+            self.analysis.product_inline = true;
+            tx.focus("studio-pinned-result-title", tx.focus_visible());
+        }
     }
 
-    fn show_analysis_output(&mut self, mut modal: ProductModal, tx: &mut Tx) {
+    pub(crate) fn open_pinned_studio_result(
+        &mut self,
+        dataset: DatasetKey,
+        revision: String,
+        job_id: String,
+        finding_id: Option<String>,
+        opener: &str,
+        tx: &mut Tx,
+    ) {
+        if !self.analysis_supported() || !self.permission(Permission::ReadWorkstationActivity) {
+            return;
+        }
+        self.show_analysis_output_with_pin(
+            ProductModal {
+                title: "Analysis result".to_owned(),
+                run: Load::Loading,
+                view: ProductView::Overview,
+                finding: None,
+                mark: None,
+                table: false,
+                from_inbox: false,
+                ask_on_load: false,
+                require_publication: false,
+                job_id,
+                scope: Some(AnalysisScope::new(dataset, revision)),
+                exact_scope: false,
+                lens: None,
+                opener: opener.to_owned(),
+            },
+            finding_id,
+            true,
+            tx,
+        );
+    }
+
+    pub(crate) fn open_pinned_studio_dataset(
+        &mut self,
+        dataset: DatasetKey,
+        revision: String,
+        tx: &mut Tx,
+    ) {
+        if !self.analysis_supported() {
+            return;
+        }
+        self.studio_workspace.show_cases = false;
+        self.close_bbk_data();
+        self.analysis.clear_workspace();
+        self.hide_analysis_exploration();
+        self.analysis.stage();
+        self.analysis.profile_pin = Some(revision);
+        self.analysis.data = Some(DataPage::Profile);
+        self.read_analysis_dataset(dataset, false);
+        tx.focus("analysis-data-back", tx.focus_visible());
+    }
+
+    fn show_analysis_output(&mut self, modal: ProductModal, tx: &mut Tx) {
+        self.show_analysis_output_with_pin(modal, None, false, tx);
+    }
+
+    fn show_analysis_output_with_pin(
+        &mut self,
+        mut modal: ProductModal,
+        finding_id: Option<String>,
+        inline: bool,
+        tx: &mut Tx,
+    ) {
         self.analysis.clear_findings();
         self.analysis.picker = None;
         self.analysis.restore_product_focus = None;
         self.analysis.product_request = None;
+        self.analysis.product_pin = finding_id;
+        self.analysis.product_inline = inline;
+        self.analysis.product_route = Some(self.workspace_route());
         self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
-        tx.focus(modal.opener.clone(), tx.focus_visible());
-        if modal.scope.is_some() || self.fixture {
+        let target = if inline {
+            "studio-pinned-result-title"
+        } else {
+            &modal.opener
+        };
+        tx.focus(target, tx.focus_visible());
+        if (modal.scope.is_some() || self.fixture) && !inline && self.analysis.product_pin.is_none()
+        {
             if let Some(run) = self.analysis.run.as_ref().filter(|run| modal.accepts(run)) {
                 modal.run = Load::Ready(run.clone());
             }
@@ -1093,6 +1257,7 @@ impl State {
         }
         self.analysis.product_modal = Some(modal);
         if ready {
+            self.refresh_product_review();
             self.open_requested_product_assistant(tx);
         } else {
             self.refresh_analysis_output();
@@ -1100,6 +1265,21 @@ impl State {
         if matches!(self.analysis.datasets, Load::Idle | Load::Failed(_)) {
             self.refresh_analysis_catalog();
         }
+    }
+
+    fn refresh_product_review(&mut self) {
+        let Some(modal) = &self.analysis.product_modal else {
+            return;
+        };
+        let Load::Ready(run) = &modal.run else { return };
+        let Some(index) = crate::analysis_views::product_overview_index(run, modal.finding) else {
+            return;
+        };
+        let Some(reference) = crate::studio_workspace::finding_reference(run, &run.findings[index])
+        else {
+            return;
+        };
+        self.read_studio_review(reference);
     }
 
     pub(crate) fn refresh_analysis_output(&mut self) {
@@ -1112,6 +1292,7 @@ impl State {
         modal.run = Load::Loading;
         let job_id = modal.job_id.clone();
         let generation = self.analysis.product_generation;
+        let pin = self.analysis.product_pin.clone();
         self.analysis.product_request =
             self.analysis_request(AnalysisRequest::Status { job_id }, move |state, result| {
                 if state.analysis.product_generation != generation {
@@ -1123,12 +1304,24 @@ impl State {
                 };
                 modal.run = match result {
                     Ok(AnalysisResponse::Run(run)) if modal.accepts(&run) => {
-                        state.analysis.expanded.insert(0);
+                        if let Some(id) = pin.as_deref() {
+                            let Some(finding) = run.finding(id) else {
+                                modal.run =
+                                    Load::Failed("This saved finding is unavailable.".to_owned());
+                                return;
+                            };
+                            modal.finding = run
+                                .findings
+                                .iter()
+                                .position(|entry| std::ptr::eq(entry, finding));
+                        }
+                        state.analysis.expanded.insert(modal.finding.unwrap_or(0));
                         Load::Ready(run)
                     }
                     Err(error) => Load::Failed(error),
                     _ => Load::Failed("This saved analysis is unavailable.".to_owned()),
                 };
+                state.refresh_product_review();
                 if let Some(ui) = state
                     .services
                     .as_ref()
@@ -1144,8 +1337,23 @@ impl State {
         }
     }
 
+    pub(crate) fn analysis_product_visible(&self) -> bool {
+        self.analysis.product_modal.is_some()
+            && self
+                .analysis
+                .product_route
+                .is_none_or(|route| route == self.workspace_route())
+    }
+
+    pub(crate) fn analysis_pinned_product_visible(&self) -> bool {
+        self.analysis.product_inline && self.analysis_product_visible()
+    }
+
     pub(crate) fn close_analysis_output(&mut self) {
         if let Some(modal) = self.analysis.product_modal.take() {
+            self.analysis.product_pin = None;
+            self.analysis.product_inline = false;
+            self.analysis.product_route = None;
             if modal.view == ProductView::Assistant {
                 self.hide_product_assistant(modal.from_inbox);
             }
@@ -1213,6 +1421,9 @@ impl State {
     }
 
     fn open_requested_product_assistant(&mut self, tx: &mut Tx) -> bool {
+        if !self.analysis_product_visible() {
+            return false;
+        }
         let Some(modal) = &mut self.analysis.product_modal else {
             return false;
         };
@@ -1353,6 +1564,7 @@ impl State {
                 self.hide_product_assistant(from_inbox);
             }
         }
+        self.refresh_product_review();
     }
 
     pub(crate) fn select_analysis_product_evidence(&mut self, index: usize, tx: &mut Tx) {
@@ -1951,10 +2163,15 @@ mod tests {
     #[test]
     fn analysis_catalog_and_ribbon_render_at_both_sizes_with_assistant_off() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let catalog = runtime("apps", size);
+            let mut catalog = runtime("apps", size);
+            catalog.update(|state, tx| {
+                state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Bbk, tx);
+            });
+            catalog.frame(0.5);
+            assert!(catalog.find("bbk-destination-heading").is_some());
             assert!(
                 catalog.find("workstation-app-open").is_some(),
-                "BBK stays playable"
+                "BBK stays playable from its Work destination"
             );
             for lens in Lens::ALL {
                 assert!(catalog
@@ -2301,7 +2518,7 @@ mod tests {
         let elements = runtime.elements();
         let inspector = elements
             .iter()
-            .find(|element| element.key.as_deref() == Some("analysis-product-evidence-scroll"))
+            .find(|element| element.key.as_deref() == Some("evidence-inspector-scroll"))
             .expect("wide evidence should use a docked inspector");
         for text in [method, limitation] {
             let label = elements
@@ -2603,9 +2820,9 @@ mod tests {
         let mut runtime = runtime("studio-explore", (640.0, 480.0));
         let picker_key = "analysis-studio-findings";
         for (choice, label) in [
-            ("analysis-studio-finding-1", "Findings 2 of 2"),
-            ("analysis-studio-prev-step", "Findings 1 of 2"),
-            ("analysis-studio-next-step", "Findings 2 of 2"),
+            ("analysis-studio-finding-1", "Findings & sources · 2 of 2"),
+            ("analysis-studio-prev-step", "Findings & sources · 1 of 2"),
+            ("analysis-studio-next-step", "Findings & sources · 2 of 2"),
         ] {
             press(&mut runtime, picker_key);
             press(&mut runtime, choice);
@@ -2681,11 +2898,11 @@ mod tests {
         key(&mut runtime, rune::Key::Tab, false);
         key(&mut runtime, rune::Key::Enter, false);
         assert!(runtime.find(SECOND).is_none());
-        assert_picker(&runtime, "Findings 2 of 4");
+        assert_picker(&runtime, "Findings & sources · 2 of 4");
 
         for (choice, label) in [
-            ("analysis-studio-prev-step", "Findings 1 of 4"),
-            ("analysis-studio-next-step", "Findings 2 of 4"),
+            ("analysis-studio-prev-step", "Findings & sources · 1 of 4"),
+            ("analysis-studio-next-step", "Findings & sources · 2 of 4"),
         ] {
             key(&mut runtime, rune::Key::Enter, false);
             for _ in 0..5 {
@@ -2798,14 +3015,18 @@ mod tests {
     fn studio_shared_edges_keep_the_same_meaning_in_graph_table_and_inspector() {
         let mut runtime = runtime("studio-suppliers", (1280.0, 800.0));
         let label = "S01 · North Pier Supply ↔ 18 Bay St · Shared attribute";
-        assert!(
-            runtime
-                .elements()
-                .iter()
-                .filter(|element| element.text.as_deref() == Some(label))
-                .count()
-                >= 2
-        );
+        assert!(runtime.find("analysis-studio-evidence-inspector").is_none());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("source-visual-0-0")
+                && element.label.as_deref() == Some(label)
+        }));
+        press(&mut runtime, "source-visual-0-0");
+        assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some(label)));
+        press(&mut runtime, EVIDENCE_BACK_KEY);
 
         press(&mut runtime, "analysis-studio-table");
         assert!(runtime.elements().iter().any(|element| {
@@ -2815,13 +3036,67 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_saved_finding_opens_in_the_studio_result_canvas() {
+        let mut runtime = runtime("studio-delivery", (640.0, 480.0));
+        runtime.update(|state, tx| {
+            let run = state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .run
+                .clone();
+            let reference =
+                crate::studio_workspace::finding_reference(&run, &run.findings[1]).unwrap();
+            state.open_studio_finding(reference, tx);
+            let product = state.analysis.product_modal.as_mut().unwrap();
+            assert_eq!(product.job_id, run.job_id);
+            assert!(product.scope.as_ref().is_some_and(|scope| {
+                scope.dataset == run.scope.dataset && scope.revision == run.scope.revision
+            }));
+            // A synthetic companion completion drives the same saved-result renderer.
+            product.finding = Some(1);
+            product.run = Load::Ready(run);
+        });
+        runtime.frame(0.5);
+        assert!(runtime.find("studio-pinned-result").is_some());
+        assert!(runtime.find("analysis-product-dialog").is_none());
+        assert!(runtime.find("evidence-inspector").is_none());
+        runtime.update(State::studio_inspector_toggle);
+        runtime.frame(0.8);
+        assert!(runtime.find("evidence-inspector").is_some());
+        press(&mut runtime, "studio-pinned-result-back");
+        assert!(runtime.find("studio-pinned-result").is_none());
+    }
+
+    #[test]
+    fn fresh_studio_finding_exposes_a_closed_inspector_and_visible_compact_chart() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let runtime = runtime("studio-delivery", size);
+            assert!(runtime.find("toolbar-inspector").is_some());
+            assert!(runtime.find("evidence-inspector").is_none());
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some("analysis-chart-0") && element.visible[3] > 0.0
+                }),
+                "the chart should begin within the initial result viewport at {size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn studio_compact_evidence_returns_to_the_same_finding() {
         let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
         assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
         assert!(runtime.find("analysis-studio-workspace").is_none());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("analysis-studio-evidence-source")
-                && element.text.as_deref() == Some("delivery_events.csv · Revision fixture-03")
+                && element.text.as_deref().is_some_and(|text| {
+                    text.starts_with("delivery_events.csv · Revision fixture-03 · Run ")
+                })
                 && element.rect == element.visible
         }));
         for distinct_period in [
@@ -2897,7 +3172,9 @@ mod tests {
             ("studio-delivery", (1280.0, 800.0), PRODUCT_KEY),
         ] {
             let mut runtime = runtime(scene, size);
-            if scene == "studio-delivery" {
+            if opener == SOURCE_EXAMPLES_KEY && scene != "studio-compact-evidence" {
+                press(&mut runtime, crate::analysis::exploration::EVIDENCE_KEY);
+            } else if scene == "studio-delivery" {
                 press(&mut runtime, "analysis-studio-more");
             }
             press(&mut runtime, opener);
@@ -3074,14 +3351,12 @@ mod tests {
     fn studio_contains_long_labels_in_compact_and_docked_workspaces() {
         for (size, docked) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
             let mut runtime = runtime("studio-long-text", size);
-            runtime.update(|state, _| {
-                if docked {
-                    state.seed_inbox_qa_drawer_fixture();
-                }
-            });
-            runtime.frame(0.5);
-            runtime.frame(1.0);
-            assert_eq!(runtime.state.inbox_is_docked(), docked);
+            assert!(runtime.find("evidence-inspector").is_none());
+            if docked {
+                press(&mut runtime, crate::analysis::exploration::EVIDENCE_KEY);
+                assert!(runtime.find("evidence-inspector").is_some());
+                assert!(runtime.find("analysis-studio-workspace").is_some());
+            }
 
             let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
             let findings = &exploration.snapshot.as_ref().unwrap().run.findings;

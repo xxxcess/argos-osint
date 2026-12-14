@@ -114,6 +114,7 @@ pub mod runtime;
 pub mod server;
 pub mod setup_jobs;
 pub mod store_bridge;
+pub mod studio;
 pub mod summaries;
 pub mod summary_flush;
 pub mod telemetry;

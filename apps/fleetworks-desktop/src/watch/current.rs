@@ -1,0 +1,364 @@
+use fleetworks_contracts::watch::Command;
+use fleetworks_contracts::watch::Hour;
+use fleetworks_contracts::watch::Kind;
+use fleetworks_contracts::watch::Observation;
+use rune::El;
+use rune::Key;
+use rune::KeyEvent;
+
+use super::panels::kind_label;
+use super::panels::size;
+use super::panels::time;
+use super::presentation::row;
+use super::presentation::stack;
+use super::presentation::View;
+use super::Screen;
+use super::ASK_VIGIL;
+use crate::app::State;
+use crate::theme;
+use crate::ui_components::ActionButton;
+use crate::views::heading;
+use crate::views::line;
+use crate::views::quiet;
+use crate::workspace_navigation::WorkspacePanes;
+
+impl View<'_> {
+    pub(super) fn current_workspace(&self) -> El {
+        let kit = self.kit;
+        let watch = &self.state.watch;
+        let query = watch.search.text.trim().to_lowercase();
+        let records: Vec<_> = self
+            .snapshot
+            .observations
+            .iter()
+            .rev()
+            .filter(|record| {
+                (!watch.warnings_only || record.warning.is_some())
+                    && (query.is_empty()
+                        || record.id.to_string().contains(&query)
+                        || record.subject.to_lowercase().contains(&query)
+                        || kind_label(record.kind).to_lowercase().contains(&query))
+            })
+            .collect();
+        let has_navigator = matches!(
+            self.panes,
+            WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
+        );
+        let search_width = if has_navigator {
+            crate::workspace_navigation::NAVIGATOR_WIDTH - 28.0
+        } else {
+            (self.width - 28.0).min(320.0)
+        };
+        let filters = stack()
+            .child(
+                rune_kit::TextInput::new(&watch.search)
+                    .label("Search observations")
+                    .placeholder("Search observations")
+                    .width(Some(search_width))
+                    .on_edit(|state: &mut State| &mut state.watch.search)
+                    .on_change(|state: &mut State, _| state.watch.offset = 0)
+                    .build(kit)
+                    .key("watch-search")
+                    .min_w(0.0),
+            )
+            .child(
+                self.button(
+                    ActionButton::new(if watch.warnings_only {
+                        "Show all"
+                    } else {
+                        "Warnings only"
+                    })
+                    .key("watch-warning-filter")
+                    .on_press(|state: &mut State| {
+                        state.watch.warnings_only = !state.watch.warnings_only;
+                        state.watch.offset = 0;
+                    }),
+                ),
+            );
+        let navigator = self
+            .panel(stack().child(filters).child(self.records(
+                "Observations",
+                &records,
+                Screen::Investigation,
+            )))
+            .key("watch-observations");
+        let mut result = stack().child(self.observation_timeline());
+        if !self.state.vigil_inspector_open() {
+            result = result.child(self.current_measurements());
+        }
+        if has_navigator {
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .child(navigator.w(crate::workspace_navigation::NAVIGATOR_WIDTH))
+                .child(result.grow(1.0).min_w(0.0))
+        } else {
+            result.child(navigator)
+        }
+    }
+
+    fn observation_timeline(&self) -> El {
+        let records = &self.snapshot.observations;
+        let width = match self.panes {
+            WorkspacePanes::NavigatorAndResult | WorkspacePanes::All => {
+                self.width - crate::workspace_navigation::NAVIGATOR_WIDTH - 8.0
+            }
+            _ => self.width,
+        };
+        let capacity = ((width - 32.0) / 37.0).floor().clamp(6.0, 24.0) as usize;
+        let mut observations: Vec<_> = records.iter().rev().take(capacity).collect();
+        let retained = self
+            .state
+            .watch
+            .selected
+            .filter(|id| !observations.iter().any(|record| record.id == *id))
+            .and_then(|id| self.state.watch.record(id));
+        if let Some(record) = retained {
+            observations.pop();
+            observations.push(record);
+        }
+        observations.sort_by_key(|record| record.id);
+        let mut body = stack()
+            .child(heading("Observation timeline", self.kit))
+            .child(quiet("Retained observations in arrival order", self.kit));
+        if observations.is_empty() {
+            return self.panel(body.child(quiet("No observations are available.", self.kit)));
+        }
+        let selected = self.state.watch.selected;
+        let live = self.snapshot.enabled && !self.snapshot_is_stale();
+        let key = |id| format!("watch-timeline-{id}");
+        let mut track = row()
+            .label("Observation timeline marks")
+            .role("group")
+            .padding(5.0)
+            .radius(6.0)
+            .fill(self.kit.c.bg_deep);
+        for (index, record) in observations.iter().enumerate() {
+            let id = record.id;
+            let mark_key = key(id);
+            let previous = index
+                .checked_sub(1)
+                .map(|index| key(observations[index].id));
+            let next = observations.get(index + 1).map(|record| key(record.id));
+            let active = selected == Some(id);
+            let current = live
+                && self
+                    .snapshot
+                    .session_after_id
+                    .is_some_and(|cutoff| id > cutoff);
+            let (symbol, color, status) = if record.kind == Kind::Gap {
+                ("┆", "#647587", "Coverage gap")
+            } else if record.warning.is_some() {
+                (
+                    "▲",
+                    "#E5B869",
+                    if record.reviewed {
+                        "Reviewed warning"
+                    } else {
+                        "Warning"
+                    },
+                )
+            } else if current {
+                ("│", "#24DCE3", "Current session")
+            } else {
+                ("│", "#647587", "Retained")
+            };
+            let ink = theme::hex(color);
+            let label = format!(
+                "{status} · {} #{id} · {}",
+                kind_label(record.kind),
+                time(record.at_ms)
+            );
+            track = track.child(
+                rune::row()
+                    .key(mark_key.clone())
+                    .role("button")
+                    .label(label.clone())
+                    .help(label)
+                    .checked(active)
+                    .focusable(true)
+                    .focus_ring(2.0, 2.0, theme::hex("#72E9FF"))
+                    .size(30.0, 31.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(self.kit.c.hover)
+                    .border(
+                        if active { 2.0 } else { 1.0 },
+                        if active {
+                            theme::hex("#72E9FF")
+                        } else {
+                            ink.alpha(0.35)
+                        },
+                    )
+                    .child(
+                        rune::text(symbol)
+                            .font(self.kit.ty.body_medium)
+                            .color(ink)
+                            .a11y_hidden(),
+                    )
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.select_vigil_observation(id, &mark_key, tx)
+                    })
+                    .on_key(move |_: &mut State, event: &KeyEvent, tx| {
+                        if event.mods.alt || event.mods.ctrl || event.mods.cmd || event.mods.shift {
+                            return false;
+                        }
+                        let destination = match event.key {
+                            Key::Left => previous.as_deref(),
+                            Key::Right => next.as_deref(),
+                            Key::Escape => Some("watch-current-view"),
+                            _ => None,
+                        };
+                        if let Some(destination) = destination {
+                            tx.focus(destination, true);
+                            return true;
+                        }
+                        false
+                    }),
+            );
+        }
+        body = body.child(track);
+        if let (Some(first), Some(last)) = (observations.first(), observations.last()) {
+            body = body.child(quiet(
+                format!(
+                    "Arrivals #{}–#{} · {} shown",
+                    first.id,
+                    last.id,
+                    observations.len()
+                ),
+                self.kit,
+            ));
+        }
+        self.panel(body)
+    }
+
+    fn current_measurements(&self) -> El {
+        let observations = &self.snapshot.observations;
+        let kit = self.kit;
+        let outbound = observations
+            .iter()
+            .rev()
+            .find(|record| record.kind == Kind::Interface && record.duration_ms > 0)
+            .map_or_else(
+                || "Interface outbound measurements unavailable".to_owned(),
+                |record| {
+                    format!(
+                        "{} sent · {:.1} s measured · {}",
+                        size(record.sent),
+                        record.duration_ms as f64 / 1000.0,
+                        time(record.at_ms)
+                    )
+                },
+            );
+        let file = observations
+            .iter()
+            .rev()
+            .find(|record| matches!(record.kind, Kind::File | Kind::Removed))
+            .map_or_else(
+                || "No retained file changes".to_owned(),
+                |record| format!("Last file change · {}", time(record.at_ms)),
+            );
+        stack()
+            .child(quiet(outbound, kit).wrap_anywhere())
+            .child(quiet(file, kit))
+            .child(quiet("Process count unavailable", kit))
+    }
+
+    pub(super) fn inspector_observation(&self, record: &Observation) -> El {
+        let id = record.id;
+        let assistant_unavailable = if !self.state.supports_vigil_assistant() {
+            Some("This companion does not support observation conversations.")
+        } else if !self.state.can_start_inbox_explanation()
+            && !self.state.vigil_assistant_matches(id)
+        {
+            Some("Assistant is unavailable. Check the workstation inference settings.")
+        } else {
+            None
+        };
+        let mut body = stack()
+            .children(
+                self.state
+                    .watch
+                    .graph_field
+                    .map(|field| heading(field, self.kit)),
+            )
+            .child(self.evidence(record))
+            .child(
+                row()
+                    .child(
+                        self.button(
+                            ActionButton::new("Ask Assistant")
+                                .key(ASK_VIGIL)
+                                .disabled(assistant_unavailable.is_some())
+                                .on_press_tx(move |state: &mut State, tx| {
+                                    state.activate_vigil_assistant(id, tx)
+                                }),
+                        ),
+                    )
+                    .child(
+                        self.button(
+                            ActionButton::new("Investigate in Studio")
+                                .key("watch-investigate-in-studio")
+                                .on_press_tx(move |state: &mut State, tx| {
+                                    state.open_studio_observation(
+                                        id,
+                                        "watch-investigate-in-studio",
+                                        tx,
+                                    );
+                                }),
+                        ),
+                    )
+                    .child(
+                        self.button(
+                            ActionButton::new("Relationships")
+                                .key("watch-inspector-relationships")
+                                .on_press_tx(move |state: &mut State, tx| {
+                                    state.close_vigil_inspector(tx);
+                                    state.open_watch(
+                                        Screen::Graph,
+                                        Some(id),
+                                        "watch-inspector-relationships",
+                                        tx,
+                                    );
+                                }),
+                        ),
+                    ),
+            )
+            .children(assistant_unavailable.map(|reason| quiet(reason, self.kit).wrap_anywhere()));
+        if record.warning.is_some() {
+            body = body.child(self.command(
+                "watch-inspector-review",
+                if record.reviewed {
+                    "Reopen warning"
+                } else {
+                    "Mark reviewed"
+                },
+                Command::Review {
+                    id,
+                    reviewed: !record.reviewed,
+                },
+            ));
+        }
+        body
+    }
+
+    pub(super) fn interval_detail(&self, hour: &Hour) -> El {
+        stack()
+            .child(line(
+                format!("{} out · {} in", size(hour.sent), size(hour.received)),
+                self.kit,
+            ))
+            .child(quiet(
+                format!(
+                    "{} samples · {:.1} s measured",
+                    hour.samples,
+                    hour.duration_ms as f64 / 1000.0
+                ),
+                self.kit,
+            ))
+            .child(quiet(
+                "Select an exact observation to ask Assistant.",
+                self.kit,
+            ))
+    }
+}

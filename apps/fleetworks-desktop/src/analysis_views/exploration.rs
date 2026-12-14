@@ -854,7 +854,7 @@ fn finding_key(step: usize) -> String {
     format!("analysis-studio-finding-{step}")
 }
 
-fn select_step(phase: Phase, step: usize, sidebar: bool) -> impl Fn(&mut State, &mut Tx) {
+fn select_step(phase: Phase, step: usize, sidebar: bool) -> impl Fn(&mut State, &mut Tx) + Copy {
     move |state, tx| {
         state.select_studio_finding(phase, step);
         // The compact list closes on selection, while the rail stays visible.
@@ -863,6 +863,34 @@ fn select_step(phase: Phase, step: usize, sidebar: bool) -> impl Fn(&mut State, 
         } else {
             focus_control(tx, FINDINGS_KEY);
         }
+    }
+}
+
+fn finding_button(
+    button: ActionButton,
+    activate: impl Fn(&mut State, &mut Tx) + Copy + 'static,
+    handle_return: bool,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let button = button.on_press_tx(activate).build(kit, preferences, None);
+    if !handle_return {
+        return button;
+    }
+    button.on_key(move |state: &mut State, event, tx| {
+        if event.key != rune::Key::Enter || event.mods != rune::Mods::default() {
+            return false;
+        }
+        if !tx.key_repeat() {
+            activate(state, tx);
+        }
+        true
+    })
+}
+
+fn toggle_findings(state: &mut State, _: &mut Tx) {
+    if let Some(exploration) = &mut state.analysis.exploration {
+        exploration.studio.show_findings = !exploration.studio.show_findings;
     }
 }
 
@@ -896,41 +924,51 @@ fn step_links(
             &title
         };
         list = list.child(
-            ActionButton::new(label)
-                .key(finding_key(step))
-                .icon(&icons::OBSERVE)
-                .truncate_label()
-                .finish(if step == selected {
-                    MetalFinish::Gunmetal
-                } else {
-                    MetalFinish::ObsidianPill
-                })
-                .on_press_tx(select_step(phase, step, sidebar))
-                .build(kit, preferences, None)
-                .label(title)
-                .checked(step == selected)
-                .w_full()
-                .help(finding.title.clone()),
+            finding_button(
+                ActionButton::new(label)
+                    .key(finding_key(step))
+                    .icon(&icons::OBSERVE)
+                    .truncate_label()
+                    .finish(if step == selected {
+                        MetalFinish::Gunmetal
+                    } else {
+                        MetalFinish::ObsidianPill
+                    }),
+                select_step(phase, step, sidebar),
+                !sidebar,
+                preferences,
+                kit,
+            )
+            .label(title)
+            .checked(step == selected)
+            .w_full()
+            .help(finding.title.clone()),
         );
     }
     list.children((findings.len() > 1).then(|| {
+        let can_go_back = selected > 0;
+        let can_go_forward = selected + 1 < findings.len();
         rune::row()
             .flex_wrap()
             .gap(4.0)
-            .child(
+            .child(finding_button(
                 ActionButton::new("Previous")
                     .key("analysis-studio-prev-step")
-                    .disabled(selected == 0)
-                    .on_press_tx(select_step(phase, selected.saturating_sub(1), sidebar))
-                    .build(kit, preferences, None),
-            )
-            .child(
+                    .disabled(!can_go_back),
+                select_step(phase, selected.saturating_sub(1), sidebar),
+                !sidebar && can_go_back,
+                preferences,
+                kit,
+            ))
+            .child(finding_button(
                 ActionButton::new("Next")
                     .key("analysis-studio-next-step")
-                    .disabled(selected + 1 >= findings.len())
-                    .on_press_tx(select_step(phase, selected + 1, sidebar))
-                    .build(kit, preferences, None),
-            )
+                    .disabled(!can_go_forward),
+                select_step(phase, selected + 1, sidebar),
+                !sidebar && can_go_forward,
+                preferences,
+                kit,
+            ))
     }))
 }
 
@@ -1058,17 +1096,17 @@ fn finding_step(
         .children(super::published_coverage(run, kit));
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
-            ActionButton::new(format!("Findings {} of {}", step + 1, candidates.len()))
-                .key(FINDINGS_KEY)
-                .icon(&icons::CHEVRON_DOWN)
-                .on_press(|state: &mut State| {
-                    if let Some(exploration) = &mut state.analysis.exploration {
-                        exploration.studio.show_findings = !exploration.studio.show_findings;
-                    }
-                })
-                .build(kit, preferences, None)
-                .help("Findings")
-                .expanded(view.show_findings),
+            finding_button(
+                ActionButton::new(format!("Findings {} of {}", step + 1, candidates.len()))
+                    .key(FINDINGS_KEY)
+                    .icon(&icons::CHEVRON_DOWN),
+                toggle_findings,
+                true,
+                preferences,
+                kit,
+            )
+            .help("Findings")
+            .expanded(view.show_findings),
         );
     }
     content = content.child(topline);

@@ -2568,6 +2568,75 @@ mod tests {
     }
 
     #[test]
+    fn compact_studio_findings_support_enter_and_tab_navigation() {
+        const PICKER: &str = "analysis-studio-findings";
+        const FIRST: &str = "analysis-studio-finding-0";
+        const SECOND: &str = "analysis-studio-finding-1";
+        let mut runtime = runtime("studio-suppliers", (640.0, 480.0));
+        runtime.set_full_keyboard_access(true);
+        let key = |runtime: &mut rune::Runtime<State>, key, shift| {
+            runtime.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods {
+                    shift,
+                    ..Default::default()
+                },
+            });
+            runtime.frame(0.25);
+        };
+        let assert_picker = |runtime: &rune::Runtime<State>, label| {
+            assert_visible_focus(runtime, PICKER);
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(PICKER) && element.label.as_deref() == Some(label)
+            }));
+        };
+        for _ in 0..40 {
+            if runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some(PICKER) && element.focused)
+            {
+                break;
+            }
+            key(&mut runtime, rune::Key::Tab, false);
+        }
+        assert_visible_focus(&runtime, PICKER);
+        key(&mut runtime, rune::Key::Enter, true);
+        assert!(runtime.find(FIRST).is_none());
+        key(&mut runtime, rune::Key::Enter, false);
+        runtime.repeat_key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.25);
+        assert!(runtime.find(FIRST).is_some());
+        key(&mut runtime, rune::Key::Tab, false);
+        assert_visible_focus(&runtime, FIRST);
+        key(&mut runtime, rune::Key::Tab, false);
+        assert_visible_focus(&runtime, SECOND);
+        key(&mut runtime, rune::Key::Tab, true);
+        assert_visible_focus(&runtime, FIRST);
+        key(&mut runtime, rune::Key::Tab, false);
+        key(&mut runtime, rune::Key::Enter, false);
+        assert!(runtime.find(SECOND).is_none());
+        assert_picker(&runtime, "Findings 2 of 4");
+
+        for (choice, label) in [
+            ("analysis-studio-prev-step", "Findings 1 of 4"),
+            ("analysis-studio-next-step", "Findings 2 of 4"),
+        ] {
+            key(&mut runtime, rune::Key::Enter, false);
+            for _ in 0..5 {
+                key(&mut runtime, rune::Key::Tab, false);
+            }
+            assert_visible_focus(&runtime, choice);
+            key(&mut runtime, rune::Key::Enter, false);
+            assert!(runtime.find(FIRST).is_none());
+            assert_picker(&runtime, label);
+        }
+    }
+
+    #[test]
     fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
         let mut runtime = runtime("studio-explore", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-filter");

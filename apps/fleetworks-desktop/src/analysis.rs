@@ -28,6 +28,7 @@ use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELD_BYTES;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
+use fleetworks_contracts::ClientError;
 use rune::FileDialogOptions;
 use rune::Tx;
 
@@ -581,7 +582,10 @@ impl State {
                 client
                     .upload_analysis_csv(file, title, delimiter)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| match error {
+                        ClientError::Status(422) => "CSV validation failed. Check that the file is UTF-8, has a header row, and uses the selected delimiter, then try again.".to_owned(),
+                        _ => error.to_string(),
+                    })
             },
             move |state, result| {
                 state.analysis.csv.uploading = false;
@@ -1554,10 +1558,31 @@ mod tests {
     #[test]
     fn clean_import_shows_tentative_products_and_profile_confirms_build() {
         let size = (1280.0, 800.0);
-        let preflight = runtime("import", size);
-        assert!(preflight.find("analysis-selected-csv").is_some());
-        assert!(preflight.find("analysis-product-pulse-status").is_some());
-        assert!(preflight.find("analysis-product-pulse-open").is_none());
+        for viewport in [size, (640.0, 480.0)] {
+            let preflight = runtime("import", viewport);
+            assert!(preflight.find("analysis-selected-csv").is_some());
+            assert!(preflight.find("analysis-product-pulse-status").is_some());
+            assert!(preflight.find("analysis-product-pulse-open").is_none());
+            let elements = preflight.elements();
+            let ingest = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("analysis-import-submit"))
+                .expect("the CSV form should have its Ingest button");
+            let suggestions = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("analysis-product-list"))
+                .expect("the valid CSV should still have suggestions");
+            assert_eq!(ingest.label.as_deref(), Some("Ingest"));
+            assert!(ingest.focusable && ingest.rect[3] > 0.0);
+            assert_eq!(
+                ingest.visible, ingest.rect,
+                "Ingest is clipped at {viewport:?}"
+            );
+            assert!(
+                ingest.rect[1] + ingest.rect[3] <= suggestions.rect[1],
+                "Ingest should be above the suggestions at {viewport:?}",
+            );
+        }
 
         let profiling = runtime("profiling", size);
         assert!(profiling.find("analysis-profile-count").is_some());

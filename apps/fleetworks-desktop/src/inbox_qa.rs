@@ -5069,7 +5069,7 @@ mod tests {
         qa_drawer(size, Some(turn(QaTurnState::Running, 1)))
     }
 
-    fn qa_drawer(size: (f32, f32), latest: Option<QaTurn>) -> Runtime<State> {
+    fn qa_drawer_state(latest: Option<QaTurn>) -> State {
         let mut state = crate::tests::registered_fixture();
         state.page = crate::app::Page::Workstation;
         state.backend_kind = BackendKind::Local;
@@ -5091,8 +5091,12 @@ mod tests {
             state.seed_inbox_qa_drawer_fixture();
         }
         state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), latest);
+        state
+    }
+
+    fn qa_drawer(size: (f32, f32), latest: Option<QaTurn>) -> Runtime<State> {
         let mut runtime = Runtime::new(
-            state,
+            qa_drawer_state(latest),
             crate::app::view,
             size,
             Env {
@@ -5730,29 +5734,31 @@ mod tests {
 
     #[test]
     fn contextual_assistant_keeps_the_source_and_editor_in_one_pane() {
-        for size in [(640.0, 480.0), (1440.0, 900.0)] {
-            let mut runtime = qa_drawer(size, None);
-            let mut selected = None;
-            runtime.update(|state, _| {
-                assert!(state.seed_analysis_fixture("studio-delivery"));
-                let source =
-                    ChatSourceReference::new(ChatSourceKind::Job, "fixture-exploration".into())
-                        .unwrap();
-                let scope = QaThreadScope::SourceInstance {
-                    source,
-                    instance_id: "fixture-inline-assistant".into(),
-                };
-                let entry = fleetworks_contracts::chat::QaThread::new(
-                    scope.clone(),
-                    "Delivery change investigation".into(),
-                    1,
-                );
-                state.seed_inbox_threads_fixture(vec![entry], Vec::new(), scope.clone());
-                state.fixture_enable_guided_inbox();
-                selected = Some(scope);
-            });
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = qa_drawer_state(None);
+            assert!(state.seed_analysis_fixture("studio-delivery"));
+            let source =
+                ChatSourceReference::new(ChatSourceKind::Job, "fixture-exploration".into())
+                    .unwrap();
+            let scope = QaThreadScope::SourceInstance {
+                source,
+                instance_id: "fixture-inline-assistant".into(),
+            };
+            let entry = QaThread::new(scope.clone(), "Delivery change investigation".into(), 1);
+            state.seed_inbox_threads_fixture(vec![entry], Vec::new(), scope.clone());
+            state.fixture_enable_guided_inbox();
+            let mut runtime = Runtime::new(
+                state,
+                crate::app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.frame(0.0);
+            runtime.frame(0.5);
             runtime.frame(1.0);
-            runtime.frame(1.25);
 
             assert!(runtime.find("inbox-contextual-header").is_some());
             assert!(runtime.find("inbox-qa-source-context").is_some());
@@ -5768,6 +5774,15 @@ mod tests {
             } else {
                 assert!(runtime.state.inbox_is_docked());
                 assert!((pane[2] - runtime.state.inbox_dock_width().unwrap()).abs() < 0.5);
+                assert!(runtime.find("analysis-studio-workspace").is_some());
+
+                runtime.set_viewport((640.0, 480.0), 1.0);
+                runtime.frame(1.2);
+                runtime.frame(1.4);
+                assert!(!runtime.state.inbox_is_docked());
+                assert_eq!(runtime.state.inbox_qa.selected_thread(), Some(&scope));
+                assert!(runtime.find(inbox::CLOSE_TOGGLE).is_some());
+                assert!(runtime.find(COMPOSER).is_some());
             }
 
             press_question_link(&mut runtime, "inbox-qa-source-starter-0", 1.5);
@@ -5777,7 +5792,7 @@ mod tests {
                 .pending
                 .as_ref()
                 .expect("scoped question");
-            assert_eq!(pending.request.thread, selected);
+            assert_eq!(pending.request.thread.as_ref(), Some(&scope));
             assert_eq!(pending.request.question, "What did this analysis find?");
         }
     }

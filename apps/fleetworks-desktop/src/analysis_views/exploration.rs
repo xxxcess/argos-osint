@@ -420,6 +420,17 @@ fn progress(
                         })
                         .build(kit, preferences, None),
                 )
+                .child(
+                    quiet(
+                        format!(
+                            "{} · Revision {}",
+                            snapshot.context.source_title, run.scope.revision
+                        ),
+                        kit,
+                    )
+                    .key("analysis-studio-evidence-source")
+                    .wrap_anywhere(),
+                )
                 .child(evidence_inspector(
                     snapshot,
                     index,

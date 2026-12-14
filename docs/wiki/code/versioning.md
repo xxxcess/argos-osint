@@ -129,6 +129,11 @@ Stable releases on `dev` and `main` use GitHub-hosted runners and build release
 images with Docker Buildx. Image staging and publication require owner approval
 through `fleetworks-stable-release`. Nightly prereleases use `fleetworks-release-images`.
 
+For an explicit desktop-only release, put `Release-Components: native` and the
+matching `Release-As: X.Y.Z` on the trusted release source commit. Publication
+requires the verified native packages and their normal checks. Pending changes
+for other components remain eligible for a later release.
+
 Historical untyped feature commits conservatively contribute patch impact and
 are reported as `untyped_commits`; they are not silently discarded. Recorded PR
 titles and breaking footers in actual merge commits retain their impact. New

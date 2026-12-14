@@ -159,6 +159,34 @@ class ReleasePlanTests(unittest.TestCase):
         fix = self.commit("fix(desktop): keep focus on review")
         self.assertEqual(self.plan(base=promotion)["version"], f"1.0.1+dev.g{fix}")
 
+    def test_native_only_promotion_keeps_unsent_runtime_changes_pending(self):
+        backend = self.root / "services/api-host/src/main.rs"
+        backend.parent.mkdir(parents=True)
+        backend.write_text("synthetic runtime change")
+        self.git("add", str(backend.relative_to(self.root)))
+        self.commit("fix(api): prepare a runtime change")
+        (self.root / "version.txt").write_text("1.0.0\n")
+        self.git("add", "version.txt")
+        promotion = self.commit("chore(release): prepare the native release\n\n"
+                                "Release-As: 1.0.0\nRelease-Components: native")
+        result = self.plan()
+        self.assertEqual(result["version"], f"1.0.0+dev.g{promotion}")
+        self.assertTrue(result["publish"] and result["native_linux"])
+        self.assertFalse(result["backend"] or result["web"] or result["bert"])
+        self.assertEqual(result["image_targets"], [])
+        self.assertEqual(result["scope"]["scopes"], ["desktop", "local_backend"])
+        self.publish_tag(result)
+        self.assertEqual(self.plan()["tag"], result["tag"])
+        self.commit("docs: record the native guidance")
+        general = self.plan(base=promotion, scope=self.scope(base=promotion, scopes=[], images=[]))
+        self.assertEqual(general["release_base"], self.baseline)
+        self.assertIn("runtime", general["image_targets"])
+
+    def test_scoped_push_requires_a_matching_version_footer(self):
+        self.commit("chore(release): select native\n\nRelease-Components: native")
+        with self.assertRaisesRegex(ValueError, "Release-As matching the source version"):
+            self.plan()
+
     def test_nightly_is_prerelease_and_does_not_hide_features_from_stable(self):
         self.commit("feat: preview capability")
         nightly = self.plan(branch="nightly")

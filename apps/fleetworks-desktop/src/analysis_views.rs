@@ -339,40 +339,20 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         .build(kit),
                 ),
         );
-    match &csv.headers {
-        Load::Ready(headers) => {
-            let products = fleetworks_contracts::analysis::tentative_products(headers);
-            options = options
-                .child(glyph_label(
-                    &icons::MODELS,
-                    quiet(
-                        format!("{} detected", count_label(headers.len() as u64, "column")),
-                        kit,
-                    ),
-                    kit,
-                ))
-                .child(field_chips(headers, kit));
-            if !products.is_empty() {
-                options = options
-                    .child(heading("Possible products", kit).role("heading"))
-                    .child(
-                        product_list("analysis-product-list").children(
-                            products
-                                .iter()
-                                .map(|product| product_row(None, product, preferences, kit)),
-                        ),
-                    );
-            }
-        }
-        Load::Loading => {
-            options = options.child(quiet("Reading file headers…", kit).role("status"));
-        }
-        Load::Failed(error) => {
-            options = options.child(quiet(error, kit).role("status").wrap_anywhere());
-        }
-        _ => {}
-    }
-    options = options.child(
+    let preview_status = match &csv.headers {
+        Load::Ready(headers) => Some(glyph_label(
+            &icons::MODELS,
+            quiet(
+                format!("{} detected", count_label(headers.len() as u64, "column")),
+                kit,
+            ),
+            kit,
+        )),
+        Load::Loading => Some(quiet("Reading file headers…", kit).role("status")),
+        Load::Failed(error) => Some(quiet(error, kit).role("status").wrap_anywhere()),
+        _ => None,
+    };
+    options = options.children(preview_status).child(
         ActionButton::new(if csv.uploading {
             "Ingesting…"
         } else {
@@ -406,6 +386,21 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .wrap_anywhere(),
             kit,
         ));
+    }
+    if let Load::Ready(headers) = &csv.headers {
+        options = options.child(field_chips(headers, kit));
+        let products = fleetworks_contracts::analysis::tentative_products(headers);
+        if !products.is_empty() {
+            options = options
+                .child(heading("Possible products", kit).role("heading"))
+                .child(
+                    product_list("analysis-product-list").children(
+                        products
+                            .iter()
+                            .map(|product| product_row(None, product, preferences, kit)),
+                    ),
+                );
+        }
     }
     rune::col()
         .key("analysis-import")

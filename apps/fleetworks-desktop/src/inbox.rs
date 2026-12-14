@@ -1431,7 +1431,10 @@ impl State {
                 "Vigil".into(),
                 "Security finding needs review".into(),
                 "Open the finding to see the rule and available evidence.".into(),
-                now - timestamp.saturating_sub(at_ms).max(0) as f64 / 1000.0,
+                now - u64::try_from(timestamp)
+                    .unwrap_or_default()
+                    .saturating_sub(at_ms) as f64
+                    / 1000.0,
                 StatusTone::Warn,
             );
         }

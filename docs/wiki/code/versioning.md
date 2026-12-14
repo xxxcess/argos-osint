@@ -146,7 +146,7 @@ changelog are not rewritten on every build.
 | Output | Identity / ownership |
 | --- | --- |
 | Immutable GitHub Release tag | `fleetworks-<branch>-v<artifact-version>`; never repointed |
-| Native app | Both supported Mac targets; versioned ZIP, SHA256 and complete source/bundle manifest |
+| Native app | Versioned ZIPs for both supported Mac targets and a versioned tarball for Linux x86_64, each with a SHA256 and source/bundle manifest |
 | Immutable GHCR image & archive | `ghcr.io/<owner>/fleetworks-<role>:<channel>-<branch>-X.Y.Z-g<full-sha>` verified AMD64/ARM64 index, plus `fleetworks-images-linux-{amd64,arm64}.tar.gz` and `.sha256` |
 | Atlas BERT worker bundle | `atlas-bert-linux-{amd64,arm64}.tar.gz`, `.sha256` and `atlas-bert-evidence-{amd64,arm64}.json` when selected |
 | Channel aliases | Git refs `nightly` / `stable` and selected image `:nightly` / `:stable`; advance only after artifact verification |

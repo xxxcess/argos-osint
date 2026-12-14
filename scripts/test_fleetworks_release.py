@@ -146,6 +146,19 @@ class ReleasePlanTests(unittest.TestCase):
         self.commit("fix: correct main behavior")
         self.assertTrue(self.plan(branch="main", base=base)["version"].startswith("0.3.1+main.g"))
 
+    def test_explicit_promotion_publishes_synchronized_baseline_once(self):
+        self.commit("feat: add a native workflow")
+        (self.root / "version.txt").write_text("1.0.0\n")
+        self.git("add", "version.txt")
+        promotion = self.commit("chore(release): prepare Fleetworks 1.0.0\n\nRelease-As: 1.0.0")
+        result = self.plan()
+        self.assertEqual(result["version"], f"1.0.0+dev.g{promotion}")
+        self.assertEqual(result["impact"], "explicit")
+        self.assertTrue(result["native_linux"])
+        self.publish_tag(result)
+        fix = self.commit("fix(desktop): keep focus on review")
+        self.assertEqual(self.plan(base=promotion)["version"], f"1.0.1+dev.g{fix}")
+
     def test_nightly_is_prerelease_and_does_not_hide_features_from_stable(self):
         self.commit("feat: preview capability")
         nightly = self.plan(branch="nightly")

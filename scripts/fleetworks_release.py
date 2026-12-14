@@ -163,6 +163,7 @@ def validate_scope(scope, event, base, head):
         raise ValueError("Scope plan contains an unknown component selection")
     return {
         "native": "desktop" in scopes,
+        "native_linux": "desktop" in scopes,
         "backend": bool(set(images) & BACKEND_IMAGES),
         "web": "web" in images,
         "bert": "bert" in scopes,
@@ -264,6 +265,14 @@ def plan_release(root, *, event, ref, head, base, scope):
     impacts = {impact for impact, _untyped in details}
     impact = next((value for value in ("major", "minor", "patch") if value in impacts), "none")
     version = max(workspace, bump(baseline, impact))
+    # The release footer promotes a synchronized source baseline. Only honor a
+    # version that advances the published channel, so old footers cannot mask
+    # subsequent compatible fixes or features.
+    if workspace > max((entry[0] for entry in published), default=(0, 0, 0)):
+        footer = f"Release-As: {version_text(workspace)}"
+        if any(footer in message.splitlines()[1:] for message, _merge in messages):
+            version = workspace
+            impact = "explicit"
     identity = artifact_identity(branch, version, head, count)
     if len(identity["image_tag"]) > 128:
         raise ValueError("Calculated image tag exceeds the Docker tag limit")

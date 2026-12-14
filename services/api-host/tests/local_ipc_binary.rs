@@ -356,7 +356,7 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
         panic!("expected persisted profile");
     };
     let jobs: Jobs = client
-        .get(&format!("{JOBS_PATH}?operation=dataset_analysis"))
+        .get_with_query(JOBS_PATH, &[("operation", "dataset_analysis")])
         .await
         .expect("read the workstation's analysis jobs");
     assert_eq!(

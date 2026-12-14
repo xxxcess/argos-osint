@@ -3791,6 +3791,30 @@ mod tests {
     fn studio_replay_keeps_the_board_clock_and_public_positions_together() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut replay = runtime("studio-replay", size);
+            if size.0 < 760.0 {
+                replay.set_system_reduced_motion(true);
+                replay.frame(0.2);
+                let elements = replay.elements();
+                for key in [
+                    "bbk-timeline-name",
+                    "bbk-replay-back-to-apps",
+                    "bbk-timeline-controls",
+                    "bbk-clock",
+                    "bbk-replay-board",
+                    "bbk-position-6-value",
+                ] {
+                    let element = elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("missing {key}"));
+                    assert!(
+                        element.rect[3] > 0.0 && element.visible[3] >= element.rect[3] - 1.0,
+                        "{key} is clipped in the first viewport: {:?} of {:?}",
+                        element.visible,
+                        element.rect
+                    );
+                }
+            }
             let board = replay.find("bbk-replay-board-cell-13-0").unwrap();
             let overview = replay.find("bbk-replay-positions").unwrap();
             assert!(

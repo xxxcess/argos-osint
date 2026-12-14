@@ -40,6 +40,8 @@ use crate::State;
 
 const LOCAL: &str = "startup-local";
 const ADD_FOLDER: &str = "startup-add-folder";
+const START_EMBEDDED: &str = "startup-start-embedded";
+const DISTRIBUTED: &str = "startup-distributed";
 const CONTINUE_OFFLINE: &str = "startup-continue-offline";
 const BACK: &str = "startup-back";
 const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
@@ -98,6 +100,7 @@ pub struct Startup {
     start_default_embedded: bool,
     wiring: Option<Wiring>,
     target_id: Option<String>,
+    target_selected: bool,
     pending_destination: Option<Destination>,
     folder_validation: Option<FolderValidation>,
     folder_validation_error: Option<String>,
@@ -248,7 +251,7 @@ pub(crate) fn view(
 
 fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option<[f32; 2]>) -> El {
     let [width, height] = window.unwrap_or([640.0, 480.0]);
-    let controls_height = if state.startup.reentry { 276.0 } else { 258.0 };
+    let controls_height = if state.startup.reentry { 304.0 } else { 286.0 };
     let [_, orbit_height] = orbit::display_size(Some([width, height - controls_height]));
     let creating = state.connection_profiles.embedded_folder.open;
     let controls = if creating {
@@ -345,6 +348,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     let columns = (((available + GAP) / (min_tile_width + GAP)).floor() as usize).clamp(1, 4);
     let tile_width = ((available + GAP) / columns as f32 - GAP).min(TILE_WIDTH);
     let can_select = state.can_choose_startup_destination();
+    let selected = state.selected_startup_folder();
     let targets = state.embedded_targets();
     let choices: Vec<_> = targets
         .iter()
@@ -361,11 +365,20 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
                     if state.startup.reentry {
                         "Workstation Setup"
                     } else {
-                        "Choose a workstation folder"
+                        "Open your workstation"
                     },
                     kit,
                 )
                 .role("heading"),
+            ),
+        )
+        .child(
+            rune::row().center().child(
+                views::quiet(
+                    "Embedded stores workstation data in the selected folder.",
+                    kit,
+                )
+                .wrap(),
             ),
         );
     for (index, row_choices) in choices.chunks(columns).enumerate() {
@@ -378,7 +391,16 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
                     }
                     Choice::AddFolder => state.fixture || state.workspaces.container.is_some(),
                 };
-            row = row.child(choice_tile(choice, enabled, tile_width, preferences, kit));
+            let current =
+                matches!(choice, Choice::Embedded(target) if target.id.as_deref() == selected);
+            row = row.child(choice_tile(
+                choice,
+                enabled,
+                current,
+                tile_width,
+                preferences,
+                kit,
+            ));
         }
         grid = grid.child(row.key(format!("startup-folder-row-{index}")));
     }
@@ -437,17 +459,54 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
             _ => None,
         },
     };
+    let can_start = can_select && state.can_choose_embedded_target(selected);
+    let start = ActionButton::new(
+        if state.startup.reentry && state.embedded_target_is_active(selected) {
+            "Return to Embedded"
+        } else {
+            "Start Embedded"
+        },
+    )
+    .key(START_EMBEDDED)
+    .icon(&icons::POWER)
+    .finish(MetalFinish::Fractured)
+    .disabled(!can_start)
+    .on_press_tx(State::start_selected_startup_folder)
+    .build(kit, preferences, None)
+    .on_key(|state: &mut State, event, tx| {
+        activate_on_return(state, event, tx, State::start_selected_startup_folder)
+    });
+    let distributed = ActionButton::new("Connect to Distributed")
+        .key(DISTRIBUTED)
+        .icon(&icons::CLOUD)
+        .finish(MetalFinish::Gunmetal)
+        .disabled(!can_select)
+        .on_press_tx(State::open_distributed_setup)
+        .build(kit, preferences, None)
+        .on_key(|state: &mut State, event, tx| {
+            activate_on_return(state, event, tx, State::open_distributed_setup)
+        });
     grid.children(status.map(|body| {
         rune::row()
             .w_full()
             .center()
             .child(rune::col().w_full().max_w(360.0).child(body))
     }))
+    .child(
+        rune::row()
+            .w_full()
+            .center()
+            .gap(GAP)
+            .flex_wrap()
+            .child(start)
+            .child(distributed),
+    )
 }
 
 fn choice_tile(
     choice: Choice<'_>,
     enabled: bool,
+    selected: bool,
     width: f32,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -459,9 +518,9 @@ fn choice_tile(
             target.name.as_str(),
             Some(target.path.as_str()),
         ),
-        Choice::AddFolder => (ADD_FOLDER.to_owned(), &icons::PLUS, "Add folder", None),
+        Choice::AddFolder => (ADD_FOLDER.to_owned(), &icons::PLUS, "Choose folder", None),
     };
-    let label = path.map_or_else(|| title.to_owned(), |path| format!("Open {title}. {path}"));
+    let label = path.map_or_else(|| title.to_owned(), |path| format!("{title}, {path}"));
     let help = match choice {
         Choice::Embedded(_) => path.unwrap_or_default(),
         Choice::AddFolder => "Choose a folder or enter its path",
@@ -510,14 +569,15 @@ fn choice_tile(
         }));
     let tile = match choice {
         Choice::Embedded(target) => {
+            let tile = tile.checked(selected);
             let pointer_id = target.id.clone();
             let keyboard_id = target.id.clone();
             tile.on_press_tx(move |state: &mut State, tx| {
-                state.open_startup_target(pointer_id.as_deref(), tx);
+                state.select_startup_folder(pointer_id.as_deref(), tx);
             })
             .on_key(move |state: &mut State, event, tx| {
                 activate_on_return(state, event, tx, |state, tx| {
-                    state.open_startup_target(keyboard_id.as_deref(), tx);
+                    state.select_startup_folder(keyboard_id.as_deref(), tx);
                 })
             })
         }
@@ -528,7 +588,12 @@ fn choice_tile(
                 })
         }
     };
-    material::glass_control(tile, preferences)
+    let tile = material::glass_control(tile, preferences);
+    if selected {
+        tile.border(2.0, tone.border())
+    } else {
+        tile
+    }
 }
 
 fn folder_key(id: Option<&str>) -> String {
@@ -1134,6 +1199,36 @@ impl State {
         self.begin_startup_destination(Destination::Distributed(origin), tx);
     }
 
+    fn selected_startup_folder(&self) -> Option<&str> {
+        if self.startup.target_selected {
+            return self.startup.target_id.as_deref();
+        }
+        self.connection_profiles
+            .selected_id
+            .as_deref()
+            .filter(|id| self.is_local_backend() && self.can_choose_embedded_target(Some(id)))
+    }
+
+    fn select_startup_folder(&mut self, id: Option<&str>, tx: &mut Tx) {
+        if !self.can_choose_startup_destination() || !self.can_choose_embedded_target(id) {
+            return;
+        }
+        if self.startup.reentry && self.embedded_target_is_active(id) {
+            self.open_startup_target(id, tx);
+            return;
+        }
+        self.startup.target_id = id.map(str::to_owned);
+        self.startup.target_selected = true;
+        self.startup.folder_validation_error = None;
+        tx.scroll_into_view(START_EMBEDDED);
+        tx.focus(START_EMBEDDED, tx.by_keys() || tx.focus_visible());
+    }
+
+    fn start_selected_startup_folder(&mut self, tx: &mut Tx) {
+        let id = self.selected_startup_folder().map(str::to_owned);
+        self.open_startup_target(id.as_deref(), tx);
+    }
+
     fn open_startup_target(&mut self, id: Option<&str>, tx: &mut Tx) {
         if !self.can_choose_startup_destination() || !self.can_choose_embedded_target(id) {
             return;
@@ -1231,6 +1326,7 @@ impl State {
             return;
         }
         self.startup.target_id = id.map(str::to_owned);
+        self.startup.target_selected = true;
         self.choose_startup_destination(BackendKind::Local);
         self.startup.wiring = Some(Wiring::default());
         self.connect_local();
@@ -1428,15 +1524,9 @@ impl State {
         let key = if self.local_backend.stopping {
             SWITCH_STATUS.to_owned()
         } else if distributed {
-            if self.can_choose_embedded_target(None) {
-                LOCAL.to_owned()
-            } else if self.startup.reentry {
-                BACK.to_owned()
-            } else {
-                CONTINUE_OFFLINE.to_owned()
-            }
+            DISTRIBUTED.to_owned()
         } else {
-            folder_key(self.startup.target_id.as_deref())
+            START_EMBEDDED.to_owned()
         };
         tx.focus(key, tx.by_keys() || tx.focus_visible());
     }
@@ -1562,7 +1652,7 @@ mod tests {
         let synthetic = BinaryDiscoveryStatus::Ready("/fixture/bundle/argos-api-host".into());
         runtime.state.local_backend.binary_status = synthetic.clone();
         runtime.frame(0.0);
-        click(&mut runtime, "startup-local");
+        click(&mut runtime, START_EMBEDDED);
         runtime.frame(0.2);
         assert_eq!(runtime.state.local_backend.binary_status, synthetic);
 
@@ -1592,8 +1682,10 @@ mod tests {
                 "controls backing must leave the full orbit visible"
             );
             for (choice, name) in [
-                (LOCAL, "Open Default folder"),
-                (ADD_FOLDER, "Add folder"),
+                (LOCAL, "Default folder"),
+                (ADD_FOLDER, "Choose folder"),
+                (START_EMBEDDED, "Start Embedded"),
+                (DISTRIBUTED, "Connect to Distributed"),
                 (CONTINUE_OFFLINE, "Continue offline"),
             ] {
                 let ([x, y, w, h], alpha) = runtime.presented(choice).expect("first-frame tile");
@@ -1610,7 +1702,6 @@ mod tests {
                             .is_some_and(|v| v.starts_with(name))
                 }));
             }
-            assert!(runtime.find("startup-distributed").is_none());
             assert!(!runtime.state.intents.contains(&Intent::Connect));
 
             tick(&mut runtime, 0.7);
@@ -1620,6 +1711,9 @@ mod tests {
             runtime.frame(0.03);
             key(&mut runtime, rune::Key::Enter);
             runtime.frame(0.30);
+            assert_focused(&runtime, START_EMBEDDED);
+            assert!(!runtime.state.intents.contains(&Intent::Connect));
+            key(&mut runtime, rune::Key::Enter);
             tick(&mut runtime, 3.02);
             tick(&mut runtime, 3.25);
             assert_eq!(runtime.state.backend_kind, BackendKind::Local);
@@ -1639,9 +1733,8 @@ mod tests {
             assert!(runtime.find("startup-orbit").is_some());
             assert!(runtime.find(ADD_FOLDER).is_some());
 
-            key(&mut runtime, rune::Key::Tab);
-            runtime.frame(0.62);
-            key(&mut runtime, rune::Key::Text(" ".into()));
+            assert_focused(&runtime, START_EMBEDDED);
+            click(&mut runtime, ADD_FOLDER);
             runtime.frame(0.90);
             assert!(runtime.find("startup-folder-browse").is_some());
             assert!(runtime.find("startup-folder-path/value/input").is_some());
@@ -1851,7 +1944,7 @@ mod tests {
         const FOLDER_CHEVRON: &str = "workstation-folder-chevron";
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.frame(0.0);
-        assert!(runtime.find("startup-distributed").is_none());
+        assert!(runtime.find(DISTRIBUTED).is_some());
         click(&mut runtime, CONTINUE_OFFLINE);
         runtime.frame(0.1);
         assert!(!runtime.state.startup.active());
@@ -1882,7 +1975,7 @@ mod tests {
         click(&mut runtime, CHOOSE_FOLDER);
         runtime.frame(0.2);
         assert!(!runtime.state.connection_profiles.embedded_target_selected);
-        click(&mut runtime, LOCAL);
+        click(&mut runtime, START_EMBEDDED);
         runtime.frame(0.25);
         assert!(runtime.state.connection_profiles.embedded_target_selected);
         assert!(runtime.state.intents.contains(&Intent::Connect));
@@ -2074,7 +2167,7 @@ mod tests {
         ] {
             let mut runtime = runtime(size, reduced);
             tick(&mut runtime, 1.0);
-            click(&mut runtime, LOCAL);
+            click(&mut runtime, START_EMBEDDED);
             runtime.frame(0.02);
             assert_eq!(
                 runtime.state.connection.status,
@@ -2177,7 +2270,7 @@ mod tests {
         readiness: Load<WorkstationReadiness>,
     ) {
         tick(runtime, 1.0);
-        click(runtime, LOCAL);
+        click(runtime, START_EMBEDDED);
         runtime.frame(0.02);
         let registered = crate::tests::registered_fixture();
         runtime.update(|state, _| {
@@ -2308,7 +2401,7 @@ mod tests {
     fn embedded_wiring_stays_on_pending_and_failed_checks_until_the_user_can_retry() {
         let mut runtime = runtime((640.0, 480.0), true);
         tick(&mut runtime, 1.0);
-        click(&mut runtime, LOCAL);
+        click(&mut runtime, START_EMBEDDED);
         runtime.frame(0.02);
         runtime.update(|state, _| {
             state.local_backend.binary_status =
@@ -2360,7 +2453,7 @@ mod tests {
         runtime.frame(0.02);
         tick(&mut runtime, 6.4);
         assert!(runtime.find(LOCAL).is_some());
-        click(&mut runtime, LOCAL);
+        click(&mut runtime, START_EMBEDDED);
         runtime.frame(0.02);
         tick(&mut runtime, 7.4);
         assert!(runtime.find("startup-wiring-connection-checks").is_some());
@@ -2371,7 +2464,7 @@ mod tests {
     fn registration_failure_shows_its_recovery_during_the_connection_hold() {
         let mut runtime = runtime((640.0, 480.0), true);
         tick(&mut runtime, 1.0);
-        click(&mut runtime, LOCAL);
+        click(&mut runtime, START_EMBEDDED);
         runtime.frame(0.02);
         runtime.update(|state, _| {
             let mut capabilities = fleetworks_contracts::capabilities::Capabilities::default();

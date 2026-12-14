@@ -1362,10 +1362,9 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         ))
         .child(workstation_actions(state, preferences, kit))
         .children(
-            state
-                .connection_profiles
-                .embedded_target_selected
-                .then(|| workstation_connection_control(state, preferences, kit)),
+            (state.connection_profiles.embedded_target_selected
+                || (state.connected() && !state.is_local_backend()))
+            .then(|| workstation_connection_control(state, preferences, kit)),
         )
 }
 

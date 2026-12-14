@@ -425,7 +425,7 @@ async fn watch_upgrade_preserves_v21_analysis_and_starts_empty() {
         }
     }
     db.query(
-        "CREATE analysis_run:before_watch SET owner='one',scope_hash='scope',lens='history',
+        "CREATE analysis_run:before_watch SET owner='one',scope_hash='scope',lens='history',covered=1,
             saved_at=time::now(),payload='retained',exploration='earlier' RETURN NONE;
          UPSERT storage_meta:schema SET version=21,applied_at='before' RETURN NONE;",
     )

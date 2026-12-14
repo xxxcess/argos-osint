@@ -391,6 +391,7 @@ impl State {
                             table: false,
                             from_inbox: false,
                             ask_on_load: false,
+                            require_publication: true,
                             job_id,
                             scope: Some(config.scope),
                             exact_scope: true,

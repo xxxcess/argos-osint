@@ -1285,6 +1285,7 @@ impl State {
                         table: false,
                         from_inbox: false,
                         ask_on_load: false,
+                        require_publication: true,
                     });
                 }
             }

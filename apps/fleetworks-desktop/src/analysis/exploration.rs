@@ -505,7 +505,7 @@ impl State {
         }
     }
 
-    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize) {
+    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize, tx: &mut Tx) {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
         };
@@ -516,11 +516,17 @@ impl State {
         if !exploration.open || step >= stage_findings(snapshot, phase).len() {
             return;
         }
+        let previous_phase = exploration
+            .review_phase
+            .unwrap_or_else(|| Phase::current(&snapshot.run));
         exploration.review_phase = Some(phase);
         exploration.review_step = step;
         exploration.studio.reset_finding();
         exploration.studio.show_findings = false;
         exploration.entry_offset = (0.0, if step >= previous { 14.0 } else { -14.0 });
+        if (previous != step || previous_phase != phase) && self.studio_assistant_open() {
+            self.close_inbox(tx);
+        }
     }
 
     pub(crate) fn select_studio_mark(
@@ -595,6 +601,9 @@ impl State {
             exploration.studio.reset_finding();
             let direction = if phase > previous { 1.0 } else { -1.0 };
             exploration.entry_offset = (18.0 * direction, 0.0);
+            if self.studio_assistant_open() {
+                self.close_inbox(tx);
+            }
         }
         tx.focus(phase.key(), tx.focus_visible());
         tx.scroll_to_y("analysis-exploration-scroll", 0.0);
@@ -609,6 +618,9 @@ impl State {
 
     pub(crate) fn close_analysis_exploration(&mut self, tx: &mut Tx) {
         self.hide_analysis_exploration();
+        if self.studio_assistant_open() {
+            self.close_inbox(tx);
+        }
         tx.focus(ENTRY_KEY, tx.focus_visible());
         tx.scroll_into_view(ENTRY_KEY.to_owned());
     }
@@ -868,6 +880,7 @@ impl State {
             table: false,
             from_inbox: false,
             ask_on_load: false,
+            require_publication: true,
             job_id: publication.job_id.clone(),
             scope: Some(snapshot.run.scope.clone()),
             exact_scope: true,

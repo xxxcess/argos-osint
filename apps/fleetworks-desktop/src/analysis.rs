@@ -93,6 +93,7 @@ pub(crate) struct ProductModal {
     pub(crate) table: bool,
     from_inbox: bool,
     ask_on_load: bool,
+    require_publication: bool,
     job_id: String,
     scope: Option<AnalysisScope>,
     exact_scope: bool,
@@ -967,6 +968,7 @@ impl State {
                 table: false,
                 from_inbox: false,
                 ask_on_load: false,
+                require_publication: true,
                 job_id,
                 scope: self.analysis.scope.clone(),
                 exact_scope: false,
@@ -989,6 +991,7 @@ impl State {
                     table: false,
                     from_inbox: false,
                     ask_on_load: false,
+                    require_publication: false,
                     job_id,
                     scope: None,
                     exact_scope: false,
@@ -1002,8 +1005,7 @@ impl State {
 
     fn inbox_analysis_job(&self, job_id: &str) -> Option<&ActivityJob> {
         let context = self.registration.context.as_ref()?;
-        if !self.inbox.open
-            || !self.analysis_supported()
+        if !self.analysis_supported()
             || !self.permission(Permission::ReadWorkstationActivity)
             || !self
                 .scoped_jobs
@@ -1048,7 +1050,10 @@ impl State {
             return;
         };
         let title = job.display_name();
-        self.suspend_inbox_for_destination(opener.clone());
+        let from_inbox = self.inbox.open && opener.starts_with("inbox-item-");
+        if from_inbox {
+            self.suspend_inbox_for_destination(opener.clone());
+        }
         self.show_analysis_output(
             ProductModal {
                 title,
@@ -1057,8 +1062,9 @@ impl State {
                 finding: None,
                 mark: None,
                 table: false,
-                from_inbox: true,
+                from_inbox,
                 ask_on_load: ask,
+                require_publication: true,
                 job_id: job_id.to_owned(),
                 scope: None,
                 exact_scope: false,
@@ -1076,7 +1082,7 @@ impl State {
         self.analysis.product_request = None;
         self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
         tx.focus(modal.opener.clone(), tx.focus_visible());
-        if !modal.from_inbox || self.fixture {
+        if modal.scope.is_some() || self.fixture {
             if let Some(run) = self.analysis.run.as_ref().filter(|run| modal.accepts(run)) {
                 modal.run = Load::Ready(run.clone());
             }
@@ -1232,18 +1238,16 @@ impl State {
             .unwrap_or_else(|| modal.title.clone());
         let selected = finding
             .and_then(|index| run.findings.get(index))
-            .map(|finding| finding.title.as_str());
-        let context = match selected {
-            Some(selected) => format!("{title} · {selected}"),
-            None => title,
-        };
-        self.explain_inbox_source(
+            .and_then(|finding| Some((finding.id.clone()?, finding.title.clone())));
+        if !self.explain_analysis_selection(
             &source,
-            &context,
-            crate::inbox_qa::ExplainOrigin::Analysis,
+            &title,
+            selected
+                .as_ref()
+                .map(|(id, title)| (id.as_str(), title.as_str())),
             tx,
-        );
-        if !self.inbox_contextual_surface() {
+        ) || !self.inbox_contextual_surface()
+        {
             return false;
         }
         if let Some(modal) = &mut self.analysis.product_modal {
@@ -1291,6 +1295,21 @@ impl State {
             .iter()
             .find(|dataset| exact(dataset))
             .map(|dataset| dataset.title.clone())
+    }
+
+    pub(crate) fn current_analysis_revision(&self, run: &AnalysisRun) -> Option<&DatasetRef> {
+        let Load::Ready(datasets) = &self.analysis.datasets else {
+            return None;
+        };
+        datasets.iter().find(|dataset| {
+            dataset.key == run.scope.dataset && dataset.revision != run.scope.revision
+        })
+    }
+
+    pub(crate) fn open_current_analysis_revision(&mut self, dataset: DatasetKey, tx: &mut Tx) {
+        self.close_analysis_output();
+        self.analysis.restore_product_focus = None;
+        self.open_analysis_profile(dataset, tx);
     }
 
     pub(crate) fn select_analysis_product_view(&mut self, view: ProductView, tx: &mut Tx) {
@@ -1843,13 +1862,12 @@ impl State {
 impl ProductModal {
     fn accepts(&self, run: &AnalysisRun) -> bool {
         run.job_id == self.job_id
-            && (!self.from_inbox || published(run))
+            && (!self.require_publication || published(run))
             && self.lens.is_none_or(|lens| lens == run.lens)
             && self.scope.as_ref().is_none_or(|scope| {
                 run.scope.dataset == scope.dataset
                     && run.scope.revision == scope.revision
                     && (!self.exact_scope || &run.scope == scope)
-                    && published(run)
             })
     }
 }

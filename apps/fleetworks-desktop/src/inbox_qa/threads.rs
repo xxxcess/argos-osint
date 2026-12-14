@@ -338,9 +338,16 @@ impl State {
         }
     }
 
-    pub(super) fn open_inbox_source_thread(&mut self, source: SelectedSource, tx: &mut Tx) -> bool {
+    pub(super) fn open_inbox_source_thread(
+        &mut self,
+        source: SelectedSource,
+        finding_id: Option<&str>,
+        tx: &mut Tx,
+    ) -> bool {
         let request = QaOpenThreadRequest::new(source.reference.clone()).ok();
-        let request = if self.guided_inbox() {
+        let request = if let Some(finding_id) = finding_id {
+            request.and_then(|request| request.with_analysis_finding(finding_id).ok())
+        } else if self.guided_inbox() {
             if self.inbox_qa.threads.opening.is_some() && !self.inbox_qa.threads.open_failed {
                 return false;
             }

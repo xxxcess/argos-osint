@@ -183,6 +183,40 @@ fn display_value(value: &Number) -> String {
     }
 }
 
+pub(super) fn evidence_table_button(
+    key: String,
+    label: String,
+    selected: bool,
+    select: impl Fn(&mut State, &mut rune::Tx) + 'static,
+    kit: &Kit,
+) -> El {
+    rune::row()
+        .key(key)
+        .role("button")
+        .label(&label)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2.0, -1.0, kit.c.border_focus)
+        .radius(5.0)
+        .padding(7.0)
+        .w_full()
+        .min_w(0.0)
+        .fill(if selected {
+            kit.c.layer_02
+        } else {
+            kit.c.layer_01
+        })
+        .hover(kit.c.hover)
+        .on_press_tx(select)
+        .child(
+            crate::views::line(label, kit)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
+}
+
 pub(super) fn mark_description(mark: &ChartMark, data: &ChartData) -> String {
     let mut parts = Vec::with_capacity(5);
     parts.extend(mark.section.iter().cloned());

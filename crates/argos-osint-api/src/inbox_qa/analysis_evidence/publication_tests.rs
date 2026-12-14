@@ -96,7 +96,51 @@ fn follow_up_selects_the_breakdown_and_its_own_stored_examples() {
     let coverage = explanation(&run, ProductTopic::Coverage).unwrap();
     assert!(coverage.contains("Source window. Checked 8 of 8 rows."));
     assert!(!coverage.contains("contributed"));
-    for answer in [change, breakdown, coverage] {
+    analysis::identify_findings(&run.job_id, &mut run.findings).unwrap();
+    let overall_id = run.findings[0].id.as_deref().unwrap();
+    let breakdown_id = run.findings[1].id.as_deref().unwrap();
+    let selected = finding_explanation(&run, breakdown_id, ProductTopic::Summary).unwrap();
+    assert!(selected.contains("54 to 72 minutes"), "{selected}");
+    assert!(
+        selected.contains("4 eligible rows in the breakdown"),
+        "{selected}"
+    );
+    assert!(selected.contains("Cause remains unknown"), "{selected}");
+    assert!(
+        selected.contains("Evidence row IDs include 2, 6."),
+        "{selected}"
+    );
+    assert!(
+        !selected.contains("Within-group changes contributed 9"),
+        "{selected}"
+    );
+    let selected_coverage =
+        finding_explanation(&run, breakdown_id, ProductTopic::Coverage).unwrap();
+    assert!(
+        selected_coverage.contains("4 eligible observations"),
+        "{selected_coverage}"
+    );
+    let overall = finding_explanation(&run, overall_id, ProductTopic::Breakdown).unwrap();
+    assert!(overall.contains("Across 8 eligible rows"), "{overall}");
+    assert!(!overall.contains("the breakdown"), "{overall}");
+    assert_eq!(
+        finding_explanation(&run, "other-finding", ProductTopic::Summary),
+        None
+    );
+    let mut duplicate = run.clone();
+    duplicate.findings.push(run.findings[1].clone());
+    assert_eq!(
+        finding_explanation(&duplicate, breakdown_id, ProductTopic::Summary),
+        None
+    );
+    for answer in [
+        change,
+        breakdown,
+        coverage,
+        selected,
+        selected_coverage,
+        overall,
+    ] {
         assert!(answer.split_whitespace().count() <= WORD_BUDGET, "{answer}");
         assert!(!answer.contains("private") && !answer.contains("IGNORE"));
     }

@@ -470,7 +470,16 @@ fn progress(
             .wrap_anywhere(),
         );
     let ask = published
-        .then(|| super::ask_product(state, run, run.lens.label(), preferences, kit))
+        .then(|| {
+            super::ask_product(
+                state,
+                run,
+                run.lens.label(),
+                chosen.map(|(_, finding)| finding),
+                preferences,
+                kit,
+            )
+        })
         .flatten();
     let header_actions = rune::row()
         .gap(6.0)
@@ -481,17 +490,11 @@ fn progress(
             (width >= 800.0 && exploration.bookmark.is_some())
                 .then(|| resume_action(state, preferences, kit)),
         )
-        .children(
-            (width >= 690.0)
-                .then(|| {
-                    if published {
-                        ask
-                    } else {
-                        Some(view_job_action(preferences, kit))
-                    }
-                })
-                .flatten(),
-        )
+        .children(if published {
+            ask
+        } else {
+            (width >= 690.0).then(|| view_job_action(preferences, kit))
+        })
         .children(primary)
         .child(
             ActionButton::new("More")
@@ -526,11 +529,6 @@ fn progress(
                     preferences,
                     kit,
                 ))
-                .children(
-                    (published && width < 690.0)
-                        .then(|| super::ask_product(state, run, run.lens.label(), preferences, kit))
-                        .flatten(),
-                )
                 .child(details(exploration, snapshot, kit))
         } else {
             let mut live_actions = rune::row().gap(6.0).flex_wrap().center_y();
@@ -856,7 +854,7 @@ fn finding_key(step: usize) -> String {
 
 fn select_step(phase: Phase, step: usize, sidebar: bool) -> impl Fn(&mut State, &mut Tx) + Copy {
     move |state, tx| {
-        state.select_studio_finding(phase, step);
+        state.select_studio_finding(phase, step, tx);
         // The compact list closes on selection, while the rail stays visible.
         if sidebar {
             focus_control(tx, &finding_key(step));
@@ -1493,33 +1491,15 @@ fn studio_table_item(
     kit: &Kit,
 ) -> El {
     let key = format!("analysis-studio-table-row-{index}");
-    rune::row()
-        .key(key.clone())
-        .role("button")
-        .label(&label)
-        .checked(selected)
-        .focusable(true)
-        .focus_ring(2.0, -1.0, kit.c.border_focus)
-        .radius(5.0)
-        .padding(7.0)
-        .w_full()
-        .min_w(0.0)
-        .fill(if selected {
-            kit.c.layer_02
-        } else {
-            kit.c.layer_01
-        })
-        .hover(kit.c.hover)
-        .on_press_tx(move |state: &mut State, tx| {
+    visuals::evidence_table_button(
+        key.clone(),
+        label,
+        selected,
+        move |state, tx| {
             state.select_studio_mark(finding, index, separate.then_some(key.as_str()), tx)
-        })
-        .child(
-            line(label, kit)
-                .min_w(0.0)
-                .shrink()
-                .wrap_anywhere()
-                .a11y_hidden(),
-        )
+        },
+        kit,
+    )
 }
 
 fn graph_edge_label(nodes: &[GraphNode], edge: &GraphEdge) -> String {

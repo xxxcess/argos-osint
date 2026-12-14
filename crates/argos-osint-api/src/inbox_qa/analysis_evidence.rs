@@ -41,51 +41,11 @@ const WORD_BUDGET: usize = QA_MAX_VISIBLE_WORDS - 11;
 /// Only consume verified receipts and typed facts. Text, labels, raw cells and
 /// graph endpoints can contain arbitrary input and stay out of the model context.
 pub(super) fn explanation(run: &AnalysisRun, topic: ProductTopic) -> Option<String> {
-    if run.status != RunStatus::Completed
-        || !run.receipts.iter().any(|receipt| {
-            receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
-        })
-    {
-        return None;
-    }
-    let coverage = run.receipts.iter().find(|receipt| {
-        receipt.stage == Stage::Verify && receipt.status == StageStatus::Complete
-    })?;
+    let mut text = publication_intro(run)?;
     let mut verification = run.findings.iter().filter(|finding| {
         finding.stage == Stage::Verify && finding.verification == Verification::Verified
     });
     let first = verification.next()?;
-    let title = if matches!(run.mode, RunMode::Full) {
-        "full analysis"
-    } else {
-        run.lens.label()
-    };
-    let source = match &run.scope.dataset {
-        DatasetKey::Actors => "the Actor Catalog",
-        DatasetKey::Bbk {
-            session_id: Some(_),
-        } => "BBK turn history",
-        DatasetKey::Bbk { session_id: None } => "BBK sessions",
-        DatasetKey::Csv { .. } => "a CSV revision",
-        _ => return None,
-    };
-    let mut text = format!("Published {title} from {source}.");
-    if let Some(scan) = coverage.coverage {
-        if scan.rows_examined != coverage.rows_read || scan.total_rows != coverage.rows_total {
-            return None;
-        }
-        let _ = write!(text, " {}.", scan.method.label());
-    }
-    let done = coverage.rows_read;
-    match coverage.rows_total {
-        Some(total) if total < done => return None,
-        Some(total) => {
-            let _ = write!(text, " Checked {done} of {total} rows.");
-        }
-        None => {
-            let _ = write!(text, " Checked {done} rows, total unknown.");
-        }
-    }
 
     let reproducible: Vec<_> = run
         .findings
@@ -154,6 +114,86 @@ pub(super) fn explanation(run: &AnalysisRun, topic: ProductTopic) -> Option<Stri
             .chain(verification)
             .flat_map(|finding| &finding.evidence),
     );
+    Some(text)
+}
+
+fn publication_intro(run: &AnalysisRun) -> Option<String> {
+    if run.status != RunStatus::Completed
+        || !run.receipts.iter().any(|receipt| {
+            receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+        })
+    {
+        return None;
+    }
+    let coverage = run.receipts.iter().find(|receipt| {
+        receipt.stage == Stage::Verify && receipt.status == StageStatus::Complete
+    })?;
+    let title = if matches!(run.mode, RunMode::Full) {
+        "full analysis"
+    } else {
+        run.lens.label()
+    };
+    let source = match &run.scope.dataset {
+        DatasetKey::Actors => "the Actor Catalog",
+        DatasetKey::Bbk {
+            session_id: Some(_),
+        } => "BBK turn history",
+        DatasetKey::Bbk { session_id: None } => "BBK sessions",
+        DatasetKey::Csv { .. } => "a CSV revision",
+        _ => return None,
+    };
+    let mut text = format!("Published {title} from {source}.");
+    if let Some(scan) = coverage.coverage {
+        if scan.rows_examined != coverage.rows_read || scan.total_rows != coverage.rows_total {
+            return None;
+        }
+        let _ = write!(text, " {}.", scan.method.label());
+    }
+    let done = coverage.rows_read;
+    match coverage.rows_total {
+        Some(total) if total < done => return None,
+        Some(total) => {
+            let _ = write!(text, " Checked {done} of {total} rows.");
+        }
+        None => {
+            let _ = write!(text, " Checked {done} rows, total unknown.");
+        }
+    }
+    Some(text)
+}
+
+/// Describe only the selected finding in the authorized publication. Unsupported
+/// methods retain their saved evidence for direct review in Studio.
+pub(super) fn finding_explanation(
+    run: &AnalysisRun,
+    finding_id: &str,
+    topic: ProductTopic,
+) -> Option<String> {
+    let mut text = publication_intro(run)?;
+    if !run.findings.iter().any(|finding| {
+        finding.stage == Stage::Verify && finding.verification == Verification::Verified
+    }) {
+        return None;
+    }
+    let finding = run.finding(finding_id)?;
+    if topic == ProductTopic::Coverage {
+        if let Some(eligible) = finding.denominator {
+            let _ = write!(
+                text,
+                " This finding represents {eligible} eligible observations."
+            );
+        } else {
+            text.push_str(" The selected finding has no eligible count.");
+        }
+    } else if let Some(detail) = product::select_finding(run, finding) {
+        let _ = write!(text, " {}", detail.text);
+        add_examples(&mut text, &run.scope.dataset, detail.examples.iter());
+    } else if let Some(detail) = chart_summary(finding) {
+        let _ = write!(text, " {detail} Cause remains unknown.");
+        add_examples(&mut text, &run.scope.dataset, finding.evidence.iter());
+    } else {
+        text.push_str(" Review the selected finding in Studio. The Assistant has no supported summary for this finding.");
+    }
     Some(text)
 }
 

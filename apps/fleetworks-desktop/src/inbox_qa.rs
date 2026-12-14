@@ -1572,11 +1572,51 @@ impl State {
         origin: ExplainOrigin,
         tx: &mut Tx,
     ) {
+        self.explain_selected_source(source, name, origin, None, tx);
+    }
+
+    pub(crate) fn explain_analysis_selection(
+        &mut self,
+        source: &ChatSourceReference,
+        title: &str,
+        finding: Option<(&str, &str)>,
+        tx: &mut Tx,
+    ) -> bool {
+        if let Some((id, selection)) = finding.filter(|_| {
+            self.supports_inbox_threads()
+                && self.inbox_qa_supports(fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE)
+        }) {
+            return self.explain_selected_source(
+                source,
+                &format!("{title} · {selection}"),
+                ExplainOrigin::Analysis,
+                Some(id),
+                tx,
+            );
+        }
+        self.explain_selected_source(source, title, ExplainOrigin::Analysis, None, tx)
+    }
+
+    pub(crate) fn studio_assistant_open(&self) -> bool {
+        self.inbox.open
+            && self.inbox_qa.source.as_ref().is_some_and(|source| {
+                source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis)
+            })
+    }
+
+    fn explain_selected_source(
+        &mut self,
+        source: &ChatSourceReference,
+        name: &str,
+        origin: ExplainOrigin,
+        finding_id: Option<&str>,
+        tx: &mut Tx,
+    ) -> bool {
         if !self.can_start_inbox_explanation()
             || !self.can_ask_about_inbox_source(source)
             || self.inbox_qa.queued_explanation.as_ref() == Some(source)
         {
-            return;
+            return false;
         }
         let qa = &self.inbox_qa;
         if !self.guided_inbox()
@@ -1585,15 +1625,15 @@ impl State {
             && qa.selected_thread().and_then(QaThreadScope::source) == Some(source)
             && (qa.displayed_pending().is_some() || qa.displayed_active().is_some())
         {
-            return;
+            return false;
         }
-        if !self.inbox.open
+        let opened_here = !self.inbox.open
             && matches!(origin, ExplainOrigin::Job | ExplainOrigin::Analysis)
             && source.kind == ChatSourceKind::Job
-            && !self.has_active_confirmation()
-        {
+            && !self.has_active_confirmation();
+        if opened_here {
             let opener = if origin == ExplainOrigin::Analysis {
-                "analysis-product-ask-assistant"
+                crate::analysis::ASK_PRODUCT
             } else {
                 crate::activity_triage::JOB_EXPLAIN
             };
@@ -1603,7 +1643,7 @@ impl State {
             }
         }
         if !self.inbox.open {
-            return;
+            return false;
         }
         let selection = SelectedSource {
             reference: source.clone(),
@@ -1611,8 +1651,11 @@ impl State {
             origin: SourceOrigin::Explain(origin),
         };
         if self.supports_inbox_threads() {
-            if !self.open_inbox_source_thread(selection, tx) {
-                return;
+            if !self.open_inbox_source_thread(selection, finding_id, tx) {
+                if opened_here {
+                    self.inbox.open = false;
+                }
+                return false;
             }
         } else {
             self.inbox.transcript_collapsed = false;
@@ -1625,7 +1668,7 @@ impl State {
         }
         if self.inbox_uses_inline_assistant() {
             if origin == ExplainOrigin::Analysis {
-                self.remember_inbox_opener("analysis-product-ask-assistant");
+                self.remember_inbox_opener(crate::analysis::ASK_PRODUCT);
             }
             self.inbox.clear_chat_popout();
             self.select_inbox_tab(inbox::DrawerTab::Assistant, tx);
@@ -1637,6 +1680,7 @@ impl State {
             self.inbox_qa.queued_explanation = Some(source.clone());
             self.submit_queued_inbox_explanation(tx);
         }
+        true
     }
 
     fn clear_inbox_qa_source(&mut self, tx: &mut Tx) {
@@ -4643,7 +4687,7 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
                     origin: SourceOrigin::Selection,
                 };
                 if state.supports_inbox_threads() {
-                    state.open_inbox_source_thread(selected, tx);
+                    state.open_inbox_source_thread(selected, None, tx);
                     return;
                 }
                 state.inbox_qa.source = Some(selected);
@@ -5739,6 +5783,81 @@ mod tests {
     }
 
     #[test]
+    fn publication_assistant_keeps_late_replies_with_their_selected_finding() {
+        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const RETURN: &str = "analysis-product-assistant-return";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = qa_drawer(size, None);
+            runtime.update(|state, _| {
+                assert!(state.seed_analysis_fixture("product-change"));
+                state.inbox.close();
+                state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+                state.fixture_enable_guided_inbox();
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .extend([
+                        QA_TRIAGE_FEATURE.to_owned(),
+                        fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned(),
+                    ]);
+                let modal = state.analysis.product_modal.as_mut().unwrap();
+                let crate::app::Load::Ready(run) = &mut modal.run else {
+                    panic!("expected a published product fixture");
+                };
+                run.findings[0].id = Some(FIRST.to_owned());
+                let mut next = run.findings[0].clone();
+                next.id = Some(SECOND.to_owned());
+                next.title = "Distribution by carrier".to_owned();
+                run.findings.push(next);
+            });
+            runtime.frame(0.75);
+            press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
+            let first_scope = runtime.state.inbox_qa.selected_thread().unwrap().clone();
+            assert_eq!(first_scope.analysis_finding_id(), Some(FIRST));
+            assert!(runtime.find(COMPOSER).is_some());
+            assert_eq!(
+                runtime.find("analysis-product-visual").is_some(),
+                size.0 >= 1050.0,
+            );
+            runtime.update(|state, _| {
+                let mut running = turn(QaTurnState::Running, 1);
+                running.thread = Some(first_scope.clone());
+                state.inbox_qa.adopt(Some(running));
+            });
+            runtime.frame(1.5);
+            press_disclosure(&mut runtime, RETURN, 1.75);
+            assert!(runtime.find("analysis-product-visual").is_some());
+            runtime.update(|state, _| state.select_analysis_product_finding(1));
+            runtime.frame(2.25);
+            press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 2.5);
+            let second_scope = runtime.state.inbox_qa.selected_thread().unwrap();
+            assert_eq!(second_scope.analysis_finding_id(), Some(SECOND));
+            assert_eq!(first_scope.source(), second_scope.source());
+
+            runtime.update(|state, _| {
+                let mut late = turn(QaTurnState::Answered, 3);
+                late.thread = Some(first_scope.clone());
+                state.inbox_qa.adopt(Some(late));
+            });
+            runtime.frame(3.0);
+            assert!(runtime.state.displayed_inbox_qa_turn().is_none());
+            assert!(runtime.find(REPLY).is_none());
+            assert!(runtime.find(COMPOSER).is_some());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Distribution by carrier"));
+            press_disclosure(&mut runtime, "analysis-product-assistant-evidence", 3.25);
+            assert!(runtime.find(COMPOSER).is_none());
+            assert!(runtime.find("analysis-finding-1-details").is_some());
+        }
+    }
+
+    #[test]
     fn contextual_assistant_wraps_long_source_and_citation_text_inside_the_pane() {
         const TURN_ID: &str = "fixture-long-evidence-turn";
         let title = "WorkstationWWW".repeat(8);
@@ -6510,7 +6629,7 @@ mod tests {
         assert!(!runtime.state.settings_open);
         assert!(!runtime.state.inbox.open);
         assert!(runtime.find("startup-folder-grid").is_some());
-        assert!(runtime.find("startup-distributed").is_none());
+        assert!(runtime.find("startup-distributed").is_some());
         assert!(runtime
             .elements()
             .iter()

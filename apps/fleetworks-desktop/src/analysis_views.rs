@@ -20,8 +20,6 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
-use fleetworks_contracts::chat::ChatSourceKind;
-use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_workstation::native::ProductBuildAction;
 use rune::Cx;
 use rune::El;
@@ -985,6 +983,27 @@ pub(crate) fn published_dialog(
                 .key("analysis-product-modal-revision")
                 .wrap_anywhere(),
             );
+            if let Some(current) = state.current_analysis_revision(run) {
+                let dataset = current.key.clone();
+                content = content.child(
+                    rune::row()
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            quiet(format!("Current revision: {}", current.revision), kit)
+                                .wrap_anywhere(),
+                        )
+                        .child(
+                            ActionButton::new("Open current revision")
+                                .key("analysis-product-current-revision")
+                                .on_press_tx(move |state: &mut State, tx| {
+                                    state.open_current_analysis_revision(dataset.clone(), tx);
+                                })
+                                .build(kit, preferences, None),
+                        ),
+                );
+            }
             if run.findings.is_empty() {
                 content = content.child(quiet("No saved findings for this run.", kit));
             } else if view == ProductView::Overview || wide {
@@ -1028,7 +1047,13 @@ pub(crate) fn published_dialog(
                     content = content.child(evidence);
                 }
             } else if view == ProductView::Assistant {
-                inspector = Some(product_assistant_panel(state, cx, preferences, kit));
+                inspector = Some(product_assistant_panel(
+                    state,
+                    cx,
+                    finding,
+                    preferences,
+                    kit,
+                ));
             }
         }
         Load::Failed(error) => {
@@ -1077,6 +1102,7 @@ pub(crate) fn published_dialog(
 fn product_assistant_panel(
     state: &State,
     cx: &Cx<State>,
+    finding: Option<usize>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -1085,13 +1111,28 @@ fn product_assistant_panel(
         .min_w(0.0)
         .min_h(0.0)
         .child(
-            rune::row().px(10.0).py(6.0).child(
-                ActionButton::new("Review product")
-                    .key("analysis-product-assistant-return")
-                    .icon(&icons::CHEVRON_LEFT)
-                    .on_press_tx(State::return_from_product_assistant)
-                    .build(kit, preferences, None),
-            ),
+            rune::row()
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    ActionButton::new("Review product")
+                        .key("analysis-product-assistant-return")
+                        .icon(&icons::CHEVRON_LEFT)
+                        .on_press_tx(State::return_from_product_assistant)
+                        .build(kit, preferences, None),
+                )
+                .children(finding.map(|finding| {
+                    ActionButton::new("Review evidence")
+                        .key("analysis-product-assistant-evidence")
+                        .icon(&icons::SOURCES)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.select_analysis_product_evidence(finding, tx);
+                        })
+                        .build(kit, preferences, None)
+                })),
         )
         .child(crate::inbox_qa::assistant_tab_panel(
             state,
@@ -1418,7 +1459,12 @@ fn product_overview(
                 )
             },
         );
-        summary = summary.child(chart_controls);
+        summary =
+            summary
+                .child(chart_controls)
+                .children(chart.comparison_labels.as_ref().map(|[earlier, later]| {
+                    quiet(format!("{earlier} to {later}"), kit).wrap_anywhere()
+                }));
         let rendered = (!modal.table)
             .then(|| visuals::chart(chart, index, chart_width, mark, true, kit))
             .flatten();
@@ -1428,15 +1474,13 @@ fn product_overview(
             let table = chart.marks.iter().enumerate().fold(
                 rune::col().w_full().min_w(0.0).gap(4.0),
                 |table, (position, value)| {
-                    table.child(
-                        ActionButton::new(visuals::mark_description(value, chart))
-                            .key(format!("analysis-product-table-mark-{position}"))
-                            .on_press_tx(move |state: &mut State, tx| {
-                                state.select_analysis_product_mark(index, position, tx);
-                            })
-                            .build(kit, preferences, None)
-                            .checked(mark == Some(position)),
-                    )
+                    table.child(visuals::evidence_table_button(
+                        format!("analysis-product-table-mark-{position}"),
+                        visuals::mark_description(value, chart),
+                        mark == Some(position),
+                        move |state, tx| state.select_analysis_product_mark(index, position, tx),
+                        kit,
+                    ))
                 },
             );
             summary = summary.child(table);
@@ -1489,23 +1533,26 @@ fn ask_product(
     state: &State,
     run: &AnalysisRun,
     title: &str,
+    finding: Option<&Finding>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> Option<El> {
-    if !analysis::published(run) || !state.can_start_inbox_explanation() {
-        return None;
-    }
-    let source = ChatSourceReference::new(ChatSourceKind::Job, run.job_id.clone()).ok()?;
-    let title = title.to_owned();
+    let source = state.analysis_assistant_source(run)?;
+    let title = state
+        .analysis_source_title(run)
+        .unwrap_or_else(|| title.to_owned());
+    let finding = finding.and_then(|finding| Some((finding.id.clone()?, finding.title.clone())));
     Some(
         ActionButton::new("Ask Assistant")
-            .key("analysis-product-ask-assistant")
+            .key(analysis::ASK_PRODUCT)
             .icon(&icons::ASSISTANT_EXPLAIN)
             .on_press_tx(move |state: &mut State, tx| {
-                state.explain_inbox_source(
+                state.explain_analysis_selection(
                     &source,
                     &title,
-                    crate::inbox_qa::ExplainOrigin::Analysis,
+                    finding
+                        .as_ref()
+                        .map(|(id, title)| (id.as_str(), title.as_str())),
                     tx,
                 );
             })
@@ -2035,7 +2082,7 @@ fn lens_page(
                     .key("analysis-product-published"),
                 )
                 .children(published_coverage(run, kit))
-                .children(ask_product(state, run, title, preferences, kit)),
+                .children(ask_product(state, run, title, None, preferences, kit)),
         );
     } else {
         body = body.child(plan_preview(lens, preferences, kit));

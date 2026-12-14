@@ -4,6 +4,7 @@
 //! randomness, spends AP or runs Auto pilot. "Resume current game" opens the live head.
 
 pub(crate) mod interpretation;
+mod positions;
 
 use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::DecisionSource;
@@ -287,6 +288,22 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
+    if !state.apps_supported() {
+        return crate::views::scroll(
+            rune::col()
+                .gap(8.0)
+                .child(back("Back to Data", "bbk-data-back", kit, preferences))
+                .child(
+                    line(
+                        "BBK Studio needs access to the registered Embedded workstation.",
+                        kit,
+                    )
+                    .key("bbk-data-unavailable")
+                    .role("alert"),
+                ),
+            "bbk-data-scroll",
+        );
+    }
     if state.bbk.lab.open {
         return crate::bbk::lab::view(state, kit, preferences);
     }
@@ -406,7 +423,7 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     body
 }
 
-fn jump_picker(timeline: &Timeline, preferences: ViewPreferences, kit: &Kit) -> El {
+fn jump_picker(timeline: &Timeline, compact: bool, preferences: ViewPreferences, kit: &Kit) -> El {
     let button = |index: usize, number: u32, saved: bool| {
         let suffix = if saved { "saved-" } else { "" };
         ActionButton::new(format!("Turn {number}"))
@@ -414,7 +431,12 @@ fn jump_picker(timeline: &Timeline, preferences: ViewPreferences, kit: &Kit) -> 
             .on_press_tx(move |state: &mut State, tx| {
                 if let Some(timeline) = &mut state.bbk.timeline {
                     timeline.select_turn(index);
-                    tx.focus("bbk-jump", tx.focus_visible());
+                    if compact && !timeline.details_only {
+                        tx.scroll_key_to("bbk-replay-header", 20.0);
+                        tx.focus("bbk-timeline-play", tx.focus_visible());
+                    } else {
+                        tx.focus("bbk-jump", tx.focus_visible());
+                    }
                 }
             })
             .build(kit, preferences, None)
@@ -459,23 +481,12 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         return rune::col();
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
+    let compact = width < 760.0;
     let viewer = state.bbk_timeline_viewer();
     let labels = Viewer::labels(viewer == Viewer::Public || state.bbk_public_view_supported());
-    let header = rune::row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .flex_wrap()
-        .child(back("Back to games", "bbk-timeline-back", kit, preferences))
-        .child(
-            heading(timeline.name.clone(), kit)
-                .key("bbk-timeline-name")
-                .role("heading")
-                .max_w((width - 40.0).max(0.0))
-                .wrap_anywhere(),
-        )
-        .child(rune::spacer())
-        .children(timeline.current().map(|turn| {
+    let back_to_games = || back("Back to games", "bbk-timeline-back", kit, preferences);
+    let actions = |row: El| {
+        row.children(timeline.current().map(|turn| {
             let number = turn.turn;
             ActionButton::new(if timeline.saved_turns.contains(&number) {
                 "Remove bookmark"
@@ -502,10 +513,13 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 "Jump to turn"
             })
             .key("bbk-jump")
-            .on_press(|state: &mut State| {
+            .on_press_tx(move |state: &mut State, tx| {
                 if let Some(timeline) = &mut state.bbk.timeline {
                     timeline.playing = false;
                     timeline.jumping = !timeline.jumping;
+                    if compact && timeline.jumping {
+                        tx.scroll_key_to("bbk-jump", 8.0);
+                    }
                 }
             })
             .build(kit, preferences, None)
@@ -527,14 +541,64 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 preferences,
                 kit,
             )
-        }));
+        }))
+    };
+    let back_to_apps = ActionButton::new("Back to Apps")
+        .key("bbk-replay-back-to-apps")
+        .icon(&icons::APPS)
+        .on_press_tx(State::bbk_replay_back_to_apps)
+        .build(kit, preferences, None);
+    let row = rune::row().w_full().gap(8.0).center_y();
+    let (header, compact_actions) = if compact {
+        let header = row
+            .key("bbk-replay-header")
+            .items_start()
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(heading("BBK Studio", kit).role("heading"))
+                    .child(
+                        quiet(timeline.name.clone(), kit)
+                            .key("bbk-timeline-name")
+                            .wrap_anywhere(),
+                    ),
+            )
+            .child(back_to_apps);
+        let footer = rune::row()
+            .key("bbk-replay-actions")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(back_to_games());
+        (header, Some(actions(footer)))
+    } else {
+        let header = row
+            .key("bbk-replay-header")
+            .gap(12.0)
+            .flex_wrap()
+            .child(back_to_games())
+            .child(back_to_apps)
+            .child(
+                heading(timeline.name.clone(), kit)
+                    .key("bbk-timeline-name")
+                    .role("heading")
+                    .max_w((width - 40.0).max(0.0))
+                    .wrap_anywhere(),
+            )
+            .child(rune::spacer());
+        (actions(header), None)
+    };
     let tools = rune::row()
+        .key("bbk-replay-view-tools")
         .w_full()
         .gap(8.0)
         .center_y()
         .flex_wrap()
-        .child(heading("Replay", kit).role("heading"))
-        .child(rune::spacer())
+        .children((!compact).then(|| heading("BBK Studio", kit).role("heading")))
+        .children((!compact).then(rune::spacer))
         .child(
             SegmentedControl::new(labels, Some(viewer.index()))
                 .label("Timeline perspective")
@@ -545,17 +609,24 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .build(kit),
         )
         .children(
-            (width < 760.0 && timeline.current().is_some() && !timeline.board_focused).then(|| {
+            (compact && timeline.current().is_some() && !timeline.board_focused).then(|| {
                 ActionButton::new(if timeline.details_only {
                     "Back to board"
                 } else {
                     "Why this move?"
                 })
                 .key("bbk-replay-details")
-                .on_press(|state: &mut State| {
+                .on_press_tx(|state: &mut State, tx| {
                     if let Some(timeline) = &mut state.bbk.timeline {
                         timeline.details_only = !timeline.details_only;
                         timeline.playing = false;
+                        tx.scroll_key_to("bbk-replay-header", 20.0);
+                        let target = if timeline.details_only {
+                            "bbk-replay-details"
+                        } else {
+                            "bbk-timeline-play"
+                        };
+                        tx.focus(target, tx.focus_visible());
                     }
                 })
                 .build(kit, preferences, None)
@@ -568,25 +639,46 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 "Focus board"
             })
             .key("bbk-replay-focus")
-            .on_press(|state: &mut State| {
-                if let Some(timeline) = state.bbk.timeline.as_mut() {
+            .on_press_tx(move |state: &mut State, tx| {
+                if let Some(timeline) = &mut state.bbk.timeline {
                     timeline.board_focused = !timeline.board_focused;
                     timeline.details_only = false;
+                    if compact {
+                        tx.scroll_key_to("bbk-replay-header", 20.0);
+                        let target = if timeline.board_focused {
+                            "bbk-replay-focus"
+                        } else {
+                            "bbk-timeline-play"
+                        };
+                        tx.focus(target, tx.focus_visible());
+                    }
                 }
             })
             .build(kit, preferences, None)
         }));
+    let tools_before_board =
+        !compact || timeline.details_only || timeline.board_focused || timeline.current().is_none();
+    let (top_tools, footer_tools) = if tools_before_board {
+        (Some(tools), None)
+    } else {
+        (None, Some(tools))
+    };
+    let jump = timeline
+        .jumping
+        .then(|| jump_picker(timeline, compact, preferences, kit));
+    let (top_jump, footer_jump) = if compact { (None, jump) } else { (jump, None) };
     let mut body = rune::col()
         .key("bbk-timeline")
         .w_full()
-        .gap(12.0)
+        .gap(if compact { 8.0 } else { 12.0 })
         .child(header)
-        .child(tools)
-        .children(
-            timeline
-                .jumping
-                .then(|| jump_picker(timeline, preferences, kit)),
-        );
+        .children(top_tools)
+        .children(top_jump)
+        .children(timeline.unavailable_turn.map(|turn| {
+            quiet(format!("Turn {turn} is unavailable in this view."), kit)
+                .key("bbk-timeline-turn-unavailable")
+                .role("status")
+        }));
     if state.bbk.timeline_error.is_some() {
         let after_turn = timeline.next_after_turn;
         body = body.child(
@@ -608,16 +700,17 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 ),
         );
         if timeline.current().is_none() {
-            return body;
+            return body.children(compact_actions);
         }
     }
     let (Some(turn), Some(frame)) = (timeline.current(), timeline.frame()) else {
-        return if state.bbk.loading_history() {
+        let notice = if state.bbk.loading_history() {
             body.child(quiet("Loading recorded turns…", kit).key("bbk-timeline-loading"))
         } else {
             body.child(quiet("No recorded turns in this view. Choose a different perspective or return to games.", kit)
                 .key("bbk-timeline-empty"))
         };
+        return notice.children(compact_actions);
     };
     let review = interpretation::Review::new(turn, timeline);
     let preview = review.preview();
@@ -631,15 +724,27 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let unit_observed = frame.environment.is_some();
     let board_size = f32::from(crate::bbk::rules_of(&frame).board_size);
     let docked = width >= 760.0 && !timeline.board_focused;
-    let rail = width >= 980.0 && docked;
-    let board_room = if rail {
-        width - 480.0
-    } else if docked {
-        width - 330.0
+    let available = (width - 40.0).max(0.0);
+    let compact_sidecar = !docked && !timeline.board_focused && available >= 420.0;
+    let sidecar_width = if docked {
+        (available * 0.32).clamp(270.0, 350.0)
     } else {
-        width
+        (available * 0.36).clamp(156.0, 195.0)
     };
-    let size = ((board_room.min(height - 140.0) - 40.0) / board_size).clamp(15.0, 34.0);
+    let board_room = if docked || compact_sidecar {
+        available - sidecar_width - 12.0
+    } else {
+        available
+    };
+    let size = ((board_room - 2.0).min(height - 180.0) / board_size).clamp(15.0, 34.0);
+    let recorded_board = preview.is_none() && timeline.event.is_none();
+    let trail = recorded_board
+        .then(|| positions::Trail::read(timeline, turn))
+        .flatten();
+    let previous_positions = trail
+        .as_ref()
+        .map(positions::Trail::previous_cells)
+        .unwrap_or_default();
     let scope = DetailScope::timeline(
         state,
         &frame,
@@ -655,6 +760,8 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             plan: preview.map(|(_, commands, _)| commands),
             alternative: preview.is_some_and(|(_, _, alternative)| alternative),
             reduced_motion: preferences.reduced_motion,
+            previous_positions: &previous_positions,
+            selected_position: trail.as_ref().and_then(positions::Trail::current_cell),
             ..bbk_views::Overlay::default()
         },
         size,
@@ -693,11 +800,13 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let last = timeline.turns.len().saturating_sub(1);
     let controls = rune::row()
         .key("bbk-timeline-controls")
+        .role("group")
+        .label("Turn playback")
         .gap(6.0)
         .center_y()
         .flex_wrap()
         .child(
-            ActionButton::new("Previous turn")
+            ActionButton::new(if docked { "Previous turn" } else { "Earlier" })
                 .key("bbk-timeline-prev")
                 .icon(&icons::CHEVRON_LEFT)
                 .disabled(timeline.selected == 0)
@@ -722,7 +831,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .build(kit, preferences, None),
         )
         .child(
-            ActionButton::new("Next turn")
+            ActionButton::new(if docked { "Next turn" } else { "Later" })
                 .key("bbk-timeline-next")
                 .icon(&icons::CHEVRON_RIGHT)
                 .disabled(timeline.selected >= last)
@@ -732,8 +841,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     }
                 })
                 .build(kit, preferences, None),
-        )
-        .child(
+        );
+    let with_advanced_playback = |row: El| {
+        row.child(
             ActionButton::new(format!("Speed {}×", timeline.speed))
                 .key("bbk-timeline-speed")
                 .on_press(|state: &mut State| {
@@ -767,22 +877,26 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 })
                 .into_iter()
                 .flatten(),
-        );
-    // Center the rail on the selected turn. Playback can traverse the entire archive.
+        )
+    };
+    let (controls, advanced_playback) = if compact {
+        (
+            controls,
+            Some(with_advanced_playback(
+                rune::row().gap(6.0).center_y().flex_wrap(),
+            )),
+        )
+    } else {
+        (with_advanced_playback(controls), None)
+    };
+    // Keep nearby turns visible. Jump to turn and playback can traverse the entire archive.
     let start = timeline
         .selected
         .saturating_sub(4)
         .min(timeline.turns.len().saturating_sub(9));
-    let mut strip = if rail {
-        rune::col()
-            .w(132.0)
-            .gap(6.0)
-            .child(heading("Turns", kit).role("heading"))
-            .child(quiet(format!("{} recorded", timeline.turns.len()), kit))
-    } else {
-        rune::row().gap(4.0).flex_wrap()
-    };
-    strip = strip
+    let mut strip = rune::row()
+        .gap(4.0)
+        .flex_wrap()
         .key("bbk-turn-strip")
         .role("list")
         .label("Recorded turns");
@@ -813,7 +927,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .focus_selected(selected)
                 .focus_ring(2.0, 2.0, kit.c.border_focus)
                 .px(8.0)
-                .py(if rail { 8.0 } else { 3.0 })
+                .py(3.0)
                 .radius(6.0)
                 .fill(if selected {
                     crate::theme::hex(crate::theme::MOLTEN_SELECTION)
@@ -827,26 +941,12 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         .children(actor.map(|unit| {
                             bbk_views::class_avatar(unit.kind, unit.team, 17.0, selected)
                         }))
-                        .child(if rail {
-                            rune::col()
-                                .gap(2.0)
-                                .child(
-                                    rune::text(format!("{}  {who}", record.turn))
-                                        .font(kit.ty.small)
-                                        .color(kit.c.text_base),
-                                )
-                                .child(
-                                    rune::text(origin)
-                                        .font(kit.ty.small)
-                                        .color(kit.c.text_muted),
-                                )
-                                .a11y_hidden()
-                        } else {
+                        .child(
                             rune::text(record.turn.to_string())
                                 .font(kit.ty.small)
                                 .color(kit.c.text_base)
-                                .a11y_hidden()
-                        }),
+                                .a11y_hidden(),
+                        ),
                 )
                 .on_press(move |state: &mut State| {
                     if let Some(timeline) = state.bbk.timeline.as_mut() {
@@ -855,11 +955,16 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 }),
         );
     }
-    let mut playback = rune::col()
+    let (early_controls, late_controls) = if docked {
+        (None, Some(controls))
+    } else {
+        (Some(controls), None)
+    };
+    let playback = rune::col()
         .key("bbk-replay-playback")
-        .w_full()
+        .grow(1.0)
         .min_w(0.0)
-        .gap(8.0)
+        .gap(if compact { 5.0 } else { 8.0 })
         .child(
             rune::row()
                 .gap(8.0)
@@ -882,19 +987,20 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     .key("bbk-timeline-end")
                 })),
         )
+        .children(early_controls)
         .children(bbk_views::environment_bar(board_frame, kit))
-        .child(board)
+        .child(rune::row().w_full().center().child(board))
         .children(bbk_views::environment_legend(board_frame, kit))
-        .child(controls);
-    let rail = if rail {
-        Some(strip)
-    } else {
-        playback = playback.child(strip);
-        None
-    };
+        .children(late_controls)
+        .child(strip)
+        .children(advanced_playback);
     if timeline.board_focused {
-        return body.child(playback);
+        return body
+            .child(playback)
+            .children(compact_actions)
+            .children(footer_jump);
     }
+    let overview = positions::view(turn, trail.as_ref(), recorded_board, preferences, kit);
     let mut log = rune::col()
         .key("bbk-event-log")
         .role("log")
@@ -1009,18 +1115,41 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         preferences,
     );
     if docked {
+        return body.child(
+            rune::row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(playback)
+                .child(
+                    rune::col()
+                        .w(sidecar_width)
+                        .gap(8.0)
+                        .child(overview)
+                        .child(inspector),
+                ),
+        );
+    }
+    if timeline.details_only {
+        return body
+            .children(compact_actions)
+            .children(footer_jump)
+            .child(inspector);
+    }
+    let body = if compact_sidecar {
         body.child(
             rune::row()
                 .w_full()
                 .gap(12.0)
                 .items_start()
-                .children(rail)
-                .child(playback.w(size * board_size + 2.0))
-                .child(inspector.grow(1.0)),
+                .child(playback)
+                .child(overview.w(sidecar_width)),
         )
-    } else if timeline.details_only {
-        body.child(inspector)
     } else {
-        body.child(playback).child(inspector)
-    }
+        body.child(playback).child(overview)
+    };
+    body.children(footer_tools)
+        .children(compact_actions)
+        .children(footer_jump)
+        .child(inspector)
 }

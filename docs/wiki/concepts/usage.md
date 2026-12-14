@@ -32,7 +32,7 @@ With Embedded connected, choose **Data → Ingest CSV** to add a supported sourc
 
 ## Vigil security awareness
 
-On a supporting revision, open **Vigil** from **Workstation Status → Apps**. Inspect the source coverage and select **Start Vigil** when you want to observe the selected folder and other permitted sources. Open retained findings through **Data → Collections** and investigation controls through **Tools**. Collection requires a separate start action. Stopping the companion or losing a valid registration stops collection, and restart requires a fresh opt-in. [Vigil scope and availability](product-identity.md#vigil)
+Open **Vigil** from **Workstation Status → Apps** on a registered Embedded workstation. Inspect the source coverage and select **Start Vigil** when you want to observe the selected folder and other permitted sources. Open retained findings through **Data → Collections** and investigation controls through **Tools**. Collection requires a separate start action. Stopping the companion or losing a valid registration stops collection, and restart requires a fresh opt-in. [Vigil scope](../code/watch.md)
 
 ## State and recovery
 

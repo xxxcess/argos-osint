@@ -27,6 +27,7 @@ pub(crate) const FILTER: &str = "data-name-filter";
 #[cfg(test)]
 pub(crate) const FILTER_INPUT: &str = "data-name-filter/value/input";
 pub(crate) const INGEST: &str = "analysis-data-ingest";
+pub(crate) const VIGIL_COLLECTION: &str = "watch-collection";
 const SCROLL: &str = "data-catalog-scroll";
 
 pub(crate) enum CatalogOpener {
@@ -54,6 +55,12 @@ impl Default for DataCatalog {
 
 fn matches_name(name: &str, filter: &str) -> bool {
     filter.is_empty() || name.to_lowercase().contains(filter)
+}
+
+fn matches_vigil(filter: &str) -> bool {
+    ["Vigil", "Watch", "Watcher"]
+        .into_iter()
+        .any(|name| matches_name(name, filter))
 }
 
 fn csv_datasets(state: &State) -> impl Iterator<Item = (&str, &DatasetRef)> {
@@ -116,16 +123,24 @@ impl State {
         );
         tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
     }
+
+    pub(crate) fn restore_watch_collection(&self, tx: &mut Tx) {
+        let filter = self.data_catalog.filter.text.trim().to_lowercase();
+        let focus = if self.watch_supported() && matches_vigil(&filter) {
+            VIGIL_COLLECTION
+        } else {
+            FILTER
+        };
+        tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
+        tx.focus(focus, tx.focus_visible());
+    }
 }
 
 pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
     let actors = matches_name("Actors", &filter);
     let bbk = state.apps_supported() && matches_name("BBK", &filter);
-    let watch = state.watch_supported()
-        && ["Vigil", "Watch", "Watcher"]
-            .into_iter()
-            .any(|name| matches_name(name, &filter));
+    let watch = state.watch_supported() && matches_vigil(&filter);
     let can_ingest = state.analysis_can_import();
     let mut catalog = rune::col().w_full();
 

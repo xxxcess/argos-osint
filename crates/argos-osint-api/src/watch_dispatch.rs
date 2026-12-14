@@ -26,6 +26,7 @@ use crate::request_context::ResolvedRequest;
 use crate::AuthenticatedPrincipal;
 
 struct Worker {
+    session_after_id: u64,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -50,11 +51,12 @@ impl Controller {
             .is_some_and(|worker| !worker.task.is_finished())
     }
 
-    fn start(&mut self, repo: Repository, root: PathBuf, context: ResolvedRequest) {
+    async fn start(&mut self, repo: Repository, root: PathBuf, context: ResolvedRequest) {
         if self.active() {
             return;
         }
         let session = self.session.clone();
+        let session_after_id = session.lock().await.latest_observation_id();
         let owner = self.registration.workstation_id.clone();
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -93,7 +95,11 @@ impl Controller {
                 }
             }
         });
-        self.worker = Some(Worker { stop, task });
+        self.worker = Some(Worker {
+            session_after_id,
+            stop,
+            task,
+        });
     }
 }
 
@@ -160,7 +166,11 @@ impl LocalGateway {
         }
         let current = guard.as_mut().expect("loaded Watch controller");
         match &command {
-            Command::Start => current.start(self.state.repo.clone(), root.clone(), context.clone()),
+            Command::Start => {
+                current
+                    .start(self.state.repo.clone(), root.clone(), context.clone())
+                    .await;
+            }
             Command::Stop => current.stop().await,
             _ => {}
         }
@@ -179,10 +189,15 @@ impl LocalGateway {
         } else {
             "Monitoring off"
         };
-        let snapshot = session
+        let mut snapshot = session
             .snapshot(active, status, result)
             .await
             .map_err(|_| DispatchError::unavailable("Vigil history is unavailable"))?;
+        snapshot.session_after_id = current
+            .worker
+            .as_ref()
+            .filter(|_| active)
+            .map(|worker| worker.session_after_id);
         context.revalidate(&self.state.repo).await?;
         super::json_payload(snapshot)
     }

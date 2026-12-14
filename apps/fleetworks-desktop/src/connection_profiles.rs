@@ -213,7 +213,7 @@ impl State {
                 let expected = catalog.revision;
                 self.disconnect();
                 self.install_profile(&profile);
-                self.persist_profile_selection(id, expected);
+                self.persist_profile_selection(Some(id), expected, true);
             }
             ProfileAction::Refresh => self.refresh_profiles(),
             ProfileAction::Save => self.save_profile(),
@@ -382,18 +382,33 @@ impl State {
         }
         self.initialize_connection_profiles();
     }
-    fn persist_profile_selection(&mut self, id: String, expected: u64) {
+    pub(crate) fn remember_embedded_folder(&mut self) {
+        let Load::Ready(catalog) = &self.connection_profiles.catalog else {
+            return;
+        };
+        if self.fixture || self.connection_profiles.busy {
+            return;
+        }
+        let id = self.connection_profiles.selected_id.clone();
+        if catalog.selected_profile_id != id {
+            self.persist_profile_selection(id, catalog.revision, false);
+        }
+    }
+
+    fn persist_profile_selection(&mut self, id: Option<String>, expected: u64, install: bool) {
         if !self.fixture && (self.services.is_none() || self.workspaces.container.is_none()) {
             self.connection_profiles.message =
                 Some("Protected profile container is unavailable".into());
             return;
         }
         self.connection_profiles.busy = true;
-        self.connection_profiles.pending_install = true;
+        self.connection_profiles.pending_install = install;
         self.connection_profiles.revision = self.connection_profiles.revision.wrapping_add(1);
-        self.record(Intent::ConnectionProfile {
-            action: ProfileAction::Select(id.clone()),
-        });
+        if let Some(id) = id.as_ref() {
+            self.record(Intent::ConnectionProfile {
+                action: ProfileAction::Select(id.clone()),
+            });
+        }
         if self.fixture {
             return;
         }
@@ -530,13 +545,14 @@ impl GatewayEffects {
     fn profile_catalog(
         &self,
         container: Arc<NativeContainer>,
-        selection: Option<(u64, String)>,
+        selection: Option<(u64, Option<String>)>,
         revision: u64,
     ) -> Option<RequestTask> {
         let ui = self.ui.get()?.clone();
         let task = self.runtime.spawn(async move {
             let result = tokio::task::spawn_blocking(move || match selection {
-                Some((expected, id)) => container.select_connection_profile(expected, &id),
+                Some((expected, Some(id))) => container.select_connection_profile(expected, &id),
+                Some((expected, None)) => container.clear_connection_profile_selection(expected),
                 None => container.connection_profiles(),
             })
             .await

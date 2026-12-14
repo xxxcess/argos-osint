@@ -1231,15 +1231,20 @@ jobs:
         with:
           ref: ${{ needs.scope.outputs.head }}
           persist-credentials: false
-      - name: Select exact verified Mac release archives
+      - name: Select exact verified native release archives
         if: fromJson(needs.scope.outputs.release_plan).native
         id: native_release
         env:
           GH_TOKEN: ${{ github.token }}
+          NATIVE_LINUX: ${{ fromJson(needs.scope.outputs.release_plan).native_linux == true }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B .github/scripts/inbox_qa_artifact.py \
+          linux=()
+          if [[ "$NATIVE_LINUX" == true ]]; then
+            linux=(--family Fleetworks-Linux-Desktop-App-x86_64-release)
+          fi
+          python3 -B .github/scripts/inbox_qa_artifact.py "${linux[@]}" \
             --family Fleetworks-macOS-Desktop-App-x86_64-apple-darwin \
             --family Fleetworks-macOS-Desktop-App-aarch64-apple-darwin
       - name: Download the exact verified native archives by ID

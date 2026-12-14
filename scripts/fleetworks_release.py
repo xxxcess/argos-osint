@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from fleetworks_verify import ALL_IMAGES, ALL_SCOPES, BACKEND_IMAGES, COMPONENTS
-from fleetworks_verify import github_plan_outputs, select_plan
+from fleetworks_verify import component_plan, github_plan_outputs, select_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 BRANCHES = {"nightly": "nightly", "dev": "stable", "main": "stable"}
@@ -142,6 +142,19 @@ def published_ancestors(root, head, channel):
     return published
 
 
+def release_components(root, commit, workspace=None):
+    """Read the explicit release selection from the source commit itself."""
+    lines = git(root, "show", "-s", "--format=%B", commit).splitlines()[1:]
+    requests = [line for line in lines if line.startswith("Release-Components:")]
+    if not requests:
+        return None
+    if requests != ["Release-Components: native"]:
+        raise ValueError("Release-Components must select native once")
+    if workspace is not None and f"Release-As: {version_text(workspace)}" not in lines:
+        raise ValueError("A scoped release requires Release-As matching the source version")
+    return "native"
+
+
 def validate_scope(scope, event, base, head):
     if not isinstance(scope, dict) or type(scope.get("format")) is not int or scope["format"] != 1:
         raise ValueError("An explicit version1 scope plan is required")
@@ -163,6 +176,7 @@ def validate_scope(scope, event, base, head):
         raise ValueError("Scope plan contains an unknown component selection")
     return {
         "native": "desktop" in scopes,
+        "native_linux": "desktop" in scopes,
         "backend": bool(set(images) & BACKEND_IMAGES),
         "web": "web" in images,
         "bert": "bert" in scopes,
@@ -174,14 +188,14 @@ def release_coverage(root, head, published):
     """Find an earlier artifact source; canonical version tags prove no binaries.
 
     Exclude current-HEAD tags so retrying a partially published run retains its
-    original range rather than silently turning into an empty successful plan.
+    original range. An explicit component release cannot consume pending work
+    for components its inventory did not include.
     """
     candidates = [entry for entry in published if entry[3] is not None and entry[1] != head]
-    if not candidates:
-        return ""
-    return min(candidates, key=lambda entry: (
+    candidates.sort(key=lambda entry: (
         int(git(root, "rev-list", "--count", f"{entry[1]}..{head}")), entry[2],
-    ))[1]
+    ))
+    return next((entry[1] for entry in candidates if not release_components(root, entry[1])), "")
 
 
 def plan_release(root, *, event, ref, head, base, scope):
@@ -213,18 +227,24 @@ def plan_release(root, *, event, ref, head, base, scope):
             raise ValueError("Push base must be a fetched ancestor; force-push publication is refused")
 
     workspace = core_version((root / "version.txt").read_text(encoding="utf-8").strip())
+    requested_components = release_components(root, head, workspace)
     published = published_ancestors(root, head, BRANCHES[branch])
     release_base = release_coverage(root, head, published)
     pending_scopes, pending_images, _reason = select_plan("push", release_base, head, root=root)
     scopes = set(scope["scopes"]) | set(pending_scopes)
     images = set(scope["image_targets"]) | set(pending_images)
+    if requested_components:
+        scopes, images = component_plan(requested_components, scopes, images)
+        scope["components"] = requested_components
+        scope["full"] = False
     scope.update(scopes=sorted(scopes), image_targets=sorted(images),
                  image_arches=["amd64", "arm64"], release_base=release_base)
     selected = validate_scope(scope, event, base, head)
     result.update(selected, scope=scope, release_base=release_base)
     if not any(selected[key] for key in ("native", "backend", "web", "bert")):
         return result
-    if branch == "nightly" and selected["native"] and (root / "tools/assistant-bert/Cargo.toml").is_file():
+    if (branch == "nightly" and not requested_components and selected["native"]
+            and (root / "tools/assistant-bert/Cargo.toml").is_file()):
         result["inbox_qa"] = True
     count = int(git(root, "rev-list", "--count", head))
     exact = [entry for entry in published if entry[1] == head and entry[3] == branch]
@@ -264,6 +284,14 @@ def plan_release(root, *, event, ref, head, base, scope):
     impacts = {impact for impact, _untyped in details}
     impact = next((value for value in ("major", "minor", "patch") if value in impacts), "none")
     version = max(workspace, bump(baseline, impact))
+    # The release footer promotes a synchronized source baseline. Only honor a
+    # version that advances the published channel, so old footers cannot mask
+    # subsequent compatible fixes or features.
+    if workspace > max((entry[0] for entry in published), default=(0, 0, 0)):
+        footer = f"Release-As: {version_text(workspace)}"
+        if any(footer in message.splitlines()[1:] for message, _merge in messages):
+            version = workspace
+            impact = "explicit"
     identity = artifact_identity(branch, version, head, count)
     if len(identity["image_tag"]) > 128:
         raise ValueError("Calculated image tag exceeds the Docker tag limit")

@@ -26,17 +26,18 @@ use crate::material::MetalFinish;
 use crate::theme::StatusTone;
 use crate::ui_components::status_pill;
 use crate::ui_components::ActionButton;
+use crate::views::count_label;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 
-fn time(ms: u64) -> String {
+pub(super) fn time(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
         .and_then(DateTime::from_timestamp_millis)
         .map_or_else(
             || "Unknown time".into(),
-            |date| date.format("%b %d %H:%M:%S UTC").to_string(),
+            |date| date.format("%b %d, %Y %H:%M:%S UTC").to_string(),
         )
 }
 
@@ -73,6 +74,19 @@ fn display_detail(record: &Observation) -> String {
     }
 }
 
+fn request_job_id(record: &Observation) -> Option<&str> {
+    if record.kind != Kind::Request {
+        return None;
+    }
+    record.job_id.as_deref().or_else(|| {
+        // Older retained request records included the job reference in the detail.
+        record
+            .detail
+            .strip_prefix("HTTP attempt · ")?
+            .strip_suffix(" · outcome unknown")
+    })
+}
+
 fn observed_link(record: &Observation, other: &Observation) -> GraphEdgeKind {
     if record
         .sha256
@@ -94,6 +108,17 @@ fn observed_link(record: &Observation, other: &Observation) -> GraphEdgeKind {
 }
 
 impl View<'_> {
+    fn evidence_age(&self, record: &Observation) -> &'static str {
+        if !self.snapshot.enabled {
+            return "Retained history";
+        }
+        match self.snapshot.session_after_id {
+            Some(cutoff) if record.id <= cutoff => "Earlier session",
+            Some(_) => "Latest recorded session",
+            None => "Retained history",
+        }
+    }
+
     fn badge(&self, record: &Observation) -> El {
         let (status, tone) = if record.reviewed {
             ("Reviewed", StatusTone::Neutral)
@@ -130,6 +155,12 @@ impl View<'_> {
             )
             .child(heading(&record.subject, self.kit).wrap_anywhere())
             .child(quiet(summary, self.kit).wrap_anywhere())
+            .children(
+                record
+                    .warning
+                    .as_ref()
+                    .map(|_| quiet(self.evidence_age(record), self.kit)),
+            )
     }
 
     fn paginate(&self, mut body: El, length: usize, page_size: usize) -> (El, usize) {
@@ -191,7 +222,7 @@ impl View<'_> {
     pub(super) fn monitor(&self) -> El {
         let all = &self.snapshot.observations;
         let kit = self.kit;
-        let records: Vec<_> = all
+        let mut records: Vec<_> = all
             .iter()
             .rev()
             .filter(|r| match self.screen {
@@ -203,10 +234,13 @@ impl View<'_> {
                 _ => r.warning.is_some(),
             })
             .collect();
+        if self.screen == Screen::Warnings {
+            records.sort_by_key(|record| record.reviewed);
+        }
         let title = match self.screen {
             Screen::Files => "Scoped file history",
             Screen::Network => "Network observations",
-            _ => "Warnings",
+            _ => "Findings",
         };
         let mut left = stack();
         let mut right = stack();
@@ -247,10 +281,7 @@ impl View<'_> {
                 .child(quiet("No packet contents. Attribution varies by platform and permissions.",kit))
                 .child(self.link("watch-history","Hourly patterns",Screen::Studio,None));
         } else {
-            let open = all
-                .iter()
-                .filter(|r| r.warning.is_some() && !r.reviewed)
-                .count();
+            let open = self.state.unreviewed_watch_warnings().count();
             let files = all.iter().filter(|r| r.kind == Kind::File).count();
             let gaps = all.iter().filter(|r| r.kind == Kind::Gap).count();
             left = left.child(
@@ -266,37 +297,78 @@ impl View<'_> {
                         kit,
                     ))
                     .child(status_pill(
-                        format!("{files} file records"),
+                        count_label(files as u64, "file record"),
                         None,
                         StatusTone::Cyan,
                         kit,
                     ))
                     .child(status_pill(
-                        format!("{gaps} gaps"),
+                        count_label(gaps as u64, "gap"),
                         None,
                         StatusTone::Neutral,
                         kit,
                     )),
             );
-            right=right.child(heading("Collection scope",kit))
-                .child(line("Files in this workstation’s folder and available network metadata across this device.",kit))
-                .child(quiet(format!("{} retained records in this snapshot. A quiet interval can reflect missing coverage.",all.len()),kit));
+            right = right.child(self.coverage());
         }
-        right = right
-            .child(heading("On-device model", kit))
-            .child(quiet(&self.snapshot.model, kit).wrap_anywhere())
-            .child(quiet(
-                "Vigil selects local checks. A warning calls for review while activity continues.",
-                kit,
-            ))
-            .child(self.link(
-                "watch-view-replay",
-                "Review decisions",
-                Screen::Replay,
-                None,
-            ));
+        right = right.child(self.link(
+            "watch-view-replay",
+            "Review decisions",
+            Screen::Replay,
+            None,
+        ));
         left = left.child(self.records(title, &records, Screen::Investigation));
         self.columns(self.panel(left), self.panel(right))
+    }
+
+    fn coverage(&self) -> El {
+        let kit = self.kit;
+        let mut panel = stack()
+            .child(heading("Coverage", kit))
+            .child(quiet("Selected folder", kit))
+            .child(line(
+                self.state.local_backend.state_dir.as_ref().map_or_else(
+                    || "Registered Embedded workspace".to_owned(),
+                    |folder| folder.display().to_string(),
+                ),
+                kit,
+            ).wrap_anywhere())
+            .child(quiet("Incremental read-only file observations within this folder.", kit))
+            .child(line("Network interface counters", kit))
+            .child(quiet("Device totals can include other apps. Interfaces can overlap. Counters provide no attribution.", kit))
+            .child(line("TCP connections", kit))
+            .child(quiet(
+                if cfg!(target_os = "macos") {
+                    "Socket coverage unavailable on macOS."
+                } else {
+                    "Bounded snapshots of visible established connections for the current user. Attribution can be incomplete."
+                }, kit,
+            ))
+            .child(line("Registered tool sends", kit))
+            .child(quiet("Records track scoped send attempts. Delivery outcomes are unknown.", kit));
+        if let Some(gap) = self
+            .snapshot
+            .observations
+            .iter()
+            .rev()
+            .find(|r| r.kind == Kind::Gap)
+        {
+            panel = panel
+                .child(status_pill(
+                    "Recorded coverage gap",
+                    None,
+                    StatusTone::Warn,
+                    kit,
+                ))
+                .child(
+                    quiet(
+                        format!("{} · {} · {}", gap.subject, gap.detail, time(gap.at_ms)),
+                        kit,
+                    )
+                    .wrap_anywhere(),
+                );
+        }
+        panel.child(quiet("A quiet interval can reflect missing coverage.", kit))
     }
 
     fn evidence(&self, record: &Observation) -> El {
@@ -313,9 +385,21 @@ impl View<'_> {
             )))
             .child(heading(&record.subject, kit).wrap_anywhere())
             .children(record.warning.as_ref().map(|warning| {
-                line(warning, kit)
-                    .color(StatusTone::Warn.fg())
-                    .wrap_anywhere()
+                stack()
+                    .child(heading("Local warning rule", kit))
+                    .child(
+                        line(warning, kit)
+                            .color(StatusTone::Warn.fg())
+                            .wrap_anywhere(),
+                    )
+                    .child(quiet(
+                        format!(
+                            "Warning recorded at {} · {}",
+                            time(record.at_ms),
+                            self.evidence_age(record)
+                        ),
+                        kit,
+                    ))
             }))
             .child(line(display_detail(record), kit).wrap_anywhere());
         for (key, value) in [
@@ -330,7 +414,85 @@ impl View<'_> {
                     .child(line(value, kit).wrap_anywhere());
             }
         }
+        if let Some(job_id) = request_job_id(record) {
+            let id = record.id;
+            let job_id = job_id.to_owned();
+            body = body
+                .child(quiet("Registered job", kit))
+                .child(line(&job_id, kit).wrap_anywhere())
+                .child(
+                    self.button(
+                        ActionButton::new("Open job")
+                            .key("watch-open-job")
+                            .on_press_tx(move |state: &mut State, tx| {
+                                if state.watch_snapshot().is_some()
+                                    && state.watch.record(id).and_then(request_job_id)
+                                        == Some(job_id.as_str())
+                                {
+                                    state.watch.leave();
+                                    state.open_job(&job_id);
+                                    tx.focus("jobs-back-to-list", tx.focus_visible());
+                                }
+                            }),
+                    ),
+                );
+        }
         body
+    }
+
+    fn request_history(&self, record: &Observation) -> Option<El> {
+        const MAX_SHOWN: usize = 12;
+        if record.kind != Kind::Request {
+            return None;
+        }
+        let host = record.host.as_deref()?;
+        let attempts: Vec<_> = self
+            .snapshot
+            .observations
+            .iter()
+            .rev()
+            .filter(|attempt| {
+                attempt.kind == Kind::Request
+                    && attempt.id <= record.id
+                    && attempt.host.as_deref() == Some(host)
+                    && record
+                        .at_ms
+                        .checked_sub(attempt.at_ms)
+                        .is_some_and(|age| age <= 60_000)
+            })
+            .collect();
+        let kit = self.kit;
+        let marks = attempts
+            .iter()
+            .take(MAX_SHOWN)
+            .filter_map(|attempt| {
+                let ms_before = i64::try_from(record.at_ms.checked_sub(attempt.at_ms)?).ok()?;
+                let mut mark =
+                    ChartMark::new(format!("{:.1}s", -ms_before as f64 / 1_000.0), 1.into());
+                mark.position = Some(-ms_before);
+                Some(mark)
+            })
+            .collect();
+        let chart = ChartData::new(
+            ChartKind::Points,
+            "Recorded sends by time before this observation",
+            marks,
+        );
+        let shown = attempts.len().min(MAX_SHOWN);
+        Some(stack()
+            .key("watch-send-attempts")
+            .child(heading("Recorded send attempts", kit))
+            .child(quiet(format!("{shown} of {} retained attempts to {host} in the preceding minute. Outcomes are unknown.", attempts.len()), kit).wrap_anywhere())
+            .children(visuals::chart(&chart, 1, self.plot_width(), None, false, kit))
+            .children(attempts.into_iter().take(MAX_SHOWN).map(|attempt| {
+                row().child(quiet(format!("#{} · {}", attempt.id, time(attempt.at_ms)), kit))
+                    .children((attempt.id != record.id).then(|| self.link(
+                        format!("watch-attempt-{}", attempt.id),
+                        "Inspect attempt",
+                        Screen::Investigation,
+                        Some(attempt.id),
+                    )))
+            })))
     }
 
     fn related<'b>(&'b self, record: &Observation) -> Vec<&'b Observation> {
@@ -340,8 +502,25 @@ impl View<'_> {
             .flat_map(|decision| decision.related.iter())
             .filter(|&&id| id < record.id)
             .filter_map(|&id| self.state.watch.record(id))
-            .take(5)
             .collect()
+    }
+
+    fn missing_related(&self, record: &Observation, present: usize) -> Option<El> {
+        let expected = record
+            .decision
+            .as_ref()
+            .map_or(0, |decision| decision.related.len());
+        let missing = expected.saturating_sub(present);
+        (missing > 0).then(|| {
+            quiet(
+                format!(
+                    "{} outside the retained snapshot.",
+                    count_label(missing as u64, "linked record")
+                ),
+                self.kit,
+            )
+            .key("watch-missing-evidence")
+        })
     }
 
     fn graph(&self, record: &Observation, related: &[&Observation]) -> El {
@@ -411,7 +590,7 @@ impl View<'_> {
             .collect::<Vec<_>>()
             .join("  /  ");
         stack()
-            .child(heading("Selected check", kit))
+            .child(heading("Policy-selected local check", kit))
             .child(status_pill(
                 d.selected.label(),
                 None,
@@ -468,10 +647,7 @@ impl View<'_> {
             .selected
             .and_then(|id| self.state.watch.record(id))
         else {
-            return quiet(
-                "This record is no longer in the snapshot. Return to the list to choose another.",
-                self.kit,
-            );
+            return self.record_unavailable();
         };
         let related = self.related(record);
         let mut left = if self.screen == Screen::Graph {
@@ -480,19 +656,29 @@ impl View<'_> {
             self.evidence(record)
         };
         if record.warning.is_some() {
-            left = left.child(self.command(
-                "watch-review",
-                if record.reviewed {
-                    "Reopen warning"
-                } else {
-                    "Mark reviewed"
-                },
-                Command::Review {
-                    id: record.id,
-                    reviewed: !record.reviewed,
-                },
-            ));
+            left = left.child(
+                row()
+                    .child(self.link(
+                        "watch-open-studio",
+                        "Open in Vigil Studio",
+                        Screen::Studio,
+                        Some(record.id),
+                    ))
+                    .child(self.command(
+                        "watch-review",
+                        if record.reviewed {
+                            "Reopen warning"
+                        } else {
+                            "Mark reviewed"
+                        },
+                        Command::Review {
+                            id: record.id,
+                            reviewed: !record.reviewed,
+                        },
+                    )),
+            );
         }
+        left = left.children(self.request_history(record));
         if !related.is_empty() {
             left = left.child(heading("Earlier evidence", self.kit)).children(
                 related
@@ -500,11 +686,19 @@ impl View<'_> {
                     .map(|r| self.record_row(r, Screen::Investigation)),
             );
         }
+        left = left.children(self.missing_related(record, related.len()));
         let mut right = stack().child(self.decision(record));
         if record.eligible().len() > 1 {
             right = right.child(self.checks(record));
         }
         self.columns(self.panel(left), self.panel(right))
+    }
+
+    fn record_unavailable(&self) -> El {
+        self.panel(stack()
+            .child(heading("Evidence unavailable", self.kit))
+            .child(quiet("The selected observation is outside the retained snapshot. Return to the list to choose another record.", self.kit))
+            .child(self.link("watch-browse-findings", "Browse findings", Screen::Warnings, None)))
     }
 
     pub(super) fn decisions(&self) -> El {
@@ -548,8 +742,8 @@ impl View<'_> {
             left = left.child(self.evidence(record));
             if replay {
                 left = left.child(self.decision(record));
-                let ids = self
-                    .related(record)
+                let related = self.related(record);
+                let ids = related
                     .iter()
                     .map(|r| format!("#{}", r.id))
                     .collect::<Vec<_>>();
@@ -559,6 +753,7 @@ impl View<'_> {
                         kit,
                     ));
                 }
+                left = left.children(self.missing_related(record, related.len()));
             } else if record.eligible().len() > 1 {
                 left = left.child(self.checks(record));
             } else {
@@ -570,6 +765,8 @@ impl View<'_> {
                 Screen::Investigation,
                 Some(record.id),
             ));
+        } else if self.state.watch.selected.is_some() {
+            left = left.child(self.record_unavailable());
         } else {
             left = left.child(quiet("Choose an available observation to continue.", kit));
         }
@@ -589,6 +786,8 @@ impl View<'_> {
 
     pub(super) fn studio(&self) -> El {
         let kit = self.kit;
+        let finding = self.state.watch.selected;
+        let selected = finding.and_then(|id| self.state.watch.record(id));
         let hours = &self.snapshot.hours;
         let focus = self
             .state
@@ -638,9 +837,14 @@ impl View<'_> {
                 .iter()
                 .rev()
                 .map(|hour| {
-                    let label = time(hour.start_ms);
-                    let mut mark =
-                        ChartMark::new(label.get(..12).unwrap_or(&label), hour.sent.into());
+                    let label = i64::try_from(hour.start_ms)
+                        .ok()
+                        .and_then(DateTime::from_timestamp_millis)
+                        .map_or_else(
+                            || "Unknown time".into(),
+                            |date| date.format("%b %d %H:%M").to_string(),
+                        );
+                    let mut mark = ChartMark::new(label, hour.sent.into());
                     mark.comparison = Some(hour.received.into());
                     mark
                 })
@@ -726,7 +930,28 @@ impl View<'_> {
                     .map(|(label, count)| line(format!("{label}  ·  {count}"), kit)),
             )
             .child(self.link("watch-studio-files", "Inspect files", Screen::Files, None));
-        self.columns(self.panel(left), self.panel(right))
+        let patterns = self.columns(self.panel(left), self.panel(right));
+        match selected {
+            Some(record) => {
+                let related = self.related(record);
+                let history = stack()
+                    .child(heading("Observation history", kit))
+                    .child(self.evidence(record))
+                    .children(self.request_history(record))
+                    .children(self.missing_related(record, related.len()));
+                let decisions = stack().child(self.decision(record)).child(self.link(
+                    "watch-history-decision",
+                    "Open decision replay",
+                    Screen::Replay,
+                    Some(record.id),
+                ));
+                stack()
+                    .child(self.columns(self.panel(history), self.panel(decisions)))
+                    .child(patterns)
+            }
+            None if finding.is_some() => stack().child(self.record_unavailable()).child(patterns),
+            None => patterns,
+        }
     }
 
     pub(super) fn settings(&self) -> El {

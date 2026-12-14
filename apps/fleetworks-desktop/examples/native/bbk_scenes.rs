@@ -31,6 +31,9 @@ pub fn simulation_midnight(state: &mut State) {
 pub fn simulation_timeline(state: &mut State) {
     seed(state, "v4-public-timeline");
 }
+pub fn studio_replay(state: &mut State) {
+    seed(state, "studio-replay");
+}
 pub fn studio_why(state: &mut State) {
     seed(state, "studio-why");
 }

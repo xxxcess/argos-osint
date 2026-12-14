@@ -95,6 +95,7 @@ pub(crate) fn attempt(tool: &str, url: &Url) {
             detail: format!("HTTP attempt · {} · outcome unknown", invocation.job_id),
             host: Some(host.trim_end_matches('.').to_ascii_lowercase()),
             app: Some("Fleetworks".into()),
+            job_id: Some(invocation.job_id.clone()),
             count: 1,
             ..Observation::default()
         });

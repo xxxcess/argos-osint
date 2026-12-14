@@ -325,6 +325,8 @@ impl LocalGateway {
             extra_features
                 .push(fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE.to_owned());
             extra_features
+                .push(fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned());
+            extra_features
                 .push(fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE.to_owned());
             extra_features
                 .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE.to_owned());

@@ -19,6 +19,8 @@ use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
 use serde_json::Number;
 
 use super::cell;
@@ -63,7 +65,11 @@ impl Measures {
     }
 
     fn mean(&self) -> f64 {
-        (self.sum + self.correction) / self.count as f64
+        self.total() / self.count as f64
+    }
+
+    fn total(&self) -> f64 {
+        self.sum + self.correction
     }
 }
 
@@ -376,6 +382,11 @@ impl ChangeSummary {
             let mean = |summary: Option<&Measures>| {
                 summary.map_or_else(|| "—".to_owned(), |summary| number(summary.mean()))
             };
+            let total = |summary: Option<&Measures>| {
+                summary
+                    .and_then(|summary| Number::from_f64(summary.total()))
+                    .map_or_else(|| "—".to_owned(), |total| total.to_string())
+            };
             rows.push(vec![
                 preview(change.label),
                 mean(change.before),
@@ -385,6 +396,8 @@ impl ChangeSummary {
                 number(change.within),
                 number(change.mix),
                 number(change.total()),
+                total(change.before),
+                total(change.after),
             ]);
             if let Some((earlier, later)) = change.before.zip(change.after) {
                 let Some(mut mark) = ChartMark::numeric(preview(change.label), later.mean()) else {
@@ -405,19 +418,11 @@ impl ChangeSummary {
         );
         chart.comparison_labels = Some([first_date.to_string(), last_date.to_string()]);
         finding.chart = Some(chart);
-        finding.data = table(
-            &[
-                "Group",
-                "Earlier mean",
-                "Later mean",
-                "Earlier usable",
-                "Later usable",
-                "Within-group",
-                "Mix",
-                "Contribution",
-            ],
-            rows,
-        );
+        let columns: Vec<_> = CHANGE_COMPARISON_COLUMNS
+            .into_iter()
+            .chain(CHANGE_COMPARISON_TOTALS)
+            .collect();
+        finding.data = table(&columns, rows);
         Ok(finding)
     }
 }
@@ -1034,12 +1039,34 @@ mod tests {
                 "3",
                 "10.000",
                 "6.667",
-                "16.667"
+                "16.667",
+                "50.0",
+                "100.0",
             ]
         );
         let persisted = serde_json::to_string(&analysis.findings).expect("serialize findings");
         let mut reloaded: Vec<Finding> =
             serde_json::from_str(&persisted).expect("read saved findings");
+        assert_eq!(
+            run(Stage::Verify, &reloaded).receipt.status,
+            StageStatus::Complete
+        );
+        let mut tampered = reloaded.clone();
+        let Some(FindingData::Table { rows, .. }) = &mut tampered[0].data else {
+            panic!("the stored comparison should have a structured table");
+        };
+        rows[0][CHANGE_COMPARISON_COLUMNS.len()] = "49.0".to_owned();
+        assert_eq!(
+            run(Stage::Verify, &tampered).receipt.status,
+            StageStatus::Failed
+        );
+        let Some(FindingData::Table { columns, rows }) = &mut reloaded[0].data else {
+            panic!("the stored comparison should have a structured table");
+        };
+        columns.truncate(CHANGE_COMPARISON_COLUMNS.len());
+        for row in rows {
+            row.truncate(CHANGE_COMPARISON_COLUMNS.len());
+        }
         assert_eq!(
             run(Stage::Verify, &reloaded).receipt.status,
             StageStatus::Complete

@@ -668,6 +668,7 @@ async fn watch_session_replays_prior_evidence_and_defaults_to_offline() {
         kind: Kind::Request,
         subject: "research".into(),
         host: file.host.clone(),
+        job_id: Some("research-job".into()),
         ..Default::default()
     };
     let changed = Observation {
@@ -704,9 +705,14 @@ async fn watch_session_replays_prior_evidence_and_defaults_to_offline() {
         .await
         .is_err());
     let mut restored = Session::load(&repo, "one").await.unwrap();
+    assert_eq!(restored.latest_observation_id(), 3);
     let snapshot = restored.snapshot(false, "off", None).await.unwrap();
     assert_eq!(snapshot.access, Access::Offline);
     assert_eq!(snapshot.observations.len(), 3);
+    assert_eq!(
+        snapshot.observations[1].job_id.as_deref(),
+        Some("research-job")
+    );
     for row in snapshot.observations {
         let decision = row.decision.as_ref().unwrap();
         assert!(row.eligible().contains(&decision.selected));

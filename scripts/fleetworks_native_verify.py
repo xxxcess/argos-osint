@@ -38,7 +38,7 @@ def add_parser(commands):
     parser.add_argument("--scale", action="append", default=[], help="repeat integer scales 1–3, default 2; sizes/scales form a product")
     parser.add_argument("--script", action="append", default=[], metavar="SCENE=FILE.json", help="additional scripted cases for a selected scene; repository-relative file")
     parser.add_argument("--script-expect-key", action="append", default=[], metavar="SCENE=KEY", help="require an accessibility/element key in that scene's scripted final tree")
-    parser.add_argument("--at", type=float, default=0.0, help="snapshot virtual seconds for baseline cases, 0–30")
+    parser.add_argument("--at", type=float, help="snapshot virtual seconds for baseline cases, 0–30; default uses the scene's initial or settled layout")
     parser.add_argument("--script-at", type=float, default=1.0, help="snapshot virtual seconds for scripted cases, 0–30")
     parser.add_argument("--list-scenes", action="store_true", help="build once and record the actual fixture inventory only")
     parser.add_argument("--local-review-fixture", action="store_true", help="render only pairing-waiting with a synthetic local approval socket marker")
@@ -125,7 +125,7 @@ def selections(args, root):
     elif not scenes:
         raise ValueError("Select at least one --scene; zero captures cannot pass")
     for value in (args.at, args.script_at):
-        if not math.isfinite(value) or not 0 <= value <= 30:
+        if value is not None and (not math.isfinite(value) or not 0 <= value <= 30):
             raise ValueError("Snapshot virtual time must be finite and between 0 and 30 seconds")
     scripts = {}
     for scene, raw in mapping(args.script, label="--script").items():
@@ -149,7 +149,10 @@ def selections(args, root):
     if any(scene not in scripts or len(key) > 256 or any(character.isspace() for character in key) for scene, key in expected.items()):
         raise ValueError("Script key expectations need a selected scripted scene and bounded key")
     profiles = parse_profiles(args.size, args.scale)
-    cases = [{"scene": scene, "size": size, "scale": scale, "at": args.at, "script": None}
+    # Studio's source chat mounts in the dock after the initial workspace layout.
+    settled = {"analysis-studio-assistant": 0.45}
+    cases = [{"scene": scene, "size": size, "scale": scale,
+              "at": args.at if args.at is not None else settled.get(scene, 0.0), "script": None}
              for scene in scenes for size, scale in profiles]
     cases += [{"scene": scene, "size": size, "scale": scale, "at": args.script_at,
                "script": path, "script_sha256": digest, "expected_key": expected.get(scene)}

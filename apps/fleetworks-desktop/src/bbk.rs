@@ -218,6 +218,7 @@ pub(crate) struct Timeline {
     pub(crate) jumping: bool,
     /// A recorded turn to restore when a new perspective finishes loading.
     restore_turn: Option<u32>,
+    pub(crate) unavailable_turn: Option<u32>,
 }
 
 impl Timeline {
@@ -237,6 +238,7 @@ impl Timeline {
             } else if self.next_after_turn.is_none() {
                 self.selected = self.turns.len().saturating_sub(1);
                 self.restore_turn = None;
+                self.unavailable_turn = Some(turn);
             }
         } else if first_page {
             self.selected = self.turns.len().saturating_sub(1);
@@ -256,6 +258,7 @@ impl Timeline {
             self.event = None;
             self.playing = false;
             self.jumping = false;
+            self.unavailable_turn = None;
         }
     }
 
@@ -271,6 +274,7 @@ impl Timeline {
             (self.selected + delta as usize).min(last)
         };
         self.event = None;
+        self.unavailable_turn = None;
     }
 
     pub(crate) fn step_event(&mut self, delta: i32) {
@@ -380,6 +384,7 @@ pub(crate) struct BbkState {
     pub(crate) sessions: Load<Vec<SessionSummary>>,
     pub(crate) sessions_cursor: Option<String>,
     sessions_request: Option<RequestTask>,
+    sessions_request_generation: u64,
     pub(crate) data_open: bool,
     pub(crate) timeline: Option<Timeline>,
     pub(crate) timeline_error: Option<String>,
@@ -797,6 +802,14 @@ impl State {
         self.bbk.clear_progress();
         self.bbk.pending_viewer = None;
         self.bbk.pending_pause = None;
+        self.show_bbk_apps(self.bbk.launched_from_resume, tx);
+    }
+
+    pub(crate) fn bbk_replay_back_to_apps(&mut self, tx: &mut rune::Tx) {
+        self.show_bbk_apps(true, tx);
+    }
+
+    fn show_bbk_apps(&mut self, prefer_resume: bool, tx: &mut rune::Tx) {
         self.navigate_destination(crate::app::Page::Workstation, tx);
         // The catalog can change while a game is open.
         let apps = listed_apps(&self.bbk.apps);
@@ -805,18 +818,14 @@ impl State {
             .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
             .filter(|_| self.apps_supported())
         {
-            Some(app) if self.bbk.launched_from_resume && app.resume_session.is_some() => {
-                "workstation-app-resume"
-            }
+            Some(app) if prefer_resume && app.resume_session.is_some() => "workstation-app-resume",
             Some(_) => "workstation-app-open",
             None => "nav-workstation",
         };
-        // Rune applies explicit offsets after reveals. Restoring the old offset here
-        // can hide the launcher when the catalog or Health layout has changed.
-        if target == "nav-workstation" {
-            self.restore_workstation_scroll(tx);
-        } else {
-            tx.scroll_into_view(target);
+        if target != "nav-workstation" {
+            // Home restores its saved offsets. Back to Apps places the Apps heading
+            // using the new layout, after that restoration.
+            tx.scroll_key_to("workstation-apps", 8.0);
         }
         tx.focus(target, tx.focus_visible());
     }
@@ -1457,11 +1466,9 @@ impl State {
     // ---- Data → BBK ----------------------------------------------------------------------
 
     pub(crate) fn open_bbk_data(&mut self) {
-        self.bbk.lab = lab::Lab::default();
+        self.close_bbk_data();
         self.bbk.data_open = true;
-        self.bbk.timeline = None;
         self.bbk.sessions = Load::Loading;
-        self.bbk.sessions_cursor = None;
         self.refresh_apps();
         self.bbk_load_sessions();
     }
@@ -1469,9 +1476,14 @@ impl State {
     pub(crate) fn close_bbk_data(&mut self) {
         self.bbk.lab = lab::Lab::default();
         self.bbk.data_open = false;
+        self.bbk.sessions = Load::Idle;
+        self.bbk.sessions_cursor = None;
         self.bbk.timeline = None;
+        self.bbk.timeline_error = None;
         self.bbk.sessions_request = None;
+        self.bbk.sessions_request_generation = self.bbk.sessions_request_generation.wrapping_add(1);
         self.bbk.history_request = None;
+        self.bbk.history_request_generation = self.bbk.history_request_generation.wrapping_add(1);
     }
 
     pub(crate) fn bbk_load_sessions(&mut self) {
@@ -1483,30 +1495,42 @@ impl State {
             limit: Some(20),
         };
         let append = query.cursor.is_some();
+        self.bbk.sessions_request_generation = self.bbk.sessions_request_generation.wrapping_add(1);
+        let generation = self.bbk.sessions_request_generation;
         self.bbk.sessions_request = self.bbk_launch(
             move |client| async move { client.bbk_sessions(&query).await },
-            move |state, result: Result<SessionsPage, String>| {
-                state.bbk.sessions_request = None;
-                match result {
-                    Ok(page) => {
-                        let mut rows = match std::mem::take(&mut state.bbk.sessions) {
-                            Load::Ready(rows) if append => rows,
-                            _ => Vec::new(),
-                        };
-                        for row in page.sessions {
-                            if !rows.iter().any(|known| known.session == row.session) {
-                                rows.push(row);
-                            }
-                        }
-                        state.bbk.sessions = Load::Ready(rows);
-                        state.bbk.sessions_cursor = page.next_cursor;
-                    }
-                    Err(error) => state.bbk.sessions = Load::Failed(error),
-                }
-            },
+            move |state, result| state.bbk_complete_sessions(generation, append, result),
         );
         if self.bbk.sessions_request.is_none() && !self.fixture {
             self.bbk.sessions = Load::Failed("Apps need the Embedded backend".to_owned());
+        }
+    }
+
+    fn bbk_complete_sessions(
+        &mut self,
+        generation: u64,
+        append: bool,
+        result: Result<SessionsPage, String>,
+    ) {
+        if self.bbk.sessions_request_generation != generation || !self.apps_supported() {
+            return;
+        }
+        self.bbk.sessions_request = None;
+        match result {
+            Ok(page) => {
+                let mut rows = match std::mem::take(&mut self.bbk.sessions) {
+                    Load::Ready(rows) if append => rows,
+                    _ => Vec::new(),
+                };
+                for row in page.sessions {
+                    if !rows.iter().any(|known| known.session == row.session) {
+                        rows.push(row);
+                    }
+                }
+                self.bbk.sessions = Load::Ready(rows);
+                self.bbk.sessions_cursor = page.next_cursor;
+            }
+            Err(error) => self.bbk.sessions = Load::Failed(error),
         }
     }
 
@@ -1552,6 +1576,7 @@ impl State {
             timeline.details_only = false;
             timeline.jumping = false;
             timeline.saved_turns.clear();
+            timeline.unavailable_turn = None;
         }
         self.bbk_load_history(None);
     }
@@ -1573,51 +1598,59 @@ impl State {
             after_turn,
             limit: None,
         };
-        self.bbk.history_request_generation += 1;
+        self.bbk.history_request_generation = self.bbk.history_request_generation.wrapping_add(1);
         let generation = self.bbk.history_request_generation;
         self.bbk.history_request = self.bbk_launch(
             move |client| async move { client.bbk_history(&query).await },
-            move |state, result: Result<HistoryPage, String>| {
-                if state.bbk.history_request_generation != generation {
-                    return;
-                }
-                state.bbk.history_request = None;
-                let Some(timeline) = state.bbk.timeline.as_mut() else {
-                    return;
-                };
-                match result {
-                    Ok(page)
-                        if page.session == timeline.session
-                            && page.perspective == viewer.team()
-                            && page.public_view == viewer.public()
-                            && page.turns.iter().all(|turn| {
-                                turn.end.public_view == viewer.public()
-                                    && turn.end.perspective == viewer.team()
-                                    && turn.end.session == timeline.session
-                            }) =>
-                    {
-                        let first_page = after_turn.is_none();
-                        if first_page {
-                            timeline.turns.clear();
-                        }
-                        timeline.turns.extend(page.turns);
-                        timeline.known_finished = timeline.is_finished();
-                        timeline.next_after_turn = page.next_after_turn;
-                        timeline.live_revision = page.live_revision;
-                        timeline.select_loaded_turn(first_page);
-                        state.bbk.timeline_error = None;
-                        if let Some(next) = page.next_after_turn {
-                            state.bbk_load_history(Some(next));
-                        }
-                    }
-                    Ok(_) => {
-                        state.bbk.timeline_error =
-                            Some("The companion returned a different board view.".to_owned());
-                    }
-                    Err(error) => state.bbk.timeline_error = Some(error),
-                }
-            },
+            move |state, result| state.bbk_complete_history(generation, viewer, after_turn, result),
         );
+    }
+
+    fn bbk_complete_history(
+        &mut self,
+        generation: u64,
+        viewer: Viewer,
+        after_turn: Option<u32>,
+        result: Result<HistoryPage, String>,
+    ) {
+        if self.bbk.history_request_generation != generation || !self.apps_supported() {
+            return;
+        }
+        self.bbk.history_request = None;
+        let Some(timeline) = self.bbk.timeline.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(page)
+                if page.session == timeline.session
+                    && page.perspective == viewer.team()
+                    && page.public_view == viewer.public()
+                    && page.turns.iter().all(|turn| {
+                        turn.end.public_view == viewer.public()
+                            && turn.end.perspective == viewer.team()
+                            && turn.end.session == timeline.session
+                    }) =>
+            {
+                let first_page = after_turn.is_none();
+                if first_page {
+                    timeline.turns.clear();
+                }
+                timeline.turns.extend(page.turns);
+                timeline.known_finished = timeline.is_finished();
+                timeline.next_after_turn = page.next_after_turn;
+                timeline.live_revision = page.live_revision;
+                timeline.select_loaded_turn(first_page);
+                self.bbk.timeline_error = None;
+                if let Some(next) = page.next_after_turn {
+                    self.bbk_load_history(Some(next));
+                }
+            }
+            Ok(_) => {
+                self.bbk.timeline_error =
+                    Some("The companion returned a different board view.".to_owned());
+            }
+            Err(error) => self.bbk.timeline_error = Some(error),
+        }
     }
 
     /// "Resume current game" opens the authoritative live head, never the scrubbed past.
@@ -2698,6 +2731,61 @@ impl State {
                     }
                 }
             }
+            "studio-replay" => {
+                use fleetworks_contracts::bbk::DecisionSource;
+                self.page = crate::app::Page::Brain;
+                self.bbk.data_open = true;
+                self.bbk.timeline_viewer = Some(Viewer::Public);
+                let turns: Vec<_> = [
+                    (0, [4, 9], None),
+                    (1, [4, 8], Some("P1-K1")),
+                    (2, [4, 8], Some("P2-F1")),
+                    (4, [4, 8], Some("P2-K1")),
+                    (5, [4, 8], Some("P2-B1")),
+                    (6, [3, 7], Some("P1-K1")),
+                ]
+                .into_iter()
+                .map(|(turn, cell, unit)| {
+                    let mut end = fixture_v4_board(false, false, GameMode::Classic, Viewer::Public);
+                    end.name = "Classic replay".to_owned();
+                    end.turn = turn + 1;
+                    end.revision = u64::from(turn) * 3 + 1;
+                    if let Some(environment) = &mut end.environment {
+                        environment.completed_turns = turn;
+                        environment.hour = ((12 + turn * 2) % 24) as u8;
+                    }
+                    if let Some(knight) = end.units.iter_mut().find(|knight| knight.id == "P1-K1") {
+                        knight.cell = Cell::from(cell);
+                    }
+                    TurnRecord {
+                        turn,
+                        unit: unit.map(str::to_owned),
+                        controller: Controller::Manual,
+                        source: DecisionSource::Manual,
+                        end,
+                        events: Vec::new(),
+                        autopilot: Vec::new(),
+                    }
+                })
+                .collect();
+                self.bbk.sessions = Load::Ready(vec![SessionSummary {
+                    session: turns[0].end.session.clone(),
+                    name: turns[0].end.name.clone(),
+                    created_at: turns[0].end.created_at.clone(),
+                    status: SessionStatus::Active,
+                    turns: 6,
+                    outcome: None,
+                    autopilot_units: 0,
+                }]);
+                self.bbk.timeline = Some(Timeline {
+                    session: turns[0].end.session.clone(),
+                    name: turns[0].end.name.clone(),
+                    selected: turns.len() - 1,
+                    turns,
+                    speed: 1.0,
+                    ..Timeline::default()
+                });
+            }
             "v4-timeline" | "v4-public-timeline" => {
                 use fleetworks_contracts::bbk::DecisionSource;
                 self.page = crate::app::Page::Brain;
@@ -3149,7 +3237,7 @@ mod tests {
     }
 
     #[test]
-    fn workstation_apps_follow_health_and_only_ready_apps_can_launch() {
+    fn workstation_apps_follow_work_and_only_ready_apps_can_launch() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let workstation = runtime("workstation", size);
             let elements = workstation.elements();
@@ -3163,9 +3251,14 @@ mod tests {
             let health = rect("workstation-health-card");
             let apps = rect("workstation-apps");
             assert!(health[1] + health[3] <= apps[1], "{size:?}");
-            for key in ["workstation-active-work", "workstation-activity"] {
-                assert!(apps[1] + apps[3] <= rect(key)[1], "{key} at {size:?}");
+            for key in ["workstation-active-work", "workstation-attention"] {
+                let work = rect(key);
+                assert!(work[1] + work[3] <= apps[1], "{key} at {size:?}");
             }
+            assert!(
+                apps[1] + apps[3] <= rect("workstation-activity")[1],
+                "{size:?}"
+            );
             assert!(workstation.find("nav-apps").is_none());
             assert!(workstation.find("nav-bbk").is_none());
             assert!(workstation.find("workstation-app-open").is_some());
@@ -3241,6 +3334,7 @@ mod tests {
         const OPEN: &str = "workstation-app-open";
         const RESUME: &str = "workstation-app-resume";
         const JOBS: &str = "workstation-active-work-view-jobs";
+        const INBOX: &str = "workstation-attention-inbox";
         const OBSERVED: &str = "2026-01-01T00:00:00Z";
         for size in [(1200.0, 800.0), (640.0, 480.0)] {
             let mut app = runtime("workstation", size);
@@ -3272,6 +3366,11 @@ mod tests {
             });
             app.frame(0.1);
             assert_launcher_focus(&app, NEXT);
+            launcher_key(&mut app, Key::Tab, false, JOBS);
+            let has_inbox = app.state.inbox_available();
+            if has_inbox {
+                launcher_key(&mut app, Key::Tab, false, INBOX);
+            }
             launcher_key(&mut app, Key::Tab, false, OPEN);
             launcher_key(&mut app, Key::Enter, true, OPEN);
             app.repeat_key(rune::KeyEvent {
@@ -3298,7 +3397,11 @@ mod tests {
             app.frame(0.1);
             assert_launcher_focus(&app, "bbk-back");
             launcher_key(&mut app, Key::Enter, false, RESUME);
-            launcher_key(&mut app, Key::Tab, false, JOBS);
+            launcher_key(&mut app, Key::Tab, true, OPEN);
+            if has_inbox {
+                launcher_key(&mut app, Key::Tab, true, INBOX);
+            }
+            launcher_key(&mut app, Key::Tab, true, JOBS);
             let elements = app.elements();
             let rect = |key: &str| {
                 elements
@@ -3314,8 +3417,6 @@ mod tests {
                 focus_clearance >= 3.5,
                 "View jobs focus ring is clipped at {size:?}: {focus_clearance}"
             );
-            launcher_key(&mut app, Key::Tab, true, RESUME);
-            launcher_key(&mut app, Key::Tab, true, OPEN);
             launcher_key(&mut app, Key::Tab, true, NEXT);
         }
     }
@@ -3348,13 +3449,19 @@ mod tests {
                 tx.focus("workstation-active-work-view-jobs", true);
             });
             app.frame(0.1);
-            launcher_key(&mut app, Key::Tab, true, "apps-retry");
+            if app.state.inbox_available() {
+                launcher_key(&mut app, Key::Tab, false, "workstation-attention-inbox");
+            }
+            launcher_key(&mut app, Key::Tab, false, "apps-retry");
             launcher_key(&mut app, Key::Enter, false, "apps-retry");
             assert!(app.state.bbk.apps_refresh_at > app.state.clock);
+            if app.state.inbox_available() {
+                launcher_key(&mut app, Key::Tab, true, "workstation-attention-inbox");
+            }
             launcher_key(
                 &mut app,
                 Key::Tab,
-                false,
+                true,
                 "workstation-active-work-view-jobs",
             );
         }
@@ -3678,6 +3785,183 @@ mod tests {
             assert!(replay.find("P1-B1-avatar").is_some());
             assert!(replay.find("P2-B1-avatar").is_some());
         }
+    }
+
+    #[test]
+    fn studio_replay_keeps_the_board_clock_and_public_positions_together() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut replay = runtime("studio-replay", size);
+            if size.0 < 760.0 {
+                replay.set_system_reduced_motion(true);
+                replay.frame(0.2);
+                let elements = replay.elements();
+                for key in [
+                    "bbk-timeline-name",
+                    "bbk-replay-back-to-apps",
+                    "bbk-timeline-controls",
+                    "bbk-clock",
+                    "bbk-replay-board",
+                    "bbk-position-6-value",
+                ] {
+                    let element = elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("missing {key}"));
+                    assert!(
+                        element.rect[3] > 0.0 && element.visible[3] >= element.rect[3] - 1.0,
+                        "{key} is clipped in the first viewport: {:?} of {:?}",
+                        element.visible,
+                        element.rect
+                    );
+                }
+            }
+            let board = replay.find("bbk-replay-board-cell-13-0").unwrap();
+            let overview = replay.find("bbk-replay-positions").unwrap();
+            assert!(
+                overview.0 > board.0,
+                "positions sit beside the board at {size:?}"
+            );
+            assert_eq!(
+                text_of(&replay, "bbk-position-6-value").as_deref(),
+                Some("Turn 6 · D8")
+            );
+            assert_eq!(
+                text_of(&replay, "bbk-position-6-clock").as_deref(),
+                Some("00:00 · Midnight")
+            );
+            assert_eq!(
+                text_of(&replay, "bbk-position-gap-3-3").as_deref(),
+                Some("Turn 3 · Snapshot unavailable")
+            );
+            assert!(replay.find("bbk-position-2-value").is_some());
+            assert!(replay.find("bbk-replay-board-position-4-8").is_some());
+            assert!(replay.find("bbk-replay-board-position-4-9").is_none());
+
+            press_with_keyboard(&mut replay, "bbk-timeline-prev");
+            assert!(replay.find("bbk-position-6-value").is_none());
+            assert_eq!(
+                text_of(&replay, "bbk-position-5-clock").as_deref(),
+                Some("22:00")
+            );
+            press_with_keyboard(&mut replay, "bbk-timeline-next");
+            assert!(replay.find("bbk-position-6-value").is_some());
+
+            press_with_keyboard(&mut replay, "bbk-jump");
+            press_with_keyboard(&mut replay, "bbk-jump-0");
+            assert!(replay.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-clock")
+                    && element.label.as_deref() == Some("12:00 · Noon")
+            }));
+            assert!(replay.find("bbk-position-6-value").is_none());
+            press_with_keyboard(&mut replay, "bbk-jump");
+            press_with_keyboard(&mut replay, "bbk-jump-6");
+            assert!(replay.find("bbk-position-6-value").is_some());
+
+            press_with_keyboard(&mut replay, "bbk-replay-back-to-apps");
+            assert_eq!(replay.state.page, crate::app::Page::Workstation);
+            assert!(replay.state.bbk.timeline.is_none());
+            assert_launcher_focus(&replay, "workstation-app-resume");
+            assert!(replay.state.bbk.fixture_sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn studio_position_history_omits_memories_and_other_projections() {
+        let mut replay = runtime("v4-timeline", (1280.0, 800.0));
+        replay.update(|state, _| {
+            let timeline = state.bbk.timeline.as_mut().unwrap();
+            let selected = timeline.current().unwrap();
+            let selected_turn = selected.turn;
+            let selected_unit = selected.unit.clone().unwrap();
+            let current = selected.end.unit(&selected_unit).unwrap().clone();
+            let mut prior = timeline.turns[0].clone();
+            prior.turn = selected_turn - 1;
+            prior.end.units.retain(|unit| unit.id != selected_unit);
+            prior
+                .end
+                .environment
+                .as_mut()
+                .unwrap()
+                .last_seen
+                .push(RememberedContact {
+                    unit: selected_unit,
+                    team: current.team,
+                    kind: current.kind,
+                    cell: Cell::new(1, 1),
+                    turn: prior.turn,
+                });
+            let mut other_projection = prior.clone();
+            other_projection.turn -= 1;
+            other_projection.end.public_view = true;
+            other_projection.end.units.push(current);
+            timeline.turns.splice(0..1, [other_projection, prior]);
+            timeline.selected = 2;
+        });
+        replay.frame(0.6);
+        for turn in [16, 17] {
+            assert_eq!(
+                text_of(&replay, &format!("bbk-position-{turn}-value")),
+                Some(format!("Turn {turn} · Position unavailable"))
+            );
+        }
+        assert!(replay.find("bbk-replay-board-position-1-1").is_none());
+    }
+
+    #[test]
+    fn replay_scope_change_clears_frames_and_rejects_pending_reads() {
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_bbk_fixture("studio-replay"));
+        let Load::Ready(sessions) = &state.bbk.sessions else {
+            panic!("fixture sessions");
+        };
+        let summary = sessions[0].clone();
+        let sessions = SessionsPage {
+            sessions: sessions.clone(),
+            next_cursor: None,
+        };
+        let old_viewer = state.bbk_timeline_viewer();
+        let history = HistoryPage {
+            session: summary.session.clone(),
+            perspective: old_viewer.team(),
+            public_view: old_viewer.public(),
+            live_revision: 20,
+            turns: state.bbk.timeline.as_ref().unwrap().turns.clone(),
+            next_after_turn: None,
+        };
+        let old_sessions_generation = state.bbk.sessions_request_generation;
+        let old_history_generation = state.bbk.history_request_generation;
+        let mut new_context = state.registration.context.clone().unwrap();
+        new_context.scope_revision += 1;
+        state.invalidate_origin();
+        assert!(!state.bbk.data_open);
+        assert!(state.bbk.timeline.is_none());
+        assert!(matches!(state.bbk.sessions, Load::Idle));
+
+        state.registration.context = Some(new_context);
+        state.open_bbk_data();
+        state.bbk_open_timeline(&summary);
+        state.bbk_complete_sessions(old_sessions_generation, false, Ok(sessions.clone()));
+        state.bbk_complete_history(
+            old_history_generation,
+            old_viewer,
+            None,
+            Ok(history.clone()),
+        );
+        assert!(matches!(state.bbk.sessions, Load::Loading));
+        assert!(state.bbk.timeline.as_ref().unwrap().current().is_none());
+
+        state.bbk_complete_sessions(state.bbk.sessions_request_generation, false, Ok(sessions));
+        state.bbk_complete_history(
+            state.bbk.history_request_generation,
+            old_viewer,
+            None,
+            Ok(history),
+        );
+        assert!(matches!(state.bbk.sessions, Load::Ready(_)));
+        assert_eq!(
+            state.bbk.timeline.as_ref().unwrap().current().unwrap().turn,
+            6
+        );
     }
 
     #[test]

@@ -152,6 +152,7 @@ pub(super) async fn activity(
     context: &ResolvedRequest,
     source: &ChatSourceReference,
     topic: Option<ProductTopic>,
+    finding_id: Option<&str>,
 ) -> Result<ActivityFact<'static>, ApiError> {
     let scope = activity_api::scope_for_request(&state.repo, context, None).await?;
     let row = activity_api::authorized_job(&state.repo, context, &scope, &source.id).await?;
@@ -174,6 +175,13 @@ pub(super) async fn activity(
         }
     };
     let mut fact = activity_projection(&row.job, label);
+    if finding_id.is_some()
+        && (source.kind != ChatSourceKind::Job
+            || row.job.operation != analysis::POOL
+            || fact.status != "completed")
+    {
+        return Err(crate::missing());
+    }
     if source.kind == ChatSourceKind::Job
         && row.job.operation == analysis::POOL
         && fact.status == "completed"
@@ -182,16 +190,27 @@ pub(super) async fn activity(
         let read = analysis::read_run(&state.repo, owner, &source.id);
         fact.reason = match tokio::time::timeout(Duration::from_millis(350), read).await {
             Ok(Ok(Some(run))) if run.job_id == source.id => {
-                let evidence =
-                    analysis_evidence::explanation(&run, topic.unwrap_or(ProductTopic::Summary));
+                let topic = topic.unwrap_or(ProductTopic::Summary);
+                let evidence = if let Some(finding_id) = finding_id {
+                    analysis_evidence::finding_explanation(&run, finding_id, topic)
+                } else {
+                    analysis_evidence::explanation(&run, topic)
+                };
                 if evidence.is_some() {
-                    fact.label = analysis_evidence::publication_label(&run);
+                    fact.label = if finding_id.is_some() {
+                        analysis_evidence::PUBLISHED
+                    } else {
+                        analysis_evidence::publication_label(&run)
+                    };
                 }
                 evidence.map(Cow::Owned)
             }
             _ => None,
         };
         context.revalidate(&state.repo).await?;
+        if finding_id.is_some() && fact.reason.is_none() {
+            return Err(crate::missing());
+        }
     }
     Ok(fact)
 }
@@ -215,7 +234,7 @@ pub(super) async fn indexing_activity(
             };
             target
         };
-        let mut fact = activity(state, context, &source, None).await.ok()?;
+        let mut fact = activity(state, context, &source, None, None).await.ok()?;
         if fact.check != Some(check) || fact.status == "unknown" {
             return None;
         }
@@ -351,7 +370,7 @@ pub(crate) async fn related_activity_request(
     let result = async {
         match source.kind {
             ChatSourceKind::Job => {
-                let activity = activity(state, context, source, None).await?;
+                let activity = activity(state, context, source, None, None).await?;
                 let Some(check) = activity.check else {
                     return Ok(QaRelatedActivity::NoRelatedActivity);
                 };
@@ -362,7 +381,7 @@ pub(crate) async fn related_activity_request(
                     current_status(target, state, setting.generation, check.as_str(), deadline)
                         .await;
                 if status.is_some() {
-                    self::activity(state, context, source, None).await?;
+                    self::activity(state, context, source, None, None).await?;
                 }
                 Ok(status.unwrap_or(QaRelatedActivity::TriageUnavailable))
             }

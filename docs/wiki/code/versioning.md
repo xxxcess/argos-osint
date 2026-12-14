@@ -129,6 +129,12 @@ Stable releases on `dev` and `main` use GitHub-hosted runners and build release
 images with Docker Buildx. Image staging and publication require owner approval
 through `fleetworks-stable-release`. Nightly prereleases use `fleetworks-release-images`.
 
+For an explicit desktop-only release, put `Release-Components: native` and the
+matching `Release-As: X.Y.Z` on the trusted release source commit. Publication
+requires the native packages and their normal verification checks. The verified
+Assistant worker ships inside each package. Pending changes for other components
+remain eligible for a later release.
+
 Historical untyped feature commits conservatively contribute patch impact and
 are reported as `untyped_commits`; they are not silently discarded. Recorded PR
 titles and breaking footers in actual merge commits retain their impact. New
@@ -146,7 +152,7 @@ changelog are not rewritten on every build.
 | Output | Identity / ownership |
 | --- | --- |
 | Immutable GitHub Release tag | `fleetworks-<branch>-v<artifact-version>`; never repointed |
-| Native app | Both supported Mac targets; versioned ZIP, SHA256 and complete source/bundle manifest |
+| Native app | Versioned ZIPs for both supported Mac targets and a versioned tarball for Linux x86_64, each with a SHA256 and source/bundle manifest |
 | Immutable GHCR image & archive | `ghcr.io/<owner>/fleetworks-<role>:<channel>-<branch>-X.Y.Z-g<full-sha>` verified AMD64/ARM64 index, plus `fleetworks-images-linux-{amd64,arm64}.tar.gz` and `.sha256` |
 | Atlas BERT worker bundle | `atlas-bert-linux-{amd64,arm64}.tar.gz`, `.sha256` and `atlas-bert-evidence-{amd64,arm64}.json` when selected |
 | Channel aliases | Git refs `nightly` / `stable` and selected image `:nightly` / `:stable`; advance only after artifact verification |

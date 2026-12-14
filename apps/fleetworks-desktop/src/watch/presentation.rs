@@ -1,14 +1,21 @@
+use std::rc::Rc;
+
 use fleetworks_contracts::watch::Access;
+use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::Command;
+use fleetworks_contracts::watch::Kind;
 use fleetworks_contracts::watch::Snapshot;
 use rune::Cx;
 use rune::El;
 use rune_kit::Kit;
 
+use super::panels::time;
 use super::Confirmation;
 use super::Screen;
+use super::SCROLL;
 use crate::accessibility::ViewPreferences;
 use crate::app::State;
+use crate::data_catalog::VIGIL_COLLECTION;
 use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
@@ -34,10 +41,10 @@ pub(super) fn stack() -> El {
 }
 
 pub(crate) fn launcher(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let description = if state.watch.snapshot.as_ref().is_some_and(|s| s.enabled) {
-        "Last seen monitoring files and network activity"
+    let description = if state.watch_snapshot().is_some_and(|s| s.enabled) {
+        "Last seen observing scoped files and network activity"
     } else {
-        "Inspect scoped files and device network activity"
+        "Local security awareness"
     };
     let tile = row()
         .key("workstation-app-watch")
@@ -57,22 +64,26 @@ pub(crate) fn launcher(state: &State, preferences: ViewPreferences, kit: &Kit) -
             ActionButton::new("Open Vigil")
                 .key("watch-open")
                 .finish(MetalFinish::Fractured)
-                .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Warnings, None, tx))
+                .on_press_tx(|s: &mut State, tx| {
+                    s.open_watch(Screen::Warnings, None, "watch-open", tx)
+                })
                 .build(kit, preferences, None),
         );
     material::glass_panel(tile, preferences)
 }
 
 pub(crate) fn collection(kit: &Kit) -> El {
-    crate::data_catalog::avatar("watch-collection", "Vigil", &icons::WATCH, 86.0, kit)
-        .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Studio, None, tx))
+    crate::data_catalog::avatar(VIGIL_COLLECTION, "Vigil", &icons::WATCH, 86.0, kit)
+        .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Studio, None, VIGIL_COLLECTION, tx))
 }
 
 pub(crate) fn tools_entry(preferences: ViewPreferences, kit: &Kit) -> El {
     ActionButton::new("Vigil tools")
         .icon(&icons::WATCH)
         .key("watch-device-tools")
-        .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Tools, None, tx))
+        .on_press_tx(|s: &mut State, tx| {
+            s.open_watch(Screen::Tools, None, "watch-device-tools", tx)
+        })
         .build(kit, preferences, None)
 }
 
@@ -92,7 +103,7 @@ impl View<'_> {
 
     pub(super) fn locked(&self) -> bool {
         !self.state.watch_can_write()
-            || self.state.watch.writing
+            || self.state.watch.writing()
             || self.state.watch.confirm.is_some()
     }
 
@@ -102,12 +113,14 @@ impl View<'_> {
                 .key(key)
                 .disabled(
                     !self.state.watch_permitted(&cmd)
-                        || self.state.watch.writing
+                        || self.state.watch.writing()
                         || self.state.watch.confirming(),
                 )
                 .on_press_tx(move |s: &mut State, tx| {
                     s.watch_command(cmd.clone());
-                    tx.scroll_to_y("watch-scroll", 0.0);
+                    if matches!(cmd, Command::Run { .. }) {
+                        tx.scroll_to_y(SCROLL, 0.0);
+                    }
                 }),
         )
     }
@@ -118,11 +131,7 @@ impl View<'_> {
                 .key(key)
                 .disabled(self.locked())
                 .finish(MetalFinish::GoldCta)
-                .on_press_tx(move |s: &mut State, tx| {
-                    s.watch.confirm = Some(request.clone());
-                    tx.focus("watch-cancel", true);
-                    tx.scroll_to_y("watch-scroll", 0.0);
-                }),
+                .on_press_tx(move |s: &mut State, tx| s.preview_watch(&request, tx)),
         )
     }
 
@@ -133,16 +142,31 @@ impl View<'_> {
         screen: Screen,
         id: Option<u64>,
     ) -> El {
+        let key = key.into();
         let active = self.screen == screen && id == self.state.watch.selected;
+        let warning = id.filter(|&id| {
+            screen == Screen::Investigation
+                && self
+                    .state
+                    .watch
+                    .record(id)
+                    .is_some_and(|record| record.warning.is_some())
+        });
         self.button(
             ActionButton::new(label)
-                .key(key)
+                .key(key.clone())
                 .finish(if active {
                     MetalFinish::GoldCta
                 } else {
                     MetalFinish::Gunmetal
                 })
-                .on_press_tx(move |s: &mut State, tx| s.open_watch(screen, id, tx)),
+                .on_press_tx(move |s: &mut State, tx| {
+                    if let Some(warning) = warning {
+                        s.investigate_watch_warning(warning, &key, tx);
+                    } else {
+                        s.open_watch(screen, id, &key, tx);
+                    }
+                }),
         )
     }
 
@@ -169,6 +193,36 @@ impl View<'_> {
                 .child(rune::col().w(306.0).child(right))
         } else {
             stack().child(left).child(right)
+        }
+    }
+
+    fn snapshot_is_stale(&self) -> bool {
+        self.state.watch.stale(
+            self.state.clock,
+            self.state.fixture || self.state.scoped_logs.window_focused,
+        )
+    }
+
+    fn status(&self) -> (&'static str, StatusTone) {
+        let watch = &self.state.watch;
+        match watch.pending.as_ref() {
+            Some(Command::Start) => return ("Starting", StatusTone::Info),
+            Some(Command::Stop) => return ("Stopping", StatusTone::Info),
+            _ => {}
+        }
+        if watch.snapshot.is_none() {
+            return if watch.error.is_some() {
+                ("Coverage unavailable", StatusTone::Warn)
+            } else {
+                ("Reading status", StatusTone::Info)
+            };
+        }
+        if self.snapshot_is_stale() {
+            ("Snapshot stale", StatusTone::Warn)
+        } else if self.snapshot.enabled {
+            ("Observing", StatusTone::Ok)
+        } else {
+            ("Off", StatusTone::Neutral)
         }
     }
 
@@ -216,14 +270,14 @@ impl View<'_> {
                 ],
             ),
         };
+        let back = if self.state.watch.finding_return().is_some() {
+            ActionButton::new("Back to finding").icon(&icons::CHEVRON_LEFT)
+        } else {
+            ActionButton::icon_only("Back", &icons::CHEVRON_LEFT)
+        };
+        let (status, tone) = self.status();
         let mut header = row()
-            .child(
-                self.button(
-                    ActionButton::icon_only("Back", &icons::CHEVRON_LEFT)
-                        .key("watch-back")
-                        .on_press_tx(State::leave_watch),
-                ),
-            )
+            .child(self.button(back.key("watch-back").on_press_tx(State::leave_watch)))
             .child(rune::icon(&icons::WATCH, 24.0).color(StatusTone::Accent.fg()))
             .child(
                 rune::text(name)
@@ -233,23 +287,17 @@ impl View<'_> {
                         ..kit.ty.body_medium
                     })
                     .color(kit.c.text_base),
-            );
+            )
+            .child(status_pill(status, None, tone, kit).key("watch-session-status"));
         if self.state.watch.snapshot.is_some() {
-            let (label, tone) = if self.state.watch.error.is_some() {
-                ("Last snapshot", StatusTone::Warn)
-            } else if self.snapshot.enabled {
-                ("Monitoring", StatusTone::Ok)
-            } else {
-                ("Stopped", StatusTone::Neutral)
-            };
-            header = header
-                .child(status_pill(label, None, tone, kit))
-                .child(status_pill(
-                    access_label(self.snapshot.access),
+            if !self.snapshot_is_stale() {
+                header = header.child(status_pill(
+                    access_status(self.snapshot.access),
                     None,
-                    StatusTone::Info,
+                    StatusTone::Neutral,
                     kit,
                 ));
+            }
             if self.state.watch_can_write() {
                 let toggle = if self.snapshot.enabled {
                     self.command("watch-stop", "Stop", Command::Stop)
@@ -264,7 +312,11 @@ impl View<'_> {
         let id = self.state.watch.selected;
         let tabs = row().children(tabs.iter().map(|&(screen, title, key)| {
             let selected = match screen {
-                Screen::Graph | Screen::Investigation | Screen::Replay | Screen::Tools => id,
+                Screen::Graph
+                | Screen::Investigation
+                | Screen::Studio
+                | Screen::Replay
+                | Screen::Tools => id,
                 _ => None,
             };
             self.link(format!("watch-{key}"), title, screen, selected)
@@ -303,6 +355,15 @@ impl View<'_> {
                 .child(heading(title, self.kit))
                 .child(line(text, self.kit))
                 .children(match intent {
+                    Confirmation::Start => {
+                        self.state.local_backend.state_dir.as_ref().map(|folder| {
+                            line(format!("Selected folder · {}", folder.display()), self.kit)
+                                .wrap_anywhere()
+                        })
+                    }
+                    _ => None,
+                })
+                .children(match intent {
                     Confirmation::Lookup { sha256, .. } => Some(
                         line(sha256, self.kit)
                             .wrap_anywhere()
@@ -325,11 +386,55 @@ impl View<'_> {
                                     .key("watch-confirm")
                                     .finish(MetalFinish::FracturedConfirm)
                                     .disabled(
-                                        !self.state.watch_can_write() || self.state.watch.writing,
+                                        !self.state.watch_can_write() || self.state.watch.writing(),
                                     )
                                     .on_press(State::confirm_watch),
                             ),
                         ),
+                ),
+        )
+    }
+
+    fn observation_times(&self) -> El {
+        let observations = &self.snapshot.observations;
+        let latest = observations
+            .iter()
+            .rev()
+            .find(|record| record.kind != Kind::Lookup);
+        let warning = observations
+            .iter()
+            .rev()
+            .find(|record| record.warning.is_some());
+        let kit = self.kit;
+        self.panel(
+            row()
+                .child(
+                    rune::col()
+                        .min_w(154.0)
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(heading("Last observation", kit))
+                        .child(quiet(
+                            latest.map_or_else(
+                                || "None recorded".into(),
+                                |record| time(record.at_ms),
+                            ),
+                            kit,
+                        )),
+                )
+                .child(
+                    rune::col()
+                        .min_w(154.0)
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(heading("Last warning", kit))
+                        .child(quiet(
+                            warning.map_or_else(
+                                || "None retained".into(),
+                                |record| time(record.at_ms),
+                            ),
+                            kit,
+                        )),
                 ),
         )
     }
@@ -347,7 +452,14 @@ impl View<'_> {
         }
         if watch.snapshot.is_none() {
             return body
-                .child(quiet("Reading the workstation snapshot…", self.kit))
+                .child(quiet(
+                    if watch.error.is_some() {
+                        "The current Vigil snapshot is unavailable. Retry when Embedded is ready."
+                    } else {
+                        "Reading the workstation snapshot…"
+                    },
+                    self.kit,
+                ))
                 .child(
                     self.button(
                         ActionButton::new("Retry")
@@ -360,7 +472,7 @@ impl View<'_> {
         if let Some(intent) = &watch.confirm {
             return body.child(self.confirmation(intent));
         }
-        if watch.writing {
+        if watch.writing() {
             body = body.child(quiet("Waiting for Embedded…", self.kit));
         } else if let Some(message) = &watch.result {
             body = body.child(
@@ -371,7 +483,43 @@ impl View<'_> {
                 ),
             );
         }
-        body = body.child(quiet(&self.snapshot.status, self.kit).wrap_anywhere());
+        if !self.state.watch_can_write() {
+            body = body.child(quiet(
+                "Backend maintenance permission is required to start or stop Vigil, change provider access or mark a finding reviewed.",
+                self.kit,
+            ));
+        }
+        let stale = self.snapshot_is_stale();
+        if stale {
+            body = body.child(quiet(
+                format!(
+                    "Last recorded provider access · {}. Provider requests require explicit confirmation.",
+                    access_label(self.snapshot.access)
+                ),
+                self.kit,
+            ));
+        } else if !self.snapshot.enabled {
+            body = body.child(quiet(&self.snapshot.status, self.kit).wrap_anywhere());
+        }
+        if self.screen == Screen::Warnings
+            && self.snapshot.enabled
+            && !stale
+            && self
+                .snapshot
+                .observations
+                .iter()
+                .rev()
+                .find_map(|record| record.decision.as_ref())
+                .is_some_and(|decision| {
+                    decision.selected == Action::Baseline
+                        && decision.result.starts_with("Learning · ")
+                })
+        {
+            body = body.child(quiet("Learning a baseline for this interface.", self.kit));
+        }
+        if self.screen == Screen::Warnings {
+            body = body.child(self.observation_times());
+        }
         body.child(match self.screen {
             Screen::Warnings | Screen::Files | Screen::Network => self.monitor(),
             Screen::Investigation | Screen::Graph => self.investigation(),
@@ -390,6 +538,14 @@ pub(super) fn access_label(access: Access) -> &'static str {
     }
 }
 
+fn access_status(access: Access) -> &'static str {
+    match access {
+        Access::Offline => "External lookups off",
+        Access::Updates => "List updates allowed",
+        Access::Review => "Confirmed lookups allowed",
+    }
+}
+
 pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     if !state.watch_supported() || !state.watch_scope_matches() {
         return quiet("Vigil needs a registered Embedded connection.", kit);
@@ -404,9 +560,10 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             .accessibility
             .for_view(state.fixture, cx.is_reduced_motion()),
         width: cx
-            .layout_size("watch-scroll")
+            .layout_size(SCROLL)
             .or_else(|| cx.layout_size("page-content"))
             .map_or(510.0, |size| (size[0] - 40.0).max(200.0)),
     };
-    scroll(view.content(), "watch-scroll")
+    let offset = Rc::clone(&state.watch.scroll);
+    scroll(view.content(), SCROLL).on_scroll_offset(move |position| offset.set(position.offset[1]))
 }

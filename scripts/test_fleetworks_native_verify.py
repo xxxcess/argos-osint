@@ -32,6 +32,13 @@ def png(width, height):
 
 
 class NativeSelectionTests(unittest.TestCase):
+    def test_studio_assistant_defaults_to_settled_layout_with_first_frame_override(self):
+        scenes = ("--scene", "analysis-studio-assistant", "--scene", "analysis-studio-delivery")
+        _, cases = native.selections(options(*scenes), Path.cwd())
+        self.assertEqual([case["at"] for case in cases], [0.45, 0.0])
+        _, first_frame = native.selections(options(*scenes, "--at", "0"), Path.cwd())
+        self.assertEqual([case["at"] for case in first_frame], [0.0, 0.0])
+
     def test_debug_host_build_reuses_implicit_graph_and_explicit_target_is_reviewable(self):
         command = native.build_command(agent=True)
         self.assertIn("agent_cargo.py", command[1])

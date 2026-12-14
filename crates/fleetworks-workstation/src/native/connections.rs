@@ -681,6 +681,22 @@ impl NativeContainer {
         expected_revision: u64,
         id: &str,
     ) -> Result<ConnectionProfilesSnapshot> {
+        self.set_connection_profile_selection(expected_revision, Some(id))
+    }
+
+    /// Remember the default Embedded folder without creating a saved profile.
+    pub fn clear_connection_profile_selection(
+        &self,
+        expected_revision: u64,
+    ) -> Result<ConnectionProfilesSnapshot> {
+        self.set_connection_profile_selection(expected_revision, None)
+    }
+
+    fn set_connection_profile_selection(
+        &self,
+        expected_revision: u64,
+        id: Option<&str>,
+    ) -> Result<ConnectionProfilesSnapshot> {
         let _guard = self.locked_settings()?;
         let (mut catalog, object) = self.read_connections()?;
         anyhow::ensure!(
@@ -688,20 +704,20 @@ impl NativeContainer {
             "saved connections changed; refresh before selecting"
         );
         anyhow::ensure!(
-            catalog
+            id.is_none_or(|id| catalog
                 .snapshot
                 .profiles
                 .iter()
-                .any(|profile| profile.id == id),
+                .any(|profile| profile.id == id)),
             "saved connection no longer exists"
         );
-        if catalog.snapshot.selected_profile_id.as_deref() == Some(id) {
+        if catalog.snapshot.selected_profile_id.as_deref() == id {
             return Ok(catalog.snapshot);
         }
         catalog.snapshot.revision = expected_revision
             .checked_add(1)
             .context("saved connection revision exhausted")?;
-        catalog.snapshot.selected_profile_id = Some(id.to_owned());
+        catalog.snapshot.selected_profile_id = id.map(str::to_owned);
         self.write_connections(&catalog, object)?;
         Ok(catalog.snapshot)
     }

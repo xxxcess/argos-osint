@@ -64,12 +64,14 @@ class PublicationTests(unittest.TestCase):
             target_dir = directory / target
             target_dir.mkdir()
             native_digest = "f" * 64
-            if target.endswith("-apple-darwin"):
-                native = target_dir / f"Fleetworks-{target}.zip"
+            if target.endswith("-apple-darwin") or plan.get("native_linux", False):
+                extension = ".tar.gz" if target == release.LINUX_DESKTOP else ".zip"
+                native = target_dir / f"Fleetworks-{plan['version']}-example-{target}{extension}"
                 native.write_bytes(f"native archive {target}".encode())
                 native_digest = release.sha256(native)
                 native.with_name(native.name + ".sha256").write_text(f"{native_digest}  {native.name}\n")
-                (target_dir / "Fleetworks.app.manifest.json").write_text(json.dumps({
+                manifest_name = release.LINUX_MANIFEST if target == release.LINUX_DESKTOP else release.NATIVE_MANIFEST
+                (target_dir / manifest_name).write_text(json.dumps({
                     "revision": plan["head"], "version": plan["version"], "dirty": False,
                     "profile": "release", "target": target,
                 }))
@@ -323,7 +325,7 @@ class PublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             plan = self.plan()
-            plan.update(channel="nightly", native=True, inbox_qa=True, image_targets=[],
+            plan.update(channel="nightly", native=True, native_linux=True, inbox_qa=True, image_targets=[],
                         event="push", ref="refs/heads/nightly")
             self.qa_pack_pairs(directory, plan)
             with mock.patch.object(release, "run") as run, \
@@ -333,6 +335,9 @@ class PublicationTests(unittest.TestCase):
 
             inventory = json.loads((directory / "assets/release.json").read_text())
             self.assertIs(inventory["plan"]["inbox_qa"], True)
+            linux = f"Fleetworks-{plan['version']}-example-{release.LINUX_DESKTOP}"
+            for name in (f"{linux}.tar.gz", f"{linux}.tar.gz.sha256", f"{linux}.manifest.json"):
+                self.assertEqual(inventory["assets"][name], release.sha256(directory / "assets" / name))
             payload_calls = [call.args for call in run.call_args_list
                              if call.args[:3] == ("gh", "release", "upload") and len(call.args) > 5]
             self.assertEqual(len(payload_calls), 1)
@@ -342,6 +347,28 @@ class PublicationTests(unittest.TestCase):
                     asset = directory / "assets" / name
                     self.assertEqual(inventory["assets"][name], release.sha256(asset))
                     self.assertIn(str(asset), payload_calls[0])
+
+    def test_linux_release_requires_the_verified_tarball_and_smoke_receipt(self):
+        for fault in ("missing_tarball", "wrong_smoke_tarball"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                plan = self.plan()
+                plan.update(channel="nightly", native=True, native_linux=True, inbox_qa=True,
+                            image_targets=[], event="push", ref="refs/heads/nightly")
+                self.qa_pack_pairs(directory, plan)
+                target = release.LINUX_DESKTOP
+                if fault == "missing_tarball":
+                    (directory / target / f"Fleetworks-{plan['version']}-example-{target}.tar.gz").unlink()
+                else:
+                    receipt = directory / target / f"Fleetworks-Inbox-QA-Pack-{target}.tar.gz.digests.json"
+                    evidence = json.loads(receipt.read_text())
+                    evidence["native_archive_sha256"] = "b" * 64
+                    receipt.write_text(json.dumps(evidence))
+                with mock.patch.object(release, "run") as run, \
+                     mock.patch.object(release, "lookup_release", return_value=None):
+                    with self.assertRaises(ValueError):
+                        release.publish(plan, directory)
+                    run.assert_not_called()
 
     def test_invalid_inbox_qa_pairs_stop_publication(self):
         for fault in ("missing", "archive", "source", "wrong_native", "untrusted",

@@ -15,6 +15,7 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
 use sha2::Digest;
 use sha2::Sha256;
@@ -438,6 +439,24 @@ pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool 
         // Older weekly comparisons recorded the same chart without its group axis label.
         if let Some(chart) = &mut expected.chart {
             chart.x_label = None;
+        }
+    }
+    if saved.method == composition::WEEKLY_CHANGE_METHOD {
+        if let (
+            Some(FindingData::Table {
+                columns: legacy, ..
+            }),
+            Some(FindingData::Table { columns, rows }),
+        ) = (&saved.data, &mut expected.data)
+        {
+            // Existing checkpoints omitted the period sums. Compare every fact
+            // they did retain, while requiring totals on newer checkpoints to match.
+            if legacy == &CHANGE_COMPARISON_COLUMNS {
+                columns.truncate(legacy.len());
+                for row in rows {
+                    row.truncate(legacy.len());
+                }
+            }
         }
     }
     expected == *saved

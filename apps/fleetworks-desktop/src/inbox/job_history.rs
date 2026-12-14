@@ -269,7 +269,7 @@ impl Inbox {
         });
     }
 
-    fn retain_visible_selection(&mut self) {
+    pub(super) fn retain_visible_selection(&mut self) {
         self.expanded
             .retain(|topic| self.items.iter().any(|item| &item.topic == topic));
         if self

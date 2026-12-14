@@ -16,9 +16,9 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 **Health** groups the current status check cards into pages. Use the chevrons or page dots to reach more checks. The Datastore card shows the selected Embedded folder's measured size. Actor catalog shows the total record count, and Actor search shows the records indexed in the serving generation.
 
-**Apps** appears directly below **Health** on authorized Embedded workstations. Start or resume [BBK](bbk.md) here. **Active work** and **Activity** follow side by side in wide windows and stack in narrow ones. Scroll inside either panel to see more entries. Scroll the Status page to move between panels.
+**Active work** sits beside **Needs attention** below **Health** in wide windows. Narrow windows stack the two panels. **Apps** follows on authorized Embedded workstations. Launch [Vigil](watch.md) or start or resume [BBK](bbk.md) there. **Activity** appears below Apps.
 
-**Active work** previews up to six authorized jobs through its own workstation-scoped query, grouped by recovery, progress, and waiting. It keeps the Jobs page's filters and selection independent. Use **View jobs** for the full Jobs page or open a preview row for its details. **Run monitor** in a private job shows recorded timing, reported stage states, and a link to the operational logs.
+**Active work** previews up to six authorized jobs through its own workstation-scoped query, grouped by recovery, progress, and waiting. It keeps the Jobs page's filters and selection independent. Use **View jobs** for the full Jobs page or open a preview row for its details. A completed analysis can offer **Review product**. **Needs attention** connects current import failures, job failures, health checks and Vigil findings to their recovery or review actions. **Run monitor** in a private job shows recorded timing, reported stage states, and a link to the operational logs.
 
 **Activity** shows local observations of connection, health, job, and Assistant lifecycle changes. Each row shows the local time with AM or PM and a short elapsed label beneath it. Activity starts with five matching records and loads five more as you scroll to the bottom. Use the filters and search to find retained events, then expand a row for context. The Tools filter selects tool jobs from the same feed. Scroll away from the latest events to keep your reading position and select **Return to live** to catch up. Opening these rows leaves Inbox unread counts alone. A scope change clears prior observations.
 
@@ -26,7 +26,7 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 The [native connection guide](native-connections.md#backend-types-and-parity) describes both backend types and their shared contracts. [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) distinguishes implemented behavior from pending runtime/platform evidence.
 
-On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Choose a workstation folder to start the companion. Automation can explicitly select the default folder with `--start-embedded`. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Select a workstation folder and choose **Start Embedded** to launch the companion. Automation can explicitly select the default folder with `--start-embedded`. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
 
 For manual Embedded packaging on macOS or Linux x86_64, supply the verified Assistant pack and digest receipt that match the checkout revision and target. [Pack verification](../../../deploy/inbox-qa.md)
 

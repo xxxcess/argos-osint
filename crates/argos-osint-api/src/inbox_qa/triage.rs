@@ -234,7 +234,7 @@ pub(super) async fn indexing_activity(
             };
             target
         };
-        let mut fact = activity(state, context, &source, None).await.ok()?;
+        let mut fact = activity(state, context, &source, None, None).await.ok()?;
         if fact.check != Some(check) || fact.status == "unknown" {
             return None;
         }
@@ -370,7 +370,7 @@ pub(crate) async fn related_activity_request(
     let result = async {
         match source.kind {
             ChatSourceKind::Job => {
-                let activity = activity(state, context, source, None).await?;
+                let activity = activity(state, context, source, None, None).await?;
                 let Some(check) = activity.check else {
                     return Ok(QaRelatedActivity::NoRelatedActivity);
                 };
@@ -381,7 +381,7 @@ pub(crate) async fn related_activity_request(
                     current_status(target, state, setting.generation, check.as_str(), deadline)
                         .await;
                 if status.is_some() {
-                    self::activity(state, context, source, None).await?;
+                    self::activity(state, context, source, None, None).await?;
                 }
                 Ok(status.unwrap_or(QaRelatedActivity::TriageUnavailable))
             }

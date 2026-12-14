@@ -131,6 +131,15 @@ fn off_denied_and_stale_snapshots_are_labeled_without_hiding_evidence() {
     let stale = runtime("stale", size);
     assert!(has_status(&stale, "Snapshot stale"));
     assert!(!has_status(&stale, "Observing"));
+    let tree = stale.accessibility_tree();
+    assert!(tree
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("1 gap")));
+    assert!(!tree
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Confirmed lookups allowed")));
     assert!(stale.find("watch-inspect-21").is_some());
 
     let missing = runtime("missing-evidence", size);

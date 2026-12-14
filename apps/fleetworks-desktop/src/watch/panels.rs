@@ -26,6 +26,7 @@ use crate::material::MetalFinish;
 use crate::theme::StatusTone;
 use crate::ui_components::status_pill;
 use crate::ui_components::ActionButton;
+use crate::views::count_label;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
@@ -296,13 +297,13 @@ impl View<'_> {
                         kit,
                     ))
                     .child(status_pill(
-                        format!("{files} file records"),
+                        count_label(files as u64, "file record"),
                         None,
                         StatusTone::Cyan,
                         kit,
                     ))
                     .child(status_pill(
-                        format!("{gaps} gaps"),
+                        count_label(gaps as u64, "gap"),
                         None,
                         StatusTone::Neutral,
                         kit,
@@ -514,7 +515,7 @@ impl View<'_> {
             quiet(
                 format!(
                     "{} outside the retained snapshot.",
-                    crate::views::count_label(missing as u64, "linked record")
+                    count_label(missing as u64, "linked record")
                 ),
                 self.kit,
             )

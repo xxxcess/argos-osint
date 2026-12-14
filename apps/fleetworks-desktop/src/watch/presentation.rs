@@ -196,6 +196,13 @@ impl View<'_> {
         }
     }
 
+    fn snapshot_is_stale(&self) -> bool {
+        self.state.watch.stale(
+            self.state.clock,
+            self.state.fixture || self.state.scoped_logs.window_focused,
+        )
+    }
+
     fn status(&self) -> (&'static str, StatusTone) {
         let watch = &self.state.watch;
         match watch.pending.as_ref() {
@@ -210,10 +217,7 @@ impl View<'_> {
                 ("Reading status", StatusTone::Info)
             };
         }
-        if watch.stale(
-            self.state.clock,
-            self.state.fixture || self.state.scoped_logs.window_focused,
-        ) {
+        if self.snapshot_is_stale() {
             ("Snapshot stale", StatusTone::Warn)
         } else if self.snapshot.enabled {
             ("Observing", StatusTone::Ok)
@@ -286,12 +290,14 @@ impl View<'_> {
             )
             .child(status_pill(status, None, tone, kit).key("watch-session-status"));
         if self.state.watch.snapshot.is_some() {
-            header = header.child(status_pill(
-                access_status(self.snapshot.access),
-                None,
-                StatusTone::Neutral,
-                kit,
-            ));
+            if !self.snapshot_is_stale() {
+                header = header.child(status_pill(
+                    access_status(self.snapshot.access),
+                    None,
+                    StatusTone::Neutral,
+                    kit,
+                ));
+            }
             if self.state.watch_can_write() {
                 let toggle = if self.snapshot.enabled {
                     self.command("watch-stop", "Stop", Command::Stop)
@@ -483,13 +489,13 @@ impl View<'_> {
                 self.kit,
             ));
         }
-        let stale = watch.stale(
-            self.state.clock,
-            self.state.fixture || self.state.scoped_logs.window_focused,
-        );
+        let stale = self.snapshot_is_stale();
         if stale {
             body = body.child(quiet(
-                "Showing retained observations from the last successful status read.",
+                format!(
+                    "Last recorded provider access · {}. Provider requests require explicit confirmation.",
+                    access_label(self.snapshot.access)
+                ),
                 self.kit,
             ));
         } else if !self.snapshot.enabled {

@@ -595,13 +595,12 @@ impl View<'_> {
             let mut subjects = Vec::new();
             for hour in hours.iter().rev() {
                 if !subjects.contains(&hour.subject) {
-                    subjects.push(&hour.subject);
+                    subjects.push(hour.subject.clone());
                 }
             }
             if subjects.len() > 1 {
                 left = left.child(row().children(subjects.into_iter().enumerate().map(
                     |(index, name)| {
-                        let name = name.clone();
                         self.button(
                             ActionButton::new(&name)
                                 .key(format!("watch-interface-{index}"))

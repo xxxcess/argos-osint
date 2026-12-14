@@ -650,7 +650,7 @@ async fn watch_rolls_up_only_committed_interface_deltas_in_a_bounded_window() {
 async fn watch_session_replays_prior_evidence_and_defaults_to_offline() {
     use argos_osint_core::watch::Session;
     use fleetworks_contracts::watch::{Access, Action, Command, Kind, Observation};
-    let Some(mut server) = Server::start() else {
+    let Some(server) = Server::start() else {
         return;
     };
     let repo = server.repo("argos", "watch_session").await;

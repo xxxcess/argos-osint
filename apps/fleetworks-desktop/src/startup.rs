@@ -48,6 +48,7 @@ const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
 const SETUP_MARK: &str = "startup-setup-mark";
 const RAIL_SLOT: &str = "startup-rail-mark-slot";
 const WIRING_HOLD_SECONDS: f64 = 1.0;
+const CHOOSER_CONTROLS_MIN_HEIGHT: f32 = 220.0;
 const EMBEDDED_STAGE: &str = "startup-embedded-stage";
 const ENTER_WORKSTATION: &str = "startup-enter-workstation";
 const CONNECTION_DOT: &str = "startup-wiring-step-connection";
@@ -297,13 +298,24 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
         .gap(14.0)
         .pt((height * 0.11).clamp(22.0, 88.0))
         .pb(18.0)
-        .child(orbit::static_mark("startup-orbit", orbit_height))
+        // The previous wide layout can still supply the mark size during a resize.
+        // Let the decoration yield first so the chooser keeps a scroll viewport.
+        .child(
+            rune::row()
+                .w_full()
+                .h(orbit_height)
+                .min_h(0.0)
+                .shrink()
+                .center()
+                .clip_rounded(0.0)
+                .child(orbit::static_mark("startup-orbit", orbit_height)),
+        )
         .child(
             rune::col()
                 .key("startup-choice-controls")
                 .w_full()
                 .grow(1.0)
-                .min_h(0.0)
+                .min_h(CHOOSER_CONTROLS_MIN_HEIGHT)
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
@@ -1153,6 +1165,8 @@ impl State {
             return;
         }
         self.startup.folder_validation_error = None;
+        self.startup.target_id = self.selected_startup_folder().map(str::to_owned);
+        self.startup.target_selected = true;
         if self.connected() || self.active_embedded_backend() {
             let origin = if self.is_local_backend() {
                 self.pairing
@@ -1751,6 +1765,26 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn chooser_keeps_its_scroll_viewport_when_resized_to_minimum() {
+        let mut runtime = runtime((1440.0, 860.0), true);
+        tick(&mut runtime, 0.4);
+        runtime.set_viewport((640.0, 480.0), 1.0);
+        runtime.frame(0.5);
+        let ([_, _, _, height], _) = runtime
+            .presented("startup-choice-controls")
+            .expect("chooser scroll viewport");
+        assert!(height >= CHOOSER_CONTROLS_MIN_HEIGHT - 0.5);
+        runtime.frame(0.6);
+        let start = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(START_EMBEDDED))
+            .expect("Start Embedded");
+        assert_eq!(start.visible, start.rect);
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
     }
 
     #[test]

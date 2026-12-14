@@ -23,7 +23,7 @@ PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
   python3 -B scripts/fleetworks_quick_start.py --profile debug
 ```
 
-Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks** runs the same script. When the app opens, select a workstation folder to start Embedded, or choose **Continue offline**.
+Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks** runs the same script. When the app opens, select a workstation folder and choose **Start Embedded**, or choose **Continue offline**.
 
 Quick Start builds the desktop and companion using the main repository checkout’s `target/` as the shared Cargo target directory. Run it again for the same profile to replace a build in progress. A successful build replaces the installed bundle and opens it in the same private profile. [Source flags, bundle paths, and restart behavior](apps/fleetworks-desktop/README.md#macos-quick-start)
 
@@ -41,7 +41,7 @@ python3 scripts/fleetworks_candidate.py build-native --target host --profile deb
 
 The helper prints the app and manifest paths. Add `--open` to launch it.
 
-**Embedded.** Select **Default folder** or a saved folder to start the bundled companion. Add a folder using its path or the native picker.
+**Embedded.** Select **Default folder** or a saved folder, or use **Choose folder** to add one by path or through the native picker. Choose **Start Embedded** to launch the bundled companion.
 
 **Distributed:** Enter the gateway URL and obtain operator approval. macOS Keychain or Linux Secret Service retains the scoped credential for reconnect, with explicit Linux session-only mode also available. [Pairing and recovery](docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target) · [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md)
 

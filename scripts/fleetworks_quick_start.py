@@ -1275,7 +1275,7 @@ def main():
             if profile_pack is not None:
                 if not prelaunch:
                     if not running and not args.start_embedded:
-                        print("Choose Default folder in Fleetworks to install the Assistant pack.", flush=True)
+                        print("Select Default folder and choose Start Embedded in Fleetworks to install the Assistant pack.", flush=True)
                         running = wait_for(
                             lambda: embedded_running(app, pid, state),
                             "The Default folder's Embedded companion did not start. Check the Fleetworks startup screen.",
@@ -1291,7 +1291,7 @@ def main():
                 if bundled_inbox:
                     print("Assistant support is included. Turn on Assistant in Settings → Computer.")
             elif stopped:
-                print("Choose a workstation folder in Fleetworks to start Embedded.")
+                print("Select a workstation folder in Fleetworks and choose Start Embedded.")
     except QuickStartSuperseded:
         parser.exit(os.EX_TEMPFAIL, "Quick Start was superseded by a newer request for this profile.\n")
     except KeyboardInterrupt:

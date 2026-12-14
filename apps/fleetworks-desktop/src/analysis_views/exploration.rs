@@ -1595,6 +1595,7 @@ fn evidence_inspector(
             }
             content =
                 content.child(line(visuals::mark_description(mark, chart), kit).wrap_anywhere());
+            content = content.children(super::comparison_totals(index, finding, Some(mark), kit));
         }
     } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
         if let Some(edge) = selected.and_then(|index| edges.get(index)) {

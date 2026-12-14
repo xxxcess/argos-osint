@@ -2775,6 +2775,18 @@ mod tests {
         let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
         assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
         assert!(runtime.find("analysis-studio-workspace").is_none());
+        for distinct_period in [
+            "Aug 17 · 324000 minutes total · 6000 eligible rows",
+            "Aug 24 · 432000 minutes total · 6000 eligible rows",
+        ] {
+            assert!(
+                runtime
+                    .elements()
+                    .iter()
+                    .any(|element| { element.text.as_deref() == Some(distinct_period) }),
+                "{distinct_period}"
+            );
+        }
         press(&mut runtime, "analysis-studio-evidence-back");
         assert!(runtime.find("analysis-studio-workspace").is_some());
         assert_eq!(

@@ -8,6 +8,8 @@ use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
 
 use super::ProductTopic;
 
@@ -143,19 +145,11 @@ fn weekly(finding: &Finding, breakdown: bool) -> Option<Detail<'_>> {
     let Some(FindingData::Table { columns, rows }) = &finding.data else {
         return None;
     };
+    let (base, extra) = columns.split_at_checked(CHANGE_COMPARISON_COLUMNS.len())?;
     if finding.verification != Verification::Observed
         || chart.kind != ChartKind::Paired
-        || columns
-            != &[
-                "Group",
-                "Earlier mean",
-                "Later mean",
-                "Earlier usable",
-                "Later usable",
-                "Within-group",
-                "Mix",
-                "Contribution",
-            ]
+        || base != CHANGE_COMPARISON_COLUMNS
+        || (!extra.is_empty() && extra != CHANGE_COMPARISON_TOTALS)
     {
         return None;
     }

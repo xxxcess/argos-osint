@@ -31,6 +31,20 @@ use serde::Serialize;
 
 /// Capability advertised only by companions with analysis enabled.
 pub const DATASET_ANALYSIS_FEATURE: &str = "dataset-analysis-v1";
+
+/// Columns stored by the weekly Change Investigation reducer.
+pub const CHANGE_COMPARISON_COLUMNS: [&str; 8] = [
+    "Group",
+    "Earlier mean",
+    "Later mean",
+    "Earlier usable",
+    "Later usable",
+    "Within-group",
+    "Mix",
+    "Contribution",
+];
+/// Optional trailing columns on older-compatible Change Investigation tables.
+pub const CHANGE_COMPARISON_TOTALS: [&str; 2] = ["Earlier total", "Later total"];
 /// Capability for profile-based recommendations and confirmed build attempts.
 pub const ANALYSIS_RECOMMENDATIONS_FEATURE: &str = "analysis-recommendations-v1";
 /// Capability for a pinned dataset exploration run.

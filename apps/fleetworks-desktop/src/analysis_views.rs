@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
@@ -20,6 +21,8 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
+use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
 use fleetworks_workstation::native::ProductBuildAction;
 use rune::Cx;
 use rune::El;
@@ -991,7 +994,7 @@ pub(crate) fn published_dialog(
                         .center_y()
                         .flex_wrap()
                         .child(
-                            quiet(format!("Current revision: {}", current.revision), kit)
+                            quiet(format!("Current revision {}", current.revision), kit)
                                 .wrap_anywhere(),
                         )
                         .child(
@@ -1527,6 +1530,64 @@ fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
             )
         }
     })
+}
+
+fn comparison_totals(
+    index: usize,
+    finding: &Finding,
+    mark: Option<&ChartMark>,
+    kit: &Kit,
+) -> Option<El> {
+    let Some(FindingData::Table { columns, rows }) = &finding.data else {
+        return None;
+    };
+    let (base, extra) = columns.split_at_checked(CHANGE_COMPARISON_COLUMNS.len())?;
+    if base != CHANGE_COMPARISON_COLUMNS {
+        return None;
+    }
+    if extra.is_empty() {
+        return Some(quiet("This saved comparison has no stored totals.", kit).wrap());
+    }
+    if extra != CHANGE_COMPARISON_TOTALS {
+        return None;
+    }
+    let chart = finding.chart.as_ref()?;
+    let labels = chart.comparison_labels.as_ref()?;
+    let table_row = match mark {
+        Some(mark) => mark.table_row?,
+        None => 0,
+    };
+    let row = rows.get(table_row)?;
+    let total_position = CHANGE_COMPARISON_COLUMNS.len();
+    let eligible = [row.get(3)?.parse().ok()?, row.get(4)?.parse().ok()?];
+    let totals = [row.get(total_position)?, row.get(total_position + 1)?];
+    let mut summary = rune::col()
+        .key(format!("analysis-finding-{index}-period-totals"))
+        .gap(4.0)
+        .w_full()
+        .min_w(0.0);
+    for (period, (total, count)) in labels.iter().zip(totals.into_iter().zip(eligible)) {
+        let total = if total == "—" {
+            "Total unavailable".to_owned()
+        } else {
+            format!(
+                "{} {} total",
+                total.strip_suffix(".0").unwrap_or(total),
+                chart.unit
+            )
+        };
+        summary = summary.child(
+            quiet(
+                format!(
+                    "{period} · {total} · {}",
+                    count_label(count, "eligible row")
+                ),
+                kit,
+            )
+            .wrap_anywhere(),
+        );
+    }
+    Some(summary)
 }
 
 fn ask_product(
@@ -2542,6 +2603,7 @@ fn finding_row(
                 .wrap(),
         );
     }
+    details = details.children(comparison_totals(index, finding, mark, kit));
     if let Some(data) = &finding.data {
         details = details.child(match data {
             FindingData::Table { columns, rows } => value_table(

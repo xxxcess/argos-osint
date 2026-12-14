@@ -6,6 +6,8 @@ Rune macOS and Linux x86_64 client (`apps/fleetworks-desktop`). One selected des
 
 **Approved target · 2026-11-20:** [Glass Canvas theme](../../design/matte-canvas/theme.md) and [interaction/state contract](../../design/matte-canvas/interaction-state.md). Deep-space `#060709` backdrop, symbol-only crescent + molten-core branding, layered smoked/frosted glass across shell chrome, primary cards, controls and floating overlays with crisp static liquid-metal rim highlights (and opaque reduced-transparency fallbacks), warm molten-gold/cool-cyan accents, fractured crescent-moon textures on committing/brand surfaces, and the calm reference desktop layout (slim rail, an empty toolbar title area, compact top-right telemetry/bell strip, hairline-grouped glass settings, floating inbox card stack). Source implementation, fixture evidence, and live review are tracked separately.
 
+See the [product workspace direction](../../design/product-workspace.md) for the proposed Home, investigation, and activity hierarchy. The Glass Canvas guide owns the shared theme.
+
 [![Native shell and selected destination](../../diagrams/native-workstation-layout.svg)](../../diagrams/native-workstation-layout.html)
 
 ## Historical runtime reference · November 2026

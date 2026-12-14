@@ -2,14 +2,15 @@
 
 [Wiki](../../index.md) · [Explore concepts](../concepts/index.md)
 
-Start with the [workspace manifest](../../../Cargo.toml). The native macOS app connects to an independently operated gateway; direct Docker Compose operates the backend. The core crate owns domain workflows and the repository. SurrealDB retains domain persistence; [Jobs persistence](jobs-persistence.md) describes the SQLite/RocksDB target and remaining cutover.
+Start with the [workspace manifest](../../../Cargo.toml). The macOS and Linux x86_64 desktop connects to its explicitly started Embedded companion or to an independently operated Distributed gateway. Direct Docker Compose operates Distributed services. The core crate owns domain workflows and the repository. SurrealDB retains domain persistence; [Jobs persistence](jobs-persistence.md) describes the SQLite/RocksDB target and remaining cutover.
 
 | Branch | What to inspect | Next page |
 | --- | --- | --- |
 | [Native app](../../../apps/fleetworks-desktop) · [Client contracts](../../../crates/fleetworks-contracts) | Five sidebar destinations plus maintenance, Status, and setup, origin-pinned SDK and protected workstation identity | [Connections](native-connections.md) · [Identity](native-workspaces.md) · [Design system](native-design-system.md) · [Assistant chat contract](assistant-chat-contract.md) |
-| [Core](../../../crates/argos-osint-core/src) | Atlas, Intel, Brain, providers and NLP | [Core map](core.md) |
+| [Core](../../../crates/argos-osint-core/src) | Dataset policies and execution, actor records, providers and analysis pipelines | [Core map](core.md) |
 | [BBK engine](../../../crates/argos-osint-core/src/bbk) · [BBK service](../../../crates/argos-osint-api/src/bbk.rs) | Embedded BBK rules, engine, storage, IPC and launch from Workstation Status | [BBK](bbk.md) |
 | [Analysis engine](../../../crates/argos-osint-core/src/analysis.rs) · [Contracts](../../../crates/fleetworks-contracts/src/analysis.rs) | Embedded dataset sources, staged Jobs, seven analysis lenses, and source evidence | [Dataset Intelligence](dataset-analysis.md) |
+| [Vigil source availability](../concepts/product-identity.md#vigil) | Embedded sampler, registered private IPC, independent local rules and learned check selection | [Local intelligence](architecture.md#local-intelligence) |
 | [HTTP adapter](../../../crates/argos-osint-api) · [Service host](../../../services/api-host) | Versioned API, authenticated gateway, private Brain, readiness and worker roles | [Intel web](intel-web.md) |
 | [Compose](../../../deploy) · [Jobs stores](../../../crates/fleetworks-jobs) | Local service graph and embedded durable delivery | [Deployment](../../../deploy/README.md) |
 | [Private actor index](../../../services/search-index) · [Source outbox](../../../crates/argos-osint-core/src/storage/actor_search_outbox.rs) | Canonical discovery, transactional intent and reader-visible generations | [Actor search](actor-search.md) |

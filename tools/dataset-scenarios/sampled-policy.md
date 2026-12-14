@@ -5,6 +5,8 @@ each run. A successful run can report a rejected model. Check `qualified` in
 `qualification.json`. Only a qualified run produces `candidate.json`. Neither
 a workflow run nor merging code installs weights on a workstation.
 
+See the [Dataset Intelligence guide](../../docs/wiki/code/dataset-analysis.md) for companion execution and [product readiness](../../docs/wiki/concepts/product-readiness.md) for end-to-end qualification.
+
 ## Reviewed candidate
 
 The [v2 checkpoint](checkpoints/sampled-v2/candidate.json) is available for

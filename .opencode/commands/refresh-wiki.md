@@ -1,5 +1,5 @@
 ---
-description: Refresh Argos wiki against current source
+description: Refresh the Fleetworks repository wiki against current source
 agent: scribe
 ---
 

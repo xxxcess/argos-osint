@@ -2,6 +2,8 @@
 
 Follow root [AGENTS.md](../AGENTS.md) and the [canonical agent workflow](../docs/wiki/code/agent-workflow.md). User instructions take precedence. These role, model and edit boundaries apply to the selected OpenCode team profile. Other hosts use their own roles and tools.
 
+Use the shared [product identity and evidence rules](../docs/wiki/concepts/product-identity.md) for public names, capability availability, and source or verification claims.
+
 ## Agent operation chain
 
 Choose the smallest team. A clear request or existing contract permits work. Ask only about material unknowns and reuse existing authorization. Use a direct specialist for a cohesive task, an architect for unresolved contracts, or an orchestrator for independent work.

@@ -14,6 +14,8 @@ Run a bounded (~1 hour) loop for PRs targeting `nightly` in `xxxcess/argos-osint
 
 ## Nightly workflow (canonical)
 
+Use the shared [product identity and evidence rules](../../../docs/wiki/concepts/product-identity.md) for documentation and review claims.
+
 Use the CI path plan to identify affected checks for the exact PR head. Mixed changes can select both CI tracks. Core owns implementation and CI follow-up. UI reviews the affected rendered views and gives Core feedback. [CI path plan](../../../docs/wiki/code/ci.md#nightly-gsd-order)
 
 Before a comment or push, read the PR with `gh api repos/xxxcess/argos-osint/pulls/<n>` and check that its state is open, its base is `nightly`, and its head still matches the reviewed revision. Refresh evidence if the head moves. Use the newly verified head for replies posted after a push.

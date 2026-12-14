@@ -91,13 +91,15 @@ Use the writing scene at a wide size to exercise the 400-point chat popout.
 `inbox-qa-writing-matte`, `inbox-qa-writing-reduced-motion`, and
 `inbox-qa-stopped-restored` cover appearance preferences and an unknown restored
 phase. Check that Health spans the content with a small gap above it. In
-`bbk-workstation-apps` and `bbk-apps-starting`, inspect Apps directly below
-Health and check that only ready apps offer launch controls.
+`bbk-workstation-apps` and `bbk-apps-starting`, inspect Apps below
+Active work and Needs attention. Check that only ready apps offer launch controls.
+Use `inbox-import-recovery` to inspect the current import error and its **Fix import** action.
 
 Measure **Active work** and **Activity** in the Rune tree, including each
 panel's header. Each should occupy 30% of the full window height. At 1280×800
-the panels sit side by side at 240 points each. At 640×480 they stack in that
-order at 144 points each. Expand and collapse Health and verify both heights
+Active work sits beside Needs attention. At 640×480 the two stack. Both sizes place
+Apps before the full-width Activity journal. Active work and Activity are
+240 points tall at 1280×800 and 144 points tall at 640×480. Expand and collapse Health and verify both heights
 stay the same. Scroll each list independently. Check that **View jobs** remains
 reachable by pointer and keyboard while the preview scrolls. Scroll the outer
 Status page to the bottom and check that the fixed **Workstation** and

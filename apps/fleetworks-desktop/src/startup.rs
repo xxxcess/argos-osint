@@ -1587,6 +1587,9 @@ impl State {
         } else {
             "nav-workstation"
         };
+        if self.is_local_backend() {
+            self.remember_embedded_folder();
+        }
         self.startup.finish();
         self.setup_gateway = false;
         self.page = app::Page::Workstation;

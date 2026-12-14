@@ -1,4 +1,4 @@
-//! Registered Embedded Watch client. Monitoring is owned by the companion.
+//! Registered Embedded Vigil client. Monitoring is owned by the companion.
 //! Navigation and poll reads never start collectors or authorize internet requests.
 
 mod fixtures;
@@ -295,7 +295,7 @@ impl State {
             .as_ref()
             .and_then(|client| client.with_registered_context(&context).ok())
         else {
-            self.watch.error = Some("Watch needs a registered Embedded connection.".into());
+            self.watch.error = Some("Vigil needs a registered Embedded connection.".into());
             return;
         };
         self.watch.scope = Some(context.clone());

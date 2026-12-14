@@ -99,7 +99,7 @@ pub enum Page {
     Jobs,
     /// BBK setup and play, opened from Workstation Status.
     Bbk,
-    /// Live Watch, opened from Workstation Status.
+    /// Vigil, opened from Workstation Status.
     Watch,
 }
 
@@ -125,7 +125,7 @@ impl Page {
             Self::Workspaces => "Workspaces",
             Self::Jobs => "Jobs",
             Self::Bbk => "BBK",
-            Self::Watch => "Watch",
+            Self::Watch => "Vigil",
         }
     }
 

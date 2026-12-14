@@ -122,7 +122,10 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
     let actors = matches_name("Actors", &filter);
     let bbk = state.apps_supported() && matches_name("BBK", &filter);
-    let watch = state.watch_supported() && matches_name("Watch", &filter);
+    let watch = state.watch_supported()
+        && ["Vigil", "Watch", "Watcher"]
+            .into_iter()
+            .any(|name| matches_name(name, &filter));
     let can_ingest = state.analysis_can_import();
     let mut catalog = rune::col().w_full();
 

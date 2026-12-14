@@ -1,15 +1,21 @@
-# Watch
+<a id="watch"></a>
+
+# Fleetworks Vigil
 
 [Desktop](fleetworks.md) · [Storage](storage.md) · [Policy training and evaluation](../../../tools/watch-trainer/README.md)
 
-Start the Embedded companion and register the workstation. Open Watch from the app launcher, review coverage and enable monitoring. Opening the app or the collection never turns collection on. The registered native client uses [private IPC](../../../crates/argos-osint-api/src/watch_dispatch.rs). Reading requires workstation activity access. Starting, stopping, reviewing warnings and changing provider access require backend maintenance permission. Collection ends when stopped, the companion shuts down, or the registration fails revalidation. Restarting requires a new opt-in.
+**Local security awareness.** Stay aware of what changes.
+
+Vigil is the product name; `watch` remains the implementation identifier.
+
+Start the Embedded companion and register the workstation. Open **Vigil** from the app launcher, review coverage, then choose **Start Vigil** and confirm. Opening the app or the collection never turns collection on. The registered native client uses [private IPC](../../../crates/argos-osint-api/src/watch_dispatch.rs). Reading requires workstation activity access. Starting, stopping, reviewing warnings and changing provider access require backend maintenance permission. Collection ends when stopped, the companion shuts down, or the registration fails revalidation. Restarting requires a new opt-in.
 
 ## Investigating a warning
 
-1. Review the warnings, files and network observations in Watch. An alert asks for review. A file may have changed again since an observation.
+1. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
 2. Inspect the selected record and the results of the local check. Use the graph to explore related observations. A host mentioned in a file and requested by a tool shows a correlation. It cannot establish that the file ran.
-3. Use Watch tools to compare prior evidence. The original decision is preserved. A replay can use less evidence once older records expire.
-4. Open the Watch collection under Data to review history, hourly interface activity and decisions. Marking a warning reviewed preserves the record until eviction.
+3. Use **Vigil tools** to compare prior evidence. The original decision is preserved. A replay can use less evidence once older records expire.
+4. Open the **Vigil** collection under **Data** to review history, hourly interface activity and decisions. Marking a warning reviewed preserves the record until eviction.
 
 ## Scope and gaps
 
@@ -22,7 +28,7 @@ The [sampler](../../../crates/argos-osint-core/src/watch.rs) runs every five sec
 | Linux TCP | Bounded snapshots of visible established connections for the current user. Attribution can be missing. macOS reports unavailable socket coverage. Interface bytes cannot be assigned to an application. |
 | Registered tool requests | Send attempts through the instrumented durable executor. Retains the host, tool, job reference and time. No URL path, query, bodies or credentials. Other network clients are outside this source. |
 
-Review rules run independently of the policy, including ten requests to the same host in a minute and an outbound sample of at least 8 MiB exceeding six times the prior rate after one minute of coverage. A cold baseline, missing visibility or a provider miss leaves uncertainty. Watch does not execute suspect files, block traffic, or quarantine items.
+Review rules run independently of the policy, including ten requests to the same host in a minute and an outbound sample of at least 8 MiB exceeding six times the prior rate after one minute of coverage. A cold baseline, missing visibility or a provider miss leaves uncertainty. Vigil observes and reports activity for operator review.
 
 ## Retention and decisions
 

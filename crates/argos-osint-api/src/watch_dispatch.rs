@@ -115,7 +115,7 @@ impl LocalGateway {
         let root = self.state.workspace_root.as_ref().ok_or_else(|| {
             DispatchError::new(
                 StatusCode::NOT_FOUND,
-                "Watch requires an Embedded workstation",
+                "Vigil requires an Embedded workstation",
             )
         })?;
         if principal.purpose() != CredentialPurpose::Native
@@ -142,7 +142,7 @@ impl LocalGateway {
                 if previous.active() {
                     return Err(DispatchError::new(
                         StatusCode::CONFLICT,
-                        "Another workstation is monitoring this folder",
+                        "Another workstation is using Vigil to monitor this folder",
                     ));
                 }
                 *guard = None;
@@ -151,7 +151,7 @@ impl LocalGateway {
         if guard.is_none() {
             let session = Session::load(&self.state.repo, &registered.workstation_id)
                 .await
-                .map_err(|_| DispatchError::unavailable("Watch collection is unavailable"))?;
+                .map_err(|_| DispatchError::unavailable("Vigil collection is unavailable"))?;
             *guard = Some(Controller {
                 registration: registered,
                 session: Arc::new(Mutex::new(session)),
@@ -168,7 +168,7 @@ impl LocalGateway {
         context.revalidate(&self.state.repo).await?;
         let result = session.command(command).await.map_err(|_| {
             DispatchError::bad_request(
-                "Watch action unavailable. Refresh and review the selected record and permissions.",
+                "Vigil action unavailable. Refresh and review the selected record and permissions.",
             )
         })?;
         let active = current.active();
@@ -182,7 +182,7 @@ impl LocalGateway {
         let snapshot = session
             .snapshot(active, status, result)
             .await
-            .map_err(|_| DispatchError::unavailable("Watch history is unavailable"))?;
+            .map_err(|_| DispatchError::unavailable("Vigil history is unavailable"))?;
         context.revalidate(&self.state.repo).await?;
         super::json_payload(snapshot)
     }

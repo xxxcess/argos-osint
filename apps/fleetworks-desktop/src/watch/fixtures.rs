@@ -18,7 +18,7 @@ use crate::app::State;
 const HOUR: u64 = 3_600_000;
 const BASE: u64 = 498_000 * HOUR;
 const INTERFACE: &str = "en0 · local network 7b1d";
-const MODEL: &str = "Watch · local tool policy";
+const MODEL: &str = "Vigil · local tool policy";
 
 fn sample() -> Snapshot {
     let mut observations = Vec::new();
@@ -156,7 +156,7 @@ impl State {
         }
     }
 
-    /// Install a synthetic Watch reply in an already connected native fixture.
+    /// Install a synthetic Vigil reply in an already connected native fixture.
     pub fn seed_watch_fixture(&mut self, scene: &str) {
         if !self.fixture {
             return;

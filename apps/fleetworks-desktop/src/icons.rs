@@ -364,9 +364,5 @@ pub static CHECK: Icon = Icon {
     body: r#"<path d="m3.6 8.4 2.8 2.8 6-6.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-/// Scoped Watch monitoring.
-pub static WATCH: Icon = Icon {
-    name: "fw-watch",
-    view: 16.0,
-    body: r#"<path d="M8 1.4 14 3.5v4c0 3.3-2.4 5.5-6 7.1-3.6-1.6-6-3.8-6-7.1v-4L8 1.4ZM4 8h2l1.4-3 1.7 5.6L10.3 8H12" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
+/// Eye symbol for Fleetworks Vigil.
+pub use OBSERVE as WATCH;

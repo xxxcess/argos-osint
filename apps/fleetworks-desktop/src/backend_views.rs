@@ -295,7 +295,8 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .key("tool-search");
     let mut landing = search_landing(search, "tool-search-bar");
     let device = state.watch_supported()
-        && "device intelligence watch".contains(&state.tool_search.text.trim().to_lowercase());
+        && "vigil tools device intelligence watch watcher"
+            .contains(&state.tool_search.text.trim().to_lowercase());
     if device {
         landing = landing.child(crate::watch::tools_entry(preferences, kit));
     }

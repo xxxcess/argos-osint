@@ -1,6 +1,8 @@
-# Watch action selection
+<a id="watch-action-selection"></a>
 
-Watch chooses a read-only local check, or waits. This experiment measures which check the model selects. It does not measure malware detection, confidence that an app sent specific bytes, or whether outbound access should be granted. Rules, tool eligibility and permission checks run separately.
+# Vigil action selection
+
+Vigil chooses a read-only local check, or waits. This experiment measures which check the model selects. It does not measure malware detection, confidence that an app sent specific bytes, or whether outbound access should be granted. Rules, tool eligibility and permission checks run separately.
 
 ## Reproduce
 
@@ -43,6 +45,6 @@ Workstation keys and time windows are disjoint. Each row uses a reserved host or
 
 ## Results and limits
 
-Of the 1,600 holdout decisions, 106 had only Wait available. On the remaining 1,494, the model matched the intended action 1,277 times (85.5%). An otherwise identical model retrained with just the focus event matched 902 times (60.4%). Selecting the first eligible action matched 515 times. Always waiting matched 605 times. The Watch model selected an unnecessary check 6 times, waited when a check was expected 23 times, and chose a different eligible check 188 times. The eligibility mask excluded unsupported checks.
+Of the 1,600 holdout decisions, 106 had only Wait available. On the remaining 1,494, the model matched the intended action 1,277 times (85.5%). An otherwise identical model retrained with just the focus event matched 902 times (60.4%). Selecting the first eligible action matched 515 times. Always waiting matched 605 times. The Vigil model selected an unnecessary check 6 times, waited when a check was expected 23 times, and chose a different eligible check 188 times. The eligibility mask excluded unsupported checks.
 
-On the 800 new-family cases, Watch matched 589 decisions versus 431 for the focus-only model. **All 89 rapid-retry cases and all 98 mixed-job host links were misranked.** These are priorities for the next dataset revision. Do not infer a missing relationship from an unselected action. Keep deterministic alerts and manual checks available. No real-world accuracy, latency, resource or safety claim follows from this synthetic exercise.
+On the 800 new-family cases, Vigil matched 589 decisions versus 431 for the focus-only model. **All 89 rapid-retry cases and all 98 mixed-job host links were misranked.** These are priorities for the next dataset revision. Do not infer a missing relationship from an unselected action. Keep deterministic alerts and manual checks available. No real-world accuracy, latency, resource or safety claim follows from this synthetic exercise.

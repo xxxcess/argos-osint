@@ -50,11 +50,11 @@ pub(crate) fn launcher(state: &State, preferences: ViewPreferences, kit: &Kit) -
                 .min_w(145.0)
                 .grow(1.0)
                 .gap(3.0)
-                .child(heading("Watch", kit))
+                .child(heading("Vigil", kit))
                 .child(quiet(description, kit)),
         )
         .child(
-            ActionButton::new("Open Watch")
+            ActionButton::new("Open Vigil")
                 .key("watch-open")
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Warnings, None, tx))
@@ -64,12 +64,12 @@ pub(crate) fn launcher(state: &State, preferences: ViewPreferences, kit: &Kit) -
 }
 
 pub(crate) fn collection(kit: &Kit) -> El {
-    crate::data_catalog::avatar("watch-collection", "Watch", &icons::WATCH, 86.0, kit)
+    crate::data_catalog::avatar("watch-collection", "Vigil", &icons::WATCH, 86.0, kit)
         .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Studio, None, tx))
 }
 
 pub(crate) fn tools_entry(preferences: ViewPreferences, kit: &Kit) -> El {
-    ActionButton::new("Device Intelligence")
+    ActionButton::new("Vigil tools")
         .icon(&icons::WATCH)
         .key("watch-device-tools")
         .on_press_tx(|s: &mut State, tx| s.open_watch(Screen::Tools, None, tx))
@@ -176,23 +176,23 @@ impl View<'_> {
         let kit = self.kit;
         let (name, tabs): (&str, &[(Screen, &str, &str)]) = match self.screen {
             Screen::Studio | Screen::Replay => (
-                "Watch Studio",
+                "Vigil Studio",
                 &[
                     (Screen::Studio, "Patterns", "studio"),
                     (Screen::Replay, "Decision replay", "replay"),
-                    (Screen::Warnings, "Open Watch", "warnings"),
+                    (Screen::Warnings, "Open Vigil", "warnings"),
                 ],
             ),
             Screen::Tools => (
-                "Device Intelligence",
+                "Vigil tools",
                 &[
-                    (Screen::Warnings, "Open Watch", "warnings"),
+                    (Screen::Warnings, "Open Vigil", "warnings"),
                     (Screen::Studio, "Studio", "studio"),
                     (Screen::Settings, "Settings", "settings"),
                 ],
             ),
             Screen::Investigation | Screen::Graph => (
-                "Watch",
+                "Vigil",
                 &[
                     (Screen::Investigation, "Investigation", "investigation"),
                     (Screen::Graph, "Threat Graph", "graph"),
@@ -201,7 +201,11 @@ impl View<'_> {
                 ],
             ),
             _ => (
-                "Watch",
+                if self.screen == Screen::Warnings {
+                    "Fleetworks Vigil"
+                } else {
+                    "Vigil"
+                },
                 &[
                     (Screen::Warnings, "Warnings", "warnings"),
                     (Screen::Files, "Files", "files"),
@@ -250,7 +254,7 @@ impl View<'_> {
                 let toggle = if self.snapshot.enabled {
                     self.command("watch-stop", "Stop", Command::Stop)
                 } else {
-                    self.review("watch-start", "Start Watch", Confirmation::Start)
+                    self.review("watch-start", "Start Vigil", Confirmation::Start)
                 };
                 header = header.child(rune::col().grow(1.0)).child(toggle);
             } else {
@@ -265,20 +269,34 @@ impl View<'_> {
             };
             self.link(format!("watch-{key}"), title, screen, selected)
         }));
-        stack().child(header).child(tabs)
+        stack()
+            .child(header)
+            .children((self.screen == Screen::Warnings).then(|| {
+                stack()
+                    .gap(3.0)
+                    .child(quiet("Local security awareness", kit))
+                    .child(quiet("Stay aware of what changes.", kit))
+            }))
+            .child(tabs)
     }
 
     fn confirmation(&self, intent: &Confirmation) -> El {
-        let (title,text,action)=match intent {
-            Confirmation::Start=>("Enable monitoring for this workstation?",
-                "Watch records changes under this workstation’s folder and available device network metadata. Other apps may appear in network history. Monitoring continues while Embedded runs, even after you close this view. Stop leaves recorded history in place.",
-                "Start monitoring"),
-            Confirmation::Refresh=>("Refresh the IP range list?",
+        let (title, text, action) = match intent {
+            Confirmation::Start => (
+                "Start Vigil for this workstation?",
+                "Vigil records changes under this workstation’s folder and available device network metadata. Other apps may appear in network history. Monitoring continues while Embedded runs, even after you close this view. Stop leaves recorded history in place.",
+                "Start Vigil",
+            ),
+            Confirmation::Refresh => (
+                "Refresh the IP range list?",
                 "Fetch public IPv4 and IPv6 ranges from The Spamhaus Project. The provider sees your connection metadata. File and destination records stay on this device.",
-                "Download ranges"),
-            Confirmation::Lookup{..}=>("Share one SHA-256 digest with CIRCL?",
+                "Download ranges",
+            ),
+            Confirmation::Lookup { .. } => (
+                "Share one SHA-256 digest with CIRCL?",
                 "CIRCL hashlookup receives this complete digest and connection metadata. It could identify your file. The path and file contents stay local. A match alone cannot establish safety.",
-                "Send digest"),
+                "Send digest",
+            ),
         };
         self.panel(
             stack()
@@ -374,7 +392,7 @@ pub(super) fn access_label(access: Access) -> &'static str {
 
 pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     if !state.watch_supported() || !state.watch_scope_matches() {
-        return quiet("Watch needs a registered Embedded connection.", kit);
+        return quiet("Vigil needs a registered Embedded connection.", kit);
     }
     let empty = Snapshot::default();
     let view = View {

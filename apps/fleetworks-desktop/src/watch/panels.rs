@@ -282,10 +282,19 @@ impl View<'_> {
                 .child(line("Files in this workstation’s folder and available network metadata across this device.",kit))
                 .child(quiet(format!("{} retained records in this snapshot. A quiet interval can reflect missing coverage.",all.len()),kit));
         }
-        right=right.child(heading("On-device model",kit))
-            .child(quiet(&self.snapshot.model,kit).wrap_anywhere())
-            .child(quiet("Watch selects local checks. A warning calls for review and does not block activity.",kit))
-            .child(self.link("watch-view-replay","Review decisions",Screen::Replay,None));
+        right = right
+            .child(heading("On-device model", kit))
+            .child(quiet(&self.snapshot.model, kit).wrap_anywhere())
+            .child(quiet(
+                "Vigil selects local checks. A warning calls for review while activity continues.",
+                kit,
+            ))
+            .child(self.link(
+                "watch-view-replay",
+                "Review decisions",
+                Screen::Replay,
+                None,
+            ));
         left = left.child(self.records(title, &records, Screen::Investigation));
         self.columns(self.panel(left), self.panel(right))
     }
@@ -444,7 +453,7 @@ impl View<'_> {
                 )
             } else {
                 quiet(
-                    "To review this digest with CIRCL, allow reviewed lookups in Watch settings.",
+                    "To review this digest with CIRCL, allow reviewed lookups in Vigil settings.",
                     self.kit,
                 )
             });

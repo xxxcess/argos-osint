@@ -691,6 +691,9 @@ pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -
     for app in &apps {
         list = list.child(app_tile(app, preferences, kit));
     }
+    if state.watch_supported() {
+        list = list.child(crate::watch::launcher(state, preferences, kit));
+    }
     Some(material::glass_panel(body.child(list), preferences))
 }
 

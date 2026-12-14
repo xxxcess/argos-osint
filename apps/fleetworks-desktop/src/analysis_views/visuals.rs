@@ -208,7 +208,7 @@ pub(super) fn mark_description(mark: &ChartMark, data: &ChartData) -> String {
     parts.join(" · ")
 }
 
-pub(super) fn chart(
+pub(crate) fn chart(
     data: &ChartData,
     finding: usize,
     width: f32,
@@ -735,7 +735,7 @@ struct Link<'a> {
     edge: &'a GraphEdge,
 }
 
-pub(super) fn relationship_graph(
+pub(crate) fn relationship_graph(
     nodes: &[GraphNode],
     edges: &[GraphEdge],
     finding: usize,

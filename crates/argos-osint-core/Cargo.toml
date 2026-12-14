@@ -70,3 +70,4 @@ proptest = "1.4"
 [target.'cfg(unix)'.dependencies]
 # Thread CPU clock for test budgets and non-blocking process status/signals.
 libc = "0.2"
+rustix = { version = "=1.1.5", features = ["fs", "process"] }

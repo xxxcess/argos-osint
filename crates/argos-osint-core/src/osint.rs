@@ -3286,6 +3286,8 @@ impl Executor {
             // fairness is intended.
             let _permit = self.global.acquire().await?;
             let sent_at = crate::telemetry::Measured::start();
+            #[cfg(feature = "surreal")]
+            crate::watch::net::attempt(id, &url);
             let response =
                 tokio::time::timeout(Duration::from_secs(def.timeout_seconds), builder.send())
                     .await??;

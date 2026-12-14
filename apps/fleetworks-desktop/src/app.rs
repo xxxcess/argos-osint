@@ -99,6 +99,8 @@ pub enum Page {
     Jobs,
     /// BBK setup and play, opened from Workstation Status.
     Bbk,
+    /// Live Watch, opened from Workstation Status.
+    Watch,
 }
 
 impl Page {
@@ -123,6 +125,7 @@ impl Page {
             Self::Workspaces => "Workspaces",
             Self::Jobs => "Jobs",
             Self::Bbk => "BBK",
+            Self::Watch => "Watch",
         }
     }
 
@@ -138,6 +141,7 @@ impl Page {
             Self::Workspaces => "workspaces",
             Self::Jobs => "jobs",
             Self::Bbk => "bbk",
+            Self::Watch => "watch",
         }
     }
 
@@ -152,6 +156,7 @@ impl Page {
             Self::Profile | Self::Workstation | Self::Workspaces => &icons::WORKSTATION,
             Self::Jobs => &icons::JOBS,
             Self::Bbk => &icons::BBK,
+            Self::Watch => &icons::WATCH,
         }
     }
 
@@ -163,7 +168,7 @@ impl Page {
             Self::Models => Some('4'),
             Self::Jobs => Some('5'),
             Self::Vault => Some('6'),
-            Self::Profile | Self::Workstation | Self::Workspaces | Self::Bbk => None,
+            Self::Profile | Self::Workstation | Self::Workspaces | Self::Bbk | Self::Watch => None,
         }
     }
 
@@ -280,6 +285,7 @@ pub struct State {
     pub(crate) inbox_qa: crate::inbox_qa::InboxQa,
     /// Installed apps and the BBK game.
     pub(crate) bbk: crate::bbk::BbkState,
+    pub(crate) watch: crate::watch::WatchState,
     pub(crate) analysis: crate::analysis::AnalysisState,
     pub(crate) data_catalog: crate::data_catalog::DataCatalog,
     /// Cmd/Ctrl+K command panel over a fixed list of known actions.
@@ -374,6 +380,7 @@ impl Default for State {
             inbox: crate::inbox::Inbox::default(),
             inbox_qa: crate::inbox_qa::InboxQa::default(),
             bbk: crate::bbk::BbkState::default(),
+            watch: Default::default(),
             analysis: crate::analysis::AnalysisState::default(),
             data_catalog: Default::default(),
             commands: crate::command_panel::CommandPanel::default(),
@@ -498,6 +505,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.watch.leave();
         let previous = self.page;
         self.discard_actor_seed_wizard();
         if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
@@ -566,6 +574,7 @@ impl State {
 
     /// Drop ephemeral reads only. Accepted backend work has an independent lifetime.
     pub fn cancel_requests(&mut self) {
+        self.watch = Default::default();
         self.inbox_qa.detach();
         self.pairing.cancel();
         self.connection_request = None;
@@ -1032,7 +1041,8 @@ impl State {
     }
 
     pub(crate) fn has_active_confirmation(&self) -> bool {
-        self.stop_embedded_confirmation.is_some()
+        self.watch.confirming()
+            || self.stop_embedded_confirmation.is_some()
             || self.maintenance.actor_seed_wizard_open()
             || self.analysis.builds.draft.is_some()
             || self.confirm_maintenance_dialog
@@ -1428,6 +1438,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_jobs(state, now, tx);
     changed |= state.poll_bbk(now, tx);
+    changed |= state.poll_watch(now, tx);
     changed |= state.poll_analysis(now, tx);
     changed |= state.poll_workstation_active_jobs(now, tx);
     changed |= state.poll_workstation_folder_size(now, tx);
@@ -1543,6 +1554,12 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             state.setup_gateway = false;
             tx.focus(state.shell_focus_anchor(), false);
+            return true;
+        }
+        if state.watch.visible() && !state.inbox_is_docked() {
+            if !tx.key_repeat() {
+                state.leave_watch(tx);
+            }
             return true;
         }
         if !tx.key_repeat() && state.dismiss_workstation_actions(tx) {
@@ -2163,7 +2180,7 @@ fn workstation_home(state: &State, mark_height: f32, labeled: bool, kit: &rune_k
         && (!state.connected()
             || matches!(
                 state.page,
-                Page::Workstation | Page::Profile | Page::Workspaces | Page::Bbk
+                Page::Workstation | Page::Profile | Page::Workspaces | Page::Bbk | Page::Watch
             ));
     let go_home =
         |state: &mut State, tx: &mut Tx| state.navigate_destination(Page::Workstation, tx);
@@ -2295,7 +2312,7 @@ fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
         }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
-        Page::Bbk | Page::Profile | Page::Workstation | Page::Workspaces => false,
+        Page::Watch | Page::Bbk | Page::Profile | Page::Workstation | Page::Workspaces => false,
     };
     if busy {
         Some(RowStatus::Busy)

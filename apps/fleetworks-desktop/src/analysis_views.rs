@@ -52,7 +52,7 @@ use crate::views::quiet;
 pub(crate) mod build;
 mod counts;
 mod exploration;
-mod visuals;
+pub(crate) mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
     match lens {

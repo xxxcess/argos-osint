@@ -90,6 +90,8 @@ mod analysis_dispatch;
 #[cfg(unix)]
 #[path = "embedded_resource_settings.rs"]
 mod embedded_resource_settings;
+#[path = "watch_dispatch.rs"]
+mod watch_dispatch;
 #[cfg(unix)]
 pub use embedded_resource_settings::EmbeddedResourceSettings;
 
@@ -189,6 +191,7 @@ pub struct LocalGateway {
     tools: Arc<Tools>,
     upload_sessions: Arc<Mutex<HashMap<String, UploadSessionEntry>>>,
     bbk: Option<BbkService>,
+    watch: Arc<Mutex<Option<watch_dispatch::Controller>>>,
     dataset_analysis: bool,
     analysis_policy: Option<Arc<DeepSetsPolicy>>,
     #[cfg(unix)]
@@ -231,6 +234,7 @@ impl LocalGateway {
             tools: Arc::new(Tools::default()),
             upload_sessions: Arc::new(Mutex::new(HashMap::new())),
             bbk: None,
+            watch: Arc::new(Mutex::new(None)),
             dataset_analysis: false,
             analysis_policy: None,
             #[cfg(unix)]
@@ -306,6 +310,11 @@ impl LocalGateway {
             .await
             .map_err(crate::internal)?;
         let mut extra_features = Vec::new();
+        if self.state.workspace_root.is_some()
+            && permissions.contains(&Permission::ReadWorkstationActivity)
+        {
+            extra_features.push(fleetworks_contracts::watch::WATCH_FEATURE.to_owned());
+        }
         #[cfg(unix)]
         if self.resource_settings.is_some()
             && permissions.contains(&Permission::ReadWorkstationActivity)
@@ -390,6 +399,9 @@ impl LocalGateway {
             #[cfg(unix)]
             IpcOperation::ResourceAdmission(request) => {
                 Box::pin(self.dispatch_resource_admission(principal, registration, request)).await
+            }
+            IpcOperation::Watch(command) => {
+                Box::pin(self.dispatch_watch(principal, registration, command)).await
             }
             IpcOperation::Analysis(request) => {
                 Box::pin(self.dispatch_analysis(principal, registration, request)).await

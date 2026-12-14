@@ -555,6 +555,15 @@ jobs:
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
             --output "$RUNNER_TEMP/linux-native-evidence/ui/analysis" \
+            --scene watch-app \
+            --scene watch-files \
+            --scene watch-network \
+            --scene watch-investigation \
+            --scene watch-graph \
+            --scene watch-studio \
+            --scene watch-replay \
+            --scene watch-tools \
+            --scene watch-settings \
             --scene analysis-data-collections \
             --scene analysis-import \
             --scene analysis-profile \

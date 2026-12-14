@@ -108,6 +108,8 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
         return workstation(state, cx, kit, layers);
     }
     match state.page {
+        Page::Watch => crate::watch::view(state, cx, kit),
+        Page::Brain | Page::Tools if state.watch.visible() => crate::watch::view(state, cx, kit),
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
         Page::Brain if state.analysis_supported() && state.analysis.data.is_some() => {
             crate::analysis_views::data_page(state, cx, kit, layers)

@@ -122,3 +122,5 @@ pub mod telemetry;
 pub(crate) mod test_clock;
 #[cfg(test)]
 pub(crate) mod test_diag;
+#[cfg(feature = "surreal")]
+pub mod watch;

@@ -16,6 +16,7 @@ SurrealDB owns domain data. Jobs is moving operational state to SQLite and deliv
 | Vector and lexical recall | [embeddings.rs](../../../crates/argos-osint-core/src/storage/embeddings.rs), [recall.rs](../../../crates/argos-osint-core/src/storage/recall.rs) |
 | Dataset Intelligence registry and source evidence | [analysis.rs](../../../crates/argos-osint-core/src/storage/analysis.rs), [storage contract](dataset-analysis.md) |
 | Transitional SurrealDB job execution | [jobs.rs](../../../crates/argos-osint-core/src/storage/jobs.rs) |
+| Embedded Watch collection | [Watch repository](../../../crates/argos-osint-core/src/storage/watch.rs) and [bounded history schema](../../../crates/argos-osint-core/src/storage/schema/watch.surql) |
 | Embedded workstation observation journal | [Companion lifecycle](../../../services/api-host/src/local_ipc.rs), [SQLite engine](../../../crates/fleetworks-jobs/src/workstation_context.rs) |
 | Atlas dispatch outbox | [job_dispatch.rs](../../../crates/argos-osint-core/src/storage/job_dispatch.rs) |
 | Jobs dashboard page | [jobs_view.rs](../../../crates/argos-osint-core/src/storage/jobs_view.rs), [jobs view contracts](../../../crates/argos-osint-core/tests/storage_jobs_view.rs) |
@@ -28,6 +29,14 @@ Run storage contracts through the harness; a skipped test is not a pass. Agents 
 ## Fleetworks network storage
 
 Bootstrap authenticates as the database root, applies the schema and provisions a database-scoped Editor account for API and worker processes. Runtime processes verify the exact schema version. Disk modes retain the database identity across restarts. A fresh memory store has a new identity, so Atlas rejects deliveries tied to a previous store. The outbox is transactional with job submission, while the Jobs-owned embedded queue transports wake-up messages. See the [network startup instructions](fleetworks.md#run-the-network-api-and-workers) and the [Atlas deployment guide](../../../deploy/atlas-dispatch.md).
+
+## Embedded Watch collection
+
+The companion appends [Watch observations](../../../crates/fleetworks-contracts/src/watch.rs) to SurrealDB under the authenticated workstation owner. A transaction updates the owner's checkpoint and stores each observation with its decision and evidence references. Arrival IDs increase even if timestamps move backwards. An invalid or stale batch leaves the checkpoint and both streams unchanged. Review and reopen operations update only the selected owner's warning, without changing the original decision.
+
+The history ring retains 8,192 observations per owner. An independent ring keeps the latest 256 warnings so ordinary activity cannot immediately displace cases. Each observation may occupy up to 16 KiB of JSON and one transaction accepts at most 256 observations. A history read returns at most 2,048 recent observations in arrival order. These are count limits. Heavy activity can shorten the available time span, and a reference to an older observation may outlive its evidence.
+
+[Hourly profiles](../../../crates/argos-osint-core/src/storage/watch/hours.rs) commit with their observations. The owner retains up to 672 UTC hours ending with the latest observation hour. On each advance the companion discards older buckets. A late event cannot resurrect expired summaries. Each hour holds up to 32 interface contexts separately so a tunnel and physical interface never share a total. Additional contexts remain in the raw history only. Counter intervals crossing a boundary split bytes in proportion to observed milliseconds, with rounding assigned to the later hour. Both buckets count the contributing sample. Missing intervals and resets do not supply zeroes. The recorded duration is the sum of observed intervals.
 
 ## Embedded workstation observation journal
 
@@ -61,7 +70,7 @@ Ticket expiry cleanup is bounded and retains no bearer secrets. Bootstrap adds t
 
 ## Schema and runtime authority
 
-[Bootstrap](../../../crates/argos-osint-core/src/storage/bootstrap.rs) first applies module `ANALYZER` constants as an idempotent `IF NOT EXISTS` batch outside the retryable transaction (resolving FULLTEXT analyzers against committed catalog state — SurrealDB 3.3.4), then applies all tables/fields/indexes plus schema version read/refusal/write within one retryable transaction. It records `storage_meta:schema.version` and refuses a database newer than the build. `storage::bootstrap::SCHEMA_VERSION` is 21. The additive update stores optional [Dataset Intelligence](dataset-analysis.md) exploration context beside the run's Jobs checkpoint. Existing runs remain readable. Runtime services use the matching version after explicit bootstrap. The SurrealDB bootstrap and the legacy SQLite/LanceDB migration ladder use independent schema versions. See [bootstrap contracts](../../../crates/argos-osint-core/tests/storage_bootstrap.rs).
+[Bootstrap](../../../crates/argos-osint-core/src/storage/bootstrap.rs) first applies module `ANALYZER` constants as an idempotent `IF NOT EXISTS` batch outside the retryable transaction (resolving FULLTEXT analyzers against committed catalog state — SurrealDB 3.3.4), then applies all tables/fields/indexes plus schema version read/refusal/write within one retryable transaction. It records `storage_meta:schema.version` and refuses a database newer than the build. `storage::bootstrap::SCHEMA_VERSION` is 22. The additive update creates the Watch checkpoint, event and hourly profile tables without changing existing [Dataset Intelligence](dataset-analysis.md) runs or their version 21 exploration context. Runtime services use the matching version after explicit bootstrap. The SurrealDB bootstrap and the legacy SQLite/LanceDB migration ladder use independent schema versions. See [bootstrap contracts](../../../crates/argos-osint-core/tests/storage_bootstrap.rs).
 
 Schema v16 adds optional pressure onset and retry count fields to `attempt`. Bootstrap preserves earlier attempts without a backfill. Legacy pressure retries use their persisted finish time as the known pressure event. New pressure retries save their timing and retry count in the same fenced transaction that closes the attempt and requeues the task. [Actor Seed retries](actor-catalog.md#seed-failure-codes)
 

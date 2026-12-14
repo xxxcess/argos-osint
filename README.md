@@ -1,10 +1,10 @@
-# Fleetworks
+# Fleetworks — Applied AI for Data and Security Intelligence
 
 <p align="center">
   <img src="assets/brand/fleetworks-mark.svg" alt="Fleetworks symbol with a warm glass core and obsidian crescent" width="208">
 </p>
 
-Fleetworks collects public-source intelligence, connects evidence to actors and articles, and prepares cited Focus Briefs. Fleetworks Desktop is a native Rune control hub for macOS and Linux x86_64. It can start an Embedded companion or connect to a Distributed gateway. Intel Web provides the browser desktop. Distributed services are deployed directly with Docker Compose.
+Fleetworks is a local-first AI intelligence workstation for exploring data, connecting evidence, and investigating security-relevant activity. Fleetworks Desktop runs on macOS and Linux x86_64. Its Embedded companion supports CSV analysis and a local Assistant. Connect a separately operated Distributed gateway for its configured services. [Product identity and availability](docs/wiki/concepts/product-identity.md)
 
 [Native app](apps/fleetworks-desktop/README.md) · [Connections](docs/wiki/code/native-connections.md) · [Setup and usage](docs/wiki/code/fleetworks.md) · [Deployment](deploy/README.md) · [Wiki](docs/index.md) · [Releases](docs/wiki/code/versioning.md)
 
@@ -23,7 +23,7 @@ PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
   python3 -B scripts/fleetworks_quick_start.py --profile debug
 ```
 
-Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks** runs the same script. When the app opens, choose a workstation folder to start Embedded.
+Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks** runs the same script. When the app opens, select a workstation folder to start Embedded, or choose **Continue offline**.
 
 Quick Start builds the desktop and companion using the main repository checkout’s `target/` as the shared Cargo target directory. Run it again for the same profile to replace a build in progress. A successful build replaces the installed bundle and opens it in the same private profile. [Source flags, bundle paths, and restart behavior](apps/fleetworks-desktop/README.md#macos-quick-start)
 
@@ -41,7 +41,7 @@ python3 scripts/fleetworks_candidate.py build-native --target host --profile deb
 
 The helper prints the app and manifest paths. Add `--open` to launch it.
 
-**Embedded.** Choose a workstation folder to start the bundled companion. Select **Default folder**, open a saved folder, or add a folder using its path or the native picker.
+**Embedded.** Select **Default folder** or a saved folder to start the bundled companion. Add a folder using its path or the native picker.
 
 **Distributed:** Enter the gateway URL and obtain operator approval. macOS Keychain or Linux Secret Service retains the scoped credential for reconnect, with explicit Linux session-only mode also available. [Pairing and recovery](docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target) · [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md)
 
@@ -92,7 +92,10 @@ Provision provider credentials, the Atlas worker, private NLP and a Rust-BERT mo
 | Area | What you can do |
 | --- | --- |
 | DB Setup | Confirm actor seeding and search-index build. Follow the job through reader-visible completion. |
-| Native Data | Search the actor index, browse the catalog, and read dossiers. |
+| Native Data | Ingest and manage CSV sources in Embedded. Search the actor index, browse collections, and read dossiers on a supporting backend. |
+| Dataset Studio | Inspect a dataset's profile, build a supported finding, and reopen the verified publication with source evidence. [Dataset Intelligence](docs/wiki/code/dataset-analysis.md) |
+| Fleetworks Vigil | Review local observations, coverage and findings that need attention. [Vigil scope and availability](docs/wiki/concepts/product-identity.md#vigil) |
+| BBK | Start or resume a game from Apps, review saved sessions in Studio, and use the offline Laboratory for policy research. [BBK](docs/wiki/code/bbk.md) |
 | OSINT Tools and Model Assignments | Read service/provider cards, provision keys and edit supported model routing with confirmed revisions. |
 | Workstation Status and Setup Gateway | Inspect identity, readiness and backend resources. Start Embedded or pair and reconnect to Distributed. |
 | Jobs & Logs | Read the bounded workstation queue and selected-job safe operational summaries. |

@@ -2,11 +2,12 @@
 
 [Code route](index.md) · [Usage](../concepts/usage.md)
 
-The native macOS app connects to an independently running gateway. Its five sidebar destinations share the selected deployment's resources within the caller's permissions. A protected installation identifies workstation request origin and activity. The brand avatar opens Workstation Status. The sidebar Settings dialog provides the Connection tab. Intel Web uses a separately provisioned relay credential and a server-issued registered session. Direct Docker Compose owns backend deployment. Venture, the six terminal clients and legacy `argos` are retired; installed-app and matching-hardware evidence remain separate.
+The native macOS and Linux x86_64 desktop uses the explicitly started Embedded companion over private IPC or connects to a separately operated Distributed gateway. Sidebar destinations share the selected backend's resources within the caller's permissions. A protected installation identifies workstation request origin and activity. The brand avatar opens Workstation Status. **Settings → General → Backend** shows backend details. Direct Docker Compose owns backend deployment. Venture, the six terminal clients and legacy `argos` are retired; installed-app and matching-hardware evidence remain separate.
 
 | Surface | Source | Contract |
 | --- | --- | --- |
-| Native macOS app | [Rune app](../../../apps/fleetworks-desktop) · [Bounded SDK](../../../crates/fleetworks-contracts/src/client.rs) | [Connections and context](native-connections.md) · [Protected workstation identity](native-workspaces.md) |
+| Native desktop | [Rune app](../../../apps/fleetworks-desktop) · [Bounded SDK](../../../crates/fleetworks-contracts/src/client.rs) | [Connections and context](native-connections.md) · [Protected workstation identity](native-workspaces.md) |
+| Embedded data and security | [Dataset Studio contract](dataset-analysis.md) · [Vigil scope and availability](../concepts/product-identity.md#vigil) | Registered native requests reach the companion over private IPC. |
 | Backend deployment | [Standalone Compose](../../../deploy/compose.native-review.yml) · [Provisioning helper](../../../deploy/native_review.py) | [Independent deployment and credentials](../../../deploy/README.md) |
 | Native Jobs and Logs | [Activity API](../../../crates/argos-osint-api/src/activity.rs) · [Scoped storage](../../../crates/argos-osint-core/src/storage/jobs_view.rs) | Registered workstation activity; independent action permissions and private shared-job restrictions |
 | Intel web | [Web server](../../../apps/web-desktop) · [Intel UI](../../../packages/intel) · [API client](../../../packages/api-client) | [Intel web contract](intel-web.md) |

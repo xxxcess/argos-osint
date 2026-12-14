@@ -2,7 +2,7 @@
 
 [Concept route](index.md) · [Wiki](../../index.md)
 
-Service and evidence terms used across Fleetworks. See the [architecture](../code/architecture.md) for implementation boundaries.
+Service and evidence terms used across [Fleetworks](product-identity.md). See the [architecture](../code/architecture.md) for implementation boundaries.
 
 ## Apps and services
 
@@ -14,6 +14,9 @@ Service and evidence terms used across Fleetworks. See the [architecture](../cod
 | Embedded | Backend type that runs a bundled companion and state directory on the workstation. The desktop uses a private Unix socket. |
 | Distributed | Backend type that uses an operator-managed HTTP(S) gateway, including an isolated Docker Compose gateway on the workstation. |
 | Venture | Retired operator launcher; [historical disposition](../../archive/cli-retirement.md). Current deployment uses direct Docker Compose |
+| Data and Dataset Studio | Data manages sources and collections. Dataset Studio builds and reviews saved findings with source and method receipts. |
+| Fleetworks Vigil | Native Embedded security awareness with explicit activation and owner-scoped history. [Scope and availability](product-identity.md#vigil) |
+| BBK | Playable Embedded application, retained replay, and offline policy research. |
 | Intel | Web workspace for Bulletin, Focus Brief, Actor Dossier and Topology |
 | Atlas | Collects headlines and hands off durable classification and derivative work |
 | Brain | Serves retained actors, brief details, Related articles and topology through a private service. |
@@ -25,6 +28,12 @@ A native **container** is the protected `~/.fleetworks` settings directory in th
 A **Job** is the operator-visible durable root unit of work tracked in Jobs & Logs; a **Task** is a schedulable unit inside a job, and an **Attempt** is one leased execution epoch of a task. **Stop** is the single operator action for active running work: for checkpoint-capable Actor Seed jobs (`stop_pauses`), Stop closes the active attempt and parks the job in the **Paused** state while keeping its committed cursor and single `actor_catalog` slot; for non-checkpointed jobs, Stop terminally cancels the job tree. **Resume** re-queues a paused job from its pinned dataset and checkpoint under an explicit persisted `resume_queued` marker (independent of display `phase` text) until a worker claims the next attempt or **Cancel** releases the slot. If that resumed attempt fails, the job settles **Failed** and its cursor is marked failed with its committed counts kept, so health reports a failed seed rather than a pause and **Retry** resumes from the cursor. The startup recovery sweep applies the same repair to a Failed job an older build left with a paused cursor.
 
 An **upstream job** produces data another job consumes; the server records it on the consumer (Actor Seed is the upstream of its actor-index job), and Jobs & Logs rows carry it beside the server-derived priority class (`upstream`, `downstream` or `interactive`). [Jobs persistence](../code/jobs-persistence.md#upstream-jobs-and-priority-class)
+
+## Dataset and Vigil evidence
+
+A **source revision** identifies the dataset version a run read. A **finding** is an observed, estimated or inferred output with a specific method and coverage. A **publication** is the backend's verified, job-bound output for that revision. **Save place** records navigation. See [Dataset Intelligence](../code/dataset-analysis.md) for reconstruction and source references.
+
+A Vigil **observation** records what an eligible source saw. A **warning** records a review rule firing. A **policy decision** records the eligible next check selected for the recorded context. **Reviewed** records a separate operator action. Opening a collection or a warning leaves activation and review status alone. [Scope and availability](product-identity.md#vigil)
 
 ## Inbox Assistant
 

@@ -1,5 +1,5 @@
 ---
-description: Set up missing Argos wiki navigation
+description: Set up missing Fleetworks repository wiki navigation
 agent: scribe
 ---
 

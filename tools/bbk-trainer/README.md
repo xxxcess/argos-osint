@@ -1,6 +1,6 @@
 # BBK calibration and simulation
 
-`bbk-trainer` builds the pure BBK engine and deterministic planner used by the Embedded companion. It produces seeded games and unit-local transition data for the graph-policy work.
+`bbk-trainer` builds the pure BBK engine and deterministic planner used by the Embedded companion. It produces seeded games and unit-local transition data for the graph-policy work. See the [BBK app and evaluation guide](../../docs/wiki/code/bbk.md) for the live rules and replay contract.
 
 ## Simulate version 4
 

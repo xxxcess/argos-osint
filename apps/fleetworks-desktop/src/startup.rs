@@ -1217,9 +1217,14 @@ impl State {
         if self.startup.target_selected {
             return self.startup.target_id.as_deref();
         }
+        let remembered = match &self.connection_profiles.catalog {
+            Load::Ready(catalog) => catalog.selected_profile_id.as_deref(),
+            _ => None,
+        };
         self.connection_profiles
             .selected_id
             .as_deref()
+            .or(remembered)
             .filter(|id| self.is_local_backend() && self.can_choose_embedded_target(Some(id)))
     }
 
@@ -2148,6 +2153,36 @@ mod tests {
             }
         });
         runtime.frame(0.02);
+    }
+
+    #[test]
+    fn cold_launch_selects_the_saved_embedded_folder_before_connecting() {
+        use fleetworks_workstation::native::NativeContainer;
+
+        let directory = tempfile::tempdir().expect("isolated fixture home");
+        let home = directory.path().canonicalize().expect("real fixture home");
+        let container = NativeContainer::open_settings(&home).expect("protected fixture folders");
+        let folder = home.join("Review folder");
+        let catalog = container
+            .add_local_backend_folder(0, folder.clone())
+            .expect("save the test folder");
+        let id = catalog.profiles[0].id.clone();
+        let selected = container
+            .select_connection_profile(catalog.revision, &id)
+            .expect("remember the test folder");
+
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.update(|state, _| {
+            state.connection_profiles.initial_selection_applied = true;
+            state.complete_profile_catalog(0, Ok(selected));
+        });
+        assert!(runtime.state.connection_profiles.selected_id.is_none());
+        assert_eq!(runtime.state.selected_startup_folder(), Some(id.as_str()));
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+        click(&mut runtime, START_EMBEDDED);
+        assert_eq!(runtime.state.local_backend.state_dir, Some(folder));
+        assert!(runtime.state.intents.contains(&Intent::Connect));
     }
 
     #[test]

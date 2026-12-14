@@ -1558,6 +1558,18 @@ mod native {
                     readiness_scenes::embedded_status_checks(state);
                     state.seed_watch_fixture("app");
                 }),
+                ("watch-off", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("off");
+                }),
+                ("watch-denied", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("denied");
+                }),
+                ("watch-stale", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("stale");
+                }),
                 ("watch-files", |state| {
                     readiness_scenes::embedded_status_checks(state);
                     state.seed_watch_fixture("files");
@@ -1570,6 +1582,10 @@ mod native {
                     readiness_scenes::embedded_status_checks(state);
                     state.seed_watch_fixture("investigation");
                 }),
+                ("watch-missing-evidence", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("missing-evidence");
+                }),
                 ("watch-graph", |state| {
                     readiness_scenes::embedded_status_checks(state);
                     state.seed_watch_fixture("graph");
@@ -1577,6 +1593,10 @@ mod native {
                 ("watch-studio", |state| {
                     readiness_scenes::embedded_status_checks(state);
                     state.seed_watch_fixture("studio");
+                }),
+                ("watch-studio-finding", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("studio-finding");
                 }),
                 ("watch-replay", |state| {
                     readiness_scenes::embedded_status_checks(state);

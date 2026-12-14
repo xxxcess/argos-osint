@@ -78,6 +78,9 @@ pub struct Observation {
     pub ip: Option<String>,
     pub sha256: Option<String>,
     pub app: Option<String>,
+    /// Job that sent this registered request, when captured by the executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub sent: u64,
     pub received: u64,
     pub count: u64,
@@ -131,6 +134,9 @@ pub struct Snapshot {
     pub feed: String,
     pub model: String,
     pub result: Option<String>,
+    /// Observations up to this arrival ID predate the active sampler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_after_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -164,5 +170,25 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Command>(json).is_err());
         }
+    }
+
+    #[test]
+    fn older_observations_and_snapshots_reopen_without_optional_session_metadata() {
+        let snapshot = Snapshot {
+            observations: vec![Observation {
+                id: 8,
+                kind: Kind::Request,
+                detail: "HTTP attempt · previous-job · outcome unknown".into(),
+                ..Observation::default()
+            }],
+            ..Snapshot::default()
+        };
+        let payload = serde_json::to_value(&snapshot).unwrap();
+        assert!(payload.get("session_after_id").is_none());
+        assert!(payload["observations"][0].get("job_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(payload).unwrap(),
+            snapshot
+        );
     }
 }

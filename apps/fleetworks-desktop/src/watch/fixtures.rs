@@ -1,6 +1,7 @@
 //! Synthetic records for native Rune review. This path never starts collectors
 //! or calls internet services.
 
+use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::watch::Access;
 use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::Command;
@@ -19,6 +20,7 @@ const HOUR: u64 = 3_600_000;
 const BASE: u64 = 498_000 * HOUR;
 const INTERFACE: &str = "en0 · local network 7b1d";
 const MODEL: &str = "Vigil · local tool policy";
+const JOB_ID: &str = "fixture-catalog-sync";
 
 fn sample() -> Snapshot {
     let mut observations = Vec::new();
@@ -105,9 +107,10 @@ fn sample() -> Snapshot {
             at_ms: now + 39_000 + (id - 11) * 3600,
             kind: Kind::Request,
             host: Some("relay.invalid".into()),
-            subject: "relay.invalid".into(),
+            subject: "Catalog sync".into(),
             app: Some("Fleetworks".into()),
-            detail: "Request metadata · host only".into(),
+            detail: format!("HTTP attempt · {JOB_ID} · outcome unknown"),
+            job_id: Some(JOB_ID.into()),
             warning: (id == 21)
                 .then(|| "Ten requests to the same host in one minute · review retries".into()),
             decision: Some(Decision {
@@ -127,6 +130,18 @@ fn sample() -> Snapshot {
             ..Default::default()
         });
     }
+    observations.push(Observation {
+        id: 22,
+        at_ms: now + 80_000,
+        kind: Kind::Gap,
+        subject: "TCP snapshots".into(),
+        detail: if cfg!(target_os = "macos") {
+            "Socket coverage unavailable on this platform".into()
+        } else {
+            "Attribution unavailable for some visible sockets".into()
+        },
+        ..Default::default()
+    });
     Snapshot {
         enabled: true,
         access: Access::Review,
@@ -137,6 +152,7 @@ fn sample() -> Snapshot {
             .into(),
         feed: "No downloaded ranges in this session.".into(),
         result: None,
+        session_after_id: Some(0),
     }
 }
 
@@ -162,12 +178,12 @@ impl State {
             return;
         }
         let screen = match scene {
-            "app" => Screen::Warnings,
+            "app" | "off" | "denied" | "stale" => Screen::Warnings,
             "files" => Screen::Files,
             "network" => Screen::Network,
-            "investigation" => Screen::Investigation,
+            "investigation" | "missing-evidence" => Screen::Investigation,
             "graph" => Screen::Graph,
-            "studio" => Screen::Studio,
+            "studio" | "studio-finding" => Screen::Studio,
             "replay" => Screen::Replay,
             "tools" => Screen::Tools,
             "settings" => Screen::Settings,
@@ -175,29 +191,75 @@ impl State {
         };
         self.backend_kind = fleetworks_workstation::native::BackendKind::Local;
         self.advertise_watch_fixture();
+        self.local_backend.state_dir = Some("/fixture/disposable-workstation".into());
+        let mut snapshot = sample();
+        if scene == "off" || scene == "denied" {
+            snapshot.enabled = false;
+            snapshot.access = Access::Offline;
+            snapshot.session_after_id = None;
+            snapshot.status = "Monitoring off".into();
+        }
+        if scene == "denied" {
+            if let Some(capabilities) = &mut self.connection.capabilities {
+                capabilities
+                    .permissions
+                    .retain(|permission| *permission != Permission::MaintainBackend);
+            }
+        }
+        if scene == "missing-evidence" {
+            snapshot
+                .observations
+                .retain(|record| ![9, 10].contains(&record.id));
+        }
         self.watch = WatchState {
             screen: Some(screen),
             scope: self.registration.context.clone(),
-            selected: matches!(
-                screen,
-                Screen::Investigation | Screen::Graph | Screen::Replay | Screen::Tools
-            )
+            selected: (scene == "studio-finding"
+                || matches!(
+                    screen,
+                    Screen::Investigation | Screen::Graph | Screen::Replay | Screen::Tools
+                ))
             .then_some(21),
-            snapshot: Some(sample()),
+            snapshot: Some(snapshot),
+            received_at: Some(if scene == "stale" {
+                -super::STALE_SECONDS
+            } else {
+                self.clock
+            }),
             ..Default::default()
         };
+        if scene == "studio-finding" {
+            self.watch.return_path.push(super::ReturnPoint {
+                screen: Screen::Investigation,
+                selected: Some(21),
+                offset: 0,
+                scroll: 0.0,
+                opener: "watch-open-studio".into(),
+            });
+        }
         self.page = screen.page();
     }
 }
 
 impl WatchState {
-    pub(super) fn simulate(&mut self, command: Command) {
+    pub(super) fn simulate(&mut self, command: Command, now: f64) {
         let snapshot = self.snapshot.get_or_insert_with(sample);
+        self.received_at = Some(now);
         self.result = None;
         match command {
             Command::Status => {}
-            Command::Start => snapshot.enabled = true,
-            Command::Stop => snapshot.enabled = false,
+            Command::Start => {
+                if !snapshot.enabled {
+                    snapshot.session_after_id =
+                        Some(snapshot.observations.last().map_or(0, |row| row.id));
+                    snapshot.enabled = true;
+                }
+            }
+            Command::Stop => {
+                snapshot.session_after_id = None;
+                snapshot.enabled = false;
+                snapshot.status = "Monitoring off".into();
+            }
             Command::Configure { access } => snapshot.access = access,
             Command::Review { id, reviewed } => {
                 if let Some(record) = snapshot

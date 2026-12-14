@@ -38,6 +38,12 @@ fn press(runtime: &mut rune::Runtime<State>, key: &str) {
     runtime.frame(0.5);
 }
 
+fn has_status(runtime: &rune::Runtime<State>, status: &str) -> bool {
+    runtime.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("watch-session-status") && node.label() == Some(status)
+    })
+}
+
 #[test]
 fn watch_scenes_expose_navigation_in_both_window_sizes() {
     for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -85,6 +91,53 @@ fn keyboard_investigation_keeps_the_record_across_graph_and_replay() {
 }
 
 #[test]
+fn selected_warning_returns_from_studio_without_reviewing_it() {
+    for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        let mut app = runtime("app", size);
+        press(&mut app, "watch-inspect-21");
+        assert!(app.find("watch-send-attempts").is_some());
+        press(&mut app, "watch-open-studio");
+        assert_eq!(app.state.page, Page::Brain);
+        assert_eq!(app.state.watch.selected, Some(21));
+        assert!(app.find("watch-history-decision").is_some());
+        press(&mut app, "watch-history-decision");
+        press(&mut app, "watch-back");
+        assert_eq!(app.state.page, Page::Watch);
+        assert_eq!(app.state.watch.screen, Some(Screen::Investigation));
+        assert_eq!(app.state.watch.selected, Some(21));
+        assert!(!app.state.watch.record(21).unwrap().reviewed);
+        assert!(app
+            .elements()
+            .iter()
+            .any(|node| { node.key.as_deref() == Some("watch-open-studio") && node.focused }));
+        press(&mut app, "watch-review");
+        assert!(app.state.watch.record(21).unwrap().reviewed);
+    }
+}
+
+#[test]
+fn off_denied_and_stale_snapshots_are_labeled_without_hiding_evidence() {
+    let size = (640.0, 480.0);
+    let off = runtime("off", size);
+    assert!(has_status(&off, "Off"));
+    assert!(off.find("watch-start").is_some());
+    assert!(off.find("watch-inspect-21").is_some());
+
+    let denied = runtime("denied", size);
+    assert!(has_status(&denied, "Off"));
+    assert!(denied.find("watch-start").is_none());
+    assert!(denied.find("watch-inspect-21").is_some());
+
+    let stale = runtime("stale", size);
+    assert!(has_status(&stale, "Snapshot stale"));
+    assert!(!has_status(&stale, "Observing"));
+    assert!(stale.find("watch-inspect-21").is_some());
+
+    let missing = runtime("missing-evidence", size);
+    assert!(missing.find("watch-missing-evidence").is_some());
+}
+
+#[test]
 fn stopping_and_reopening_does_not_start_collection_without_confirmation() {
     let mut app = runtime("app", (640.0, 480.0));
     press(&mut app, "watch-stop");
@@ -95,7 +148,10 @@ fn stopping_and_reopening_does_not_start_collection_without_confirmation() {
     assert!(!app.state.watch.snapshot.as_ref().unwrap().enabled);
     press(&mut app, "watch-start");
     press(&mut app, "watch-confirm");
-    assert!(app.state.watch.snapshot.as_ref().unwrap().enabled);
+    let current = app.state.watch.snapshot.as_ref().unwrap();
+    assert!(current.enabled);
+    assert_eq!(current.session_after_id, Some(22));
+    assert!(!app.state.watch.record(21).unwrap().reviewed);
 }
 
 #[test]
@@ -108,7 +164,7 @@ fn preview_is_bound_to_an_exact_digest_and_access_mode() {
     let preview = watch.confirm.clone().unwrap();
     let mut response = watch.snapshot.clone().unwrap();
     response.access = Access::Offline;
-    watch.receive(Ok(response.clone()));
+    watch.receive(Ok(response.clone()), 1.0);
     assert!(!watch.valid_confirmation(&preview));
     assert!(watch.confirm.is_none());
     response.access = Access::Review;
@@ -118,7 +174,7 @@ fn preview_is_bound_to_an_exact_digest_and_access_mode() {
         .find(|r| r.id == 9)
         .unwrap()
         .sha256 = Some("0".repeat(64));
-    watch.receive(Ok(response));
+    watch.receive(Ok(response), 2.0);
     assert!(!watch.valid_confirmation(&preview));
 }
 
@@ -142,7 +198,15 @@ fn read_only_access_prevents_mutation_and_scope_loss_hides_the_snapshot() {
     assert!(state.watch.result.is_some());
     state.watch_command(Command::Stop);
     assert!(state.watch.snapshot.as_ref().unwrap().enabled);
+    assert_eq!(
+        state
+            .unreviewed_watch_warnings()
+            .next()
+            .map(|warning| warning.id),
+        Some(21)
+    );
     state.registration.context = None;
     assert!(!state.watch_scope_matches());
     assert!(!state.watch_supported());
+    assert!(state.unreviewed_watch_warnings().next().is_none());
 }

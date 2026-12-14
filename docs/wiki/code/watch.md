@@ -13,9 +13,9 @@ Start the Embedded companion and register the workstation. Open **Vigil** from t
 ## Investigating a warning
 
 1. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
-2. Inspect the selected record and the results of the local check. Use the graph to explore related observations. A host mentioned in a file and requested by a tool shows a correlation. It cannot establish that the file ran.
-3. Use **Vigil tools** to compare prior evidence. The original decision is preserved. A replay can use less evidence once older records expire.
-4. Open the **Vigil** collection under **Data** to review history, hourly interface activity and decisions. Marking a warning reviewed preserves the record until eviction.
+2. Select **Investigate** to inspect the warning rule and the policy-selected local check. Registered sends show the retained attempts, timestamps and available job reference. The job link resolves through the current authorized job view. The records establish attempts and leave their outcomes unknown. The graph shows recorded associations and candidate connections.
+3. Select **Open in Vigil Studio** for the selected warning’s retained observations and decision replay. **Back to finding** restores the warning and the invoking control. Earlier linked records can fall outside the retained snapshot. **Mark reviewed** changes the review status while preserving the original observation and decision.
+4. Open the **Vigil** collection under **Data** to browse history, hourly interface activity and decisions independently. The app shows observation and warning timestamps separately. A warning from before the current sampler started remains in earlier-session history. A stale snapshot shows retained observations and their timestamps.
 
 ## Scope and gaps
 

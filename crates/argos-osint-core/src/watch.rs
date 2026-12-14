@@ -77,13 +77,18 @@ impl Session {
         })
     }
 
+    /// Largest committed observation ID at the point a new sampler starts.
+    pub fn latest_observation_id(&self) -> u64 {
+        self.recent.last().map_or(0, |row| row.id)
+    }
+
     pub async fn record(&mut self, mut rows: Vec<Observation>) -> Result<()> {
         ensure!(
             rows.len() <= store::MAX_BATCH,
             "Watch observation limit exceeded"
         );
         let start = self.recent.len();
-        let mut id = self.recent.last().map_or(0, |row| row.id);
+        let mut id = self.latest_observation_id();
         for mut row in rows.drain(..) {
             id += 1;
             row.id = id;
@@ -194,6 +199,7 @@ impl Session {
             feed: self.intelligence.status(),
             model: model::VERSION.into(),
             result,
+            session_after_id: None,
         })
     }
 }

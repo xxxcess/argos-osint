@@ -217,6 +217,12 @@ pub(crate) struct ActivityState {
 }
 
 impl ActivityState {
+    pub(crate) fn restore_scroll(&self, tx: &mut Tx) {
+        if let Some(scroll) = self.scroll.get() {
+            tx.scroll_to_y(FEED_SCROLL, scroll.offset);
+        }
+    }
+
     fn visible_limit(&self) -> usize {
         (self.older_pages + 1) * PAGE_SIZE
     }
@@ -811,6 +817,9 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
     material::glass_panel(
         rune::col()
             .key(PANEL)
+            .on_key(|_: &mut State, event, tx| {
+                crate::workstation_status::reveal_panel_on_tab(event, tx, PANEL)
+            })
             .w_full()
             .min_h(0.0)
             .radius(12.0)
@@ -910,7 +919,9 @@ fn toolbar(activity: &ActivityState, preferences: ViewPreferences, kit: &Kit) ->
     }
     let search = TextInput::new(&activity.query)
         .placeholder("Search activity")
-        .on_key(crate::workstation_status::reveal_work_on_tab)
+        .on_key(|_: &mut State, event, tx| {
+            crate::workstation_status::reveal_panel_on_tab(event, tx, PANEL)
+        })
         .height(28.0)
         .on_edit(|state: &mut State| &mut state.workstation_activity.query)
         .on_change(|state: &mut State, tx| {

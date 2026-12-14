@@ -1777,6 +1777,9 @@ mod native {
                     state.setup_advanced_open = false;
                 }),
                 ("inbox-drawer", inbox),
+                ("inbox-import-recovery", |state| {
+                    analysis_scene(state, "inbox-import-recovery")
+                }),
                 ("inbox-qa-off-embedded", |state| {
                     inbox_qa_off(state, BackendKind::Local);
                 }),

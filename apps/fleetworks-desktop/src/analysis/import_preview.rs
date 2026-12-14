@@ -11,7 +11,8 @@ use tokio::io::AsyncReadExt;
 // Account for escaped quotes, delimiters and the optional UTF-8 BOM.
 const HEADER_LIMIT: usize = MAX_ANALYSIS_FIELDS * (2 * MAX_ANALYSIS_FIELD_BYTES + 3) + 5;
 const INVALID_HEADER: &str = "Could not preview a valid header";
-const INVALID_ENCODING: &str = "The header is not UTF-8. Save the file as UTF-8, then reselect it.";
+pub(super) const INVALID_ENCODING: &str =
+    "The header is not UTF-8. Save the file as UTF-8, then reselect it.";
 
 pub(super) async fn read(path: PathBuf, delimiter: CsvDelimiter) -> Result<Vec<String>, String> {
     let unavailable = "Could not preview the selected file";

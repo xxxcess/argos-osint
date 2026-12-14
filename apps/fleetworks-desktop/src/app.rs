@@ -568,6 +568,9 @@ impl State {
 
     pub(crate) fn navigate_destination(&mut self, page: Page, tx: &mut Tx) {
         self.navigate(page);
+        if page == Page::Workstation {
+            self.restore_workstation_scroll(tx);
+        }
         // Land the new layout on this frame while the center pane runs its entrance.
         tx.motion(Spring::NONE);
     }
@@ -1566,6 +1569,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if state.dismiss_docked_inbox_on_escape(event, tx) {
+            return true;
+        }
+        if state.page == Page::Brain
+            && state.analysis.data == Some(crate::analysis::DataPage::Import)
+        {
+            if !tx.key_repeat() {
+                state.close_analysis_data(tx);
+            }
             return true;
         }
     }

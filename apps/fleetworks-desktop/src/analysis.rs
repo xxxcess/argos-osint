@@ -71,6 +71,12 @@ pub(crate) struct CsvImport {
     pub(crate) uploading: bool,
     pub(crate) error: Option<String>,
     pub(crate) headers: Load<Vec<String>>,
+    issue_revision: Option<u64>,
+}
+
+enum ImportReturn {
+    Inbox(Page),
+    Workstation(String),
 }
 
 pub(crate) struct ProductModal {
@@ -131,6 +137,9 @@ pub(crate) struct AnalysisState {
     workspace_generation: u64,
     run_generation: u64,
     import_generation: u64,
+    upload_generation: u64,
+    import_issue_revision: u64,
+    import_return: Option<ImportReturn>,
     preview_generation: u64,
     next_status_at: f64,
     next_profile_at: f64,
@@ -317,6 +326,18 @@ fn imported_title(path: &Path) -> String {
     }
 }
 
+fn analysis_import_error(error: ClientError) -> String {
+    match error {
+        ClientError::Status(422) => "CSV validation failed. Check that the file is UTF-8, has a header row, and uses the selected delimiter, then try again.".to_owned(),
+        ClientError::RequestTooLarge => "This file exceeds the 1 GiB upload limit.".to_owned(),
+        ClientError::InvalidRequest => "Choose a readable, nonempty CSV or TSV file.".to_owned(),
+        ClientError::Status(401 | 403) => "Workstation access changed. Reconnect the authorized Embedded folder before retrying.".to_owned(),
+        ClientError::Status(409 | 429 | 507) => "The companion could not admit the import. Wait for other imports and check available storage before retrying.".to_owned(),
+        ClientError::Transport | ClientError::Timeout => "The companion did not confirm the import. Reconnect and check Data before retrying the file.".to_owned(),
+        _ => format!("CSV ingestion failed ({error}). Check the Embedded connection and retry."),
+    }
+}
+
 impl State {
     /// Gate discovery on the registered local companion's feature metadata.
     pub(crate) fn analysis_supported(&self) -> bool {
@@ -447,20 +468,97 @@ impl State {
         }
     }
 
+    pub(crate) fn analysis_data_back_label(&self) -> &'static str {
+        match &self.analysis.import_return {
+            Some(ImportReturn::Inbox(_)) => "Back to Inbox",
+            Some(ImportReturn::Workstation(_)) => "Back to Workstation",
+            None => "Back to Data",
+        }
+    }
+
     pub(crate) fn close_analysis_data(&mut self, tx: &mut Tx) {
         self.analysis.data = None;
         self.hide_analysis_exploration();
         self.analysis.stage();
-        self.analysis.csv.path = None;
-        self.analysis.csv.headers = Load::Idle;
         self.analysis.preview_request = None;
         self.analysis.import_generation = self.analysis.import_generation.wrapping_add(1);
+        if !self.analysis.csv.uploading && self.analysis.csv.issue_revision.is_none() {
+            self.analysis.csv = CsvImport::default();
+        }
         self.refresh_analysis_catalog();
         let opener = self.data_catalog.analysis_opener.take();
-        self.restore_data_catalog(opener.as_ref(), tx);
+        match self.analysis.import_return.take() {
+            Some(ImportReturn::Inbox(page)) => {
+                self.navigate_destination(page, tx);
+                if !self.restore_suspended_inbox(tx) {
+                    tx.focus(
+                        self.shell_focus_anchor(),
+                        tx.by_keys() || tx.focus_visible(),
+                    );
+                }
+            }
+            Some(ImportReturn::Workstation(opener)) => {
+                self.navigate_destination(Page::Workstation, tx);
+                if self.analysis_import_issue().is_some() {
+                    tx.scroll_into_view(opener.clone());
+                    tx.focus(opener, tx.by_keys() || tx.focus_visible());
+                } else {
+                    tx.focus("nav-workstation", tx.by_keys() || tx.focus_visible());
+                }
+            }
+            None => self.restore_data_catalog(opener.as_ref(), tx),
+        }
+    }
+
+    /// A local import issue is only available to the current registered workspace.
+    pub(crate) fn analysis_import_issue(&self) -> Option<(u64, &str)> {
+        if !self.analysis_can_import() || self.registration.context.is_none() {
+            return None;
+        }
+        let csv = &self.analysis.csv;
+        let detail = csv.error.as_deref().or(match &csv.headers {
+            Load::Failed(detail) => Some(detail.as_str()),
+            _ => None,
+        })?;
+        Some((csv.issue_revision?, detail))
+    }
+
+    fn record_analysis_import_issue(&mut self) {
+        let revision = self.analysis.import_issue_revision.wrapping_add(1);
+        self.analysis.import_issue_revision = revision;
+        self.analysis.csv.issue_revision = Some(revision);
+    }
+
+    pub(crate) fn repair_analysis_import_from_inbox(
+        &mut self,
+        revision: u64,
+        opener: String,
+        tx: &mut Tx,
+    ) {
+        if self.analysis_import_issue().map(|(id, _)| id) != Some(revision) {
+            return;
+        }
+        let page = self.page;
+        self.suspend_inbox_for_destination(opener);
+        self.show_analysis_import(Some(ImportReturn::Inbox(page)), tx);
+    }
+
+    pub(crate) fn repair_analysis_import_from_workstation(
+        &mut self,
+        revision: u64,
+        opener: String,
+        tx: &mut Tx,
+    ) {
+        if self.analysis_import_issue().map(|(id, _)| id) == Some(revision) {
+            self.show_analysis_import(Some(ImportReturn::Workstation(opener)), tx);
+        }
     }
 
     pub(crate) fn open_analysis_import(&mut self, tx: &mut Tx) {
+        self.show_analysis_import(None, tx);
+    }
+
+    fn show_analysis_import(&mut self, return_to: Option<ImportReturn>, tx: &mut Tx) {
         if !self.analysis_can_import() {
             return;
         }
@@ -469,10 +567,11 @@ impl State {
         self.data_catalog.analysis_opener = Some(CatalogOpener::Ingest);
         self.analysis.data = Some(DataPage::Import);
         self.analysis.import_generation = self.analysis.import_generation.wrapping_add(1);
-        if !self.analysis.csv.uploading {
+        self.analysis.import_return = return_to;
+        if !self.analysis.csv.uploading && self.analysis.csv.issue_revision.is_none() {
             self.analysis.csv = CsvImport::default();
         }
-        tx.focus("analysis-choose-csv", tx.focus_visible());
+        tx.focus("analysis-choose-csv", tx.by_keys() || tx.focus_visible());
     }
 
     pub(crate) fn choose_analysis_csv(&mut self, tx: &mut Tx) {
@@ -504,6 +603,7 @@ impl State {
                     Ok(Some(path)) => {
                         state.analysis.csv.path = Some(path);
                         state.analysis.csv.error = None;
+                        state.analysis.csv.issue_revision = None;
                         state.preview_analysis_csv();
                         tx.focus("analysis-import-submit", tx.focus_visible());
                     }
@@ -520,6 +620,8 @@ impl State {
     pub(crate) fn set_analysis_delimiter(&mut self, delimiter: CsvDelimiter) {
         if !self.analysis.csv.uploading && self.analysis.csv.delimiter != delimiter {
             self.analysis.csv.delimiter = delimiter;
+            self.analysis.csv.error = None;
+            self.analysis.csv.issue_revision = None;
             self.preview_analysis_csv();
         }
     }
@@ -545,7 +647,15 @@ impl State {
                 state.analysis.preview_request = None;
                 state.analysis.csv.headers = match result {
                     Ok(headers) => Load::Ready(headers),
-                    Err(error) => Load::Failed(error),
+                    Err(error) => {
+                        if error == import_preview::INVALID_ENCODING
+                            && !state.analysis.csv.uploading
+                            && state.analysis.csv.issue_revision.is_none()
+                        {
+                            state.record_analysis_import_issue();
+                        }
+                        Load::Failed(error)
+                    }
                 };
             },
         );
@@ -568,8 +678,11 @@ impl State {
         let title = imported_title(&path);
         let delimiter = self.analysis.csv.delimiter;
         let generation = self.analysis.import_generation;
+        self.analysis.upload_generation = self.analysis.upload_generation.wrapping_add(1);
+        let upload = self.analysis.upload_generation;
         self.analysis.csv.uploading = true;
         self.analysis.csv.error = None;
+        self.analysis.csv.issue_revision = None;
         self.analysis.import_request = self.analysis_launch(
             move |client| async move {
                 let file = tokio::fs::OpenOptions::new()
@@ -582,12 +695,12 @@ impl State {
                 client
                     .upload_analysis_csv(file, title, delimiter)
                     .await
-                    .map_err(|error| match error {
-                        ClientError::Status(422) => "CSV validation failed. Check that the file is UTF-8, has a header row, and uses the selected delimiter, then try again.".to_owned(),
-                        _ => error.to_string(),
-                    })
+                    .map_err(analysis_import_error)
             },
             move |state, result| {
+                if state.analysis.upload_generation != upload {
+                    return;
+                }
                 state.analysis.csv.uploading = false;
                 state.analysis.import_request = None;
                 match result {
@@ -602,18 +715,40 @@ impl State {
                             state.refresh_dataset_profile();
                             state.reveal_control("analysis-profile-title");
                         }
-                        state.analysis.csv.path = None;
-                        state.analysis.csv.headers = Load::Idle;
+                        state.analysis.csv = CsvImport::default();
                         state.refresh_analysis_catalog();
                     }
-                    Err(error) => state.analysis.csv.error = Some(error),
+                    Err(error) => {
+                        state.analysis.csv.error = Some(error);
+                        state.record_analysis_import_issue();
+                    }
                 }
             },
         );
         if self.analysis.import_request.is_none() {
             self.analysis.csv.uploading = false;
-            self.analysis.csv.error = Some("CSV ingestion is unavailable".to_owned());
+            self.analysis.csv.error = Some(
+                "CSV ingestion is unavailable. Check the Embedded connection and retry.".to_owned(),
+            );
+            self.record_analysis_import_issue();
         }
+    }
+
+    pub(crate) fn cancel_analysis_csv(&mut self, tx: &mut Tx) {
+        if !self.analysis_can_import() || !self.analysis.csv.uploading {
+            return;
+        }
+        // Dropping the task also drops the client's staged-upload guard. An
+        // already committed import remains content-addressed in the catalog.
+        self.analysis.upload_generation = self.analysis.upload_generation.wrapping_add(1);
+        self.analysis.import_request = None;
+        self.analysis.csv.uploading = false;
+        self.analysis.csv.error = Some(
+            "Import interrupted. Check Data for a completed import or retry this file.".to_owned(),
+        );
+        self.record_analysis_import_issue();
+        self.refresh_analysis_catalog();
+        tx.focus("analysis-choose-csv", tx.by_keys() || tx.focus_visible());
     }
 
     pub(crate) fn open_analysis_profile(&mut self, key: DatasetKey, tx: &mut Tx) {
@@ -2423,6 +2558,62 @@ mod tests {
             let [x, _, width, _] = child.rect;
             assert!(x >= button.rect[0] && x + width <= button.rect[0] + button.rect[2]);
         }
+    }
+
+    #[test]
+    fn import_notice_reuses_the_current_draft_and_restores_the_inbox_action() {
+        let mut runtime = runtime("import", (640.0, 480.0));
+        let path = runtime.state.analysis.csv.path.clone();
+        runtime.update(|state, tx| {
+            state.analysis.csv.headers =
+                Load::Failed(super::import_preview::INVALID_ENCODING.to_owned());
+            state.record_analysis_import_issue();
+            state.close_analysis_data(tx);
+            state.navigate_destination(Page::Workstation, tx);
+            state.observe_inbox_snapshot();
+            state.open_inbox();
+        });
+        runtime.frame(0.2);
+        assert_eq!(runtime.state.inbox.unread(), 1);
+        let id = runtime.state.inbox.latest_notice_id();
+        let action = format!("inbox-item-{id}-fix");
+        runtime.update(|state, _| {
+            state.observe_inbox_snapshot();
+            assert_eq!(
+                state.inbox.latest_notice_id(),
+                id,
+                "same failure was duplicated"
+            );
+        });
+
+        press(&mut runtime, &action);
+        assert_eq!(runtime.state.analysis.data, Some(DataPage::Import));
+        assert_eq!(runtime.state.analysis.csv.path, path);
+        assert!(!runtime.state.inbox.open);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Back to Inbox"));
+
+        runtime.update(State::close_analysis_data);
+        runtime.frame(0.6);
+        assert!(runtime.state.inbox.open);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(action.as_str()) && element.focused }));
+        let (revision, _) = runtime
+            .state
+            .analysis_import_issue()
+            .expect("retryable failure");
+        runtime.update(|state, tx| {
+            state.invalidate_origin();
+            state.repair_analysis_import_from_inbox(revision, action.clone(), tx);
+        });
+        runtime.frame(0.7);
+        assert!(runtime.state.analysis_import_issue().is_none());
+        assert!(runtime.state.analysis.data.is_none());
+        assert_eq!(runtime.state.inbox.unread(), 0);
     }
 
     #[test]

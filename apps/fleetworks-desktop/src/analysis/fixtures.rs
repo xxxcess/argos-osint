@@ -969,7 +969,7 @@ impl State {
                 });
                 return true;
             }
-            "import" => {
+            "import" | "inbox-import-recovery" => {
                 let source = delivery_fixture();
                 self.page = Page::Brain;
                 self.analysis.data = Some(DataPage::Import);
@@ -977,6 +977,15 @@ impl State {
                 self.analysis.csv.path = Some(source.title.into());
                 self.analysis.csv.delimiter = CsvDelimiter::Auto;
                 self.analysis.csv.headers = Load::Ready(source.fields);
+                if scene == "inbox-import-recovery" {
+                    self.analysis.data = None;
+                    self.analysis.csv.headers =
+                        Load::Failed(super::import_preview::INVALID_ENCODING.to_owned());
+                    self.record_analysis_import_issue();
+                    self.page = Page::Workstation;
+                    self.observe_inbox_snapshot();
+                    self.open_inbox();
+                }
                 return true;
             }
             "actors-profile" => {

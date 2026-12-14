@@ -20,6 +20,7 @@ use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QA_MAX_INBOX_NOTIFICATION_GROUPS;
 use fleetworks_contracts::chat::QA_MAX_INBOX_NOTIFICATION_ITEMS;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::job_display_name;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
@@ -32,6 +33,8 @@ use rune::KeyEvent;
 use rune::TextEdit;
 use rune::Tx;
 use rune_kit::shell::TOOLBAR_HEIGHT;
+use rune_kit::Button;
+use rune_kit::ButtonVariant;
 use rune_kit::ControlSize;
 use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
@@ -90,6 +93,8 @@ enum Topic {
     Connection,
     Job(String),
     Readiness(ReadinessCheckId),
+    Import(u64),
+    Watch(u64),
 }
 
 impl Topic {
@@ -98,6 +103,8 @@ impl Topic {
             Self::Connection => "inbox-group-connection".into(),
             Self::Job(id) => format!("inbox-group-job-{id}"),
             Self::Readiness(check) => format!("inbox-group-readiness-{}", readiness_name(*check)),
+            Self::Import(_) => "inbox-group-import".into(),
+            Self::Watch(id) => format!("inbox-group-watch-{id}"),
         }
     }
 }
@@ -228,6 +235,15 @@ pub(crate) enum ChatPopoutOpener {
     Thread(QaThreadScope),
 }
 
+struct InboxReturn {
+    control: String,
+    context: RegisteredContext,
+    tab: DrawerTab,
+    opener: Option<&'static str>,
+    epoch: u64,
+    origin: u64,
+}
+
 #[derive(Default)]
 pub struct Inbox {
     items: VecDeque<Item>,
@@ -249,6 +265,9 @@ pub struct Inbox {
     inline_dock_width: Option<f32>,
     focus_on_open: bool,
     focus_return: Option<&'static str>,
+    destination_return: Option<InboxReturn>,
+    last_import_issue: Option<u64>,
+    last_watch_warning: Option<u64>,
     query: TextEdit,
     services_query: TextEdit,
     notifications_scroll: Rc<Cell<f32>>,
@@ -284,7 +303,7 @@ impl Inbox {
             let check = match &item.topic {
                 Topic::Connection => None,
                 Topic::Readiness(check) => Some(*check),
-                Topic::Job(_) => return None,
+                Topic::Job(_) | Topic::Import(_) | Topic::Watch(_) => return None,
             };
             Some(WorkstationNotice {
                 check,
@@ -320,6 +339,7 @@ impl Inbox {
                 Topic::Connection => Connection,
                 Topic::Job(_) => Jobs,
                 Topic::Readiness(check) => Readiness(*check),
+                Topic::Import(_) | Topic::Watch(_) => continue,
             };
             let severity = match item.tone {
                 StatusTone::Err => Critical,
@@ -438,6 +458,7 @@ impl Inbox {
         self.services_scroll.set(0.0);
         self.selected = None;
         self.focus_on_open = false;
+        self.destination_return = None;
         self.clear_focus_return();
     }
 
@@ -470,6 +491,9 @@ impl Inbox {
         self.notifications_scroll.set(0.0);
         self.services_scroll.set(0.0);
         self.link = Link::Unknown;
+        self.destination_return = None;
+        self.last_import_issue = None;
+        self.last_watch_warning = None;
         self.known_jobs.clear();
         self.known_job_order.clear();
         self.known_notice_keys.clear();
@@ -477,6 +501,38 @@ impl Inbox {
         self.seen_job_events.clear();
         self.expanded.clear();
         self.selected = None;
+    }
+
+    fn sync_import_issue(&mut self, current: Option<(u64, &str)>, now: f64) -> bool {
+        let revision = current.map(|(revision, _)| revision);
+        if self.last_import_issue == revision {
+            return false;
+        }
+        self.last_import_issue = revision;
+        self.items
+            .retain(|item| !matches!(item.topic, Topic::Import(_)));
+        self.retain_visible_selection();
+        if let Some((revision, detail)) = current {
+            let topic = Topic::Import(revision);
+            self.expanded.insert(topic.clone());
+            self.push(
+                topic,
+                "Dataset import".into(),
+                "Import needs attention".into(),
+                detail.to_owned(),
+                now,
+                StatusTone::Warn,
+            );
+        }
+        true
+    }
+
+    fn notice_matches(&self, id: u64, topic: &Topic) -> bool {
+        self.open
+            && self
+                .items
+                .iter()
+                .any(|item| item.id == id && &item.topic == topic)
     }
 
     fn record_known_job(&mut self, id: String, state: String) {
@@ -860,8 +916,11 @@ impl State {
     }
 
     pub(crate) fn inbox_available(&self) -> bool {
-        self.connection_profiles.embedded_target_selected
-            && (!self.is_local_backend() || self.connected())
+        if self.is_local_backend() {
+            self.connection_profiles.embedded_target_selected && self.connected()
+        } else {
+            self.connection_profiles.embedded_target_selected || self.connected()
+        }
     }
 
     pub(crate) fn open_inbox(&mut self) {
@@ -872,6 +931,9 @@ impl State {
     }
 
     pub(crate) fn open_inbox_from(&mut self, trigger: &'static str) {
+        if self.inbox.destination_return.is_some() {
+            self.inbox.close();
+        }
         self.inbox_qa.reset_transcript_view();
         self.inbox.open = true;
         self.inbox.focus_return = Some(trigger);
@@ -896,6 +958,74 @@ impl State {
         self.inbox_qa.reset_transcript_view();
         self.inbox_qa.close_thread_list();
         tx.focus(trigger, tx.focus_visible());
+    }
+
+    /// Hide the Inbox for a contextual route while retaining the notification list position.
+    pub(crate) fn suspend_inbox_for_destination(&mut self, control: String) {
+        let Some(context) = self
+            .registration
+            .context
+            .clone()
+            .filter(|_| self.inbox.open)
+        else {
+            return;
+        };
+        self.inbox.open = false;
+        self.inbox.clear_chat_popout();
+        self.inbox.focus_on_open = false;
+        self.inbox.destination_return = Some(InboxReturn {
+            control,
+            context,
+            tab: self.inbox.tab,
+            opener: self.inbox.focus_return,
+            epoch: self.connection.epoch,
+            origin: self.origin_revision(),
+        });
+    }
+
+    pub(crate) fn restore_suspended_inbox(&mut self, tx: &mut Tx) -> bool {
+        let Some(return_to) = self.inbox.destination_return.take() else {
+            return false;
+        };
+        if !self.inbox_available()
+            || self.connection.epoch != return_to.epoch
+            || self.origin_revision() != return_to.origin
+            || self
+                .registration
+                .context
+                .as_ref()
+                .is_none_or(|context| !context.same_request_context(&return_to.context))
+        {
+            return false;
+        }
+        self.inbox.open = true;
+        self.inbox.tab = return_to.tab;
+        self.inbox.focus_return = return_to.opener;
+        self.restore_inbox_tab_scroll(tx);
+        let control = return_to
+            .control
+            .strip_prefix("inbox-item-")
+            .and_then(|suffix| suffix.split_once('-'))
+            .and_then(|(id, action)| Some((id.parse::<u64>().ok()?, action)))
+            .and_then(|(id, action)| {
+                let item = self.inbox.items.iter().find(|item| item.id == id)?;
+                let available = match (&item.topic, action) {
+                    (Topic::Import(revision), "fix") => self
+                        .analysis_import_issue()
+                        .is_some_and(|(id, _)| id == *revision),
+                    (Topic::Job(job), "review") => self.can_review_inbox_analysis_job(job),
+                    (Topic::Job(job), "ask") => self.can_ask_inbox_analysis_job(job),
+                    _ => false,
+                };
+                Some(if available {
+                    return_to.control.clone()
+                } else {
+                    format!("inbox-item-{id}-row")
+                })
+            })
+            .unwrap_or_else(|| CLOSE_TOGGLE.into());
+        tx.focus(control, tx.by_keys() || tx.focus_visible());
+        true
     }
 
     pub(crate) fn open_inbox_chat_popout(&mut self, opener: ChatPopoutOpener, tx: &mut Tx) {
@@ -1268,7 +1398,44 @@ impl State {
             },
         );
         self.drive_job_notice_history();
+        let import = self
+            .analysis_import_issue()
+            .map(|(revision, detail)| (revision, detail.to_owned()));
+        changed |= self.inbox.sync_import_issue(
+            import.as_ref().map(|(id, detail)| (*id, detail.as_str())),
+            now,
+        );
+        changed |= self.observe_watch_notices(now);
         changed
+    }
+
+    fn observe_watch_notices(&mut self, now: f64) -> bool {
+        let since = self.inbox.last_watch_warning;
+        let mut warnings: Vec<_> = self
+            .unreviewed_watch_warnings()
+            .filter(|warning| since.is_none_or(|id| warning.id > id))
+            .take(MAX_ITEMS)
+            .map(|warning| (warning.id, warning.at_ms))
+            .collect();
+        if warnings.is_empty() {
+            return false;
+        }
+        warnings.sort_unstable_by_key(|&(id, _)| id);
+        self.inbox.last_watch_warning = warnings.last().map(|&(id, _)| id);
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        for (id, at_ms) in warnings {
+            let topic = Topic::Watch(id);
+            self.inbox.expanded.insert(topic.clone());
+            self.inbox.push(
+                topic,
+                "Vigil".into(),
+                "Security finding needs review".into(),
+                "Open the finding to see the rule and available evidence.".into(),
+                now - timestamp.saturating_sub(at_ms).max(0) as f64 / 1000.0,
+                StatusTone::Warn,
+            );
+        }
+        true
     }
 }
 
@@ -2444,6 +2611,115 @@ fn delete_job_notice_button(notice_id: u64, busy: bool, kit: &Kit) -> El {
         .key(format!("inbox-item-{notice_id}-delete"))
 }
 
+fn contextual_action(
+    item: &Item,
+    suffix: &str,
+    label: &str,
+    kit: &Kit,
+    run: impl Fn(&mut State, &str, &mut Tx) + Clone + 'static,
+) -> El {
+    let id = item.id;
+    let topic = item.topic.clone();
+    let key = format!("inbox-item-{id}-{suffix}");
+    let opener = key.clone();
+    let activate = move |state: &mut State, tx: &mut Tx| {
+        if state.inbox.notice_matches(id, &topic) {
+            run(state, &opener, tx);
+        }
+    };
+    let activate_key = activate.clone();
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .on_press_tx(activate)
+        .build(kit)
+        .key(key)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.mods != rune::Mods::default()
+                || (event.key != Key::Enter
+                    && !matches!(&event.key, Key::Text(text) if text == " "))
+            {
+                return false;
+            }
+            if !tx.key_repeat() {
+                activate_key(state, tx);
+            }
+            true
+        })
+}
+
+fn contextual_actions(item: &Item, state: &State, kit: &Kit) -> Option<El> {
+    let mut actions = rune::row().gap(6.0).flex_wrap().px(8.0).pb(4.0);
+    match &item.topic {
+        Topic::Import(revision)
+            if state
+                .analysis_import_issue()
+                .is_some_and(|(current, _)| current == *revision) =>
+        {
+            let revision = *revision;
+            actions = actions.child(contextual_action(
+                item,
+                "fix",
+                "Fix import",
+                kit,
+                move |state, opener, tx| {
+                    state.repair_analysis_import_from_inbox(revision, opener.to_owned(), tx);
+                },
+            ));
+        }
+        Topic::Watch(warning)
+            if state
+                .unreviewed_watch_warnings()
+                .any(|item| item.id == *warning) =>
+        {
+            let id = item.id;
+            let warning = *warning;
+            actions = actions.child(contextual_action(
+                item,
+                "investigate",
+                "Investigate",
+                kit,
+                move |state, _, tx| {
+                    if state
+                        .unreviewed_watch_warnings()
+                        .any(|item| item.id == warning)
+                    {
+                        state.inbox.mark_read(id);
+                        let opener = state.inbox_focus_return();
+                        state.close_inbox(tx);
+                        state.investigate_watch_warning(warning, opener, tx);
+                    }
+                },
+            ));
+        }
+        Topic::Job(job) if state.can_review_inbox_analysis_job(job) => {
+            let job_id = job.clone();
+            actions = actions.child(contextual_action(
+                item,
+                "review",
+                "Review product",
+                kit,
+                move |state, opener, tx| {
+                    state.review_inbox_analysis_job(&job_id, opener.to_owned(), tx);
+                },
+            ));
+            if state.can_ask_inbox_analysis_job(job) {
+                let job_id = job.clone();
+                actions = actions.child(contextual_action(
+                    item,
+                    "ask",
+                    "Ask Assistant",
+                    kit,
+                    move |state, opener, tx| {
+                        state.ask_inbox_analysis_job(&job_id, opener.to_owned(), tx);
+                    },
+                ));
+            }
+        }
+        _ => return None,
+    }
+    Some(actions)
+}
+
 fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     let id = item.id;
     let expanded = state.inbox.selected == Some(id);
@@ -2535,7 +2811,8 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
                 .children(item.job_notice.as_ref().map(|_| {
                     delete_job_notice_button(id, state.inbox.history.deleting.is_some(), kit)
                 })),
-        );
+        )
+        .children(contextual_actions(item, state, kit));
     if !expanded {
         return enter_from_below(entry.child(content), preferences);
     }

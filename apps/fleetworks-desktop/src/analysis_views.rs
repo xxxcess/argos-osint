@@ -238,14 +238,20 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
     crate::views::scroll(content, "analysis-data-scroll")
 }
 
-fn data_header(title: &str, icon: &'static Icon, preferences: ViewPreferences, kit: &Kit) -> El {
+fn data_header(
+    state: &State,
+    title: &str,
+    icon: &'static Icon,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     rune::row()
         .gap(10.0)
         .center_y()
         .flex_wrap()
         .w_full()
         .child(back_button(
-            "Back to Data",
+            state.analysis_data_back_label(),
             "analysis-data-back",
             State::close_analysis_data,
             preferences,
@@ -368,12 +374,25 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     );
     if csv.uploading {
         options = options.child(
-            glyph_label(
-                &icons::STOPWATCH,
-                quiet("Validating file…", kit).role("status"),
-                kit,
-            )
-            .key("analysis-import-progress"),
+            rune::row()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    glyph_label(
+                        &icons::STOPWATCH,
+                        quiet("Validating file…", kit).role("status"),
+                        kit,
+                    )
+                    .key("analysis-import-progress"),
+                )
+                .child(
+                    ActionButton::new("Cancel import")
+                        .key("analysis-import-cancel")
+                        .finish(MetalFinish::Gunmetal)
+                        .on_press_tx(State::cancel_analysis_csv)
+                        .build(kit, preferences, None),
+                ),
         );
     }
     if let Some(error) = &csv.error {
@@ -407,6 +426,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .w_full()
         .gap(9.0)
         .child(data_header(
+            state,
             "Ingest CSV",
             &icons::PAPERCLIP,
             preferences,
@@ -725,8 +745,8 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
         .w_full()
         .gap(8.0)
         .child(
-            data_header("Dataset Studio", &icons::DATA, preferences, kit).children(actors.then(
-                || {
+            data_header(state, "Dataset Studio", &icons::DATA, preferences, kit).children(
+                actors.then(|| {
                     ActionButton::new("Refresh dataset")
                         .key("analysis-refresh-actors")
                         .icon(&icons::REFRESH)
@@ -735,8 +755,8 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                         .disabled(refreshing)
                         .on_press(State::refresh_actor_dataset)
                         .build(kit, preferences, None)
-                },
-            )),
+                }),
+            ),
         )
         .children(state.analysis.profile_refresh_error.as_ref().map(|error| {
             line(format!("Could not refresh the dataset. {error}"), kit)
@@ -874,6 +894,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
 
 fn opening_job(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let body = rune::col().w_full().gap(8.0).child(data_header(
+        state,
         "Analysis job",
         &icons::JOBS,
         preferences,

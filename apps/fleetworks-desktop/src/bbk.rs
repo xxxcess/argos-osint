@@ -3149,7 +3149,7 @@ mod tests {
     }
 
     #[test]
-    fn workstation_apps_follow_health_and_only_ready_apps_can_launch() {
+    fn workstation_apps_follow_work_and_only_ready_apps_can_launch() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let workstation = runtime("workstation", size);
             let elements = workstation.elements();
@@ -3163,9 +3163,14 @@ mod tests {
             let health = rect("workstation-health-card");
             let apps = rect("workstation-apps");
             assert!(health[1] + health[3] <= apps[1], "{size:?}");
-            for key in ["workstation-active-work", "workstation-activity"] {
-                assert!(apps[1] + apps[3] <= rect(key)[1], "{key} at {size:?}");
+            for key in ["workstation-active-work", "workstation-attention"] {
+                let work = rect(key);
+                assert!(work[1] + work[3] <= apps[1], "{key} at {size:?}");
             }
+            assert!(
+                apps[1] + apps[3] <= rect("workstation-activity")[1],
+                "{size:?}"
+            );
             assert!(workstation.find("nav-apps").is_none());
             assert!(workstation.find("nav-bbk").is_none());
             assert!(workstation.find("workstation-app-open").is_some());
@@ -3241,6 +3246,7 @@ mod tests {
         const OPEN: &str = "workstation-app-open";
         const RESUME: &str = "workstation-app-resume";
         const JOBS: &str = "workstation-active-work-view-jobs";
+        const INBOX: &str = "workstation-attention-inbox";
         const OBSERVED: &str = "2026-01-01T00:00:00Z";
         for size in [(1200.0, 800.0), (640.0, 480.0)] {
             let mut app = runtime("workstation", size);
@@ -3272,6 +3278,11 @@ mod tests {
             });
             app.frame(0.1);
             assert_launcher_focus(&app, NEXT);
+            launcher_key(&mut app, Key::Tab, false, JOBS);
+            let has_inbox = app.state.inbox_available();
+            if has_inbox {
+                launcher_key(&mut app, Key::Tab, false, INBOX);
+            }
             launcher_key(&mut app, Key::Tab, false, OPEN);
             launcher_key(&mut app, Key::Enter, true, OPEN);
             app.repeat_key(rune::KeyEvent {
@@ -3298,7 +3309,11 @@ mod tests {
             app.frame(0.1);
             assert_launcher_focus(&app, "bbk-back");
             launcher_key(&mut app, Key::Enter, false, RESUME);
-            launcher_key(&mut app, Key::Tab, false, JOBS);
+            launcher_key(&mut app, Key::Tab, true, OPEN);
+            if has_inbox {
+                launcher_key(&mut app, Key::Tab, true, INBOX);
+            }
+            launcher_key(&mut app, Key::Tab, true, JOBS);
             let elements = app.elements();
             let rect = |key: &str| {
                 elements
@@ -3314,8 +3329,6 @@ mod tests {
                 focus_clearance >= 3.5,
                 "View jobs focus ring is clipped at {size:?}: {focus_clearance}"
             );
-            launcher_key(&mut app, Key::Tab, true, RESUME);
-            launcher_key(&mut app, Key::Tab, true, OPEN);
             launcher_key(&mut app, Key::Tab, true, NEXT);
         }
     }
@@ -3348,13 +3361,19 @@ mod tests {
                 tx.focus("workstation-active-work-view-jobs", true);
             });
             app.frame(0.1);
-            launcher_key(&mut app, Key::Tab, true, "apps-retry");
+            if app.state.inbox_available() {
+                launcher_key(&mut app, Key::Tab, false, "workstation-attention-inbox");
+            }
+            launcher_key(&mut app, Key::Tab, false, "apps-retry");
             launcher_key(&mut app, Key::Enter, false, "apps-retry");
             assert!(app.state.bbk.apps_refresh_at > app.state.clock);
+            if app.state.inbox_available() {
+                launcher_key(&mut app, Key::Tab, true, "workstation-attention-inbox");
+            }
             launcher_key(
                 &mut app,
                 Key::Tab,
-                false,
+                true,
                 "workstation-active-work-view-jobs",
             );
         }

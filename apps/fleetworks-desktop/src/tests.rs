@@ -646,6 +646,7 @@ fn workstation_controls_stay_fixed_below_the_scrolling_status_checks() {
         runtime.frame(0.1);
         let health = status_check_element(&runtime, "workstation-health-card");
         let active = status_check_element(&runtime, "workstation-active-work");
+        let attention = status_check_element(&runtime, "workstation-attention");
         let activity = status_check_element(&runtime, "workstation-activity");
         let viewport = status_check_element(&runtime, "workstation-body");
         assert_eq!(
@@ -667,12 +668,12 @@ fn workstation_controls_stay_fixed_below_the_scrolling_status_checks() {
         let gateway = status_check_element(&runtime, "readiness-gateway");
         let jobs = status_check_element(&runtime, "readiness-jobs");
         if size.0 > 1_000.0 {
-            assert_eq!(active.rect[1], activity.rect[1]);
-            assert!(active.rect[0] + active.rect[2] <= activity.rect[0]);
-            assert!((319.5..=440.5).contains(&active.rect[2]));
-            assert!(activity.rect[2] > active.rect[2]);
+            assert_eq!(active.rect[1], attention.rect[1]);
+            assert!(active.rect[0] + active.rect[2] <= attention.rect[0]);
+            assert!(activity.rect[1] >= attention.rect[1] + attention.rect[3]);
+            assert!((health.rect[2] - activity.rect[2]).abs() <= 0.5);
             assert!(
-                (health.rect[0] + health.rect[2] - activity.rect[0] - activity.rect[2]).abs()
+                (health.rect[0] + health.rect[2] - attention.rect[0] - attention.rect[2]).abs()
                     <= 0.5
             );
             assert_ne!(gateway.target[0], jobs.target[0]);
@@ -681,7 +682,9 @@ fn workstation_controls_stay_fixed_below_the_scrolling_status_checks() {
             assert_eq!(active.rect[0], activity.rect[0]);
             assert_eq!(health.rect[2], active.rect[2]);
             assert_eq!(active.rect[2], activity.rect[2]);
-            assert!(activity.rect[1] >= active.rect[1] + active.rect[3]);
+            assert_eq!(attention.rect[0], active.rect[0]);
+            assert!(attention.rect[1] >= active.rect[1] + active.rect[3]);
+            assert!(activity.rect[1] >= attention.rect[1] + attention.rect[3]);
             assert_eq!(gateway.target[0], jobs.target[0]);
             assert_ne!(gateway.target[1], jobs.target[1]);
         }
@@ -2156,11 +2159,13 @@ fn workstation_health_pages_keep_check_identity_across_navigation_and_resize() {
     tick_status_checks(&mut runtime, &mut frame);
     let health = status_check_element(&runtime, "workstation-health-card");
     let active = status_check_element(&runtime, "workstation-active-work");
+    let attention = status_check_element(&runtime, "workstation-attention");
     let activity = status_check_element(&runtime, "workstation-activity");
     assert!(health.rect[1] + health.rect[3] <= active.rect[1]);
     assert_eq!((active.rect[3], activity.rect[3]), (270.0, 270.0));
-    assert_eq!(active.rect[1], activity.rect[1]);
-    assert!(active.rect[0] + active.rect[2] <= activity.rect[0]);
+    assert_eq!(active.rect[1], attention.rect[1]);
+    assert!(active.rect[0] + active.rect[2] <= attention.rect[0]);
+    assert!(activity.rect[1] >= active.rect[1] + active.rect[3]);
     assert!(runtime.find(CATALOG).is_some());
 
     runtime.update(|state, _| {

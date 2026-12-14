@@ -1299,6 +1299,7 @@ impl State {
 
     pub(crate) fn restore_workstation_scroll(&self, tx: &mut rune::Tx) {
         self.workstation_status.restore_scroll(tx);
+        self.workstation_activity.restore_scroll(tx);
     }
 
     /// Show the expanded Connect actions in an effects-disabled fixture.

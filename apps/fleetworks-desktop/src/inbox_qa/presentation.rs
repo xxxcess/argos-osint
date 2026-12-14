@@ -157,7 +157,18 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
                 }
             })
     };
-    let dataset = product.and_then(|(_, dataset)| dataset);
+    let dataset = product
+        .and_then(|(run, dataset)| {
+            dataset
+                .map(str::to_owned)
+                .or_else(|| state.analysis_source_title(run))
+        })
+        .filter(|dataset| {
+            title != dataset
+                && !title
+                    .strip_prefix(dataset)
+                    .is_some_and(|suffix| suffix.starts_with(" · "))
+        });
     Some(
         rune::col()
             .w_full()
@@ -182,7 +193,7 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
                             .w_full()
                             .wrap_anywhere(),
                     )
-                    .children(dataset.map(|dataset| hint(dataset, kit))),
+                    .children(dataset.as_deref().map(|dataset| hint(dataset, kit))),
                 preferences,
             )),
     )

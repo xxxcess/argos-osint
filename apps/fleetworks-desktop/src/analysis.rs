@@ -1097,6 +1097,9 @@ impl State {
         } else {
             self.refresh_analysis_output();
         }
+        if matches!(self.analysis.datasets, Load::Idle | Load::Failed(_)) {
+            self.refresh_analysis_catalog();
+        }
     }
 
     pub(crate) fn refresh_analysis_output(&mut self) {
@@ -1294,6 +1297,11 @@ impl State {
         datasets
             .iter()
             .find(|dataset| exact(dataset))
+            .or_else(|| {
+                datasets
+                    .iter()
+                    .find(|dataset| dataset.key == run.scope.dataset)
+            })
             .map(|dataset| dataset.title.clone())
     }
 

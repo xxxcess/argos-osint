@@ -822,12 +822,10 @@ impl State {
             Some(_) => "workstation-app-open",
             None => "nav-workstation",
         };
-        // Rune applies explicit offsets after reveals. Restoring the old offset here
-        // can hide the launcher when the catalog or Health layout has changed.
-        if target == "nav-workstation" {
-            self.restore_workstation_scroll(tx);
-        } else {
-            tx.scroll_into_view(target);
+        if target != "nav-workstation" {
+            // Home restores its saved offsets. Back to Apps places the Apps heading
+            // using the new layout, after that restoration.
+            tx.scroll_key_to("workstation-apps", 8.0);
         }
         tx.focus(target, tx.focus_visible());
     }

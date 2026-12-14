@@ -1,14 +1,19 @@
 #![cfg(feature = "embedded")]
 
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
+use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Lens;
@@ -24,6 +29,8 @@ use fleetworks_contracts::connect::REGISTRATION_ENSURE_PATH;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::ipc::{IpcOperation, LocalIpcClient};
 use fleetworks_contracts::Client;
+use fleetworks_contracts::Jobs;
+use fleetworks_contracts::JOBS_PATH;
 use tokio::process::Command;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_argos-api-host");
@@ -169,7 +176,7 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
             .expect("start the Embedded companion");
         Arc::new(ipc)
     };
-    let ipc = start().await;
+    let mut ipc = start().await;
     let base = Client::from_local_ipc(Arc::clone(&ipc));
     let receipt: RegistrationReceipt = base
         .post(
@@ -192,9 +199,13 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
         )
         .await
         .expect("read the workstation context");
-    let client = base
-        .with_registered_context(&registration.context)
-        .expect("bind workstation scope");
+    let attach = |ipc| {
+        Client::from_local_ipc(ipc)
+            .with_registered_context(&registration.context)
+            .expect("bind workstation scope")
+    };
+    let mut client = attach(Arc::clone(&ipc));
+    drop(base);
     let AnalysisResponse::Datasets(datasets) = client
         .analysis(AnalysisRequest::List)
         .await
@@ -207,48 +218,7 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
         .all(|dataset| !matches!(dataset.key, DatasetKey::Csv { .. })));
 
     let source = home.path().join("delivery.csv");
-    let mut csv = String::from("event_time,carrier,shipment_id,delivery_minutes\n");
-    let weeks = [
-        "2026-06-08",
-        "2026-06-15",
-        "2026-06-22",
-        "2026-06-29",
-        "2026-07-06",
-        "2026-07-13",
-        "2026-07-20",
-        "2026-07-27",
-        "2026-08-03",
-        "2026-08-10",
-        "2026-08-17",
-        "2026-08-24",
-    ];
-    for (week, date) in weeks.into_iter().enumerate() {
-        for row in 0..400 {
-            let carrier = row % 4;
-            let minutes = if week == 11 { 72 } else { 54 };
-            writeln!(
-                csv,
-                "{date},carrier-{carrier},shipment-{week}-{row},{minutes}"
-            )
-            .expect("write synthetic row");
-        }
-    }
-    tokio::fs::write(&source, csv)
-        .await
-        .expect("write synthetic dataset");
-    let dataset = client
-        .upload_analysis_csv(
-            tokio::fs::File::open(&source).await.expect("open dataset"),
-            "delivery.csv".to_owned(),
-            CsvDelimiter::Comma,
-        )
-        .await
-        .expect("ingest into the clean workstation");
-    assert_eq!(dataset.row_count, Some(4_800));
-    tokio::fs::remove_file(source)
-        .await
-        .expect("remove the uploaded file after ingestion");
-    let dataset_scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let dataset_scope = import_visual_fixture(&client, &source, 72).await;
     let profile = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let AnalysisResponse::Profile(profile) = client
@@ -303,52 +273,50 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
         scope.group_field.clone_from(&product.group_field);
         scope.order_field.clone_from(&product.order_field);
         scope.target_field.clone_from(&product.measure_field);
-        let run = visual_job(
-            &client,
-            AnalysisRequest::Run {
-                scope,
-                lens,
-                mode: RunMode::Continue,
-                request_id: format!("visual-fixture-{}", lens.id()),
-            },
-        )
-        .await;
-        let run = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let snapshot = visual_job(
-                    &client,
-                    AnalysisRequest::Status {
-                        job_id: run.job_id.clone(),
-                    },
-                )
-                .await;
-                match snapshot.status {
-                    RunStatus::Completed => return snapshot,
-                    RunStatus::Queued | RunStatus::Running => {
-                        tokio::time::sleep(Duration::from_millis(100)).await
-                    }
-                    _ => panic!("product failed: {:?}", snapshot.receipts),
-                }
-            }
-        })
-        .await
-        .expect("publish the product");
+        let request = AnalysisRequest::Run {
+            scope,
+            lens,
+            mode: RunMode::Continue,
+            request_id: format!("visual-fixture-{}", lens.id()),
+        };
+        let accepted = visual_job(&client, request.clone()).await;
+        if lens == Lens::ChangeInvestigation {
+            // Reconnect after admission and before waiting for any product.
+            assert!(
+                ipc.shutdown("visual-submit-reconnect")
+                    .await
+                    .expect("checkpoint the admitted job")
+                    .checkpointed
+            );
+            drop(client);
+            drop(ipc);
+            ipc = start().await;
+            client = attach(Arc::clone(&ipc));
+            let replayed = visual_job(&client, request).await;
+            assert_eq!(
+                replayed.job_id, accepted.job_id,
+                "replay must reuse admission"
+            );
+        }
+        let run = await_visual_job(&client, &accepted.job_id).await;
         for stage in [Stage::Analyze, Stage::Verify, Stage::Publish] {
             assert!(run.receipts.iter().any(|receipt| receipt.stage == stage
                 && receipt.status == StageStatus::Complete
                 && receipt.rows_read == 4_800));
         }
-        let chart = run
-            .findings
-            .iter()
-            .filter(|finding| finding.stage == Stage::Analyze)
-            .find_map(|finding| finding.chart.as_ref().filter(|chart| chart.kind == shape))
-            .expect("published chart");
-        let mark = chart
-            .marks
-            .iter()
-            .find(|mark| mark.label == label)
-            .expect("chart mark past the old analysis window");
+        if lens == Lens::ChangeInvestigation {
+            assert!(run
+                .receipts
+                .iter()
+                .any(|receipt| receipt.stage == Stage::Analyze
+                    && receipt.coverage
+                        == Some(AnalysisCoverage::new(
+                            CoverageMethod::FullScan,
+                            4_800,
+                            Some(4_800),
+                        ))));
+        }
+        let mark = visual_mark(&run, shape, label);
         assert_eq!(mark.value.as_f64(), Some(72.0));
         assert_eq!(
             mark.comparison
@@ -357,25 +325,15 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
             earlier
         );
         assert_eq!(mark.count, Some(count));
-        let mut dates = Vec::new();
+        let mut evidence = Vec::new();
         for row_id in &mark.evidence {
-            let AnalysisResponse::Evidence(row) = client
-                .analysis(AnalysisRequest::Evidence {
-                    scope: run.scope.clone(),
-                    row_id: row_id.clone(),
-                })
-                .await
-                .expect("read the mark's stored source evidence")
-            else {
-                panic!("expected a stored evidence record");
-            };
-            dates.push(row.values[0].clone());
+            evidence.push(visual_evidence(&client, &run.scope, row_id).await);
         }
-        assert!(dates
+        assert!(evidence
             .iter()
-            .any(|date| date.as_deref() == Some("2026-08-24")));
+            .any(|row| row.values[0].as_deref() == Some("2026-08-24")));
         assert_eq!(run.scope.revision, dataset_scope.revision);
-        saved.push(run);
+        saved.push((run, evidence));
     }
 
     assert!(
@@ -387,9 +345,7 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
     drop(client);
     drop(ipc);
     let restarted = start().await;
-    let client = Client::from_local_ipc(Arc::clone(&restarted))
-        .with_registered_context(&registration.context)
-        .expect("restore the workstation context");
+    let client = attach(Arc::clone(&restarted));
     let AnalysisResponse::Profile(reopened) = client
         .analysis(AnalysisRequest::Profile {
             scope: dataset_scope,
@@ -399,22 +355,61 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
     else {
         panic!("expected persisted profile");
     };
-    for run in saved {
+    let jobs: Jobs = client
+        .get(&format!("{JOBS_PATH}?operation=dataset_analysis"))
+        .await
+        .expect("read the workstation's analysis jobs");
+    assert_eq!(
+        jobs.rows.len(),
+        saved.len(),
+        "retry must not enqueue another analysis"
+    );
+    for (run, evidence) in &saved {
+        assert!(jobs.rows.iter().any(|job| job.id == run.job_id));
         assert!(reopened
             .published
             .iter()
             .any(|product| product.lens == run.lens && product.job_id == run.job_id));
+        verify_visual_publication(&client, run).await;
+        for row in evidence {
+            assert_eq!(visual_evidence(&client, &run.scope, &row.id).await, *row);
+        }
+    }
+
+    // Imports are content-addressed. A changed file with the same name is a
+    // distinct source, and cannot replace an existing product or its evidence.
+    let (original, original_evidence) = saved
+        .iter()
+        .find(|(run, _)| run.lens == Lens::ChangeInvestigation)
+        .expect("original change investigation");
+    let revised = import_visual_fixture(&client, &source, 82).await;
+    assert_ne!(revised.dataset, original.scope.dataset);
+    assert_ne!(revised.revision, original.scope.revision);
+    let mut scope = original.scope.clone();
+    scope.dataset = revised.dataset;
+    scope.revision = revised.revision;
+    let accepted = visual_job(
+        &client,
+        AnalysisRequest::Run {
+            scope,
+            lens: original.lens,
+            mode: RunMode::Continue,
+            request_id: "visual-fixture-revised".to_owned(),
+        },
+    )
+    .await;
+    let revised_run = await_visual_job(&client, &accepted.job_id).await;
+    let revised_mark = visual_mark(&revised_run, ChartKind::Paired, "All eligible groups");
+    assert_eq!(revised_mark.value.as_f64(), Some(82.0));
+    verify_visual_publication(&client, &revised_run).await;
+    verify_visual_publication(&client, original).await;
+    for row in original_evidence {
         assert_eq!(
-            client
-                .analysis(AnalysisRequest::Latest {
-                    scope: run.scope.clone(),
-                    lens: run.lens
-                })
-                .await
-                .expect("reopen publication"),
-            AnalysisResponse::Latest(Some(run))
+            visual_evidence(&client, &original.scope, &row.id).await,
+            *row
         );
     }
+
     assert!(
         restarted
             .shutdown("visual-profile-verified")
@@ -422,6 +417,112 @@ async fn dataset_visual_products_publish_and_reopen_after_restart() {
             .expect("checkpoint after verification")
             .checkpointed
     );
+}
+
+async fn import_visual_fixture(client: &Client, source: &Path, final_mean: u64) -> AnalysisScope {
+    let mut csv = String::from("event_time,carrier,shipment_id,delivery_minutes\n");
+    let weeks = [
+        "2026-06-08",
+        "2026-06-15",
+        "2026-06-22",
+        "2026-06-29",
+        "2026-07-06",
+        "2026-07-13",
+        "2026-07-20",
+        "2026-07-27",
+        "2026-08-03",
+        "2026-08-10",
+        "2026-08-17",
+        "2026-08-24",
+    ];
+    for (week, date) in weeks.into_iter().enumerate() {
+        for row in 0..400 {
+            let carrier = row % 4;
+            let minutes = if week == 11 { final_mean } else { 54 };
+            writeln!(
+                csv,
+                "{date},carrier-{carrier},shipment-{week}-{row},{minutes}"
+            )
+            .expect("write synthetic row");
+        }
+    }
+    tokio::fs::write(source, csv)
+        .await
+        .expect("write synthetic dataset");
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(source).await.expect("open dataset"),
+            "delivery.csv".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .expect("ingest into the isolated workstation");
+    assert_eq!(dataset.row_count, Some(4_800));
+    tokio::fs::remove_file(source)
+        .await
+        .expect("remove the uploaded file after ingestion");
+    AnalysisScope::new(dataset.key, dataset.revision)
+}
+
+fn visual_mark<'run>(run: &'run AnalysisRun, shape: ChartKind, label: &str) -> &'run ChartMark {
+    run.findings
+        .iter()
+        .filter(|finding| finding.stage == Stage::Analyze)
+        .filter_map(|finding| finding.chart.as_ref())
+        .filter(|chart| chart.kind == shape)
+        .flat_map(|chart| &chart.marks)
+        .find(|mark| mark.label == label)
+        .expect("published chart mark past the old analysis window")
+}
+
+async fn visual_evidence(client: &Client, scope: &AnalysisScope, row_id: &str) -> AnalysisRow {
+    let AnalysisResponse::Evidence(row) = client
+        .analysis(AnalysisRequest::Evidence {
+            scope: scope.clone(),
+            row_id: row_id.to_owned(),
+        })
+        .await
+        .expect("read the mark's stored source evidence")
+    else {
+        panic!("expected a stored evidence record");
+    };
+    row
+}
+
+async fn verify_visual_publication(client: &Client, run: &AnalysisRun) {
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Latest {
+                scope: run.scope.clone(),
+                lens: run.lens,
+            })
+            .await
+            .expect("reopen publication"),
+        AnalysisResponse::Latest(Some(run.clone()))
+    );
+}
+
+async fn await_visual_job(client: &Client, job_id: &str) -> AnalysisRun {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let snapshot = visual_job(
+                client,
+                AnalysisRequest::Status {
+                    job_id: job_id.to_owned(),
+                },
+            )
+            .await;
+            match snapshot.status {
+                RunStatus::Completed => return snapshot,
+                RunStatus::Queued | RunStatus::Running => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                _ => panic!("product failed: {:?}", snapshot.receipts),
+            }
+        }
+    })
+    .await
+    .expect("publish the product")
 }
 
 async fn visual_job(client: &Client, request: AnalysisRequest) -> AnalysisRun {

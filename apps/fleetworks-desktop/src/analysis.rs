@@ -2284,6 +2284,42 @@ mod tests {
     }
 
     #[test]
+    fn published_evidence_wraps_long_labels_inside_the_docked_inspector() {
+        let method = "Compare the mean for every eligible group within each of the two adjacent UTC weeks and report the change";
+        let limitation = "The comparison covers observed records and cannot establish an explanation for the difference between the periods";
+        let mut runtime = runtime("product-evidence", (1280.0, 800.0));
+        runtime.update(|state, _| {
+            let modal = state.analysis.product_modal.as_mut().unwrap();
+            let crate::app::Load::Ready(run) = &mut modal.run else {
+                panic!("published fixture should contain a run");
+            };
+            run.findings[0].method = method.to_owned();
+            run.findings[0].limitations = vec![limitation.to_owned()];
+        });
+        runtime.frame(0.4);
+
+        let elements = runtime.elements();
+        let inspector = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("analysis-product-evidence-scroll"))
+            .expect("wide evidence should use a docked inspector");
+        for text in [method, limitation] {
+            let label = elements
+                .iter()
+                .find(|element| {
+                    element.rect[0] >= inspector.rect[0]
+                        && element
+                            .text
+                            .as_deref()
+                            .is_some_and(|value| value.contains(text))
+                })
+                .expect("long label should be present in the inspector");
+            assert!(label.rect[0] + label.rect[2] <= inspector.rect[0] + inspector.rect[2]);
+            assert!(label.rect[3] > 18.0, "long inspector label should wrap");
+        }
+    }
+
+    #[test]
     fn graph_edge_opens_the_corresponding_relationship_evidence() {
         let mut runtime = runtime("product-graph", (640.0, 480.0));
         press(&mut runtime, "analysis-visual-0-0");

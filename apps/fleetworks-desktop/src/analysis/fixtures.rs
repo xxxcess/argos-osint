@@ -943,6 +943,7 @@ impl State {
         self.analysis.datasets = Load::Ready(vec![actors.clone(), bbk, csv.clone(), bbk_session]);
         match scene {
             "data-collections" | "data-filtered" => {
+                self.advertise_watch_fixture();
                 self.page = Page::Brain;
                 self.analysis.data = None;
                 if let Load::Ready(datasets) = &mut self.analysis.datasets {

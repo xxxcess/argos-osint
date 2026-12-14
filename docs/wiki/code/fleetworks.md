@@ -1,6 +1,6 @@
 # Fleetworks
 
-[Code route](index.md) · [Architecture](architecture.md) · [Deployment guide](../../../deploy/README.md)
+[Code route](index.md) · [Architecture](architecture.md) · [Deployment guide](../../../deploy/README.md) · [Watch](watch.md)
 
 Fleetworks is a local-first AI intelligence workstation for exploring data, connecting evidence, and investigating security-relevant activity. Use the [product identity](../concepts/product-identity.md) for application areas and supporting evidence. The [Vigil availability guide](../concepts/product-identity.md#vigil) identifies revisions that expose its app launcher, collection, and tools.
 

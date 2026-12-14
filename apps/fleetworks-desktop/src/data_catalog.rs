@@ -87,6 +87,7 @@ impl State {
         self.page == Page::Brain
             && !self.actor_catalog_open
             && !self.bbk.data_open
+            && !self.watch.visible()
             && (!self.analysis_supported() || self.analysis.data.is_none())
     }
 
@@ -121,16 +122,21 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
     let actors = matches_name("Actors", &filter);
     let bbk = state.apps_supported() && matches_name("BBK", &filter);
+    let watch = state.watch_supported()
+        && ["Vigil", "Watch", "Watcher"]
+            .into_iter()
+            .any(|name| matches_name(name, &filter));
     let can_ingest = state.analysis_can_import();
     let mut catalog = rune::col().w_full();
 
-    if actors || bbk {
+    if actors || bbk || watch {
         catalog = catalog.child(section(
             "data-collections",
             "Collections",
             avatar_grid("Data collections")
                 .children(actors.then(|| actors_avatar(kit)))
-                .children(bbk.then(|| crate::bbk_timeline::collection_avatar(kit))),
+                .children(bbk.then(|| crate::bbk_timeline::collection_avatar(kit)))
+                .children(watch.then(|| crate::watch::collection(kit))),
             kit,
         ));
     }
@@ -204,6 +210,7 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     if !filter.is_empty()
         && !actors
         && !bbk
+        && !watch
         && visible == 0
         && (!state.analysis_supported() || matches!(state.analysis.datasets, Load::Ready(_)))
     {

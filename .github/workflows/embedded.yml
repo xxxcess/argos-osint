@@ -148,7 +148,7 @@ jobs:
             --features embedded,nlp,classifier --test local_ipc_binary
           "${cargo[@]}" test --locked -p argos-osint-core --no-default-features \
             --features embedded,nlp,classifier,fixtures --no-fail-fast \
-            --test storage_contracts --test storage_jobs --test storage_jobs_view --test storage_brief --test storage_brief_publish \
+            --test storage_contracts --test storage_bootstrap --test storage_jobs --test storage_jobs_view --test storage_brief --test storage_brief_publish \
             --test storage_provider_pacer --test storage_provider_account --test storage_credits \
             --test storage_actor_catalog --test storage_atlas_delete --test storage_setup_jobs \
             --test storage_actor_seed_execution --test storage_actor_search_rebuild \

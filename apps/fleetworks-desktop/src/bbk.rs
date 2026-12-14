@@ -2191,7 +2191,10 @@ impl State {
             state.bbk.view = Some(view);
         };
         match scene {
-            "workstation" | "apps" => self.page = crate::app::Page::Workstation,
+            "workstation" | "apps" => {
+                self.advertise_watch_fixture();
+                self.page = crate::app::Page::Workstation;
+            }
             "apps-starting" => {
                 self.bbk.apps = Load::Ready(AppsStatus {
                     apps: vec![app(AppPhase::Starting)],

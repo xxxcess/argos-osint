@@ -869,6 +869,17 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         simulation: None,
     };
     if transport == "ipc" {
+        let state = client
+            .watch(&fleetworks_contracts::watch::Command::Status)
+            .await
+            .expect("registered Watch snapshot");
+        assert!(!state.enabled);
+        assert_eq!(state.access, fleetworks_contracts::watch::Access::Offline);
+        report.record_ipc(
+            "watch",
+            "intentional_exception",
+            "Watch starts disabled on private Embedded IPC",
+        );
         let apps = client.apps().await.expect("apps over IPC");
         let bbk = apps
             .apps
@@ -1026,6 +1037,20 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         Box::pin(verify_bbk_classic_v4_ipc(client)).await;
     } else {
         let missing = ClientError::Status(404);
+        assert_eq!(
+            client
+                .post::<serde_json::Value>(
+                    fleetworks_contracts::watch::WATCH_PATH,
+                    &fleetworks_contracts::watch::Command::Status
+                )
+                .await,
+            Err(ClientError::Status(404))
+        );
+        report.record_http(
+            "watch",
+            "intentional_exception",
+            "Device monitoring is absent from Distributed HTTP",
+        );
         assert_eq!(client.apps().await.unwrap_err(), missing);
         assert_eq!(
             client.bbk_create_session(&create).await.unwrap_err(),

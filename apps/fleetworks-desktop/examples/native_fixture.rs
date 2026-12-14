@@ -1554,6 +1554,42 @@ mod native {
                 ("analysis-assistant-off", |state| {
                     analysis_scene(state, "assistant-off")
                 }),
+                ("watch-app", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("app");
+                }),
+                ("watch-files", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("files");
+                }),
+                ("watch-network", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("network");
+                }),
+                ("watch-investigation", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("investigation");
+                }),
+                ("watch-graph", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("graph");
+                }),
+                ("watch-studio", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("studio");
+                }),
+                ("watch-replay", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("replay");
+                }),
+                ("watch-tools", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("tools");
+                }),
+                ("watch-settings", |state| {
+                    readiness_scenes::embedded_status_checks(state);
+                    state.seed_watch_fixture("settings");
+                }),
                 ("bbk-workstation-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps-starting", bbk_scenes::apps_starting),

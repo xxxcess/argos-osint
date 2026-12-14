@@ -1,0 +1,168 @@
+//! Watch records are bounded, workstation-local observations. Input commands
+//! have no owner, path, provider URL or arbitrary tool arguments.
+use serde::Deserialize;
+use serde::Serialize;
+
+pub const WATCH_PATH: &str = "/api/v1/watch";
+pub const WATCH_FEATURE: &str = "watch-v1";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    #[default]
+    Offline,
+    Updates,
+    Review,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    File,
+    Removed,
+    Interface,
+    Socket,
+    Request,
+    #[default]
+    Gap,
+    Lookup,
+}
+
+/// Only local read-only actions can be ranked. Network calls require a separate command.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    FileHistory,
+    LinkHost,
+    Baseline,
+    Applications,
+    Destination,
+    ReviewJob,
+    #[default]
+    Wait,
+}
+
+impl Action {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::FileHistory => "Compare file history",
+            Self::LinkHost => "Link file and request",
+            Self::Baseline => "Compare traffic",
+            Self::Applications => "Profile applications",
+            Self::Destination => "Review destination",
+            Self::ReviewJob => "Review request",
+            Self::Wait => "Wait for evidence",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Decision {
+    pub ranked: Vec<Action>,
+    pub selected: Action,
+    pub result: String,
+    pub model: String,
+    /// Earlier evidence only. The containing observation is the decision cutoff.
+    pub related: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Observation {
+    /// Monotonic arrival order within this workstation, independent of wall-clock jumps.
+    pub id: u64,
+    pub at_ms: u64,
+    pub kind: Kind,
+    pub subject: String,
+    pub detail: String,
+    pub host: Option<String>,
+    pub ip: Option<String>,
+    pub sha256: Option<String>,
+    pub app: Option<String>,
+    pub sent: u64,
+    pub received: u64,
+    pub count: u64,
+    pub duration_ms: u64,
+    pub warning: Option<String>,
+    pub reviewed: bool,
+    pub decision: Option<Decision>,
+}
+
+impl Observation {
+    pub fn eligible(&self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        match self.kind {
+            Kind::File | Kind::Request => {
+                if self.kind == Kind::File && self.sha256.is_some() {
+                    actions.push(Action::FileHistory);
+                }
+                if self.kind == Kind::Request {
+                    actions.push(Action::ReviewJob);
+                }
+                if self.host.is_some() {
+                    actions.extend([Action::LinkHost, Action::Destination]);
+                }
+            }
+            Kind::Interface => actions.extend([Action::Baseline, Action::Applications]),
+            Kind::Socket => actions.extend([Action::Applications, Action::Destination]),
+            Kind::Removed | Kind::Gap | Kind::Lookup => {}
+        }
+        actions.push(Action::Wait);
+        actions
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Hour {
+    pub start_ms: u64,
+    pub subject: String,
+    pub sent: u64,
+    pub received: u64,
+    pub duration_ms: u64,
+    pub samples: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub hours: Vec<Hour>,
+    pub enabled: bool,
+    pub access: Access,
+    pub observations: Vec<Observation>,
+    pub status: String,
+    pub feed: String,
+    pub model: String,
+    pub result: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "command",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Command {
+    Status,
+    Start,
+    Stop,
+    Configure { access: Access },
+    Refresh,
+    Lookup { id: u64, sha256: String },
+    Review { id: u64, reviewed: bool },
+    Run { id: u64, action: Action },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_caller_selected_scope_and_unknown_targets() {
+        for json in [
+            r#"{"command":"start","path":"/"}"#,
+            r#"{"command":"lookup","arguments":{"id":1,"sha256":"abc","url":"any"}}"#,
+            r#"{"command":"run","arguments":{"id":1,"action":"fetch"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Command>(json).is_err());
+        }
+    }
+}

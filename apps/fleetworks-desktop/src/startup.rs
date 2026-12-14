@@ -2173,9 +2173,11 @@ mod tests {
 
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.update(|state, _| {
+            state.set_backend_kind(BackendKind::Local);
             state.connection_profiles.initial_selection_applied = true;
             state.complete_profile_catalog(0, Ok(selected));
         });
+        runtime.frame(0.02);
         assert!(runtime.state.connection_profiles.selected_id.is_none());
         assert_eq!(runtime.state.selected_startup_folder(), Some(id.as_str()));
         assert!(!runtime.state.intents.contains(&Intent::Connect));

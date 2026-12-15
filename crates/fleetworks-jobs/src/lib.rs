@@ -16,7 +16,8 @@ mod types;
 pub mod workstation_context;
 
 pub use types::{
-    Attempt, Command, Event, Job, Lease, NewJob, NewTask, OutboxEntry, Request, Response, Task,
+    Attempt, AuthorityState, Command, Event, Job, JobCursor, JobPage, Lease, NewJob, NewTask,
+    OutboxEntry, Request, Response, Task,
 };
 
 use std::path::Path;
@@ -86,7 +87,7 @@ impl Store {
             let version: i64 =
                 transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
             ensure!(
-                version <= 2,
+                version <= 3,
                 "Jobs database schema {version} is newer than this executable"
             );
             if version == 0 {
@@ -94,9 +95,12 @@ impl Store {
             }
             if version < 2 {
                 transaction.execute_batch(
-                    "CREATE TABLE retired_log_jobs (job_id TEXT PRIMARY KEY) WITHOUT ROWID;",
+                    "CREATE TABLE IF NOT EXISTS retired_log_jobs (job_id TEXT PRIMARY KEY) WITHOUT ROWID;",
                 )?;
-                transaction.pragma_update(None, "user_version", 2)?;
+            }
+            if version < 3 {
+                migrate_to_v3(&transaction)?;
+                transaction.pragma_update(None, "user_version", 3)?;
             }
             transaction.commit()?;
             Ok(connection)
@@ -140,4 +144,48 @@ impl Store {
             Ok(response)
         }).await.context("execute Jobs database worker")?
     }
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_to_v3(connection: &Connection) -> Result<()> {
+    if !has_column(connection, "jobs", "owner")? {
+        connection.execute(
+            "ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !has_column(connection, "jobs", "generation")? {
+        connection.execute(
+            "ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    if !has_column(connection, "jobs", "request_id")? {
+        connection.execute("ALTER TABLE jobs ADD COLUMN request_id TEXT", [])?;
+    }
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS jobs_owner_created ON jobs(owner, created_at DESC, id);
+         CREATE UNIQUE INDEX IF NOT EXISTS jobs_owner_request ON jobs(owner, request_id) WHERE request_id IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS authority_state (
+             id INTEGER PRIMARY KEY CHECK(id = 1),
+             generation INTEGER NOT NULL CHECK(generation > 0),
+             writer_id TEXT NOT NULL DEFAULT '',
+             submissions_enabled INTEGER NOT NULL DEFAULT 1 CHECK(submissions_enabled IN (0, 1)),
+             updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT OR IGNORE INTO authority_state(id, generation, writer_id, submissions_enabled, updated_at)
+         VALUES (1, 1, '', 1, 0);",
+    )?;
+    Ok(())
 }

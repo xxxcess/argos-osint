@@ -31,6 +31,12 @@ pub struct NewJob {
     pub operation: String,
     #[serde(default)]
     pub metadata: Value,
+    /// Tenant owner isolating reads, claims, retries, and cancellations.
+    #[serde(default)]
+    pub owner: String,
+    /// Logical request identifier unique per owner when present.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// One task in a submitted job. Dependencies must belong to the same job.
@@ -78,6 +84,35 @@ pub struct Lease {
     pub epoch: i64,
 }
 
+fn default_generation() -> i64 {
+    1
+}
+
+/// Stable keyset pagination cursor ordered by `(created_at DESC, id ASC)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+/// One keyset-paginated slice of jobs and its optional continuation cursor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct JobPage {
+    pub jobs: Vec<Job>,
+    pub next_cursor: Option<JobCursor>,
+}
+
+/// Persisted backend authority generation and single-writer fence state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AuthorityState {
+    pub generation: i64,
+    pub writer_id: String,
+    pub submissions_enabled: bool,
+    pub updated_at: i64,
+}
+
 /// One job's persisted operational state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -94,6 +129,12 @@ pub struct Job {
     pub progress_done: Option<i64>,
     pub progress_total: Option<i64>,
     pub error: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default = "default_generation")]
+    pub generation: i64,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// One persisted task and its current lease.
@@ -243,6 +284,89 @@ pub enum Command {
     Prune {
         before: i64,
     },
+    /// Claims one queued task owned by `tenant_owner` in `pool`.
+    ClaimForOwner {
+        tenant_owner: String,
+        pool: String,
+        worker: String,
+        lease_ms: i64,
+        task_id: Option<String>,
+    },
+    /// Cancels a job and its descendants only when owned by `owner`.
+    CancelForOwner {
+        owner: String,
+        job_id: String,
+    },
+    /// Retries failed tasks on a job only when owned by `owner`.
+    RetryForOwner {
+        owner: String,
+        job_id: String,
+    },
+    /// Reads one job only when owned by `owner`.
+    GetForOwner {
+        owner: String,
+        job_id: String,
+    },
+    /// Looks up one job by its idempotent `(owner, request_id)` identity.
+    GetByRequest {
+        owner: String,
+        request_id: String,
+    },
+    /// Stable keyset-paginated job listing, optionally filtered by tenant `owner` and `state`.
+    ListPage {
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        cursor: Option<JobCursor>,
+        limit: usize,
+    },
+    /// Lists tasks of a job only when owned by `owner`.
+    TasksForOwner {
+        owner: String,
+        job_id: String,
+    },
+    /// Lists attempts of a job only when owned by `owner`.
+    AttemptsForOwner {
+        owner: String,
+        job_id: String,
+    },
+    /// Lists events belonging to `owner`'s jobs.
+    EventsForOwner {
+        owner: String,
+        job_id: Option<String>,
+        after: i64,
+        limit: usize,
+    },
+    /// Lists pending outbox entries belonging to `owner`'s jobs.
+    OutboxForOwner {
+        owner: String,
+        kind: Option<String>,
+        limit: usize,
+    },
+    /// Reads the persisted backend authority generation and writer fence state.
+    Authority,
+    /// Enables or disables new job submissions for cutover/rollback under the active writer.
+    SetSubmissionsEnabled {
+        expected_generation: i64,
+        writer_id: String,
+        enabled: bool,
+    },
+    /// Advances the persisted authority generation and fences all active worker leases.
+    FenceGeneration {
+        expected_generation: i64,
+        next_generation: i64,
+        writer_id: String,
+        submissions_enabled: bool,
+    },
+    /// Rolls back the persisted authority generation under a single writer after disabling
+    /// submissions and reconciling pending publications.
+    RollbackGeneration {
+        expected_generation: i64,
+        target_generation: i64,
+        writer_id: String,
+    },
 }
 
 impl Command {
@@ -255,6 +379,14 @@ impl Command {
                 | Self::Attempts { .. }
                 | Self::Events { .. }
                 | Self::Outbox { .. }
+                | Self::GetForOwner { .. }
+                | Self::GetByRequest { .. }
+                | Self::ListPage { .. }
+                | Self::TasksForOwner { .. }
+                | Self::AttemptsForOwner { .. }
+                | Self::EventsForOwner { .. }
+                | Self::OutboxForOwner { .. }
+                | Self::Authority
         )
     }
 }
@@ -266,11 +398,13 @@ impl Command {
 pub enum Response {
     Job(Option<Job>),
     Jobs(Vec<Job>),
+    JobPage(JobPage),
     Task(Option<Task>),
     Tasks(Vec<Task>),
     Attempts(Vec<Attempt>),
     Events(Vec<Event>),
     Outbox(Vec<OutboxEntry>),
+    Authority(AuthorityState),
     Changed(bool),
     Count(usize),
     Event(i64),

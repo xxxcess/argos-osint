@@ -10,9 +10,23 @@ CREATE TABLE jobs (
     finished_at INTEGER,
     progress_done INTEGER,
     progress_total INTEGER,
-    error TEXT NOT NULL DEFAULT ''
+    error TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 1,
+    request_id TEXT
 );
 CREATE INDEX jobs_created ON jobs(created_at DESC, id);
+CREATE INDEX jobs_owner_created ON jobs(owner, created_at DESC, id);
+CREATE UNIQUE INDEX jobs_owner_request ON jobs(owner, request_id) WHERE request_id IS NOT NULL;
+CREATE TABLE authority_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    generation INTEGER NOT NULL CHECK(generation > 0),
+    writer_id TEXT NOT NULL DEFAULT '',
+    submissions_enabled INTEGER NOT NULL DEFAULT 1 CHECK(submissions_enabled IN (0, 1)),
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO authority_state(id, generation, writer_id, submissions_enabled, updated_at)
+VALUES (1, 1, '', 1, 0);
 CREATE TABLE tasks (
     id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,

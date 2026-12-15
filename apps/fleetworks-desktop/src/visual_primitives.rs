@@ -87,3 +87,39 @@ pub(crate) fn proportional_bar(key: &str, cohort: &str, segments: &[Segment], ki
             }),
     )
 }
+
+/// One part of a known total. Unknown, empty and inconsistent cohorts have no scale.
+pub(crate) fn share_bar(
+    key: &str,
+    cohort: &str,
+    labels: [&'static str; 2],
+    part: u64,
+    total: u64,
+    kit: &Kit,
+) -> Option<El> {
+    let rest = total.checked_sub(part)?;
+    if total == 0 {
+        return None;
+    }
+    Some(proportional_bar(
+        key,
+        cohort,
+        &[
+            Segment {
+                key: "included",
+                label: labels[0],
+                count: part,
+                color: crate::theme::StatusTone::Cyan.fg(),
+                activate: None,
+            },
+            Segment {
+                key: "other",
+                label: labels[1],
+                count: rest,
+                color: crate::theme::hex(SLATE),
+                activate: None,
+            },
+        ],
+        kit,
+    ))
+}

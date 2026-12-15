@@ -64,6 +64,32 @@ pub(super) fn opening(finding: &Finding, lens: Lens, kit: &Kit) -> El {
         .gap(5.0)
         .child(quiet(question(lens), kit).wrap())
         .child(heading(&finding.title, kit).role("heading").wrap_anywhere());
+    if let Some(input) = finding.coverage {
+        if let Some(total) = input
+            .total_rows
+            .filter(|&total| input.rows_examined < total)
+        {
+            body = body
+                .children(crate::visual_primitives::share_bar(
+                    "analysis-brief-coverage",
+                    "Rows in this source",
+                    ["examined", "outside the analysis"],
+                    input.rows_examined,
+                    total,
+                    kit,
+                ))
+                .child(
+                    quiet(
+                        format!(
+                            "{} of {total} rows examined. The remaining rows may differ.",
+                            input.rows_examined
+                        ),
+                        kit,
+                    )
+                    .wrap(),
+                );
+        }
+    }
     let detail = counts::detail(finding, lens);
     if !detail.trim().is_empty() && detail != finding.title {
         body = body.child(line(detail, kit).wrap_anywhere());

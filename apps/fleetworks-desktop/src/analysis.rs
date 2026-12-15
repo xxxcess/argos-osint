@@ -2507,6 +2507,8 @@ mod tests {
                     && element.visible == element.rect
             }));
             assert!(runtime.find("analysis-product-visual").is_some());
+            assert!(runtime.find("analysis-brief-opening").is_some());
+            assert!(runtime.find("analysis-brief-closing").is_some());
             press(&mut runtime, "analysis-visual-0-1");
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some("analysis-selected-evidence-row")

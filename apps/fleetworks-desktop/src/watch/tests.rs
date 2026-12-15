@@ -59,6 +59,9 @@ fn watch_scenes_expose_navigation_in_both_window_sizes() {
             "settings",
         ] {
             let app = runtime(scene, size);
+            if scene == "studio" {
+                assert!(app.find("watch-check-share-0").is_some());
+            }
             assert!(app.find("watch-back").is_some(), "{scene} {size:?}");
             assert!(app.find("watch-stop").is_some(), "{scene} {size:?}");
         }

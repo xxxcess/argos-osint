@@ -1089,14 +1089,28 @@ impl View<'_> {
         for (host, count) in frequent.into_iter().take(5) {
             right = right.child(quiet(format!("{host}  ·  {count} records"), kit).wrap_anywhere());
         }
-        right = right
-            .child(heading("Selected checks", kit))
-            .children(
-                choices
-                    .into_iter()
-                    .map(|(label, count)| line(format!("{label}  ·  {count}"), kit)),
-            )
-            .child(self.link("watch-studio-files", "Inspect files", Screen::Files, None));
+        let total: usize = choices.values().sum();
+        right = right.child(heading("Selected checks", kit));
+        if total == 0 {
+            right = right.child(quiet("No saved choices in these records.", kit));
+        } else {
+            right = right.child(quiet(format!("How often each check was chosen across {total} saved decisions. Frequency alone does not indicate risk."), kit).wrap());
+            let mut ranked: Vec<_> = choices.into_iter().collect();
+            ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            for (index, (label, n)) in ranked.into_iter().enumerate() {
+                right = right
+                    .child(line(format!("{label}  ·  {n} of {total}"), kit).wrap_anywhere())
+                    .children(crate::visual_primitives::share_bar(
+                        &format!("watch-check-share-{index}"),
+                        label,
+                        ["selected", "other choices"],
+                        n as u64,
+                        total as u64,
+                        kit,
+                    ));
+            }
+        }
+        right = right.child(self.link("watch-studio-files", "Inspect files", Screen::Files, None));
         let patterns = stack()
             .child(self.columns(self.panel(left), self.panel(right)))
             .children(finding.is_none().then(|| {

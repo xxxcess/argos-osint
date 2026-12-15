@@ -1,5 +1,5 @@
 {
-  "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+  "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
   "blockers": [
     "Development assessment only. Freeze an integrated candidate and its binary and model digests after CI and review.",
     "Independent panel receipts, two-reviewer labels and uncoached study outcomes are missing.",
@@ -9,35 +9,35 @@
   "checks": {
     "VAL-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "11 split audit tests passed. No frozen reviewer answers or independent group reservation receipt."
     },
     "VAL-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "Studio reports no independently labeled panel. No sealed Vigil panel counts or overlap report."
     },
     "VAL-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "Studio returned not_qualified without a panel. Frozen native outputs and independent recomputation are outstanding."
     },
     "VAL-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No uncoached study reports. Record completion and reopening for each journey and OS family, including abandonments."
     },
     "VAL-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "services/api-host/tests/dataset_studio.rs",
       "actual": "Recovery cases exist. Await per-OS observations after revocation and revision changes."
@@ -51,35 +51,35 @@
     },
     "JOB-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/fleetworks-jobs/src/operations.rs",
       "actual": "Store mutations check writer epochs. No end-to-end shadow comparison of production routes and retention."
     },
     "JOB-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
       "actual": "The 1,000-job replay test is present. Need executed terminal, duplicate and stale-lease counts."
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
       "actual": "Four recovery boundaries are scripted. No reviewed process-loss timing results for the 25 trials per boundary."
     },
     "JOB-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
       "actual": "Dispatch and pagination tests exist. Paired queue-wait and dispatch p95 measurements against the current backend are missing."
     },
     "JOB-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
       "actual": "Cutover and rollback fixtures cover the final attempt. Need executed migration, tenant isolation and telemetry switch evidence."
@@ -93,35 +93,35 @@
     },
     "ING-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/argos-osint-core/src/storage/analysis/csv.rs",
       "actual": "Staging checks the digest, revision and committed byte offset. Need executed resume and changed-input rejection evidence."
     },
     "ING-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/argos-osint-core/src/storage/analysis/tests.rs",
       "actual": "No independent parser comparison receipts for both 100 MiB and 1 GiB fixtures."
     },
     "ING-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/argos-osint-core/src/storage/analysis/tests.rs",
       "actual": "Interrupt, capacity and pre-publication cases exist. Need measured digest parity and cancellation during indexing."
     },
     "ING-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".github/workflows/embedded.yml",
       "actual": "Hosted smoke uses 200 MiB. No paired 1 GiB throughput, RSS and interaction measurements against pinned Nightly."
     },
     "ING-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No three-platform import reopen, denied-folder and revocation observations."
@@ -135,35 +135,35 @@
     },
     "STU-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/argos-osint-core/src/storage/analysis/profile/recommendation.rs",
       "actual": "Bounded enumeration exists. Verify registered worker switches and identical candidate IDs across runtime, training and diagnostics."
     },
     "STU-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "No sealed admission denominators. Boundary and baseline equivalence receipts remain outstanding."
     },
     "STU-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "tools/dataset-evaluation/qualification-v2/README.md",
       "actual": "No independent per-lens selection, neural publication or restart counts."
     },
     "STU-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No same-host decision, verification count, warm CPU and RSS comparison."
     },
     "STU-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "services/api-host/tests/dataset_studio.rs",
       "actual": "Need result-by-result coverage, ambiguity, assisted selection and stale revision checks."
@@ -177,35 +177,35 @@
     },
     "EVD-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/fleetworks-contracts/src/analysis/provenance.rs",
       "actual": "Provenance and legacy fields exist. No full producer and ordered-role audit across stored findings."
     },
     "EVD-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "Independent recomputation and denominator review for 30 mixed briefs are missing."
     },
     "EVD-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "services/api-host/tests/dataset_studio.rs",
       "actual": "Restart test exists. Verify stable evidence IDs, publication counts and unavailable-source behavior on the candidate."
     },
     "EVD-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "The 100-reference resolution and baseline p95 results are missing."
     },
     "EVD-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "services/api-host/tests/dataset_studio.rs",
       "actual": "Need cross-owner, revision and revocation evidence with the inspector and Assistant thread open."
@@ -219,35 +219,35 @@
     },
     "VIG-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "Summary tests passed. No equal-memory native comparison with scope, attribution and gap review."
     },
     "VIG-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "19 Vigil development tests passed including the 95% threshold checks. No sealed 3,200-decision run and 256 controls."
     },
     "VIG-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "Development replay reduced omitted links from 125/200 to 0/200 with 0/200 false links. Native sleep, restart and concurrent replay receipts are missing."
     },
     "VIG-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No eight-hour idle, burst and concurrency measurements per platform or post-stop scan counts."
     },
     "VIG-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/argos-osint-core/src/watch/net.rs",
       "actual": "No complete denied scope, opt-out, offline, revocation and platform visibility receipt."
@@ -261,35 +261,35 @@
     },
     "MOD-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "services/api-host/src/sampled_registry.rs",
       "actual": "Sampled registry records identities. Need producer and digest reconciliation across all runtimes and Oracle splits."
     },
     "MOD-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No packaged/reference mask, action and numeric parity reports across all models."
     },
     "MOD-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "tools/dataset-scenarios/train_policy.py",
       "actual": "Seed recipes and recovery tests exist. Five frozen runs per recipe and restart recovery evidence remain outstanding."
     },
     "MOD-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No per-platform load, warm inference, fallback and concurrent CPU/RSS measurements."
     },
     "MOD-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "services/api-host/src/sampled_registry.rs",
       "actual": "Sampled receipt checks exist. No independent qualification receipts for the full promoted checkpoint inventory."
@@ -303,35 +303,35 @@
     },
     "AST-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "crates/argos-osint-api/src/inbox_qa/context.rs",
       "actual": "No verified grounding and guided-versus-admitted input matrix for all explanation types."
     },
     "AST-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "scripts/fleetworks_qa_smoke.py",
       "actual": "No grading record for 120 unseen prompts or unsupported claim and citation counts."
     },
     "AST-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "scripts/fleetworks_qa_smoke.py",
       "actual": "Need 30 interruption and context-switch cases with exactly one final response each."
     },
     "AST-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "scripts/fleetworks_qa_smoke.py",
       "actual": "No three-target paired response latency or visible cancellation measurements."
     },
     "AST-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "scripts/fleetworks_qa_smoke.py",
       "actual": "Need offline, disabled, missing-pack and mid-generation revocation results with recovery actions."
@@ -345,35 +345,35 @@
     },
     "BBK-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "tools/bbk-trainer/neural/workstation_pack.py",
       "actual": "Pack tooling exists. Verify installation, removal, dependency checks and configured versus actual replay producer."
     },
     "BBK-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "tools/bbk-trainer/src/matches.rs",
       "actual": "No equal-budget 100 mirrored pairs report with legality, visibility and replay checks."
     },
     "BBK-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "apps/fleetworks-desktop/src/bbk_lab/tests.rs",
       "actual": "No corrupt/remove/restart/restore receipt with recovered pack digest and saved replay comparison."
     },
     "BBK-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "tools/bbk-trainer/src/neural_benchmark.rs",
       "actual": "No target-specific latency, RSS and timeout distributions for Planner and learned actions."
     },
     "BBK-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "apps/fleetworks-desktop/src/bbk_views.rs",
       "actual": "No three-platform shell-free installation, offline and per-unit memory review."
@@ -387,38 +387,38 @@
     },
     "UI-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "apps/fleetworks-desktop/src/backend_views.rs",
       "actual": "Jobs explicitly labels loaded-page search. Shared evidence navigation, Today and compact Inbox still require integrated review."
     },
     "UI-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
-      "evidence": "scripts/fleetworks_native_verify.py",
-      "actual": "No reviewed Rune images and accessibility trees across all requested sizes and states."
+      "evidence": "https://github.com/xxxcess/argos-osint/actions/runs/49660138212/job/152959680920",
+      "actual": "Hosted Linux formatting, lint and desktop unit tests passed. Need direct capture review across all required sizes and states for the corrected command panel."
     },
     "UI-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": "apps/fleetworks-desktop/src/inbox.rs",
       "actual": "Keyboard, focus restoration and unfinished review retention need recorded interactions."
     },
     "UI-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No 50-switch p95 and concurrent import responsiveness results per platform."
     },
     "UI-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
-      "evidence": "scripts/fleetworks_native_verify.py",
-      "actual": "Installed journeys at both text settings need accessibility and stale-panel review."
+      "evidence": "https://github.com/xxxcess/argos-osint/actions/runs/49660138212/job/152959680920",
+      "actual": "Clickable toggle rows and Assistant dismissal now have labels. Recheck names and focus in both installed journeys with standard and enlarged text."
     },
     "UI-6": {
       "status": "unknown",
@@ -429,35 +429,35 @@
     },
     "PKG-1": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "28 verification and 45 candidate tests passed. No same-revision Linux, Intel Mac and Apple Silicon bundle inventory and model receipts."
     },
     "PKG-2": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "No clean-host launch, pairing, import, publish, reopen and offline results for all three targets."
     },
     "PKG-3": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
       "actual": "63 quick-start tests passed including four fault-recovery fixtures. Fixtures preserved sample jobs and evidence. Actual installation and live jobs reconciliation remain unverified."
     },
     "PKG-4": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/plan.md",
       "actual": "Five clean starts per target, installed sizes and paired first-use timing are missing."
     },
     "PKG-5": {
       "status": "blocked",
-      "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
       "evidence": ".github/workflows/fleetworks.yml",
       "actual": "Physical trust, credentials, folder and owner checks plus both CI passes and final Nightly receipts are outstanding."

@@ -393,12 +393,12 @@ fn profile_fixture(source: &DatasetRef, running: bool) -> DatasetProfile {
     profile
 }
 
-fn delivery_finding() -> Finding {
+fn delivery_finding(verification: Verification) -> Finding {
     let mut result = Finding::new(
         "Delivery times rose in the North region".to_owned(),
         "Average delivery time rose from 54 to 72 minutes in one week.".to_owned(),
         "Full-revision temporal aggregation".to_owned(),
-        Verification::Verified,
+        verification,
     );
     result.stage = Stage::Analyze;
     result.lens = Some(Lens::Pulse);
@@ -864,7 +864,13 @@ impl State {
                 reason
             } else {
                 if through >= Stage::Verify && scene != "no-finding" {
-                    run.findings.push(delivery_finding());
+                    // The live Verify scene has not yet completed its source rescan.
+                    let verification = if through == Stage::Verify {
+                        Verification::Observed
+                    } else {
+                        Verification::Verified
+                    };
+                    run.findings.push(delivery_finding(verification));
                 }
                 "Dated delivery events support a comparison across weeks."
             };
@@ -1212,7 +1218,7 @@ impl State {
                 "product-change" => vec![change_finding()],
                 "product-text-review" => text_review_findings(),
                 "product-spectrum-projection" => spectrum_projection_findings(),
-                _ => vec![delivery_finding()],
+                _ => vec![delivery_finding(Verification::Verified)],
             };
             if let Load::Ready(profile) = &mut self.analysis.workspace {
                 profile

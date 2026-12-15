@@ -1,5 +1,5 @@
 {
-  "revision": "d2cea4042e3b5fd37b6685bd5d21c511123b5bd5",
+  "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
   "environment": "3.12.14 Linux x86_64",
   "commands": [
     {
@@ -201,6 +201,45 @@
         "test_preserves_a_locked_missing_worktree",
         "test_preserves_staged_changes_even_with_an_inherited_clean_index",
         "test_recreates_only_the_exact_missing_detached_worktree"
+      ]
+    },
+    {
+      "command": "python3 -B -m unittest discover -s scripts -p test_fleetworks_native_verify.py -v",
+      "exit": 0,
+      "passed": 15,
+      "tests": [
+        "test_builds_once_resolves_actual_path_and_keeps_generated_inspection_gui_distinct",
+        "test_excess_command_output_is_bounded_and_never_passes",
+        "test_linux_fixture_accepts_x86_64_elf_and_isolates_dbus_while_forwarding_display_env",
+        "test_listing_is_actual_inventory_only_and_stale_output_is_not_overwritten",
+        "test_local_review_marker_is_synthetic_and_limited_to_pairing_waiting",
+        "test_missing_invalid_mismatched_and_failed_renderer_outputs_never_become_generated",
+        "test_physical_mismatch_and_escaping_or_late_scripts_fail_before_any_build",
+        "test_script_is_an_additional_case_and_requires_its_real_final_key",
+        "test_unknown_selected_scene_fails_before_render_and_retains_failed_evidence",
+        "test_debug_host_build_reuses_implicit_graph_and_explicit_target_is_reviewable",
+        "test_example_artifact_uses_same_package_and_success_fences_as_packager",
+        "test_studio_assistant_defaults_to_settled_layout_with_first_frame_override",
+        "test_zero_unknown_inventory_invalid_profiles_and_excess_capture_requests_fail",
+        "test_linux_gui_accessibility_key_constants_exist_in_desktop_source",
+        "test_native_workflows_stay_within_capture_batch_cap"
+      ]
+    },
+    {
+      "command": "python3 -B -m unittest discover -s .planning/2026-12-15-fleetworks-readiness -p test_readiness.py -v",
+      "exit": 0,
+      "passed": 10,
+      "tests": [
+        "test_all_pass_with_extensions_returns_zero_at_100",
+        "test_blank_ledger_returns_incomplete",
+        "test_blockers_block_release",
+        "test_cli_exit_codes",
+        "test_gates_sha256_matches_expected",
+        "test_mandatory_blocked_cannot_be_offset_by_extension",
+        "test_mandatory_pass_returns_zero",
+        "test_missing_gate_raises_value_error",
+        "test_pass_missing_required_fields_raises_value_error",
+        "test_tracked_ledger_is_valid_and_development_counts_reconcile"
       ]
     }
   ],

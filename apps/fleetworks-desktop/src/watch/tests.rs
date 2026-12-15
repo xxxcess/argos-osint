@@ -317,3 +317,80 @@ fn stale_workspace_can_check_status_without_changing_the_session() {
         .iter()
         .any(|(_, node)| node.label() == Some("Last recorded activity")));
 }
+
+#[test]
+fn vigil_cursor_and_evidence_keep_the_selected_time_across_refresh() {
+    let mut app = runtime("app", (1364.0, 1024.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+        state.toggle_vigil_inspector(tx);
+        assert!(state.watch.inspector.is_none());
+        state.select_vigil_observation(9, "watch-timeline-9", tx);
+    });
+    app.frame(0.2);
+    let expected = format!(
+        "Selected #9 · {}",
+        panels::time(app.state.watch.record(9).unwrap().at_ms)
+    );
+    assert!(app.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("watch-timeline-cursor") && node.label() == Some(expected.as_str())
+    }));
+    assert!(app.find("watch-record-9").is_some());
+    assert!(app.find("watch-timeline-9").is_some());
+    assert!(app.find(ASK_VIGIL).is_none());
+    app.update(|state, tx| {
+        state
+            .watch
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .observations
+            .retain(|row| row.id != 9);
+        state.read_exact_vigil_observation(9, tx);
+    });
+    app.frame(0.3);
+    assert_eq!(app.state.watch.selected, Some(9));
+    assert!(app.state.watch.exact_unavailable);
+    assert!(app.state.watch.record(9).is_none());
+    assert!(app.find("watch-inspector-review").is_none());
+    assert!(app.find(ASK_VIGIL).is_none());
+}
+
+#[test]
+fn expired_vigil_context_disables_submission_and_retires_the_attachment() {
+    use fleetworks_contracts::chat::{
+        QaPhase, QaSettings, QaThreadScope, QA_TRIAGE_FEATURE, QA_VIGIL_OBSERVATIONS_FEATURE,
+    };
+
+    let mut app = runtime("app", (1280.0, 800.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+        let caps = state.connection.capabilities.as_mut().unwrap();
+        caps.permissions.push(Permission::SubmitInteractive);
+        caps.features.push(QA_TRIAGE_FEATURE.into());
+        caps.features.push(QA_VIGIL_OBSERVATIONS_FEATURE.into());
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+        state.select_vigil_observation(21, "watch-timeline-21", tx);
+        state.activate_vigil_assistant(21, tx);
+        assert!(state.vigil_assistant_matches(21));
+        assert!(state.can_send_inbox_qa());
+        state.watch.received_at = Some(state.clock - STALE_SECONDS);
+        assert!(!state.can_send_inbox_qa());
+        state.watch.received_at = Some(state.clock);
+        state
+            .watch
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .observations
+            .retain(|row| row.id != 21);
+        assert!(!state.can_send_inbox_qa());
+        state.read_exact_vigil_observation(21, tx);
+        assert!(!state.vigil_assistant_matches(21));
+        assert!(!state.vigil_inspector_assistant_active());
+        state.select_vigil_observation(22, "watch-timeline-22", tx);
+        assert_eq!(state.watch.selected, Some(22));
+        assert!(!state.vigil_inspector_assistant_active());
+    });
+}

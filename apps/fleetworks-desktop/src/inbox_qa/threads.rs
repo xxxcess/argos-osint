@@ -455,7 +455,7 @@ impl State {
         self.poll_inbox_threads(tx.clock(), tx);
     }
 
-    fn set_inbox_thread(
+    pub(super) fn set_inbox_thread(
         &mut self,
         scope: QaThreadScope,
         source: Option<SelectedSource>,

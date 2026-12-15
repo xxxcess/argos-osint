@@ -152,10 +152,7 @@ impl WatchState {
         self.graph_origin = None;
         self.graph_field = None;
         self.inspector_assistant = false;
-        self.exact_observation = None;
-        self.exact_request = None;
-        self.exact_revision = self.exact_revision.wrapping_add(1);
-        self.exact_unavailable = false;
+        self.reset_exact();
         self.offset = 0;
         self.scroll.set(0.0);
         self.return_path.clear();
@@ -163,6 +160,13 @@ impl WatchState {
         self.interface = None;
         self.confirm = None;
         self.result = None;
+    }
+
+    fn reset_exact(&mut self) {
+        self.exact_observation = None;
+        self.exact_request = None;
+        self.exact_revision = self.exact_revision.wrapping_add(1);
+        self.exact_unavailable = false;
     }
 
     fn writing(&self) -> bool {
@@ -310,6 +314,7 @@ impl State {
 
     pub(crate) fn can_review_triage_watch(&self, id: u64) -> bool {
         self.watch_can_write()
+            && self.vigil_source_ready(id)
             && !self.watch.writing()
             && !self.has_active_confirmation()
             && self
@@ -363,11 +368,7 @@ impl State {
             && self.watch_supported()
             && self.watch_scope_matches()
             && !self.watch.confirming()
-            && (self.watch.inspector.is_some()
-                || self.watch.selected.is_some()
-                || self
-                    .watch_snapshot()
-                    .is_some_and(|snapshot| !snapshot.observations.is_empty()))
+            && (self.watch.inspector.is_some() || self.watch.selected.is_some())
     }
 
     pub(crate) fn vigil_inspector_open(&self) -> bool {
@@ -385,12 +386,7 @@ impl State {
         }
         if self.vigil_inspector_open() {
             self.close_vigil_inspector(tx);
-        } else if let Some(id) = self.watch.selected.or_else(|| {
-            self.watch_snapshot()?
-                .observations
-                .last()
-                .map(|observation| observation.id)
-        }) {
+        } else if let Some(id) = self.watch.selected {
             self.select_vigil_observation(id, "toolbar-inspector", tx);
         }
     }
@@ -414,18 +410,19 @@ impl State {
         }
         if self.watch.selected != Some(id) {
             self.close_vigil_assistant(tx);
-            self.watch.exact_observation = None;
-            self.watch.exact_request = None;
-            self.watch.exact_revision = self.watch.exact_revision.wrapping_add(1);
-            self.watch.exact_unavailable = false;
+            self.watch.reset_exact();
+            self.watch.result = None;
         }
         self.watch.selected = Some(id);
         self.watch.graph_field = None;
         self.watch.inspector = Some(InspectorTarget::Observation(id));
         self.watch.inspector_assistant = false;
         self.watch.inspector_opener = Some(key.to_owned());
-        if self.watch.record(id).is_none() {
-            self.read_exact_vigil_observation(id);
+        if !self
+            .watch_snapshot()
+            .is_some_and(|snapshot| snapshot.observations.iter().any(|record| record.id == id))
+        {
+            self.read_exact_vigil_observation(id, tx);
         }
         tx.focus(crate::evidence_inspector::RETURN_KEY, tx.focus_visible());
     }
@@ -441,6 +438,8 @@ impl State {
         }
         self.close_vigil_assistant(tx);
         self.watch.selected = None;
+        self.watch.reset_exact();
+        self.watch.result = None;
         self.watch.inspector_assistant = false;
         self.watch.inspector = Some(InspectorTarget::Interval {
             start_ms,
@@ -450,7 +449,14 @@ impl State {
         tx.focus(crate::evidence_inspector::RETURN_KEY, tx.focus_visible());
     }
 
-    fn read_exact_vigil_observation(&mut self, id: u64) {
+    fn invalidate_vigil_observation(&mut self, tx: &mut Tx) {
+        self.watch.reset_exact();
+        self.watch.exact_unavailable = true;
+        self.watch.inspector_assistant = false;
+        self.close_vigil_assistant(tx);
+    }
+
+    fn read_exact_vigil_observation(&mut self, id: u64, tx: &mut Tx) {
         if self.watch.exact_request.is_some() {
             return;
         }
@@ -460,18 +466,19 @@ impl State {
                 .any(|feature| feature == fleetworks_contracts::watch::WATCH_OBSERVATION_FEATURE)
         });
         let Some(context) = self.registration.context.clone().filter(|_| capable) else {
-            self.watch.exact_unavailable = true;
+            self.invalidate_vigil_observation(tx);
             return;
         };
         let (Some(client), Some(services)) = (self.client.as_ref(), self.services.as_ref()) else {
-            self.watch.exact_unavailable = true;
+            self.invalidate_vigil_observation(tx);
             return;
         };
         let Ok(client) = client.with_registered_context(&context) else {
-            self.watch.exact_unavailable = true;
+            self.invalidate_vigil_observation(tx);
             return;
         };
         let Some(ui) = services.ui.get().cloned() else {
+            self.invalidate_vigil_observation(tx);
             return;
         };
         self.watch.exact_unavailable = false;
@@ -493,20 +500,29 @@ impl State {
                     return;
                 }
                 state.watch.exact_request = None;
-                state.watch.exact_unavailable = result.is_err();
-                state.watch.exact_observation = result.ok();
-                if state.watch.exact_unavailable {
-                    state.close_vigil_assistant(tx);
-                    state.watch.inspector_assistant = false;
+                if let Some(record) = result.ok().filter(|record| record.id == id) {
+                    state.watch.exact_observation = Some(record);
+                } else {
+                    state.invalidate_vigil_observation(tx);
                 }
             });
         });
         self.watch.exact_request = Some(RequestTask(task.abort_handle()));
     }
 
+    pub(crate) fn vigil_source_ready(&self, id: u64) -> bool {
+        self.retained_watch_observation(id).is_some()
+            && !self
+                .watch
+                .stale(self.clock, self.fixture || self.scoped_logs.window_focused)
+            && (self.watch.selected != Some(id)
+                || (!self.watch.exact_unavailable && self.watch.exact_request.is_none()))
+    }
+
     pub(crate) fn activate_vigil_assistant(&mut self, id: u64, tx: &mut Tx) {
         if self.watch.inspector != Some(InspectorTarget::Observation(id))
-            || self.retained_watch_observation(id).is_none()
+            || !self.vigil_source_ready(id)
+            || !self.can_start_inbox_explanation()
         {
             return;
         }
@@ -551,8 +567,11 @@ impl State {
             }
             self.watch = watch;
         }
-        if self.watch.inspector.is_some() && self.watch.selected != selected {
-            self.close_vigil_inspector(tx);
+        if self.watch.selected != selected {
+            self.watch.reset_exact();
+            if self.watch.inspector.is_some() {
+                self.close_vigil_inspector(tx);
+            }
         }
         self.watch.screen = Some(screen);
         self.watch.graph_origin = (screen == Screen::Graph).then_some(selected).flatten();
@@ -733,6 +752,7 @@ impl State {
         if (write && !self.watch.visible() && !source_review)
             || (!write && !self.watch_read_visible())
             || !self.watch_permitted(&command)
+            || matches!(command, Command::Review { id, .. } if !self.vigil_source_ready(id))
             || !self.watch_scope_matches()
             || self.watch.writing()
         {
@@ -790,12 +810,18 @@ impl State {
                     && state.watch_supported()
                     && state.watch_scope_matches()
                 {
+                    let refreshed = result.is_ok();
                     state.watch.receive(result, state.clock);
+                    if !refreshed {
+                        return;
+                    }
                     if let Some(InspectorTarget::Observation(id)) = state.watch.inspector {
                         if state.watch_snapshot().is_some_and(|snapshot| {
                             !snapshot.observations.iter().any(|record| record.id == id)
                         }) {
-                            state.read_exact_vigil_observation(id);
+                            state.read_exact_vigil_observation(id, tx);
+                        } else {
+                            state.watch.reset_exact();
                         }
                     }
                     if state.watch.confirming() {

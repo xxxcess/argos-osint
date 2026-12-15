@@ -822,7 +822,11 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
     if selected {
         let ask = target.clone();
         let ask_available = match &target {
-            Target::Watch(_) => state.supports_vigil_assistant(),
+            Target::Watch(id) => {
+                state.supports_vigil_assistant()
+                    && state.can_start_inbox_explanation()
+                    && state.vigil_source_ready(*id)
+            }
             Target::Product(id) => state.can_ask_inbox_analysis_job(id),
             _ => false,
         };

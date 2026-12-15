@@ -101,11 +101,7 @@ struct VerificationAttempt {
     detail: VerificationDiagnostic,
 }
 
-fn process(
-    table: Table,
-    model: Option<&Model>,
-    diagnose: bool,
-) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
+fn profile_table(table: Table) -> Result<(DatasetRef, Checkpoint, Vec<AnalysisRow>)> {
     let Table { id, fields, rows } = table;
     ensure!(
         (257..=48_000).contains(&rows.len()),
@@ -142,6 +138,110 @@ fn process(
             (row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>()) as u64;
         source.push(row);
     }
+    Ok((data, profile, source))
+}
+
+fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
+    let id = table.id;
+    let (data, profile, source) = profile_table(table)?;
+    let mut candidates = Vec::new();
+    let mut primary_winner = None;
+    let mut expanded_winner = None;
+    let mut best = f32::NEG_INFINITY;
+    for (primary, config) in recommendation::offline_field_configs(&profile) {
+        let lens = config.lens;
+        // Planning normalizes the field order. Match the production receipt,
+        // retaining proposal order only when admission rejected the plan.
+        let plan = recommendation::plan(&profile, config.clone())?;
+        let canonical = plan.as_ref().map_or(&config, |p| &p.config);
+        let fields: Vec<_> = canonical
+            .scope
+            .fields
+            .iter()
+            .map(|name| {
+                data.fields
+                    .iter()
+                    .position(|field| field == name)
+                    .ok_or_else(|| anyhow::anyhow!("unknown candidate field"))
+            })
+            .collect::<Result<_>>()?;
+        let mut trace = recommendation::SelectionDiagnostics::default();
+        let score = plan
+            .as_ref()
+            .ok()
+            .and_then(|plan| recommendation::rank_sampled(&profile, plan, model, Some(&mut trace)));
+        let stage = if plan.is_err() {
+            "plan_rejected"
+        } else if trace.score_calls == 0 {
+            "no_observation"
+        } else if trace.scores == 0 {
+            "scorer_rejected"
+        } else if score.is_none() {
+            "below_cutoff"
+        } else {
+            "above_cutoff"
+        };
+        if let Some(value) = score.filter(|value| *value > best) {
+            best = value;
+            expanded_winner = Some(candidates.len());
+            if primary {
+                primary_winner = expanded_winner;
+            }
+        }
+        candidates.push((
+            json!({
+                "lens": lens,
+                "primary": primary,
+                "fields": fields,
+                "admitted": plan.is_ok(),
+                "stage": stage,
+                "score": score,
+            }),
+            plan.ok(),
+        ));
+    }
+
+    // No verification outcome may influence ranking. Verify at most two
+    // distinct winners. Never retry a failed result with a lower-ranked plan.
+    for (index, (record, plan)) in candidates.iter_mut().enumerate() {
+        if Some(index) == primary_winner || Some(index) == expanded_winner {
+            let plan = plan
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("invalid selection"))?;
+            record["verified"] = json!(verify(&data, &source, &plan.config)?);
+        }
+    }
+    let records: Vec<_> = candidates.into_iter().map(|(record, _)| record).collect();
+    Ok(json!({
+        "schema": "sampled-field-comparison-v1",
+        "id": id,
+        "model": model.artifact_identity(),
+        "primary": primary_winner.map(|i| &records[i]),
+        "expanded": expanded_winner.map(|i| &records[i]),
+        "candidates": records,
+    }))
+}
+
+pub(crate) fn compare_fields(path: &Path) -> Result<()> {
+    let policy = load(path)?;
+    let model = policy.sampled().expect("installed by load");
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let record = compare_table(serde_json::from_str(&line?)?, model)?;
+        serde_json::to_writer(&mut out, &record)?;
+        writeln!(out)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn process(
+    table: Table,
+    model: Option<&Model>,
+    diagnose: bool,
+) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
+    let id = table.id;
+    let (data, profile, source) = profile_table(table)?;
     let mut diagnostics = diagnose.then(|| recommendation::SelectionDiagnostics::offline(&profile));
     let plans = recommendation::validated_candidates(&profile, |_| true, diagnostics.as_mut())?;
     let mut examples = Vec::new();
@@ -238,6 +338,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn field_comparison_caps_measures_and_preserves_primary_decision() {
+        let table = || Table {
+            id: 11,
+            fields: ["date", "site", "amount", "cost", "price", "volume"]
+                .map(str::to_owned)
+                .into(),
+            rows: (0..400)
+                .map(|i| {
+                    vec![
+                        if i < 200 { "2026-10-19" } else { "2026-10-26" }.into(),
+                        format!("site-{}", i % 3),
+                        (i % 31).to_string(),
+                        (i % 23).to_string(),
+                        (i % 17).to_string(),
+                        (i % 19).to_string(),
+                    ]
+                })
+                .collect(),
+        };
+        let model = Model::load(include_bytes!(
+            "../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        let comparison = compare_table(table(), &model).unwrap();
+        let (baseline, _) = process(table(), Some(&model), false).unwrap();
+        let measures: Vec<_> = comparison["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["lens"] == "change_investigation")
+            .collect();
+        assert_eq!(measures.len(), 3);
+        assert_eq!(measures[0]["primary"], true);
+        assert_eq!(measures[1]["primary"], false);
+        assert_eq!(measures[2]["primary"], false);
+        assert_ne!(measures[1]["fields"], measures[2]["fields"]);
+        assert!(measures.iter().all(|entry| entry["admitted"] == true));
+        let winner = &comparison["primary"];
+        if baseline["lens"] == "abstain" {
+            assert!(winner.is_null());
+        } else {
+            assert_eq!(winner["lens"], baseline["lens"]);
+            assert_eq!(winner["stage"], "above_cutoff");
+            assert_eq!(winner["verified"], baseline["verified"]);
+            let names = table().fields;
+            let chosen: Vec<_> = winner["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|index| &names[index.as_u64().unwrap() as usize])
+                .collect();
+            assert_eq!(json!(chosen), baseline["fields"]);
+        }
+        assert!(!comparison.to_string().contains("site-"));
+        assert!(!comparison.to_string().contains("volume"));
+        assert_eq!(comparison, compare_table(table(), &model).unwrap());
+    }
+
+    #[test]
     fn training_and_inference_share_validated_pairs() {
         let data = || Table {
             id: 10,
@@ -250,6 +409,10 @@ mod tests {
             "../../../services/api-host/models/analysis-sampled.json"
         ))
         .unwrap();
+        let paired = compare_table(data(), &model).unwrap();
+        assert_eq!(paired["primary"]["fields"], json!([0, 1]));
+        assert_eq!(paired["primary"]["verified"], true);
+        assert_eq!(paired["primary"], paired["expanded"]);
         let (exported, _) = process(data(), None, false).unwrap();
         assert_eq!(exported["examples"][0]["roles"], json!(["a", "b"]));
         assert_eq!(exported["examples"][0]["verified"], true);
@@ -279,6 +442,9 @@ mod tests {
             "../../../services/api-host/models/analysis-sampled.json"
         ))
         .unwrap();
+        let empty = compare_table(table(), &model).unwrap();
+        assert!(empty["primary"].is_null() && empty["expanded"].is_null());
+        assert_eq!(empty["candidates"], json!([]));
         let (encoded, _) = process(table(), None, false).unwrap();
         assert_eq!(encoded, json!({"id":0, "examples":[]}));
         let (decision, diagnostics) = process(table(), Some(&model), true).unwrap();

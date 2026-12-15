@@ -19,6 +19,7 @@ use fleetworks_contracts::connect::REGISTRATION_ENSURE_PATH;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::ipc::LocalIpcClient;
 use fleetworks_contracts::Client;
+use fleetworks_contracts::ClientError;
 use serde_json::json;
 use tokio::process::Command;
 
@@ -170,6 +171,59 @@ async fn await_dataset_profile(client: &Client, scope: &AnalysisScope) -> Datase
     .expect("dataset profile to complete")
 }
 
+async fn verify_delivery_recovery(
+    base: &Client,
+    client: &Client,
+    registration: &RegisteredContext,
+    snapshot: studio_regression::StudioSnapshot,
+) {
+    // Recover with only the original request, as if the caller lost the acknowledgement.
+    // A newer explicit run has already inspected the same revision.
+    let studio_regression::StudioSnapshot {
+        runs,
+        submission,
+        published,
+        evidence,
+    } = snapshot;
+    let job = AnalysisRequest::ExplorationJob {
+        job_id: published.run.job_id.clone(),
+    };
+    let mut stale = submission.clone();
+    let AnalysisRequest::ExplorationStart { scope, .. } = &mut stale else {
+        panic!("expected the initial delivery submission");
+    };
+    scope.revision = "other-revision".to_owned();
+    assert_eq!(client.analysis(stale).await, Err(ClientError::Status(409)));
+    let expected = AnalysisResponse::Exploration(Some(published));
+    for request in [submission, job.clone()] {
+        assert_eq!(client.analysis(request).await.unwrap(), expected);
+    }
+    for run in &runs {
+        verify_analysis_latest(client, run).await;
+    }
+
+    let context = register_analysis_workstation(
+        base,
+        "dataset-studio-other-registration",
+        "install-dataset-studio-other-0002",
+    )
+    .await;
+    assert_ne!(context.workstation_id, registration.workstation_id);
+    let other = base.with_registered_context(&context).unwrap();
+    assert_eq!(other.analysis(job).await, Err(ClientError::Status(404)));
+    assert_eq!(evidence.len(), 2);
+    for (request, row) in evidence {
+        assert_eq!(
+            other.analysis(request.clone()).await,
+            Err(ClientError::Status(404))
+        );
+        assert_eq!(
+            client.analysis(request).await.unwrap(),
+            AnalysisResponse::Evidence(row)
+        );
+    }
+}
+
 #[tokio::test]
 async fn dataset_studio_csv_products_survive_restart() {
     let home = tempfile::tempdir().expect("isolated companion home");
@@ -195,7 +249,7 @@ async fn dataset_studio_csv_products_survive_restart() {
     )
     .await;
     let client = base.with_registered_context(&registration).unwrap();
-    let runs = Box::pin(studio_regression::run(
+    let snapshot = Box::pin(studio_regression::run(
         &client,
         data.path(),
         &registration.registration_id,
@@ -206,13 +260,17 @@ async fn dataset_studio_csv_products_survive_restart() {
     assert!(ipc.shutdown("studio-restart").await.unwrap().checkpointed);
 
     let restarted = start().await;
-    let client = Client::from_local_ipc(Arc::clone(&restarted))
-        .with_registered_context(&registration)
-        .unwrap();
-    for run in &runs {
-        verify_analysis_latest(&client, run).await;
-    }
+    let base = Client::from_local_ipc(Arc::clone(&restarted));
+    let client = base.with_registered_context(&registration).unwrap();
+    Box::pin(verify_delivery_recovery(
+        &base,
+        &client,
+        &registration,
+        snapshot,
+    ))
+    .await;
     drop(client);
+    drop(base);
     assert!(
         restarted
             .shutdown("studio-verified")

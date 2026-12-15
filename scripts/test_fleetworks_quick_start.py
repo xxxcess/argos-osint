@@ -786,11 +786,29 @@ class CachedBundleLaunchTest(unittest.TestCase):
         self.receipt["files"] = files
         self.receipt["companion"] = {"relative_path": launcher.COMPANION, "sha256": files[launcher.COMPANION]}
         relative = launcher.native._inbox_pack_path(self.target)
-        for name in (launcher.qa.MANIFEST, launcher.qa.WORKER):
+        qa = launcher.qa
+        machine = qa.TARGETS[self.target][1]
+        header = bytes.fromhex("cffaedfe") + machine.to_bytes(4, "little")
+        pack_files = {}
+        pins = {}
+        for name in (qa.WORKER, "lib/libtorch_cpu.dylib", "lib/libc10.dylib",
+                     *qa.GENERATOR_FILES[qa.DEFAULT_CHAT_MODEL]):
             path = self.app / relative / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(name)
-            files[f"{relative}/{name}"] = launcher.native.sha256(path)
+            path.write_bytes(name.encode() if name in qa.GENERATOR_PATHS else header)
+            path.chmod(0o755 if name == qa.WORKER else 0o644)
+            pack_files[name] = files[f"{relative}/{name}"] = launcher.native.sha256(path)
+            if name in qa.GENERATOR_PATHS:
+                pins[name] = path.stat().st_size, pack_files[name]
+        pin_patch = patch.dict(qa.GENERATOR_FILES, {qa.DEFAULT_CHAT_MODEL: pins})
+        pin_patch.start()
+        self.addCleanup(pin_patch.stop)
+        manifest = self.app / relative / qa.MANIFEST
+        manifest.write_text(json.dumps({
+            "protocol": 1, "target": self.target, "model_revision": qa.GENERATOR_REVISION,
+            "files": pack_files,
+        }))
+        files[f"{relative}/{qa.MANIFEST}"] = launcher.native.sha256(manifest)
         self.receipt["inbox_qa_pack"] = {
             "relative_path": relative, "model_target": "gpt2-small",
             "archive_sha256": "d" * 64, "manifest_sha256": files[f"{relative}/{launcher.qa.MANIFEST}"],
@@ -806,6 +824,70 @@ class CachedBundleLaunchTest(unittest.TestCase):
             "quick-start", "--profile", "debug", *flags,
         ]), redirect_stdout(StringIO()):
             launcher.main()
+
+    def test_apple_silicon_install_upgrade_and_restore_preserve_verified_pack(self):
+        self.target = self.receipt["target"] = "aarch64-apple-darwin"
+        self.write_cached_bundle()
+        installed = self.output.parent / "installed"
+        staged = self.output.parent / "upgrade"
+        shutil.copytree(self.output, staged)
+        companion = staged / launcher.native.NATIVE_APP / launcher.COMPANION
+        companion.write_text("new companion")
+        updated = launcher.read_receipt(staged / launcher.native.NATIVE_MANIFEST)
+        updated["revision"] = "c" * 40
+        updated["files"][launcher.COMPANION] = launcher.native.sha256(companion)
+        updated["companion"]["sha256"] = updated["files"][launcher.COMPANION]
+        for path in (self.outer_receipt, self.embedded_receipt):
+            (staged / path.relative_to(self.output)).write_text(json.dumps(updated))
+        # The exchange leaves the prior complete pair in staging. Revalidate it
+        # through the ordinary publication path before the temporary tree exits.
+        for source, expected in ((self.output, self.receipt), (staged, updated), (staged, self.receipt)):
+            app, current = launcher.existing_app(installed)
+            run = Mock(spec=launcher.QuickStartRun)
+            launcher.publish_app(source, installed, app, current, self.target, run,
+                                 profile="debug", revision=expected["revision"])
+            run.begin_publication.assert_called_once()
+            self.assertEqual(launcher.existing_app(installed), (app, expected))
+            launcher.validate_installed_output(installed, app, expected, self.target)
+
+    def test_cached_worker_requires_execute_permission_even_when_digest_matches(self):
+        self.write_cached_bundle()
+        worker = self.app / self.receipt["inbox_qa_pack"]["relative_path"] / launcher.qa.WORKER
+        worker.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "not executable"):
+            launcher.check_bundle(self.app, self.receipt, self.target)
+
+    def test_rejected_pack_upgrade_keeps_previous_app_and_receipt(self):
+        self.write_cached_bundle()
+        qa = launcher.qa
+        relative = self.receipt["inbox_qa_pack"]["relative_path"]
+        model_file = next(iter(qa.GENERATOR_FILES[qa.DEFAULT_CHAT_MODEL]))
+        for name, reason in ((qa.WORKER, "does not match"), (model_file, "pinned generator digest")):
+            with self.subTest(component=name):
+                staged = self.output.parent / Path(name).name
+                shutil.copytree(self.output, staged)
+                candidate = staged / launcher.native.NATIVE_APP
+                pack = candidate / relative
+                # Recompute both receipts. The target and model pins must still hold.
+                item = pack / name
+                item.write_bytes(b"wrong architecture or model")
+                inner = pack / qa.MANIFEST
+                data = json.loads(inner.read_text())
+                data["files"][name] = launcher.native.sha256(item)
+                inner.write_text(json.dumps(data))
+                receipt = launcher.read_receipt(staged / launcher.native.NATIVE_MANIFEST)
+                receipt["files"][f"{relative}/{name}"] = data["files"][name]
+                receipt["files"][f"{relative}/{qa.MANIFEST}"] = launcher.native.sha256(inner)
+                receipt["inbox_qa_pack"]["manifest_sha256"] = launcher.native.sha256(inner)
+                for path in (self.outer_receipt, self.embedded_receipt):
+                    (staged / path.relative_to(self.output)).write_text(json.dumps(receipt))
+                run = Mock(spec=launcher.QuickStartRun)
+                with self.assertRaisesRegex(ValueError, reason):
+                    launcher.publish_app(staged, self.output, self.app, self.receipt, self.target,
+                                         run, profile="debug", restart_profile=self.profile)
+                run.begin_publication.assert_not_called()
+                self.assertEqual(launcher.read_receipt(self.outer_receipt), self.receipt)
+                launcher.check_bundle(self.app, self.receipt, self.target)
 
     def test_interrupted_exchange_reopens_one_complete_pair_repeatedly(self):
         self.write_cached_bundle()

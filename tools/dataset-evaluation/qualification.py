@@ -136,7 +136,11 @@ def adjudicate(case, observation, protocol):
     neural_publication = selected_correctly and verified is True and any(
         p['producer'] == 'neural' and action(p) == selected for p in valid_publications
     )
-    restored = sum(reopened(p, case) for p in valid_publications)
+    recovered = [p for p in valid_publications if reopened(p, case)]
+    restored = len(recovered)
+    neural_recovered = neural_publication and any(
+        p['producer'] == 'neural' and action(p) == selected for p in recovered
+    )
     failure = None
     if supported:
         if not candidates:
@@ -156,7 +160,7 @@ def adjudicate(case, observation, protocol):
         mode=mode, lens=lens, family=case['family'], cluster=case['cluster'],
         supported=supported, admitted=bool(choices & candidates),
         selected=selected_correctly, published=bool(valid_publications),
-        neural_published=neural_publication, restored=restored,
+        neural_published=neural_publication, neural_recovered=neural_recovered, restored=restored,
         valid_publications=len(valid_publications), failure=failure,
         negative=negative, correct_abstention=negative and not is_neural,
         neural=is_neural, verified=verified, producer=producer,
@@ -179,6 +183,8 @@ def lens_metrics(items, protocol):
                              lambda x: x['published'], protocol),
         first_failure=dict(Counter(x['failure'] for x in items if x['failure'])),
         end_to_end_yield=ratio(items, lambda x: x['published'], lambda x: True, protocol),
+        recovered_product_yield=ratio(items, lambda x: x['restored'] > 0, lambda x: True, protocol),
+        recovered_neural_yield=ratio(items, lambda x: x['neural_recovered'], lambda x: True, protocol),
     )
 
 

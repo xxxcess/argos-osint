@@ -438,7 +438,7 @@ def _validate_single_package(target_label, manifest, manifest_path, bundle_dir, 
                 errors.append(
                     f"{target_label}: assistant pack path {pack_root!r} does not match {spec['inbox_pack']!r}"
                 )
-            worker_rel = f"{pack_root}/{ASSISTANT_WORKER_REL}"
+            # Always inspect the target-specific worker, even with bad metadata.
             pack_manifest_rel = f"{pack_root}/manifest.json"
             if pack_manifest_rel in files and valid_sha256(entry.get("manifest_sha256")):
                 if files[pack_manifest_rel] != entry["manifest_sha256"]:
@@ -448,7 +448,9 @@ def _validate_single_package(target_label, manifest, manifest_path, bundle_dir, 
             if worker_rel not in files:
                 errors.append(f"{target_label}: assistant worker {worker_rel!r} missing from files manifest")
             worker_arch = entry.get("worker_architecture") or entry.get("architecture")
-            if worker_arch is not None and worker_arch not in spec["architectures"]:
+            if worker_arch is None and bundle_dir is None:
+                errors.append(f"{target_label}: missing assistant worker architecture or bundle for inspection")
+            elif worker_arch is not None and worker_arch not in spec["architectures"]:
                 errors.append(
                     f"{target_label}: assistant worker architecture {worker_arch!r} "
                     f"does not match {sorted(spec['architectures'])}"
@@ -456,7 +458,7 @@ def _validate_single_package(target_label, manifest, manifest_path, bundle_dir, 
             worker_target = entry.get("target")
             if worker_target is not None and _resolve_package_target(worker_target) != target_label:
                 errors.append(f"{target_label}: assistant pack target {worker_target!r} does not match {target_label}")
-        elif rel_path is not None:
+        else:
             if not _safe_relative_posix(rel_path):
                 errors.append(f"{target_label}: unsafe path for model asset {model_name!r}: {rel_path!r}")
             elif rel_path not in files:

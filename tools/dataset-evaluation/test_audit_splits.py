@@ -91,6 +91,35 @@ class StudioSplitAuditTests(unittest.TestCase):
             self.assertGreater(report["summary"][dim]["dev_hashes"], 0)
             self.assertGreater(report["summary"][dim]["sealed_hashes"], 0)
 
+    def test_empty_hashes_fail_cli_even_without_overlap(self):
+        dev = self._write_json("dev.json", {"cases": [{"id": "dev-1", "partition": "development"}]})
+        sealed = self._write_json("sealed.json", {"cases": [{"id": "eval-1", "partition": "sealed_test"}]})
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--format", "studio", "--dev", str(dev), "--sealed", str(sealed)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
+        report = json.loads(run.stdout)
+        self.assertEqual(report["leak_count"], 0)
+        self.assertFalse(report["passed"])
+        for case in ("dev-1", "eval-1"):
+            self.assertTrue(any(case in error and "source" in error for error in report["integrity_errors"]))
+
+    def test_studio_supplemental_manifests_alone_cannot_establish_coverage(self):
+        sealed = self._write_json("sealed.json", self._studio_sealed_panel())
+        report = audit_splits.audit_splits([EVAL_DIR / "manifest.json"], [sealed])
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("dev split" in error for error in report["integrity_errors"]))
+
+    def test_studio_partial_case_fails_alongside_complete_case(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        panel = self._studio_sealed_panel()
+        panel["cases"].append(dict(panel["cases"][0], id="partial", time_period=[" ", None]))
+        sealed = self._write_json("sealed.json", panel)
+        report = audit_splits.audit_splits([dev], [sealed])
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("partial" in e and "time_period" in e for e in report["integrity_errors"]))
+
     def test_studio_leaks_detected_for_every_dimension(self):
         dev = self._write_json("dev.json", self._studio_dev_panel())
         cases = [
@@ -184,6 +213,23 @@ class VigilSplitAuditTests(unittest.TestCase):
         report = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertTrue(report["passed"])
         self.assertEqual(report["leak_count"], 0)
+
+    def test_vigil_nested_evidence_cannot_mask_another_incomplete_case(self):
+        dev = self._vigil_row(case_id="dev", session_id="dev-session", template_id="dev-template")
+        partial = dict(dev, case_id="partial", focus={}, evidence_arrivals=[])
+        template_only = dict(dev, case_id="template-only", session_id=None, device_id=None, evidence_arrivals=[])
+        sealed = self._vigil_row(
+            case_id="sealed", session_id="s-session", template_id="s-template",
+            host="sealed-host", source_id="sealed-source", time_period="2026-W02", device_id="s-device",
+        )
+        report = audit_splits.audit_splits(
+            [self._write_jsonl("dev.jsonl", [dev, partial, template_only])],
+            [self._write_jsonl("sealed.jsonl", [sealed])],
+        )
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["leak_count"], 0)
+        self.assertTrue(any("partial" in e and "entity" in e for e in report["integrity_errors"]))
+        self.assertTrue(any("template-only" in e and "device_session" in e for e in report["integrity_errors"]))
 
     def test_vigil_leaks_exit_nonzero_across_all_four_dimensions(self):
         dev = self._write_jsonl("dev.jsonl", [

@@ -16,7 +16,7 @@ const MAX_BLOCK: usize = 24;
 /// Policy controlling how conflicting multi-label identity pairs (e.g. a code
 /// like `KOR / 410` spanning multiple country labels) are handled.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum ConflictPolicy {
+pub(crate) enum ConflictPolicy {
     /// Admit the pair with mandatory conflict disclosure metadata.
     #[default]
     Disclose,
@@ -27,7 +27,7 @@ pub(super) enum ConflictPolicy {
 /// Summary of conflicting multi-label mappings observed in the bounded sample.
 /// Contains only counts — never raw cell text.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-pub(super) struct PairConflictDisclosure {
+pub(crate) struct PairConflictDisclosure {
     pub(super) left_multi_label_values: usize,
     pub(super) right_multi_label_values: usize,
     pub(super) conflicting_rows: usize,
@@ -53,7 +53,7 @@ pub(super) struct RankedPair {
 }
 
 #[derive(Default, Serialize)]
-pub(super) struct Diagnostics {
+pub(crate) struct Diagnostics {
     available: bool,
     fields_considered: usize,
     fields_admitted: usize,

@@ -14,6 +14,8 @@
     "minimum_admission_recall": 0.9,
     "minimum_family_admission_recall": 0.8,
     "minimum_conditional_selection_recall": 0.7,
+    "minimum_verified_neural_yield": 0.63,
+    "minimum_restart_recall": 1.0,
     "bootstrap_resamples": 2000,
     "bootstrap_seed": 98231
   },

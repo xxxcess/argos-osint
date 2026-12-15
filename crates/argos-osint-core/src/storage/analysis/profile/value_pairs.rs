@@ -20,6 +20,8 @@ pub(super) struct Diagnostics {
     field_rejections: BTreeMap<FieldRejection, usize>,
     pairs_considered: usize,
     pairs_admitted: usize,
+    #[serde(skip)]
+    pub(super) alternatives: Vec<[usize; 2]>,
     pair_rejections: BTreeMap<PairRejection, usize>,
     examples: Vec<RejectedPair>,
 }
@@ -292,6 +294,7 @@ pub(super) fn strongest_diagnosed(
         diagnostics.fields_admitted = fields.len();
     }
     let mut best = None;
+    let mut ranked = Vec::new();
     for (i, a) in fields.iter().enumerate() {
         for b in &fields[i + 1..] {
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
@@ -321,10 +324,18 @@ pub(super) fn strongest_diagnosed(
             indices.sort_by_key(|&j| &profile.columns[j].column.name);
             let names = indices.map(|j| &profile.columns[j].column.name);
             let key = (score, Reverse(names));
+            if diagnostics.is_some() {
+                ranked.push((key, indices));
+                ranked.sort_unstable_by_key(|(rank, _)| Reverse(*rank));
+                ranked.truncate(super::ALTERNATIVE_LIMIT + 1);
+            }
             if best.as_ref().is_none_or(|(old, _)| key > *old) {
                 best = Some((key, indices));
             }
         }
+    }
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.alternatives = ranked.into_iter().skip(1).map(|(_, pair)| pair).collect();
     }
     best.map(|(_, indices)| indices)
 }

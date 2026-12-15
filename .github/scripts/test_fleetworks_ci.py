@@ -174,7 +174,8 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIn(".head.sha == env.HEAD_SHA", dispatch)
         self.assertIn("inputs[stage]=second", dispatch)
         self.assertIn("inputs[head]=$HEAD_SHA", dispatch)
-        self.assertIn("promotion_base_ref != 'nightly'", self.job("fleetworks.yml", "gsd_ui_macos"))
+        self.assertIn("needs.reuse_macos.result == 'skipped' && inputs.stage != 'second'",
+                      self.job("fleetworks.yml", "gsd_ui_macos"))
 
     def test_selected_platform_builds_can_start_together_after_scope(self):
         for job_id in ("gsd_core", "gsd_ui"):
@@ -205,6 +206,11 @@ class NativeBuildSchedulingTests(unittest.TestCase):
 
     def test_scope_passes_same_repository_nightly_and_promotion_evidence_to_policy(self):
         scope = self.job("fleetworks.yml", "scope")
+        early = scope.split("EARLY_MACOS:", 1)[1].split("INBOX_QA_ELIGIBLE:", 1)[0]
+        self.assertNotIn("base.ref", early)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", early)
+        for job in ("reuse_macos", "macos_checks"):
+            self.assertNotIn("promotion_base_ref", self.job("fleetworks.yml", job))
         self.assertRegex(scope, r"EARLY_MACOS: >-\s+\$\{\{ github.event_name == 'pull_request' &&")
         self.assertIn("github.event.pull_request.base.ref == 'nightly' &&", scope)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", scope)
@@ -432,7 +438,7 @@ class VerificationPassTests(unittest.TestCase):
         for skipped in ("desktop_macos", "server", "images", "storage", "compose", "web"):
             self.assertFalse(first[skipped], skipped)
 
-    def test_nightly_mac_packages_and_selected_inbox_checks_run_on_first_pass(self):
+    def test_same_repository_mac_packages_and_selected_inbox_checks_run_on_first_pass(self):
         plan = self.scopes("Cargo.lock", "package.json")
         first = ci.verification("first", plan, inbox_qa=True, early_macos=True)
         self.assertTrue(first["desktop_linux"])
@@ -676,6 +682,16 @@ class SecondPassBindingTests(unittest.TestCase):
             with self.subTest(pr=pr), self.assertRaisesRegex(ValueError, "open non-draft same-repository PR branch"):
                 self.promotion([self.first_run()])
 
+    def test_mac_reuse_revalidates_parent_before_and_after_reading_packages(self):
+        self.pr["base"]["ref"] = "codex/parent"
+        parents = [{"head": self.pr["base"]}]
+        complete = self.first_run()
+        bound = [self.pr, parents, [{"workflow_runs": [complete]}]]
+        jobs = [{"jobs": [self.gate] + [package_job(target) for target in ci.MACOS_RUNNERS]}]
+        self.assertTrue(self.reuse(*bound, jobs, *bound))
+        with self.assertRaisesRegex(ValueError, "open parent"):
+            self.reuse(*bound, jobs, self.pr, [])
+
     def test_reuse_waits_for_exact_first_run_and_accepts_paginated_mac_evidence(self):
         pending = self.first_run(status="in_progress", conclusion=None)
         complete = self.first_run(run_attempt=2)
@@ -702,7 +718,7 @@ class SecondPassBindingTests(unittest.TestCase):
         complete = self.first_run()
         jobs = [{"jobs": [self.gate] + [package_job(target) for target in ci.MACOS_RUNNERS]}]
         rebased = dict(self.pr, base=dict(self.pr["base"], sha="c" * 40))
-        with self.assertRaisesRegex(ValueError, "current Nightly PR base differs"):
+        with self.assertRaisesRegex(ValueError, "current PR base differs"):
             self.reuse(*self.listed_run(complete), jobs, rebased)
         with self.assertRaisesRegex(ValueError, "no longer the latest"):
             self.reuse(*self.listed_run(complete), jobs, *self.listed_run(self.first_run(id=43)))

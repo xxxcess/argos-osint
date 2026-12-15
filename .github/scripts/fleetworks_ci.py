@@ -439,8 +439,8 @@ def macos_verified(jobs, run_id, qa_required):
 
 
 def bound_first_run(repository, branch, number, head, base, run_id):
-    if review_base(repository, branch, number, head) != (base, "nightly"):
-        raise ValueError("The current Nightly PR base differs from the promoted base")
+    if review_base(repository, branch, number, head)[0] != base:
+        raise ValueError("The current PR base differs from the promoted base")
     latest = latest_first_run(repository, number, head, base)
     if latest["id"] != run_id:
         raise ValueError("The promoted first pass is no longer the latest run for this PR, head, and base")
@@ -455,7 +455,7 @@ def reuse_macos(repository, branch, number, head, base, first_run_id, qa_require
         or not exact_revision(base)
         or not re.fullmatch(r"[1-9][0-9]{0,19}", first_run_id)
     ):
-        raise ValueError("Mac reuse requires the exact Nightly PR, head, base, and first-pass run ID")
+        raise ValueError("Mac reuse requires the exact PR, head, base, and first-pass run ID")
     run_id = int(first_run_id)
     run = bound_first_run(repository, branch, number, head, base, run_id)
     deadline = time.monotonic() + MACOS_REUSE_SECONDS

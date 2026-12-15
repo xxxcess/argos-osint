@@ -6,7 +6,7 @@ run-name: >-
     format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
     github.event.head_commit.message || 'Fleetworks' }}
 
-# Nightly PRs start selected Mac packages alongside the Linux first pass.
+# Same-repository PRs start selected Mac packages alongside the Linux first pass.
 # Linux gates the first pass. The second pass verifies or reuses the Mac packages.
 # Branch publication keeps the complete release gates.
 on:
@@ -235,7 +235,6 @@ jobs:
           github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
           steps.promotion.outputs.base_ref == 'nightly' && inputs.pr || '' }}
       promotion_base: ${{ steps.promotion.outputs.base }}
-      promotion_base_ref: ${{ steps.promotion.outputs.base_ref }}
       first_run_id: ${{ steps.promotion.outputs.first_run_id }}
       desktop_linux: ${{ steps.verification.outputs.desktop_linux }}
       core_native_linux: ${{ steps.verification.outputs.core_native_linux }}
@@ -555,11 +554,11 @@ jobs:
         env:
           EARLY_MACOS: >-
             ${{ github.event_name == 'pull_request' &&
-                github.event.pull_request.base.ref == 'nightly' &&
                 github.event.pull_request.head.repo.full_name == github.repository }}
           INBOX_QA_ELIGIBLE: >-
-            ${{ needs.stack.outputs.eligible == 'true' ||
-                (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
+            ${{ (github.event_name == 'pull_request' &&
+                 (github.event.pull_request.base.ref == 'nightly' ||
+                  github.event.pull_request.head.repo.full_name == github.repository)) ||
                 (github.event_name == 'workflow_dispatch' && inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') ||
                 github.ref == 'refs/heads/nightly' ||
                 (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.head == github.sha) }}
@@ -620,7 +619,7 @@ jobs:
     needs: scope
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
-      needs.scope.outputs.desktop_macos == 'true' && needs.scope.outputs.promotion_base_ref == 'nightly'
+      needs.scope.outputs.desktop_macos == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 230
     permissions:
@@ -713,8 +712,7 @@ jobs:
       ${{ !cancelled() && needs.scope.result == 'success' &&
         needs.scope.outputs.desktop_macos == 'true' &&
         ((needs.reuse_macos.result == 'success' && needs.reuse_macos.outputs.reused == 'false') ||
-         (needs.reuse_macos.result == 'skipped' &&
-          (inputs.stage != 'second' || (needs.scope.outputs.promotion_base_ref != '' && needs.scope.outputs.promotion_base_ref != 'nightly')))) }}
+         (needs.reuse_macos.result == 'skipped' && inputs.stage != 'second')) }}
     strategy:
       fail-fast: false
       matrix: *macos_matrix
@@ -1102,7 +1100,7 @@ jobs:
           MAC_RESULT: ${{ needs.gsd_ui_macos.result }}
           QA_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_macos == 'true' }}
           QA_RESULT: ${{ needs.inbox_qa_embedded_macos.result }}
-          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.promotion_base_ref == 'nightly' && needs.scope.outputs.desktop_macos == 'true' }}
+          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.desktop_macos == 'true' }}
           REUSE_RESULT: ${{ needs.reuse_macos.result }}
           REUSED: ${{ needs.reuse_macos.outputs.reused }}
           FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}

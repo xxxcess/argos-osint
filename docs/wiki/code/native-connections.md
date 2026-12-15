@@ -47,7 +47,7 @@ Both types use the shared native contract for registered identity, readiness, ac
 
 Open **Settings → Workstation → Diagnostics** to see connection mode, health, transport and the current registration and deployment identifiers. Distributed shows its gateway origin. Embedded shows its private state directory, advertised capabilities and operational warnings.
 
-The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) uses a real HTTP gateway and the Embedded companion with disposable storage. It verifies shared actor maintenance behavior and records transport-specific authority and shutdown behavior. Distributed Compose and installed GUI evidence are tracked as separate journeys. The [Linux CI guide](ci.md#nightly-gsd-order) describes how parity and visual evidence fit into the first pass.
+The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) uses a real HTTP gateway and the Embedded companion with disposable storage. It verifies shared actor maintenance behavior and records transport-specific authority and shutdown behavior. Distributed Compose and installed GUI evidence are tracked as separate journeys. The [Linux CI guide](ci.md#nightly-gsd-order) describes how parity and visual evidence follow the integration push.
 
 ## Embedded resource settings
 

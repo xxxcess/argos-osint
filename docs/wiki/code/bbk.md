@@ -65,6 +65,7 @@ The documented V2 calibration missed the 45–55% mirror initiative target and s
 
 ## Movement and AP spending in the client
 
+- Movement and turn controls sit below the board. Circles mark Player 1, rounded squares mark Player 2 and a bright outline marks the active unit. On compact screens turn details stack below the controls.
 - Drag from the active unit to trace a path cell by cell. The panel shows `Path N AP of M` live (Knight free step included). Units block the trace and it stops at the AP budget. Releasing never moves.
 - Clicking a cell traces the straight path to it. Arrow keys trace from the keyboard; Enter opens the confirm card; Escape clears.
 - **Every AP spend** (path, attack, plant, throw, field on/off) opens a confirm card with its cost and the AP left. Only **Confirm** sends. **End turn** is not an AP spend and sends directly.
@@ -74,7 +75,7 @@ A third Knight attack is rejected with `attack_limit` and spends nothing. The cl
 
 ## Auto pilot
 
-Toggle **Auto pilot** per unit during setup. The Embedded companion prefers Fleetworks MoE for V4 when the hybrid model pack is installed. Its shared encoder and combined dense and routed decision head rank eligible actions from the acting unit’s observations and the public environment. The engine validates and commits one action before the worker advances that unit’s memory. BBK receipts identify the actual model and checkpoint for learned decisions.
+Toggle **Auto pilot** per unit during setup. The companion reports its startup configuration in the app catalog. Setup shows Fleetworks MoE, the legacy checkpoint, Planner only or an unknown pack status for older companions. The worker validates the checkpoint on first use. Check replay for the source of each decision. The Embedded companion prefers Fleetworks MoE for V4 when the hybrid model pack is installed. Its shared encoder and combined dense and routed decision head rank eligible actions from the acting unit’s observations and the public environment. The engine validates and commits one action before the worker advances that unit’s memory. BBK receipts identify the actual model and checkpoint for learned decisions.
 
 The deterministic planner is the training and evaluation baseline. The companion also uses it for legacy rulesets and as a fallback when the model cannot score a V4 decision. Auto pilot runs independently of the Inbox Assistant.
 

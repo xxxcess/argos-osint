@@ -45,6 +45,9 @@ use fleetworks_contracts::bbk::TraceStop;
 use fleetworks_contracts::bbk::TurnRecord;
 use fleetworks_contracts::bbk::UnitKind;
 use fleetworks_contracts::bbk::UnitView;
+use fleetworks_contracts::bbk::BBK_LEGACY_CAPABILITY;
+use fleetworks_contracts::bbk::BBK_MOE_CAPABILITY;
+use fleetworks_contracts::bbk::BBK_PLANNER_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
 use fleetworks_contracts::bbk::BBK_PUBLIC_VIEW_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_SIMULATION_CAPABILITY;
@@ -665,6 +668,25 @@ impl State {
                 reason: Some("The Embedded BBK service is unavailable".to_owned()),
             }
         }
+    }
+
+    pub(crate) fn bbk_setup_policy(&self) -> &'static str {
+        if let Load::Ready(status) = &self.bbk.apps {
+            for app in status
+                .listed()
+                .filter(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+            {
+                for capability in &app.capabilities {
+                    match capability.as_str() {
+                        BBK_MOE_CAPABILITY => return "Auto pilot · Fleetworks MoE configured · Checked on first use with Planner fallback",
+                        BBK_LEGACY_CAPABILITY => return "Auto pilot · Legacy checkpoint configured · Checked on first use with Planner fallback",
+                        BBK_PLANNER_CAPABILITY => return "Auto pilot · Planner only · No model pack configured",
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "Auto pilot · Planner available · Companion did not report model status"
     }
 
     /// Select the Classic V4 environment when the companion supports V4.
@@ -2265,6 +2287,7 @@ impl State {
             capabilities: vec![
                 BBK_SIMULATION_CAPABILITY.to_owned(),
                 BBK_PUBLIC_VIEW_CAPABILITY.to_owned(),
+                BBK_PLANNER_CAPABILITY.to_owned(),
             ],
         };
         self.bbk.apps = Load::Ready(AppsStatus {
@@ -3462,6 +3485,32 @@ mod tests {
     }
 
     #[test]
+    fn setup_reports_configured_policy_without_claiming_a_verified_decision() {
+        let mut runtime = runtime("v4-setup", (1280.0, 800.0));
+        for (index, (capability, expected)) in [
+            (BBK_PLANNER_CAPABILITY, "Planner only"),
+            (BBK_MOE_CAPABILITY, "Fleetworks MoE configured"),
+            (BBK_LEGACY_CAPABILITY, "Legacy checkpoint configured"),
+            ("unknown", "did not report"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            runtime.update(move |state, _| {
+                let Load::Ready(status) = &mut state.bbk.apps else {
+                    panic!("fixture apps")
+                };
+                status.apps[0].capabilities =
+                    vec![BBK_SIMULATION_CAPABILITY.to_owned(), capability.to_owned()];
+            });
+            runtime.frame(0.2 + index as f64 * 0.1);
+            assert!(text_of(&runtime, "bbk-setup-policy")
+                .unwrap()
+                .contains(expected));
+        }
+    }
+
+    #[test]
     fn classic_sight_and_saved_control_replay_render_at_both_sizes() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut setup = runtime("v4-setup", size);
@@ -4023,8 +4072,8 @@ mod tests {
                 .expect("unobscured board");
             let button = confirm.find("bbk-confirm").expect("confirmation button");
             assert!(
-                board.0 < button.0 && button.1 < size.1,
-                "confirmation fits to the right of the board at {size:?}"
+                board.1 < button.1 && button.0 < size.0 && button.1 < size.1,
+                "confirmation fits below the board at {size:?}"
             );
             assert!(confirm.find("bbk-unit-controls-title").is_some());
             assert!(confirm.find("bbk-confirm-cost").is_some());
@@ -4343,7 +4392,7 @@ mod tests {
     }
 
     #[test]
-    fn human_unit_controls_fit_to_the_right_of_the_board_at_both_sizes() {
+    fn human_unit_controls_follow_the_board_at_both_sizes() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let runtime = runtime("game", size);
             let board = runtime
@@ -4351,8 +4400,8 @@ mod tests {
                 .expect("last board cell");
             let end = runtime.find("bbk-end-turn").expect("manual End Turn");
             assert!(
-                end.0 > board.0,
-                "controls should be to the right of the board at {size:?}"
+                end.1 > board.1,
+                "controls should be below the board at {size:?}"
             );
             assert!(
                 board.0 < size.0 && end.0 < size.0 && board.1 < size.1 && end.1 < size.1,
@@ -4492,6 +4541,24 @@ mod tests {
         assert!(runtime.find("bbk-decision-18-hidden").is_some());
         assert!(runtime.find("bbk-decision-18-posture-prompt").is_none());
         assert!(runtime.find("bbk-decision-18-route-scores").is_none());
+    }
+
+    #[test]
+    fn rendered_edge_cells_match_the_cursor_at_both_sizes() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            for (x, y) in [(0, 0), (13, 0), (0, 13), (13, 13)] {
+                let mut runtime = runtime("game", size);
+                let (px, py) = runtime
+                    .find(&format!("bbk-board-cell-{x}-{y}"))
+                    .expect("edge cell");
+                assert!(px < size.0 && py < size.1);
+                runtime.pointer_down(px, py);
+                runtime.pointer_up(px, py);
+                runtime.frame(0.2);
+                assert_eq!(runtime.state.bbk.cursor, Some(Cell::new(x, y)));
+                assert!(runtime.state.bbk.fixture_sent.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ use argos_osint_core::bbk::neural_input::NeuralRequest;
 use argos_osint_core::bbk::observed_policy::PrimitiveCandidate;
 use argos_osint_core::bbk::perspective::UnitObservation;
 use fleetworks_contracts::bbk::FallbackReason;
+use fleetworks_contracts::bbk::BBK_LEGACY_CAPABILITY;
+use fleetworks_contracts::bbk::BBK_MOE_CAPABILITY;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest as _;
@@ -81,6 +83,15 @@ impl NeuralPolicy {
         Self {
             paths,
             state: Mutex::default(),
+        }
+    }
+
+    /// Report only recognized pack names. Validation still happens on first use.
+    pub(super) fn configured_pack(&self) -> Option<&'static str> {
+        match self.paths.checkpoint.file_name()?.to_str()? {
+            "fleetworks-moe.pt" => Some(BBK_MOE_CAPABILITY),
+            "imitated.pt" => Some(BBK_LEGACY_CAPABILITY),
+            _ => None,
         }
     }
 
@@ -371,6 +382,22 @@ mod tests {
     use fleetworks_contracts::bbk::RosterEntry;
     use fleetworks_contracts::bbk::SimulationConfig;
     use fleetworks_contracts::bbk::UnitKind;
+
+    #[test]
+    fn catalog_identifies_configured_packs_without_starting_the_worker() {
+        for (checkpoint, expected) in [
+            ("fleetworks-moe.pt", Some(BBK_MOE_CAPABILITY)),
+            ("imitated.pt", Some(BBK_LEGACY_CAPABILITY)),
+            ("other.pt", None),
+        ] {
+            let policy = NeuralPolicy::new(NeuralPolicyPaths {
+                checkpoint: Path::new("models/bbk").join(checkpoint),
+                python: PathBuf::new(),
+                runner: PathBuf::new(),
+            });
+            assert_eq!(policy.configured_pack(), expected);
+        }
+    }
 
     fn observation() -> UnitObservation {
         let roster = [RosterEntry::new(UnitKind::Knight, true)];

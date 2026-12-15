@@ -69,6 +69,7 @@ use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::TurnRecord;
 use fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
 use fleetworks_contracts::bbk::BBK_APP_ID;
+use fleetworks_contracts::bbk::BBK_PLANNER_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_PUBLIC_VIEW_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_SIMULATION_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
@@ -558,15 +559,23 @@ impl BbkService {
             AppPhase::Starting => Some("BBK is starting".to_owned()),
             AppPhase::Unavailable => Some("BBK storage is unavailable".to_owned()),
         };
+        let mut capabilities = vec![
+            BBK_SIMULATION_CAPABILITY.to_owned(),
+            BBK_PUBLIC_VIEW_CAPABILITY.to_owned(),
+        ];
+        if phase == AppPhase::Ready {
+            let configured = match &self.inner.neural_policy {
+                Some(policy) => policy.configured_pack(),
+                None => Some(BBK_PLANNER_CAPABILITY),
+            };
+            capabilities.extend(configured.map(str::to_owned));
+        }
         Ok(AppsStatus {
             apps: vec![AppEntry {
                 id: BBK_APP_ID.to_owned(),
                 title: BBK_TITLE.to_owned(),
                 subtitle: BBK_SUBTITLE.to_owned(),
-                capabilities: vec![
-                    BBK_SIMULATION_CAPABILITY.to_owned(),
-                    BBK_PUBLIC_VIEW_CAPABILITY.to_owned(),
-                ],
+                capabilities,
                 phase,
                 detail,
                 resume_session,

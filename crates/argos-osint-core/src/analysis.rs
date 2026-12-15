@@ -10,6 +10,7 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
@@ -523,8 +524,42 @@ fn is_analysis_candidate(finding: &Finding) -> bool {
     finding.stage == Stage::Analyze && verification_candidate(finding)
 }
 
-pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool {
+pub(crate) fn scope_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
+    let mut roles = Vec::new();
+    if let Some(order) = &scope.order_field {
+        roles.push(FindingRole::new("order".to_owned(), order.clone()));
+    }
+    if let Some(group) = &scope.group_field {
+        roles.push(FindingRole::new("group".to_owned(), group.clone()));
+    }
+    if let Some(target) = &scope.target_field {
+        roles.push(FindingRole::new("target".to_owned(), target.clone()));
+    }
+    for field in &scope.fields {
+        roles.push(FindingRole::new("field".to_owned(), field.clone()));
+    }
+    roles
+}
+
+fn reproduces_finding(
+    recomputed: &Finding,
+    saved: &Finding,
+    revision: &str,
+    roles: &[FindingRole],
+) -> bool {
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
+        return false;
+    }
+    // Storage attaches provenance after computation. Check its reproducible
+    // fields against the pinned source and the exact citations retained by the
+    // checkpoint. Owner and producer come from the authorized run context.
+    if saved.provenance.as_ref().is_some_and(|bound| {
+        bound.revision != revision
+            || bound.roles != roles
+            || bound.method != recomputed.method
+            || bound.coverage != recomputed.coverage
+            || bound.evidence_ids != saved.collected_evidence_ids()
+    }) {
         return false;
     }
     if recomputed == saved {
@@ -532,6 +567,7 @@ pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool 
     }
     let mut expected = recomputed.clone();
     expected.id.clone_from(&saved.id);
+    expected.provenance.clone_from(&saved.provenance);
     if saved.coverage.is_none() {
         // Older group and history summaries used the examined population.
         if matches!(
@@ -620,10 +656,11 @@ fn verify(
         ));
     }
     let authorized_ids: BTreeSet<&str> = source.rows.iter().map(|row| row.id.as_str()).collect();
+    let roles = scope_roles(source.scope);
     if candidates.iter().any(|candidate| {
         !recomputed
             .iter()
-            .any(|expected| reproduces_finding(expected, candidate))
+            .any(|expected| reproduces_finding(expected, candidate, &source.scope.revision, &roles))
             || candidate
                 .evidence
                 .iter()

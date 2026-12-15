@@ -8,7 +8,6 @@ use fleetworks_contracts::analysis::EvidenceUnavailableReason;
 use fleetworks_contracts::analysis::ExplorationContext;
 use fleetworks_contracts::analysis::FindingProducer;
 use fleetworks_contracts::analysis::FindingProvenance;
-use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::ProductBuildPublication;
@@ -622,23 +621,6 @@ fn phase(run: &AnalysisRun) -> &'static str {
         .unwrap_or("Analysis")
 }
 
-fn scope_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
-    let mut roles = Vec::new();
-    if let Some(order) = &scope.order_field {
-        roles.push(FindingRole::new("order".to_owned(), order.clone()));
-    }
-    if let Some(group) = &scope.group_field {
-        roles.push(FindingRole::new("group".to_owned(), group.clone()));
-    }
-    if let Some(target) = &scope.target_field {
-        roles.push(FindingRole::new("target".to_owned(), target.clone()));
-    }
-    for field in &scope.fields {
-        roles.push(FindingRole::new("field".to_owned(), field.clone()));
-    }
-    roles
-}
-
 fn stage_coverage(run: &AnalysisRun, stage: Stage) -> Option<AnalysisCoverage> {
     run.receipts
         .iter()
@@ -672,7 +654,7 @@ fn producer_for_run(exploration: Option<&str>) -> FindingProducer {
 }
 
 fn bind_finding_provenance(run: &mut AnalysisRun, owner: &str, producer: &FindingProducer) {
-    let roles = scope_roles(&run.scope);
+    let roles = crate::analysis::scope_roles(&run.scope);
     let revision = run.scope.revision.clone();
     let fallback_coverages: Vec<Option<AnalysisCoverage>> = run
         .findings

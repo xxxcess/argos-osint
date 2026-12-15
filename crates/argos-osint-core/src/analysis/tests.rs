@@ -1,6 +1,8 @@
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::FindingProvenance;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 
 use super::pca;
@@ -18,6 +20,59 @@ use super::Stage;
 use super::StageStatus;
 use super::Verification;
 use super::VerificationReceipt;
+
+fn bind_checkpoint(finding: &mut Finding, scope: &AnalysisScope) {
+    finding.provenance = Some(FindingProvenance::new(
+        "fixture-owner".to_owned(),
+        scope.revision.clone(),
+        finding.method.clone(),
+        super::scope_roles(scope),
+        finding.coverage,
+        finding.collected_evidence_ids(),
+        FindingProducer::ExplicitRun,
+    ));
+}
+
+#[test]
+fn window_replay_checks_bound_provenance_and_recomputed_values() {
+    let (dataset, scope, rows) = fixture();
+    let run = |stage, findings: &[Finding]| {
+        run_stage(
+            stage,
+            Lens::Spectrum,
+            &scope,
+            &dataset,
+            &rows,
+            Some(rows.len() as u64),
+            findings,
+        )
+    };
+    let mut findings = run(Stage::Extract, &[]).findings;
+    let verify = |items: &[Finding]| run(Stage::Verify, items).receipt.status;
+    assert_eq!(verify(&findings), StageStatus::Complete);
+    for finding in &mut findings {
+        bind_checkpoint(finding, &scope);
+    }
+    assert_eq!(verify(&findings), StageStatus::Complete);
+    let mut changed = findings.clone();
+    changed[0]
+        .provenance
+        .as_mut()
+        .expect("bound checkpoint")
+        .revision
+        .push_str("-other");
+    assert_eq!(verify(&changed), StageStatus::Failed);
+    let mut changed = findings.clone();
+    changed[0]
+        .provenance
+        .as_mut()
+        .expect("bound checkpoint")
+        .evidence_ids
+        .push("foreign".to_owned());
+    assert_eq!(verify(&changed), StageStatus::Failed);
+    findings[0].detail.push_str(" altered");
+    assert_eq!(verify(&findings), StageStatus::Failed);
+}
 
 #[test]
 fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
@@ -100,6 +155,9 @@ fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
         if lens == Lens::Pulse {
             assert_eq!(chart.kind, ChartKind::Line);
             assert!(first_row.evidence.iter().any(|id| id == "csv/4096"));
+        }
+        for finding in &mut findings {
+            bind_checkpoint(finding, &scope);
         }
         let verified = replay.run_stage(Stage::Verify, lens, &findings);
         assert_eq!(verified.receipt.status, StageStatus::Complete);

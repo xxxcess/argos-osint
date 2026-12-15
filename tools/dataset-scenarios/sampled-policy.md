@@ -22,6 +22,34 @@ On a separate 48,000-row delivery regression, the v2 policy deferred where
 v1 selected a verified change. Keep the existing default until coverage
 on independent tasks and regression fixtures is demonstrated.
 
+## Compare bounded field alternatives offline
+
+Run the same anonymous JSONL through both frozen checkpoints. Each line has
+an integer `id`, unique `fields` and 257–48,000 string-array `rows` in source
+order. Use a private working directory for the inputs.
+
+```sh
+"$trainer" compare-sampled-fields --input services/api-host/models/analysis-sampled.json \
+  < "$work/tables.jsonl" > "$work/v1-comparison.jsonl"
+"$trainer" compare-sampled-fields --input tools/dataset-scenarios/checkpoints/sampled-v2/candidate.json \
+  < "$work/tables.jsonl" > "$work/v2-comparison.jsonl"
+```
+
+The `sampled-field-comparison-v1` report contains a model identity, table ID,
+primary-only and expanded decisions, and a bounded candidate list. Field indices
+are zero-based. No header or cell contents are exported. Each lens contributes at
+most one primary and two alternatives. Change varies only the measure. Link
+uses ranked pairs that passed the same evidence checks. Both arms share one
+profile, sample, recipe validation and model. A null score indicates no
+qualifying score, including invalid plans. A null decision means abstention.
+Ties preserve primary order. Verification follows selection and cannot feed back
+into either decision. The expanded arm has a larger scoring budget, so track
+candidate counts separately from decision counts.
+
+Use independent task labels to evaluate usefulness. An offline `verified` result
+does not establish a correct publication, persistence or restart recovery.
+This experiment cannot change runtime proposals, thresholds or installed weights.
+
 ## Train and verify offline
 
 Use the repository toolchain, Python 3.12 and NumPy 2.3.5. From the repository

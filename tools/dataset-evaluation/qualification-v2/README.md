@@ -108,3 +108,13 @@ Entity Link Review uses the next strongest pairs that pass its evidence
 checks. Compare plan rejection, joint eligible rows and sampled observation
 readiness. Alternatives never enter the scorer, verification pipeline or
 publication list. Keep these diagnostics separate from measured admissions.
+
+## Recovered yield
+
+Use `recovered_product_yield` for the fraction of supported tasks with at
+least one independently correct, verified product recovered after restart.
+`recovered_neural_yield` additionally requires a recovered neural publication
+matching the verified neural selection. A restored fallback cannot repair a
+missing neural receipt. Each task contributes at most once. For compatibility
+`end_to_end_yield` and `verified_neural_yield` retain their pre-restart
+meanings. Every valid publication must still pass the separate restart gate.

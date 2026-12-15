@@ -44,7 +44,11 @@ class QualificationTests(unittest.TestCase):
                     negative, dict(admitted=[], selection=None, publications=[]), protocol))
             return qualification.report_mode(items, protocol)
 
-        self.assertTrue(score()['qualified'])
+        successful = score()
+        self.assertTrue(successful['qualified'])
+        for lens in successful['lenses'].values():
+            self.assertEqual(lens['recovered_neural_yield']['rate'], 1)
+            self.assertEqual(lens['recovered_product_yield']['rate'], 1)
         failed = score(verified=False, publish=False)
         self.assertFalse(failed['qualified'])
         self.assertEqual(failed['lenses']['change_investigation']['first_failure'],
@@ -58,6 +62,10 @@ class QualificationTests(unittest.TestCase):
                 report = score(**mismatch)
                 self.assertFalse(report['qualified'])
                 self.assertEqual(report['failed_reopens'], 60)
+                for lens in report['lenses'].values():
+                    self.assertEqual(lens['verified_neural_yield']['rate'], 1)
+                    self.assertEqual(lens['recovered_neural_yield']['rate'], 0)
+                    self.assertEqual(lens['recovered_product_yield']['rate'], 0)
 
     def test_scoped_case_keeps_three_denominators_and_fallback_attribution(self):
         frozen, protocol_hash = qualification.read(qualification.PROTOCOL)

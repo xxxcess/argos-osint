@@ -1,4 +1,13 @@
 use super::*;
+use fleetworks_contracts::analysis::AnalysisExploration;
+use fleetworks_contracts::analysis::AnalysisRow;
+
+pub(super) struct StudioSnapshot {
+    pub runs: Vec<AnalysisRun>,
+    pub submission: AnalysisRequest,
+    pub published: Box<AnalysisExploration>,
+    pub evidence: Vec<(AnalysisRequest, AnalysisRow)>,
+}
 
 const DELIVERY: &[u8] = include_bytes!("delivery_events.csv.gz");
 const SUPPLIERS: &[u8] = include_bytes!("suppliers.csv");
@@ -8,7 +17,7 @@ pub(super) async fn run(
     client: &Client,
     directory: &Path,
     registration_id: &str,
-) -> Vec<AnalysisRun> {
+) -> StudioSnapshot {
     // These tests run in Linux native CI, which provides gzip. Store the original
     // fixture bytes in compressed form to keep the repository fixture small.
     let compressed = directory.join("handoff-delivery.csv.gz");
@@ -22,6 +31,8 @@ pub(super) async fn run(
     assert!(delivery.status.success());
 
     let mut results = Vec::new();
+    let mut delivery_attempt = None;
+    let mut evidence = Vec::new();
     for (name, csv, count, lens) in [
         (
             "delivery_events",
@@ -58,7 +69,7 @@ pub(super) async fn run(
                     request_id: "studio-sampled-delivery".to_owned(),
                 };
                 let AnalysisResponse::Exploration(Some(started)) =
-                    client.analysis(request).await.unwrap()
+                    client.analysis(request.clone()).await.unwrap()
                 else {
                     panic!("expected sampled delivery exploration");
                 };
@@ -99,11 +110,11 @@ pub(super) async fn run(
                             Some(VerificationReceipt::Passed { .. })
                         )
                         && receipt.rows_read == count));
-                let request = AnalysisRequest::ExplorationJob {
+                let lookup = AnalysisRequest::ExplorationJob {
                     job_id: checked.job_id.clone(),
                 };
                 let AnalysisResponse::Exploration(Some(completed)) =
-                    client.analysis(request).await.unwrap()
+                    client.analysis(lookup).await.unwrap()
                 else {
                     panic!("expected the saved sampled delivery exploration");
                 };
@@ -115,6 +126,7 @@ pub(super) async fn run(
                     completed.publication.as_ref().unwrap().job_id,
                     checked.job_id
                 );
+                delivery_attempt = Some((request, completed));
                 scope.fields = ["event_time", "region", "delivery_minutes", "carrier"]
                     .into_iter()
                     .map(str::to_owned)
@@ -202,17 +214,17 @@ pub(super) async fn run(
                 assert_eq!(north.value.as_f64(), Some(72.0));
                 assert_eq!(north.count, Some(12_000));
                 for id in &north.evidence {
-                    let AnalysisResponse::Evidence(row) = client
-                        .analysis(AnalysisRequest::Evidence {
-                            scope: run.scope.clone(),
-                            row_id: id.clone(),
-                        })
-                        .await
-                        .unwrap()
+                    let request = AnalysisRequest::Evidence {
+                        scope: run.scope.clone(),
+                        row_id: id.clone(),
+                    };
+                    let AnalysisResponse::Evidence(row) =
+                        client.analysis(request.clone()).await.unwrap()
                     else {
                         panic!("expected stored North row");
                     };
                     assert_eq!(row.values[2].as_deref(), Some("North"));
+                    evidence.push((request, row));
                 }
                 assert_eq!(north.evidence.len(), 2);
                 let carriers = run
@@ -317,7 +329,13 @@ pub(super) async fn run(
         results.push(run);
     }
     results.push(Box::pin(opaque_link_review(client, directory, registration_id)).await);
-    results
+    let (submission, published) = delivery_attempt.expect("completed sampled delivery");
+    StudioSnapshot {
+        runs: results,
+        submission,
+        published,
+        evidence,
+    }
 }
 
 async fn opaque_link_review(

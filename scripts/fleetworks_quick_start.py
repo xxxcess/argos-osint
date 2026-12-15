@@ -419,17 +419,29 @@ def check_bundle(app, manifest, target, *, profile=None, checkout_pin=True):
     require(files == set(hashes) | {embedded.relative_to(app).as_posix()},
             "The app contains files outside its manifest")
     sizes = {}
-    for name, digest in hashes.items():
+    for name in hashes:
         relative = PurePosixPath(name)
         require(not relative.is_absolute() and ".." not in relative.parts, "Unsafe app file path")
         path = app.joinpath(*relative.parts)
-        require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(app)
-                and native.sha256(path) == digest,
+        require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(app),
                 f"The app file {name} does not match its manifest")
         sizes[name] = path.stat().st_size
     require("actor_catalog" in manifest["default_datasets"]["datasets"], "The app is missing its bundled actor catalog")
     native._verify_bundled_datasets(manifest, "Contents/Resources", sizes)
-    native._verified_inbox_pack_metadata(manifest, target, sizes)
+    pack = native._verified_inbox_pack_metadata(manifest, target, sizes)
+    # Cached and staged apps need the same worker and model checks as archives.
+    # Reuse verified component hashes so the model is read from disk only once.
+    verified = {}
+    if pack is not None:
+        root = pack["relative_path"]
+        data = qa.verify_directory(app / root, target, pack["manifest_sha256"])
+        require(qa.model_for_pack(data) == native.INBOX_PACK_MODEL,
+                "The app does not contain the pinned Assistant model")
+        verified = {f"{root}/{name}": digest for name, digest in data["files"].items()}
+        verified[f"{root}/{qa.MANIFEST}"] = pack["manifest_sha256"]
+    for name, digest in hashes.items():
+        actual = verified[name] if name in verified else native.sha256(app / name)
+        require(actual == digest, f"The app file {name} does not match its manifest")
 
 
 def read_receipt(path):

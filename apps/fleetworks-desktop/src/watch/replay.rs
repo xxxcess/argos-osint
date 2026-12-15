@@ -16,6 +16,7 @@ use super::presentation::View;
 use super::Screen;
 use super::WatchState;
 use crate::app::State;
+use crate::presentation::Chapter;
 use crate::theme::StatusTone;
 use crate::ui_components::ActionButton;
 use crate::views::heading;
@@ -115,6 +116,45 @@ fn selection_reason(reason: InferenceReason) -> &'static str {
 }
 
 impl View<'_> {
+    /// The feed is newest first, while the timeline reads from left to right.
+    /// Resolve each destination by saved ID, never by the position of a live row.
+    pub(super) fn replay_heading(&self, records: &[&Observation]) -> El {
+        let title = heading("Decision replay", self.kit);
+        let Some(chapter) = records
+            .iter()
+            .position(|r| Some(r.id) == self.state.watch.selected)
+            .and_then(|index| Chapter::at(records, index))
+        else {
+            return title;
+        };
+        let selected = chapter.selected.id;
+        let step = |key: &'static str, label: &'static str, index: Option<usize>| {
+            let target = index.map(|i| records[i].id);
+            self.button(
+                ActionButton::new(label)
+                    .key(key)
+                    .disabled(target.is_none())
+                    .on_press_tx(move |state: &mut State, tx| {
+                        if state.watch.selected != Some(selected) {
+                            return;
+                        }
+                        if let Some(id) = target {
+                            state.select_replay_record(id, true, tx);
+                        }
+                    }),
+            )
+        };
+        row()
+            .child(title)
+            .child(
+                quiet(format!("{} · newest first", chapter.progress()), self.kit)
+                    .key("watch-replay-position")
+                    .role("status"),
+            )
+            .child(step("watch-replay-older", "Earlier", chapter.next()))
+            .child(step("watch-replay-newer", "Later", chapter.previous()))
+    }
+
     pub(super) fn replay_workspace(&self) -> El {
         let kit = self.kit;
         let watch = &self.state.watch;
@@ -223,7 +263,7 @@ impl View<'_> {
                             .then(|| quiet("Outside this filter", kit).key("watch-replay-outside")),
                     ),
             )
-            .child(heading(&record.subject, kit).wrap_anywhere())
+            .child(heading(format!("01  ·  {}", record.subject), kit).wrap_anywhere())
             .children(
                 record
                     .warning
@@ -250,10 +290,10 @@ impl View<'_> {
                 .child(quiet(title, kit))
                 .child(line(text, kit).wrap_anywhere())
         };
-        let check = card("Selected check", d.selected.label())
+        let check = card("02  ·  Selected check", d.selected.label())
             .child(quiet(check_purpose(d.selected), kit).wrap_anywhere());
         let outcome = card(
-            "Saved result",
+            "03  ·  Saved result",
             if d.result.trim().is_empty() {
                 "No result recorded."
             } else {

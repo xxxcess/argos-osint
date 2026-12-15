@@ -20,7 +20,6 @@ use crate::ui_components::ActionButton;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
-use crate::workspace_navigation::WorkspacePanes;
 
 impl View<'_> {
     pub(super) fn current_workspace(&self) -> El {
@@ -40,16 +39,8 @@ impl View<'_> {
                         || kind_label(record.kind).to_lowercase().contains(&query))
             })
             .collect();
-        let has_navigator = matches!(
-            self.panes,
-            WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
-        );
-        let search_width = if has_navigator {
-            crate::workspace_navigation::NAVIGATOR_WIDTH - 28.0
-        } else {
-            (self.width - 28.0).min(320.0)
-        };
-        let filters = stack()
+        let search_width = (self.width - 28.0).min(320.0);
+        let filters = row()
             .child(
                 rune_kit::TextInput::new(&watch.search)
                     .label("Search observations")
@@ -75,28 +66,28 @@ impl View<'_> {
                     }),
                 ),
             );
-        let navigator = self
-            .panel(stack().child(filters).child(self.records(
-                "Observations",
-                &records,
-                Screen::Investigation,
-            )))
-            .key("watch-observations");
-        let mut result = stack().child(self.observation_timeline(&records));
-        if !self.state.vigil_inspector_open() {
-            result = result
-                .child(self.warning_preview(&records))
-                .child(self.current_measurements());
+        let mut result = stack().child(self.observation_timeline(&records).key("watch-overview"));
+        if !self.state.vigil_inspector_open() && !records.is_empty() {
+            let preview = self.warning_preview(&records);
+            let activity = self.current_measurements();
+            result = if self.width >= 820.0 {
+                result.child(
+                    rune::row()
+                        .w_full()
+                        .gap(12.0)
+                        .child(preview.grow(1.0).min_w(0.0))
+                        .child(rune::col().w(350.0).child(activity)),
+                )
+            } else {
+                result.child(preview).child(activity)
+            };
         }
-        if has_navigator {
-            rune::row()
-                .w_full()
-                .gap(8.0)
-                .child(navigator.w(crate::workspace_navigation::NAVIGATOR_WIDTH))
-                .child(result.grow(1.0).min_w(0.0))
+        let feed = stack().key("watch-observations").child(filters);
+        result.child(if records.is_empty() {
+            feed
         } else {
-            result.child(navigator)
-        }
+            self.feed_rows(feed, &records)
+        })
     }
 
     fn warning_preview(&self, records: &[&Observation]) -> El {
@@ -150,12 +141,7 @@ impl View<'_> {
     }
 
     fn observation_timeline(&self, records: &[&Observation]) -> El {
-        let width = match self.panes {
-            WorkspacePanes::NavigatorAndResult | WorkspacePanes::All => {
-                self.width - crate::workspace_navigation::NAVIGATOR_WIDTH - 8.0
-            }
-            _ => self.width,
-        };
+        let width = self.width;
         let capacity = ((width - 32.0) / 37.0).floor().clamp(6.0, 24.0) as usize;
         let mut observations: Vec<_> = records.iter().copied().take(capacity).collect();
         let retained = self
@@ -175,7 +161,14 @@ impl View<'_> {
             .count();
         let gaps = records.iter().filter(|r| r.kind == Kind::Gap).count();
         let mut body = stack()
-            .child(heading("Observation timeline", self.kit))
+            .child(heading(
+                if self.snapshot_is_stale() || !self.snapshot.enabled {
+                    "Saved observations"
+                } else {
+                    "Observation timeline"
+                },
+                self.kit,
+            ))
             .child(
                 row().gap(16.0).children(
                     [
@@ -255,7 +248,11 @@ impl View<'_> {
             } else if record.warning.is_some() {
                 (
                     "▲",
-                    "#E5B869",
+                    if record.reviewed {
+                        "#8999A9"
+                    } else {
+                        "#E5B869"
+                    },
                     if record.reviewed {
                         "Reviewed warning"
                     } else {
@@ -358,7 +355,14 @@ impl View<'_> {
             );
         stack()
             .padding(12.0)
-            .child(heading("Latest device activity", kit))
+            .child(heading(
+                if self.snapshot_is_stale() || !self.snapshot.enabled {
+                    "Last recorded activity"
+                } else {
+                    "Latest device activity"
+                },
+                kit,
+            ))
             .child(quiet(outbound, kit).wrap_anywhere())
             .child(quiet(file, kit))
     }

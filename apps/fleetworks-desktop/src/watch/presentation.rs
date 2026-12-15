@@ -66,7 +66,6 @@ pub(super) struct View<'a> {
     pub(super) kit: &'a Kit,
     preferences: ViewPreferences,
     pub(super) width: f32,
-    pub(super) panes: WorkspacePanes,
 }
 
 impl View<'_> {
@@ -307,6 +306,16 @@ impl View<'_> {
                     StatusTone::Neutral,
                     kit,
                 ));
+            }
+            if self.state.watch.workspace && self.snapshot_is_stale() {
+                header = header.child(
+                    self.button(
+                        ActionButton::new("Check status")
+                            .key("watch-check-status")
+                            .disabled(self.state.watch.request.is_some())
+                            .on_press(|s: &mut State| s.watch_command(Command::Status)),
+                    ),
+                );
             }
             if self.state.watch_can_write() {
                 let toggle = if self.snapshot.enabled {
@@ -684,7 +693,6 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             .accessibility
             .for_view(state.fixture, cx.is_reduced_motion()),
         width: (width - 40.0).max(200.0),
-        panes,
     };
     let inspector = view.inspector(cx);
     let inspector = if panes == WorkspacePanes::FocusedInspector {

@@ -254,17 +254,21 @@ fn direct_vigil_timeline_opens_evidence_without_starting_a_conversation() {
 }
 
 #[test]
-fn direct_vigil_search_stays_inside_the_measured_navigator() {
+fn vigil_feed_spans_the_workspace_below_the_timeline() {
     let mut app = runtime("app", (1280.0, 800.0));
     app.update(|state, tx| {
         state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
     });
     app.frame(0.2);
     app.frame(0.5);
-    let (navigator, _) = app.presented("watch-observations").unwrap();
+    let (overview, _) = app.presented("watch-overview").unwrap();
+    let (feed, _) = app.presented("watch-observations").unwrap();
+    assert!(feed[1] >= overview[1] + overview[3]);
+    assert!((feed[2] - overview[2]).abs() < 2.0);
+    assert!(feed[2] > 700.0);
     let (search, _) = app.presented("watch-search").unwrap();
-    assert!(search[0] >= navigator[0]);
-    assert!(search[0] + search[2] <= navigator[0] + navigator[2]);
+    assert!(search[0] >= feed[0]);
+    assert!(search[0] + search[2] <= feed[0] + feed[2]);
 }
 
 #[test]
@@ -282,4 +286,33 @@ fn warning_filter_updates_the_timeline_and_preserves_inspection() {
     press(&mut app, "watch-priority-21");
     assert_eq!(app.state.watch.selected, Some(21));
     assert!(app.find("evidence-inspector").is_some());
+}
+
+#[test]
+fn stale_workspace_can_check_status_without_changing_the_session() {
+    let mut app = runtime("app", (1280.0, 800.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+        state.watch.received_at = Some(state.clock - STALE_SECONDS);
+    });
+    app.frame(0.2);
+    assert!(has_status(&app, "Snapshot stale"));
+    assert!(app
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Saved observations")));
+    press(&mut app, "watch-check-status");
+    assert!(has_status(&app, "Observing"));
+    assert_eq!(
+        app.state.watch.snapshot.as_ref().unwrap().session_after_id,
+        Some(0)
+    );
+    press(&mut app, "watch-stop");
+    assert!(has_status(&app, "Off"));
+    assert!(app
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Last recorded activity")));
 }

@@ -162,6 +162,35 @@ impl View<'_> {
         } else {
             self.link(key, action, target, Some(id))
         };
+        if inline && self.screen == Screen::Warnings {
+            let mut subject = stack()
+                .gap(2.0)
+                .child(heading(&record.subject, self.kit).wrap_anywhere());
+            let stamp = quiet(format!("#{id} · {}", time(record.at_ms)), self.kit);
+            let wide = self.width >= 680.0;
+            if !wide {
+                subject = subject.child(stamp.clone());
+            }
+            let mut entry = rune::row()
+                .center_y()
+                .w_full()
+                .gap(10.0)
+                .key(format!("watch-record-{id}"))
+                .padding(8.0)
+                .radius(8.0);
+            if self.state.watch.selected == Some(id) {
+                entry = entry.fill(self.kit.c.bg_deep);
+            }
+            if wide {
+                entry = entry.child(rune::col().w(132.0).child(self.badge(record)));
+            } else {
+                subject = subject.child(self.badge(record));
+            }
+            return entry
+                .child(rune::col().grow(1.0).min_w(0.0).child(subject))
+                .children(wide.then_some(stamp))
+                .child(open);
+        }
         stack()
             .key(format!("watch-record-{id}"))
             .padding(10.0)
@@ -230,6 +259,18 @@ impl View<'_> {
             );
         }
         (body, start)
+    }
+
+    pub(super) fn feed_rows(&self, filters: El, records: &[&Observation]) -> El {
+        const PAGE: usize = 6;
+        let (toolbar, start) = self.paginate(filters, records.len(), PAGE);
+        toolbar.children(
+            records
+                .iter()
+                .skip(start)
+                .take(PAGE)
+                .map(|record| self.record_row(record, Screen::Investigation)),
+        )
     }
 
     pub(super) fn records(&self, title: &str, records: &[&Observation], target: Screen) -> El {

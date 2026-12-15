@@ -229,6 +229,61 @@ fn available(value: Option<&str>) -> &str {
     nonempty(value).unwrap_or("Unavailable")
 }
 
+fn columns(name: El, kind: El, countries: El) -> El {
+    rune::row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(12.0)
+        .child(name.grow(1.0).min_w(0.0).wrap_anywhere())
+        .child(kind.w(156.0).wrap_anywhere())
+        .child(countries.w(184.0).wrap_anywhere())
+}
+
+pub(super) fn directory_header(kit: &Kit) -> El {
+    // Match the row's status dot and disclosure chevron gutters.
+    rune::row()
+        .key("actor-directory-header")
+        .w_full()
+        .padding(8.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(kit.c.surface_base)
+        .child(rune::el().w(7.0))
+        .child(columns(
+            quiet("Name", kit),
+            quiet("Type", kit),
+            quiet("Countries listed", kit),
+        ))
+        .child(rune::el().w(14.0))
+}
+
+pub(super) fn directory_entry(hit: &ActorSearchHit, directory: bool, kit: &Kit) -> El {
+    let name = rune::text(hit.label.clone())
+        .font(kit.ty.ui_medium)
+        .color(kit.c.text_base);
+    let kind = nonempty(hit.actor_type.as_deref());
+    let countries = hit.countries.join(" · ");
+    if directory {
+        return columns(
+            name,
+            quiet(available(kind), kit),
+            quiet(available(Some(&countries)), kit),
+        );
+    }
+    let detail = [kind, nonempty(Some(&countries))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    rune::col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(name.wrap_anywhere())
+        .children((!detail.is_empty()).then(|| quiet(detail, kit).wrap_anywhere()))
+}
+
 fn control(key: &str, label: &str, active: bool, kit: &Kit) -> El {
     rune::row()
         .key(key.to_owned())
@@ -364,7 +419,7 @@ pub(super) fn detail(
         );
     }
     match state.brain_facet {
-        DossierFacet::Overview => card.child(profile(actor, kit)),
+        DossierFacet::Overview => card.child(profile(actor, width, kit)),
         DossierFacet::Compare => card.child(compare(state, actor, width, preferences, kit)),
         _ => card.child(evidence::view(state, actor, width, preferences, kit)),
     }
@@ -377,23 +432,28 @@ fn attribute(label: &str, value: &str, kit: &Kit) -> El {
         .child(line(value, kit).wrap_anywhere())
 }
 
-fn profile(actor: &ActorDossier, kit: &Kit) -> El {
+fn profile(actor: &ActorDossier, width: f32, kit: &Kit) -> El {
+    let field_row = |label: &str, value: &str| {
+        if width < 420.0 {
+            return attribute(label, value, kit);
+        }
+        rune::row()
+            .w_full()
+            .gap(12.0)
+            .child(quiet(label, kit).w(156.0).wrap_anywhere())
+            .child(line(value, kit).grow(1.0).min_w(0.0).wrap_anywhere())
+    };
     let mut body = rune::col()
         .gap(10.0)
-        .child(evidence::counts(actor, kit))
         .children(
             nonempty(actor.description.as_deref())
                 .map(|description| line(description, kit).wrap_anywhere()),
         )
-        .child(attribute(
-            "Aliases",
-            available(Some(&actor.aliases.join(" · "))),
-            kit,
-        ));
-    let mut fields = rune::col()
-        .w_full()
-        .gap(8.0)
-        .child(heading("Geography and sources", kit));
+        .child(heading("Record details", kit));
+    let mut fields = panel(kit).child(field_row(
+        "Aliases",
+        available(Some(&actor.aliases.join(" · "))),
+    ));
     for (key, label) in [
         ("country_of_origin", "Country of origin"),
         ("countries_operated_in", "Operating countries"),
@@ -403,26 +463,25 @@ fn profile(actor: &ActorDossier, kit: &Kit) -> El {
             .iter()
             .find(|field| field.key == key)
             .and_then(|field| field.value.as_deref());
-        fields = fields.child(attribute(label, available(value), kit));
+        fields = fields.child(field_row(label, available(value)));
     }
     for field in &actor.metadata {
         if !matches!(
             field.key.as_str(),
             "country_of_origin" | "countries_operated_in"
         ) {
-            fields = fields.child(attribute(
+            fields = fields.child(field_row(
                 &field.key.replace('_', " "),
                 available(field.value.as_deref()),
-                kit,
             ));
         }
     }
-    body = body.child(fields);
-    body.child(attribute(
+    body = body.child(fields.child(field_row(
         "Catalog source ID",
         available(actor.catalog_source_id.as_deref()),
-        kit,
-    ))
+    )));
+    body.child(heading("Related evidence", kit))
+        .child(evidence::counts(actor, kit))
 }
 
 fn projected(row: &ActorSearchHit, kit: &Kit) -> El {

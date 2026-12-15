@@ -615,6 +615,39 @@ mod tests {
     }
 
     #[test]
+    fn directory_shows_projected_countries_without_loading_a_dossier() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture_show_actor_search();
+            let mut search = crate::tests::brain_search_response_fixture();
+            search.index.state = fleetworks_contracts::search::IndexState::Ready;
+            search.rows[0].countries = vec!["Canada".into(), "Ireland".into()];
+            state.brain.results = Load::Ready(search);
+            state.intents.clear();
+            let mut runtime = Runtime::new(
+                state,
+                crate::app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.reduced_motion = true;
+            runtime.frame(0.0);
+            assert_eq!(
+                runtime.find("actor-directory-header").is_some(),
+                size.0 > 810.0
+            );
+            assert!(runtime.elements().iter().any(|element| element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Canada · Ireland"))));
+            assert!(runtime.state.intents.is_empty());
+        }
+    }
+
+    #[test]
     fn production_map_list_timeline_and_comparison_keep_canonical_scope() {
         let mut state = crate::tests::registered_fixture();
         state.fixture_show_actor_search();

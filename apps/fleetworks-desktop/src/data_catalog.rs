@@ -178,7 +178,7 @@ fn catalog_view(
     } else {
         "Collections"
     };
-    let mut catalog = rune::col().w_full();
+    let mut catalog = rune::col().w_full().gap(16.0);
 
     if actors || bbk || watch {
         let collections =
@@ -243,7 +243,7 @@ fn catalog_view(
         count += 1;
         if matches_name(&dataset.title, &filter) {
             visible += 1;
-            datasets = datasets.child(csv_row(id, dataset, state, kit));
+            datasets = datasets.child(csv_row(id, dataset, state, preferences, kit));
         }
     }
 
@@ -418,14 +418,23 @@ fn avatar_grid(label: &str) -> El {
 
 fn collection_card(opener: El, kind: &str, preferences: ViewPreferences, kit: &Kit) -> El {
     crate::material::glass_panel(
-        rune::col()
-            .min_w(176.0)
-            .padding(8.0)
-            .gap(4.0)
+        rune::row()
+            .min_w(204.0)
+            .max_w(336.0)
+            .grow(1.0)
+            .padding(4.0)
             .radius(8.0)
             .role("listitem")
-            .child(opener)
-            .child(views::quiet(kind, kit)),
+            .child(
+                opener
+                    .description(kind.to_owned())
+                    .child(views::quiet(kind, kit).min_w(0.0).grow(1.0).wrap_anywhere())
+                    .child(
+                        rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                            .color(kit.c.text_muted)
+                            .a11y_hidden(),
+                    ),
+            ),
         preferences,
     )
 }
@@ -441,7 +450,13 @@ fn actors_avatar(kit: &Kit) -> El {
         .on_press_tx(State::open_actor_catalog)
 }
 
-fn csv_row(id: &str, dataset: &DatasetRef, state: &State, kit: &Kit) -> El {
+fn csv_row(
+    id: &str,
+    dataset: &DatasetRef,
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let key = dataset.key.clone();
     // Only show metadata for this exact catalog entry. A previously opened
     // run may belong to an older revision, or to another dataset entirely.
@@ -463,7 +478,7 @@ fn csv_row(id: &str, dataset: &DatasetRef, state: &State, kit: &Kit) -> El {
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .w_full()
         .center_y()
-        .padding(12.0)
+        .padding(10.0)
         .gap(12.0)
         .radius(8.0)
         .fill(kit.c.surface_base)
@@ -507,16 +522,22 @@ fn csv_row(id: &str, dataset: &DatasetRef, state: &State, kit: &Kit) -> El {
     }
     let expanded = state.data_catalog.revision_open.as_deref() == Some(id);
     let selected = id.to_owned();
-    rune::col().w_full().gap(3.0).child(open).child(
-        Collapsible::new("Revision & schema", expanded)
-            .ghost()
-            .child(schema)
-            .on_toggle(move |state: &mut State| {
-                state.data_catalog.revision_open = (!expanded).then(|| selected.clone());
-            })
-            .build(kit)
-            .key(format!("analysis-dataset-{id}-schema")),
-    )
+    let entry = rune::col()
+        .w_full()
+        .padding(3.0)
+        .role("listitem")
+        .child(open)
+        .child(
+            Collapsible::new("Revision & schema", expanded)
+                .ghost()
+                .child(schema)
+                .on_toggle(move |state: &mut State| {
+                    state.data_catalog.revision_open = (!expanded).then(|| selected.clone());
+                })
+                .build(kit)
+                .key(format!("analysis-dataset-{id}-schema")),
+        );
+    crate::material::glass_panel(entry, preferences)
 }
 
 pub(crate) fn avatar(
@@ -526,27 +547,27 @@ pub(crate) fn avatar(
     width: f32,
     kit: &Kit,
 ) -> El {
-    rune::col()
+    rune::row()
         .key(key)
         .role("button")
         .label(title)
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .items_center()
-        .w(width)
-        .gap(6.0)
-        .padding(6.0)
+        .center_y()
+        .w_full()
+        .gap(8.0)
+        .padding(8.0)
         .radius(8.0)
         .hover(kit.c.layer_02)
         .child(
             rune::row()
-                .size(46.0, 46.0)
-                .radius(23.0)
+                .size(32.0, 32.0)
+                .radius(8.0)
                 .center()
                 .fill(kit.c.surface_base)
                 .border(1.0, StatusTone::Accent.border())
                 .child(
-                    rune::icon(icon, 20.0)
+                    rune::icon(icon, 17.0)
                         .color(StatusTone::Accent.fg())
                         .a11y_hidden(),
                 ),

@@ -286,7 +286,29 @@ pub(crate) enum ReadResult {
     Logs(JobLogs),
 }
 
+/// Local filtering of the already authorized rows. Never sent with a Jobs request.
+pub(crate) struct JobsListFilter {
+    pub(crate) search: TextEdit,
+    pub(crate) group: Option<&'static str>,
+}
+
+impl Default for JobsListFilter {
+    fn default() -> Self {
+        Self {
+            search: TextEdit::new(""),
+            group: None,
+        }
+    }
+}
+
+impl JobsListFilter {
+    pub(crate) fn active(&self) -> bool {
+        self.group.is_some() || !self.search.text.trim().is_empty()
+    }
+}
+
 pub struct Backend {
+    pub(crate) jobs_filter: JobsListFilter,
     pub tools: Load<ToolCatalog>,
     pub(crate) tool_disclosure: Option<String>,
     pub(crate) role_disclosure: Option<String>,
@@ -320,6 +342,7 @@ impl Default for Backend {
             profile: Load::Idle,
             jobs: Load::Idle,
             selected_job: None,
+            jobs_filter: JobsListFilter::default(),
             focused_job_row: None,
             hovered_job_row: None,
             animate_jobs_pane: false,
@@ -366,6 +389,7 @@ impl Backend {
         self.requests.retain(|kind, _| !kind.is_activity());
         self.refresh_errors.retain(|kind, _| !kind.is_activity());
         self.jobs = Load::Idle;
+        self.jobs_filter = JobsListFilter::default();
         self.detail = Load::Idle;
         self.logs = Load::Idle;
         self.selected_job = None;

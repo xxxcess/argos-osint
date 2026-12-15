@@ -2138,18 +2138,25 @@ fn actor_record(
             preferences,
         ))
         .child(
-            rune::text(hit.label.clone())
+            rune::row()
                 .grow(1.0)
                 .min_w(0.0)
-                .font(kit.ty.ui_medium)
-                .color(kit.c.text_base)
-                .wrap_anywhere(),
-        )
-        .children(
-            hit.actor_type
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| quiet(value, kit).max_w(104.0).wrap_anywhere()),
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::text(hit.label.clone())
+                        .min_w(0.0)
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base)
+                        .wrap_anywhere(),
+                )
+                .children(
+                    hit.actor_type
+                        .as_deref()
+                        .filter(|value| !value.trim().is_empty())
+                        .map(|value| quiet(value, kit).wrap_anywhere()),
+                ),
         )
         .child(
             rune::icon(
@@ -2165,7 +2172,16 @@ fn actor_record(
         )
         .key(format!("actor-hit-{}", hit.actor_id))
         .role("button")
-        .label(format!("{} · {}", hit.label, hit.actor_id))
+        .label(
+            match hit
+                .actor_type
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                Some(kind) => format!("{} · {kind} · {}", hit.label, hit.actor_id),
+                None => format!("{} · {}", hit.label, hit.actor_id),
+            },
+        )
         .help(format!("Actor ID · {}", hit.actor_id))
         .expanded(expanded)
         .focusable(true)

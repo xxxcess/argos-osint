@@ -1568,6 +1568,22 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         if state.dismiss_docked_inbox_on_escape(event, tx) {
             return true;
         }
+        if state.actor_search_open()
+            && state.brain.showing_detail
+            && !state.has_active_confirmation()
+            && !state.brain.query.is_composing()
+        {
+            if !tx.key_repeat() {
+                let actor = state.brain.selected_actor.clone();
+                state.close_actor_record();
+                if let Some(id) = actor {
+                    let key = format!("actor-hit-{id}");
+                    tx.focus(&key, true);
+                    tx.scroll_into_view(&key);
+                }
+            }
+            return true;
+        }
         if state.page == Page::Brain
             && state.analysis.data == Some(crate::analysis::DataPage::Import)
         {

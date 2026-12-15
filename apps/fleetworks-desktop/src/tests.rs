@@ -2143,6 +2143,28 @@ fn brain_real_result_disclosure_preserves_list_at_compact_and_wide_sizes() {
 }
 
 #[test]
+fn escape_restores_the_actor_result_without_clearing_search() {
+    let mut state = brain_results_fixture();
+    state.brain.query.replace_text("Harbor");
+    let mut runtime = Runtime::new(state, app::view, (1180.0, 800.0), Env::new(true, 1.0));
+    runtime.on_key = app::spec().on_key;
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    runtime.frame(0.1);
+    let mut frame = 6;
+    click_shell_element(&mut runtime, "actor-hit-first", &mut frame);
+    assert!(runtime.state.brain.showing_detail);
+    runtime.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(!runtime.state.brain.showing_detail);
+    assert_eq!(runtime.state.brain.query.text, "Harbor");
+    assert!(status_check_element(&runtime, "actor-hit-first").focused);
+}
+
+#[test]
 fn holding_enter_in_brain_search_toggles_the_highlighted_dossier_once() {
     let mut state = brain_results_fixture();
     state.brain.highlighted = Some(0);

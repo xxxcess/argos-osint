@@ -15,6 +15,8 @@ The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects che
 | Manual Fleetworks dispatch | Full or exact-base scoped checks | Evidence only; no channel publication |
 | Direct embedded / mutation dispatch | Explicit compatibility / diagnostic matrix | Diagnostic evidence only |
 
+For a same-repository stacked PR, the base branch must be the exact head of an open parent PR. Opening, reopening, marking ready or pushing to the child runs the first pass. After **Fleetworks required** succeeds on a non-draft child, an isolated job rechecks the head and base and dispatches the second pass automatically. Selected Linux checks run first, including affected Inbox smoke tests. Selected Mac builds run in the second pass alongside the other remaining checks. Publication and Nightly-only image permissions stay unchanged. If the parent advances, sync it into the child and push to refresh the gate.
+
 PR synchronization covers each feature or fix push. The second pass is a dispatch of the same workflow. Commit-policy title/body edits and path-scoped dataset integrity retain their own triggers. No independent scheduled full rebuild, retired terminal build, duplicate candidate workflow or automatic Release Please PR remains.
 
 ## `fleetworks.yml` — scoped branch checks

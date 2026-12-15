@@ -160,6 +160,22 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
         return body[1]
 
+    def test_stacked_dispatch_is_separate_from_pr_code_and_requires_green_gate(self):
+        stack = self.job("fleetworks.yml", "stack")
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", stack)
+        self.assertIn('-f state=open', stack)
+        self.assertIn('grep -Fxq "$BASE_SHA"', stack)
+        dispatch = self.job("fleetworks.yml", "dispatch_stacked")
+        self.assertIn("needs.required.result == 'success'", dispatch)
+        self.assertIn("needs.stack.outputs.eligible == 'true'", dispatch)
+        self.assertIn("github.event.pull_request.draft == false", dispatch)
+        self.assertNotIn("actions/checkout", dispatch)
+        self.assertIn(".base.sha == env.BASE_SHA", dispatch)
+        self.assertIn(".head.sha == env.HEAD_SHA", dispatch)
+        self.assertIn("inputs[stage]=second", dispatch)
+        self.assertIn("inputs[head]=$HEAD_SHA", dispatch)
+        self.assertIn("promotion_base_ref != 'nightly'", self.job("fleetworks.yml", "gsd_ui_macos"))
+
     def test_selected_platform_builds_can_start_together_after_scope(self):
         for job_id in ("gsd_core", "gsd_ui"):
             with self.subTest(job=job_id):
@@ -611,6 +627,21 @@ class SecondPassBindingTests(unittest.TestCase):
             with self.subTest(status=status):
                 run = self.first_run(status=status, conclusion=conclusion)
                 self.assertEqual(self.promotion([run]), (self.base, "nightly", 42))
+
+    def test_stack_requires_open_parent_at_exact_same_repository_base(self):
+        self.pr["base"]["ref"] = "codex/parent"
+        parent = dict(self.pr["base"])
+        with patch.object(ci, "github_json", side_effect=[
+            self.pr, [{"head": parent}], [{"workflow_runs": [self.first_run()]}], [{"jobs": [self.gate]}],
+        ]) as api:
+            self.assertEqual(ci.promote(self.repository, self.branch, "7", self.head, self.head, "", "auto"),
+                             (self.base, "codex/parent", 42))
+            self.assertIn("state=open", api.call_args_list[1].args)
+        for parents in ([], [{"head": dict(parent, sha="d" * 40)}],
+                        [{"head": dict(parent, repo=None)}], [{"head": dict(parent, ref="other")}]):
+            with self.subTest(parents=parents), patch.object(ci, "github_json", side_effect=[self.pr, parents]):
+                with self.assertRaisesRegex(ValueError, "open parent"):
+                    ci.review_base(self.repository, self.branch, "7", self.head)
 
     def test_stale_branch_head_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "exact branch head"):

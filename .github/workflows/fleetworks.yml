@@ -217,8 +217,8 @@ jobs:
           if [[ "$SAME_REPO" != true ]]; then
             exit 0
           fi
-          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
-            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[].head.sha' > "$RUNNER_TEMP/parents"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
+            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
           if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
             echo 'target=stacked' >> "$GITHUB_OUTPUT"
           fi

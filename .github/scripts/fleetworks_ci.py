@@ -323,16 +323,17 @@ def review_base(repository, branch, number, head):
         raise ValueError("Dispatch the open non-draft same-repository PR branch at its current exact head")
     if destination["ref"] not in {"dev", "nightly", "main"}:
         parents = github_json(
-            "--method", "GET", f"repos/{repository}/pulls", "-f", "state=open",
+            "--method", "GET", f"repos/{repository}/pulls", "-f", "state=all",
             "-f", f"head={repository.split('/')[0]}:{destination['ref']}",
         )
         if not any(
-            parent["head"]["sha"] == destination["sha"]
+            (parent["state"] == "open" or parent.get("merged_at"))
+            and parent["head"]["sha"] == destination["sha"]
             and parent["head"]["ref"] == destination["ref"]
             and (parent["head"].get("repo") or {}).get("full_name") == repository
             for parent in parents
         ):
-            raise ValueError("Stacked review requires the current head of an open parent PR")
+            raise ValueError("Stacked review requires the current head of an open or merged parent PR")
     return destination["sha"], destination["ref"]
 
 

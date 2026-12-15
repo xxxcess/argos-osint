@@ -183,3 +183,12 @@ Reduced motion uses static placeholders and immediate state changes. Reduced tra
 Cache the one rock texture and reusable mask resources. A 512² RGBA upload is about **1 MiB**. Share it across tints and buttons. Generate reusable textures and masks once. The native comet layer uses [paint-only ambient motion](motion.md#timing-and-placement). Limit other continuing motion to visible unresolved regions and stop it with its owner. Profile the actual native or browser implementation before claiming performance.
 
 Acceptance requires inspected production views: canvas-matched symbol-only crescent + molten-core logo, layered **Glass Canvas** surfaces across primary cards/chrome/overlays with crisp static liquid-metal rim highlights (and opaque reduced-transparency fallbacks), crescent-rock texture on committing/brand surfaces, clean reference desktop layout rhythm (rail, top command/telemetry bar, hairline-grouped settings, floating inbox stack), clear semantic colors, retained-data stability and keyboard focus in all preferences. Inspect 1×/2×, compact/wide, hover/press/focus/disabled/pending/error and long text. Record implementation, static checks, runtime captures and installed-app/browser review separately. The mockups and this documentation do not establish any of those runtime passes.
+
+## Native Work destinations
+
+Rune retains the deep-space canvas and gold brand. Use slate `#0F172A` and
+`#1B2336` for raised and elevated surfaces. The primary task uses `#22C55E`
+with `#0F172A` ink, `#4ADE80` hover and `#16A34A` press. A selected navigation
+row uses `#103A32`, white text and a mint glyph and leading mark. Cyan
+`#24DCE3` outlines keyboard focus. These roles preserve the same bounds in
+opaque mode. Keep destructive actions and status colors independent.

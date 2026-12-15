@@ -163,7 +163,7 @@ impl View<'_> {
             observations.pop();
             observations.push(record);
         }
-        observations.sort_by_key(|record| record.id);
+        observations.sort_by_key(|record| (record.at_ms, record.id));
         let warnings = records
             .iter()
             .filter(|r| r.warning.is_some() && !r.reviewed)
@@ -315,17 +315,24 @@ impl View<'_> {
             );
         }
         body = body.child(track);
-        if let (Some(first), Some(last)) = (observations.first(), observations.last()) {
-            body = body.child(quiet(
+        let cursor = observations
+            .iter()
+            .find(|record| Some(record.id) == selected);
+        let caption = cursor.map_or_else(
+            || {
                 format!(
-                    "Arrivals #{}–#{} · {} shown · Select a mark to inspect",
-                    first.id,
-                    last.id,
+                    "{} marks in time order · Select a mark to inspect",
                     observations.len()
-                ),
-                self.kit,
-            ));
-        }
+                )
+            },
+            |record| format!("Selected #{} · {}", record.id, time(record.at_ms)),
+        );
+        body = body.child(
+            quiet(&caption, self.kit)
+                .wrap_anywhere()
+                .label(caption.clone())
+                .key("watch-timeline-cursor"),
+        );
         self.panel(body)
     }
 
@@ -364,15 +371,9 @@ impl View<'_> {
 
     pub(super) fn inspector_observation(&self, record: &Observation) -> El {
         let id = record.id;
-        let assistant_unavailable = if !self.state.supports_vigil_assistant() {
-            Some("This companion does not support observation conversations.")
-        } else if !self.state.can_start_inbox_explanation()
-            && !self.state.vigil_assistant_matches(id)
-        {
-            Some("Assistant is unavailable. Check the workstation inference settings.")
-        } else {
-            None
-        };
+        let can_ask =
+            self.state.supports_vigil_assistant() && self.state.can_start_inbox_explanation();
+        let ready = self.state.vigil_source_ready(id);
         let mut body = stack()
             .children(
                 self.state
@@ -383,16 +384,16 @@ impl View<'_> {
             .child(self.evidence(record))
             .child(
                 row()
-                    .child(
+                    .children(can_ask.then(|| {
                         self.button(
                             ActionButton::new("Ask Assistant")
                                 .key(ASK_VIGIL)
-                                .disabled(assistant_unavailable.is_some())
+                                .disabled(!ready)
                                 .on_press_tx(move |state: &mut State, tx| {
                                     state.activate_vigil_assistant(id, tx)
                                 }),
-                        ),
-                    )
+                        )
+                    }))
                     .child(
                         self.button(
                             ActionButton::new("Investigate in Studio")
@@ -422,8 +423,14 @@ impl View<'_> {
                         ),
                     ),
             )
-            .children(assistant_unavailable.map(|reason| quiet(reason, self.kit).wrap_anywhere()));
-        if record.warning.is_some() {
+            .children((!ready).then(|| {
+                quiet(
+                    "Waiting for current evidence. Check Vigil status before continuing.",
+                    self.kit,
+                )
+                .wrap_anywhere()
+            }));
+        if record.warning.is_some() && self.state.watch_can_write() {
             body = body.child(self.command(
                 "watch-inspector-review",
                 if record.reviewed {

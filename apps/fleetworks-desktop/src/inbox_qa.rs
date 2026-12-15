@@ -1578,7 +1578,11 @@ impl State {
     pub(crate) fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
         if source.kind == ChatSourceKind::VigilObservation {
             return self.supports_vigil_assistant()
-                && self.permission(Permission::ReadWorkstationActivity);
+                && self.permission(Permission::SubmitInteractive)
+                && source
+                    .id
+                    .parse()
+                    .is_ok_and(|id| self.vigil_source_ready(id));
         }
         matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
             && self.permits_chat_source(source)
@@ -1606,7 +1610,13 @@ impl State {
         self.inbox.open
             && self.inbox_qa.source.as_ref().is_some_and(|source| {
                 source.origin == SourceOrigin::Explain(ExplainOrigin::Vigil)
+                    && source.reference.kind == ChatSourceKind::VigilObservation
                     && source.reference.id == id.to_string()
+                    && self
+                        .inbox_qa
+                        .selected_thread()
+                        .and_then(QaThreadScope::source)
+                        == Some(&source.reference)
             })
     }
 
@@ -1619,12 +1629,14 @@ impl State {
 
     pub(crate) fn close_vigil_assistant(&mut self, tx: &mut Tx) {
         if self.owns_vigil_assistant() {
+            self.set_inbox_thread(QaThreadScope::General, None, None, self.clock);
             self.close_inbox(tx);
         }
     }
 
     pub(crate) fn hide_vigil_assistant_on_navigation(&mut self) {
         if self.watch.visible() && self.owns_vigil_assistant() {
+            self.set_inbox_thread(QaThreadScope::General, None, None, self.clock);
             self.inbox.close();
             self.inbox_qa.reset_transcript_view();
             self.inbox_qa.close_thread_list();
@@ -1812,8 +1824,27 @@ impl State {
         }
     }
 
+    fn vigil_submission_allowed(&self, source: &ChatSourceReference) -> bool {
+        source.kind != ChatSourceKind::VigilObservation
+            || (self.can_ask_about_inbox_source(source)
+                && self
+                    .inbox_qa
+                    .selected_thread()
+                    .and_then(QaThreadScope::source)
+                    == Some(source)
+                && self.inbox_qa.source.as_ref().is_some_and(|selected| {
+                    selected.reference == *source
+                        && (!self.owns_vigil_assistant() || self.vigil_inspector_assistant_active())
+                }))
+    }
+
     pub(crate) fn can_send_inbox_qa(&self) -> bool {
         self.inbox_qa_visible()
+            && self
+                .inbox_qa
+                .selected_thread()
+                .and_then(QaThreadScope::source)
+                .is_none_or(|source| self.vigil_submission_allowed(source))
             && !self.inbox.transcript_collapsed
             && self.permission(Permission::SubmitInteractive)
             && self.inbox_generator_ready()
@@ -2801,6 +2832,13 @@ impl State {
         origin: SubmissionOrigin,
         tx: &mut Tx,
     ) -> bool {
+        if request
+            .source
+            .as_ref()
+            .is_some_and(|source| !self.vigil_submission_allowed(source))
+        {
+            return false;
+        }
         let dispatched = self.dispatch_inbox_qa(Request::Submit(Box::new(request.clone())));
         // Synthetic shortcut replays show the queued question without a companion request.
         let simulated = self.fixture

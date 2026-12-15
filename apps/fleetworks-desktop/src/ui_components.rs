@@ -153,7 +153,7 @@ impl ActionButton {
             .center()
             .focusable(!disabled)
             .disabled(disabled)
-            .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT));
+            .focus_ring(2.0, 2.0, kit.c.border_focus);
         if !self.show_label {
             content = content.w(height);
         }

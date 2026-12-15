@@ -1183,7 +1183,12 @@ fn finding_step(
             tone,
             kit,
         ))
-        .children(super::published_coverage(run, kit));
+        .children(if finding.coverage.is_some() {
+            super::finding_coverage(run.lens, finding)
+                .map(|label| quiet(label, kit).wrap_anywhere())
+        } else {
+            super::published_coverage(run, kit)
+        });
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
             finding_button(
@@ -1442,7 +1447,16 @@ fn finding_visual(
         for (is_table, label, key) in [
             (
                 false,
-                if graph.is_some() { "Graph" } else { "Chart" },
+                if graph.is_some() {
+                    "Graph"
+                } else if chart
+                    .is_some_and(|data| data.kind == ChartKind::Line && data.x_label.is_some())
+                    && snapshot.run.scope.order_field.is_some()
+                {
+                    "Timeline"
+                } else {
+                    "Chart"
+                },
                 "analysis-studio-chart",
             ),
             (true, "Table", "analysis-studio-table"),

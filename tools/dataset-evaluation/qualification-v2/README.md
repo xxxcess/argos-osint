@@ -70,3 +70,41 @@ produces a null rate. Intervals resample dependency clusters and use a
 separate exact cluster endpoint bound for unanimous results. Compare
 synthetic qualification, durable publication, package identity and installed
 activation through their own gates.
+
+## Publication and restart gates
+
+The changed manifest digest requires a new seal. The proposed minimum per
+lens and mode is 63% verified, independently correct neural publications
+over **all supported cases**, combining the existing 90% admission and 70%
+conditional selection targets. The initial neural selection must pass
+verification and match the publication's ordered fields and lens. Rule
+fallbacks still count toward product yield. The first failure counts
+distinguish empty admission, missing field combinations, missed selections,
+verification, publication and restart failures.
+
+Every valid publication on a labeled task must reopen. Record its stable
+`result_id` and `result_sha256` over canonical persisted evidence. After
+restarting the worker, read that evidence from storage and populate the
+publication's `restart` object with the observed `result_id`, `result_sha256`,
+`input_sha256`, and distinct `before_session` and `after_session` process
+identities. Missing or inconsistent evidence fails the gate. The independent
+evaluator owns these measurements and keeps the raw receipts.
+
+For a side-by-side comparison add `--v1 /private/v1.json --rules /private/rules.json`
+to the scoring command with the challenger as `--outcomes`. Seal the
+nonnegative integer `continuation_budget` in the panel and record the same
+value in each outcome file. Use the frozen rules configuration hash as
+`checkpoint_sha256` for a rule-only run. Compare product yield, fallback
+counts and restart recall across policies. The neural qualification gate
+applies only to neural candidates. The bundled v1 model remains unchanged.
+
+## Inspect field ambiguity before sealing
+
+The offline sampled trainer's diagnostics sidecar includes
+`selection.recognition.comparisons`. Each lens shows its original proposal
+and up to two alternatives using zero-based field indices in proposal order.
+Change Investigation holds the date and group fixed and varies the measure.
+Entity Link Review uses the next strongest pairs that pass its evidence
+checks. Compare plan rejection, joint eligible rows and sampled observation
+readiness. Alternatives never enter the scorer, verification pipeline or
+publication list. Keep these diagnostics separate from measured admissions.

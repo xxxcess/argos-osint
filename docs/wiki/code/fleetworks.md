@@ -14,7 +14,7 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 ## Follow workstation activity
 
-**Today** briefs the current queue and health. **Needs attention** shows up to three authorized issues, alongside **Active work** on wide windows and stacked on compact ones. **Continue working** restores authorized targets. Expand **Recent activity** to see retained changes. **Inbox** tracks explicit source review independently of notice unread state. Open **Vigil** and **BBK** directly, and use **Jobs** for a scoped run, progress and logs.
+**Today** briefs the current queue and health. **Needs attention** shows up to three authorized issues, alongside **Active work** on wide windows and stacked on compact ones. **Continue working** restores authorized targets. Expand **Recent activity** to see retained changes. **Inbox** tracks explicit source review independently of notice unread state. Select a source again to clear the filter. The loaded total includes all sources. With `studio.reviews.v2`, the queue restores reopened findings and keeps the run reminder until every reviewable finding is accounted for. Older companions and incomplete review pages retain a reminder when the remaining count is unknown. Open **Vigil** and **BBK** directly, and use **Jobs** for a scoped run, progress and logs.
 
 Open [Studio](dataset-analysis.md) from a finding or a dataset. Fresh results keep the Inspector closed. Select evidence or an authorized contextual action to open it, with a named return when the Inspector needs the full pane.
 

@@ -159,12 +159,15 @@ pub(crate) fn view(
                     ))
                     .children(health_notice)
                     .child(
-                        Button::new("Open workstation setup")
-                            .on_press_tx(|state: &mut State, tx| {
-                                state.open_workstation_setup_from(Some("today-setup"), tx)
-                            })
-                            .build(kit)
-                            .key("today-setup"),
+                        material::primary_action(
+                            Button::new("Open workstation setup").on_press_tx(
+                                |state: &mut State, tx| {
+                                    state.open_workstation_setup_from(Some("today-setup"), tx)
+                                },
+                            ),
+                            kit,
+                        )
+                        .key("today-setup"),
                     ),
             );
     }
@@ -214,29 +217,35 @@ pub(crate) fn view(
             "Track jobs",
             Some(crate::workspace_navigation::WorkspaceRoute::Jobs),
         )
+    } else if state.connected() && state.analysis_supported() {
+        (
+            "Explore a dataset".to_owned(),
+            "Open Studio",
+            Some(crate::workspace_navigation::WorkspaceRoute::Studio),
+        )
     } else {
         (health.to_owned(), "Health details", None)
     };
-    let primary = Button::new(action)
-        .variant(ButtonVariant::Ghost)
-        .icon(&icons::CHEVRON_RIGHT)
-        .on_press_tx(move |state: &mut State, tx| {
-            use crate::workspace_navigation::WorkspaceRoute;
-            match route {
-                Some(WorkspaceRoute::Inbox) => open_attention_inbox(state, tx),
-                Some(destination) => state.open_workspace_route(destination, tx),
-                None => {
-                    if let Some(id) = first_check {
-                        state.reveal_readiness_check(id, tx);
-                    } else {
-                        state.expand_today_health(tx);
+    let primary = material::primary_action(
+        Button::new(action).icon(&icons::CHEVRON_RIGHT).on_press_tx(
+            move |state: &mut State, tx| {
+                use crate::workspace_navigation::WorkspaceRoute;
+                match route {
+                    Some(WorkspaceRoute::Inbox) => open_attention_inbox(state, tx),
+                    Some(destination) => state.open_workspace_route(destination, tx),
+                    None => {
+                        if let Some(id) = first_check {
+                            state.reveal_readiness_check(id, tx);
+                        } else {
+                            state.expand_today_health(tx);
+                        }
                     }
                 }
-            }
-        })
-        .build(kit)
-        .key("today-next-action")
-        .fill(crate::theme::hex(crate::theme::SELECTION_SURFACE));
+            },
+        ),
+        kit,
+    )
+    .key("today-next-action");
     let highlight = route.is_some() || first_check.is_some();
     let orientation =
         material::glass_panel(
@@ -246,7 +255,7 @@ pub(crate) fn view(
                 .min_w(0.0)
                 .gap(6.0)
                 .padding(12.0)
-                .radius(12.0)
+                .radius(10.0)
                 .children(highlight.then(|| {
                     rune::row()
                         .w_full()
@@ -258,6 +267,10 @@ pub(crate) fn view(
                                 .min_w(0.0),
                         )
                         .child(primary)
+                        .children(
+                            (content_width >= SIDE_BY_SIDE_WIDTH)
+                                .then(|| crate::orbit::today_horizon(content_width / 3.0)),
+                        )
                 }))
                 .child(
                     rune::row()
@@ -344,15 +357,21 @@ pub(crate) fn view(
             preferences,
         );
     let active = active_work(state, preferences, kit);
+    let resume = continue_working(state, preferences, kit);
+    let secondary = rune::col()
+        .min_w(0.0)
+        .gap(GAP)
+        .children(resume)
+        .child(active);
     let attention = needs_attention(state, preferences, kit);
     let work = if content_width >= SIDE_BY_SIDE_WIDTH {
         let column = (content_width - GAP) / 2.0;
         rune::row()
             .items_start()
             .child(attention.w(column).min_w(0.0).shrink())
-            .child(active.w(column).min_w(0.0).shrink())
+            .child(secondary.w(column).min_w(0.0).shrink())
     } else {
-        rune::col().child(attention).child(active)
+        rune::col().child(attention).child(secondary)
     }
     .w_full()
     .min_w(0.0)
@@ -395,7 +414,6 @@ pub(crate) fn view(
                 .gap(GAP)
                 .child(orientation)
                 .child(work)
-                .children(continue_working(state, preferences, kit))
                 .child(activity)
                 .children(state.workstation_status.activity_open.then(|| {
                     crate::workstation_activity::section(state, preferences, kit).h(activity_height)
@@ -500,7 +518,7 @@ fn continue_working(state: &State, preferences: ViewPreferences, kit: &Kit) -> O
                 .radius(12.0)
                 .gap(6.0)
                 .child(crate::views::heading("Continue working", kit))
-                .child(rune::row().gap(6.0).flex_wrap().children(cards)),
+                .child(rune::col().w_full().min_w(0.0).gap(6.0).children(cards)),
             preferences,
         )
     })

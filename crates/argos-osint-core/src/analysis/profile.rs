@@ -853,6 +853,7 @@ pub(super) fn groups(source: &Source<'_>, compare: bool) -> Result<Vec<Finding>,
         "Exact trimmed group labels and window statistics v1",
         Verification::Observed,
     );
+    finding.denominator = Some((source.rows.len() - missing) as u64);
     let heading = measure.map(|field| format!("Mean {}", preview(&source.dataset.fields[field])));
     finding.data = match heading.as_deref() {
         Some(heading) => table(&["Group", "Members", "Numeric rows", heading], data),

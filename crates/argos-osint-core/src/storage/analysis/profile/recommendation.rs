@@ -40,6 +40,7 @@ mod value_pairs;
 
 const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v2";
 const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
+const ALTERNATIVE_LIMIT: usize = 2;
 const ROLE_CANDIDATES: usize = 6;
 const MIN_TREND_ROWS: u64 = 5;
 const MIN_LABELED_ROWS: u64 = 40;
@@ -107,6 +108,17 @@ struct Recognition {
     change_role_budget_exhausted: bool,
     fields: Vec<FieldDiagnostic>,
     link: value_pairs::Diagnostics,
+    comparisons: Vec<ConfigurationComparison>,
+}
+
+#[derive(Serialize)]
+struct ConfigurationComparison {
+    lens: Lens,
+    primary: bool,
+    fields: Vec<usize>,
+    eligible_rows: Option<u64>,
+    plan_rejection: Option<&'static str>,
+    observation: Option<ObservationStatus>,
 }
 
 #[derive(Serialize)]
@@ -688,6 +700,7 @@ impl SelectionDiagnostics {
                 change_role_budget_exhausted,
                 fields,
                 link: value_pairs::Diagnostics::default(),
+                comparisons: Vec::new(),
             }),
             ..Self::default()
         }
@@ -751,6 +764,71 @@ impl SelectionDiagnostics {
     }
 }
 
+// Offline only. Hold date and group fixed to isolate measure ambiguity.
+// Link alternatives have already passed the same pair evidence as the winner.
+fn compare_configurations(
+    profile: &Checkpoint,
+    config: &ProductBuildConfig,
+    recognition: &mut Recognition,
+) -> Result<()> {
+    let mut configs = vec![config.clone()];
+    if config.lens == Lens::ChangeInvestigation {
+        let scope = &config.scope;
+        let Some(position) = scope
+            .fields
+            .iter()
+            .position(|field| Some(field) == scope.target_field.as_ref())
+        else {
+            return Ok(());
+        };
+        let measures = choices(
+            profile,
+            |column| measure(column, profile.rows_profiled),
+            measure_support,
+            measure_hint,
+        );
+        for field in measures
+            .into_iter()
+            .map(|index| role_name(profile, index))
+            .filter(|name| !scope.fields.contains(name))
+            .take(ALTERNATIVE_LIMIT)
+        {
+            let mut alternative = config.clone();
+            alternative.scope.fields[position] = field.clone();
+            alternative.scope.target_field = Some(field);
+            configs.push(alternative);
+        }
+    } else if config.lens == Lens::EntityLinkReview {
+        for pair in &recognition.link.alternatives {
+            let mut alternative = config.clone();
+            alternative.scope.fields = pair.map(|index| role_name(profile, index)).into();
+            configs.push(alternative);
+        }
+    }
+    for (index, candidate) in configs.into_iter().enumerate() {
+        let fields = candidate
+            .scope
+            .fields
+            .iter()
+            .filter_map(|name| profile.columns.iter().position(|c| &c.column.name == name))
+            .collect();
+        let result = plan(profile, candidate)?;
+        recognition.comparisons.push(ConfigurationComparison {
+            lens: config.lens,
+            primary: index == 0,
+            fields,
+            eligible_rows: result.as_ref().ok().map(|plan| plan.coverage.eligible_rows),
+            plan_rejection: result.as_ref().err().copied(),
+            observation: result.as_ref().ok().map(|plan| {
+                sampled_observation_result(profile, plan, false)
+                    .err()
+                    .unwrap_or(ObservationStatus::Ready)
+            }),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validated_candidates(
     profile: &Checkpoint,
     eligible: impl Fn(Lens) -> bool,
@@ -771,6 +849,12 @@ pub(super) fn validated_candidates(
         .filter(|config| eligible(config.lens))
     {
         let lens = config.lens;
+        if let Some(recognition) = diagnostics
+            .as_deref_mut()
+            .and_then(|diagnostics| diagnostics.recognition.as_mut())
+        {
+            compare_configurations(profile, &config, recognition)?;
+        }
         let result = plan(profile, config)?;
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.configurations += 1;
@@ -1683,6 +1767,40 @@ mod tests {
             .unwrap()
             .unwrap_err()
             .contains("together"));
+    }
+
+    #[test]
+    fn offline_measure_comparison_preserves_the_production_plan() {
+        let profile = checkpoint(
+            &["date", "site", "amount", "cost", "price", "volume"],
+            400,
+            |index, field| {
+                Some(match field {
+                    "date" if index < 200 => "2026-10-19".to_owned(),
+                    "date" => "2026-10-26".to_owned(),
+                    "site" => format!("site-{}", index % 3),
+                    "amount" => (index % 31).to_string(),
+                    "cost" => (index % 23).to_string(),
+                    "price" => (index % 17).to_string(),
+                    _ => (index % 19).to_string(),
+                })
+            },
+        );
+        let eligible = |lens| lens == Lens::ChangeInvestigation;
+        let baseline = validated_candidates(&profile, eligible, None).unwrap();
+        let mut diagnostics = SelectionDiagnostics::offline(&profile);
+        let actual = validated_candidates(&profile, eligible, Some(&mut diagnostics)).unwrap();
+        assert_eq!(actual, baseline);
+        assert_eq!(diagnostics.configurations, 1);
+        assert_eq!(diagnostics.score_calls, 0);
+        let comparisons = diagnostics.recognition.unwrap().comparisons;
+        assert_eq!(comparisons.len(), 1 + ALTERNATIVE_LIMIT);
+        assert!(comparisons[0].primary);
+        assert_ne!(comparisons[0].fields, comparisons[1].fields);
+        assert!(comparisons.iter().all(|item| {
+            item.eligible_rows == Some(SAMPLE_ROWS as u64)
+                && matches!(item.observation, Some(ObservationStatus::Ready))
+        }));
     }
 
     #[test]

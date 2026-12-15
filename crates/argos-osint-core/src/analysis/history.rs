@@ -139,6 +139,7 @@ pub(super) fn sequence(source: &Source<'_>, analyze: bool) -> Result<Vec<Finding
         })
         .collect();
     let mut history = source.finding("Explicitly ordered history", format!("{} rows across {} series. {rejected} rows are missing a valid order or group, and {repeats} positions repeat within a series.", source.rows.len() - rejected, series.len()), "Stable chronological or integer ordering v1", Verification::Observed);
+    history.denominator = Some((source.rows.len() - rejected) as u64);
     history.data = table(
         &["Series", "Rows", "First", "Last", "Latest selected metric"],
         data,

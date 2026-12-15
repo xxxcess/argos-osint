@@ -134,14 +134,24 @@ fn target_ok(view: &SessionView, mode: Option<BoardMode>, cell: Cell) -> bool {
 
 fn cell_size(width: f32, height: f32, board_size: u8) -> f32 {
     let board = f32::from(board_size);
-    (width.min(height.max(MIN_CELL * board)) / board).clamp(MIN_CELL, MAX_CELL)
+    (width.min(height.max(MIN_CELL * board)) / board)
+        .clamp(MIN_CELL, MAX_CELL)
+        .floor()
 }
 
-fn cell_at(x: f32, y: f32, size: f32, board_size: u8) -> Cell {
-    let last = f32::from(board_size - 1);
-    let clamp = |value: f32| (value / size).floor().clamp(0.0, last);
-    // Values are clamped to the board, so they fit in u8.
-    Cell::new(clamp(x) as u8, clamp(y) as u8)
+fn cell_at(x: f32, y: f32, size: f32, board_size: u8) -> Option<Cell> {
+    let extent = size * f32::from(board_size);
+    if !(0.0..extent).contains(&x) || !(0.0..extent).contains(&y) {
+        return None;
+    }
+    Some(Cell::new((x / size) as u8, (y / size) as u8))
+}
+
+fn team_radius(team: Team, size: f32) -> f32 {
+    match team {
+        Team::P1 => size * 0.5,
+        Team::P2 => size * 0.18,
+    }
 }
 
 pub(crate) fn class_icon(kind: UnitKind) -> &'static rune::Icon {
@@ -156,7 +166,7 @@ pub(crate) fn class_avatar(kind: UnitKind, team: Team, size: f32, emphasized: bo
     let color = team_color(team);
     rune::row()
         .size(size, size)
-        .radius(999.0)
+        .radius(team_radius(team, size))
         .center()
         .fill(color.alpha(if emphasized { 0.2 } else { 0.08 }))
         .border(if emphasized { 1.8 } else { 1.0 }, color)
@@ -189,6 +199,11 @@ fn unit_token(unit: &UnitView, view: &SessionView, size: f32, kit: &Kit) -> El {
                 0.42
             }),
         );
+    if active && unit.alive {
+        token = token
+            .radius(team_radius(unit.team, size))
+            .border(1.5, kit.c.text_base);
+    }
     if let Some(field) = unit.field.as_ref().filter(|_| unit.alive) {
         let badge = rune::row()
             .absolute(size - 12.0, size - 13.0)
@@ -318,7 +333,8 @@ pub(crate) fn board(
             _ => None,
         })
         .collect();
-    let mut grid = rune::col().gap(0.0);
+    let extent = size * f32::from(rules.board_size);
+    let mut grid = rune::col().size(extent, extent).gap(0.0);
     for y in 0..rules.board_size {
         let mut row = rune::row().gap(0.0);
         for x in 0..rules.board_size {
@@ -495,7 +511,7 @@ pub(crate) fn board(
                     rune::row()
                         .key(format!("{key}-remembered-{x}-{y}"))
                         .size(diameter, diameter)
-                        .radius(diameter * 0.5)
+                        .radius(team_radius(contact.team, diameter))
                         .center()
                         .border(1.0, color)
                         .border_dash(2.0, 2.0)
@@ -527,8 +543,7 @@ pub(crate) fn board(
                 .map(|cell| cell_label(view, cell))
                 .unwrap_or_default()
         ))
-        .radius(6.0)
-        .border(1.0, theme::hex(theme::BORDER_SUBTLE))
+        .size(extent, extent)
         .child(grid);
     if overlay.interactive {
         el = el
@@ -538,7 +553,12 @@ pub(crate) fn board(
                 if state.bbk.pending.is_some() {
                     return;
                 }
-                let cell = cell_at(drag.x, drag.y, size, rules.board_size);
+                let Some(cell) = cell_at(drag.x, drag.y, size, rules.board_size) else {
+                    if matches!(drag.phase, Phase::Up) {
+                        state.bbk_board_escape();
+                    }
+                    return;
+                };
                 match drag.phase {
                     Phase::Down => state.bbk_board_down(cell),
                     Phase::Move => state.bbk_board_drag(cell),
@@ -966,6 +986,11 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 )),
         )
         .child(quiet("Choose 1 to 3 units per player and set their turn order. The starting player is drawn at random.", kit))
+        .children(autopilot.available.then(|| {
+            quiet(state.bbk_setup_policy(), kit)
+                .key("bbk-setup-policy")
+                .role("status")
+        }))
         .children((autopilot.available && config.is_none()).then(|| {
             quiet("Update the Embedded companion for terrain and unit sight.", kit)
                 .key("bbk-v4-unavailable")
@@ -1619,7 +1644,7 @@ fn turn_order(view: &SessionView, kit: &Kit) -> El {
         }
     }
     if view.active().is_some() {
-        strip = strip.child(quiet("Turn order", kit).pl(3.0));
+        strip = strip.child(quiet(format!("Turn {}", view.turn), kit).pl(3.0));
     }
     strip
 }
@@ -1764,8 +1789,13 @@ fn manual_controls(
             .child(status)
             .child(action_buttons(state, view, unit, compact, preferences, kit))
     };
-    Some(material::glass_panel(
+    let panel = if compact {
+        rune::row().center_y()
+    } else {
         rune::col()
+    };
+    Some(material::glass_panel(
+        panel
             .key("bbk-manual-controls")
             .role("group")
             .label("Unit Controls")
@@ -1781,7 +1811,11 @@ fn manual_controls(
                     .font(kit.ty.body_medium)
                     .color(kit.c.text_base),
             )
-            .child(controls),
+            .child(if compact {
+                controls.grow(1.0).min_w(0.0)
+            } else {
+                controls
+            }),
         preferences,
     ))
 }
@@ -1806,26 +1840,13 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         return body;
     };
     let classic = bbk::is_classic(view);
-    let simulation = view.environment.is_some();
-    let two_columns = if simulation { !compact } else { width >= 450.0 };
-    let panel_room = if simulation {
-        250.0
-    } else if compact {
-        160.0
-    } else {
-        280.0
-    };
-    let board_room = width - 40.0 - if two_columns { panel_room + 12.0 } else { 0.0 };
-    let board_chrome = if simulation {
-        145.0
-    } else if compact {
-        178.0
-    } else {
-        215.0
-    };
+    let two_columns = !compact;
+    let board_room = width - 40.0 - if two_columns { 304.0 } else { 0.0 };
+    let controls = manual_controls(state, view, compact, preferences, kit);
+    let board_chrome = if controls.is_some() { 238.0 } else { 128.0 };
     let board_size = bbk::rules_of(view).board_size;
     let size = cell_size(board_room, height - board_chrome, board_size);
-    let board_width = size * f32::from(board_size) + 2.0;
+    let board_width = size * f32::from(board_size);
     let viewer = state.bbk.viewer();
     let labels = Viewer::labels(view.public_view || state.bbk_public_view_supported());
     let header = header
@@ -1908,14 +1929,17 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         size,
         kit,
     );
-    let mut board_column = rune::col()
+    let column = if compact {
+        rune::col().w_full().items_center()
+    } else {
+        rune::col().w(board_width)
+    };
+    let mut board_column = column
         .key("bbk-board-column")
-        .w(board_width)
         .min_w(0.0)
         .gap(5.0)
-        .children(environment_bar(display_view, kit))
-        .children((!compact).then(|| turn_order(view, kit)))
         .child(board_el)
+        .children(controls)
         .children(environment_legend(display_view, kit));
     if let Some(notice) = &state.bbk.notice {
         board_column =
@@ -1933,13 +1957,10 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
                     .build(kit, preferences, None),
             );
     }
-    let controls = manual_controls(state, view, compact, preferences, kit);
-    let controls_space = if controls.is_some() { 100.0 } else { 0.0 };
     let narration = bbk_narration::panel(
         state,
         display_view,
-        two_columns
-            .then(|| (height - if compact { 235.0 } else { 233.0 } - controls_space).max(105.0)),
+        two_columns.then(|| (height - 260.0).max(105.0)),
         preferences,
         kit,
     );
@@ -1974,9 +1995,9 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .children(compact.then(|| turn_order(view, kit)))
+        .children(environment_bar(display_view, kit))
+        .child(turn_order(view, kit))
         .children(observer_switch)
-        .children(controls)
         .child(narration);
     let main = if two_columns {
         rune::row()
@@ -1998,4 +2019,29 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .gap(12.0)
         .child(header)
         .child(main)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_hit_bounds_are_half_open_after_resizing() {
+        for dimension in [14, 20] {
+            for area in [300.0, 441.5, 880.0] {
+                let size = cell_size(area, area, dimension);
+                let extent = size * f32::from(dimension);
+                assert_eq!(cell_at(0.0, 0.0, size, dimension), Some(Cell::new(0, 0)));
+                assert_eq!(cell_at(size, size, size, dimension), Some(Cell::new(1, 1)));
+                assert_eq!(
+                    cell_at(extent - 0.1, extent - 0.1, size, dimension),
+                    Some(Cell::new(dimension - 1, dimension - 1))
+                );
+                for outside in [-0.1, extent, f32::NAN] {
+                    assert_eq!(cell_at(outside, size, size, dimension), None);
+                    assert_eq!(cell_at(size, outside, size, dimension), None);
+                }
+            }
+        }
+    }
 }

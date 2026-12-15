@@ -19,6 +19,7 @@ use argos_osint_core::storage::tx::TxError;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::RunMode;
@@ -42,6 +43,7 @@ struct SourceWindow {
 enum ComputeSource {
     Window(SourceWindow),
     Full(Box<engine::FullSource>),
+    Mixed(Box<engine::FullSource>, SourceWindow),
 }
 
 fn interrupted() -> DurableToolOutcome {
@@ -155,11 +157,15 @@ async fn read_full(
     dataset: DatasetRef,
     cancel: &Arc<AtomicBool>,
     grant: Option<&Arc<Grant>>,
-) -> Result<Option<ComputeSource>> {
+) -> Result<Option<Box<engine::FullSource>>> {
     let mut total_rows = dataset.row_count;
+    let lens = if run.mode == RunMode::Full {
+        Lens::Spectrum
+    } else {
+        run.lens
+    };
     let mut source = Box::new(
-        engine::FullSource::new_for_lens(&run.scope, dataset, run.lens)
-            .map_err(anyhow::Error::msg)?,
+        engine::FullSource::new_for_lens(&run.scope, dataset, lens).map_err(anyhow::Error::msg)?,
     );
     let mut cursor = None;
     loop {
@@ -207,20 +213,21 @@ async fn read_full(
                 total_rows.is_none_or(|total| total == source.rows_read()),
                 "analysis_source_count_changed"
             );
-            return Ok(Some(ComputeSource::Full(source)));
+            return Ok(Some(source));
         }
     }
 }
 
 fn can_scan(run: &AnalysisRun) -> bool {
-    run.mode != RunMode::Full
-        && matches!(
+    (run.mode == RunMode::Full
+        || matches!(
             run.lens,
             Lens::Spectrum | Lens::Sentinel | Lens::Ensemble | Lens::Pulse | Lens::ChangeInvestigation
-        )
+        ))
         // Resume an unfinished older staged run using its original method.
         && !run.receipts.iter().any(|receipt| {
             matches!(receipt.status, StageStatus::Complete | StageStatus::Skipped)
+                && receipt.coverage.is_none_or(|coverage| coverage.method == CoverageMethod::Window)
                 && (receipt.rows_total.is_some_and(|total| total > receipt.rows_read)
                     || receipt.detail.as_deref().is_some_and(|detail| {
                         detail.contains("source window limit") || detail.contains("analysis window limit")
@@ -238,15 +245,27 @@ async fn read_source(
 ) -> Result<Option<ComputeSource>> {
     let can_scan = can_scan(run);
     if can_scan
+        && run.mode != RunMode::Full
         && dataset
             .row_count
             .is_some_and(|total| total > engine::MAX_ANALYSIS_ROWS as u64)
     {
-        return read_full(repo, owner, run, dataset, cancel, grant).await;
+        return Ok(read_full(repo, owner, run, dataset, cancel, grant)
+            .await?
+            .map(ComputeSource::Full));
     }
     match read_window(repo, owner, &run.scope, dataset, cancel, grant).await? {
         Some(window) if can_scan && window.limit.is_some() => {
-            read_full(repo, owner, run, window.dataset, cancel, grant).await
+            let mut pinned = window.dataset.clone();
+            pinned.row_count = window.total_rows;
+            let Some(source) = read_full(repo, owner, run, pinned, cancel, grant).await? else {
+                return Ok(None);
+            };
+            Ok(Some(if run.mode == RunMode::Full {
+                ComputeSource::Mixed(source, window)
+            } else {
+                ComputeSource::Full(source)
+            }))
         }
         Some(window) => Ok(Some(ComputeSource::Window(window))),
         None => Ok(None),
@@ -360,8 +379,11 @@ pub(super) async fn execute(
         if !analysis::save_run_for_worker(repo, lease, &run, false).await? {
             return Ok(DurableToolOutcome::Stale);
         }
-        let fresh_scan =
-            stage == Stage::Verify && matches!(source.as_deref(), Some(ComputeSource::Full(_)));
+        let fresh_scan = stage == Stage::Verify
+            && matches!(
+                source.as_deref(),
+                Some(ComputeSource::Full(_) | ComputeSource::Mixed(..))
+            );
         if source.is_none() || fresh_scan {
             // Drop the first reduction before allocating a second one.
             drop(source.take());
@@ -400,6 +422,22 @@ pub(super) async fn execute(
             let mut cpu = CpuSlice::start(millicores);
             let output = match input.as_ref() {
                 ComputeSource::Full(source) => source.run_stage(stage, lens, &upstream),
+                ComputeSource::Mixed(source, window) => {
+                    let mut output = engine::run_mixed_stage(
+                        stage,
+                        &scope,
+                        &window.dataset,
+                        &window.rows,
+                        source,
+                        &upstream,
+                    );
+                    if let Some(limit) = window.limit.filter(|_| stage >= Stage::Organize) {
+                        let detail = output.receipt.detail.get_or_insert_with(String::new);
+                        detail.push_str(" Resolve, Nexus and Oracle use a window. ");
+                        detail.push_str(limit);
+                    }
+                    output
+                }
                 ComputeSource::Window(input) => {
                     let mut output = if full {
                         engine::run_full_stage(
@@ -489,6 +527,11 @@ pub(super) async fn execute(
         }
         output.receipt.elapsed_millis =
             Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        for finding in &mut output.findings {
+            if finding.coverage.is_none() {
+                finding.coverage = output.receipt.coverage;
+            }
+        }
         engine::identify_findings(&run.job_id, &mut output.findings)?;
         let failed = output.receipt.status == StageStatus::Failed;
         let terminal = position + 1 == work.len() && !failed;
@@ -551,6 +594,31 @@ mod tests {
     use super::*;
     use fleetworks_contracts::analysis::DatasetKey;
     use fleetworks_contracts::analysis::Lens;
+
+    #[test]
+    fn full_batch_scans_unless_resuming_a_truncated_legacy_run() {
+        let mut run = AnalysisRun::new(
+            "fixture".into(),
+            AnalysisScope::new(DatasetKey::Actors, "revision-1".into()),
+            Lens::Nexus,
+            RunMode::Full,
+        );
+        assert!(can_scan(&run));
+        let mut receipt = StageReceipt::new(Stage::Analyze, StageStatus::Complete);
+        receipt.rows_read = 48_000;
+        receipt.rows_total = Some(48_000);
+        receipt.coverage = Some(fleetworks_contracts::analysis::AnalysisCoverage::new(
+            CoverageMethod::Mixed,
+            receipt.rows_read,
+            receipt.rows_total,
+        ));
+        receipt.detail = Some("Reached the 16 MiB source window limit.".into());
+        run.receipts = vec![receipt];
+        assert!(can_scan(&run));
+        run.receipts[0].coverage = None;
+        run.receipts[0].rows_read = 100;
+        assert!(!can_scan(&run));
+    }
 
     #[test]
     fn stage_only_recovers_unfinished_work_and_leaves_later_stages_unplanned() {

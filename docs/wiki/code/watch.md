@@ -12,10 +12,12 @@ Start the Embedded companion and register the workstation. Open **Vigil** from t
 
 ## Investigating a warning
 
-1. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
+1. In **Current**, select a timeline mark or inspect an observation. The highlighted mark, selected row and Evidence share the same observation ID and UTC time. **Files**, **Network** and **History** narrow the view. **Tools** includes scope and provider settings. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
 2. Select **Investigate** to inspect the warning rule and the policy-selected local check. Registered sends show the retained attempts, timestamps and available job reference. The job link resolves through the current authorized job view. The records establish attempts and leave their outcomes unknown. The graph shows recorded associations and candidate connections.
 3. Select **Open in Vigil Studio** for the selected warning’s retained observations and decision replay. **Back to finding** restores the warning and the invoking control. Earlier linked records can fall outside the retained snapshot. **Mark reviewed** changes the review status while preserving the original observation and decision.
 4. Open the **Vigil** collection under **Data** to browse history, hourly interface activity and decisions independently. The app shows observation and warning timestamps separately. A warning from before the current sampler started remains in earlier-session history. A stale snapshot shows retained observations and their timestamps.
+
+Where permitted, **Ask Assistant** attaches the inspected observation. A stale snapshot pauses submission. Changing the selection or losing access to the observation closes that attachment. If the record leaves the visible snapshot, Vigil requests its exact retained ID. An unavailable record stays unavailable until it can be read again. A previously unseen destination alone does not establish malicious activity.
 
 ## Scope and gaps
 
@@ -28,11 +30,13 @@ The [sampler](../../../crates/argos-osint-core/src/watch.rs) runs every five sec
 | Linux TCP | Bounded snapshots of visible established connections for the current user. Attribution can be missing. macOS reports unavailable socket coverage. Interface bytes cannot be assigned to an application. |
 | Registered tool requests | Send attempts through the instrumented durable executor. Retains the host, tool, job reference and time. No URL path, query, bodies or credentials. Other network clients are outside this source. |
 
-Review rules run independently of the policy, including ten requests to the same host in a minute and an outbound sample of at least 8 MiB exceeding six times the prior rate after one minute of coverage. A cold baseline, missing visibility or a provider miss leaves uncertainty. Vigil observes and reports activity for operator review.
+Review rules run independently of the policy, including ten requests to the same host in a minute and an outbound sample of at least 8 MiB exceeding six times the prior rate after one minute of coverage. Each new sampler starts a fresh interface baseline. Previous sessions remain available for review. A cold baseline, missing visibility or a provider miss leaves uncertainty. Vigil observes and reports activity for operator review.
 
 ## Retention and decisions
 
 The workstation owns up to 8,192 recent observations and 256 warnings. The running context holds up to 2,048 earlier observations. The native snapshot returns up to 512 records including up to 128 warnings, plus up to 2,048 hourly records within the 28-day window. Paths, destination identifiers and hashes can be sensitive. Protect the workstation store accordingly.
+
+Manual checks reconstruct the recorded number of earlier observations from the registered workstation’s event history. The original decision stays unchanged. A warning can outlive its supporting observations. In that case, the result reports partial or unavailable history. Older decisions without a recorded window use a partial recheck where possible. A traffic comparison requires a known baseline boundary.
 
 A small bundled Deep Sets and GRU model ranks eligible local checks over at most 32 preceding arrivals and the current event. The policy and deterministic checks use evidence at or before the focus event's timestamp and before its arrival ID. The backend records the selected action, alternatives, model version, result and related IDs. When a request observation records a trusted job reference, the request check links earlier attempts from that job and reports attempts whose job identity is unknown separately. Requests without a job reference can still be reviewed by tool and destination.
 

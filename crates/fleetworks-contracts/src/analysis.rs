@@ -458,6 +458,7 @@ pub enum VerificationReceipt {
 pub enum CoverageMethod {
     Window,
     FullScan,
+    Mixed,
 }
 
 impl CoverageMethod {
@@ -466,6 +467,7 @@ impl CoverageMethod {
         match self {
             Self::Window => "Source window",
             Self::FullScan => "Full revision scan",
+            Self::Mixed => "Full scan and bounded lenses",
         }
     }
 }
@@ -537,6 +539,9 @@ pub struct Finding {
     pub verification: Verification,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denominator: Option<u64>,
+    /// Per-calculation input, including the bounded lenses of a mixed run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<AnalysisCoverage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -559,6 +564,7 @@ impl Finding {
             method,
             verification,
             denominator: None,
+            coverage: None,
             evidence: Vec::new(),
             limitations: Vec::new(),
             data: None,

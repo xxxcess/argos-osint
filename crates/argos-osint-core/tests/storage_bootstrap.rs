@@ -802,3 +802,113 @@ async fn watch_session_replays_prior_evidence_and_defaults_to_offline() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn watch_rechecks_restore_the_original_window_and_report_expiry() {
+    use argos_osint_core::storage::watch;
+    use argos_osint_core::watch::Session;
+    use fleetworks_contracts::watch::{Action, Command, Kind, Observation};
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "watch_recheck").await;
+    let mut session = Session::load(&repo, "one").await.unwrap();
+    let file = Observation {
+        kind: Kind::File,
+        host: Some("relay.invalid".into()),
+        at_ms: 1_000,
+        ..Default::default()
+    };
+    let warning = Observation {
+        kind: Kind::Request,
+        host: file.host.clone(),
+        warning: Some("Review".into()),
+        at_ms: 2_000,
+        ..Default::default()
+    };
+    // A later arrival with an earlier timestamp must never inflate the match count.
+    session
+        .record(vec![file.clone(), file.clone(), warning, file])
+        .await
+        .unwrap();
+    let original = watch::observation(&repo, "one", 3).await.unwrap().unwrap();
+    let recheck = || Command::Run {
+        id: 3,
+        action: Action::LinkHost,
+    };
+    let first = session.command(recheck()).await.unwrap();
+    assert!(first.as_deref().unwrap().starts_with("2 matching"));
+
+    async fn advance(session: &mut Session, mut count: usize) {
+        while count > 0 {
+            let batch = count.min(watch::MAX_BATCH);
+            session
+                .record(vec![Observation::default(); batch])
+                .await
+                .unwrap();
+            count -= batch;
+        }
+    }
+
+    advance(&mut session, 2048).await;
+    assert_eq!(session.command(recheck()).await.unwrap(), first);
+    drop(session);
+    let mut restored = Session::load(&repo, "one").await.unwrap();
+    assert_eq!(restored.command(recheck()).await.unwrap(), first);
+
+    // Overwrite the first event, then the remaining context and warning slot.
+    advance(&mut restored, 8193 - 2052).await;
+    let partial = restored.command(recheck()).await.unwrap().unwrap();
+    assert!(partial.starts_with("Partial history"));
+    assert!(partial.contains("1 matching"));
+    advance(&mut restored, 2).await;
+    let expired = restored.command(recheck()).await.unwrap().unwrap();
+    assert!(expired.starts_with("History unavailable"));
+    assert_eq!(
+        watch::observation(&repo, "one", 3).await.unwrap(),
+        Some(original)
+    );
+}
+
+#[tokio::test]
+async fn watch_restart_requires_a_fresh_interface_baseline() {
+    use argos_osint_core::storage::watch;
+    use argos_osint_core::watch::Session;
+    use fleetworks_contracts::watch::{Action, Command, Kind, Observation};
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "watch_baseline").await;
+    let mut session = Session::load(&repo, "one").await.unwrap();
+    let sample = Observation {
+        kind: Kind::Interface,
+        subject: "test".into(),
+        at_ms: 60_000,
+        duration_ms: 60_000,
+        sent: 100,
+        ..Default::default()
+    };
+    let spike = Observation {
+        at_ms: 65_000,
+        duration_ms: 5000,
+        sent: 10 << 20,
+        ..sample.clone()
+    };
+    session.record(vec![sample]).await.unwrap();
+    assert_eq!(session.begin_sampling(), 1);
+    session.record(vec![spike]).await.unwrap();
+    let row = watch::observation(&repo, "one", 2).await.unwrap().unwrap();
+    assert!(row.warning.is_none());
+    let mut restored = Session::load(&repo, "one").await.unwrap();
+    let result = restored
+        .command(Command::Run {
+            id: 2,
+            action: Action::Baseline,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.contains("0 seconds of prior interface coverage"));
+}

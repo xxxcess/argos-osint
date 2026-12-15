@@ -121,12 +121,13 @@ impl StoredCase {
     }
 
     fn apply(&mut self, change: &CaseChange, member_id: &str) -> Result<(), TxError> {
-        if self.metadata.archived {
+        if self.metadata.archived != matches!(change, CaseChange::Restore) {
             return Err(abort(CONFLICT));
         }
         match change {
             CaseChange::Rename { title } => self.metadata.title = title.trim().to_owned(),
             CaseChange::Archive => self.metadata.archived = true,
+            CaseChange::Restore => self.metadata.archived = false,
             CaseChange::Add { source } => {
                 if self.members.len() == MAX_MEMBERS
                     || self.members.iter().any(|member| member.source == *source)
@@ -306,7 +307,7 @@ pub async fn review(
     .value)
 }
 
-/// Stored reviewed dispositions and a cursor over their immutable creation order.
+/// Stored dispositions and a cursor over their immutable creation order.
 pub struct StoredReviewPage {
     pub reviews: Vec<Review>,
     pub next_cursor: Option<String>,
@@ -320,6 +321,17 @@ pub async fn list_reviews(
     after: Option<&str>,
     limit: u16,
 ) -> Result<StoredReviewPage, TxError> {
+    list_dispositions(repo, owner, after, limit, false).await
+}
+
+/// Page recorded dispositions, optionally including explicitly reopened findings.
+pub async fn list_dispositions(
+    repo: &Repository,
+    owner: &Owner,
+    after: Option<&str>,
+    limit: u16,
+    include_reopened: bool,
+) -> Result<StoredReviewPage, TxError> {
     #[derive(SurrealValue)]
     struct ReviewRow {
         entry_key: String,
@@ -331,10 +343,11 @@ pub async fn list_reviews(
         .db()
         .query(
             "SELECT entry_key, payload FROM studio_review
-             WHERE owner=$owner AND reviewed=true AND entry_key<$after
+             WHERE owner=$owner AND ($include_reopened OR reviewed=true) AND entry_key<$after
              ORDER BY entry_key DESC LIMIT $limit",
         )
         .bind(("owner", owner.partition.clone()))
+        .bind(("include_reopened", include_reopened))
         .bind(("after", after.unwrap_or("~").to_owned()))
         .bind(("limit", limit as i64 + 1))
         .await?
@@ -353,7 +366,7 @@ pub async fn list_reviews(
         .take(limit)
         .map(|row| serde_json::from_str(&row.payload).map_err(corrupt))
         .collect::<Result<_, _>>()?;
-    if reviews.iter().any(|review| !review.reviewed) {
+    if !include_reopened && reviews.iter().any(|review| !review.reviewed) {
         return Err(abort("inconsistent stored Studio review"));
     }
     Ok(StoredReviewPage {

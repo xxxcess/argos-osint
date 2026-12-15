@@ -326,6 +326,50 @@ pub(crate) fn static_mark(key: &'static str, height: f32) -> El {
     })
 }
 
+/// A cached, static limb light. The transparent left edge keeps the task text clear.
+pub(crate) fn today_horizon(width: f32) -> El {
+    thread_local! {
+        static HORIZON: rune::Pixels = {
+            const W: u32 = 768;
+            const H: u32 = 192;
+            let mut rgba = Vec::with_capacity((W * H * 4) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let u = x as f32 / W as f32;
+                    let v = y as f32 / H as f32;
+                    let distance = v - (0.20 + (1.0 - u).powi(2));
+                    let noise = rock::noise(x, y, 71);
+                    let fade = (u * 2.0).min(1.0) * ((1.0 - v) * 6.0).min(1.0);
+                    let pixel = if distance < -0.12 && noise.is_multiple_of(1973) {
+                        [226, 237, 248, (170.0 * fade) as u8]
+                    } else {
+                        let glow = (-distance.abs() * 12.0).exp();
+                        let rim = (-distance.abs() * 115.0).exp();
+                        let fleck = if distance > 0.0 { (noise & 31) as f32 } else { 0.0 };
+                        [
+                            (24.0 + 208.0 * rim + fleck) as u8,
+                            (105.0 + 150.0 * glow) as u8,
+                            (97.0 + 99.0 * glow + 58.0 * rim) as u8,
+                            (fade * (195.0 * glow + 100.0 * rim + fleck)) as u8,
+                        ]
+                    };
+                    rgba.extend_from_slice(&pixel);
+                }
+            }
+            let pixels = rune::Pixels::new();
+            pixels.set(W, H, rgba);
+            pixels
+        };
+    }
+    HORIZON.with(|pixels| {
+        el().key("today-horizon")
+            .size(width, 96.0)
+            .pixels(pixels)
+            .inert()
+            .a11y_hidden()
+    })
+}
+
 const NEBULA_WIDTH: u32 = 160;
 const NEBULA_HEIGHT: u32 = 100;
 

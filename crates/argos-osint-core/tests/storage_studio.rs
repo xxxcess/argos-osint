@@ -281,4 +281,87 @@ async fn case_order_review_retry_and_workstation_isolation_survive_reopen() {
     let remaining = studio::list_reviews(&repo, &owner, None, 2).await.unwrap();
     assert_eq!(remaining.reviews, [disposition]);
     assert!(remaining.next_cursor.is_none());
+    let progress = studio::list_dispositions(&repo, &owner, None, 2, true)
+        .await
+        .unwrap();
+    assert_eq!(progress.reviews.len(), 2);
+    assert_eq!(
+        progress
+            .reviews
+            .iter()
+            .filter(|review| !review.reviewed)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn restore_retains_the_original_observation_after_restart() {
+    let Some(mut server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "studio_restore").await;
+    bootstrap::ensure_network_identity(repo.db()).await.unwrap();
+    connect_registry::initialize_control(repo.db())
+        .await
+        .unwrap();
+    let (owner, registration) = register(&repo, "restore").await;
+    watch::append(
+        &repo,
+        &registration.workstation_id,
+        &[Observation {
+            id: 1,
+            ..Observation::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let source = Source::Observation { observation_id: 1 };
+    let create = StudioRequest::Create {
+        request_id: "observe".into(),
+        title: "Review warning".into(),
+        source: source.clone(),
+    };
+    assert!(matches!(
+        studio::write_case(&repo, &owner, &create, false).await,
+        Err(TxError::Abort(code)) if code == studio::SOURCE_UNAVAILABLE
+    ));
+    let case = studio::write_case(&repo, &owner, &create, true)
+        .await
+        .unwrap();
+    let update = |id: &str, expected_revision, change| StudioRequest::Update {
+        request_id: id.into(),
+        case_id: case.metadata.id.clone(),
+        expected_revision,
+        change,
+    };
+    let archive = update("archive", 1, CaseChange::Archive);
+    let archived = studio::write_case(&repo, &owner, &archive, true)
+        .await
+        .unwrap();
+    assert!(archived.metadata.archived);
+    drop(repo);
+    server.restart();
+    let repo = server.repo("argos", "studio_restore").await;
+    let rename = update(
+        "edit",
+        2,
+        CaseChange::Rename {
+            title: "Read only".into(),
+        },
+    );
+    assert!(matches!(
+        studio::write_case(&repo, &owner, &rename, true).await,
+        Err(TxError::Abort(code)) if code == studio::CONFLICT
+    ));
+    let restore = update("restore", 2, CaseChange::Restore);
+    for _ in 0..2 {
+        let restored = studio::write_case(&repo, &owner, &restore, true)
+            .await
+            .unwrap();
+        assert!(!restored.metadata.archived);
+        assert_eq!(restored.metadata.revision, 3);
+        assert_eq!(restored.members[0].id, case.members[0].id);
+        assert_eq!(restored.members[0].source, source);
+    }
 }

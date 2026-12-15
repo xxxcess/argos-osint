@@ -85,6 +85,7 @@ impl View<'_> {
                 .key(key)
                 .disabled(
                     !self.state.watch_permitted(&cmd)
+                        || matches!(cmd, Command::Review { id, .. } if !self.state.vigil_source_ready(id))
                         || self.state.watch.writing()
                         || self.state.watch.confirming(),
                 )
@@ -209,7 +210,6 @@ impl View<'_> {
                     (Screen::Network, "Network", "network"),
                     (Screen::Studio, "History", "history-tab"),
                     (Screen::Tools, "Tools", "tools"),
-                    (Screen::Settings, "Scope", "settings"),
                 ],
             )
         } else {
@@ -537,6 +537,13 @@ impl View<'_> {
                 .observations
                 .iter()
                 .rev()
+                .filter(|record| {
+                    record.kind == Kind::Interface
+                        && self
+                            .snapshot
+                            .session_after_id
+                            .is_some_and(|cutoff| record.id > cutoff)
+                })
                 .find_map(|record| record.decision.as_ref())
                 .is_some_and(|decision| {
                     decision.selected == Action::Baseline

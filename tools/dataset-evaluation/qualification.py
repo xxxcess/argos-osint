@@ -1,7 +1,7 @@
 """Score a sealed sampled Dataset Studio panel with independently adjudicated results."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -76,6 +76,22 @@ def ratio(items, numerator, denominator, protocol):
     return report
 
 
+def reopened(publication, case):
+    # Missing receipts from older runs remain visible as failed reopens.
+    receipt = publication.get('restart')
+    if receipt is None:
+        return False
+    require(isinstance(receipt, dict), 'invalid restart receipt')
+    return (nonempty(publication.get('result_id'))
+            and sha256(publication.get('result_sha256'))
+            and receipt.get('result_id') == publication['result_id']
+            and receipt.get('result_sha256') == publication['result_sha256']
+            and receipt.get('input_sha256') == case['input_sha256']
+            and nonempty(receipt.get('before_session'))
+            and nonempty(receipt.get('after_session'))
+            and receipt['before_session'] != receipt['after_session'])
+
+
 def adjudicate(case, observation, protocol):
     mode, kind, lens = case['mode'], case['label'], case['lens']
     require(mode in protocol['modes'], 'invalid evaluation mode')
@@ -116,11 +132,32 @@ def adjudicate(case, observation, protocol):
         p for p in publications if action(p) in (choices | products)
         and p['oracle_passed'] and p['verified']
     ]
+    selected_correctly = is_neural and selected in choices
+    neural_publication = selected_correctly and verified is True and any(
+        p['producer'] == 'neural' and action(p) == selected for p in valid_publications
+    )
+    restored = sum(reopened(p, case) for p in valid_publications)
+    failure = None
+    if supported:
+        if not candidates:
+            failure = 'no_candidates'
+        elif not choices & candidates:
+            failure = 'missing_configuration'
+        elif not selected_correctly:
+            failure = 'selection'
+        elif verified is not True:
+            failure = 'verification'
+        elif not neural_publication:
+            failure = 'publication'
+        elif restored != len(valid_publications):
+            failure = 'restart'
     negative = kind in ('correct_abstention', 'unsupported_product')
     return dict(
         mode=mode, lens=lens, family=case['family'], cluster=case['cluster'],
         supported=supported, admitted=bool(choices & candidates),
-        selected=is_neural and selected in choices, published=bool(valid_publications),
+        selected=selected_correctly, published=bool(valid_publications),
+        neural_published=neural_publication, restored=restored,
+        valid_publications=len(valid_publications), failure=failure,
         negative=negative, correct_abstention=negative and not is_neural,
         neural=is_neural, verified=verified, producer=producer,
         unsupported_selection=negative and (is_neural or (
@@ -136,6 +173,11 @@ def lens_metrics(items, protocol):
         admission_recall=ratio(items, lambda x: x['admitted'], lambda x: True, protocol),
         conditional_selection_recall=ratio(items, lambda x: x['selected'],
                                            lambda x: x['admitted'], protocol),
+        verified_neural_yield=ratio(items, lambda x: x['neural_published'],
+                                    lambda x: True, protocol),
+        restart_recall=ratio(items, lambda x: x['restored'] == x['valid_publications'],
+                             lambda x: x['published'], protocol),
+        first_failure=dict(Counter(x['failure'] for x in items if x['failure'])),
         end_to_end_yield=ratio(items, lambda x: x['published'], lambda x: True, protocol),
     )
 
@@ -167,6 +209,10 @@ def report_mode(items, protocol):
                      protocol['minimum_conditional_selection_recall'],
                      protocol['minimum_admitted_cases_per_lens'],
                      protocol['minimum_positive_clusters_per_lens'])
+            and over(metrics['verified_neural_yield'], protocol['minimum_verified_neural_yield'],
+                     protocol['minimum_positive_cases_per_lens'],
+                     protocol['minimum_positive_clusters_per_lens'])
+            and over(metrics['restart_recall'], protocol['minimum_restart_recall'], 1, 1)
             and qualifying_families >= protocol['minimum_positive_families_per_lens']
             and qualifying_families == len(families)
         )
@@ -176,12 +222,16 @@ def report_mode(items, protocol):
     labeled = [x for x in items if x['negative'] or x['supported']]
     unsupported = sum(x['unsupported_selection'] for x in negative)
     bad_publications = sum(x['unsupported_publications'] for x in labeled)
+    failed_reopens = sum(x['valid_publications'] - x['restored'] for x in labeled)
     negative_families = len({x['family'] for x in negative})
     return dict(
         qualified=(all(x['qualified'] for x in lenses.values()) and not unsupported
-                   and not bad_publications and negative_families >= protocol['minimum_negative_families']),
+                   and not bad_publications and not failed_reopens
+                   and negative_families >= protocol['minimum_negative_families']),
         lenses=lenses, cases=len(items), negative_families=negative_families,
         unsupported_selections=unsupported, unsupported_publications=bad_publications,
+        failed_reopens=failed_reopens,
+        selection_sources=dict(Counter(x['producer'] or 'abstain' for x in items)),
         total_selections=sum(x['producer'] is not None for x in items),
         total_publications=sum(x['publications'] for x in items),
         repeated_publications=sum(max(0, x['publications'] - 1) for x in items),
@@ -236,15 +286,46 @@ def qualify(panel_path=None, outcomes_path=None):
                 protocol_sha256=protocol_hash, modes=modes, **identities)
 
 
+def compare(panel_path, runs):
+    # Each report validates all case and input identities against the same panel.
+    reports = {}
+    panel, panel_hash = read(panel_path)
+    budget = panel['continuation_budget']
+    require(type(budget) is int and budget >= 0, 'invalid sealed budget')
+    for name, path in runs.items():
+        outcomes, digest = read(path)
+        current = outcomes['continuation_budget']
+        require(type(current) is int and current >= 0, 'invalid continuation budget')
+        require(current == budget, 'different continuation budgets')
+        if name == 'rules':
+            for case in outcomes['cases']:
+                require(not (case['selection'] and case['selection']['producer'] == 'neural')
+                        and all(p['producer'] != 'neural' for p in case['publications']),
+                        'rule comparator used neural policy')
+        report = qualify(panel_path, path)
+        require(report['outcomes_sha256'] == digest, 'outcomes changed during scoring')
+        require(report['panel_sha256'] == panel_hash, 'panel changed during scoring')
+        reports[name] = report
+    return dict(continuation_budget=budget, runs=reports)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--panel', type=Path)
     parser.add_argument('--outcomes', type=Path)
+    parser.add_argument('--v1', type=Path)
+    parser.add_argument('--rules', type=Path)
     args = parser.parse_args()
     if (args.panel is None) != (args.outcomes is None):
         parser.error('--panel and --outcomes must be supplied together')
+    if (args.v1 or args.rules) and not (args.v1 and args.rules and args.outcomes):
+        parser.error('comparison requires --v1, --rules, --panel and --outcomes')
     try:
-        print(json.dumps(qualify(args.panel, args.outcomes), indent=2, allow_nan=False))
+        if args.v1:
+            report = compare(args.panel, dict(v1=args.v1, rules=args.rules, challenger=args.outcomes))
+        else:
+            report = qualify(args.panel, args.outcomes)
+        print(json.dumps(report, indent=2, allow_nan=False))
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
 

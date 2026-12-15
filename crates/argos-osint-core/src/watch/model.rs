@@ -265,6 +265,7 @@ fn rank_with_model(
         feature_schema: FEATURE_SCHEMA.into(),
         checkpoint_sha256: model.map(|model| model.checkpoint_sha256.clone()),
         cutoff_id: focus.id,
+        history_rows: u16::try_from(previous.len()).ok(),
         eligible_mask: mask,
         reason: InferenceReason::WaitOnlyEligible,
         coverage: history.coverage.clone(),

@@ -23,6 +23,12 @@ pub const BBK_APP_ID: &str = "bbk";
 pub const BBK_SIMULATION_CAPABILITY: &str = "bbk.simulation.v4";
 /// Owner-scoped neutral board available for the live game and recorded turns.
 pub const BBK_PUBLIC_VIEW_CAPABILITY: &str = "bbk.public-view.v1";
+/// Configured policy at startup. Replay identifies the actual decision source.
+pub const BBK_MOE_CAPABILITY: &str = "bbk.autopilot.moe";
+/// Legacy imitation checkpoint configured at startup.
+pub const BBK_LEGACY_CAPABILITY: &str = "bbk.autopilot.legacy";
+/// No checkpoint configured. Only the deterministic planner is available.
+pub const BBK_PLANNER_CAPABILITY: &str = "bbk.autopilot.planner";
 /// Display title of the BBK app.
 pub const BBK_TITLE: &str = "BBK";
 /// Full display name of the BBK app.

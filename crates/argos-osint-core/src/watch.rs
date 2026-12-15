@@ -14,6 +14,7 @@ use anyhow::Result;
 use chrono::Utc;
 use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Access;
+use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::Command;
 use fleetworks_contracts::watch::Kind;
 use fleetworks_contracts::watch::Observation;
@@ -62,6 +63,7 @@ pub struct Session {
     repo: Repository,
     owner: String,
     recent: Vec<Observation>,
+    baseline_after_id: u64,
     access: Access,
     intelligence: enrich::Enrichment,
 }
@@ -72,6 +74,7 @@ impl Session {
         Ok(Self {
             repo: repo.clone(),
             owner: owner.to_owned(),
+            baseline_after_id: recent.last().map_or(0, |row| row.id),
             recent,
             access: Access::Offline,
             intelligence: enrich::Enrichment::default(),
@@ -81,6 +84,12 @@ impl Session {
     /// Largest committed observation ID at the point a new sampler starts.
     pub fn latest_observation_id(&self) -> u64 {
         self.recent.last().map_or(0, |row| row.id)
+    }
+
+    /// Start a fresh interface baseline at the same boundary shown to the user.
+    pub fn begin_sampling(&mut self) -> u64 {
+        self.baseline_after_id = self.latest_observation_id();
+        self.baseline_after_id
     }
 
     pub async fn record(&mut self, mut rows: Vec<Observation>) -> Result<()> {
@@ -100,7 +109,12 @@ impl Session {
                 }
             }
             let visible = self.recent.len().saturating_sub(HISTORY);
-            evidence::observe(&self.recent[visible..], &mut row);
+            let mut history = &self.recent[visible..];
+            if row.kind == Kind::Interface {
+                let start = history.partition_point(|old| old.id <= self.baseline_after_id);
+                history = &history[start..];
+            }
+            evidence::observe(history, &mut row);
             self.recent.push(row);
         }
         // Keep uncommitted events out of the cache across cancellation.
@@ -112,16 +126,43 @@ impl Session {
         Ok(())
     }
 
-    /// Resolve retained warnings as well as recent observations by ID.
     async fn target(&self, id: u64) -> Result<Observation> {
-        if let Some(row) = self.recent.iter().find(|r| r.id == id) {
-            return Ok(row.clone());
-        }
-        store::warnings(&self.repo, &self.owner, WARNINGS)
+        store::observation(&self.repo, &self.owner, id)
             .await?
-            .into_iter()
-            .find(|r| r.id == id)
             .ok_or_else(|| anyhow::anyhow!("Watch observation has expired"))
+    }
+
+    async fn recheck(&self, row: &Observation, action: Action) -> Result<String> {
+        ensure!(
+            row.eligible().contains(&action),
+            "Check unavailable for this observation"
+        );
+        if action == Action::Wait {
+            return Ok(evidence::check(&[], row, action).0);
+        }
+        let expected = row
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.inference.as_ref())
+            .and_then(|receipt| receipt.history_rows)
+            .map(usize::from);
+        if expected.is_none() && action == Action::Baseline {
+            return Ok("History unavailable · original baseline boundary unknown.".into());
+        }
+        let limit = expected.unwrap_or(HISTORY);
+        let history = store::predecessors(&self.repo, &self.owner, row.id, limit).await?;
+        if history.is_empty() && limit > 0 {
+            return Ok("History unavailable · no earlier observations retained.".into());
+        }
+        let result = evidence::check(&history, row, action).0;
+        Ok(match expected {
+            None => format!("Partial history · original window unknown. {result}"),
+            Some(total) if history.len() < total => format!(
+                "Partial history · {} of {total} earlier observations retained. {result}",
+                history.len()
+            ),
+            Some(_) => result,
+        })
     }
 
     pub async fn command(&mut self, command: Command) -> Result<Option<String>> {
@@ -140,12 +181,7 @@ impl Session {
             }
             Command::Run { id, action } => {
                 let row = self.target(id).await?;
-                ensure!(
-                    row.eligible().contains(&action),
-                    "Check unavailable for this observation"
-                );
-                let before = self.recent.partition_point(|r| r.id < id);
-                evidence::check(&self.recent[..before], &row, action).0
+                self.recheck(&row, action).await?
             }
             Command::Refresh => {
                 ensure!(self.access != Access::Offline, "Internet updates disabled");

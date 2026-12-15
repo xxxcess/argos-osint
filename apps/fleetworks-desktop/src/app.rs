@@ -2369,9 +2369,9 @@ fn workspace_overlays(
 fn workspace_sidebar(state: &State, kit: &rune_kit::Kit) -> El {
     let route = state.workspace_route();
     let mut selected = kit.clone();
-    selected.c.pressed = theme::hex(theme::SELECTION_SURFACE);
-    selected.c.text_base = theme::hex("#72E9FF");
-    selected.c.icon_base = theme::hex("#24DCE3");
+    selected.c.pressed = theme::hex(theme::NAV_SELECTED);
+    selected.c.text_base = theme::hex(theme::NAV_INK);
+    selected.c.icon_base = theme::hex(theme::NAV_MARK);
     let row = |target: WorkspaceRoute| {
         let active = route == target && !state.showing_gateway_setup_page();
         let mut builder = SidebarRow::new(target.title())
@@ -2386,6 +2386,16 @@ fn workspace_sidebar(state: &State, kit: &rune_kit::Kit) -> El {
         }
         builder
             .build(if active { &selected } else { kit })
+            .children(active.then(|| {
+                rune::el()
+                    .absolute(1.0, 5.0)
+                    .size(3.0, 14.0)
+                    .radius(1.5)
+                    .fill(theme::hex(theme::NAV_MARK))
+                    .inert()
+                    .a11y_hidden()
+            }))
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
             .key(format!("nav-{}", target.key()))
             .shortcut_hint(target.shortcut_hint())
             .on_key(move |state: &mut State, event, tx| {

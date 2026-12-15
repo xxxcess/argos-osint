@@ -118,6 +118,10 @@ pub(super) fn explanation(run: &AnalysisRun, topic: ProductTopic) -> Option<Stri
 }
 
 fn publication_intro(run: &AnalysisRun) -> Option<String> {
+    scoped_intro(run, None)
+}
+
+fn scoped_intro(run: &AnalysisRun, selected: Option<&Finding>) -> Option<String> {
     if run.status != RunStatus::Completed
         || !run.receipts.iter().any(|receipt| {
             receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
@@ -143,13 +147,21 @@ fn publication_intro(run: &AnalysisRun) -> Option<String> {
         _ => return None,
     };
     let mut text = format!("Published {title} from {source}.");
-    if let Some(scan) = coverage.coverage {
-        if scan.rows_examined != coverage.rows_read || scan.total_rows != coverage.rows_total {
+    if coverage.coverage.is_some_and(|scan| {
+        scan.rows_examined != coverage.rows_read || scan.total_rows != coverage.rows_total
+    }) {
+        return None;
+    }
+    let input = selected
+        .and_then(|finding| finding.coverage)
+        .or(coverage.coverage);
+    if let Some(scan) = input {
+        if scan.rows_examined > coverage.rows_read || scan.total_rows != coverage.rows_total {
             return None;
         }
         let _ = write!(text, " {}.", scan.method.label());
     }
-    let done = coverage.rows_read;
+    let done = input.map_or(coverage.rows_read, |scan| scan.rows_examined);
     match coverage.rows_total {
         Some(total) if total < done => return None,
         Some(total) => {
@@ -169,13 +181,13 @@ pub(super) fn finding_explanation(
     finding_id: &str,
     topic: ProductTopic,
 ) -> Option<String> {
-    let mut text = publication_intro(run)?;
+    let finding = run.finding(finding_id)?;
+    let mut text = scoped_intro(run, Some(finding))?;
     if !run.findings.iter().any(|finding| {
         finding.stage == Stage::Verify && finding.verification == Verification::Verified
     }) {
         return None;
     }
-    let finding = run.finding(finding_id)?;
     if topic == ProductTopic::Coverage {
         if let Some(eligible) = finding.denominator {
             let _ = write!(
@@ -185,6 +197,7 @@ pub(super) fn finding_explanation(
         } else {
             text.push_str(" The selected finding has no eligible count.");
         }
+        add_examples(&mut text, &run.scope.dataset, finding.evidence.iter());
     } else if let Some(detail) = product::select_finding(run, finding) {
         let _ = write!(text, " {}", detail.text);
         add_examples(&mut text, &run.scope.dataset, detail.examples.iter());
@@ -448,6 +461,16 @@ mod tests {
         assert!(explanation.contains("Evidence row IDs include 1, 2."));
         assert!(!explanation.contains("private"));
         assert!(!explanation.contains("IGNORE"));
+        use fleetworks_contracts::analysis::{AnalysisCoverage, CoverageMethod};
+        run.findings[2].id = Some("selected".into());
+        run.findings[2].coverage = Some(AnalysisCoverage::new(CoverageMethod::Window, 4, Some(9)));
+        run.findings[2].evidence = vec!["3".into(), "private".into()];
+        run.receipts[0].rows_read = 9;
+        run.receipts[0].coverage = Some(AnalysisCoverage::new(CoverageMethod::Mixed, 9, Some(9)));
+        let answer = finding_explanation(&run, "selected", ProductTopic::Coverage).unwrap();
+        assert!(answer.contains("Checked 4 of 9 rows."));
+        assert!(answer.contains("Evidence row IDs include 3."));
+        assert!(!answer.contains("private"));
         assert!(explanation.split_whitespace().count() + 5 <= QA_MAX_VISIBLE_WORDS);
     }
 }

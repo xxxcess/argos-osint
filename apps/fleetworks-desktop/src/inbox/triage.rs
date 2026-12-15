@@ -154,7 +154,7 @@ impl State {
 
     fn set_triage_source(&mut self, source: Option<Source>, tx: &mut Tx) {
         let queue = &mut self.inbox.triage;
-        queue.source = source;
+        queue.source = if queue.source == source { None } else { source };
         queue.selected = None;
         queue.hover = None;
         queue.shown = None;
@@ -229,17 +229,17 @@ impl State {
                     })
                 } else if filter == TriageFilter::Attention
                     && self.can_review_inbox_analysis_job(&job.id)
-                    && !self
-                        .studio_reviews()
-                        .any(|review| review.finding.job_id == job.id)
                 {
+                    let title = match self.missing_studio_reviews(&job.id) {
+                        Some(0) => return None,
+                        Some(count) => format!("{} · {count} remaining", job.display_name()),
+                        None => job.display_name(),
+                    };
                     Some(Row {
                         target: Target::Product(job.id.clone()),
                         source: Source::Studio,
-                        title: job.display_name(),
-                        detail:
-                            "Completed analysis. Open the result to review individual findings."
-                                .into(),
+                        title,
+                        detail: "Open the result to review individual findings.".into(),
                         age: None,
                         review: None,
                     })
@@ -394,9 +394,10 @@ impl State {
         match target {
             Target::Watch(id) => self.review_triage_watch(id),
             Target::Finding(finding)
-                if self
-                    .studio_reviews()
-                    .any(|review| review.finding == finding && !review.reviewed) =>
+                if self.permission(Permission::SubmitInteractive)
+                    && self
+                        .studio_reviews()
+                        .any(|review| review.finding == finding && !review.reviewed) =>
             {
                 self.review_studio_finding(finding, true);
                 true
@@ -583,15 +584,12 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
-                .children((compare_sources || queue.source.is_some()).then(|| {
-                    quiet(
-                        queue.source.map_or_else(
-                            || format!("{loaded} loaded"),
-                            |source| format!("{loaded} from {}", source.label()),
-                        ),
-                        kit,
-                    )
-                }))
+                .child(quiet(format!("{total} loaded"), kit))
+                .children(
+                    queue
+                        .source
+                        .map(|source| quiet(format!("{loaded} from {}", source.label()), kit)),
+                )
                 .children(
                     segments
                         .iter()
@@ -732,7 +730,7 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 }),
         );
     let list = list.children(
-        (queue.filter == TriageFilter::Reviewed
+        (queue.filter != TriageFilter::Active
             && queue.source.is_none_or(|source| source == Source::Studio)
             && state.studio_review_queue_has_more())
         .then(|| {
@@ -771,13 +769,15 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
     let preview = state.inbox.triage.hover.as_ref() == Some(&target);
     let select_key = key.clone();
     let open = target.clone();
-    let primary = Button::new(row.primary())
-        .variant(ButtonVariant::Ghost)
-        .on_press_tx(move |state: &mut State, tx| {
-            state.inspect_queue_target(open.clone(), false, tx)
-        })
-        .build(kit)
-        .key(format!("{key}-open"));
+    let primary = Button::new(row.primary()).on_press_tx(move |state: &mut State, tx| {
+        state.inspect_queue_target(open.clone(), false, tx)
+    });
+    let primary = if selected {
+        crate::material::primary_action(primary, kit)
+    } else {
+        primary.variant(ButtonVariant::Ghost).build(kit)
+    }
+    .key(format!("{key}-open"));
     let content = rune::row()
         .w_full()
         .center_y()
@@ -824,22 +824,31 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
     if selected {
         let ask = target.clone();
         let ask_available = match &target {
-            Target::Watch(_) => state.supports_vigil_assistant(),
+            Target::Watch(id) => {
+                state.supports_vigil_assistant()
+                    && state.can_start_inbox_explanation()
+                    && state.vigil_source_ready(*id)
+            }
             Target::Product(id) => state.can_ask_inbox_analysis_job(id),
             _ => false,
         };
         let mark_label = match &target {
             Target::Notice(_) => Some("Mark read"),
             Target::Watch(id) if state.can_review_triage_watch(*id) => Some("Mark reviewed"),
-            Target::Finding(_) if row.review == Some(false) => Some("Mark reviewed"),
+            Target::Finding(_)
+                if row.review == Some(false) && state.permission(Permission::SubmitInteractive) =>
+            {
+                Some("Mark reviewed")
+            }
             _ => None,
         };
         entry = entry
+            .fill(crate::theme::hex(crate::theme::WORK_SURFACE))
             .border_sides(
                 [0.0, 0.0, 0.0, 2.0],
-                crate::theme::hex(visual_primitives::CYAN),
+                crate::theme::hex(crate::theme::NAV_MARK),
             )
-            .child(quiet(row.detail.clone(), kit))
+            .child(quiet(row.detail.clone(), kit).wrap_anywhere())
             .child(
                 rune::row()
                     .gap(6.0)
@@ -941,6 +950,11 @@ mod tests {
         runtime.frame(0.2);
         assert!(runtime.state.inbox.triage.source == Some(Source::Vigil));
         assert!(runtime.find("inbox-source-split").is_some());
+        let (x, y) = runtime.find("inbox-source-label-vigil").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.25);
+        assert!(runtime.state.inbox.triage.source.is_none());
         runtime.update(|state, _| state.inbox.items.clear());
         runtime.frame(0.3);
         assert!(runtime.find("inbox-source-split").is_none());

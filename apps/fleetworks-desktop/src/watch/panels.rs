@@ -264,11 +264,17 @@ impl View<'_> {
     pub(super) fn feed_rows(&self, filters: El, records: &[&Observation]) -> El {
         const PAGE: usize = 6;
         let (toolbar, start) = self.paginate(filters, records.len(), PAGE);
+        let page = &records[start..(start + PAGE).min(records.len())];
+        let pinned = self
+            .state
+            .watch
+            .selected
+            .filter(|id| !page.iter().any(|record| record.id == *id))
+            .and_then(|id| records.iter().find(|record| record.id == id));
         toolbar.children(
-            records
-                .iter()
-                .skip(start)
-                .take(PAGE)
+            pinned
+                .into_iter()
+                .chain(page)
                 .map(|record| self.record_row(record, Screen::Investigation)),
         )
     }
@@ -497,6 +503,15 @@ impl View<'_> {
                     .child(quiet(key, kit))
                     .child(line(value, kit).wrap_anywhere());
             }
+        }
+        if record.host.is_some() || record.ip.is_some() {
+            body = body.child(
+                quiet(
+                    "A new destination alone does not establish malicious activity.",
+                    kit,
+                )
+                .wrap_anywhere(),
+            );
         }
         if let Some(job_id) = request_job_id(record) {
             let id = record.id;
@@ -794,18 +809,20 @@ impl View<'_> {
                         Screen::Studio,
                         Some(record.id),
                     ))
-                    .child(self.command(
-                        "watch-review",
-                        if record.reviewed {
-                            "Reopen warning"
-                        } else {
-                            "Mark reviewed"
-                        },
-                        Command::Review {
-                            id: record.id,
-                            reviewed: !record.reviewed,
-                        },
-                    )),
+                    .children(self.state.watch_can_write().then(|| {
+                        self.command(
+                            "watch-review",
+                            if record.reviewed {
+                                "Reopen warning"
+                            } else {
+                                "Mark reviewed"
+                            },
+                            Command::Review {
+                                id: record.id,
+                                reviewed: !record.reviewed,
+                            },
+                        )
+                    })),
             );
         }
         left = left.children(self.request_history(record));
@@ -849,6 +866,7 @@ impl View<'_> {
             .collect();
         let selected = match self.state.watch.selected {
             Some(id) => self.state.watch.record(id),
+            None if self.state.watch.workspace => None,
             None => records.first().copied(),
         };
         let mut left = stack()
@@ -868,6 +886,14 @@ impl View<'_> {
                 },
                 kit,
             ));
+        if self.state.watch.workspace && !replay {
+            left = left.child(self.link(
+                "watch-settings",
+                "Scope and providers",
+                Screen::Settings,
+                None,
+            ));
+        }
         if let Some(record) = selected {
             left = left.child(self.evidence(record));
             if replay {

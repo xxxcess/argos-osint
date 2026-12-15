@@ -69,8 +69,9 @@ pub(crate) struct GlassRecipe {
 impl GlassSurface {
     fn base(self) -> Color {
         theme::hex(match self {
-            Self::Chrome | Self::Panel => theme::SURFACE,
-            Self::Control | Self::Composer | Self::Overlay => theme::SURFACE_RAISED,
+            Self::Chrome => theme::SURFACE,
+            Self::Panel => theme::WORK_SURFACE,
+            Self::Control | Self::Composer | Self::Overlay => theme::SURFACE_ELEVATED,
         })
     }
 
@@ -143,7 +144,14 @@ pub(crate) fn glass(el: El, surface: GlassSurface, preferences: ViewPreferences)
 
 /// Repeated and nested panels share the glass tint over a backdrop that is already flat or blurred.
 pub(crate) fn glass_panel(el: El, preferences: ViewPreferences) -> El {
-    glass(el, GlassSurface::Panel, preferences).backdrop_blur(0.0)
+    let panel = glass(el, GlassSurface::Panel, preferences)
+        .backdrop_blur(0.0)
+        .radius(10.0);
+    if preferences.matte() {
+        panel.border(1.0, theme::hex(theme::BORDER_CONTROL))
+    } else {
+        panel.border_gradient(1.0, rim_color(0.14), theme::hex(theme::BORDER_SUBTLE))
+    }
 }
 
 /// The Inbox dock shares the window canvas. Floating panes frost the workspace below them.
@@ -174,6 +182,22 @@ pub(crate) fn inbox_surface(el: El, docked: bool, preferences: ViewPreferences) 
 pub(crate) fn toolbar_action(el: El, preferences: ViewPreferences) -> El {
     el.fill(GlassSurface::Control.tint(preferences))
         .hover(GlassSurface::Overlay.tint(preferences))
+}
+
+/// Limit the emerald palette to the primary action. Other contrast controls
+/// (including destructive confirmations) retain their own interaction states.
+pub(crate) fn primary_action(button: rune_kit::Button, kit: &Kit) -> El {
+    let mut primary = kit.clone();
+    primary.c.bg_icon_button_contrast = theme::hex(theme::ACTION);
+    primary.c.submit_hover = theme::hex(theme::ACTION_HOVER);
+    primary.c.contrast_pressed = theme::hex(theme::ACTION_PRESSED);
+    primary.c.submit_fg = theme::hex(theme::ON_ACTION);
+    primary.c.submit_icon = primary.c.submit_fg;
+    button
+        .variant(rune_kit::ButtonVariant::Submit)
+        .build(&primary)
+        .h(44.0)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
 }
 
 /// A routine control keeps a crisp functional outline in both appearances.

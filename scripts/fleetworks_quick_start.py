@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import ctypes
 import fcntl
 import json
 import os
@@ -743,6 +744,23 @@ def ensure_replaceable(output, app, current, target):
     validate_installed_output(output, app, current, target)
 
 
+def exchange_bundles(staged, output):
+    """Swap two complete directory trees without exposing an intermediate state."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    paths = os.fsencode(staged), os.fsencode(output)
+    if sys.platform == "darwin":
+        # Darwin <stdio.h> RENAME_SWAP. Both directories are on the same volume.
+        status = libc.renamex_np(*paths, 0x00000002)
+    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+        # Offline Linux validation uses the equivalent AT_FDCWD / RENAME_EXCHANGE.
+        status = libc.renameat2(-100, paths[0], -100, paths[1], 2)
+    else:
+        raise ValueError("This system cannot atomically exchange Quick Start bundles")
+    if status != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, f"Could not atomically exchange Quick Start bundles: {os.strerror(error)}")
+
+
 def publish_app(staged, output, app, current, target, run, *, profile, revision=None, restart_profile=None):
     prepared, manifest = existing_app(staged)
     require(manifest is not None and manifest.get("profile") == profile
@@ -759,9 +777,14 @@ def publish_app(staged, output, app, current, target, run, *, profile, revision=
         require_no_other_app(app)
         close_app(app, restart_profile)
     require(bundle_pid(app) is None, "Close this app and its Embedded companion before replacing the bundle")
-    output.mkdir(exist_ok=True)
-    native._atomic_install_stage(output, staged, [native.NATIVE_APP, native.NATIVE_MANIFEST],
-                                 native.NATIVE_APP, native.NATIVE_MANIFEST)
+    # Keep the app and receipt together across process termination. The caller's
+    # temporary directory owns the old pair after a successful exchange.
+    if output.exists():
+        staged.chmod(stat.S_IMODE(output.stat().st_mode))
+    if current is None:
+        os.replace(staged, output)
+    else:
+        exchange_bundles(staged, output)
     return app
 
 

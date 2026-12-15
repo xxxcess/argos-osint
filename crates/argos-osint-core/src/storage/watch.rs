@@ -156,12 +156,23 @@ pub async fn append(repo: &Repository, owner: &str, rows: &[Observation]) -> Res
 
 /// Read up to 2,048 recent observations, ordered from oldest to newest.
 pub async fn latest(repo: &Repository, owner: &str, limit: usize) -> Result<Vec<Observation>> {
-    read(repo, owner, limit.min(MAX_READ), false).await
+    read(repo, owner, limit.min(MAX_READ), false, i64::MAX).await
 }
 
 /// Read up to 256 recent warning cases, ordered from oldest to newest.
 pub async fn warnings(repo: &Repository, owner: &str, limit: usize) -> Result<Vec<Observation>> {
-    read(repo, owner, limit.min(WARNINGS as usize), true).await
+    read(repo, owner, limit.min(WARNINGS as usize), true, i64::MAX).await
+}
+
+/// Restore the bounded arrival window before a recheck, excluding later samples.
+pub(crate) async fn predecessors(
+    repo: &Repository,
+    owner: &str,
+    id: u64,
+    limit: usize,
+) -> Result<Vec<Observation>> {
+    let through = i64::try_from(id)? - 1;
+    read(repo, owner, limit.min(MAX_READ), false, through).await
 }
 
 async fn read(
@@ -169,6 +180,7 @@ async fn read(
     owner: &str,
     limit: usize,
     warning_ring: bool,
+    through: i64,
 ) -> Result<Vec<Observation>> {
     validate_owner(owner)?;
     if limit == 0 {
@@ -178,11 +190,12 @@ async fn read(
         .db()
         .query(
             "SELECT observation_id, reviewed, payload FROM watch_entry
-             WHERE owner=$owner AND warning_ring=$warnings
+             WHERE owner=$owner AND warning_ring=$warnings AND observation_id <= $through
              ORDER BY observation_id DESC LIMIT $limit",
         )
         .bind(("owner", owner.to_owned()))
         .bind(("warnings", warning_ring))
+        .bind(("through", through))
         .bind(("limit", i64::try_from(limit)?))
         .await?
         .check()?;

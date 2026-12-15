@@ -318,10 +318,22 @@ def review_base(repository, branch, number, head):
         or (destination.get("repo") or {}).get("full_name") != repository
         or source["sha"] != head
         or f"refs/heads/{source['ref']}" != branch
-        or destination["ref"] not in {"dev", "nightly", "main"}
         or not exact_revision(destination["sha"])
     ):
         raise ValueError("Dispatch the open non-draft same-repository PR branch at its current exact head")
+    if destination["ref"] not in {"dev", "nightly", "main"}:
+        parents = github_json(
+            "--method", "GET", f"repos/{repository}/pulls", "-f", "state=all",
+            "-f", f"head={repository.split('/')[0]}:{destination['ref']}",
+        )
+        if not any(
+            (parent["state"] == "open" or parent.get("merged_at"))
+            and parent["head"]["sha"] == destination["sha"]
+            and parent["head"]["ref"] == destination["ref"]
+            and (parent["head"].get("repo") or {}).get("full_name") == repository
+            for parent in parents
+        ):
+            raise ValueError("Stacked review requires the current head of an open or merged parent PR")
     return destination["sha"], destination["ref"]
 
 
@@ -428,8 +440,8 @@ def macos_verified(jobs, run_id, qa_required):
 
 
 def bound_first_run(repository, branch, number, head, base, run_id):
-    if review_base(repository, branch, number, head) != (base, "nightly"):
-        raise ValueError("The current Nightly PR base differs from the promoted base")
+    if review_base(repository, branch, number, head)[0] != base:
+        raise ValueError("The current PR base differs from the promoted base")
     latest = latest_first_run(repository, number, head, base)
     if latest["id"] != run_id:
         raise ValueError("The promoted first pass is no longer the latest run for this PR, head, and base")
@@ -444,7 +456,7 @@ def reuse_macos(repository, branch, number, head, base, first_run_id, qa_require
         or not exact_revision(base)
         or not re.fullmatch(r"[1-9][0-9]{0,19}", first_run_id)
     ):
-        raise ValueError("Mac reuse requires the exact Nightly PR, head, base, and first-pass run ID")
+        raise ValueError("Mac reuse requires the exact PR, head, base, and first-pass run ID")
     run_id = int(first_run_id)
     run = bound_first_run(repository, branch, number, head, base, run_id)
     deadline = time.monotonic() + MACOS_REUSE_SECONDS

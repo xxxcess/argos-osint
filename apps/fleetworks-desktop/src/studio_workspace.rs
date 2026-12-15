@@ -5,6 +5,7 @@ use fleetworks_contracts::context::{Permission, RegisteredContext};
 use fleetworks_contracts::studio::{
     Availability, Case, CaseChange, CasePage, FindingRef, Review, ReviewPage, ReviewSummary,
     Source, StudioRequest, StudioResponse, CAPABILITY, MAX_PAGE_SIZE, REVIEW_LIST_CAPABILITY,
+    REVIEW_PROGRESS_CAPABILITY,
 };
 use fleetworks_contracts::watch::Observation;
 use fleetworks_contracts::ClientError;
@@ -248,6 +249,7 @@ impl State {
                     studio.draft = None;
                     studio.selected_source = None;
                     studio.selected_case = Some(case.id.clone());
+                    studio.show_archived = case.archived;
                     let mut metadata = case.clone();
                     metadata.members.clear();
                     studio.cases.retain(|known| known.id != case.id);
@@ -282,7 +284,7 @@ impl State {
         };
         if self.studio_workspace.request.is_some()
             || self.studio_workspace.uncertain.is_some()
-            || case.archived
+            || case.archived != matches!(change, CaseChange::Restore)
         {
             return;
         }
@@ -339,6 +341,47 @@ impl State {
         studio.error = None;
         self.list_studio_cases(false);
         tx.focus("analysis-studio-cases", tx.focus_visible());
+    }
+
+    pub(crate) fn can_start_investigation(&self) -> bool {
+        self.studio_cases_supported()
+            && self.permission(Permission::SubmitInteractive)
+            && self.studio_workspace.uncertain.is_none()
+            && self.studio_workspace.draft.is_none()
+    }
+
+    pub(crate) fn start_investigation(&mut self, source: Source, tx: &mut Tx) {
+        let authorized = match &source {
+            Source::Actor { .. } => self.permission(Permission::ReadBackend),
+            Source::Observation { observation_id } => self
+                .studio_observation()
+                .is_some_and(|observation| observation.id == *observation_id),
+            _ => false,
+        };
+        if !authorized || !self.can_start_investigation() {
+            return;
+        }
+        let origin = self.workspace_route();
+        if self.analysis_pinned_product_visible() {
+            self.close_analysis_output();
+        }
+        let studio = &mut self.studio_workspace;
+        studio.case_generation = studio.case_generation.wrapping_add(1);
+        studio.request = None;
+        studio.case = None;
+        studio.selected_case = None;
+        studio.observation = None;
+        studio.show_cases = true;
+        studio.show_archived = false;
+        studio.draft = Some(Draft::Create);
+        studio.title.replace_text("");
+        studio.selected_source = Some(source);
+        if origin != WorkspaceRoute::Studio {
+            self.open_workspace_route(WorkspaceRoute::Studio, tx);
+            self.set_workspace_return(origin, "actor-start-investigation".into());
+        }
+        tx.scroll_to_y("studio-investigations-scroll", 0.0);
+        tx.focus("studio-investigation-title", tx.focus_visible());
     }
 
     pub(crate) fn show_studio_cases(&mut self, tx: &mut Tx) {
@@ -435,9 +478,20 @@ impl State {
         queue.review_queue_generation = queue.review_queue_generation.wrapping_add(1);
         let generation = queue.review_queue_generation;
         self.studio_workspace.review_queue_request = self.studio_request(
-            StudioRequest::ListReviews {
-                after,
-                limit: MAX_PAGE_SIZE,
+            if self.connection.capabilities.as_ref().is_some_and(|caps| {
+                caps.features
+                    .iter()
+                    .any(|feature| feature == REVIEW_PROGRESS_CAPABILITY)
+            }) {
+                StudioRequest::ListReviewProgress {
+                    after,
+                    limit: MAX_PAGE_SIZE,
+                }
+            } else {
+                StudioRequest::ListReviews {
+                    after,
+                    limit: MAX_PAGE_SIZE,
+                }
             },
             move |state, result| {
                 let queue = &mut state.studio_workspace;
@@ -476,6 +530,30 @@ impl State {
                 queue.review_queue_cursor = next_cursor;
             },
         );
+    }
+
+    /// Never infer completion from a single disposition or an older companion.
+    pub(crate) fn missing_studio_reviews(&self, job_id: &str) -> Option<usize> {
+        if !self.studio_review_list_supported() {
+            return None;
+        }
+        let summary = self
+            .studio_workspace
+            .review_queue
+            .iter()
+            .find(|item| item.review.finding.job_id == job_id)?;
+        let key = &summary.review.finding;
+        let known = self
+            .studio_reviews()
+            .filter(|review| {
+                review.finding.job_id == job_id
+                    && review.finding.dataset == key.dataset
+                    && review.finding.revision == key.revision
+            })
+            .count();
+        let missing = summary.reviewable?.checked_sub(known)?;
+        // A later page may already contain some of these dispositions.
+        (missing == 0 || self.studio_workspace.review_queue_cursor.is_none()).then_some(missing)
     }
 
     pub(crate) fn studio_review_title(&self, finding: &FindingRef) -> Option<&str> {
@@ -847,7 +925,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .for_view(state.fixture, cx.is_reduced_motion());
     let studio = &state.studio_workspace;
     if let Some(observation) = state.studio_observation() {
-        return observation_view(observation, preferences, kit);
+        return observation_view(state, observation, preferences, kit);
     }
     let allowed = state.studio_cases_supported();
     let writable = allowed && state.permission(Permission::SubmitInteractive);
@@ -938,7 +1016,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
             )
             .child(case_detail(
                 case,
-                writable && !case.archived && !occupied,
+                writable && !occupied,
                 state,
                 preferences,
                 kit,
@@ -1154,6 +1232,15 @@ fn case_detail(
     kit: &Kit,
 ) -> El {
     let mut body = rune::col().w_full().min_w(0.0).gap(8.0);
+    if writable && case.archived {
+        body = body.child(
+            ActionButton::new("Restore investigation")
+                .key("studio-restore-case")
+                .on_press(|state: &mut State| state.submit_case_change(CaseChange::Restore))
+                .build(kit, preferences, None),
+        );
+    }
+    let writable = writable && !case.archived;
     if writable {
         body = body.child(
             rune::row()
@@ -1517,11 +1604,12 @@ fn case_draft(
                 .placeholder("Investigation title")
                 .width(None)
                 .on_edit(|state: &mut State| &mut state.studio_workspace.title)
-                .build(kit),
+                .build(kit)
+                .key("studio-investigation-title"),
         );
     }
     if need_source {
-        let choices = source_choices(state, matches!(draft, Draft::Add));
+        let choices = source_choices(state);
         form = form.child(views::quiet("Choose a source", kit));
         if choices.is_empty() {
             form = form.child(views::quiet("No authorized sources are loaded.", kit));
@@ -1578,7 +1666,7 @@ fn case_draft(
     form
 }
 
-fn source_choices(state: &State, all_sources: bool) -> Vec<(Source, String)> {
+fn source_choices(state: &State) -> Vec<(Source, String)> {
     let mut choices = Vec::new();
     if let Some((run, finding)) = state.active_studio_finding() {
         if let Some(reference) = finding_reference(run, finding) {
@@ -1620,46 +1708,49 @@ fn source_choices(state: &State, all_sources: bool) -> Vec<(Source, String)> {
             );
         }
     }
-    if all_sources {
-        if let Some(observation) = state.studio_observation() {
-            choices.push((
-                Source::Observation {
-                    observation_id: observation.id,
-                },
-                format!("Vigil observation {}", observation.id),
-            ));
-        }
+    if state.permission(Permission::ReadBackend) {
         if let Load::Ready(actors) = &state.brain.results {
             choices.extend(actors.rows.iter().take(12).map(|actor| {
                 (
                     Source::Actor {
                         actor_id: actor.actor_id.clone(),
                     },
-                    actor.label.clone(),
+                    format!("{} · {}", actor.label, actor.actor_id),
                 )
             }));
         }
-        if let Some(snapshot) = state.watch_snapshot() {
-            choices.extend(
-                snapshot
-                    .observations
-                    .iter()
-                    .rev()
-                    .take(12)
-                    .filter(|observation| {
-                        state
-                            .studio_observation()
-                            .is_none_or(|selected| selected.id != observation.id)
-                    })
-                    .map(|observation| {
-                        (
-                            Source::Observation {
-                                observation_id: observation.id,
-                            },
-                            format!("Vigil observation {}", observation.id),
-                        )
-                    }),
-            );
+    }
+    if let Some(snapshot) = state.watch_snapshot() {
+        choices.extend(
+            snapshot
+                .observations
+                .iter()
+                .rev()
+                .take(12)
+                .map(|observation| {
+                    (
+                        Source::Observation {
+                            observation_id: observation.id,
+                        },
+                        format!("Vigil observation {}", observation.id),
+                    )
+                }),
+        );
+    }
+    // A dossier or a retained observation may be outside the current page.
+    if let Some(source) = &state.studio_workspace.selected_source {
+        let label = match source {
+            Source::Observation { observation_id } if state.watch_supported() => {
+                Some(format!("Vigil observation {observation_id}"))
+            }
+            Source::Actor { actor_id } if state.permission(Permission::ReadBackend) => {
+                Some(format!("Actor · {actor_id}"))
+            }
+            _ => None,
+        };
+        if let Some(label) = label {
+            choices.retain(|(candidate, _)| candidate != source);
+            choices.insert(0, (source.clone(), label));
         }
     }
     choices
@@ -1753,7 +1844,12 @@ impl State {
     }
 }
 
-fn observation_view(observation: &Observation, preferences: ViewPreferences, kit: &Kit) -> El {
+fn observation_view(
+    state: &State,
+    observation: &Observation,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let observed_at =
         observation_timestamp(observation.at_ms).unwrap_or_else(|| "Time unavailable".to_owned());
     let id = observation.id;
@@ -1807,6 +1903,14 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
                 })
                 .build(kit, preferences, None),
         )
+        .children(state.can_start_investigation().then(|| {
+            ActionButton::new("Start investigation")
+                .key("studio-observation-start")
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.start_investigation(Source::Observation { observation_id: id }, tx);
+                })
+                .build(kit, preferences, None)
+        }))
         .child(
             ActionButton::new("Investigations")
                 .key("studio-observation-cases")
@@ -1814,6 +1918,19 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
                 .build(kit, preferences, None),
         );
     views::scroll(body, "studio-investigations-scroll")
+}
+
+#[cfg(test)]
+impl State {
+    pub(crate) fn fixture_review_queue(&mut self, reviews: Vec<ReviewSummary>) {
+        self.connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .features
+            .extend([CAPABILITY.to_owned(), REVIEW_LIST_CAPABILITY.to_owned()]);
+        self.studio_workspace.review_queue = reviews;
+    }
 }
 
 #[cfg(test)]
@@ -1849,6 +1966,25 @@ mod tests {
             assert_eq!(app.state.workspace_route(), route);
         }
         assert!(app.find("studio-source-actors").is_some());
+    }
+
+    #[test]
+    fn actor_investigation_pins_the_dossier_outside_the_search_page() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = crate::app::Page::Brain;
+        state.workspace_destination = Some(WorkspaceRoute::Actors);
+        let capabilities = state.connection.capabilities.as_mut().unwrap();
+        capabilities.features.push(CAPABILITY.into());
+        capabilities.permissions.push(Permission::SubmitInteractive);
+        let source = Source::Actor {
+            actor_id: "actor-42".into(),
+        };
+        state.start_investigation(source.clone(), &mut Tx::default());
+        assert_eq!(state.workspace_route(), WorkspaceRoute::Studio);
+        assert!(matches!(state.studio_workspace.draft, Some(Draft::Create)));
+        assert_eq!(source_choices(&state)[0].0, source);
+        assert_eq!(state.studio_workspace.selected_source, Some(source));
+        assert!(!state.can_start_investigation());
     }
 
     #[test]

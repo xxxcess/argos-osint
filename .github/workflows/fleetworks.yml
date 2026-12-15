@@ -6,15 +6,14 @@ run-name: >-
     format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
     github.event.head_commit.message || 'Fleetworks' }}
 
-# Nightly PRs start selected Mac packages alongside the Linux first pass.
+# Same-repository PRs start selected Mac packages alongside the Linux first pass.
 # Linux gates the first pass. The second pass verifies or reuses the Mac packages.
 # Branch publication keeps the complete release gates.
 on:
   push:
     branches: [dev, nightly, main]
   pull_request:
-    branches: [dev, nightly, main]
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       stage:
@@ -192,9 +191,42 @@ jobs:
       inbox-qa: true
       review-pr: ${{ needs.macos_preview_scope.outputs.review_pr }}
 
+  # Keep this ancestor successful on dispatch and push. A skipped job also
+  # skips descendants with implicit success(), including Core and Mac reuse.
+  stack:
+    name: Identify review target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      target: ${{ steps.parent.outputs.target }}
+    steps:
+      - name: Classify review target
+        id: parent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
+            echo 'target=standard' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$SAME_REPO" != true ]]; then
+            exit 0
+          fi
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
+            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
+          if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
+            echo 'target=stacked' >> "$GITHUB_OUTPUT"
+          fi
+
   scope:
     name: Select verification scopes
-    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    needs: stack
+    if: ${{ needs.stack.outputs.target != '' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -210,7 +242,6 @@ jobs:
           github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
           steps.promotion.outputs.base_ref == 'nightly' && inputs.pr || '' }}
       promotion_base: ${{ steps.promotion.outputs.base }}
-      promotion_base_ref: ${{ steps.promotion.outputs.base_ref }}
       first_run_id: ${{ steps.promotion.outputs.first_run_id }}
       desktop_linux: ${{ steps.verification.outputs.desktop_linux }}
       core_native_linux: ${{ steps.verification.outputs.core_native_linux }}
@@ -530,10 +561,11 @@ jobs:
         env:
           EARLY_MACOS: >-
             ${{ github.event_name == 'pull_request' &&
-                github.event.pull_request.base.ref == 'nightly' &&
                 github.event.pull_request.head.repo.full_name == github.repository }}
           INBOX_QA_ELIGIBLE: >-
-            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
+            ${{ (github.event_name == 'pull_request' &&
+                 (github.event.pull_request.base.ref == 'nightly' ||
+                  github.event.pull_request.head.repo.full_name == github.repository)) ||
                 (github.event_name == 'workflow_dispatch' && inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') ||
                 github.ref == 'refs/heads/nightly' ||
                 (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.head == github.sha) }}
@@ -594,7 +626,7 @@ jobs:
     needs: scope
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
-      needs.scope.outputs.desktop_macos == 'true' && needs.scope.outputs.promotion_base_ref == 'nightly'
+      needs.scope.outputs.desktop_macos == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 230
     permissions:
@@ -687,8 +719,7 @@ jobs:
       ${{ !cancelled() && needs.scope.result == 'success' &&
         needs.scope.outputs.desktop_macos == 'true' &&
         ((needs.reuse_macos.result == 'success' && needs.reuse_macos.outputs.reused == 'false') ||
-         (needs.reuse_macos.result == 'skipped' &&
-          (inputs.stage != 'second' || contains(fromJSON('["dev","main"]'), needs.scope.outputs.promotion_base_ref)))) }}
+         (needs.reuse_macos.result == 'skipped' && inputs.stage != 'second')) }}
     strategy:
       fail-fast: false
       matrix: *macos_matrix
@@ -927,7 +958,7 @@ jobs:
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && needs.scope.result != 'skipped' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1019,7 +1050,7 @@ jobs:
   required:
     name: ${{ github.event_name == 'pull_request' && 'Fleetworks required' || 'Fleetworks first pass' }}
     needs: source_checks
-    if: always() && github.event_name == 'pull_request'
+    if: always() && github.event_name == 'pull_request' && needs.source_checks.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -1029,6 +1060,36 @@ jobs:
         env:
           SOURCE_RESULT: ${{ needs.source_checks.result }}
         run: test "$SOURCE_RESULT" = success
+
+  dispatch_stacked:
+    name: Start stacked second pass
+    needs: [stack, required]
+    if: >-
+      !cancelled() && needs.required.result == 'success' && needs.stack.outputs.target == 'stacked' &&
+      github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      # Never check out or execute PR code with this job's dispatch token.
+      - name: Dispatch only the unchanged open stack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e '
+            .state == "open" and .draft == false and
+            .head.repo.full_name == env.GITHUB_REPOSITORY and
+            .head.ref == env.GITHUB_HEAD_REF and .head.sha == env.HEAD_SHA and
+            .base.ref == env.GITHUB_BASE_REF and .base.sha == env.BASE_SHA'
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/fleetworks.yml/dispatches" \
+            -f ref="$GITHUB_HEAD_REF" -f 'inputs[stage]=second' -f "inputs[pr]=$PR" -f "inputs[head]=$HEAD_SHA"
 
   macos_checks:
     name: Fleetworks Mac checks
@@ -1046,7 +1107,7 @@ jobs:
           MAC_RESULT: ${{ needs.gsd_ui_macos.result }}
           QA_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_macos == 'true' }}
           QA_RESULT: ${{ needs.inbox_qa_embedded_macos.result }}
-          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.promotion_base_ref == 'nightly' && needs.scope.outputs.desktop_macos == 'true' }}
+          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.desktop_macos == 'true' }}
           REUSE_RESULT: ${{ needs.reuse_macos.result }}
           REUSED: ${{ needs.reuse_macos.outputs.reused }}
           FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}

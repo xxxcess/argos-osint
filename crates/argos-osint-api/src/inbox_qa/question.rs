@@ -143,6 +143,9 @@ pub(super) fn product_topic(question: &str) -> Option<ProductTopic> {
         | "explain this product"
         | "what evidence supports this product" => Some(ProductTopic::Summary),
         "how many rows were checked"
+        | "which rows were checked"
+        | "which rows were checked for this finding"
+        | "what rows were examined"
         | "how much of the dataset was analyzed"
         | "what was the coverage" => Some(ProductTopic::Coverage),
         "what changed overall"
@@ -152,6 +155,8 @@ pub(super) fn product_topic(question: &str) -> Option<ProductTopic> {
         | "what is the subgroup breakdown"
         | "which subgroup contributed most" => Some(ProductTopic::Breakdown),
         "are these links confirmed"
+        | "are these the same person"
+        | "do these records identify the same person"
         | "why were these records linked"
         | "what evidence supports this match" => Some(ProductTopic::Links),
         "is there target leakage"

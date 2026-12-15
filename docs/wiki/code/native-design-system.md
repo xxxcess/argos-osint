@@ -165,3 +165,11 @@ One inspector presents the exact admitted source and supported actions. Preserve
 ### Component catalog (fixtures)
 
 Scenes `catalog` and `catalog-opaque` draw production components together: the seven control finishes (`gold`, `gunmetal`, `danger`, `pill`, `fractured`, `fractured-confirm`, `fractured-danger`) in default, busy, disabled and with-status states, every status tone, selected and unselected tiles, an opaque reading panel and a section header. The catalog has no route and no menu entry; only a fixture scene turns it on (`State::fixture_show_catalog`). Hover, focus and pressed need input and are covered by scripted scenes. The web side has a state matrix over the production Button in `packages/ui/__tests__/component-catalog.test.tsx`.
+
+## Work navigation and Today
+
+Use the Inbox tray and Studio chart for these destinations. Selection uses a
+leading mark as well as color. Today uses the [native Work palette](../../design/matte-canvas/theme.md#native-work-destinations)
+through `material::primary_action` for the next available task. The static
+horizon is decorative and drops out before compact layout. Keep the next
+action and health controls reachable without the artwork.

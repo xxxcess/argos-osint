@@ -184,6 +184,13 @@ pub static PLUS: Icon = Icon {
     body: r#"<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
+/// Studio results.
+pub static STUDIO: Icon = Icon {
+    name: "fw-studio",
+    view: 16.0,
+    body: r#"<path d="M2 2v12h12M5 11V8m4 3V4m4 7V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
+};
+
 /// Inbox tray.
 pub static INBOX: Icon = Icon {
     name: "fw-inbox",

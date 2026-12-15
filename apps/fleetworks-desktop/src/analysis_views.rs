@@ -1078,7 +1078,7 @@ fn product_layout(
             } else {
                 content = content.child(run_status(run.status, kit));
             }
-            let revision = format!("Revision {}", run.scope.revision);
+            let revision = format!("Revision {} · Run {}", run.scope.revision, run.job_id);
             content = content.child(
                 quiet(
                     state
@@ -1488,7 +1488,15 @@ fn product_overview(
                 .build(kit, preferences, None),
         );
     }
-    if !finding.evidence.is_empty() {
+    if !finding.evidence.is_empty() && state.current_analysis_revision(run).is_some() {
+        actions = actions.child(
+            quiet(
+                "The dataset changed. Open Evidence for the saved references.",
+                kit,
+            )
+            .wrap(),
+        );
+    } else if !finding.evidence.is_empty() {
         actions = actions.child(
             ActionButton::new("Review source rows")
                 .key("analysis-product-citations")
@@ -1588,8 +1596,8 @@ fn spectrum_projection(lens: Lens, finding: &Finding) -> bool {
 }
 
 fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
-    finding.denominator.map(|rows| {
-        if spectrum_projection(lens, finding) {
+    let contribution = finding.denominator.map(|rows| {
+        if spectrum_projection(finding.lens.unwrap_or(lens), finding) {
             format!("{} in the projection", count_label(rows, "complete row"))
         } else {
             format!(
@@ -1597,7 +1605,23 @@ fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
                 count_label(rows, "observation")
             )
         }
-    })
+    });
+    let Some(input) = finding.coverage else {
+        return contribution;
+    };
+    let total = input
+        .total_rows
+        .map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    let mut detail = format!(
+        "{} · {} rows examined · {total} total",
+        input.method.label(),
+        input.rows_examined,
+    );
+    if let Some(count) = contribution {
+        detail.push_str(" · ");
+        detail.push_str(&count);
+    }
+    Some(detail)
 }
 
 fn comparison_totals(
@@ -2087,7 +2111,10 @@ fn run_commands(
             detail = detail.child(choices);
         }
         detail = detail.child(glyph_label(&icons::DATA, quiet(source, kit).wrap(), kit));
-        detail = detail.child(quiet("Skipped stages include a reason.", kit).wrap());
+        detail = detail.child(quiet(
+            "Spectrum, Sentinel, Ensemble and Pulse scan all records. Resolve, Nexus and Oracle stop at 4,096 rows or 16 MiB, whichever comes first. Skipped stages include a reason.",
+            kit,
+        ).wrap());
         return panel.child(
             detail.child(
                 rune::row()

@@ -434,7 +434,7 @@ impl FullSource {
             self.rows,
             receipt.rows_total,
         ));
-        let findings = match stage {
+        let mut findings = match stage {
             Stage::Verify => match self.verify(lens, upstream) {
                 Ok(finding) => {
                     receipt.verification = Some(VerificationReceipt::Passed {
@@ -497,6 +497,9 @@ impl FullSource {
         };
         if receipt.status == StageStatus::Complete {
             receipt.detail = Some(FULL_SOURCE_RECEIPT.to_owned());
+        }
+        for finding in &mut findings {
+            finding.coverage = receipt.coverage;
         }
         StageOutput { receipt, findings }
     }
@@ -751,6 +754,7 @@ impl FullSource {
             format!("{} has {labels} groups with {members} labeled records. {} records lack a group label.", preview(&self.dataset.fields[field]), self.rows - members),
             "Full-source trimmed group reductions v1",
         );
+        finding.denominator = Some(members);
         let measure = (stage == Stage::Analyze).then_some(self.measure).flatten();
         let rows = groups
             .iter()
@@ -854,6 +858,7 @@ impl FullSource {
             ),
             "Full-source chronological or integer bounds v1",
         );
+        finding.denominator = Some(ordered);
         let rows = self
             .groups
             .iter()
@@ -920,6 +925,7 @@ impl FullSource {
             },
             "Full-source UTC weekly reductions v1",
         );
+        finding.denominator = Some(ordered);
         let rows = weeks
             .iter()
             .map(|(week, label, summary)| {
@@ -1115,6 +1121,13 @@ impl FullSource {
             let mut legacy = self.numeric_summary();
             legacy.limitations = vec![LEGACY_NUMERIC_LIMIT.to_owned()];
             expected.push(legacy);
+        }
+        for finding in &mut expected {
+            finding.coverage = Some(AnalysisCoverage::new(
+                CoverageMethod::FullScan,
+                self.rows,
+                Some(self.rows),
+            ));
         }
         let candidates: Vec<_> = upstream
             .iter()

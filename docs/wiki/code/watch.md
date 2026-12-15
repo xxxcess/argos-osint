@@ -12,10 +12,12 @@ Start the Embedded companion and register the workstation. Open **Vigil** from t
 
 ## Investigating a warning
 
-1. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
+1. In **Current**, select a timeline mark or inspect an observation. The highlighted mark, selected row and Evidence share the same observation ID and UTC time. **Files**, **Network** and **History** narrow the view. **Tools** includes scope and provider settings. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
 2. Select **Investigate** to inspect the warning rule and the policy-selected local check. Registered sends show the retained attempts, timestamps and available job reference. The job link resolves through the current authorized job view. The records establish attempts and leave their outcomes unknown. The graph shows recorded associations and candidate connections.
 3. Select **Open in Vigil Studio** for the selected warning’s retained observations and decision replay. **Back to finding** restores the warning and the invoking control. Earlier linked records can fall outside the retained snapshot. **Mark reviewed** changes the review status while preserving the original observation and decision.
 4. Open the **Vigil** collection under **Data** to browse history, hourly interface activity and decisions independently. The app shows observation and warning timestamps separately. A warning from before the current sampler started remains in earlier-session history. A stale snapshot shows retained observations and their timestamps.
+
+Where permitted, **Ask Assistant** attaches the inspected observation. A stale snapshot pauses submission. Changing the selection or losing access to the observation closes that attachment. If the record leaves the visible snapshot, Vigil requests its exact retained ID. An unavailable record stays unavailable until it can be read again. A previously unseen destination alone does not establish malicious activity.
 
 ## Scope and gaps
 

@@ -1834,11 +1834,7 @@ impl State {
                     == Some(source)
                 && self.inbox_qa.source.as_ref().is_some_and(|selected| {
                     selected.reference == *source
-                        && (!self.owns_vigil_assistant()
-                            || source
-                                .id
-                                .parse()
-                                .is_ok_and(|id| self.vigil_assistant_matches(id)))
+                        && (!self.owns_vigil_assistant() || self.vigil_inspector_assistant_active())
                 }))
     }
 

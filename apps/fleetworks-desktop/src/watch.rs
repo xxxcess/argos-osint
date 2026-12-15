@@ -232,7 +232,12 @@ impl WatchState {
 
     fn receive(&mut self, response: Result<Snapshot, String>, now: f64) {
         self.request = None;
-        let write = self.writing();
+        let write = match self.pending.as_ref() {
+            Some(Command::Run { id, .. } | Command::Lookup { id, .. }) => {
+                self.selected == Some(*id)
+            }
+            _ => self.writing(),
+        };
         self.pending = None;
         match response {
             Ok(mut snapshot) => {

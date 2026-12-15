@@ -1808,3 +1808,66 @@ fn tail_page_shared_row_is_found_updated_and_yielded_across_head_and_tail() {
         Some("failed"),
     );
 }
+
+#[test]
+fn inbox_keeps_unopened_siblings_after_restart_and_handles_reopened_findings() {
+    use crate::workspace_navigation::WorkspaceRoute;
+    use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::studio::{FindingRef, Review, ReviewSummary};
+
+    let product = "inbox-triage-product-analysis-fixture-job";
+    let finding = "inbox-triage-finding-analysis-fixture-job:A";
+    for (a_reviewed, include_b) in [(true, false), (true, true), (false, true)] {
+        // Reconstruct the registered client from a fresh Jobs page and durable reviews.
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_analysis_fixture("jobs-running"));
+        let Load::Ready(detail) = &state.backend.detail else {
+            panic!("expected analysis job")
+        };
+        let mut job = detail.job.clone();
+        job.state = "completed".into();
+        state.open_workspace_route(WorkspaceRoute::Inbox, &mut rune::Tx::default());
+        state.sync_jobs_binding();
+        state.request_jobs(JobsEvent::Apply);
+        let read = state.scoped_jobs.active_ticket().unwrap().clone();
+        let mut jobs = page(&read.binding, 1, None);
+        jobs.rows = vec![job.clone()];
+        state.complete_scoped_jobs(read, Ok(jobs));
+        assert!(state.can_review_inbox_analysis_job(&job.id));
+        let summary = |id: &str, reviewed| {
+            let mut review = Review::new(FindingRef::new(
+                DatasetKey::Actors,
+                "revision".into(),
+                job.id.clone(),
+                id.into(),
+            ));
+            review.reviewed = reviewed;
+            review.revision = if reviewed { 1 } else { 2 };
+            let mut entry = ReviewSummary::new(review, id.into());
+            entry.reviewable = Some(2);
+            entry
+        };
+        let mut reviews = vec![summary("A", a_reviewed)];
+        if include_b {
+            reviews.push(summary("B", true));
+        }
+        state.fixture_review_queue(reviews);
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (1280.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        assert_eq!(runtime.find(product).is_some(), !include_b);
+        assert_eq!(runtime.find(finding).is_some(), !a_reviewed);
+        if !include_b {
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("1 remaining"));
+        }
+    }
+}

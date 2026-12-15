@@ -10,6 +10,8 @@ use crate::analysis::DatasetKey;
 pub const CAPABILITY: &str = "studio.cases.v1";
 /// Negotiated support for paging currently authorized reviewed findings.
 pub const REVIEW_LIST_CAPABILITY: &str = "studio.reviews.v1";
+/// Adds reopened dispositions and the number of reviewable findings per run.
+pub const REVIEW_PROGRESS_CAPABILITY: &str = "studio.reviews.v2";
 /// Typed Studio endpoint in the HTTP and IPC transports.
 pub const STUDIO_PATH: &str = "/api/v1/workstation/studio";
 /// Current investigation record schema.
@@ -93,6 +95,7 @@ impl Source {
 pub enum CaseChange {
     Rename { title: String },
     Archive,
+    Restore,
     Add { source: Source },
     Remove { member_id: String },
     Move { member_id: String, position: u16 },
@@ -124,6 +127,10 @@ pub enum StudioRequest {
     GetReview {
         finding: FindingRef,
     },
+    ListReviewProgress {
+        after: Option<String>,
+        limit: u16,
+    },
     ListReviews {
         after: Option<String>,
         limit: u16,
@@ -150,7 +157,9 @@ impl StudioRequest {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         match self {
-            Self::List { after, limit } | Self::ListReviews { after, limit } => {
+            Self::List { after, limit }
+            | Self::ListReviews { after, limit }
+            | Self::ListReviewProgress { after, limit } => {
                 (1..=MAX_PAGE_SIZE).contains(limit) && after.as_deref().is_none_or(valid_id)
             }
             Self::Get { case_id } => valid_id(case_id),
@@ -158,15 +167,7 @@ impl StudioRequest {
                 request_id,
                 title,
                 source,
-            } => {
-                valid_id(request_id)
-                    && valid_text(title, 160)
-                    && matches!(
-                        source,
-                        Source::Dataset { .. } | Source::Run { .. } | Source::Finding(_)
-                    )
-                    && source.valid()
-            }
+            } => valid_id(request_id) && valid_text(title, 160) && source.valid(),
             Self::Update {
                 request_id,
                 case_id,
@@ -178,7 +179,7 @@ impl StudioRequest {
                     && *expected_revision > 0
                     && match change {
                         CaseChange::Rename { title } => valid_text(title, 160),
-                        CaseChange::Archive => true,
+                        CaseChange::Archive | CaseChange::Restore => true,
                         CaseChange::Add { source } => source.valid(),
                         CaseChange::Remove { member_id } => valid_id(member_id),
                         CaseChange::Move {
@@ -353,6 +354,9 @@ impl Review {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ReviewSummary {
+    /// Available only on v2 pages, after resolving the exact run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewable: Option<usize>,
     pub review: Review,
     pub title: String,
 }
@@ -361,11 +365,15 @@ impl ReviewSummary {
     /// Pair the durable disposition with a title resolved through current source access.
     #[must_use]
     pub fn new(review: Review, title: String) -> Self {
-        Self { review, title }
+        Self {
+            review,
+            title,
+            reviewable: None,
+        }
     }
 }
 
-/// A bounded page of reviewed findings. Expired or denied sources can shorten a page.
+/// A bounded page of recorded dispositions. Expired or denied sources can shorten a page.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -434,10 +442,32 @@ mod tests {
         .is_valid());
         assert!(!StudioRequest::Create {
             request_id: "bad-observation".into(),
-            title: "Must link to a dataset or result".into(),
-            source: Source::Observation { observation_id: 3 },
+            title: "Invalid observation".into(),
+            source: Source::Observation { observation_id: 0 },
         }
         .is_valid());
+    }
+
+    #[test]
+    fn investigations_can_start_from_exact_actor_and_observation_ids() {
+        for source in [
+            Source::Observation { observation_id: 3 },
+            Source::Actor {
+                actor_id: "actor-7".into(),
+            },
+        ] {
+            let request = StudioRequest::Create {
+                request_id: "create-case".into(),
+                title: "Evidence review".into(),
+                source,
+            };
+            assert!(request.is_valid());
+            let encoded = serde_json::to_vec(&request).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<StudioRequest>(&encoded).unwrap(),
+                request
+            );
+        }
     }
 
     #[test]

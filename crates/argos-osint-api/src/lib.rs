@@ -742,6 +742,7 @@ async fn capabilities(
         {
             features.push(fleetworks_contracts::studio::CAPABILITY.into());
             features.push(fleetworks_contracts::studio::REVIEW_LIST_CAPABILITY.into());
+            features.push(fleetworks_contracts::studio::REVIEW_PROGRESS_CAPABILITY.into());
         }
         let response = base_capabilities(
             &state.instance_id,

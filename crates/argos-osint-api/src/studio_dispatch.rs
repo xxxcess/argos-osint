@@ -111,15 +111,36 @@ pub(crate) async fn dispatch(
                     .map_err(storage_error)?,
             )
         }
-        StudioRequest::ListReviews { after, limit } => {
-            let page = studio::list_reviews(repo, &owner, after.as_deref(), *limit)
+        StudioRequest::ListReviews { after, limit }
+        | StudioRequest::ListReviewProgress { after, limit } => {
+            let progress = matches!(&request, StudioRequest::ListReviewProgress { .. });
+            let page = studio::list_dispositions(repo, &owner, after.as_deref(), *limit, progress)
                 .await
                 .map_err(storage_error)?;
             let mut reviews = Vec::with_capacity(page.reviews.len());
             for review in page.reviews {
-                if let Some(metadata) = resolver.finding_metadata(&review.finding).await? {
-                    reviews.push(ReviewSummary::new(review, metadata.label));
+                let key = &review.finding;
+                let Some(resolved) = resolver
+                    .run(&key.dataset, &key.revision, &key.job_id)
+                    .await?
+                else {
+                    continue;
+                };
+                let run = resolved.run;
+                let Some(finding) = run.finding(&key.finding_id) else {
+                    continue;
+                };
+                let mut summary = ReviewSummary::new(review, finding.title.clone());
+                if progress {
+                    summary.reviewable = Some(
+                        run.findings
+                            .iter()
+                            .filter_map(|item| item.id.as_deref())
+                            .filter(|id| run.finding(id).is_some())
+                            .count(),
+                    );
                 }
+                reviews.push(summary);
             }
             StudioResponse::Reviews(ReviewPage::new(reviews, page.next_cursor))
         }

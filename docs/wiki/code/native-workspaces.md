@@ -42,3 +42,9 @@ Existing default/named child folders, markers, pending operation journals and un
 ## Verification
 
 Manager fixtures cover settings-only initialization, installation identity, injected Keychain access/promotion/recovery, credential-origin/file binding and retained catalogs. Registry/API tests cover forward migration, IP-independent identity, session invalidation and historical request recovery. Actual Rune fixtures exercise the same production views/handlers. See the [acceptance tracker](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) for executed results; unit fixtures do not establish installed-app or both-architecture approval.
+
+## Saved investigations
+
+Choose **Start investigation** on an authorized actor dossier or on a Fleetworks Vigil observation opened in Studio. Enter a title and select **Create investigation**. Studio saves the exact actor or observation ID and checks access again when you reopen the case. If a record expires or becomes unavailable, its placeholder remains in the ordered source list.
+
+**Archive** makes a case read-only. From **Saved investigations**, choose **Show archived**, open the case, then select **Restore investigation** to resume editing. Restoring preserves member order and does not recover expired source data.

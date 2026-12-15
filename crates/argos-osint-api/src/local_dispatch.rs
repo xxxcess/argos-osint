@@ -330,6 +330,8 @@ impl LocalGateway {
             extra_features.push(fleetworks_contracts::studio::CAPABILITY.to_owned());
             extra_features.push(fleetworks_contracts::studio::REVIEW_LIST_CAPABILITY.to_owned());
             extra_features
+                .push(fleetworks_contracts::studio::REVIEW_PROGRESS_CAPABILITY.to_owned());
+            extra_features
                 .push(fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE.to_owned());
             extra_features
                 .push(fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned());

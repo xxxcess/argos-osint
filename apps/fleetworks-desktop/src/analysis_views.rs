@@ -99,7 +99,7 @@ fn avatar(icon: &'static Icon, kit: &Kit) -> El {
         .size(40.0, 40.0)
         .center()
         .radius(20.0)
-        .fill(kit.c.layer_01)
+        .fill(kit.c.surface_base)
         .border(1.0, StatusTone::Accent.border())
         .child(
             rune::icon(icon, 18.0)
@@ -2588,7 +2588,7 @@ fn finding_row(
         .gap(4.0)
         .padding(6.0)
         .radius(7.0)
-        .fill(kit.c.layer_01)
+        .fill(kit.c.surface_base)
         .child(
             rune::row()
                 .gap(6.0)

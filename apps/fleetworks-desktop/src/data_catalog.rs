@@ -461,7 +461,7 @@ fn csv_row(id: &str, dataset: &DatasetRef, state: &State, kit: &Kit) -> El {
         .padding(12.0)
         .gap(12.0)
         .radius(8.0)
-        .fill(kit.c.layer_01)
+        .fill(kit.c.surface_base)
         .hover(kit.c.layer_02)
         .child(
             rune::icon(&icons::PAPERCLIP, 16.0)
@@ -538,7 +538,7 @@ pub(crate) fn avatar(
                 .size(46.0, 46.0)
                 .radius(23.0)
                 .center()
-                .fill(kit.c.layer_01)
+                .fill(kit.c.surface_base)
                 .border(1.0, StatusTone::Accent.border())
                 .child(
                     rune::icon(icon, 20.0)

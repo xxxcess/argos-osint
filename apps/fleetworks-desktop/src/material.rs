@@ -90,17 +90,17 @@ pub(crate) fn glass_recipe(
     }
     Some(match surface {
         GlassSurface::Chrome => GlassRecipe {
-            alpha: 0.82,
+            alpha: 0.64,
             blur: 10.0,
-            rim_alpha: 0.12,
+            rim_alpha: 0.10,
         },
         GlassSurface::Panel => GlassRecipe {
-            alpha: 0.80,
+            alpha: 0.54,
             blur: 12.0,
-            rim_alpha: 0.16,
+            rim_alpha: 0.10,
         },
         GlassSurface::Control => GlassRecipe {
-            alpha: 0.82,
+            alpha: 0.78,
             blur: 0.0,
             rim_alpha: 0.14,
         },
@@ -127,6 +127,11 @@ pub(crate) fn glass(el: El, surface: GlassSurface, preferences: ViewPreferences)
                 rim_color(recipe.rim_alpha),
                 theme::hex(theme::BORDER_SUBTLE),
             )
+            .backdrop_blur(recipe.blur),
+        // Keep structural edges quiet where adjacent panels share the moving canvas.
+        Some(recipe) if matches!(surface, GlassSurface::Chrome | GlassSurface::Panel) => el
+            .border(1.0, theme::hex(theme::BORDER_SUBTLE).alpha(0.58))
+            .box_shadow(top_rim(recipe.rim_alpha))
             .backdrop_blur(recipe.blur),
         Some(recipe) => el
             .border(1.0, theme::hex(theme::BORDER_SUBTLE))
@@ -601,8 +606,8 @@ mod glass_tests {
     #[test]
     fn recipes_stay_inside_the_spec_ranges() {
         for (surface, alpha, blur, rim) in [
-            (GlassSurface::Chrome, 0.78..=0.86, 8.0..=12.0, 0.10..=0.18),
-            (GlassSurface::Panel, 0.74..=0.84, 10.0..=14.0, 0.10..=0.18),
+            (GlassSurface::Chrome, 0.62..=0.66, 8.0..=12.0, 0.10..=0.18),
+            (GlassSurface::Panel, 0.52..=0.56, 10.0..=14.0, 0.10..=0.18),
             (GlassSurface::Control, 0.76..=0.86, 0.0..=0.0, 0.10..=0.18),
             (GlassSurface::Composer, 0.80..=0.88, 8.0..=12.0, 0.10..=0.18),
             (GlassSurface::Overlay, 0.80..=0.88, 14.0..=18.0, 0.16..=0.24),

@@ -196,7 +196,7 @@ fn unit_token(unit: &UnitView, view: &SessionView, size: f32, kit: &Kit) -> El {
             .h(13.0)
             .center()
             .radius(6.0)
-            .fill(kit.c.layer_01)
+            .fill(kit.c.surface_base)
             .child(
                 rune::text(field.ghosts.len().to_string())
                     .font(kit.ty.small_medium)
@@ -211,7 +211,7 @@ fn unit_token(unit: &UnitView, view: &SessionView, size: f32, kit: &Kit) -> El {
                 .size(10.0, 10.0)
                 .radius(5.0)
                 .center()
-                .fill(kit.c.layer_01)
+                .fill(kit.c.surface_base)
                 .child(rune::icon(icon, 8.0).color(color)),
         );
     }
@@ -431,7 +431,7 @@ pub(crate) fn board(
                         .key(format!("{key}-structure-{x}-{y}"))
                         .size(size * 0.55, size * 0.40)
                         .radius(2.0)
-                        .fill(kit.c.layer_01)
+                        .fill(kit.c.surface_base)
                         .border(
                             1.0,
                             kit.c.text_muted.alpha(if in_sight { 0.8 } else { 0.54 }),
@@ -577,7 +577,7 @@ fn app_avatar(kit: &Kit) -> El {
         .size(46.0, 46.0)
         .radius(23.0)
         .center()
-        .fill(kit.c.layer_01)
+        .fill(kit.c.surface_base)
         .border(1.0, StatusTone::Accent.border())
         .child(
             rune::icon(&icons::BBK, 20.0)

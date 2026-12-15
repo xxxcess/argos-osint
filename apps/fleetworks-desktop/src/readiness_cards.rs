@@ -232,7 +232,7 @@ pub(crate) fn workstation_section(
         .gap(6.0)
         .child(
             disclosure_trigger("trigger", format!("Health · {health}"), open, kit)
-                .fill(kit.c.layer_01)
+                .fill(kit.c.surface_base)
                 .child(
                     rune::icon(&icons::SHIELD_CHECK, 16.0)
                         .key("workstation-health-icon")

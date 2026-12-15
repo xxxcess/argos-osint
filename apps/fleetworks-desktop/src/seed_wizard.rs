@@ -107,6 +107,7 @@ pub(crate) fn view(
         }));
     let panel = rune::col()
         .key("actor-seed-wizard-dialog")
+        .instant_changes()
         .role("dialog")
         .label("Seed actors")
         .w_full()

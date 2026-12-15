@@ -14,13 +14,13 @@ Use **Add folder** to pick a directory or enter its full path. Use a private dir
 
 Select a folder to start the companion and open setup immediately. Live connection, registration, and health checklists appear beneath the static logo. Dots mark the current stage. A completed connection or registration slide advances after at most one second. A connection or registration failure exposes its available recovery action immediately. **Back** returns focus to the selected folder tile. Reduced Motion swaps the checklists directly.
 
-The final checklist offers **Enter Workstation** immediately while observations continue. Use **Today** for a scoped readiness summary and **Host Pulse** for detailed health and telemetry. Select authorized actor seeding or index actions from the affected result. **Settings → Workstation** owns Embedded Assistant and resource settings.
+The final checklist offers **Enter Workstation** immediately while observations continue. Use **Today** for a scoped readiness summary and **Host Pulse** for detailed health and telemetry. Open **Library → Actors** to seed an empty catalog. **Settings → Workstation** owns Embedded Assistant and resource settings.
 
 The labeled **Workstation** switcher shows the active folder or backend and connection state. Choose a folder, explicitly start Embedded or confirm **Stop Embedded**. Closing the chooser or cancelling the stop keeps the active session. **Connect to Distributed** leads to **Settings → Workstation → Pair Distributed…**. Opening, editing or cancelling the draft keeps the active connection. A confirmed switch away from a running companion uses the existing shutdown handoff.
 
 A launch with `--api-origin` or `--api-token-file` bypasses the chooser. The `backend-choice` fixture renders the same grid with synthetic data.
 
-The **Actor catalog** action opens Actor maintenance for a registered workstation with maintenance permission. Use the bundled catalog or select a local CSV using a path on Linux or the native picker where available. Validation shows the row count before you confirm **Seed actors**. The **Actor search** row can start an index build once the catalog is ready. Open active work from its check or from **Jobs**.
+The **Actor catalog** action opens **Actors**. For an empty catalog, choose **Seed actors** in the application header on a registered workstation with maintenance permission. Use the bundled catalog or select a local CSV using a path on Linux or the native picker where available. Validation shows the row count before you confirm **Seed actors**. The **Actor search** row can start an index build once the catalog is ready. Open active work from its check or from **Jobs**.
 
 The app locates the bundled actor catalog from `share/fleetworks/resources/datasets/` on Linux or `Contents/Resources/datasets/` on macOS. The dataset manifest records the source revision and checksum. [Bundled dataset manifest](../../../datasets/native-defaults.json)
 

@@ -1290,7 +1290,6 @@ fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -
 pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
 pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
-const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
 pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
@@ -1530,19 +1529,6 @@ pub(crate) fn workstation_switcher_options(
                     })
                     .build(kit)
                     .key(CONNECT_DISTRIBUTED),
-            )
-            .children(
-                crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
-                    action("Seed actors")
-                        .disabled(!crate::readiness_cards::can_seed_actor_catalog(state))
-                        .on_press_tx(|state: &mut State, tx| {
-                            if crate::readiness_cards::can_seed_actor_catalog(state) {
-                                state.open_actor_seed_wizard(tx);
-                            }
-                        })
-                        .build(kit)
-                        .key(CONNECT_SEED_ACTORS)
-                }),
             );
         material::glass_panel(panel, preferences)
     })
@@ -2505,9 +2491,6 @@ mod tests {
             connected.frame(clock);
             assert_eq!(connected.state.workspace_route(), WorkspaceRoute::Today);
 
-            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
-                click_within(&mut connected, "workspace-areas", size, &mut clock);
-            }
             click_within(
                 &mut connected,
                 "open-workstation-settings",
@@ -3082,33 +3065,24 @@ mod tests {
             assert!(after.focused);
             assert_eq!(after.scrolled, action.scrolled);
             assert_eq!(after.visible, after.rect);
-            if reduced_motion {
-                let mut clock = 3.0 / 60.0;
-                let size = (640.0, 480.0);
-                click_within(&mut runtime, "workspace-areas", size, &mut clock);
-                click_within(
-                    &mut runtime,
-                    super::WORKSTATION_FOLDER_TOGGLE,
-                    size,
-                    &mut clock,
-                );
-                let seed = runtime
-                    .elements()
-                    .into_iter()
-                    .find(|item| item.key.as_deref() == Some(super::CONNECT_SEED_ACTORS))
-                    .expect("scoped Workstation Seed actors action");
-                assert_eq!(seed.label.as_deref(), Some("Seed actors"));
-                assert!(seed.focusable);
-                assert!(seed.path.contains("/workstation-status-actions/"));
-                click_within(&mut runtime, super::CONNECT_SEED_ACTORS, size, &mut clock);
-            } else {
-                runtime.key(KeyEvent {
-                    key: Key::Text(" ".into()),
-                    mods: Mods::default(),
-                });
-                runtime.frame(4.0 / 60.0);
-            }
-            assert_eq!(runtime.state.page, Page::Brain);
+            assert_eq!(after.label.as_deref(), Some("Open Actors"));
+            runtime.key(KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: Mods::default(),
+            });
+            let mut clock = 4.0 / 60.0;
+            runtime.frame(clock);
+            assert_eq!(
+                runtime.state.workspace_route(),
+                crate::workspace_navigation::WorkspaceRoute::Actors
+            );
+            assert!(runtime.find("actor-seed-wizard-dialog").is_none());
+            click_within(
+                &mut runtime,
+                crate::seed_wizard::TRIGGER,
+                (640.0, 480.0),
+                &mut clock,
+            );
             assert!(runtime.find("actor-seed-wizard-dialog").is_some());
         }
     }

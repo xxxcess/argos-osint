@@ -53,6 +53,7 @@ impl State {
 
     pub(crate) fn invalidate_origin(&mut self) {
         self.origin_revision = self.origin_revision.wrapping_add(1);
+        self.clear_host_metrics();
         self.reset_inbox_for_authority();
         self.close_actor_catalog();
         self.watch = Default::default();

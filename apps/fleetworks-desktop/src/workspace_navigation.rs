@@ -97,11 +97,11 @@ impl WorkspaceRoute {
         }
     }
 
-    pub(crate) fn icon(self) -> &'static Icon {
+    pub(crate) fn icon(self, state: &State) -> &'static Icon {
         match self {
             Self::Inbox => &icons::JOBS,
             Self::Studio | Self::Datasets => &icons::DATA,
-            Self::Actors => &icons::SEED,
+            Self::Actors => crate::readiness_cards::actor_catalog_icon(state),
             Self::Collections => &icons::WORKSTATION,
             Self::Assistant => &icons::ASSISTANT,
             _ => self.page().icon(),

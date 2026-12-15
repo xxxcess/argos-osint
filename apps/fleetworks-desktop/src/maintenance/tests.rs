@@ -163,7 +163,7 @@ fn actor_seed_button_chooses_csv_without_submitting_a_job() {
 }
 
 #[test]
-fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation() {
+fn actors_header_seed_action_validates_a_bundled_csv_before_explicit_confirmation() {
     const SEED_ROW: &str = "readiness-action-actor_catalog-SeedActors";
     let mut state = state(false);
     state.page = Page::Workstation;
@@ -182,6 +182,9 @@ fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation(
     runtime.frame(clock);
     assert_eq!(runtime.state.page, Page::Brain);
     assert!(runtime.find("screen-brain").is_some());
+    assert!(runtime.state.actor_search_open());
+    assert!(runtime.find("actor-seed-wizard-dialog").is_none());
+    click(&mut runtime, crate::seed_wizard::TRIGGER, &mut clock);
     assert!(runtime.find("actor-seed-wizard-dialog").is_some());
     assert!(runtime.find(SEED_ACTION_KEY).is_some());
     let kind = DatasetKind::ActorCatalog;
@@ -235,7 +238,11 @@ fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation(
     assert!(!runtime.state.maintenance.actor_seed_wizard_open());
     assert_eq!(runtime.state.page, Page::Brain);
     assert!(runtime.elements().iter().any(|element| {
-        element.path.ends_with(crate::data_catalog::FILTER_INPUT) && element.focused
+        (element
+            .path
+            .ends_with(crate::search_catalog::ACTOR_SEARCH_INPUT)
+            || element.key.as_deref() == Some(crate::seed_wizard::TRIGGER))
+            && element.focused
     }));
 }
 

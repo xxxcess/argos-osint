@@ -18,7 +18,7 @@ Intel Web opens at `/connect`. **Bulletin** browses retained articles; **Focus B
 
 | Surface | Use it for | Contract |
 | --- | --- | --- |
-| Workstation Status | Select the Home avatar for Health, activity, Apps, and setup. Use **Seed actors** to open catalog maintenance when available. | [Workstation activity](../code/fleetworks.md#follow-workstation-activity) |
+| Workstation Status | Open **Today** for health and activity. Choose **Library → Actors → Seed actors** for an empty catalog. | [Workstation activity](../code/fleetworks.md#follow-workstation-activity) |
 | Data | Browse collections, search the actor catalog, read dossiers, and open Dataset Studio on Embedded. | [Actor discovery](../code/actor-search.md) · [Dataset Intelligence](../code/dataset-analysis.md) |
 | Vault and Roles | Inspect available credential configuration and supported model assignments. | [Keys and choices](../code/native-connections.md#configuration-and-model-choices) · [Providers](providers.md) |
 | Tools | Inspect service and provider cards and open supported tool surfaces. | [Control allowlist](../code/native-design-system.md) |

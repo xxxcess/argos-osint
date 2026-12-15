@@ -9,6 +9,13 @@ pub static WORKSTATION: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="9" rx="1.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M3.5 7.5h2.2l1.2-2.2 1.8 4 1.3-1.8h2.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.5 13.5h5M8 11.5v2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
 };
 
+/// A populated actor catalog.
+pub static PERSON: Icon = Icon {
+    name: "fw-person",
+    view: 16.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="4.6" r="2.8"/><path d="M2.5 14c0-3 2.4-4.7 5.5-4.7s5.5 1.7 5.5 4.7z"/></g>"#,
+};
+
 /// Actor maintenance sprout and seed bed.
 pub static SEED: Icon = Icon {
     name: "fw-seed",

@@ -1681,7 +1681,7 @@ fn desktop_status_health_cells_align_and_expose_the_granted_row_action() {
     assert!(runtime.find("readiness-details-actor_catalog").is_none());
     let seed = status_check_element(&runtime, SEED);
     assert!(seed.focusable);
-    assert_eq!(seed.label.as_deref(), Some("Seed DB"));
+    assert_eq!(seed.label.as_deref(), Some("Open Actors"));
     assert!(seed.target[0] > catalog_status.target[0]);
     runtime.update(|_, tx| {
         tx.scroll_into_view(SEED);
@@ -1691,6 +1691,12 @@ fn desktop_status_health_cells_align_and_expose_the_granted_row_action() {
     assert!(status_check_element(&runtime, SEED).focused);
     press_status_check(&mut runtime, &mut frame);
     assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime.find("actor-seed-wizard-dialog").is_none());
+    assert_eq!(
+        crate::readiness_cards::actor_catalog_icon(&runtime.state).name,
+        crate::icons::SEED.name
+    );
+    click_shell_element(&mut runtime, crate::seed_wizard::TRIGGER, &mut frame);
     assert!(runtime.find("actor-seed-wizard-dialog").is_some());
     assert!(runtime.state.maintenance.last_request.is_none());
 
@@ -1713,6 +1719,11 @@ fn desktop_status_health_cells_align_and_expose_the_granted_row_action() {
     tick_status_checks(&mut runtime, &mut frame);
     tick_status_checks(&mut runtime, &mut frame);
     assert!(runtime.find("actor-seed-wizard-dialog").is_none());
+    assert_eq!(
+        crate::readiness_cards::actor_catalog_icon(&runtime.state).name,
+        crate::icons::PERSON.name
+    );
+    assert!(runtime.find(crate::seed_wizard::TRIGGER).is_none());
     let jobs_cell = assert_status_check_fully_visible(&runtime, "readiness-jobs");
     let catalog_cell = assert_status_check_fully_visible(&runtime, "readiness-actor_catalog");
     assert_eq!(jobs_cell.target[1], catalog_cell.target[1]);

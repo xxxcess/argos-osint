@@ -473,16 +473,20 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
             "the index build was available before a catalog was seeded")
     subprocess.run(["scrot", "--overwrite", str(output / "startup-workstation-status.png")],
                    check=True, timeout=5)
-    button("today-health-details", "Health details")
-    button("readiness-action-actor_catalog-SeedActors")
+    actors = wait_for(lambda: screen_bounds(find("nav-actors"), atspi), app,
+                      "Actors in Library", timeout=10, retry_stale_node=True)
+    x, y, width, height = actors
+    subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+                    "click", "1"], check=True, timeout=5)
+    button("actors-seed", "Seed actors")
     button("maintenance-bundled-csv")
-    wait_for(bundled_actor_ready, app, "validated actor CSV from Workstation Status", timeout=180)
+    wait_for(bundled_actor_ready, app, "validated actor CSV from Actors", timeout=180)
     require_no_seed()
     subprocess.run(["scrot", "--overwrite", str(output / "workstation-actor-seed-confirmation.png")],
                    check=True, timeout=5)
     button("maintenance-cancel")
-    wait_for(lambda: find("screen-brain") if find("actor-seed-wizard-dialog") is None else None,
-             app, "Data after cancelling the actor CSV wizard", timeout=4)
+    wait_for(lambda: find("actor-search") if find("actor-seed-wizard-dialog") is None else None,
+             app, "Actors after cancelling the actor CSV wizard", timeout=4)
     button("open-workstation-settings", "Settings")
 
     def settings_window():

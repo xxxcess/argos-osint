@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::context::Permission;
-use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::ReadinessActionId;
 use fleetworks_contracts::readiness::ReadinessCheck;
@@ -179,6 +178,24 @@ pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
         }
         _ => backend,
     }
+}
+
+pub(crate) fn actor_catalog_icon(state: &State) -> &'static rune::Icon {
+    let catalog = startup_checks::scoped_readiness(state).and_then(|snapshot| {
+        snapshot
+            .checks
+            .iter()
+            .find(|check| check.id == ReadinessCheckId::ActorCatalog)
+    });
+    match catalog.map(|check| check.state) {
+        Some(ReadinessState::Ready) => &icons::PERSON,
+        Some(ReadinessState::NotReady | ReadinessState::Running) => &icons::SEED,
+        _ => &icons::DATA,
+    }
+}
+
+fn open_actors(state: &mut State, tx: &mut rune::Tx) {
+    state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Actors, tx);
 }
 
 fn actor_catalog_data_check(state: &State) -> Option<&ReadinessCheck> {
@@ -902,18 +919,8 @@ fn check_action(state: &State, row: &StatusCheckRow<'_>, expanded: bool, kit: &K
             })
             .build(kit)
             .key(crate::maintenance::WORKSTATION_REINDEX_ACTION_KEY),
-        Some(ReadinessActionId::SeedActors)
-            if state.page == Page::Workstation && !state.setup_gateway =>
-        {
-            row_icon(&icons::SEED, "Seed DB")
-                .on_press_tx(State::open_actor_seed_wizard)
-                .build(kit)
-                .key("readiness-action-actor_catalog-SeedActors")
-        }
-        Some(ReadinessActionId::SeedActors) => row_icon(&icons::SEED, "Choose actor CSV")
-            .on_press_tx(|state: &mut State, tx| {
-                state.choose_dataset(DatasetKind::ActorCatalog, tx)
-            })
+        Some(ReadinessActionId::SeedActors) => row_icon(actor_catalog_icon(state), "Open Actors")
+            .on_press_tx(open_actors)
             .build(kit)
             .key("readiness-action-actor_catalog-SeedActors"),
         _ => {
@@ -1286,7 +1293,7 @@ pub(crate) fn setup_primary_issue(
 
 fn maintenance_action(action: ReadinessActionId) -> Option<(MaintenanceOperation, &'static str)> {
     Some(match action {
-        ReadinessActionId::SeedActors => (MaintenanceOperation::SeedActors, "Seed actors…"),
+        ReadinessActionId::SeedActors => (MaintenanceOperation::SeedActors, "Open Actors"),
         ReadinessActionId::RebuildActorIndex => {
             (MaintenanceOperation::ReindexActors, "Build actor index")
         }
@@ -1316,31 +1323,21 @@ fn maintenance_button(
     action: ReadinessActionId,
 ) -> Option<(El, Option<String>)> {
     let (operation, caption) = maintenance_action(action)?;
-    let opens_seed_wizard = operation == MaintenanceOperation::SeedActors
-        && state.page == Page::Workstation
-        && !state.setup_gateway;
     let reason = state.maintenance_disabled_reason(operation);
-    let button = ActionButton::new(if opens_seed_wizard {
-        "Seed DB"
-    } else {
-        caption
-    })
-    .key(format!("readiness-action-{}-{action:?}", check.as_str()))
-    .finish(MetalFinish::Gunmetal)
-    .disabled(reason.is_some())
-    .on_press_tx(move |state: &mut State, tx| match operation {
-        MaintenanceOperation::SeedActors if opens_seed_wizard => {
-            state.open_actor_seed_wizard(tx);
-        }
-        MaintenanceOperation::SeedActors => state.choose_dataset(DatasetKind::ActorCatalog, tx),
-        MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
-        _ => {}
-    })
-    .build(
-        kit,
-        preferences,
-        (!preferences.matte()).then_some(&state.pointer_offset),
-    );
+    let button = ActionButton::new(caption)
+        .key(format!("readiness-action-{}-{action:?}", check.as_str()))
+        .finish(MetalFinish::Gunmetal)
+        .disabled(reason.is_some())
+        .on_press_tx(move |state: &mut State, tx| match operation {
+            MaintenanceOperation::SeedActors => open_actors(state, tx),
+            MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
+            _ => {}
+        })
+        .build(
+            kit,
+            preferences,
+            (!preferences.matte()).then_some(&state.pointer_offset),
+        );
     Some((button, reason))
 }
 

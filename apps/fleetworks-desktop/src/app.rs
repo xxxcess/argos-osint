@@ -827,10 +827,7 @@ impl State {
                 }
                 self.ensure_registration();
                 self.refresh_readiness();
-                if self.page == Page::Workstation {
-                    self.host_metrics_refresh_at = self.clock + 5.0;
-                    self.refresh_host_metrics();
-                }
+                self.refresh_host_metrics();
             }
             Err(error) => self.connection.status = ConnectionStatus::Failed(error),
         }
@@ -1047,6 +1044,7 @@ impl State {
     fn workstation_maintenance_visible(&self) -> bool {
         !self.setup_gateway
             && (matches!(self.page, Page::Seed | Page::Workstation)
+                || self.actor_search_open()
                 || (self.page == Page::Brain && self.maintenance.actor_seed_wizard_open()))
     }
 
@@ -1383,6 +1381,7 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let previous_clock = state.clock;
     state.clock = now;
     state.publish_settings_window();
     let mut changed = false;
@@ -1429,21 +1428,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.poll_analysis(now, tx);
     changed |= state.poll_workstation_active_jobs(now, tx);
     changed |= state.poll_workstation_folder_size(now, tx);
-    if (state.workspace_route() == WorkspaceRoute::Today || state.host_pulse_open)
-        && !state.fixture
-        && state.connected()
-        && state.scoped_logs.window_focused
-        && state.permission(fleetworks_contracts::context::Permission::ReadBackend)
-    {
-        if now >= state.host_metrics_refresh_at && state.host_metrics_request.is_none() {
-            state.host_metrics_refresh_at = now + 5.0;
-            state.refresh_host_metrics();
-            changed = true;
-        }
-        tx.wake_after(Duration::from_secs_f64(
-            (state.host_metrics_refresh_at - now).max(1.0),
-        ));
-    }
+    changed |= state.poll_host_metrics(previous_clock, now, tx);
     if let Some(key) = state.reveal.take() {
         tx.scroll_into_view(key);
         changed = true;
@@ -2005,6 +1990,18 @@ fn workstation_toolbar(
                     .key("workspace-route-return")
             }),
     );
+    if state.workspace_route() == WorkspaceRoute::Actors
+        && crate::readiness_cards::actor_catalog_needs_data(state)
+    {
+        leading = leading.child(
+            Button::new("Seed actors")
+                .icon(&icons::SEED)
+                .disabled(!crate::readiness_cards::can_seed_actor_catalog(state))
+                .on_press_tx(State::open_actor_seed_wizard)
+                .build(kit)
+                .key(crate::seed_wizard::TRIGGER),
+        );
+    }
     let search = Button::new(if compact {
         "Search…"
     } else {
@@ -2303,7 +2300,7 @@ fn workspace_sidebar(state: &State, preferences: ViewPreferences, kit: &rune_kit
     let row = |target: WorkspaceRoute| {
         let active = route == target && !state.showing_gateway_setup_page();
         let mut builder = SidebarRow::new(target.title())
-            .icon(target.icon())
+            .icon(target.icon(state))
             .selected(active)
             .on_select(move |state: &mut State, tx| state.open_workspace_route(target, tx));
         if let Some(status) = sidebar_row_status(state, target.page()) {

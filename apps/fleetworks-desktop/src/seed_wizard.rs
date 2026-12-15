@@ -28,7 +28,7 @@ use crate::ui_components::ActionButton;
 use crate::views::heading;
 use crate::views::quiet;
 
-pub(crate) const DATA_FOCUS: &str = crate::data_catalog::FILTER;
+pub(crate) const TRIGGER: &str = "actors-seed";
 pub(crate) const CANCEL: &str = "maintenance-cancel";
 const SEED: MaintenanceOperation = MaintenanceOperation::SeedActors;
 
@@ -113,7 +113,7 @@ pub(crate) fn view(
         .max_w((width - 32.0).clamp(320.0, 520.0))
         .radius(12.0)
         .modal_tx(false, State::dismiss_actor_seed_wizard)
-        .focus_return(DATA_FOCUS)
+        .focus_return(TRIGGER)
         .child(
             rune::row()
                 .w_full()

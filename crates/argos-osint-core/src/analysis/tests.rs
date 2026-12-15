@@ -567,3 +567,72 @@ fn forecast_requires_known_whole_scope_and_explicit_order() {
     );
     assert_eq!(unordered.receipt.status, StageStatus::Skipped);
 }
+
+#[test]
+fn mixed_batch_matches_pulse_beyond_row_and_byte_limits() {
+    let (dataset, scope, _) = fixture();
+    for (count, width) in [(48_000, 1), (260, 65_536)] {
+        let mut scan = FullSource::new(&scope, dataset.clone()).unwrap();
+        let mut standalone =
+            FullSource::new_for_lens(&scope, dataset.clone(), Lens::Pulse).unwrap();
+        let mut window = Vec::new();
+        let mut bytes = 0;
+        for index in 0..count {
+            let (date, amount) = if index == count - 1 {
+                ("2026-08-24", "80")
+            } else {
+                ("2026-08-17", "10")
+            };
+            let row = AnalysisRow::new(
+                format!("csv/{index}"),
+                vec![
+                    Some("North".into()),
+                    (index != 0).then(|| date.to_owned()),
+                    Some(amount.into()),
+                    Some("x".repeat(width)),
+                ],
+            );
+            scan.observe_page(std::slice::from_ref(&row)).unwrap();
+            standalone.observe_page(std::slice::from_ref(&row)).unwrap();
+            bytes += row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>();
+            if window.len() < super::MAX_ANALYSIS_ROWS && bytes <= super::MAX_ANALYSIS_BYTES {
+                window.push(row);
+            }
+        }
+        assert_eq!(window.len(), if width == 1 { 4096 } else { 255 });
+        let mut findings = Vec::new();
+        for stage in Stage::ALL {
+            let output = super::run_mixed_stage(stage, &scope, &dataset, &window, &scan, &findings);
+            assert_ne!(
+                output.receipt.status,
+                StageStatus::Failed,
+                "{stage:?}: {:?}",
+                output.findings
+            );
+            findings.extend(output.findings);
+        }
+        let mut trend = findings
+            .iter()
+            .find(|finding| finding.title == "Weekly trend")
+            .unwrap()
+            .clone();
+        assert_eq!(trend.lens.take(), Some(Lens::Pulse));
+        assert_eq!(
+            trend,
+            standalone
+                .run_stage(Stage::Analyze, Lens::Pulse, &[])
+                .findings[0]
+        );
+        assert_eq!(trend.denominator, Some(count - 1));
+        assert!(trend.evidence.contains(&format!("csv/{}", count - 1)));
+        assert_eq!(trend.coverage.unwrap().rows_examined, count);
+        let detailed = findings
+            .iter()
+            .find(|finding| finding.lens == Some(Lens::Oracle))
+            .unwrap();
+        let input = detailed.coverage.unwrap();
+        assert_eq!(input.method, CoverageMethod::Window);
+        assert_eq!(input.rows_examined, window.len() as u64);
+        assert_eq!(input.total_rows, Some(count));
+    }
+}

@@ -258,6 +258,7 @@ pub fn run_stage(
     };
     for finding in &mut findings {
         finding.stage = stage;
+        finding.coverage = receipt.coverage;
     }
     StageOutput { receipt, findings }
 }
@@ -272,7 +273,52 @@ pub fn run_full_stage(
     total_rows: Option<u64>,
     upstream_findings: &[Finding],
 ) -> StageOutput {
+    run_batch(
+        stage,
+        scope,
+        dataset,
+        rows,
+        total_rows,
+        upstream_findings,
+        None,
+    )
+}
+
+/// Combine a complete revision scan with a prefix for detailed algorithms.
+/// Supply a newly reduced scan and prefix for verification.
+#[must_use]
+pub fn run_mixed_stage(
+    stage: Stage,
+    scope: &AnalysisScope,
+    dataset: &DatasetRef,
+    rows: &[AnalysisRow],
+    scan: &FullSource,
+    upstream_findings: &[Finding],
+) -> StageOutput {
+    run_batch(
+        stage,
+        scope,
+        dataset,
+        rows,
+        Some(scan.rows_read()),
+        upstream_findings,
+        Some(scan),
+    )
+}
+
+fn run_batch(
+    stage: Stage,
+    scope: &AnalysisScope,
+    dataset: &DatasetRef,
+    rows: &[AnalysisRow],
+    total_rows: Option<u64>,
+    upstream_findings: &[Finding],
+    scan: Option<&FullSource>,
+) -> StageOutput {
     if matches!(stage, Stage::Ingest | Stage::Extract | Stage::Vet) {
+        if let Some(scan) = scan {
+            return scan.run_stage(stage, Lens::Spectrum, upstream_findings);
+        }
         return run_stage(
             stage,
             Lens::Spectrum,
@@ -286,20 +332,51 @@ pub fn run_full_stage(
     let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
     receipt.rows_read = rows.len() as u64;
     receipt.rows_total = total_rows;
+    if let Some(scan) = scan {
+        receipt.rows_read = scan.rows_read();
+        receipt.coverage = Some(AnalysisCoverage::new(
+            CoverageMethod::Mixed,
+            receipt.rows_read,
+            total_rows,
+        ));
+    }
     let mut findings = Vec::new();
     let (mut complete, mut skipped, mut failed) = (0, 0, 0);
     let mut ran_verifier = false;
     for lens in Lens::ALL {
         let relevant: Vec<_> = upstream_findings
             .iter()
-            .filter(|finding| finding.lens.is_none() || finding.lens == Some(lens))
+            // Shared findings come from Spectrum. Only its verifier can
+            // reproduce every distribution from the full revision.
+            .filter(|finding| {
+                finding.lens == Some(lens)
+                    || (finding.lens.is_none() && (scan.is_none() || lens == Lens::Spectrum))
+            })
             .map(|finding| {
                 let mut untagged = finding.clone();
                 untagged.lens = None;
                 untagged
             })
             .collect();
-        let mut output = run_stage(stage, lens, scope, dataset, rows, total_rows, &relevant);
+        if scan.is_some()
+            && matches!(stage, Stage::Verify | Stage::Publish)
+            && !relevant.iter().any(verification_candidate)
+        {
+            // A lens without supported results has nothing to verify or publish.
+            skipped += 1;
+            continue;
+        }
+        let mut output = match scan {
+            Some(scan)
+                if matches!(
+                    lens,
+                    Lens::Spectrum | Lens::Sentinel | Lens::Pulse | Lens::Ensemble
+                ) =>
+            {
+                scan.run_stage(stage, lens, &relevant)
+            }
+            _ => run_stage(stage, lens, scope, dataset, rows, total_rows, &relevant),
+        };
         if receipt.coverage.is_none() {
             receipt.coverage = output.receipt.coverage;
         }
@@ -455,6 +532,17 @@ pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool 
     }
     let mut expected = recomputed.clone();
     expected.id.clone_from(&saved.id);
+    if saved.coverage.is_none() {
+        // Older group and history summaries used the examined population.
+        if matches!(
+            saved.title.as_str(),
+            "Explicitly ordered history" | "Weekly trend" | "Group membership" | "Group comparison"
+        ) && saved.denominator == expected.coverage.map(|input| input.rows_examined)
+        {
+            expected.denominator = saved.denominator;
+        }
+        expected.coverage = None;
+    }
     if saved.chart.is_none() {
         // Checkpoints written before charts can still verify their original output.
         expected.chart = None;
@@ -523,6 +611,13 @@ fn verify(
             .any(|finding| finding.method == pca::LEGACY_METHOD)
     {
         recomputed.extend(profile::legacy_projection(source));
+    }
+    for finding in &mut recomputed {
+        finding.coverage = Some(AnalysisCoverage::new(
+            CoverageMethod::Window,
+            source.rows.len() as u64,
+            source.total_rows,
+        ));
     }
     let authorized_ids: BTreeSet<&str> = source.rows.iter().map(|row| row.id.as_str()).collect();
     if candidates.iter().any(|candidate| {

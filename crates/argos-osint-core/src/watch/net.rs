@@ -274,4 +274,87 @@ mod tests {
         assert_eq!(observe(60_000, 200_000)[0].kind, Kind::Gap);
         assert_eq!(observe(65_000, 200_000)[0].sent, 0);
     }
+
+    #[test]
+    fn network_unavailability_and_disconnect_emit_explicit_gaps_never_safe_state() {
+        let mut collector = Collector::default();
+        let mut unavailable = Vec::new();
+        collector.observe_counters(BTreeMap::new(), false, 1000, &mut unavailable);
+        assert_eq!(unavailable.len(), 1);
+        assert_eq!(unavailable[0].kind, Kind::Gap);
+        assert_eq!(unavailable[0].subject, "Interfaces");
+        assert!(unavailable[0]
+            .detail
+            .contains("No observable non-loopback interface"));
+        assert!(!unavailable[0].detail.to_ascii_lowercase().contains("safe"));
+
+        // Seed one interface, then drop it to simulate network disconnect.
+        let reading = Counters {
+            at_ms: 2000,
+            sent: 100,
+            received: 200,
+            packets_in: 1,
+            packets_out: 1,
+        };
+        let mut seeded = Vec::new();
+        collector.observe_counters(
+            BTreeMap::from([("en0 · 0123456789ab".into(), reading)]),
+            false,
+            2000,
+            &mut seeded,
+        );
+        assert!(seeded.is_empty());
+
+        let mut disconnected = Vec::new();
+        collector.observe_counters(BTreeMap::new(), false, 7000, &mut disconnected);
+        assert!(disconnected.iter().all(|row| row.kind == Kind::Gap));
+        assert!(disconnected.iter().any(|row| {
+            row.subject == "Interfaces"
+                && row
+                    .detail
+                    .contains("Previous network context no longer visible")
+                && row.count == 1
+        }));
+    }
+
+    #[test]
+    fn interface_observations_leave_app_and_host_unassigned() {
+        let before = Counters {
+            at_ms: 1000,
+            sent: 100,
+            received: 200,
+            packets_in: 1,
+            packets_out: 1,
+        };
+        let after = Counters {
+            at_ms: 6000,
+            sent: 600,
+            received: 900,
+            packets_in: 5,
+            packets_out: 6,
+        };
+        let row = after
+            .interval("en0 · 0123456789ab", &before)
+            .expect("valid interval");
+        assert_eq!(row.kind, Kind::Interface);
+        assert!(row.app.is_none());
+        assert!(row.host.is_none());
+        assert!(row.ip.is_none());
+        assert!(!row.detail.to_ascii_lowercase().contains("safe"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_collector_explicitly_labels_missing_socket_visibility() {
+        let mut collector = Collector::default();
+        let events = collector.sample(1000);
+        let socket_gap = events
+            .iter()
+            .find(|row| row.kind == Kind::Gap && row.subject == "TCP snapshots")
+            .expect("explicit socket visibility gap on non-Linux");
+        assert!(socket_gap.detail.contains(
+            "Application attribution and socket visibility unavailable on this platform"
+        ));
+        assert!(!socket_gap.detail.to_ascii_lowercase().contains("safe"));
+    }
 }

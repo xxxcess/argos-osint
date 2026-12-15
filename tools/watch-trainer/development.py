@@ -15,6 +15,7 @@ import numpy as np
 
 from network import fit, forward
 from scenarios import ACTIONS, SEED, eligible, encode, record, retained_rows
+from summary import SUMMARY_FEATURES, bounded_summary_features
 
 FIT_SEEDS = (SEED, SEED + 1, SEED + 2, SEED + 3, SEED + 4)
 COUNTS = (1, 2, 4, 8, 9, 16)
@@ -95,6 +96,8 @@ def scaled_spacing(ages):
 
 
 def summaries(events, feature_set):
+    if feature_set == "bounded_summary":
+        return bounded_summary_features(events)
     focus = events[-1]
     rows = [(focus["at_ms"] - row["at_ms"], row) for _, _, row in retained_rows(events)]
     gaps = sum(row["kind"] == "gap" for _, row in rows)
@@ -180,7 +183,8 @@ def run(output, generator_seed, data_only, pooling_ablation):
                   partitions=dict(train=train_info, calibration=cal_info, crossed_train=crossed_train_info,
                                   crossed_calibration=crossed_cal_info,
                                   **{name: data[-1] for name, data in evaluation.items()}),
-                  features=dict(relational=RELATIONAL, capacity_control=CONTROL), arms={})
+                  features=dict(relational=RELATIONAL, capacity_control=CONTROL,
+                                bounded_summary=SUMMARY_FEATURES), arms={})
     frozen_weights = {name: np.array(value) for name, value in artifact["weights"].items()}
     report["frozen_baseline"] = {
         name: evaluated(forward(x, frozen_weights)[0], m, y, rows, artifact["threshold"])

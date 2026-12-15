@@ -10,6 +10,7 @@ from development import EPOCHS, FIT_SEEDS, crossed, inputs
 from holdout_v2 import STRATA
 from network import fit, forward
 from scenarios import ACTIONS, FEATURES, eligible, encode, record, retained_rows
+from summary import BoundedPastSummary
 from train import MODEL, build, calibrate, predict, serialized
 
 import numpy as np
@@ -150,6 +151,42 @@ def score(rows, selected):
     rates = {group: counts[group + "_ok"] / counts[group] for group in STRATA}
     return dict(counts=dict(counts), unsupported=counts["unsupported"],
                 macro=sum(rates.values()) / len(rates), by_stratum=rates)
+
+
+def retention_visibility_audit(rows):
+    """Compare raw 32-slot retention against BoundedPastSummary on retention_chronology."""
+    positive_total = 0
+    raw_omitted = 0
+    summary_omitted = 0
+    negative_total = 0
+    summary_false_links = 0
+    for row in rows:
+        if row["group"] != "retention_chronology":
+            continue
+        events = row["observations"]
+        focus = events[-1]
+        _, meta = BoundedPastSummary.from_history(events).features_for(focus)
+        raw_visible = any(
+            event["kind"] == "file" and event["host"] == focus["host"]
+            for _, _, event in retained_rows(events)
+        )
+        if row["desired"] == ("link_host",):
+            positive_total += 1
+            if not raw_visible:
+                raw_omitted += 1
+            if not meta["has_matching_host_link"]:
+                summary_omitted += 1
+        else:
+            negative_total += 1
+            if meta["has_matching_host_link"]:
+                summary_false_links += 1
+    return dict(
+        positive_total=positive_total,
+        raw_omitted=raw_omitted,
+        summary_omitted=summary_omitted,
+        negative_total=negative_total,
+        summary_false_links=summary_false_links,
+    )
 
 
 def training_split(split):

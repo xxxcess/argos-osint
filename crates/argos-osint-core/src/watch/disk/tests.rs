@@ -150,3 +150,42 @@ fn rejects_truncated_or_oversized_url_candidates() {
     assert_eq!(super::first_host(oversized.as_bytes(), true), None);
     assert_eq!(super::first_host(b"file:///etc/config", true), None);
 }
+
+#[test]
+fn denied_scope_permissions_and_revocation_yield_zero_file_observations() {
+    let (_dir, root) = workspace();
+    fs::write(root.join("visible.csv"), b"a,b\n1,2\n").unwrap();
+
+    // Relative path, root `/`, and non-existent path are refused with an explicit gap.
+    let mut scan = Collector::default();
+    for denied in [
+        PathBuf::from("relative/path"),
+        PathBuf::from("/"),
+        root.join("missing-scope"),
+    ] {
+        let events = scan.sample(&denied, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, Kind::Gap);
+        assert_eq!(events[0].subject, "Scoped files");
+    }
+
+    // Group/world-accessible root violates private scope permissions.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let loose = scan.sample(&root, 2);
+    assert_eq!(loose.len(), 1);
+    assert_eq!(loose[0].kind, Kind::Gap);
+
+    // Restore private permissions, confirm scan works, then revoke with 0o000.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ok = scan.sample(&root, 3);
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].kind, Kind::File);
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let revoked = scan.sample(&root, 4);
+    // Restore permissions immediately so TempDir cleanup always succeeds.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].kind, Kind::Gap);
+    assert!(revoked.iter().all(|row| row.kind != Kind::File));
+}

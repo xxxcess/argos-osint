@@ -357,13 +357,13 @@ def download_artifact(artifact, destination, limit):
     require(0 < artifact["size_in_bytes"] <= limit, "The Actions artifact exceeds its size limit")
     reserve_space(destination, artifact["size_in_bytes"])
     archive = destination / "actions.zip"
-    with archive.open("xb") as output:
-        subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"],
-                       cwd=ROOT, stdout=output, check=True, timeout=300)
-    require(archive.stat().st_size == artifact["size_in_bytes"]
-            and native.sha256(archive) == artifact["digest"].removeprefix("sha256:"),
-            "The downloaded Actions artifact did not match GitHub's SHA-256")
     try:
+        with archive.open("xb") as output:
+            subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"],
+                           cwd=ROOT, stdout=output, check=True, timeout=300)
+        require(archive.stat().st_size == artifact["size_in_bytes"]
+                and native.sha256(archive) == artifact["digest"].removeprefix("sha256:"),
+                "The downloaded Actions artifact did not match GitHub's SHA-256")
         with ZipFile(archive) as zipped:
             yield zipped
     finally:
@@ -384,8 +384,12 @@ def copy_member(zipped, name, destination, limit):
     entry = zipped.getinfo(name)
     require(0 < entry.file_size <= limit and not entry.is_dir(), f"Invalid archive file {name}")
     reserve_space(destination.parent, entry.file_size)
-    with zipped.open(entry) as source, destination.open("xb") as output:
-        shutil.copyfileobj(source, output, length=1024**2)
+    try:
+        with zipped.open(entry) as source, destination.open("xb") as output:
+            shutil.copyfileobj(source, output, length=1024**2)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 def check_bundle(app, manifest, target, *, profile=None, checkout_pin=True):
@@ -773,7 +777,53 @@ def exchange_bundles(staged, output):
         raise OSError(error, f"Could not atomically exchange Quick Start bundles: {os.strerror(error)}")
 
 
-def publish_app(staged, output, app, current, target, run, *, profile, revision=None, restart_profile=None):
+def _directory_bytes(directory):
+    return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file() and not path.is_symlink())
+
+
+def backup_bundle(output, backup_dir, target):
+    """Create a verified atomic backup of an installed bundle without mutating output or profile state."""
+    app, current = existing_app(output)
+    require(current is not None, "No installed Fleetworks bundle is available to back up")
+    validate_installed_output(output, app, current, target)
+    backup_dir = Path(backup_dir)
+    require(not backup_dir.is_symlink(), "The backup destination cannot be a symlink")
+    backup_dir.parent.mkdir(parents=True, exist_ok=True)
+    reserve_space(backup_dir.parent, _directory_bytes(output))
+    with tempfile.TemporaryDirectory(prefix=".native-backup-", dir=backup_dir.parent) as temp:
+        staged = Path(temp) / "backup"
+        shutil.copytree(output, staged, symlinks=False)
+        staged_app, staged_manifest = existing_app(staged)
+        require(staged_manifest == current, "Backup manifest differed from the installed bundle")
+        validate_installed_output(staged, staged_app, staged_manifest, target)
+        if backup_dir.exists():
+            exchange_bundles(staged, backup_dir)
+        else:
+            os.replace(staged, backup_dir)
+    return current
+
+
+def restore_bundle(backup_dir, output, target, run, *, profile, restart_profile=None, post_publish_check=None):
+    """Restore a previously backed-up bundle atomically while keeping the backup intact."""
+    backup_dir = Path(backup_dir)
+    backup_app, backup_manifest = existing_app(backup_dir)
+    require(backup_manifest is not None, "No verified Fleetworks backup is available to restore")
+    validate_installed_output(backup_dir, backup_app, backup_manifest, target)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    reserve_space(output.parent, _directory_bytes(backup_dir))
+    app, current = existing_app(output)
+    with tempfile.TemporaryDirectory(prefix=".native-restore-", dir=output.parent) as temp:
+        staged = Path(temp) / "restore"
+        shutil.copytree(backup_dir, staged, symlinks=False)
+        return publish_app(
+            staged, output, app, current, target, run,
+            profile=profile, revision=backup_manifest.get("revision"),
+            restart_profile=restart_profile, post_publish_check=post_publish_check,
+        )
+
+
+def publish_app(staged, output, app, current, target, run, *, profile, revision=None, restart_profile=None,
+                post_publish_check=None):
     prepared, manifest = existing_app(staged)
     require(manifest is not None and manifest.get("profile") == profile
             and (revision is None or manifest.get("revision") == revision),
@@ -797,6 +847,16 @@ def publish_app(staged, output, app, current, target, run, *, profile, revision=
         os.replace(staged, output)
     else:
         exchange_bundles(staged, output)
+    if post_publish_check is not None:
+        try:
+            post_publish_check(app)
+        except BaseException:
+            if current is None:
+                shutil.rmtree(output, ignore_errors=True)
+            else:
+                exchange_bundles(staged, output)
+                validate_installed_output(output, app, current, target)
+            raise
     return app
 
 

@@ -1,9 +1,11 @@
 """Offline fixtures for the Fleetworks exact-revision scope planner."""
 
+import hashlib
 import io
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -371,6 +373,207 @@ class GitScopeTests(unittest.TestCase):
             self.assertEqual(fleetworks_verify.run_local({"desktop"}), 0)
         self.assertFalse(any("agent_cargo.py" in " ".join(cmd) for cmd in ran))
         self.assertIn("macOS and Linux x86_64", out.getvalue())
+
+
+class ThreeTargetManifestValidationTests(unittest.TestCase):
+    REVISION = "a" * 40
+    RUNE_REVISION = "b" * 40
+    VERSION = "0.2.1"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    @staticmethod
+    def _binary_bytes(target_label):
+        spec = fleetworks_verify.PACKAGE_TARGETS[target_label]
+        if spec["binary_format"] == "elf":
+            header = bytearray(24)
+            header[:4] = b"\x7fELF"
+            header[4] = 2  # 64-bit
+            header[5] = 1  # little-endian
+            struct.pack_into("<H", header, 18, spec["machine"])
+            return bytes(header) + b"elf-payload"
+        header = bytearray(16)
+        header[:4] = b"\xcf\xfa\xed\xfe"  # 64-bit little-endian Mach-O
+        struct.pack_into("<I", header, 4, spec["machine"])
+        return bytes(header) + b"macho-payload"
+
+    def _build_target(self, target_label, *, revision=None, with_bundle=True):
+        spec = fleetworks_verify.PACKAGE_TARGETS[target_label]
+        revision = revision or self.REVISION
+        bundle = self.root / f"bundle-{target_label}"
+        files = {}
+        permissions = {}
+
+        def write_asset(rel_path, payload, mode=0o644):
+            digest = hashlib.sha256(payload).hexdigest()
+            files[rel_path] = digest
+            permissions[rel_path] = oct(mode)
+            if with_bundle:
+                dest = bundle / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                dest.chmod(mode)
+            return digest
+
+        binary = self._binary_bytes(target_label)
+        write_asset(spec["desktop"], binary, 0o755)
+        companion_sha = write_asset(spec["companion"], binary, 0o755)
+        pack_root = spec["inbox_pack"]
+        worker_rel = f"{pack_root}/{fleetworks_verify.ASSISTANT_WORKER_REL}"
+        write_asset(worker_rel, binary, 0o755)
+        pack_manifest_sha = write_asset(f"{pack_root}/manifest.json", b'{"protocol":1}\n', 0o644)
+
+        dense_rel = "models/dense/policy.json"
+        vigil_rel = "models/vigil/v1.json"
+        bbk_rel = "models/bbk/fleetworks-moe.pt"
+        dense_sha = write_asset(dense_rel, b'{"model":"dense"}\n', 0o644)
+        vigil_sha = write_asset(vigil_rel, b'{"model":"vigil"}\n', 0o644)
+        bbk_sha = write_asset(bbk_rel, b"bbk-weights", 0o644)
+
+        arch = "arm64" if target_label == "macos-aarch64" else "x86_64"
+        manifest = {
+            "format": "fleetworks-native-2",
+            "platform": spec["platform"],
+            "target": spec["rust_target"],
+            "architecture": arch,
+            "version": self.VERSION,
+            "revision": revision,
+            "rune_revision": self.RUNE_REVISION,
+            "dirty": False,
+            "companion": {
+                "name": "argos-api-host",
+                "relative_path": spec["companion"],
+                "architecture": arch,
+                "sha256": companion_sha,
+            },
+            "inbox_qa_pack": {
+                "relative_path": pack_root,
+                "manifest_sha256": pack_manifest_sha,
+                "archive_sha256": "c" * 64,
+                "model_target": "gpt2-small",
+                "worker_architecture": arch,
+                "target": spec["rust_target"],
+            },
+            "model_assets": {
+                "dense": {"relative_path": dense_rel, "sha256": dense_sha},
+                "vigil": {"relative_path": vigil_rel, "sha256": vigil_sha},
+                "bbk": {"relative_path": bbk_rel, "sha256": bbk_sha},
+            },
+            "files": files,
+            "permissions": permissions,
+        }
+        manifest_path = self.root / f"{target_label}.manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return manifest_path, bundle, manifest
+
+    def _build_all_three(self):
+        manifests = {}
+        bundles = {}
+        data = {}
+        for target_label in fleetworks_verify.PACKAGE_TARGETS:
+            m_path, b_dir, m_data = self._build_target(target_label)
+            manifests[target_label] = m_path
+            bundles[target_label] = b_dir
+            data[target_label] = m_data
+        return manifests, bundles, data
+
+    def test_valid_three_target_manifests_and_bundles_pass_api_and_cli(self):
+        manifests, bundles, _ = self._build_all_three()
+        report = fleetworks_verify.validate_package_manifests(
+            list(manifests.values()),
+            expected_revision=self.REVISION,
+            bundle_dirs=bundles,
+        )
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["revision"], self.REVISION)
+        self.assertEqual(set(report["targets"]), {"linux-x86_64", "macos-x86_64", "macos-aarch64"})
+        for target_report in report["targets"].values():
+            self.assertEqual(set(target_report["models"]), {"dense", "vigil", "bbk", "assistant"})
+
+        out_json = self.root / "report.json"
+        cmd = [
+            sys.executable, str(PLANNER), "validate-packages",
+            "--expected-revision", self.REVISION,
+            "--json-output", str(out_json),
+        ]
+        for target_label, m_path in manifests.items():
+            cmd.extend(["--manifest", str(m_path), "--bundle-dir", f"{target_label}={bundles[target_label]}"])
+        run = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        cli_report = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertTrue(cli_report["ok"])
+
+    def test_missing_target_or_revision_mismatch_fails(self):
+        manifests, _, data = self._build_all_three()
+        two_only = fleetworks_verify.validate_package_manifests(
+            [manifests["linux-x86_64"], manifests["macos-x86_64"]]
+        )
+        self.assertFalse(two_only["ok"])
+        self.assertTrue(any("Missing required target manifest: macos-aarch64" in e for e in two_only["errors"]))
+
+        data["macos-aarch64"]["revision"] = "d" * 40
+        manifests["macos-aarch64"].write_text(json.dumps(data["macos-aarch64"]), encoding="utf-8")
+        mismatch = fleetworks_verify.validate_package_manifests(list(manifests.values()))
+        self.assertFalse(mismatch["ok"])
+        self.assertTrue(any("identical Git revision" in e for e in mismatch["errors"]))
+
+    def test_missing_required_model_asset_is_rejected(self):
+        for model_name in ("dense", "vigil", "bbk", "assistant"):
+            with self.subTest(model=model_name):
+                manifests, _, data = self._build_all_three()
+                target_manifest = data["linux-x86_64"]
+                if model_name == "assistant":
+                    target_manifest.pop("inbox_qa_pack", None)
+                else:
+                    target_manifest["model_assets"].pop(model_name, None)
+                manifests["linux-x86_64"].write_text(json.dumps(target_manifest), encoding="utf-8")
+                report = fleetworks_verify.validate_package_manifests(list(manifests.values()))
+                self.assertFalse(report["ok"])
+                self.assertTrue(any(f"missing required model asset {model_name!r}" in e for e in report["errors"]))
+
+    def test_wrong_worker_architecture_fails_manifest_and_on_disk_checks(self):
+        manifests, bundles, data = self._build_all_three()
+        # Manifest-level wrong worker architecture on macos-aarch64.
+        data["macos-aarch64"]["inbox_qa_pack"]["worker_architecture"] = "x86_64"
+        manifests["macos-aarch64"].write_text(json.dumps(data["macos-aarch64"]), encoding="utf-8")
+        report = fleetworks_verify.validate_package_manifests(list(manifests.values()))
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("assistant worker architecture" in e for e in report["errors"]))
+
+        # On-disk wrong binary architecture (x86_64 Mach-O worker placed inside macos-aarch64 bundle).
+        manifests, bundles, data = self._build_all_three()
+        worker_rel = f"{fleetworks_verify.PACKAGE_TARGETS['macos-aarch64']['inbox_pack']}/{fleetworks_verify.ASSISTANT_WORKER_REL}"
+        wrong_binary = self._binary_bytes("macos-x86_64")
+        worker_path = bundles["macos-aarch64"] / worker_rel
+        worker_path.write_bytes(wrong_binary)
+        worker_path.chmod(0o755)
+        data["macos-aarch64"]["files"][worker_rel] = hashlib.sha256(wrong_binary).hexdigest()
+        manifests["macos-aarch64"].write_text(json.dumps(data["macos-aarch64"]), encoding="utf-8")
+        disk_report = fleetworks_verify.validate_package_manifests(list(manifests.values()), bundle_dirs=bundles)
+        self.assertFalse(disk_report["ok"])
+        self.assertTrue(any("architecture mismatch" in e for e in disk_report["errors"]))
+
+    def test_digest_mismatch_and_non_executable_permissions_fail(self):
+        manifests, bundles, data = self._build_all_three()
+        # Non-executable worker in manifest permissions.
+        worker_rel = f"{fleetworks_verify.PACKAGE_TARGETS['linux-x86_64']['inbox_pack']}/{fleetworks_verify.ASSISTANT_WORKER_REL}"
+        data["linux-x86_64"]["permissions"][worker_rel] = "0o644"
+        manifests["linux-x86_64"].write_text(json.dumps(data["linux-x86_64"]), encoding="utf-8")
+        perm_report = fleetworks_verify.validate_package_manifests(list(manifests.values()))
+        self.assertFalse(perm_report["ok"])
+        self.assertTrue(any("not executable" in e for e in perm_report["errors"]))
+
+        # On-disk non-executable companion + tampered Dense model file.
+        manifests, bundles, _ = self._build_all_three()
+        (bundles["macos-x86_64"] / "Contents/MacOS/argos-api-host").chmod(0o644)
+        (bundles["linux-x86_64"] / "models/dense/policy.json").write_bytes(b"tampered")
+        disk_report = fleetworks_verify.validate_package_manifests(list(manifests.values()), bundle_dirs=bundles)
+        self.assertFalse(disk_report["ok"])
+        self.assertTrue(any("lacks execute permission" in e for e in disk_report["errors"]))
+        self.assertTrue(any("on-disk SHA-256 mismatch" in e for e in disk_report["errors"]))
 
 
 if __name__ == "__main__":

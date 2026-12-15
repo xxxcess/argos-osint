@@ -1,0 +1,252 @@
+"""Unit tests for the VAL-1 / VAL-2 split and cluster-hash leak auditor."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_splits
+
+EVAL_DIR = Path(__file__).resolve().parent
+SCRIPT = EVAL_DIR / "audit_splits.py"
+
+
+class StudioSplitAuditTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _write_json(self, name: str, payload: object) -> Path:
+        path = self.root / name
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return path
+
+    def _studio_dev_panel(self) -> dict:
+        return {
+            "schema": "sampled-task-qualification-v2",
+            "status": "dev",
+            "sources": {
+                "dev-src-1": {
+                    "url": "https://dev.example/nyc-tlc",
+                    "original_sha256": "1" * 64,
+                }
+            },
+            "cases": [
+                {
+                    "id": "dev-1",
+                    "partition": "development",
+                    "source": "dev-src-1",
+                    "family": "dev_transport",
+                    "cluster": "entity-cluster-dev-1",
+                    "input_sha256": "2" * 64,
+                    "time_period": "2024-Q1",
+                    "device_session": "dev-session-001",
+                }
+            ],
+        }
+
+    def _studio_sealed_panel(self, **case_overrides) -> dict:
+        case = {
+            "id": "sealed-1",
+            "partition": "sealed_test",
+            "source": "sealed-src-1",
+            "family": "sealed_energy",
+            "cluster": "entity-cluster-sealed-1",
+            "input_sha256": "3" * 64,
+            "time_period": "2025-Q4",
+            "device_session": "sealed-session-999",
+        }
+        case.update(case_overrides)
+        return {
+            "schema": "sampled-task-qualification-v2",
+            "status": "sealed",
+            "sources": {
+                "sealed-src-1": {
+                    "url": "https://sealed.example/neso-demand",
+                    "original_sha256": "4" * 64,
+                }
+            },
+            "cases": [case],
+        }
+
+    def test_clean_studio_panel_against_repo_dev_manifests_passes(self):
+        sealed = self._write_json("sealed.json", self._studio_sealed_panel())
+        dev_paths = [
+            EVAL_DIR / "manifest.json",
+            EVAL_DIR / "qualification-v2" / "manifest.json",
+            self._write_json("dev.json", self._studio_dev_panel()),
+        ]
+        report = audit_splits.audit_splits(dev_paths, [sealed])
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["leak_count"], 0)
+        self.assertEqual(report["integrity_errors"], [])
+        for dim in audit_splits.DIMENSIONS:
+            self.assertEqual(report["summary"][dim]["overlaps"], 0)
+            self.assertGreater(report["summary"][dim]["dev_hashes"], 0)
+            self.assertGreater(report["summary"][dim]["sealed_hashes"], 0)
+
+    def test_studio_leaks_detected_for_every_dimension(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        cases = [
+            ("source", {"input_sha256": "2" * 64}),
+            ("source", {"family": "dev_transport"}),
+            ("entity", {"cluster": "entity-cluster-dev-1"}),
+            ("time_period", {"time_period": "2024-Q1"}),
+            ("device_session", {"device_session": "dev-session-001"}),
+        ]
+        for expected_dim, overrides in cases:
+            with self.subTest(dimension=expected_dim, overrides=overrides):
+                sealed = self._write_json(f"sealed-{expected_dim}.json", self._studio_sealed_panel(**overrides))
+                report = audit_splits.audit_splits([dev], [sealed])
+                self.assertFalse(report["passed"])
+                self.assertGreaterEqual(report["leak_count"], 1)
+                dims = {leak["dimension"] for leak in report["leaks"]}
+                self.assertIn(expected_dim, dims)
+
+    def test_studio_sealed_integrity_rejects_non_sealed_partition_and_duplicate_id(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        bad_panel = self._studio_sealed_panel(partition="development")
+        bad_panel["cases"].append(dict(bad_panel["cases"][0]))
+        sealed = self._write_json("bad-sealed.json", bad_panel)
+        report = audit_splits.audit_splits([dev], [sealed])
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("non-sealed partition" in e for e in report["integrity_errors"]))
+        self.assertTrue(any("duplicate sealed case id" in e for e in report["integrity_errors"]))
+
+
+class VigilSplitAuditTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _write_jsonl(self, rel_path: str, rows: list[dict]) -> Path:
+        path = self.root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _vigil_row(
+        *,
+        case_id: str,
+        session_id: str,
+        template_id: str,
+        stratum: str = "rapid_requests",
+        host: str = "host-alpha",
+        source_id: str = "src-alpha",
+        time_period: str = "2026-W01",
+        device_id: str = "dev-alpha",
+    ) -> dict:
+        return {
+            "case_id": case_id,
+            "panel": "primary",
+            "stratum": stratum,
+            "session_id": session_id,
+            "template_id": template_id,
+            "source_id": source_id,
+            "time_period": time_period,
+            "device_id": device_id,
+            "focus": {"id": 2, "at_ms": 2000, "host": host},
+            "evidence_arrivals": [
+                {"id": 1, "at_ms": 1000, "session_id": session_id, "host": host},
+            ],
+        }
+
+    def test_clean_vigil_directory_and_jsonl_passes_cli(self):
+        dev = self._write_jsonl("dev/cases.jsonl", [
+            self._vigil_row(
+                case_id="dev-v1", session_id="sess-dev-1", template_id="tmpl-dev-1",
+                host="workstation-dev-1", source_id="vigil-dev-src", time_period="2026-W01",
+                device_id="mac-dev-1",
+            )
+        ])
+        sealed_dir = self.root / "sealed_run"
+        self._write_jsonl("sealed_run/cases.jsonl", [
+            self._vigil_row(
+                case_id="sealed-v1", session_id="sess-sealed-1", template_id="tmpl-sealed-1",
+                host="workstation-sealed-1", source_id="vigil-sealed-src", time_period="2026-W40",
+                device_id="linux-sealed-1",
+            )
+        ])
+        out_path = self.root / "report.json"
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--dev", str(dev), "--sealed", str(sealed_dir), "--output", str(out_path)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["leak_count"], 0)
+
+    def test_vigil_leaks_exit_nonzero_across_all_four_dimensions(self):
+        dev = self._write_jsonl("dev.jsonl", [
+            self._vigil_row(
+                case_id="dev-v1", session_id="sess-dev-1", template_id="tmpl-dev-1",
+                host="shared-host", source_id="shared-src", time_period="2026-W10",
+                device_id="shared-device",
+            )
+        ])
+        leak_variants = [
+            ("source", dict(source_id="shared-src")),
+            ("entity", dict(host="shared-host")),
+            ("time_period", dict(time_period="2026-W10")),
+            ("device_session", dict(session_id="sess-dev-1")),
+            ("device_session", dict(template_id="tmpl-dev-1")),
+            ("device_session", dict(device_id="shared-device")),
+        ]
+        for expected_dim, overrides in leak_variants:
+            with self.subTest(dimension=expected_dim, overrides=overrides):
+                params = dict(
+                    case_id="sealed-v1", session_id="sess-sealed-1", template_id="tmpl-sealed-1",
+                    host="sealed-host", source_id="sealed-src", time_period="2026-W45",
+                    device_id="sealed-device",
+                )
+                params.update(overrides)
+                sealed = self._write_jsonl(f"sealed-{expected_dim}.jsonl", [self._vigil_row(**params)])
+                run = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--dev", str(dev), "--sealed", str(sealed)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
+                report = json.loads(run.stdout)
+                self.assertFalse(report["passed"])
+                self.assertIn(expected_dim, {leak["dimension"] for leak in report["leaks"]})
+
+    def test_vigil_within_sealed_session_reuse_and_cross_stratum_template_fail(self):
+        dev = self._write_jsonl("dev.jsonl", [
+            self._vigil_row(case_id="dev-v1", session_id="sess-dev", template_id="tmpl-dev")
+        ])
+        sealed = self._write_jsonl("sealed.jsonl", [
+            self._vigil_row(
+                case_id="s-1", session_id="sess-dup", template_id="tmpl-shared",
+                stratum="rapid_requests", host="h1", source_id="src1", time_period="2026-W41", device_id="d1",
+            ),
+            self._vigil_row(
+                case_id="s-2", session_id="sess-dup", template_id="tmpl-shared",
+                stratum="competing_hosts", host="h2", source_id="src2", time_period="2026-W42", device_id="d2",
+            ),
+        ])
+        report = audit_splits.audit_splits([dev], [sealed])
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("multiple primary cases" in e for e in report["integrity_errors"]))
+        self.assertTrue(any("spans multiple strata" in e for e in report["integrity_errors"]))
+
+    def test_malformed_input_exits_with_code_2(self):
+        bad = self.root / "empty.jsonl"
+        bad.write_text("", encoding="utf-8")
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--dev", str(bad), "--sealed", str(bad)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

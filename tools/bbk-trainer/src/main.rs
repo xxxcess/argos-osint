@@ -160,11 +160,18 @@ enum Command {
         replay: Option<PathBuf>,
     },
     /// Produce verified observations from anonymous JSONL tables on stdin.
-    EncodeSampled,
+    EncodeSampled {
+        /// Write bounded diagnostic JSONL to a new file.
+        #[arg(long)]
+        diagnostics: Option<PathBuf>,
+    },
     /// Run a frozen model against JSONL tables without exporting features.
     EvaluateSampled {
         #[arg(long)]
         input: PathBuf,
+        /// Write bounded diagnostic JSONL to a new file.
+        #[arg(long)]
+        diagnostics: Option<PathBuf>,
     },
     /// Export independent sampled profile scenarios, or replay a fitted policy against them.
     SampledFixtures {
@@ -258,8 +265,12 @@ fn main() -> Result<()> {
         Command::ValidateSampledPolicy { input, replay } => {
             sampled::stream::validate(&input, replay.as_deref())
         }
-        Command::EncodeSampled => sampled::stream::stream(None),
-        Command::EvaluateSampled { input } => sampled::stream::stream(Some(&input)),
+        Command::EncodeSampled { diagnostics } => {
+            sampled::stream::stream(None, diagnostics.as_deref())
+        }
+        Command::EvaluateSampled { input, diagnostics } => {
+            sampled::stream::stream(Some(&input), diagnostics.as_deref())
+        }
         Command::SampledFixtures { validate } => sampled::run(validate.as_deref()),
         Command::DatasetFixtures => sampled::dataset_fixture::write_fixtures(),
         Command::ValidateDatasetPolicy { input } => {

@@ -7,6 +7,11 @@ use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::SelectionCounts;
+use fleetworks_contracts::analysis::SelectionFunnel;
+use fleetworks_contracts::analysis::SelectionProducer;
+use fleetworks_contracts::analysis::SelectionReceipt;
+use fleetworks_contracts::analysis::SelectionStage;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
 
@@ -47,28 +52,17 @@ pub(super) fn select_exploration(
     let mut rules = rule_exploration(&profile, scope, eligible)?;
     let follow_up = previous.and_then(|prior| prefer(prior, &rules));
     // A finding can reorder already validated plans, never admit a new one.
-    let ranked = if let Some((index, _)) = follow_up {
-        Some((
-            rules.remove(index),
-            Vec::new(),
-            "findings-based-v1".to_owned(),
-        ))
-    } else if let Some(policy) = policy {
-        recommendation::model_ranked(&profile, policy, eligible)?.map(|(plan, lenses)| {
-            (
-                plan,
-                lenses,
-                policy.profile_identity(profile.rows_profiled).to_owned(),
-            )
-        })
+    let (ranked, receipt) = if let Some((index, _)) = follow_up {
+        let receipt = selection_receipt(&profile, policy, SelectionProducer::FindingsContinuation);
+        (Some((rules.remove(index), Vec::new())), receipt)
     } else {
-        None
+        rank_product(&profile, policy, eligible)?
     };
     let mut rules = rules.into_iter();
-    let (selected, ranked_lenses, identity) = if let Some((plan, lenses, identity)) = ranked {
-        (plan, lenses, Some(identity))
+    let (selected, ranked_lenses) = if let Some(ranked) = ranked {
+        ranked
     } else if let Some(plan) = rules.next() {
-        (plan, Vec::new(), None)
+        (plan, Vec::new())
     } else {
         return Ok(None);
     };
@@ -91,10 +85,60 @@ pub(super) fn select_exploration(
         follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned()),
     );
     exploration.previous_job_id = previous.map(|prior| prior.run.job_id.clone());
-    if let Some(identity) = identity {
-        exploration.policy_version = identity;
+    if follow_up.is_some() {
+        exploration.policy_version = "findings-based-v1".to_owned();
+    } else if receipt.producer == SelectionProducer::NeuralPolicy {
+        if let Some(identity) = &receipt.used_model {
+            exploration.policy_version.clone_from(identity);
+        }
     }
+    exploration.selection_receipt = Some(receipt);
     Ok(Some((selected, exploration)))
+}
+
+fn selection_receipt(
+    profile: &Checkpoint,
+    policy: Option<&DeepSetsPolicy>,
+    producer: SelectionProducer,
+) -> SelectionReceipt {
+    let mut receipt = SelectionReceipt::new(producer);
+    receipt.model = policy.map(|policy| policy.profile_activation(profile.rows_profiled));
+    receipt
+}
+
+type RankedProduct = Option<(ProductBuildPlan, Vec<Lens>)>;
+
+pub(super) fn rank_product(
+    profile: &Checkpoint,
+    policy: Option<&DeepSetsPolicy>,
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<(RankedProduct, SelectionReceipt)> {
+    let mut receipt = selection_receipt(profile, policy, SelectionProducer::DeterministicRule);
+    let Some(policy) = policy else {
+        receipt.model_stage = Some(SelectionStage::ModelUnavailable);
+        return Ok((None, receipt));
+    };
+    let mut diagnostics = recommendation::SelectionDiagnostics::default();
+    let ranked =
+        recommendation::model_ranked_diagnosed(profile, policy, eligible, Some(&mut diagnostics))?;
+    if ranked.is_some() {
+        receipt.producer = SelectionProducer::NeuralPolicy;
+    }
+    receipt.model_stage = Some(diagnostics.stage);
+    receipt.used_model = diagnostics.used_model;
+    receipt.model_funnel = Some(SelectionFunnel::new(
+        SelectionCounts {
+            configurations: diagnostics.configurations,
+            plans: diagnostics.plans,
+            observations: diagnostics.observations,
+            score_calls: diagnostics.score_calls,
+            scores: diagnostics.scores,
+            above_threshold: diagnostics.above_threshold,
+        },
+        diagnostics.sample_count,
+        recommendation::SelectionDiagnostics::SAMPLE_ID_SCHEME.to_owned(),
+    ));
+    Ok((ranked, receipt))
 }
 
 fn rule_exploration(
@@ -347,6 +391,10 @@ mod tests {
             let (plan, context) = select(profile, &prior).unwrap();
             assert_eq!(plan.config.lens, lens);
             assert_eq!(context.policy_version, "findings-based-v1");
+            let receipt = context.selection_receipt.as_ref().unwrap();
+            assert_eq!(receipt.producer, SelectionProducer::FindingsContinuation);
+            assert!(receipt.model_stage.is_none());
+            assert!(receipt.used_model.is_none());
             assert!(context.selection_reason.contains(explanation));
             assert!(!context.selection_reason.contains("North"));
             assert_eq!(context.previous_job_id.as_deref(), Some("prior"));
@@ -376,6 +424,9 @@ mod tests {
         let (plan, context) = select(profile, &prior).unwrap();
         assert_eq!(plan.config.lens, Lens::ChangeInvestigation);
         assert_eq!(context.policy_version, "rule-based-v1");
+        let receipt = context.selection_receipt.as_ref().unwrap();
+        assert_eq!(receipt.producer, SelectionProducer::DeterministicRule);
+        assert_eq!(receipt.model_stage, Some(SelectionStage::ModelUnavailable));
 
         let (profile, mut prior) = published_pulse(true, false);
         prior

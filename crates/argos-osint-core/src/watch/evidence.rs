@@ -1,6 +1,7 @@
 //! Deterministic checks and temporal joins. Never treat a host mention as
 //! execution or assign interface counters to an application.
 use super::model;
+use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::Decision;
 use fleetworks_contracts::watch::Kind;
@@ -21,7 +22,7 @@ fn within(earlier: &Observation, event: &Observation, duration: u64) -> bool {
 }
 
 fn same_destination(a: &Observation, b: &Observation) -> bool {
-    a.host.is_some() && a.host == b.host || a.ip.is_some() && a.ip == b.ip
+    nonempty(&a.host).is_some() && a.host == b.host || nonempty(&a.ip).is_some() && a.ip == b.ip
 }
 
 fn baseline(history: &[Observation], row: &Observation) -> (u64, u64, Vec<u64>) {
@@ -62,7 +63,8 @@ pub(super) fn check(
         Action::FileHistory => {
             let mut paths = BTreeSet::new();
             let mut revisions = BTreeSet::new();
-            for old in past.filter(|old| old.kind == Kind::File && old.sha256.is_some()) {
+            for old in past.filter(|old| old.kind == Kind::File && nonempty(&old.sha256).is_some())
+            {
                 if old.sha256 == row.sha256 {
                     paths.insert(&old.subject);
                     note(old);
@@ -83,7 +85,7 @@ pub(super) fn check(
                     (old.kind, row.kind),
                     (Kind::File, Kind::Request) | (Kind::Request, Kind::File)
                 ) && within(old, row, 10 * MINUTE)
-                    && old.host.is_some()
+                    && nonempty(&old.host).is_some()
                     && old.host == row.host
             }) {
                 note(old);
@@ -119,7 +121,7 @@ pub(super) fn check(
             let mut unknown = 0;
             for old in past.filter(|old| old.kind == Kind::Socket && within(old, row, MINUTE)) {
                 note(old);
-                if let Some(name) = &old.app {
+                if let Some(name) = nonempty(&old.app) {
                     known.insert(name);
                 } else {
                     unknown += 1;
@@ -138,19 +140,31 @@ pub(super) fn check(
             )
         }
         Action::ReviewJob => {
+            let job = nonempty(&row.job_id);
             let mut attempts = 0;
+            let mut unknown = 0;
             for old in past.filter(|old| {
                 old.kind == Kind::Request
                     && old.subject == row.subject
                     && same_destination(old, row)
             }) {
-                note(old);
-                attempts += 1;
+                let previous = nonempty(&old.job_id);
+                if job.is_none() || job == previous {
+                    note(old);
+                    attempts += 1;
+                } else if previous.is_none() {
+                    unknown += 1;
+                }
             }
-            format!(
-                "{} earlier attempts by the same tool at this destination. Response unknown.",
-                attempts
-            )
+            if job.is_some() {
+                format!(
+                    "{attempts} earlier attempts by this job at this destination. {unknown} earlier attempts by the same tool have unknown job identity. Response unknown."
+                )
+            } else {
+                format!(
+                    "{attempts} earlier attempts by the same tool at this destination. Job identity and response unknown."
+                )
+            }
         }
         Action::Wait => "No additional local check selected. Resume on new evidence.".to_owned(),
     };
@@ -176,7 +190,7 @@ pub(super) fn observe(history: &[Observation], row: &mut Observation) {
             });
         }
     }
-    if row.kind == Kind::Request && row.host.is_some() {
+    if row.kind == Kind::Request && nonempty(&row.host).is_some() {
         let same = history.iter().rev().filter(|old| {
             old.kind == Kind::Request && same_destination(old, row) && within(old, row, MINUTE)
         });
@@ -190,9 +204,7 @@ pub(super) fn observe(history: &[Observation], row: &mut Observation) {
         return;
     }
     let eligible = row.eligible();
-    let mut input = history[history.len().saturating_sub(32)..].to_vec();
-    input.push(row.clone());
-    let ranked = model::rank(&input, &eligible);
+    let (ranked, inference) = model::rank(history, row, &eligible);
     let selected = ranked
         .first()
         .copied()
@@ -205,6 +217,7 @@ pub(super) fn observe(history: &[Observation], row: &mut Observation) {
         result,
         related,
         model: model::VERSION.to_owned(),
+        inference: Some(inference),
     });
 }
 
@@ -316,5 +329,37 @@ mod tests {
         let mut gap = event(13, Kind::Gap);
         observe(&history, &mut gap);
         assert!(gap.decision.is_none());
+    }
+
+    #[test]
+    fn review_links_only_the_known_job_and_labels_missing_identity() {
+        let focus = Observation {
+            host: Some("relay.invalid".into()),
+            job_id: Some("same-job".into()),
+            ..event(5, Kind::Request)
+        };
+        let row = |id, job_id| Observation {
+            host: focus.host.clone(),
+            job_id,
+            ..event(id, Kind::Request)
+        };
+        let past = [
+            row(1, focus.job_id.clone()),
+            row(2, Some("another-job".into())),
+            row(3, None),
+            row(4, Some(String::new())),
+        ];
+        let (result, links) = check(&past, &focus, Action::ReviewJob);
+        assert_eq!(links, [1]);
+        assert!(result.contains("2 earlier attempts by the same tool have unknown job identity"));
+        assert!(result.contains("Response unknown"));
+
+        let legacy = Observation {
+            job_id: None,
+            ..focus
+        };
+        let (result, links) = check(&past, &legacy, Action::ReviewJob);
+        assert_eq!(links, [4, 3, 2, 1]);
+        assert!(result.contains("Job identity and response unknown"));
     }
 }

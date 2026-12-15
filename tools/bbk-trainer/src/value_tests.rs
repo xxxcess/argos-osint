@@ -106,6 +106,31 @@ fn corroborated_pairs_survive_renaming_and_reordering_through_publication() {
 }
 
 #[test]
+fn reversing_arrival_order_keeps_the_same_joint_sample_with_stable_ids() {
+    let count = 384;
+    let headers = ["entity", "credential"];
+    let values = |i| vec![Some(format!("E{}", i / 4)), Some(format!("C{}", i / 4))];
+    let (original, data, rows) = fixture(&headers, count, values);
+    let mut reordered = Checkpoint::new(original.scope.clone(), &data, "profile".into());
+    for row in rows.iter().rev() {
+        reordered.joint_sample.observe(&mut reordered.columns, row);
+        reordered.rows_profiled += 1;
+        reordered.stored_value_bytes +=
+            (row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>()) as u64;
+    }
+    let (reassigned, _, _) = fixture(&headers, count, |i| values(count - 1 - i));
+    let sample = |profile: &Checkpoint| serde_json::to_value(&profile.joint_sample).unwrap();
+    assert_eq!(sample(&original), sample(&reordered));
+    assert_ne!(sample(&original), sample(&reassigned));
+    let observation = |profile: &Checkpoint| {
+        let config = recommendation::link_config(profile).unwrap();
+        let plan = recommendation::plan(profile, config).unwrap().unwrap();
+        serde_json::to_value(recommendation::enriched_observation(profile, &plan).unwrap()).unwrap()
+    };
+    assert_eq!(observation(&original), observation(&reordered));
+}
+
+#[test]
 fn informative_pair_outranks_wide_named_decoys() {
     let mut names: Vec<_> = (0..62).map(|i| format!("vendor_code_{i}")).collect();
     names.extend(["x".to_owned(), "y".to_owned()]);

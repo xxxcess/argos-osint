@@ -64,6 +64,10 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    pub(crate) fn artifact_identity(&self) -> &str {
+        &self.identity
+    }
+
     pub(crate) fn load(bytes: &[u8]) -> Result<Self> {
         ensure!(
             bytes.len() <= MAX_ARTIFACT_BYTES,
@@ -146,7 +150,7 @@ impl Model {
         self.weights.schema == "profile-bottom-k-v2"
     }
 
-    fn score(&self, observation: &Observation) -> Option<f32> {
+    pub(crate) fn score(&self, observation: &Observation) -> Option<f32> {
         let fields = &observation.fields;
         if !fields.valid()
             || !fields.eligible
@@ -176,17 +180,22 @@ impl Model {
         }
         let hidden: [f32; WIDTH] =
             std::array::from_fn(|i| weights.hidden.output(&input, i).max(0.0));
-        Some(weights.scorer.output(&hidden, 0))
+        let logit = weights.scorer.output(&hidden, 0);
+        logit.is_finite().then_some(logit)
     }
 
-    pub(crate) fn rank(&self, observation: &Observation) -> Option<f32> {
-        let threshold = if observation.fields.lens == Lens::EntityLinkReview {
+    pub(crate) fn cutoff(&self, lens: Lens) -> f32 {
+        if lens == Lens::EntityLinkReview {
             self.weights
                 .link_threshold
                 .unwrap_or(self.weights.threshold)
         } else {
             self.weights.threshold
-        };
-        self.score(observation).filter(|v| *v > threshold)
+        }
+    }
+
+    pub(crate) fn rank(&self, observation: &Observation) -> Option<f32> {
+        self.score(observation)
+            .filter(|v| *v > self.cutoff(observation.fields.lens))
     }
 }

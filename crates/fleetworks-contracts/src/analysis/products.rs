@@ -9,6 +9,7 @@ use super::AnalysisScope;
 use super::Lens;
 use super::RunMode;
 use super::RunStatus;
+use super::SelectionReceipt;
 
 /// Eligibility is independent of whether a user has run a product.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -261,6 +262,9 @@ pub struct ProductBuildPlan {
     pub recipe_version: String,
     pub recommendation_policy_version: String,
     pub contributing_lenses: Vec<Lens>,
+    /// Exact selector provenance for recommendations. An edited build is validated separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_receipt: Option<SelectionReceipt>,
 }
 
 impl ProductBuildPlan {
@@ -282,6 +286,7 @@ impl ProductBuildPlan {
             recipe_version: String::new(),
             recommendation_policy_version: String::new(),
             contributing_lenses: vec![lens],
+            selection_receipt: None,
         }
     }
 }

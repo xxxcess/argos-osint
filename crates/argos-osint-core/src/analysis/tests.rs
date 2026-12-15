@@ -17,6 +17,7 @@ use super::Source;
 use super::Stage;
 use super::StageStatus;
 use super::Verification;
+use super::VerificationReceipt;
 
 #[test]
 fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
@@ -103,19 +104,21 @@ fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
         let verified = replay.run_stage(Stage::Verify, lens, &findings);
         assert_eq!(verified.receipt.status, StageStatus::Complete);
         assert_eq!(verified.findings[0].verification, Verification::Verified);
+        assert_eq!(
+            verified.receipt.verification,
+            Some(VerificationReceipt::Passed {
+                cited_rows: verified.findings[0].evidence.len(),
+            })
+        );
         findings
             .iter_mut()
             .find(|finding| finding.title == title)
             .expect("stored product")
             .evidence
             .push("another-revision/row".to_owned());
-        assert_eq!(
-            replay
-                .run_stage(Stage::Verify, lens, &findings)
-                .receipt
-                .status,
-            StageStatus::Failed,
-        );
+        let rejected = replay.run_stage(Stage::Verify, lens, &findings).receipt;
+        assert_eq!(rejected.status, StageStatus::Failed);
+        assert_eq!(rejected.verification, Some(VerificationReceipt::Failed));
     }
 }
 

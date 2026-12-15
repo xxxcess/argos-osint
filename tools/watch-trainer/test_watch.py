@@ -52,6 +52,16 @@ class WatchTests(unittest.TestCase):
         np.testing.assert_array_equal(encode([event]), encode([future, enriched]))
         self.assertFalse(np.array_equal(encode([event]), encode([dict(future, at_ms=9999), event])))
 
+    def test_empty_optional_strings_equal_missing_in_features_and_eligibility(self):
+        optional = {key: "" for key in ("host", "ip", "sha256", "app")}
+        file = record("file", "synthetic.csv", 10000)
+        request = record("request", "tool", 9999)
+        empty = dict(file, **optional)
+        omitted = {k: v for k, v in file.items() if k not in optional}
+        self.assertEqual(eligible(empty), eligible(omitted))
+        self.assertEqual([action for action, yes in zip(ACTIONS, eligible(empty)) if yes], ["wait"])
+        np.testing.assert_array_equal(encode([request, omitted]), encode([dict(request, **optional), empty]))
+
     def test_each_layer_gradient(self):
         events = [episode("train", i)["observations"] for i in range(12)]
         x = np.stack([encode(e) for e in events])

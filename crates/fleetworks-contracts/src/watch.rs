@@ -52,6 +52,17 @@ pub enum Action {
 }
 
 impl Action {
+    /// Stable action and bit order for the policy's eligibility mask.
+    pub const INFERENCE_ORDER: [Self; 7] = [
+        Self::FileHistory,
+        Self::LinkHost,
+        Self::Baseline,
+        Self::Applications,
+        Self::Destination,
+        Self::ReviewJob,
+        Self::Wait,
+    ];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::FileHistory => "Compare file history",
@@ -73,6 +84,62 @@ pub struct Decision {
     pub model: String,
     /// Earlier evidence only. The containing observation is the decision cutoff.
     pub related: Vec<u64>,
+    /// Absent on records saved before inference receipts were introduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<InferenceReceipt>,
+}
+
+/// Why the local selector returned the recorded action.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InferenceReason {
+    ModelSelected,
+    ModelWait,
+    LowConfidence,
+    #[default]
+    ModelUnavailable,
+    WaitOnlyEligible,
+}
+
+/// Model history coverage within the registered workstation's bounded context.
+/// Only the most recent 32 arrival slots are checked for gaps and causal age.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InferenceCoverage {
+    pub retained: u8,
+    pub dropped_by_history_limit: u16,
+    pub dropped_by_bucket_limit: u8,
+    pub excluded_by_arrival_cutoff: u8,
+    pub excluded_by_time_cutoff: u8,
+    pub observed_gaps: u8,
+    pub retained_gaps: u8,
+}
+
+/// The leading eligible output before confidence fallback. Scores are stored
+/// in millionths for compact, comparable receipts with finite values.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InferenceScores {
+    pub top_action: Action,
+    pub top_logit_millionths: i32,
+    pub runner_up_margin_millionths: i32,
+    pub confidence_millionths: u32,
+    pub threshold_millionths: u32,
+}
+
+/// Bounded diagnostics for a single local selection. The parent decision
+/// records the model schema, final action and deterministic check result.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InferenceReceipt {
+    pub version: u8,
+    pub feature_schema: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_sha256: Option<String>,
+    pub cutoff_id: u64,
+    pub eligible_mask: u8,
+    pub reason: InferenceReason,
+    pub coverage: InferenceCoverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scores: Option<InferenceScores>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -100,17 +167,18 @@ pub struct Observation {
 }
 
 impl Observation {
+    #[must_use]
     pub fn eligible(&self) -> Vec<Action> {
         let mut actions = Vec::new();
         match self.kind {
             Kind::File | Kind::Request => {
-                if self.kind == Kind::File && self.sha256.is_some() {
+                if self.kind == Kind::File && nonempty(&self.sha256).is_some() {
                     actions.push(Action::FileHistory);
                 }
                 if self.kind == Kind::Request {
                     actions.push(Action::ReviewJob);
                 }
-                if self.host.is_some() {
+                if nonempty(&self.host).is_some() {
                     actions.extend([Action::LinkHost, Action::Destination]);
                 }
             }
@@ -121,6 +189,13 @@ impl Observation {
         actions.push(Action::Wait);
         actions
     }
+}
+
+/// Empty optional observation strings represent missing data. Other strings
+/// retain their recorded value, including whitespace in a file or app name.
+#[must_use]
+pub fn nonempty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.is_empty())
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -188,6 +263,7 @@ mod tests {
                 id: 8,
                 kind: Kind::Request,
                 detail: "HTTP attempt · previous-job · outcome unknown".into(),
+                decision: Some(Decision::default()),
                 ..Observation::default()
             }],
             ..Snapshot::default()
@@ -195,9 +271,31 @@ mod tests {
         let payload = serde_json::to_value(&snapshot).unwrap();
         assert!(payload.get("session_after_id").is_none());
         assert!(payload["observations"][0].get("job_id").is_none());
+        assert!(payload["observations"][0]["decision"]
+            .get("inference")
+            .is_none());
         assert_eq!(
             serde_json::from_value::<Snapshot>(payload).unwrap(),
             snapshot
+        );
+    }
+
+    #[test]
+    fn empty_optional_strings_cannot_create_eligible_actions() {
+        let file = Observation {
+            kind: Kind::File,
+            host: Some(String::new()),
+            sha256: Some(String::new()),
+            ..Observation::default()
+        };
+        assert_eq!(file.eligible(), [Action::Wait]);
+        assert_eq!(
+            Observation {
+                kind: Kind::Request,
+                ..file
+            }
+            .eligible(),
+            [Action::ReviewJob, Action::Wait]
         );
     }
 }

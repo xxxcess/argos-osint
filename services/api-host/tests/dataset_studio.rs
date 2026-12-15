@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use fleetworks_contracts::analysis::{
     AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetProfile,
-    FindingData, Lens, RunMode, RunStatus, Stage, StageStatus, Verification,
+    FindingData, Lens, RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus,
+    Verification, VerificationReceipt,
 };
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;

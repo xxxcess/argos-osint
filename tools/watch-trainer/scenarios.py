@@ -19,9 +19,9 @@ SEED = 913577
 
 def eligible(event):
     choices = ["wait"]
-    if event["kind"] == "file" and event["sha256"]:
+    if event["kind"] == "file" and event.get("sha256"):
         choices.append("file_history")
-    if event["kind"] in ("file", "request") and event["host"]:
+    if event["kind"] in ("file", "request") and event.get("host"):
         choices.extend(["link_host", "destination"])
     if event["kind"] == "request":
         choices.append("review_job")
@@ -40,23 +40,29 @@ def features(row, focus, current):
     matches = ("host", "ip", "sha256", "subject", "app")
     rates = [min(1., math.log2(1 + row[k] / duration) / 30) if duration else 0.
              for k in ("sent", "received")]
-    return [*(row["kind"] == k for k in KINDS), *(bool(row[k]) for k in keys),
-            *(not current and bool(row[k]) and row[k] == focus[k] for k in matches),
+    return [*(row["kind"] == k for k in KINDS), *(bool(row.get(k)) for k in keys),
+            *(not current and bool(row.get(k)) and row[k] == focus.get(k) for k in matches),
             *rates, min(1., duration / 60), math.log2(1 + age) / 12, current]
+
+
+def retained_rows(events):
+    focus = events[-1]
+    slots = [0] * 4
+    for row in reversed(events[-33:-1]):
+        age = focus["at_ms"] - row["at_ms"]
+        if (focus["id"] and row["id"] >= focus["id"]) or not 0 <= age <= 3_600_000:
+            continue
+        index = sum(age <= t for t in (15_000, 60_000, 600_000))
+        if slots[index] < 8:
+            yield index, slots[index], row
+            slots[index] += 1
 
 
 def encode(events):
     focus = events[-1]
     frames = np.zeros((5, 8, len(FEATURES)))
-    slots = [0] * 4
-    for row in reversed(events[-33:-1]):
-        age = focus["at_ms"] - row["at_ms"]
-        if not 0 <= age <= 3_600_000:
-            continue
-        index = sum(age <= t for t in (15_000, 60_000, 600_000))
-        if slots[index] < 8:
-            frames[index, slots[index]] = features(row, focus, False)
-            slots[index] += 1
+    for index, slot, row in retained_rows(events):
+        frames[index, slot] = features(row, focus, False)
     frames[-1, 0] = features(focus, focus, True)
     return frames
 

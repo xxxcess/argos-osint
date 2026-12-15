@@ -8,6 +8,7 @@ use super::Lens;
 use super::ProfileColumn;
 use super::PublishedProduct;
 use super::RunStatus;
+use super::SelectionReceipt;
 use super::Stage;
 use super::StageStatus;
 
@@ -29,6 +30,9 @@ pub struct ExplorationContext {
     /// Run that this selection followed, when a verified run was advanced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_job_id: Option<String>,
+    /// Exact selector provenance when recorded during admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_receipt: Option<SelectionReceipt>,
 }
 
 impl ExplorationContext {
@@ -50,6 +54,7 @@ impl ExplorationContext {
             selection_reason,
             policy_version: "rule-based-v1".to_owned(),
             previous_job_id: None,
+            selection_receipt: None,
         }
     }
 }

@@ -74,9 +74,12 @@ use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::SelectionProducer;
+use fleetworks_contracts::analysis::SelectionStage;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::VerificationReceipt;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE;
@@ -1827,6 +1830,10 @@ async fn verify_analysis_exploration(
     assert_eq!(started.context.rows_profiled, 4);
     assert!(started.context.eligible_lenses.contains(&started.run.lens));
     assert_eq!(started.context.policy_version, "rule-based-v1");
+    let selection = started.context.selection_receipt.as_ref().unwrap();
+    assert_eq!(selection.producer, SelectionProducer::DeterministicRule);
+    assert_eq!(selection.model_stage, Some(SelectionStage::NoConfiguration));
+    assert!(selection.used_model.is_none());
     assert_eq!(started.run.scope.revision, scope.revision);
 
     let stale_scope = AnalysisScope::new(scope.dataset.clone(), "other-revision".to_owned());
@@ -1872,6 +1879,13 @@ async fn verify_analysis_exploration(
     assert_eq!(publication.job_id, completed.run.job_id);
     assert_eq!(publication.lens, completed.run.lens);
     assert_eq!(completed.context, started.context);
+    assert!(completed.run.receipts.iter().any(|receipt| {
+        receipt.stage == Stage::Verify
+            && matches!(
+                receipt.verification,
+                Some(VerificationReceipt::Passed { .. })
+            )
+    }));
     assert_eq!(
         client.analysis(latest.clone()).await,
         Ok(AnalysisResponse::Exploration(Some(completed.clone())))

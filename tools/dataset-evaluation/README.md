@@ -1,7 +1,8 @@
 # Fleetworks real-data evaluation set v1
 
-Reserve these eight public snapshots for final evaluation. Keep all files here out of
-training, calibration, synthetic template design, prompt tuning and checkpoint selection.
+Use these eight public snapshots for factual and admission regression. Keep the
+snapshots and their reference answers out of model fitting. Release decisions
+use a separately sealed panel. [Qualification protocol](qualification-v2/README.md)
 The collection contains 4,668 source rows and 17 questions. It measures exact factual
 answers on small, varied tables. It cannot by itself establish large-file throughput,
 ranking quality, free-form explanation quality or prior exposure in third-party models.
@@ -33,13 +34,11 @@ answers using independent SQL calculations. It does not run Fleetworks or award 
 model score. The second command also tests rejection of altered files and malformed
 submissions.
 
-Freeze the candidate and its settings before exposing it to any holdout data.
-Give it only the questions in [tasks.json](tasks.json) and the named CSV files
-under `snapshots/`. Each dataset ID is the CSV stem. Keep the grader isolated.
-Record the run ID, checkpoint hash, evaluation revision, settings and responses.
-Use the same question and computation budgets across candidates. Score once for
-a release decision. If these cases influence development, retire them from final
-evaluation and qualify the next release on a fresh holdout.
+For factual regression, give the candidate the questions and the named CSV
+files under `snapshots/`. Each dataset ID is the CSV stem. Keep the grader
+isolated and record the run ID, checkpoint hash, evaluation revision, settings
+and responses. Use the same question and computation budgets across candidates.
+[Frozen questions](tasks.json)
 
 Provide one JSON object keyed by task ID. Answers are exact JSON numbers or
 case-sensitive strings as requested. Use null for abstentions. A partial example follows.

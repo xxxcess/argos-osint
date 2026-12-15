@@ -107,6 +107,8 @@ Provide `cases.jsonl` with one row per case. Rows carry `case_id`, `session_id`,
 
 The scorer checks 3,200 multi-choice primary cases and 256 Wait-only contract cases. It reports template/episode-clustered intervals, positive target denominators, ambiguity, false and missed actions, and causal or deterministic result discrepancies. Panel passage is one qualification input. Legacy paired regression, session replay utility and redundancy, native resource measurements, and packaging evidence remain separate gates.
 
+For the VIG-2 readiness gate, run `python -B tools/watch-trainer/readiness_vigil.py /path/to/sealed-vigil-run` in the evaluator workspace. It invokes the same frozen grader and additionally requires at least 95% macro preference accuracy. The grader checks every Wait-only control for eligibility and correct results. The readiness report contains aggregate metrics and digests only. Keep the sealed cases and individual outcomes with the evaluator.
+
 ## Open development challenge
 
 Run from the repository root with the trainer's NumPy environment.

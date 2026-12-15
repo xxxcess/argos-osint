@@ -616,6 +616,15 @@ def _verify_bundled_datasets(manifest, resources, sizes):
             raise ValueError(f"Native archive is missing a matching default dataset resource: {name}")
 
 
+# Optional release inputs under --resources. Record only files that are
+# actually staged. A desktop-only build can lack the release model set.
+MODEL_RESOURCES = {
+    "dense": "models/dense/analysis-deep-sets.json",
+    "vigil": "models/vigil/v1.json",
+    "bbk": "models/bbk/fleetworks-moe.pt",
+}
+
+
 def _validate_resource_tree(resources):
     if resources.is_symlink() or not resources.is_dir():
         raise ValueError("Native resource directory is missing or a symlink")
@@ -623,6 +632,8 @@ def _validate_resource_tree(resources):
         if path.is_symlink():
             raise ValueError("Native resources cannot include symlinks")
         if path.is_file() and path.name != "Info.plist":
+            if path.relative_to(resources).as_posix() in MODEL_RESOURCES.values():
+                continue
             if path.suffix.lower() not in (".icns", ".png", ".jpg", ".jpeg", ".svg", ".metallib"):
                 raise ValueError(f"Unexpected native resource type: {path.name}")
 
@@ -1051,6 +1062,18 @@ def package_native(destination, binary, resources, *, version, target, revision,
             bundle_resources = bundled_resources
             embedded_manifest = bundled_resources / "fleetworks-manifest.json"
         _bundle_default_datasets(bundle_resources, dataset_pins)
+        model_paths = {}
+        for model, relative in MODEL_RESOURCES.items():
+            source = resources / relative
+            if not source.exists():
+                continue
+            if not source.is_file() or not 0 < source.stat().st_size <= MAX_NATIVE_UNPACKED_BYTES:
+                raise ValueError(f"Invalid native model resource: {relative}")
+            staged = bundle_resources / relative
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, staged)
+            staged.chmod(0o644)
+            model_paths[model] = staged.relative_to(app).as_posix()
         if pack_receipt is not None:
             manifest["inbox_qa_pack"] = _bundle_inbox_pack(app, inbox_pack_archive, pack_receipt, target)
         elif retained_pack is not None:
@@ -1068,6 +1091,11 @@ def package_native(destination, binary, resources, *, version, target, revision,
             if path.is_file():
                 name = path.relative_to(app).as_posix()
                 manifest["files"][name] = verified_digests.get(name) or sha256(path)
+        if model_paths:
+            manifest["model_assets"] = {
+                model: {"relative_path": name, "sha256": manifest["files"][name]}
+                for model, name in model_paths.items()
+            }
         _write_json(embedded_manifest, manifest)
         sizes = {path.relative_to(app).as_posix(): path.stat().st_size for path in app.rglob("*") if path.is_file()}
         unpacked_bytes = sum(sizes.values())

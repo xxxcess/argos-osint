@@ -3,7 +3,7 @@
 
 Supports both Dataset Studio (`qualification-v2` / dev manifest JSON) and Vigil
 (`holdout_v2` JSON/JSONL or run directories) formats. Exits non-zero on any
-cross-split leak/overlap or within-sealed integrity violation.
+cross-split leak, missing case coverage, or within-sealed integrity violation.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 def normalize_hash(dimension: str, value: object) -> str | None:
     """Return a canonical 64-hex SHA-256 cluster hash for a non-empty identifier."""
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or value == {}:
         return None
     if isinstance(value, (int, float)):
         raw = str(value).strip()
@@ -57,16 +57,19 @@ def _add_hashes(
     path_label: str,
     record_id: str,
     field: str,
-) -> None:
+) -> bool:
+    added = False
     for item in _iter_values(values):
         digest = normalize_hash(dimension, item)
         if digest is None:
             continue
+        added = True
         buckets[dimension][digest].append({
             "path": path_label,
             "record_id": record_id,
             "field": field,
         })
+    return added
 
 
 def _extract_time_period(record: dict) -> list[object]:
@@ -124,8 +127,6 @@ def _extract_device_sessions(record: dict) -> list[object]:
         "device_id",
         "device_ids",
         "device_hash",
-        "template_id",
-        "template_ids",
     ):
         if key in record and record[key] is not None:
             values.append(record[key])
@@ -153,6 +154,36 @@ def _extract_sources(record: dict) -> list[object]:
         if key in record and record[key] is not None and not isinstance(record[key], dict):
             values.append(record[key])
     return values
+
+
+def _audit_case(
+    buckets: dict[str, dict[str, list[dict[str, str]]]],
+    path_label: str,
+    record_id: str,
+    records: list[tuple[str, dict]],
+    integrity_errors: list[str],
+) -> None:
+    # A Vigil case may distribute its identifiers across focus and arrivals.
+    # Only count usable hashes from this case, including repeated group IDs.
+    extractors = {
+        "source": _extract_sources,
+        "entity": _extract_entities,
+        "time_period": _extract_time_period,
+        "device_session": _extract_device_sessions,
+    }
+    missing = set(DIMENSIONS)
+    for prefix, record in records:
+        for dimension, extract in extractors.items():
+            if _add_hashes(buckets, dimension, extract(record), path_label=path_label,
+                           record_id=record_id, field=prefix + dimension):
+                missing.discard(dimension)
+        # Check for repeated templates without treating them as session identifiers.
+        _add_hashes(buckets, "device_session", [record.get("template_id"), record.get("template_ids")],
+                    path_label=path_label, record_id=record_id, field=prefix + "template_id")
+    if missing:
+        integrity_errors.append(
+            f"{path_label}: case {record_id!r} missing split evidence for {', '.join(sorted(missing))}"
+        )
 
 
 def _detect_format(path: Path, data: object, requested_format: str) -> str:
@@ -220,6 +251,10 @@ def _ingest_studio(
     else:
         raise ValueError(f"Unsupported Studio payload in {path_label}")
 
+    # Development manifests may supplement a panel with dataset hashes alone.
+    if not cases and (split_role == "sealed" or not (datasets or sources or dev_only)):
+        integrity_errors.append(f"{path_label}: empty Studio panel")
+
     if isinstance(dev_only, dict):
         for key in ("manifest_sha256", "input_sha256"):
             if key in dev_only:
@@ -269,14 +304,7 @@ def _ingest_studio(
                 integrity_errors.append(
                     f"{path_label}: sealed case {record_id!r} has non-sealed partition {partition!r}"
                 )
-        _add_hashes(buckets, "source", _extract_sources(case),
-                    path_label=path_label, record_id=record_id, field="source")
-        _add_hashes(buckets, "entity", _extract_entities(case),
-                    path_label=path_label, record_id=record_id, field="entity")
-        _add_hashes(buckets, "time_period", _extract_time_period(case),
-                    path_label=path_label, record_id=record_id, field="time_period")
-        _add_hashes(buckets, "device_session", _extract_device_sessions(case),
-                    path_label=path_label, record_id=record_id, field="device_session")
+        _audit_case(buckets, path_label, record_id, [("", case)], integrity_errors)
 
 
 def _ingest_vigil(
@@ -301,6 +329,8 @@ def _ingest_vigil(
     primary_sessions: set[str] = set()
     template_strata: dict[str, set[str]] = defaultdict(set)
 
+    if not rows:
+        integrity_errors.append(f"{path_label}: empty Vigil panel")
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             integrity_errors.append(f"{path_label}: row #{idx} must be a JSON object")
@@ -323,40 +353,14 @@ def _ingest_vigil(
                 if isinstance(template_id, str) and template_id and isinstance(stratum, str) and stratum:
                     template_strata[template_id].add(stratum)
 
-        _add_hashes(buckets, "source", _extract_sources(row),
-                    path_label=path_label, record_id=record_id, field="source")
-        _add_hashes(buckets, "entity", _extract_entities(row),
-                    path_label=path_label, record_id=record_id, field="entity")
-        _add_hashes(buckets, "time_period", _extract_time_period(row),
-                    path_label=path_label, record_id=record_id, field="time_period")
-        _add_hashes(buckets, "device_session", _extract_device_sessions(row),
-                    path_label=path_label, record_id=record_id, field="device_session")
-
-        # Also inspect nested focus and evidence_arrivals for entity/host/session/time/source fields.
+        records = [("", row)]
         focus = row.get("focus")
         if isinstance(focus, dict):
-            _add_hashes(buckets, "source", _extract_sources(focus),
-                        path_label=path_label, record_id=record_id, field="focus.source")
-            _add_hashes(buckets, "entity", _extract_entities(focus),
-                        path_label=path_label, record_id=record_id, field="focus.entity")
-            _add_hashes(buckets, "time_period", _extract_time_period(focus),
-                        path_label=path_label, record_id=record_id, field="focus.time_period")
-            _add_hashes(buckets, "device_session", _extract_device_sessions(focus),
-                        path_label=path_label, record_id=record_id, field="focus.device_session")
-
+            records.append(("focus.", focus))
         arrivals = row.get("evidence_arrivals")
         if isinstance(arrivals, list):
-            for arrival in arrivals:
-                if not isinstance(arrival, dict):
-                    continue
-                _add_hashes(buckets, "source", _extract_sources(arrival),
-                            path_label=path_label, record_id=record_id, field="arrival.source")
-                _add_hashes(buckets, "entity", _extract_entities(arrival),
-                            path_label=path_label, record_id=record_id, field="arrival.entity")
-                _add_hashes(buckets, "time_period", _extract_time_period(arrival),
-                            path_label=path_label, record_id=record_id, field="arrival.time_period")
-                _add_hashes(buckets, "device_session", _extract_device_sessions(arrival),
-                            path_label=path_label, record_id=record_id, field="arrival.device_session")
+            records.extend(("arrival.", arrival) for arrival in arrivals if isinstance(arrival, dict))
+        _audit_case(buckets, path_label, record_id, records, integrity_errors)
 
     if split_role == "sealed":
         for template_id, strata in sorted(template_strata.items()):
@@ -405,6 +409,10 @@ def audit_splits(
                               buckets=buckets, integrity_errors=integrity_errors)
             else:
                 raise ValueError(f"Unsupported format {fmt!r} for {path_label}")
+
+        missing = [dim for dim in DIMENSIONS if not buckets[dim]]
+        if missing:
+            integrity_errors.append(f"{split_role} split missing evidence for {', '.join(missing)}")
 
     leaks: list[dict[str, object]] = []
     summary: dict[str, dict[str, int]] = {}

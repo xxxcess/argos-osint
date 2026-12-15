@@ -534,6 +534,25 @@ class ThreeTargetManifestValidationTests(unittest.TestCase):
                 self.assertFalse(report["ok"])
                 self.assertTrue(any(f"missing required model asset {model_name!r}" in e for e in report["errors"]))
 
+    def test_worker_requires_architecture_metadata_or_matching_binary(self):
+        manifests, bundles, data = self._build_all_three()
+        for target, manifest in data.items():
+            del manifest["inbox_qa_pack"]["worker_architecture"]
+            manifests[target].write_text(json.dumps(manifest), encoding="utf-8")
+        paths = list(manifests.values())
+        with self.assertRaisesRegex(ValueError, "missing assistant worker architecture"):
+            fleetworks_verify.validate_package_manifests(paths, strict=True)
+        report = fleetworks_verify.validate_package_manifests(paths, bundle_dirs=bundles)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_model_digest_requires_a_file_in_the_bundle_inventory(self):
+        manifests, _, data = self._build_all_three()
+        target = "linux-x86_64"
+        del data[target]["model_assets"]["dense"]["relative_path"]
+        manifests[target].write_text(json.dumps(data[target]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unsafe path for model asset 'dense'"):
+            fleetworks_verify.validate_package_manifests(list(manifests.values()), strict=True)
+
     def test_wrong_worker_architecture_fails_manifest_and_on_disk_checks(self):
         manifests, bundles, data = self._build_all_three()
         # Manifest-level wrong worker architecture on macos-aarch64.

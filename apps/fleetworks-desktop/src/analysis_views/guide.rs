@@ -68,6 +68,15 @@ fn source(dataset: &DatasetRef, profile: &DatasetProfile, kit: &Kit) -> El {
             .wrap(),
         );
     }
+    let fields: Vec<_> = profile
+        .columns
+        .iter()
+        .take(4)
+        .map(|c| c.name.clone())
+        .collect();
+    if !fields.is_empty() {
+        body = body.child(super::field_chips(&fields, kit).key("analysis-guide-fields"));
+    }
     if let Some(total) = profile.total_rows.filter(|total| *total >= rows) {
         body = body
             .child(coverage(

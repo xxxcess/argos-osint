@@ -574,9 +574,34 @@ fn studio_products(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let recommended = products
-        .iter()
-        .filter(|product| product.status == ProductStatus::Recommended);
+    // A matching plan and product share one card. Keep independent attempts
+    // visible because their retry and resume actions belong to distinct slots.
+    let builds = &state.analysis.builds;
+    let scope = state.analysis.scope.as_ref();
+    let combined = match &builds.recommendation {
+        Load::Ready(Some(plan))
+            if state.product_build_supported()
+                && state.analysis.profile_completed()
+                && builds.history_error.is_none()
+                && builds
+                    .attempt(scope, ProductBuildAction::Recommended)
+                    .is_none()
+                && builds
+                    .attempt(scope, ProductBuildAction::Lens(plan.config.lens))
+                    .is_none()
+                && state.analysis.published_product(plan.config.lens).is_none()
+                && state.analysis.current_run(plan.config.lens).is_none()
+                && products.iter().any(|product| {
+                    product.status == ProductStatus::Recommended && product.lens == plan.config.lens
+                }) =>
+        {
+            Some(plan.config.lens)
+        }
+        _ => None,
+    };
+    let recommended = products.iter().filter(|product| {
+        product.status == ProductStatus::Recommended && Some(product.lens) != combined
+    });
     let mut other = products
         .iter()
         .filter(|product| product.status != ProductStatus::Recommended)
@@ -592,7 +617,7 @@ fn studio_products(
         .child(heading("Recommended products", kit).role("heading"))
         .child(
             product_list("analysis-product-list")
-                .child(build::recommendation(state, preferences, kit))
+                .child(build::recommendation(state, combined, preferences, kit))
                 .children(
                     recommended.map(|product| product_row(Some(state), product, preferences, kit)),
                 ),

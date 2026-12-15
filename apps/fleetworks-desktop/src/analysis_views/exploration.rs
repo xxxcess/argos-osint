@@ -1555,18 +1555,31 @@ fn finding_visual(
             .gap(6.0)
             .w_full()
             .min_w(0.0)
-            .child(quiet(cue, kit).role("status").wrap_anywhere())
-            .child(visual)
             .child(
-                ActionButton::new(action)
-                    .key("analysis-studio-compare")
-                    .on_press(move |state: &mut State| {
-                        if let Some(exploration) = &mut state.analysis.exploration {
-                            exploration.studio.compare_counts = show_counts;
-                        }
-                    })
-                    .build(kit, preferences, None),
+                rune::row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        quiet(cue, kit)
+                            .role("status")
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        ActionButton::new(action)
+                            .key("analysis-studio-compare")
+                            .on_press(move |state: &mut State| {
+                                if let Some(exploration) = &mut state.analysis.exploration {
+                                    exploration.studio.compare_counts = show_counts;
+                                }
+                            })
+                            .build(kit, preferences, None),
+                    ),
             )
+            .child(visual)
     } else if chart.is_some_and(|data| visuals::percentage_bars(data) && data.marks.len() > 1) {
         rune::col().gap(6.0).w_full().min_w(0.0)
             .child(quiet("Count comparison unavailable. Each percentage needs a matching count and eligible total for the same series.", kit).wrap_anywhere())

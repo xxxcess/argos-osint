@@ -2205,6 +2205,10 @@ mod tests {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("profile", size);
             assert!(view.find("analysis-guide").is_some());
+            assert!(view.find("analysis-guide-fields").is_some());
+            assert!(view.find("analysis-build-recommended").is_some());
+            assert!(view.find("analysis-product-pulse-build").is_none());
+            assert!(view.find("analysis-product-pulse-open").is_some());
             press(&mut view, "analysis-guide-next");
             assert!(view.find("analysis-guide-present").is_some());
             press(&mut view, "analysis-guide-field");

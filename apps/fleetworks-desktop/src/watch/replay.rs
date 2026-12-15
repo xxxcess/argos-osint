@@ -68,10 +68,10 @@ impl WatchState {
 impl State {
     pub(super) fn select_replay_record(&mut self, id: u64, from_feed: bool, tx: &mut Tx) {
         if self.watch.screen != Some(Screen::Replay)
-            || !self
+            || self
                 .watch
                 .record(id)
-                .is_some_and(|record| record.decision.is_some())
+                .is_none_or(|record| record.decision.is_none())
             || !self.focus_vigil_record(id, tx)
         {
             return;

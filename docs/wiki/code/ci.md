@@ -8,14 +8,14 @@ The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects che
 
 | Event | Checks | Output |
 | --- | --- | --- |
-| PR opened, synchronized, marked ready or reopened into `dev`, `nightly`, `main` or an open parent branch | First-pass Linux x86_64 native, AMD64 backend and policy checks. Selected Intel and Apple Silicon jobs start in parallel for same-repository PRs | Selected debug apps, tests and fixtures |
+| PR opened, synchronized, marked ready or reopened into `dev`, `nightly`, `main` or a stacked parent branch | First-pass Linux x86_64 native, AMD64 backend and policy checks. Selected Intel and Apple Silicon jobs start in parallel for same-repository PRs | Selected debug apps, tests and fixtures |
 | When first-pass **Fleetworks required** succeeds | Dispatch second pass for the same PR head and base. Wait for selected Mac results while running the remaining selected lanes | Remaining tests, fixtures and debug artifacts |
 | Push to `nightly` | Selected checks and artifact gates | Versioned GitHub assets and GHCR images; `nightly` channel |
 | Push to `dev` or `main` | Selected checks and artifact gates | Versioned GitHub assets and GHCR images; `stable` channel |
 | Manual Fleetworks dispatch | Full or exact-base scoped checks | Evidence only; no channel publication |
 | Direct embedded / mutation dispatch | Explicit compatibility / diagnostic matrix | Diagnostic evidence only |
 
-For a same-repository stacked PR, the base branch must be the exact head of an open parent PR. Opening, reopening, marking ready or pushing to the child runs the first pass. After **Fleetworks required** succeeds on a non-draft child, an isolated job rechecks the head and base and dispatches the second pass automatically. Selected Linux checks run first, including affected Inbox smoke tests. Both selected Mac builds start alongside Linux. The second pass verifies their results and reuses the packages. Publication and Nightly-only image permissions stay unchanged. If the parent advances, sync it into the child and push to refresh the gate.
+For a same-repository stacked PR, the base branch must be the exact head of an open or merged parent PR. Opening, reopening, marking ready or pushing to the child runs the first pass. After **Fleetworks required** succeeds on a non-draft child, an isolated job rechecks the head and base and dispatches the second pass automatically. Selected Linux checks run first, including affected Inbox smoke tests. Both selected Mac builds start alongside Linux. The second pass verifies their results and reuses the packages. Publication and Nightly-only image permissions stay unchanged. If the parent advances, sync it into the child and push to refresh the gate.
 
 PR synchronization covers each feature or fix push. The second pass is a dispatch of the same workflow. Commit-policy title/body edits and path-scoped dataset integrity retain their own triggers. No independent scheduled full rebuild, retired terminal build, duplicate candidate workflow or automatic Release Please PR remains.
 

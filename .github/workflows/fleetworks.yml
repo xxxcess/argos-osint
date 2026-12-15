@@ -191,35 +191,42 @@ jobs:
       inbox-qa: true
       review-pr: ${{ needs.macos_preview_scope.outputs.review_pr }}
 
+  # Keep this ancestor successful on dispatch and push. A skipped job also
+  # skips descendants with implicit success(), including Core and Mac reuse.
   stack:
-    name: Identify stacked review
-    if: >-
-      github.event_name == 'pull_request' &&
-      !contains(fromJSON('["dev","nightly","main"]'), github.base_ref)
+    name: Identify review target
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       pull-requests: read
     outputs:
-      eligible: ${{ steps.parent.outputs.eligible }}
+      target: ${{ steps.parent.outputs.target }}
     steps:
-      - id: parent
-        if: github.event.pull_request.head.repo.full_name == github.repository
+      - name: Classify review target
+        id: parent
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -euo pipefail
-          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
-            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[].head.sha' > "$RUNNER_TEMP/parents"
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
+            echo 'target=standard' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$SAME_REPO" != true ]]; then
+            exit 0
+          fi
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
+            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
           if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
-            echo 'eligible=true' >> "$GITHUB_OUTPUT"
+            echo 'target=stacked' >> "$GITHUB_OUTPUT"
           fi
 
   scope:
     name: Select verification scopes
     needs: stack
-    if: ${{ !cancelled() && (needs.stack.result == 'skipped' || needs.stack.outputs.eligible == 'true') && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    if: ${{ needs.stack.outputs.target != '' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1058,7 +1065,7 @@ jobs:
     name: Start stacked second pass
     needs: [stack, required]
     if: >-
-      !cancelled() && needs.required.result == 'success' && needs.stack.outputs.eligible == 'true' &&
+      !cancelled() && needs.required.result == 'success' && needs.stack.outputs.target == 'stacked' &&
       github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04

@@ -160,14 +160,22 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
         return body[1]
 
+    def test_review_classification_keeps_dispatch_and_push_ancestors_successful(self):
+        stack = self.job("fleetworks.yml", "stack")
+        self.assertNotRegex(stack, r"(?m)^    if:")
+        self.assertIn('"$GITHUB_EVENT_NAME" != pull_request', stack)
+        self.assertIn("echo 'target=standard'", stack)
+        self.assertIn("echo 'target=stacked'", stack)
+        self.assertIn("needs.stack.outputs.target != ''", self.job("fleetworks.yml", "scope"))
+
     def test_stacked_dispatch_is_separate_from_pr_code_and_requires_green_gate(self):
         stack = self.job("fleetworks.yml", "stack")
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", stack)
-        self.assertIn('-f state=open', stack)
+        self.assertIn('-f state=all', stack)
         self.assertIn('grep -Fxq "$BASE_SHA"', stack)
         dispatch = self.job("fleetworks.yml", "dispatch_stacked")
         self.assertIn("needs.required.result == 'success'", dispatch)
-        self.assertIn("needs.stack.outputs.eligible == 'true'", dispatch)
+        self.assertIn("needs.stack.outputs.target == 'stacked'", dispatch)
         self.assertIn("github.event.pull_request.draft == false", dispatch)
         self.assertNotIn("actions/checkout", dispatch)
         self.assertIn(".base.sha == env.BASE_SHA", dispatch)
@@ -634,19 +642,20 @@ class SecondPassBindingTests(unittest.TestCase):
                 run = self.first_run(status=status, conclusion=conclusion)
                 self.assertEqual(self.promotion([run]), (self.base, "nightly", 42))
 
-    def test_stack_requires_open_parent_at_exact_same_repository_base(self):
+    def test_stack_requires_eligible_parent_at_exact_same_repository_base(self):
         self.pr["base"]["ref"] = "codex/parent"
         parent = dict(self.pr["base"])
         with patch.object(ci, "github_json", side_effect=[
-            self.pr, [{"head": parent}], [{"workflow_runs": [self.first_run()]}], [{"jobs": [self.gate]}],
+            self.pr, [{"state": "open", "head": parent}], [{"workflow_runs": [self.first_run()]}], [{"jobs": [self.gate]}],
         ]) as api:
             self.assertEqual(ci.promote(self.repository, self.branch, "7", self.head, self.head, "", "auto"),
                              (self.base, "codex/parent", 42))
-            self.assertIn("state=open", api.call_args_list[1].args)
-        for parents in ([], [{"head": dict(parent, sha="d" * 40)}],
-                        [{"head": dict(parent, repo=None)}], [{"head": dict(parent, ref="other")}]):
+            self.assertIn("state=all", api.call_args_list[1].args)
+        for parents in ([], [{"state": "closed", "head": parent, "merged_at": None}],
+                        [{"state": "open", "head": dict(parent, sha="d" * 40)}],
+                        [{"state": "open", "head": dict(parent, repo=None)}], [{"state": "open", "head": dict(parent, ref="other")}]):
             with self.subTest(parents=parents), patch.object(ci, "github_json", side_effect=[self.pr, parents]):
-                with self.assertRaisesRegex(ValueError, "open parent"):
+                with self.assertRaisesRegex(ValueError, "open or merged parent"):
                     ci.review_base(self.repository, self.branch, "7", self.head)
 
     def test_stale_branch_head_is_rejected(self):
@@ -684,12 +693,12 @@ class SecondPassBindingTests(unittest.TestCase):
 
     def test_mac_reuse_revalidates_parent_before_and_after_reading_packages(self):
         self.pr["base"]["ref"] = "codex/parent"
-        parents = [{"head": self.pr["base"]}]
+        parents = [{"state": "closed", "merged_at": "2026-12-15T10:17:47Z", "head": self.pr["base"]}]
         complete = self.first_run()
         bound = [self.pr, parents, [{"workflow_runs": [complete]}]]
         jobs = [{"jobs": [self.gate] + [package_job(target) for target in ci.MACOS_RUNNERS]}]
         self.assertTrue(self.reuse(*bound, jobs, *bound))
-        with self.assertRaisesRegex(ValueError, "open parent"):
+        with self.assertRaisesRegex(ValueError, "open or merged parent"):
             self.reuse(*bound, jobs, self.pr, [])
 
     def test_reuse_waits_for_exact_first_run_and_accepts_paginated_mac_evidence(self):

@@ -843,7 +843,7 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
             _ => None,
         };
         entry = entry
-            .fill(crate::theme::hex(crate::theme::SURFACE_RAISED))
+            .fill(crate::theme::hex(crate::theme::WORK_SURFACE))
             .border_sides(
                 [0.0, 0.0, 0.0, 2.0],
                 crate::theme::hex(crate::theme::NAV_MARK),

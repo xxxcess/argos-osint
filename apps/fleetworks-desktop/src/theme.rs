@@ -12,7 +12,8 @@ use rune_kit::StateColors;
 
 pub const BACKGROUND: &str = "#060709";
 pub const SURFACE: &str = "#0B0F14";
-pub const SURFACE_RAISED: &str = "#0F172A";
+pub const SURFACE_RAISED: &str = "#121820";
+pub const WORK_SURFACE: &str = "#0F172A";
 pub const SURFACE_ELEVATED: &str = "#1B2336";
 pub const SURFACE_INSET: &str = "#060709";
 /// Decorative framing; essential controls use BORDER_CONTROL.

@@ -554,7 +554,13 @@ fn primary_actions_and_navigation_preserve_contrast() {
     }
     assert!(contrast(NAV_INK, NAV_SELECTED) >= 4.5);
     assert!(contrast(NAV_MARK, NAV_SELECTED) >= 3.0);
-    for background in [BACKGROUND, SURFACE_RAISED, SURFACE_ELEVATED, NAV_SELECTED] {
+    for background in [
+        BACKGROUND,
+        WORK_SURFACE,
+        SURFACE_RAISED,
+        SURFACE_ELEVATED,
+        NAV_SELECTED,
+    ] {
         assert!(contrast(ACCENT, background) >= 3.0);
     }
 }

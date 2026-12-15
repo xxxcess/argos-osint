@@ -70,7 +70,7 @@ impl GlassSurface {
     fn base(self) -> Color {
         theme::hex(match self {
             Self::Chrome => theme::SURFACE,
-            Self::Panel => theme::SURFACE_RAISED,
+            Self::Panel => theme::WORK_SURFACE,
             Self::Control | Self::Composer | Self::Overlay => theme::SURFACE_ELEVATED,
         })
     }

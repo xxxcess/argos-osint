@@ -256,7 +256,7 @@ pub(crate) fn execute(
                 current.writer_id
             );
             connection.execute(
-                "UPDATE authority_state SET writer_id=?1, submissions_enabled=?2, updated_at=?3 WHERE id=1",
+                "UPDATE authority_state SET writer_epoch=writer_epoch+(writer_id<>?1), writer_id=?1, submissions_enabled=?2, updated_at=?3 WHERE id=1",
                 rusqlite::params![writer_id, i64::from(*enabled), now],
             )?;
             event(
@@ -294,7 +294,7 @@ pub(crate) fn execute(
             );
             fence_running_tasks(connection, now, "generation fenced")?;
             connection.execute(
-                "UPDATE authority_state SET generation=?1, writer_id=?2, submissions_enabled=?3, updated_at=?4 WHERE id=1",
+                "UPDATE authority_state SET writer_epoch=writer_epoch+1, generation=?1, writer_id=?2, submissions_enabled=?3, updated_at=?4 WHERE id=1",
                 rusqlite::params![next_generation, writer_id, i64::from(*submissions_enabled), now],
             )?;
             event(
@@ -342,17 +342,23 @@ pub(crate) fn execute(
             let pending_publications: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM outbox o
                  JOIN jobs j ON j.id=o.job_id
-                 WHERE o.acknowledged_at IS NULL AND o.kind='publish' AND j.generation=?1",
-                [current.generation],
+                 WHERE o.acknowledged_at IS NULL AND o.kind='publish' AND j.generation>?1",
+                [target_generation],
                 |row| row.get(0),
             )?;
             ensure!(
                 pending_publications == 0,
                 "reconcile committed publications before rollback"
             );
+            let unfinished: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE generation>?1 AND state IN ('queued','running'))",
+                [target_generation],
+                |row| row.get(0),
+            )?;
+            ensure!(!unfinished, "drain newer jobs before rollback");
             fence_running_tasks(connection, now, "generation rollback")?;
             connection.execute(
-                "UPDATE authority_state SET generation=?1, writer_id=?2, submissions_enabled=1, updated_at=?3 WHERE id=1",
+                "UPDATE authority_state SET writer_epoch=writer_epoch+1, generation=?1, writer_id=?2, submissions_enabled=1, updated_at=?3 WHERE id=1",
                 rusqlite::params![target_generation, writer_id, now],
             )?;
             event(
@@ -489,10 +495,21 @@ fn fence_running_tasks(connection: &Connection, now: i64, reason: &str) -> Resul
         "UPDATE attempts SET state='fenced',finished_at=?1,error=?2 WHERE finished_at IS NULL",
         rusqlite::params![now, reason],
     )?;
-    connection.execute(
-        "UPDATE tasks SET state='queued',epoch=epoch+1,owner=NULL,lease_until=NULL,next_eligible_at=?1,updated_at=?1,error=?2 WHERE state='running'",
-        rusqlite::params![now, reason],
+    // Fencing is an authority change, not a worker failure. Preserve the
+    // attempt history and give each interrupted task a replacement dispatch.
+    let mut statement = connection.prepare(
+        "UPDATE tasks SET state='queued',epoch=epoch+1,owner=NULL,lease_until=NULL,
+         attempt_cap=attempt_cap+1,next_eligible_at=?1,updated_at=?1,error=?2
+         WHERE state='running' RETURNING job_id,id",
     )?;
+    let interrupted = statement
+        .query_map(rusqlite::params![now, reason], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (job, task) in interrupted {
+        dispatch(connection, &job, &task, now)?;
+    }
     Ok(())
 }
 

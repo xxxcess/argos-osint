@@ -31,7 +31,7 @@ use rusqlite::TransactionBehavior;
 use tokio::sync::Semaphore;
 
 struct Inner {
-    connection: Mutex<Connection>,
+    connection: Mutex<(Connection, i64)>,
     permit: Arc<Semaphore>,
 }
 
@@ -52,7 +52,7 @@ impl Store {
                 .connection
                 .lock()
                 .map_err(|_| anyhow!("Jobs database mutex poisoned"))?;
-            operation(&mut connection)
+            operation(&mut connection.0)
         })
         .await
         .context("execute Jobs database worker")?
@@ -61,7 +61,7 @@ impl Store {
     /// Opens a local disk database, applies its schema, and verifies durability.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let connection = tokio::task::spawn_blocking(move || -> Result<Connection> {
+        let connection = tokio::task::spawn_blocking(move || -> Result<(Connection, i64)> {
             ensure!(
                 !path.as_os_str().is_empty() && path != Path::new(":memory:"),
                 "Jobs requires a disk-backed path"
@@ -87,7 +87,7 @@ impl Store {
             let version: i64 =
                 transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
             ensure!(
-                version <= 3,
+                version <= 4,
                 "Jobs database schema {version} is newer than this executable"
             );
             if version == 0 {
@@ -100,10 +100,16 @@ impl Store {
             }
             if version < 3 {
                 migrate_to_v3(&transaction)?;
-                transaction.pragma_update(None, "user_version", 3)?;
             }
+            if version < 4 {
+                transaction.execute_batch(
+                    "ALTER TABLE authority_state ADD COLUMN writer_epoch INTEGER NOT NULL DEFAULT 1 CHECK(writer_epoch > 0);",
+                )?;
+                transaction.pragma_update(None, "user_version", 4)?;
+            }
+            let epoch = writer_epoch(&transaction)?;
             transaction.commit()?;
-            Ok(connection)
+            Ok((connection, epoch))
         })
         .await
         .context("open Jobs database worker")??;
@@ -121,9 +127,10 @@ impl Store {
         let inner = self.0.clone();
         tokio::task::spawn_blocking(move || -> Result<Response> {
             let _permit = permit;
-            let mut connection = inner.connection.lock().map_err(|_| anyhow!("Jobs database mutex poisoned"))?;
+            let mut guard = inner.connection.lock().map_err(|_| anyhow!("Jobs database mutex poisoned"))?;
+            let (connection, bound_epoch) = &mut *guard;
             if request.command.is_read() {
-                return read::execute(&connection, &request.command);
+                return read::execute(connection, &request.command);
             }
             ensure!(!request.operation_key.trim().is_empty(), "mutation requires an operation key");
             ensure!(request.operation_key.len() <= 512, "operation key exceeds 512 bytes");
@@ -137,13 +144,30 @@ impl Store {
                 ensure!(previous_request == serialized, "operation key was already used for another request");
                 return serde_json::from_str(&response).context("decode Jobs receipt");
             }
+            // Replays above return an immutable receipt. A fresh mutation must
+            // still own the epoch it opened or won, even after a rollback.
+            ensure!(writer_epoch(&transaction)? == *bound_epoch, "stale Jobs writer epoch");
             let (response, job_id) = operations::execute(&transaction, &request.command, request.now_ms)?;
             transaction.execute("INSERT INTO receipts(operation_key, job_id, request, response) VALUES(?1,?2,?3,?4)",
                 rusqlite::params![request.operation_key, job_id, serialized, serde_json::to_string(&response)?])?;
+            let next_epoch = if matches!(response, Response::Authority(_)) {
+                writer_epoch(&transaction)?
+            } else {
+                *bound_epoch
+            };
             transaction.commit()?;
+            *bound_epoch = next_epoch;
             Ok(response)
         }).await.context("execute Jobs database worker")?
     }
+}
+
+fn writer_epoch(connection: &Connection) -> Result<i64> {
+    Ok(connection.query_row(
+        "SELECT writer_epoch FROM authority_state WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {

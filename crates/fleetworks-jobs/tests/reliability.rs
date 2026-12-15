@@ -34,8 +34,7 @@ async fn claim_for_owner(
     store: &Store,
     key: &str,
     now_ms: i64,
-    tenant_owner: &str,
-    pool: &str,
+    (tenant_owner, pool): (&str, &str),
     worker: &str,
     lease_ms: i64,
     task_id: Option<String>,
@@ -180,8 +179,7 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
             &store,
             &format!("stale-claim-{trial}"),
             20_000,
-            TENANT,
-            POOL,
+            (TENANT, POOL),
             &format!("stale-worker-{trial}"),
             LEASE_MS,
             None,
@@ -240,8 +238,7 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
                     &store,
                     &format!("claim-{worker_idx}-{step}"),
                     now,
-                    TENANT,
-                    POOL,
+                    (TENANT, POOL),
                     &worker_name,
                     LEASE_MS,
                     None,
@@ -420,8 +417,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
             &recovered,
             &format!("b1-claim-{trial}"),
             claim_t,
-            TENANT,
-            POOL,
+            (TENANT, POOL),
             "recovery-worker",
             LEASE_MS,
             Some(task_id),
@@ -470,8 +466,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
                 &store,
                 &format!("b2-claim1-{trial}"),
                 base_t + 10,
-                TENANT,
-                POOL,
+                (TENANT, POOL),
                 "crashed-worker",
                 LEASE_MS,
                 Some(task_id.clone()),
@@ -518,8 +513,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
             &recovered,
             &format!("b2-claim2-{trial}"),
             recovery_t,
-            TENANT,
-            POOL,
+            (TENANT, POOL),
             "recovery-worker",
             LEASE_MS,
             Some(task_id),
@@ -567,8 +561,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
                 &store,
                 &format!("b3-claim-{trial}"),
                 base_t + 10,
-                TENANT,
-                POOL,
+                (TENANT, POOL),
                 "worker-commit",
                 LEASE_MS,
                 Some(task_id),
@@ -656,8 +649,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
                 &store,
                 &format!("b4-claim-ack-{trial}"),
                 base_t + 10,
-                TENANT,
-                POOL,
+                (TENANT, POOL),
                 "worker-ack",
                 LEASE_MS,
                 Some(ack_task),
@@ -719,8 +711,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
                 &store,
                 &format!("b4-claim-cancel-{trial}"),
                 base_t + 50,
-                TENANT,
-                POOL,
+                (TENANT, POOL),
                 "worker-cancel",
                 LEASE_MS,
                 Some(cancel_task),
@@ -840,8 +831,7 @@ async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconci
                     &store,
                     &format!("w{worker_idx}-claim-{step}"),
                     now,
-                    owner,
-                    POOL,
+                    (owner, POOL),
                     &format!("w{worker_idx}"),
                     5_000,
                     None,
@@ -1094,8 +1084,7 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
             &store,
             "bob-cross-claim",
             1_003,
-            "bob",
-            "iso",
+            ("bob", "iso"),
             "bob-worker",
             1_000,
             Some("alice-task".into()),
@@ -1143,8 +1132,7 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
         &store,
         "alice-claim-gen1",
         1_010,
-        "alice",
-        "iso",
+        ("alice", "iso"),
         "alice-worker-gen1",
         5_000,
         Some("alice-task".into()),
@@ -1232,8 +1220,7 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
         &store,
         "claim-gen2",
         1_045,
-        "alice",
-        "iso",
+        ("alice", "iso"),
         "alice-worker-gen2",
         5_000,
         Some("alice-gen2-task".into()),
@@ -1415,5 +1402,108 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
     assert_eq!(legacy_job.owner, "");
     assert_eq!(legacy_job.generation, 1);
     assert_eq!(legacy_job.request_id, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("jobs.sqlite3");
+    let original = Store::open(&path).await?;
+    let writer = Store::open(&path).await?;
+    let mut submit = owned_submit("job", "alice", "req", "pool", "task");
+    let Command::Submit { tasks, .. } = &mut submit else {
+        unreachable!()
+    };
+    tasks[0].attempt_cap = 1;
+    let receipt = exec(&original, "initial", 1, submit.clone()).await?;
+    let first = claim_for_owner(
+        &original,
+        "first",
+        2,
+        ("alice", "pool"),
+        "worker",
+        500,
+        None,
+    )
+    .await?
+    .expect("initial lease");
+    exec(
+        &writer,
+        "switch",
+        3,
+        Command::FenceGeneration {
+            expected_generation: 1,
+            next_generation: 2,
+            writer_id: "b".into(),
+            submissions_enabled: true,
+        },
+    )
+    .await?;
+    let stale_submit = owned_submit("other", "alice", "new", "pool", "other-task");
+    assert!(exec(&original, "stale", 4, stale_submit.clone())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("stale Jobs writer epoch"));
+    assert_eq!(exec(&original, "initial", 4, submit).await?, receipt);
+    drop(writer);
+    let writer = Store::open(&path).await?;
+    let peer = Store::open(&path).await?;
+    let second = claim_for_owner(&writer, "second", 5, ("alice", "pool"), "worker", 500, None)
+        .await?
+        .expect("replacement after fence");
+    assert_eq!(first.id, second.id);
+    assert!(second.epoch > first.epoch);
+    exec(
+        &writer,
+        "pause",
+        6,
+        Command::SetSubmissionsEnabled {
+            expected_generation: 2,
+            writer_id: "b".into(),
+            enabled: false,
+        },
+    )
+    .await?;
+    exec(
+        &writer,
+        "rollback",
+        7,
+        Command::RollbackGeneration {
+            expected_generation: 2,
+            target_generation: 1,
+            writer_id: "b".into(),
+        },
+    )
+    .await?;
+    for stale in [&original, &peer] {
+        assert!(exec(stale, "stale", 8, stale_submit.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stale Jobs writer epoch"));
+    }
+    drop(writer);
+    let active = Store::open(&path).await?;
+    let third = claim_for_owner(&active, "third", 9, ("alice", "pool"), "worker", 500, None)
+        .await?
+        .expect("replacement after rollback");
+    assert_eq!(third.id, second.id);
+    assert!(third.epoch > second.epoch);
+    assert_eq!(
+        exec(
+            &active,
+            "finish",
+            10,
+            Command::Complete {
+                lease: third.lease().unwrap(),
+                output: json!({})
+            }
+        )
+        .await?,
+        Response::Changed(true)
+    );
+    exec(&active, "stale", 11, stale_submit).await?;
     Ok(())
 }

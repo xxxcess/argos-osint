@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use anyhow::Result;
 use fleetworks_contracts::analysis::AnalysisRow;
@@ -38,12 +39,76 @@ mod role_evidence;
 #[path = "value_pairs.rs"]
 mod value_pairs;
 
+#[allow(unused_imports)]
+pub(super) use value_pairs::ConflictPolicy;
+#[allow(unused_imports)]
+pub(super) use value_pairs::Diagnostics as LinkPairDiagnostics;
+#[allow(unused_imports)]
+pub(super) use value_pairs::PairConflictDisclosure;
+
 const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v2";
 const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
 const ALTERNATIVE_LIMIT: usize = 2;
 const ROLE_CANDIDATES: usize = 6;
 const MIN_TREND_ROWS: u64 = 5;
 const MIN_LABELED_ROWS: u64 = 40;
+
+/// Bounded proposal enumeration controls shared by training, diagnostics, and runtime.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct EnumerationOptions {
+    /// Maximum proposals per lens (`1` reproduces baseline; `3` is 1 primary + 2 alternatives).
+    pub(super) max_per_lens: usize,
+    /// Policy for handling multi-label identity conflicts in link pairs.
+    pub(super) conflict_policy: value_pairs::ConflictPolicy,
+}
+
+#[allow(dead_code)]
+impl EnumerationOptions {
+    pub(super) const BASELINE_K1: Self = Self {
+        max_per_lens: 1,
+        conflict_policy: value_pairs::ConflictPolicy::Disclose,
+    };
+
+    pub(super) const BOUNDED_K3: Self = Self {
+        max_per_lens: 1 + ALTERNATIVE_LIMIT,
+        conflict_policy: value_pairs::ConflictPolicy::Disclose,
+    };
+
+    #[must_use]
+    pub(super) fn capped_limit(self) -> usize {
+        self.max_per_lens.clamp(1, 1 + ALTERNATIVE_LIMIT)
+    }
+}
+
+impl Default for EnumerationOptions {
+    fn default() -> Self {
+        Self::BASELINE_K1
+    }
+}
+
+/// One bounded proposal produced by the shared enumerator.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(super) struct EnumeratedCandidate {
+    pub(super) candidate_id: String,
+    pub(super) primary: bool,
+    pub(super) lens_rank: usize,
+    pub(super) config: ProductBuildConfig,
+    pub(super) conflict_disclosure: Option<value_pairs::PairConflictDisclosure>,
+}
+
+/// Structured rejection stage logged per candidate ID.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RejectionStage {
+    #[default]
+    None,
+    PlanRejected,
+    NoObservation,
+    ScorerRejected,
+    BelowCutoff,
+}
 
 #[derive(Default, Serialize)]
 pub(crate) struct SelectionDiagnostics {
@@ -64,7 +129,10 @@ pub(crate) struct SelectionDiagnostics {
 
 #[derive(Serialize)]
 struct CandidateDiagnostic {
+    candidate_id: String,
     lens: Lens,
+    primary: bool,
+    rejection_stage: RejectionStage,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_rejection: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,6 +181,7 @@ struct Recognition {
 
 #[derive(Serialize)]
 struct ConfigurationComparison {
+    candidate_id: String,
     lens: Lens,
     primary: bool,
     fields: Vec<usize>,
@@ -676,7 +745,8 @@ impl SelectionDiagnostics {
                     .as_ref()
                     .map(|weeks| weeks.values().copied().collect()),
                 change_order: column.dated_comparison(rows),
-                change_group: column.eligible_group(rows) && !column.identifier_or_label(),
+                change_group: column.eligible_group_on_revision(&profile.scope.revision, rows)
+                    && !column.identifier_or_label(),
                 change_measure: measure(column, rows),
             })
             .collect();
@@ -706,21 +776,32 @@ impl SelectionDiagnostics {
         }
     }
 
-    fn candidate(&mut self, lens: Lens) -> Option<&mut CandidateDiagnostic> {
+    fn candidate(&mut self, candidate_id: &str, lens: Lens) -> Option<&mut CandidateDiagnostic> {
+        if let Some(pos) = self
+            .candidates
+            .iter()
+            .position(|candidate| candidate.candidate_id == candidate_id)
+        {
+            return self.candidates.get_mut(pos);
+        }
         self.candidates
             .iter_mut()
             .find(|candidate| candidate.lens == lens)
     }
 
-    fn record_observation(&mut self, lens: Lens, status: ObservationStatus) {
+    fn record_observation(&mut self, candidate_id: &str, lens: Lens, status: ObservationStatus) {
         self.observations += usize::from(matches!(status, ObservationStatus::Ready));
-        if let Some(candidate) = self.candidate(lens) {
+        if let Some(candidate) = self.candidate(candidate_id, lens) {
             candidate.observation = Some(status);
+            if !matches!(status, ObservationStatus::Ready) {
+                candidate.rejection_stage = RejectionStage::NoObservation;
+            }
         }
     }
 
     fn record_score(
         &mut self,
+        candidate_id: &str,
         lens: Lens,
         logit: Option<f32>,
         cutoff: f32,
@@ -733,16 +814,22 @@ impl SelectionDiagnostics {
             self.used_model.get_or_insert_with(|| model.to_owned());
             let above_threshold = eligible && logit > cutoff;
             self.above_threshold += usize::from(above_threshold);
-            if let Some(candidate) = self.candidate(lens) {
+            if let Some(candidate) = self.candidate(candidate_id, lens) {
                 candidate.score = Some(ScoreDiagnostic {
                     logit,
                     cutoff,
                     margin: logit - cutoff,
                     above_threshold,
                 });
+                candidate.rejection_stage = if above_threshold {
+                    RejectionStage::None
+                } else {
+                    RejectionStage::BelowCutoff
+                };
             }
-        } else if let Some(candidate) = self.candidate(lens) {
+        } else if let Some(candidate) = self.candidate(candidate_id, lens) {
             candidate.observation = Some(ObservationStatus::RejectedByScorer);
+            candidate.rejection_stage = RejectionStage::ScorerRejected;
         }
     }
 
@@ -764,89 +851,285 @@ impl SelectionDiagnostics {
     }
 }
 
-// Offline only. Hold date and group fixed to isolate measure ambiguity.
-// Link alternatives have already passed the same pair evidence as the winner.
-fn field_configs(
-    profile: &Checkpoint,
-    config: &ProductBuildConfig,
-    link: &value_pairs::Diagnostics,
-) -> Vec<ProductBuildConfig> {
-    let mut configs = vec![config.clone()];
-    if config.lens == Lens::ChangeInvestigation {
-        let scope = &config.scope;
-        let Some(position) = scope
-            .fields
+/// Compute a deterministic, structured candidate ID containing no raw cell text
+/// or column names.
+#[must_use]
+pub(super) fn candidate_id(profile: &Checkpoint, config: &ProductBuildConfig) -> String {
+    let find = |name: &str| {
+        profile
+            .columns
             .iter()
-            .position(|field| Some(field) == scope.target_field.as_ref())
-        else {
-            return Vec::new();
-        };
-        let measures = choices(
-            profile,
-            |column| measure(column, profile.rows_profiled),
-            measure_support,
-            measure_hint,
-        );
-        for field in measures
-            .into_iter()
-            .map(|index| role_name(profile, index))
-            .filter(|name| !scope.fields.contains(name))
-            .take(ALTERNATIVE_LIMIT)
-        {
-            let mut alternative = config.clone();
-            alternative.scope.fields[position] = field.clone();
-            alternative.scope.target_field = Some(field);
-            configs.push(alternative);
+            .position(|column| column.column.name == name)
+    };
+    match config.lens {
+        Lens::ChangeInvestigation => {
+            let order = config
+                .scope
+                .order_field
+                .as_deref()
+                .and_then(find)
+                .map_or_else(|| "none".to_owned(), |index| index.to_string());
+            let group = config
+                .scope
+                .group_field
+                .as_deref()
+                .and_then(find)
+                .map_or_else(|| "none".to_owned(), |index| index.to_string());
+            let target = config
+                .scope
+                .target_field
+                .as_deref()
+                .and_then(find)
+                .map_or_else(|| "none".to_owned(), |index| index.to_string());
+            format!("change:o{order}:g{group}:t{target}")
         }
-    } else if config.lens == Lens::EntityLinkReview {
-        for pair in &link.alternatives {
-            let mut alternative = config.clone();
-            alternative.scope.fields = pair.map(|index| role_name(profile, index)).into();
-            configs.push(alternative);
+        Lens::EntityLinkReview => {
+            let mut indices: Vec<_> = config
+                .scope
+                .fields
+                .iter()
+                .filter_map(|name| find(name))
+                .collect();
+            indices.sort_unstable();
+            let joined = indices
+                .into_iter()
+                .map(|index| format!("f{index}"))
+                .collect::<Vec<_>>()
+                .join("-");
+            format!("link:{joined}")
+        }
+        other => {
+            let mut indices: Vec<_> = config
+                .scope
+                .fields
+                .iter()
+                .filter_map(|name| find(name))
+                .collect();
+            indices.sort_unstable();
+            let joined = indices
+                .into_iter()
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{other:?}:{joined}")
+        }
+    }
+}
+
+fn change_configs(profile: &Checkpoint, limit: usize) -> Vec<ProductBuildConfig> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let rows = profile.rows_profiled;
+    let dates: Vec<_> = choices(
+        profile,
+        |column| column.dated_comparison(rows),
+        // Favor the date field with more observations on the weaker side
+        // of the comparison when multiple timestamps are available.
+        |column| {
+            (
+                column
+                    .recent_weeks
+                    .as_ref()
+                    .and_then(|weeks| weeks.values().min().copied())
+                    .unwrap_or(0),
+                column.column.temporal,
+            )
+        },
+        |column| column.named(&["date", "time", "timestamp"]),
+    )
+    .into_iter()
+    .map(|index| Some((index, ValueKind::Temporal)))
+    .collect();
+    let groups: Vec<_> = choices(
+        profile,
+        |column| {
+            column.eligible_group_on_revision(&profile.scope.revision, rows)
+                && !column.identifier_or_label()
+        },
+        |column| {
+            (
+                column.column.distinct_at_least <= 6,
+                column.column.distinct_at_least,
+            )
+        },
+        |column| column.named(&["region", "carrier", "site", "group", "category"]),
+    )
+    .into_iter()
+    .map(Some)
+    .collect();
+    let measures: Vec<_> = choices(
+        profile,
+        |column| measure(column, rows),
+        measure_support,
+        measure_hint,
+    )
+    .into_iter()
+    .map(|index| Some((index, ValueKind::Numeric)))
+    .collect();
+
+    let mut scored = Vec::new();
+    for (order_pos, &order) in dates.iter().enumerate() {
+        for (target_pos, &target) in measures.iter().enumerate() {
+            for (group_pos, &group) in groups.iter().enumerate() {
+                let roles = Roles {
+                    order,
+                    group,
+                    target,
+                };
+                if !distinct(roles) {
+                    continue;
+                }
+                let joint = profile.joint_sample.coverage(roles);
+                if !joint.covers(roles) {
+                    continue;
+                }
+                let displayable_group =
+                    group.is_some_and(|index| profile.columns[index].column.distinct_at_least <= 6);
+                let score = (
+                    target.is_some(),
+                    target.map(|(index, _)| {
+                        let (varied, recurring, _) = measure_support(&profile.columns[index]);
+                        (varied, recurring)
+                    }),
+                    joint.eligible * 20 / joint.evaluated,
+                    displayable_group,
+                    group.is_none(),
+                );
+                scored.push(((Reverse(score), order_pos, target_pos, group_pos), roles));
+            }
+        }
+    }
+    scored.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut seen = BTreeSet::new();
+    let mut configs = Vec::new();
+    for (_, roles) in scored {
+        let (Some((order_idx, _)), Some(group_idx), Some((target_idx, _))) =
+            (roles.order, roles.group, roles.target)
+        else {
+            continue;
+        };
+        if !seen.insert((order_idx, group_idx, target_idx)) {
+            continue;
+        }
+        let mut scope = profile.scope.clone();
+        scope.order_field = Some(role_name(profile, order_idx));
+        scope.group_field = Some(role_name(profile, group_idx));
+        scope.target_field = Some(role_name(profile, target_idx));
+        scope.fields = [&scope.order_field, &scope.group_field, &scope.target_field]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        if let Some(field) = groups
+            .iter()
+            .flatten()
+            .copied()
+            .find(|index| !scope.fields.contains(&profile.columns[*index].column.name))
+        {
+            scope.fields.push(role_name(profile, field));
+        }
+        configs.push(ProductBuildConfig::new(
+            scope,
+            Lens::ChangeInvestigation,
+            RunMode::Continue,
+            profile.job_id.clone(),
+        ));
+        if configs.len() == limit {
+            break;
         }
     }
     configs
+}
+
+/// Shared bounded proposal enumerator used by training, diagnostics, and runtime.
+///
+/// Generates valid proposals independently per lens without assuming a primary
+/// plan exists, deduplicates by canonical candidate ID, caps at `options.capped_limit()`
+/// (1 for K=1 baseline; up to 3 for K<=3), and orders primary proposals first
+/// for stable score-tie behavior.
+pub(super) fn enumerate_candidates(
+    profile: &Checkpoint,
+    options: EnumerationOptions,
+    link_diagnostics: Option<&mut LinkPairDiagnostics>,
+) -> Vec<EnumeratedCandidate> {
+    let limit = options.capped_limit();
+    let mut seen_ids = BTreeSet::new();
+    let mut candidates = Vec::new();
+
+    for (lens_rank, config) in change_configs(profile, limit).into_iter().enumerate() {
+        let id = candidate_id(profile, &config);
+        if seen_ids.insert(id.clone()) {
+            candidates.push(EnumeratedCandidate {
+                candidate_id: id,
+                primary: lens_rank == 0,
+                lens_rank,
+                config,
+                conflict_disclosure: None,
+            });
+        }
+    }
+
+    let link_pairs = value_pairs::ranked_pairs_diagnosed(
+        profile,
+        link_diagnostics,
+        limit,
+        options.conflict_policy,
+    );
+    for (lens_rank, pair) in link_pairs.into_iter().enumerate() {
+        let mut scope = profile.scope.clone();
+        scope.fields = pair.fields.map(|index| role_name(profile, index)).into();
+        let config = ProductBuildConfig::new(
+            scope,
+            Lens::EntityLinkReview,
+            RunMode::Continue,
+            profile.job_id.clone(),
+        );
+        let id = candidate_id(profile, &config);
+        if seen_ids.insert(id.clone()) {
+            candidates.push(EnumeratedCandidate {
+                candidate_id: id,
+                primary: lens_rank == 0,
+                lens_rank,
+                config,
+                conflict_disclosure: pair.disclosure.has_conflicts().then_some(pair.disclosure),
+            });
+        }
+    }
+
+    candidates.sort_by_key(|candidate| (!candidate.primary, candidate.lens_rank));
+    candidates
 }
 
 /// Give the offline comparison the same bounded proposals as the diagnostic
 /// sidecar. Keep both primary configurations first for stable score ties.
 #[allow(dead_code)] // Only the standalone trainer runs this experiment.
 pub(super) fn offline_field_configs(profile: &Checkpoint) -> Vec<(bool, ProductBuildConfig)> {
-    let mut link = value_pairs::Diagnostics::default();
-    let primary = [
-        change_config(profile),
-        link_config_diagnosed(profile, Some(&mut link)),
-    ];
-    let mut configs = Vec::new();
-    for config in primary.into_iter().flatten() {
-        for (index, candidate) in field_configs(profile, &config, &link)
-            .into_iter()
-            .enumerate()
-        {
-            configs.push((index == 0, candidate));
-        }
-    }
-    configs.sort_by_key(|(primary, _)| !primary);
-    configs
+    enumerate_candidates(profile, EnumerationOptions::BOUNDED_K3, None)
+        .into_iter()
+        .map(|candidate| (candidate.primary, candidate.config))
+        .collect()
 }
 
 fn compare_configurations(
     profile: &Checkpoint,
-    config: &ProductBuildConfig,
+    candidates: &[EnumeratedCandidate],
     recognition: &mut Recognition,
 ) -> Result<()> {
-    let configs = field_configs(profile, config, &recognition.link);
-    for (index, candidate) in configs.into_iter().enumerate() {
+    for candidate in candidates {
         let fields = candidate
+            .config
             .scope
             .fields
             .iter()
             .filter_map(|name| profile.columns.iter().position(|c| &c.column.name == name))
             .collect();
-        let result = plan(profile, candidate)?;
+        let result = plan(profile, candidate.config.clone())?;
         recognition.comparisons.push(ConfigurationComparison {
-            lens: config.lens,
-            primary: index == 0,
+            candidate_id: candidate.candidate_id.clone(),
+            lens: candidate.config.lens,
+            primary: candidate.primary,
             fields,
             eligible_rows: result.as_ref().ok().map(|plan| plan.coverage.eligible_rows),
             plan_rejection: result.as_ref().err().copied(),
@@ -860,38 +1143,61 @@ fn compare_configurations(
     Ok(())
 }
 
-pub(super) fn validated_candidates(
+pub(super) fn validated_candidates_with_options(
     profile: &Checkpoint,
+    options: EnumerationOptions,
     eligible: impl Fn(Lens) -> bool,
     mut diagnostics: Option<&mut SelectionDiagnostics>,
 ) -> Result<Vec<ProductBuildPlan>> {
     if let Some(diagnostics) = diagnostics.as_deref_mut() {
         diagnostics.sample_count = profile.joint_sample.0.len();
     }
+    let has_recognition = diagnostics
+        .as_deref()
+        .is_some_and(|diagnostics| diagnostics.recognition.is_some());
     let link = diagnostics
         .as_deref_mut()
         .and_then(|diagnostics| diagnostics.recognition.as_mut())
         .map(|recognition| &mut recognition.link);
-    let configs = [change_config(profile), link_config_diagnosed(profile, link)];
-    let mut plans = Vec::new();
-    for config in configs
-        .into_iter()
-        .flatten()
-        .filter(|config| eligible(config.lens))
-    {
-        let lens = config.lens;
-        if let Some(recognition) = diagnostics
-            .as_deref_mut()
-            .and_then(|diagnostics| diagnostics.recognition.as_mut())
-        {
-            compare_configurations(profile, &config, recognition)?;
+    let enum_options = if has_recognition {
+        EnumerationOptions {
+            max_per_lens: options.capped_limit().max(1 + ALTERNATIVE_LIMIT),
+            conflict_policy: options.conflict_policy,
         }
-        let result = plan(profile, config)?;
+    } else {
+        options
+    };
+    let all_enumerated: Vec<_> = enumerate_candidates(profile, enum_options, link)
+        .into_iter()
+        .filter(|candidate| eligible(candidate.config.lens))
+        .collect();
+    if let Some(recognition) = diagnostics
+        .as_deref_mut()
+        .and_then(|diagnostics| diagnostics.recognition.as_mut())
+    {
+        compare_configurations(profile, &all_enumerated, recognition)?;
+    }
+
+    let limit = options.capped_limit();
+    let mut plans = Vec::new();
+    for candidate in all_enumerated
+        .into_iter()
+        .filter(|candidate| candidate.lens_rank < limit)
+    {
+        let lens = candidate.config.lens;
+        let result = plan(profile, candidate.config)?;
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.configurations += 1;
             diagnostics.plans += usize::from(result.is_ok());
             diagnostics.candidates.push(CandidateDiagnostic {
+                candidate_id: candidate.candidate_id,
                 lens,
+                primary: candidate.primary,
+                rejection_stage: if result.is_ok() {
+                    RejectionStage::None
+                } else {
+                    RejectionStage::PlanRejected
+                },
                 plan_rejection: result.as_ref().err().copied(),
                 observation: None,
                 score: None,
@@ -902,6 +1208,19 @@ pub(super) fn validated_candidates(
         }
     }
     Ok(plans)
+}
+
+pub(super) fn validated_candidates(
+    profile: &Checkpoint,
+    eligible: impl Fn(Lens) -> bool,
+    diagnostics: Option<&mut SelectionDiagnostics>,
+) -> Result<Vec<ProductBuildPlan>> {
+    validated_candidates_with_options(
+        profile,
+        EnumerationOptions::BASELINE_K1,
+        eligible,
+        diagnostics,
+    )
 }
 
 pub(super) fn encode_candidate(
@@ -917,7 +1236,8 @@ pub(super) fn encode_candidate(
             .err()
             .copied()
             .unwrap_or(ObservationStatus::Ready);
-        diagnostics.record_observation(plan.config.lens, status);
+        let id = candidate_id(profile, &plan.config);
+        diagnostics.record_observation(&id, plan.config.lens, status);
     }
     result.ok()
 }
@@ -938,15 +1258,18 @@ pub(super) fn rank_sampled(
     let cutoff = model.cutoff(lens);
     let logit = model.score(&input);
     if let Some(diagnostics) = diagnostics {
-        diagnostics.record_score(lens, logit, cutoff, true, model.artifact_identity());
+        let id = candidate_id(profile, &plan.config);
+        diagnostics.record_score(&id, lens, logit, cutoff, true, model.artifact_identity());
     }
     logit.filter(|value| *value > cutoff)
 }
 
-/// Rank only validated plans. The full and sampled paths have separate weights.
-pub(super) fn model_ranked_diagnosed(
+/// Rank only validated plans with explicit enumeration options.
+#[allow(dead_code)]
+pub(super) fn model_ranked_with_options(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
+    options: EnumerationOptions,
     eligible: impl Fn(Lens) -> bool,
     mut diagnostics: Option<&mut SelectionDiagnostics>,
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
@@ -959,7 +1282,8 @@ pub(super) fn model_ranked_diagnosed(
     {
         return Ok(None);
     }
-    let plans = validated_candidates(profile, eligible, diagnostics.as_deref_mut())?;
+    let plans =
+        validated_candidates_with_options(profile, options, eligible, diagnostics.as_deref_mut())?;
     let result = if profile.rows_profiled > SAMPLE_ROWS as u64 {
         let Some(model) = policy.sampled() else {
             if let Some(diagnostics) = diagnostics {
@@ -996,8 +1320,10 @@ pub(super) fn model_ranked_diagnosed(
             let lens = candidate.lens;
             let logit = policy.score(&candidate);
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
-                diagnostics.record_observation(lens, ObservationStatus::Ready);
+                let id = candidate_id(profile, &plan.config);
+                diagnostics.record_observation(&id, lens, ObservationStatus::Ready);
                 diagnostics.record_score(
+                    &id,
                     lens,
                     logit,
                     cutoff,
@@ -1021,6 +1347,22 @@ pub(super) fn model_ranked_diagnosed(
     Ok(result)
 }
 
+/// Rank only validated plans. The full and sampled paths have separate weights.
+pub(super) fn model_ranked_diagnosed(
+    profile: &Checkpoint,
+    policy: &DeepSetsPolicy,
+    eligible: impl Fn(Lens) -> bool,
+    diagnostics: Option<&mut SelectionDiagnostics>,
+) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
+    model_ranked_with_options(
+        profile,
+        policy,
+        EnumerationOptions::BASELINE_K1,
+        eligible,
+        diagnostics,
+    )
+}
+
 #[cfg(test)]
 pub(super) fn model_ranked(
     profile: &Checkpoint,
@@ -1037,74 +1379,7 @@ pub(super) fn combined_configs(profile: &Checkpoint) -> impl Iterator<Item = Pro
 }
 
 fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
-    let rows = profile.rows_profiled;
-    let dates: Vec<_> = choices(
-        profile,
-        |column| column.dated_comparison(rows),
-        // Favor the date field with more observations on the weaker side
-        // of the comparison when multiple timestamps are available.
-        |column| {
-            (
-                column
-                    .recent_weeks
-                    .as_ref()
-                    .and_then(|weeks| weeks.values().min().copied())
-                    .unwrap_or(0),
-                column.column.temporal,
-            )
-        },
-        |column| column.named(&["date", "time", "timestamp"]),
-    )
-    .into_iter()
-    .map(|index| Some((index, ValueKind::Temporal)))
-    .collect();
-    let groups: Vec<_> = choices(
-        profile,
-        |column| column.eligible_group(rows) && !column.identifier_or_label(),
-        |column| {
-            (
-                column.column.distinct_at_least <= 6,
-                column.column.distinct_at_least,
-            )
-        },
-        |column| column.named(&["region", "carrier", "site", "group", "category"]),
-    )
-    .into_iter()
-    .map(Some)
-    .collect();
-    let measures: Vec<_> = choices(
-        profile,
-        |column| measure(column, rows),
-        measure_support,
-        measure_hint,
-    )
-    .into_iter()
-    .map(|index| Some((index, ValueKind::Numeric)))
-    .collect();
-    let roles = choose_roles(profile, &dates, &groups, &measures)?;
-    let mut scope = profile.scope.clone();
-    scope.order_field = roles.order.map(|(index, _)| role_name(profile, index));
-    scope.group_field = roles.group.map(|index| role_name(profile, index));
-    scope.target_field = roles.target.map(|(index, _)| role_name(profile, index));
-    scope.fields = [&scope.order_field, &scope.group_field, &scope.target_field]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
-    if let Some(field) = groups
-        .iter()
-        .flatten()
-        .copied()
-        .find(|index| !scope.fields.contains(&profile.columns[*index].column.name))
-    {
-        scope.fields.push(role_name(profile, field));
-    }
-    Some(ProductBuildConfig::new(
-        scope,
-        Lens::ChangeInvestigation,
-        RunMode::Continue,
-        profile.job_id.clone(),
-    ))
+    change_configs(profile, 1).into_iter().next()
 }
 
 /// Keep manually selectable products when automatic evidence is insufficient.
@@ -1270,8 +1545,7 @@ fn resolve_roles(profile: &Checkpoint, config: &ProductBuildConfig) -> Result<Ro
     let group = group
         .map(|index| {
             let column = &profile.columns[index];
-            (!column.distinct_overflow
-                && column.groups() >= 2
+            (column.recurring_groups_for_revision(&profile.scope.revision, rows) >= 2
                 && covers(rows - column.column.missing, rows))
             .then_some(index)
             .ok_or("Choose a populated group field with at least two recurring groups.")
@@ -1509,6 +1783,7 @@ pub(super) fn plan(
     // establishes co-presence when its retained sample lacks classification.
     let link_pair = config.lens == Lens::EntityLinkReview && config.scope.fields.len() == 2;
     let classified_link_pair = link_pair && profile.joint_sample.classifies_attributes();
+    let mut link_conflict = None;
     if link_pair {
         let indices: Vec<_> = profile
             .columns
@@ -1530,6 +1805,10 @@ pub(super) fn plan(
                 })
             })
             .count() as u64;
+        if classified_link_pair && indices.len() == 2 {
+            link_conflict = value_pairs::pair_conflicts(profile, indices[0], indices[1])
+                .filter(|disclosure| disclosure.has_conflicts());
+        }
     }
     let covers_source = supports_full_source(config.lens) || !bounded;
     let mut coverage = ProductBuildCoverage::new(
@@ -1608,7 +1887,8 @@ pub(super) fn plan(
                 facts.push_str(&format!(" · {usable} usable order values"));
             }
             if let Some(index) = roles.group {
-                let count = profile.columns[index].groups();
+                let count = profile.columns[index]
+                    .recurring_groups_for_revision(&profile.scope.revision, profile.rows_profiled);
                 result.facts.push(ProductBuildFact::RecurringGroups {
                     count: count as u64,
                     sample_groups: joint.supported_groups as u64,
@@ -1618,6 +1898,14 @@ pub(super) fn plan(
             facts
         }
     };
+    if let Some(disclosure) = link_conflict {
+        result.limitations.push(format!(
+            "Identity conflict disclosure: {} left and {} right value(s) span multiple labels across {} sampled rows. Resolve conflicting labels before linking.",
+            disclosure.left_multi_label_values,
+            disclosure.right_multi_label_values,
+            disclosure.conflicting_rows
+        ));
+    }
     if joint.evaluated < profile.rows_profiled
         && (link_pair || roles.group.is_some() || roles.order.is_some() || roles.target.is_some())
     {
@@ -1977,5 +2265,247 @@ mod tests {
         let reopened: Checkpoint = serde_json::from_value(encoded).unwrap();
         assert!(reopened.joint_sample.classifies_attributes());
         assert_eq!(link_config(&reopened).unwrap().scope.fields, ["a", "b"]);
+    }
+
+    #[test]
+    fn row_and_byte_boundaries_255_256_257_4096_4097_48000_and_16_mib() {
+        for count in [255_u64, 256, 257, 4_096, 4_097, 48_000] {
+            let mut profile = checkpoint(
+                &["date", "site", "amount", "entity_a", "entity_b"],
+                count,
+                |index, field| {
+                    Some(match field {
+                        "date" if index < count / 2 => "2026-10-19".to_owned(),
+                        "date" => "2026-10-26".to_owned(),
+                        "site" => format!("site-{}", index % 4),
+                        "amount" => (10 + index % 31).to_string(),
+                        "entity_a" => format!("A-{}", index / 3),
+                        _ => format!("B-{}", index / 3),
+                    })
+                },
+            );
+            profile.stored_value_bytes = count * 48;
+            let plans = validated_candidates_with_options(
+                &profile,
+                EnumerationOptions::BASELINE_K1,
+                |_| true,
+                None,
+            )
+            .unwrap();
+            let change = plans
+                .iter()
+                .find(|p| p.config.lens == Lens::ChangeInvestigation)
+                .unwrap();
+            assert_eq!(change.coverage.source_rows, count);
+            assert_eq!(
+                change.coverage.evaluated_rows,
+                count.min(SAMPLE_ROWS as u64)
+            );
+            assert!(change.coverage.full_source);
+
+            let obs = sampled_observation_result(&profile, change, false);
+            if count <= SAMPLE_ROWS as u64 {
+                assert!(matches!(obs, Err(ObservationStatus::CompleteProfile)));
+            } else {
+                assert!(obs.is_ok());
+            }
+
+            let mut link_scope = profile.scope.clone();
+            link_scope.fields = vec!["entity_a".to_owned(), "entity_b".to_owned()];
+            let link_plan = plan(
+                &profile,
+                ProductBuildConfig::new(
+                    link_scope,
+                    Lens::EntityLinkReview,
+                    RunMode::Continue,
+                    profile.job_id.clone(),
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                link_plan.coverage.full_source,
+                count <= analysis::MAX_ANALYSIS_ROWS as u64
+            );
+        }
+
+        // Exact 16 MiB boundary on a small row count.
+        let mut at_limit = checkpoint(&["entity_a", "entity_b"], 64, |index, field| {
+            Some(format!("{field}-{}", index / 4))
+        });
+        at_limit.stored_value_bytes = analysis::MAX_ANALYSIS_BYTES as u64;
+        let mut scope = at_limit.scope.clone();
+        scope.fields = vec!["entity_a".to_owned(), "entity_b".to_owned()];
+        let cfg = ProductBuildConfig::new(
+            scope,
+            Lens::EntityLinkReview,
+            RunMode::Continue,
+            at_limit.job_id.clone(),
+        );
+        let plan_at = plan(&at_limit, cfg.clone()).unwrap().unwrap();
+        assert!(plan_at.coverage.full_source);
+
+        at_limit.stored_value_bytes = analysis::MAX_ANALYSIS_BYTES as u64 + 1;
+        let plan_over = plan(&at_limit, cfg).unwrap().unwrap();
+        assert!(!plan_over.coverage.full_source);
+        assert!(plan_over
+            .limitations
+            .iter()
+            .any(|detail| detail.contains("16 MiB")));
+    }
+
+    #[test]
+    fn k1_reproduces_baseline_and_k3_enumerates_independently_with_candidate_ids() {
+        let profile = checkpoint(
+            &["date", "site", "amount", "cost", "price", "volume"],
+            400,
+            |index, field| {
+                Some(match field {
+                    "date" if index < 200 => "2026-10-19".to_owned(),
+                    "date" => "2026-10-26".to_owned(),
+                    "site" => format!("site-{}", index % 3),
+                    "amount" => (index % 31).to_string(),
+                    "cost" => (index % 23).to_string(),
+                    "price" => (index % 17).to_string(),
+                    _ => (index % 19).to_string(),
+                })
+            },
+        );
+        let baseline = validated_candidates(&profile, |_| true, None).unwrap();
+        let k1 = validated_candidates_with_options(
+            &profile,
+            EnumerationOptions::BASELINE_K1,
+            |_| true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(k1, baseline);
+        assert_eq!(k1.len(), 1);
+
+        let mut diag_k3 = SelectionDiagnostics::offline(&profile);
+        let k3 = validated_candidates_with_options(
+            &profile,
+            EnumerationOptions::BOUNDED_K3,
+            |_| true,
+            Some(&mut diag_k3),
+        )
+        .unwrap();
+        assert_eq!(k3.len(), 3);
+        assert_eq!(k3[0], baseline[0]);
+        assert_eq!(diag_k3.candidates.len(), 3);
+        let ids: BTreeSet<_> = diag_k3
+            .candidates
+            .iter()
+            .map(|c| c.candidate_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        assert!(diag_k3.candidates[0].primary);
+        assert!(!diag_k3.candidates[1].primary);
+        assert!(!diag_k3.candidates[2].primary);
+        assert!(diag_k3
+            .candidates
+            .iter()
+            .all(|c| c.rejection_stage == RejectionStage::None));
+    }
+
+    #[test]
+    fn gapminder_conflicting_identity_pair_discloses_and_refuses_undisclosed_link() {
+        // Model Gapminder-style country_code / country_name where KOR / 410 spans two labels.
+        let profile = checkpoint(&["country_code", "country_name"], 60, |index, field| {
+            let group = index / 3;
+            Some(match (field, group) {
+                ("country_code", 0 | 1) => "KOR-410".to_owned(),
+                ("country_name", 0) => "Korea, Rep.".to_owned(),
+                ("country_name", 1) => "South Korea".to_owned(),
+                ("country_code", g) => format!("ISO-{g:03}"),
+                (_, g) => format!("Country-{g:03}"),
+            })
+        });
+
+        let mut diag_disclose = value_pairs::Diagnostics::default();
+        let disclosed = enumerate_candidates(
+            &profile,
+            EnumerationOptions::BOUNDED_K3,
+            Some(&mut diag_disclose),
+        );
+        assert_eq!(disclosed.len(), 1);
+        let disclosure = disclosed[0].conflict_disclosure.unwrap();
+        assert_eq!(disclosure.left_multi_label_values, 1);
+        assert_eq!(disclosure.right_multi_label_values, 0);
+        assert_eq!(disclosure.conflicting_rows, 6);
+        assert_eq!(diag_disclose.conflict_disclosures.len(), 1);
+
+        let admitted = plan(&profile, disclosed[0].config.clone())
+            .unwrap()
+            .unwrap();
+        assert!(admitted
+            .limitations
+            .iter()
+            .any(|lim| lim.contains("Identity conflict disclosure")));
+
+        let mut diag_refuse = value_pairs::Diagnostics::default();
+        let refused = enumerate_candidates(
+            &profile,
+            EnumerationOptions {
+                max_per_lens: 3,
+                conflict_policy: value_pairs::ConflictPolicy::RefuseUndisclosed,
+            },
+            Some(&mut diag_refuse),
+        );
+        assert!(refused.is_empty());
+        assert_eq!(diag_refuse.conflict_disclosures.len(), 1);
+    }
+
+    #[test]
+    fn high_cardinality_recount_unlocks_change_investigation_on_pinned_revision() {
+        let fields = ["date", "site", "amount"];
+        let rows: Vec<_> = (0..400_u64)
+            .map(|index| {
+                AnalysisRow::new(
+                    index.to_string(),
+                    vec![
+                        Some(
+                            if index < 200 {
+                                "2026-10-19"
+                            } else {
+                                "2026-10-26"
+                            }
+                            .to_owned(),
+                        ),
+                        Some(format!("site-{:03}", index % 160)),
+                        Some((10 + index % 29).to_string()),
+                    ],
+                )
+            })
+            .collect();
+        let key = DatasetKey::Csv {
+            id: "hi-card".to_owned(),
+        };
+        let scope = AnalysisScope::new(key.clone(), "rev-pinned".to_owned());
+        let dataset = DatasetRef::new(
+            key,
+            "High cardinality".to_owned(),
+            scope.revision.clone(),
+            fields.map(str::to_owned).into(),
+        );
+        let mut profile = Checkpoint::new(scope, &dataset, "profile-hc".to_owned());
+        for row in &rows {
+            profile.joint_sample.observe(&mut profile.columns, row);
+        }
+        profile.rows_profiled = rows.len() as u64;
+        profile.total_rows = Some(rows.len() as u64);
+
+        assert!(profile.columns[1].distinct_overflow);
+        assert!(change_config(&profile).is_none());
+
+        profile.columns[1].recount_high_cardinality_groups("rev-pinned", 1, &rows);
+        let config = change_config(&profile).unwrap();
+        assert_eq!(config.scope.group_field.as_deref(), Some("site"));
+        let planned = plan(&profile, config).unwrap().unwrap();
+        assert_eq!(planned.config.lens, Lens::ChangeInvestigation);
+
+        // Changing revision without a fresh recount invalidates high-cardinality eligibility.
+        profile.scope.revision = "rev-stale".to_owned();
+        assert!(change_config(&profile).is_none());
     }
 }

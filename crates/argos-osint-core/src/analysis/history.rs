@@ -278,7 +278,6 @@ fn decode_space_timestamp<'a>(
 /// When `options.typed_calendar` is `false`, only RFC 3339 timestamps and
 /// ISO `YYYY-MM-DD` dates are accepted, matching baseline behavior.
 #[allow(dead_code)]
-#[must_use]
 pub(crate) fn decode_temporal(
     value: &str,
     options: TypedDecodeOptions,
@@ -353,7 +352,6 @@ fn count_decimal_places(mantissa: &str) -> u8 {
 /// When `options.typed_numeric` is `false`, only plain ASCII floating-point
 /// values within `|x| <= 1e100` are accepted, matching baseline behavior.
 #[allow(dead_code)]
-#[must_use]
 pub(crate) fn decode_numeric(
     value: &str,
     options: TypedDecodeOptions,

@@ -1000,7 +1000,7 @@ fn change_configs(profile: &Checkpoint, limit: usize) -> Vec<ProductBuildConfig>
             }
         }
     }
-    scored.sort_by(|left, right| left.0.cmp(&right.0));
+    scored.sort_by_key(|entry| entry.0);
 
     let mut seen = BTreeSet::new();
     let mut configs = Vec::new();

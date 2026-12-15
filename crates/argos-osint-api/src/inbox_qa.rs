@@ -2667,7 +2667,23 @@ fn vigil_evidence(observation: &fleetworks_contracts::watch::Observation) -> Str
         (true, false) => " The warning is awaiting review.",
         (false, _) => "",
     };
-    format!("{fact}{review}")
+    let history = match observation
+        .decision
+        .as_ref()
+        .and_then(|decision| decision.inference.as_ref())
+    {
+        Some(receipt) if receipt.coverage.observed_gaps > 0 => {
+            " The recorded history has gaps. Activity during those gaps is unknown."
+        }
+        Some(receipt)
+            if receipt.coverage.dropped_by_history_limit > 0
+                || receipt.coverage.dropped_by_bucket_limit > 0 =>
+        {
+            " The model used only part of the earlier history."
+        }
+        _ => "",
+    };
+    format!("{fact}{review}{history}")
 }
 
 async fn vigil_snapshot(
@@ -2697,7 +2713,12 @@ async fn vigil_snapshot(
         provenance: Some(QaEvidenceProvenance::Historical {
             sequence: id,
             coverage_start_ms: observed_at_ms,
-            has_gaps: observation.kind == fleetworks_contracts::watch::Kind::Gap,
+            has_gaps: observation.kind == fleetworks_contracts::watch::Kind::Gap
+                || observation
+                    .decision
+                    .as_ref()
+                    .and_then(|decision| decision.inference.as_ref())
+                    .is_some_and(|receipt| receipt.coverage.observed_gaps > 0),
         }),
         measurement: None,
         whole_passage: true,
@@ -3019,6 +3040,15 @@ mod tests {
             vigil_evidence(&reading),
             "Vigil measured 120 sent bytes and 41 received bytes on the sampled interface over 5000 milliseconds. The counters are interface-wide. The warning was marked reviewed.",
         );
+        let mut partial = reading;
+        let decision = partial.decision.get_or_insert_with(Default::default);
+        decision
+            .inference
+            .get_or_insert_with(Default::default)
+            .coverage
+            .observed_gaps = 1;
+        assert!(vigil_evidence(&partial).contains("history has gaps"));
+        assert!(!vigil_evidence(&partial).contains("private"));
         assert_eq!(
             vigil_evidence(&Observation {
                 kind: Kind::Gap,

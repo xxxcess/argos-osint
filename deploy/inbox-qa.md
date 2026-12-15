@@ -75,3 +75,18 @@ Use `--warmup-turns` for unmeasured greetings and `--iterations` to repeat the m
 For visual review, use exact-revision Rune PNGs and accessibility trees from CI. Check that turns from job and notification shortcuts show only the Assistant response. Inspect attachment previews, General and source threads, the transcript footer, Thinking and Writing meters, trace navigation, Sources, history, Stop and retry at both capture sizes. The scripted thread captures open a saved job, activate **Sources**, collapse to its title strip and reopen the conversation. The Linux packaged window smoke opens Guided General with the verified bundled worker, submits a suggested question and checks its cited Actor catalog record. A separate compatibility window uses the older settings shape against the same packaged companion to verify editable text, live citations, Stop, the Thinking and Writing meters, and draft restoration after reopening. The headless report establishes model behavior. The Rune artifacts establish rendered state and fixture interactions. Record any separate installed-app testing by platform and operator. [Native verification](../docs/wiki/code/native-verification.md)
 
 [Assistant contract](../docs/wiki/code/assistant-chat-contract.md) · [Hosted verification](../docs/wiki/code/ci.md)
+
+### Selected evidence checks
+
+On a published mixed run, select a bounded finding and ask “Which rows were checked?”
+Compare the examined and eligible counts and example IDs with that finding’s
+receipt. Repeat with a streamed finding. Change the dataset revision and reopen
+the first conversation after a restart. The earlier answer must cite the original
+job and retain the original counts. A new question must resolve the same authorized
+finding or report it unavailable.
+
+For an inferred link ask “Do these records identify the same person?” Check that
+the answer distinguishes shared values from identity confirmation. For a Vigil
+observation with a recorded gap, check the time, exact observation ID and gap
+warning. Expire the observation and verify submission is unavailable. These
+manual scenarios supplement the automated workstation benchmark.

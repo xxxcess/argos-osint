@@ -291,6 +291,7 @@ fn warning_filter_updates_the_timeline_and_preserves_inspection() {
 #[test]
 fn stale_workspace_can_check_status_without_changing_the_session() {
     let mut app = runtime("app", (1280.0, 800.0));
+    app.set_system_reduced_motion(true);
     app.update(|state, tx| {
         state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
         state.watch.received_at = Some(state.clock - STALE_SECONDS);

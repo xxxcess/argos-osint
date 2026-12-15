@@ -140,6 +140,15 @@ impl View<'_> {
         panel
     }
 
+    fn activity_heading(&self, current: &'static str, saved: &'static str) -> El {
+        let title = if self.snapshot_is_stale() || !self.snapshot.enabled {
+            saved
+        } else {
+            current
+        };
+        heading(title, self.kit).role("heading").label(title)
+    }
+
     fn observation_timeline(&self, records: &[&Observation]) -> El {
         let width = self.width;
         let capacity = ((width - 32.0) / 37.0).floor().clamp(6.0, 24.0) as usize;
@@ -161,14 +170,7 @@ impl View<'_> {
             .count();
         let gaps = records.iter().filter(|r| r.kind == Kind::Gap).count();
         let mut body = stack()
-            .child(heading(
-                if self.snapshot_is_stale() || !self.snapshot.enabled {
-                    "Saved observations"
-                } else {
-                    "Observation timeline"
-                },
-                self.kit,
-            ))
+            .child(self.activity_heading("Observation timeline", "Saved observations"))
             .child(
                 row().gap(16.0).children(
                     [
@@ -355,14 +357,7 @@ impl View<'_> {
             );
         stack()
             .padding(12.0)
-            .child(heading(
-                if self.snapshot_is_stale() || !self.snapshot.enabled {
-                    "Last recorded activity"
-                } else {
-                    "Latest device activity"
-                },
-                kit,
-            ))
+            .child(self.activity_heading("Latest device activity", "Last recorded activity"))
             .child(quiet(outbound, kit).wrap_anywhere())
             .child(quiet(file, kit))
     }

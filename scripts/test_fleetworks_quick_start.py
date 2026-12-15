@@ -229,7 +229,6 @@ class ConcurrentQuickStartTest(unittest.TestCase):
         import json
         import os
         from pathlib import Path
-        import shutil
         import signal
         import subprocess
         import sys
@@ -261,13 +260,6 @@ class ConcurrentQuickStartTest(unittest.TestCase):
             if revision is not None and head != revision:
                 raise ValueError("The selected checkout changed")
             return head, False
-
-        def _atomic_install_stage(destination, stage, outputs, *_names):
-            for name in outputs:
-                current = destination / name
-                if current.is_dir():
-                    shutil.rmtree(current)
-                (stage / name).replace(current)
 
         def fake_cargo(case):
             def stop(_signal, _frame):
@@ -814,6 +806,46 @@ class CachedBundleLaunchTest(unittest.TestCase):
             "quick-start", "--profile", "debug", *flags,
         ]), redirect_stdout(StringIO()):
             launcher.main()
+
+    def test_interrupted_exchange_reopens_one_complete_pair_repeatedly(self):
+        self.write_cached_bundle()
+        staged = self.output.parent / "staged"
+        shutil.copytree(self.output, staged)
+        old_revision = self.revision
+        self.receipt["revision"] = "c" * 40
+        desktop = staged / launcher.native.NATIVE_APP / launcher.DESKTOP
+        desktop.write_text("new desktop")
+        self.receipt["files"][launcher.DESKTOP] = launcher.native.sha256(desktop)
+        for path in (self.outer_receipt, self.embedded_receipt):
+            (staged / path.relative_to(self.output)).write_text(json.dumps(self.receipt))
+        self.inputs.return_value = True
+        program = dedent("""
+            import os
+            from pathlib import Path
+            import sys
+            import fleetworks_quick_start as launcher
+
+            if sys.argv[1] == "after":
+                launcher.exchange_bundles(Path(sys.argv[2]), Path(sys.argv[3]))
+            os._exit(73)
+        """)
+        for phase, revision in (("before", old_revision), ("after", self.receipt["revision"])):
+            with self.subTest(phase=phase), patch.object(launcher, "git_at", return_value=revision):
+                child = subprocess.run([sys.executable, "-B", "-c", program, phase, staged, self.output],
+                                       cwd=Path(__file__).resolve().parent)
+                self.assertEqual(child.returncode, 73)
+                for _ in range(2):
+                    self.launch()
+                    self.assertEqual(launcher.read_receipt(self.outer_receipt)["revision"], revision)
+                    self.assertEqual(launcher.read_receipt(self.embedded_receipt)["revision"], revision)
+        self.assertEqual(self.open_app.call_count, 4)
+
+    def test_exchange_failure_leaves_installed_pair_in_place(self):
+        self.write_cached_bundle()
+        with self.assertRaises(OSError):
+            launcher.exchange_bundles(self.output.parent / "missing", self.output)
+        launcher.validate_installed_output(self.output, self.app, launcher.read_receipt(self.outer_receipt),
+                                           self.target)
 
     def test_default_launch_opens_the_verified_main_checkout_bundle(self):
         self.write_cached_bundle()

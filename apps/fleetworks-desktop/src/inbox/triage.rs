@@ -693,7 +693,18 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 .center()
                 .padding(28.0)
                 .gap(9.0)
-                .child(rune::icon(icon, 30.0).color(kit.c.icon_muted).a11y_hidden())
+                .child(crate::views::empty_banner(
+                    icon,
+                    if state.connected()
+                        && queue.source.is_none()
+                        && queue.filter == TriageFilter::Attention
+                        && pending == 0
+                    {
+                        crate::theme::StatusTone::Ok
+                    } else {
+                        crate::theme::StatusTone::Cyan
+                    },
+                ))
                 .child(heading(title, kit))
                 .child(quiet(guidance, kit))
                 .children((!state.connected()).then(|| {

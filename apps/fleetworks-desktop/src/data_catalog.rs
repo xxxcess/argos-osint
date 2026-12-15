@@ -211,7 +211,9 @@ fn catalog_view(
     }
     if show_collections && !show_datasets && filter.is_empty() && !state.watch_supported() {
         catalog = catalog.child(
-            views::quiet(
+            views::empty_workspace(
+                &icons::WATCH,
+                "No observation collections",
                 "Vigil observations are unavailable on this workstation.",
                 kit,
             )
@@ -220,8 +222,13 @@ fn catalog_view(
     }
     if show_datasets && !state.analysis_supported() {
         catalog = catalog.child(
-            views::quiet("Dataset inventory is unavailable on this workstation.", kit)
-                .role("status"),
+            views::empty_workspace(
+                &icons::DATA,
+                "Dataset inventory is unavailable on this workstation.",
+                "",
+                kit,
+            )
+            .role("status"),
         );
     }
 
@@ -250,13 +257,16 @@ fn catalog_view(
             ));
         } else if filter.is_empty() {
             let contents = match &state.analysis.datasets {
-                Load::Ready(_) => rune::col()
-                    .gap(4.0)
-                    .child(views::quiet("No ingested datasets yet", kit))
-                    .children(
-                        can_ingest
-                            .then(|| views::quiet("Select Ingest CSV to add a dataset.", kit)),
-                    ),
+                Load::Ready(_) => views::empty_workspace(
+                    &icons::DATA,
+                    "No ingested datasets yet",
+                    if can_ingest {
+                        "Select Ingest CSV to add a dataset."
+                    } else {
+                        ""
+                    },
+                    kit,
+                ),
                 Load::Failed(_) => rune::el(),
                 _ => loading(kit),
             };

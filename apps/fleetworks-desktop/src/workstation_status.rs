@@ -148,11 +148,10 @@ pub(crate) fn view(
                     .gap(12.0)
                     .padding(20.0)
                     .center()
-                    .child(
-                        rune::icon(&icons::WORKSTATION, 32.0)
-                            .color(kit.c.icon_muted)
-                            .a11y_hidden(),
-                    )
+                    .child(crate::views::empty_banner(
+                        &icons::WORKSTATION,
+                        StatusTone::Cyan,
+                    ))
                     .child(crate::views::heading("You’re offline", kit))
                     .child(quiet(
                         "Connect a workstation to see activity and health checks.",
@@ -925,7 +924,7 @@ fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         panel = panel.child(
             quiet(
                 if state.registration.context.is_some() && state.connected() {
-                    "No review items are available."
+                    "No outstanding issues in the current checks."
                 } else {
                     "Connect a workstation to see issues."
                 },

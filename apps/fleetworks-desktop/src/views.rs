@@ -70,6 +70,55 @@ pub(crate) fn quiet(value: impl Into<String>, kit: &Kit) -> El {
         .selectable(true)
 }
 
+/// A noninteractive illustration for empty work areas. The surrounding text
+/// carries the meaning, so the ornament adds no stops to keyboard navigation.
+pub(crate) fn empty_banner(icon: &'static rune::Icon, tone: StatusTone) -> El {
+    let tint = tone.fg();
+    let halo = |diameter: f32, opacity| {
+        rune::row()
+            .size(diameter, diameter)
+            .radius(diameter / 2.0)
+            .center()
+            .fill(tint.alpha(opacity))
+    };
+    rune::row()
+        .size(200.0, 114.0)
+        .center()
+        .inert()
+        .a11y_hidden()
+        .children(
+            [
+                (18., 67., 3.),
+                (40., 26., 5.),
+                (56., 91., 3.),
+                (155., 16., 3.),
+                (172., 75., 5.),
+                (186., 41., 2.),
+            ]
+            .into_iter()
+            .map(|(x, y, r)| halo(r, 0.56).absolute(x, y)),
+        )
+        .child(halo(112.0, 0.038).child(
+            halo(88.0, 0.07).child(halo(66.0, 0.12).child(rune::icon(icon, 34.0).color(tint))),
+        ))
+}
+
+pub(crate) fn empty_workspace(
+    icon: &'static rune::Icon,
+    title: &str,
+    detail: &str,
+    kit: &Kit,
+) -> El {
+    rune::col()
+        .w_full()
+        .items_center()
+        .py(24.0)
+        .gap(9.0)
+        .child(empty_banner(icon, StatusTone::Cyan))
+        .child(heading(title, kit))
+        .children((!detail.is_empty()).then(|| quiet(detail, kit).wrap_anywhere()))
+}
+
 /// Task headings describe the current decision, including on compact layouts.
 pub(crate) fn task_heading(label: impl Into<String>, kit: &Kit) -> El {
     rune::text(label.into())
@@ -131,15 +180,29 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     }
     if !state.connected() && route != WorkspaceRoute::Today {
         return scroll(
-            rune::col()
-                .child(heading(route.title(), kit))
-                .child(quiet("Connect a workstation to access this area.", kit))
-                .child(
-                    rune_kit::Button::new("Workstation setup")
-                        .variant(rune_kit::ButtonVariant::Ghost)
-                        .on_press_tx(State::open_workstation_setup)
-                        .build(kit),
-                ),
+            empty_workspace(
+                route.icon(state),
+                route.title(),
+                match route {
+                    WorkspaceRoute::Studio => {
+                        "Connect a workstation to analyze datasets and investigate findings."
+                    }
+                    WorkspaceRoute::Vigil => {
+                        "Connect an Embedded workstation to inspect file and network changes."
+                    }
+                    WorkspaceRoute::Actors => {
+                        "Connect a workstation to search actor records and relationships."
+                    }
+                    _ => "Connect a workstation to access this area.",
+                },
+                kit,
+            )
+            .child(
+                rune_kit::Button::new("Workstation setup")
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .on_press_tx(State::open_workstation_setup)
+                    .build(kit),
+            ),
             "workspace-unavailable",
         );
     }
@@ -2091,7 +2154,15 @@ fn actor_search_results(
                 );
             }
             if response.rows.is_empty() && current {
-                list = list.child(quiet("No matching actors.", kit).key("search-empty"));
+                list = list.child(
+                    empty_workspace(
+                        &icons::PERSON,
+                        "No matching actors.",
+                        "Try another name or clear the search.",
+                        kit,
+                    )
+                    .key("search-empty"),
+                );
             }
             for (index, hit) in response.rows.iter().enumerate() {
                 list = list.child(actor_record(
@@ -2242,7 +2313,16 @@ fn actor_catalog_records(
     } else if catalog.busy && catalog.rows.is_empty() {
         return list.child(ui_components::skeleton_actor_results(preferences, kit));
     } else if catalog.rows.is_empty() {
-        return list.child(quiet("No actors in the catalog.", kit));
+        return list.child(empty_workspace(
+            &icons::SEED,
+            "No actors in the catalog.",
+            if crate::readiness_cards::can_seed_actor_catalog(state) {
+                "Use Seed actors in the header to add records."
+            } else {
+                ""
+            },
+            kit,
+        ));
     }
     if catalog.refreshing {
         return list;

@@ -82,9 +82,11 @@ impl View<'_> {
                 Screen::Investigation,
             )))
             .key("watch-observations");
-        let mut result = stack().child(self.observation_timeline());
+        let mut result = stack().child(self.observation_timeline(&records));
         if !self.state.vigil_inspector_open() {
-            result = result.child(self.current_measurements());
+            result = result
+                .child(self.warning_preview(&records))
+                .child(self.current_measurements());
         }
         if has_navigator {
             rune::row()
@@ -97,8 +99,57 @@ impl View<'_> {
         }
     }
 
-    fn observation_timeline(&self) -> El {
-        let records = &self.snapshot.observations;
+    fn warning_preview(&self, records: &[&Observation]) -> El {
+        let mut warnings = records
+            .iter()
+            .copied()
+            .filter(|record| record.warning.is_some() && !record.reviewed)
+            .peekable();
+        let mut panel = stack().padding(12.0).key("vigil-review-preview");
+        if warnings.peek().is_none() {
+            return panel.child(quiet(
+                "No unreviewed warnings in these observations.",
+                self.kit,
+            ));
+        }
+        panel = panel.child(heading("Warnings to review", self.kit));
+        for record in warnings.take(3) {
+            let id = record.id;
+            let key = format!("watch-priority-{id}");
+            let opener = key.clone();
+            panel = panel.child(
+                row()
+                    .child(
+                        rune::icon(&crate::icons::ALERT, 16.0)
+                            .color(theme::StatusTone::Warn.fg())
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        stack()
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .gap(3.0)
+                            .child(heading(&record.subject, self.kit).wrap_anywhere())
+                            .child(
+                                quiet(record.warning.as_deref().unwrap_or_default(), self.kit)
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(
+                        rune_kit::Button::new(format!("Inspect #{id}"))
+                            .variant(rune_kit::ButtonVariant::Ghost)
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.select_vigil_observation(id, &opener, tx)
+                            })
+                            .build(self.kit)
+                            .key(key),
+                    ),
+            );
+        }
+        panel
+    }
+
+    fn observation_timeline(&self, records: &[&Observation]) -> El {
         let width = match self.panes {
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All => {
                 self.width - crate::workspace_navigation::NAVIGATOR_WIDTH - 8.0
@@ -106,23 +157,76 @@ impl View<'_> {
             _ => self.width,
         };
         let capacity = ((width - 32.0) / 37.0).floor().clamp(6.0, 24.0) as usize;
-        let mut observations: Vec<_> = records.iter().rev().take(capacity).collect();
+        let mut observations: Vec<_> = records.iter().copied().take(capacity).collect();
         let retained = self
             .state
             .watch
             .selected
             .filter(|id| !observations.iter().any(|record| record.id == *id))
-            .and_then(|id| self.state.watch.record(id));
+            .and_then(|id| records.iter().copied().find(|record| record.id == id));
         if let Some(record) = retained {
             observations.pop();
             observations.push(record);
         }
         observations.sort_by_key(|record| record.id);
+        let warnings = records
+            .iter()
+            .filter(|r| r.warning.is_some() && !r.reviewed)
+            .count();
+        let gaps = records.iter().filter(|r| r.kind == Kind::Gap).count();
         let mut body = stack()
             .child(heading("Observation timeline", self.kit))
-            .child(quiet("Retained observations in arrival order", self.kit));
+            .child(
+                row().gap(16.0).children(
+                    [
+                        (
+                            records.len(),
+                            if records.len() == 1 {
+                                "Observation"
+                            } else {
+                                "Observations"
+                            },
+                            theme::StatusTone::Cyan,
+                        ),
+                        (warnings, "Needs review", theme::StatusTone::Warn),
+                        (
+                            gaps,
+                            if gaps == 1 {
+                                "Coverage gap"
+                            } else {
+                                "Coverage gaps"
+                            },
+                            theme::StatusTone::Neutral,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(count, label, tone)| {
+                        rune::row()
+                            .center_y()
+                            .gap(5.0)
+                            .child(
+                                crate::views::task_heading(count.to_string(), self.kit)
+                                    .color(tone.fg()),
+                            )
+                            .child(quiet(label, self.kit))
+                    }),
+                ),
+            );
         if observations.is_empty() {
-            return self.panel(body.child(quiet("No observations are available.", self.kit)));
+            return self.panel(body.child(crate::views::empty_workspace(
+                &crate::icons::WATCH,
+                if self.snapshot.observations.is_empty() {
+                    "No observations are available."
+                } else {
+                    "No matching observations"
+                },
+                if self.snapshot.observations.is_empty() {
+                    "File and network changes appear here during observation."
+                } else {
+                    "Check the search and warning filter."
+                },
+                self.kit,
+            )));
         }
         let selected = self.state.watch.selected;
         let live = self.snapshot.enabled && !self.snapshot_is_stale();
@@ -132,7 +236,7 @@ impl View<'_> {
             .role("group")
             .padding(5.0)
             .radius(6.0)
-            .fill(self.kit.c.bg_deep);
+            .fill(rune::Color::TRANSPARENT);
         for (index, record) in observations.iter().enumerate() {
             let id = record.id;
             let mark_key = key(id);
@@ -182,14 +286,8 @@ impl View<'_> {
                     .radius(4.0)
                     .center()
                     .hover(self.kit.c.hover)
-                    .border(
-                        if active { 2.0 } else { 1.0 },
-                        if active {
-                            theme::hex("#72E9FF")
-                        } else {
-                            ink.alpha(0.35)
-                        },
-                    )
+                    .fill(ink.alpha(if active { 0.34 } else { 0.075 }))
+                    .border(if active { 2.0 } else { 0.0 }, theme::hex("#72E9FF"))
                     .child(
                         rune::text(symbol)
                             .font(self.kit.ty.body_medium)
@@ -221,7 +319,7 @@ impl View<'_> {
         if let (Some(first), Some(last)) = (observations.first(), observations.last()) {
             body = body.child(quiet(
                 format!(
-                    "Arrivals #{}–#{} · {} shown",
+                    "Arrivals #{}–#{} · {} shown · Select a mark to inspect",
                     first.id,
                     last.id,
                     observations.len()
@@ -259,9 +357,10 @@ impl View<'_> {
                 |record| format!("Last file change · {}", time(record.at_ms)),
             );
         stack()
+            .padding(12.0)
+            .child(heading("Latest device activity", kit))
             .child(quiet(outbound, kit).wrap_anywhere())
             .child(quiet(file, kit))
-            .child(quiet("Process count unavailable", kit))
     }
 
     pub(super) fn inspector_observation(&self, record: &Observation) -> El {

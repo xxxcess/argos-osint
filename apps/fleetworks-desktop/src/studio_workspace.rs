@@ -747,6 +747,100 @@ pub(crate) fn review_action(
     )
 }
 
+fn investigation_sources(state: &State, kit: &Kit) -> El {
+    use crate::theme::StatusTone;
+    let choices = [
+        (
+            WorkspaceRoute::Datasets,
+            "Browse datasets",
+            "Compare records and explore changes",
+            &icons::DATA,
+            StatusTone::Cyan,
+            state.analysis_supported(),
+        ),
+        (
+            WorkspaceRoute::Actors,
+            "Find an actor",
+            "Trace relationships and evidence",
+            &icons::PERSON,
+            StatusTone::Violet,
+            state.permission(Permission::ReadBackend),
+        ),
+        (
+            WorkspaceRoute::Vigil,
+            "Inspect observations",
+            "Investigate changes on this device",
+            &icons::WATCH,
+            StatusTone::Warn,
+            state.watch_supported(),
+        ),
+    ];
+    let sources = rune::row().w_full().gap(10.0).flex_wrap().children(
+        choices.into_iter().filter(|choice| choice.5).map(
+            |(route, label, detail, icon, tone, _)| {
+                let key = format!("studio-source-{}", route.key());
+                let opener = key.clone();
+                let open = move |state: &mut State, tx: &mut Tx| {
+                    state.open_workspace_route(route, tx);
+                    state.set_workspace_return(WorkspaceRoute::Studio, opener.clone());
+                };
+                let keyboard = open.clone();
+                rune::col()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .description(detail)
+                    .w(220.0)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .gap(9.0)
+                    .padding(16.0)
+                    .radius(12.0)
+                    .fill(tone.fg().alpha(0.055))
+                    .hover(kit.c.hover)
+                    .focusable(true)
+                    .focus_ring(2.0, 2.0, kit.c.border_focus)
+                    .child(
+                        rune::row()
+                            .center_y()
+                            .gap(8.0)
+                            .child(rune::icon(icon, 22.0).color(tone.fg()).a11y_hidden())
+                            .child(rune::el().grow(1.0))
+                            .child(
+                                rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                                    .color(kit.c.icon_muted)
+                                    .a11y_hidden(),
+                            ),
+                    )
+                    .child(views::heading(label, kit))
+                    .child(
+                        rune::text(detail)
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted)
+                            .wrap(),
+                    )
+                    .on_press_tx(open)
+                    .on_key(move |state: &mut State, event, tx| {
+                        if event.key != rune::Key::Enter || event.mods != rune::Mods::default() {
+                            return false;
+                        }
+                        if !tx.key_repeat() {
+                            keyboard(state, tx);
+                        }
+                        true
+                    })
+            },
+        ),
+    );
+    rune::col()
+        .key("studio-sources")
+        .gap(14.0)
+        .w_full()
+        .pb(12.0)
+        .child(views::task_heading("Start with a source", kit))
+        .child(sources)
+}
+
 pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
@@ -759,13 +853,28 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let writable = allowed && state.permission(Permission::SubmitInteractive);
     let occupied = studio.request.is_some() || studio.uncertain.is_some();
     let case = studio.case.as_ref().filter(|_| allowed);
-    let title = case.map_or("Investigations", |case| case.title.as_str());
+    let title = case.map_or(
+        if studio.show_archived {
+            "Archived investigations"
+        } else {
+            "Saved investigations"
+        },
+        |case| case.title.as_str(),
+    );
     let mut content = rune::col()
         .key("analysis-studio-cases")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(views::heading(title, kit).role("heading").wrap_anywhere())
+        .children(
+            (case.is_none() && studio.selected_case.is_none() && studio.draft.is_none())
+                .then(|| investigation_sources(state, kit)),
+        )
+        .child(if case.is_some() {
+            views::task_heading(title, kit)
+        } else {
+            views::heading(title, kit).role("heading").wrap_anywhere()
+        })
         .children(case.map(|case| evidence_availability(case, kit)));
     if state.analysis.data.is_some() {
         content = content.child(
@@ -777,15 +886,12 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     }
     if !allowed {
         return views::scroll(
-            content.child(views::quiet(
-                "Saved investigations require a registered companion with Studio case support.",
+            content.child(views::empty_workspace(
+                &icons::SOURCES,
+                "Case storage unavailable",
+                "Saving investigations requires a registered workstation with case support.",
                 kit,
-            ).wrap_anywhere())
-            .child(ActionButton::new("Browse datasets")
-                .on_press_tx(|state: &mut State, tx| {
-                    state.open_workspace_route(WorkspaceRoute::Datasets, tx);
-                })
-                .build(kit, preferences, None)),
+            )),
             "studio-investigations-scroll",
         );
     }
@@ -906,13 +1012,23 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
             .iter()
             .filter(|case| case.archived == studio.show_archived)
             .collect();
-        if cases.is_empty() {
+        if cases.is_empty() && studio.draft.is_none() {
+            if studio.request.is_none() {
+                content = content.child(rune::row().w_full().center().child(views::empty_banner(
+                    &icons::SOURCES,
+                    theme::StatusTone::Violet,
+                )));
+            }
             content = content.child(
                 views::quiet(
                     if studio.request.is_some() {
                         "Reading investigations…"
+                    } else if studio.show_archived {
+                        "No archived investigations."
+                    } else if writable {
+                        "Create an investigation to keep evidence and findings together."
                     } else {
-                        "No investigations in this view."
+                        "No saved investigations to display."
                     },
                     kit,
                 )
@@ -1707,6 +1823,33 @@ mod tests {
     use rune::Runtime;
 
     use super::*;
+
+    #[test]
+    fn studio_source_opens_actor_search_and_returns_to_its_opener() {
+        let mut state = crate::tests::registered_fixture();
+        state.open_workspace_route(WorkspaceRoute::Studio, &mut Tx::default());
+        let mut app = Runtime::new(
+            state,
+            crate::app::view,
+            (1180.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        app.set_system_reduced_motion(true);
+        app.frame(0.0);
+        app.frame(0.1);
+        for (key, route, at) in [
+            ("studio-source-actors", WorkspaceRoute::Actors, 0.2),
+            ("workspace-route-return", WorkspaceRoute::Studio, 0.4),
+        ] {
+            let (x, y) = app.find(key).expect(key);
+            app.pointer_down(x, y);
+            app.pointer_up(x, y);
+            app.frame(at);
+            app.frame(at + 0.05);
+            assert_eq!(app.state.workspace_route(), route);
+        }
+        assert!(app.find("studio-source-actors").is_some());
+    }
 
     #[test]
     fn investigation_timeline_retains_independent_source_order_and_expiry() {

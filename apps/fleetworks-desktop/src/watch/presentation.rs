@@ -330,6 +330,13 @@ impl View<'_> {
                 _ => None,
             };
             self.link(format!("watch-{key}"), title, screen, selected)
+                .border(0.0, rune::Color::TRANSPARENT)
+                .box_shadow(rune::Shadow::default())
+                .fill(if self.screen == screen {
+                    crate::theme::hex(crate::theme::SELECTION_SURFACE)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
         }));
         stack()
             .child(header)

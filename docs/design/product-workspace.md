@@ -8,10 +8,10 @@ Revision 3 defines the native workspace target for macOS and Linux. Each route o
 
 | Destination | First view and next action | Available detail |
 | --- | --- | --- |
-| Today | One mark per applicable health check, a count of current ready checks, scoped queue counts and up to three attention items. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
-| Inbox | The source chart and its selectable legend filter loaded items across Vigil, Studio, Jobs and workstation notices. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
-| Studio | Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases show source availability first and preserve ownership. |
-| Vigil | Observations and current timeline with actual collection state, freshness and coverage. | Current, Files, Network, History and Tools lenses. Inspect exact observation IDs, open interval details, review and ask from authorized source actions. |
+| Today | A suggested next action, one mark per applicable health check, a count of current ready checks, scoped queue counts and up to three attention items. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
+| Inbox | Loaded counts distinguish attention, active and reviewed queues. The source chart and its selectable legend filter loaded items across Vigil, Studio, Jobs and workstation notices. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
+| Studio | Start with an available dataset, actor or observation. Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases show source availability first and preserve ownership. |
+| Vigil | Filtered warnings and gaps, observations and current timeline with actual collection state, freshness and coverage. | Current, Files, Network, History and Tools lenses. Inspect exact observation IDs, open interval details, review and ask from authorized source actions. |
 | BBK | Board-first Classic or replay. | Turn and clock selection, authorized perspectives, recorded decisions and Laboratory. |
 | Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
 | System | Collapsed group containing Jobs, Tools and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration and guarded keys. |

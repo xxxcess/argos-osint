@@ -1209,7 +1209,12 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     }
     if let Load::Ready(jobs) = &state.backend.jobs {
         if jobs.rows.is_empty() {
-            body = body.child(quiet("No jobs are associated with this workstation.", kit));
+            body = body.child(crate::views::empty_workspace(
+                &crate::icons::JOBS,
+                "No jobs are associated with this workstation.",
+                "Jobs appear here when you start an import or analysis.",
+                kit,
+            ));
         } else {
             let mut groups = [
                 ("Running", Vec::new()),

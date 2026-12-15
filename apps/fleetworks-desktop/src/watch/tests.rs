@@ -266,3 +266,20 @@ fn direct_vigil_search_stays_inside_the_measured_navigator() {
     assert!(search[0] >= navigator[0]);
     assert!(search[0] + search[2] <= navigator[0] + navigator[2]);
 }
+
+#[test]
+fn warning_filter_updates_the_timeline_and_preserves_inspection() {
+    let mut app = runtime("investigation", (1280.0, 800.0));
+    app.set_system_reduced_motion(true);
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx)
+    });
+    app.frame(0.2);
+    assert!(app.find("watch-timeline-22").is_some());
+    press(&mut app, "watch-warning-filter");
+    assert!(app.find("watch-timeline-22").is_none());
+    assert!(app.find("watch-timeline-21").is_some());
+    press(&mut app, "watch-priority-21");
+    assert_eq!(app.state.watch.selected, Some(21));
+    assert!(app.find("evidence-inspector").is_some());
+}

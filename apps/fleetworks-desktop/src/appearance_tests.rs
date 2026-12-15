@@ -279,7 +279,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     let offline = runtime.accessibility_json().to_string();
     assert!(!offline.contains("today-check-summary"));
     assert!(offline.contains("Health · Backend offline"));
-    assert!(offline.contains("Connect a backend to see status checks."));
+    assert!(runtime.find("today-setup").is_some());
     assert!(!offline.contains("Gateway: Last ready"));
     assert!(!offline.contains("Atlas BERT inference"));
     assert!(runtime.find("readiness-status-table").is_none());

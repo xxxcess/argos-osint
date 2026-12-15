@@ -91,14 +91,15 @@ fn entries(connected: bool) -> Vec<Entry> {
     entries
 }
 
-/// Entries whose label, group, or search keyword contains every typed word, in list order.
+/// Entries whose label, group, or search keyword contains every typed word. Prefer visible names before metadata.
 pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     let words: Vec<String> = query
         .split_whitespace()
         .take(8)
         .map(str::to_lowercase)
         .collect();
-    all.into_iter()
+    let mut matches: Vec<_> = all
+        .into_iter()
         .filter(|entry| {
             let mut haystack =
                 format!("{} {} {}", entry.label, entry.group, entry.qualifier).to_lowercase();
@@ -113,8 +114,28 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
             }
             words.iter().all(|word| haystack.contains(word))
         })
-        .take(MAX_ROWS)
-        .collect()
+        .collect();
+    if !words.is_empty() {
+        let phrase = words.join(" ");
+        matches.sort_by_cached_key(|entry| {
+            let label = entry.label.to_lowercase();
+            if label == phrase {
+                0
+            } else if label.starts_with(&phrase) {
+                if matches!(entry.command, Command::Go(_)) {
+                    1
+                } else {
+                    2
+                }
+            } else if words.iter().all(|word| label.contains(word)) {
+                3
+            } else {
+                4
+            }
+        });
+    }
+    matches.truncate(MAX_ROWS);
+    matches
 }
 
 #[derive(Default)]
@@ -567,6 +588,13 @@ mod tests {
     #[test]
     fn filtering_matches_labels_groups_and_keywords() {
         let all = entries(true);
+        for connected in [false, true] {
+            assert_eq!(labels(&filter(entries(connected), "Act"))[0], "Actors");
+        }
+        assert_eq!(
+            labels(&filter(all.clone(), "actor maintenance"))[0],
+            "Actor Maintenance"
+        );
         assert_eq!(labels(&filter(all.clone(), "job logs")), ["Jobs"]);
         assert!(filter(all.clone(), "run any shell command").is_empty());
         assert_eq!(filter(all.clone(), "").len(), all.len());

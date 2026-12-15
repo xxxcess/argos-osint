@@ -2365,15 +2365,12 @@ mod tests {
             assert!(tree.contains("Health · Backend offline"));
             assert!(!tree.contains("Workstation activity: registration required"));
             assert!(!tree.contains("Permitted shared backend reads"));
+            assert!(offline.find("workstation-health-card").is_some());
+            assert!(offline.find("today-setup").is_some());
             for key in [
-                "workstation-health-card",
                 "workstation-active-work",
                 "workstation-attention",
                 "workstation-activity-toggle",
-            ] {
-                assert!(offline.find(key).is_some(), "{key} is part of Today");
-            }
-            for key in [
                 "workstation-activity",
                 "backend-readiness-checks",
                 "gateway-backend-card",
@@ -2393,13 +2390,13 @@ mod tests {
                     "{key} stays out of offline Today"
                 );
             }
-            click_within(
-                &mut offline,
-                "workstation-activity-toggle",
-                size,
-                &mut clock,
-            );
-            assert!(offline.find("workstation-activity").is_some());
+            click_within(&mut offline, "today-setup", size, &mut clock);
+            assert!(offline.state.startup.active());
+            assert!(offline.state.intents.is_empty());
+            let mut offline = runtime(Page::Workstation, false, size);
+            offline.set_system_reduced_motion(true);
+            offline.frame(0.0);
+            offline.frame(clock);
             click_within(
                 &mut offline,
                 super::WORKSTATION_FOLDER_TOGGLE,

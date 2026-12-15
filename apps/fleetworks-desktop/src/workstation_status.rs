@@ -135,6 +135,40 @@ pub(crate) fn view(
     kit: &Kit,
     health_notice: Option<El>,
 ) -> El {
+    if state.connection.status == crate::connection::ConnectionStatus::Disconnected {
+        return rune::col()
+            .key(SCROLL)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .child(
+                rune::col()
+                    .key(HEALTH)
+                    .role("region")
+                    .label("Health · Backend offline")
+                    .gap(12.0)
+                    .padding(20.0)
+                    .center()
+                    .child(
+                        rune::icon(&icons::WORKSTATION, 32.0)
+                            .color(kit.c.icon_muted)
+                            .a11y_hidden(),
+                    )
+                    .child(crate::views::heading("You’re offline", kit))
+                    .child(quiet(
+                        "Connect a workstation to see activity and health checks.",
+                        kit,
+                    ))
+                    .children(health_notice)
+                    .child(
+                        Button::new("Open workstation setup")
+                            .on_press_tx(|state: &mut State, tx| {
+                                state.open_workstation_setup_from(Some("today-setup"), tx)
+                            })
+                            .build(kit)
+                            .key("today-setup"),
+                    ),
+            );
+    }
     let content_width = cx
         .layout_size("page-content")
         .map_or(580.0, |size| (size[0] - 2.0 * CONTENT_PADDING).max(0.0));

@@ -55,6 +55,23 @@ fn focused(runtime: &Runtime<State>, key: &str) -> bool {
 }
 
 #[test]
+fn collections_keeps_game_sessions_and_routes_actor_search_through_library() {
+    for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        let mut runtime = runtime(size);
+        runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Collections, tx));
+        runtime.frame(0.1);
+        runtime.frame(0.2);
+        assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_none());
+        assert!(runtime
+            .find(crate::bbk_timeline::BBK_COLLECTION_TRIGGER)
+            .is_some());
+        runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Actors, tx));
+        runtime.frame(0.3);
+        assert!(runtime.find(crate::search_catalog::ACTOR_SEARCH).is_some());
+    }
+}
+
+#[test]
 fn single_row_catalog_entry_uses_singular_counts() {
     let mut runtime = runtime((640.0, 480.0));
     runtime.update(|state, _| {

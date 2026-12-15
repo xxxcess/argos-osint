@@ -6,7 +6,6 @@ use std::rc::Rc;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::MAX_CSV_DATASETS;
-use fleetworks_contracts::context::Permission;
 use rune::El;
 use rune::Icon;
 use rune::TextEdit;
@@ -109,7 +108,10 @@ impl State {
         let filter = self.data_catalog.filter.text.trim().to_lowercase();
         let focus = match opener {
             Some(CatalogOpener::Ingest) if self.analysis_can_import() => Some(INGEST.to_owned()),
-            Some(CatalogOpener::Dataset(DatasetKey::Actors)) if matches_name("Actors", &filter) => {
+            Some(CatalogOpener::Dataset(DatasetKey::Actors))
+                if self.workspace_destination != Some(WorkspaceRoute::Collections)
+                    && matches_name("Actors", &filter) =>
+            {
                 Some(ACTOR_CATALOG_TRIGGER.to_owned())
             }
             Some(CatalogOpener::Dataset(DatasetKey::Bbk { .. }))
@@ -163,7 +165,8 @@ fn catalog_view(
     show_collections: bool,
 ) -> El {
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
-    let actors = show_collections && matches_name("Actors", &filter);
+    // Only the combined catalog needs a shortcut. Library has its own Actors tab.
+    let actors = show_datasets && show_collections && matches_name("Actors", &filter);
     let bbk = show_collections && state.apps_supported() && matches_name("BBK", &filter);
     let watch = show_collections && state.watch_supported() && matches_vigil(&filter);
     let can_ingest = show_datasets && state.analysis_can_import();
@@ -205,9 +208,6 @@ fn catalog_view(
     }
     if show_collections && !show_datasets && filter.is_empty() {
         catalog = catalog
-            .children((!state.permission(Permission::ReadBackend)).then(|| {
-                views::quiet("Actor records require backend read access.", kit).role("status")
-            }))
             .children((!state.apps_supported()).then(|| {
                 views::quiet(
                     "BBK sessions require a registered Embedded workstation.",

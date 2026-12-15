@@ -22,7 +22,7 @@ fn setup(state: &mut State) {
     super::jobs_ready(state);
     state.sync_log_binding();
     state.scoped_logs.window_focused = true;
-    state.reveal_operational_logs();
+    state.select_activity_tab(fleetworks_desktop::logs::ActivityTab::Logs);
 }
 pub fn loaded(state: &mut State) {
     setup(state);

@@ -438,11 +438,7 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         runtime.frame(clock);
     };
 
-    click(
-        &mut runtime,
-        crate::views::WORKSTATION_CONNECTION_TOGGLE,
-        0.1,
-    );
+    click(&mut runtime, crate::views::WORKSTATION_FOLDER_TOGGLE, 0.1);
     click(&mut runtime, crate::views::CONNECT_EMBEDDED, 0.2);
     assert!(runtime.find("stop-embedded-dialog").is_some());
     assert!(runtime.state.connected());

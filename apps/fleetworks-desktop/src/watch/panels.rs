@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use chrono::DateTime;
 use fleetworks_contracts::analysis::ChartData;
@@ -19,10 +20,12 @@ use super::presentation::row;
 use super::presentation::stack;
 use super::presentation::View;
 use super::Confirmation;
+use super::InspectorTarget;
 use super::Screen;
 use crate::analysis_views::visuals;
 use crate::app::State;
 use crate::material::MetalFinish;
+use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components::status_pill;
 use crate::ui_components::ActionButton;
@@ -41,7 +44,7 @@ pub(super) fn time(ms: u64) -> String {
         )
 }
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     match bytes {
         0..=999 => format!("{bytes} B"),
         1000..=999_999 => format!("{:.1} KB", bytes as f64 / 1000.0),
@@ -49,7 +52,7 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn kind_label(kind: Kind) -> &'static str {
+pub(super) fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::File => "File",
         Kind::Removed => "Removed",
@@ -87,20 +90,22 @@ fn request_job_id(record: &Observation) -> Option<&str> {
     })
 }
 
+fn nodes_for_fields(record: &Observation) -> usize {
+    [&record.host, &record.ip, &record.app, &record.sha256]
+        .into_iter()
+        .filter(|value| value.as_ref().is_some_and(|value| !value.is_empty()))
+        .count()
+}
+
 fn observed_link(record: &Observation, other: &Observation) -> GraphEdgeKind {
-    if record
-        .sha256
-        .as_ref()
-        .is_some_and(|digest| other.sha256.as_ref() == Some(digest))
-        || record
-            .host
-            .as_ref()
-            .is_some_and(|host| other.host.as_ref() == Some(host))
-        || record
-            .ip
-            .as_ref()
-            .is_some_and(|ip| other.ip.as_ref() == Some(ip))
-    {
+    let shared = [
+        (&record.sha256, &other.sha256),
+        (&record.host, &other.host),
+        (&record.ip, &other.ip),
+    ]
+    .into_iter()
+    .any(|(left, right)| left.as_ref().is_some_and(|value| !value.is_empty()) && left == right);
+    if shared {
         GraphEdgeKind::SharedAttribute
     } else {
         GraphEdgeKind::Candidate
@@ -136,25 +141,81 @@ impl View<'_> {
             .warning
             .clone()
             .unwrap_or_else(|| display_detail(record));
-        let action = match target {
-            Screen::Tools => "Use",
-            Screen::Replay => "Replay",
-            _ => "Investigate",
+        let inline = self.state.watch.workspace && target == Screen::Investigation;
+        let action = if inline {
+            "Inspect"
+        } else {
+            match target {
+                Screen::Tools => "Use",
+                Screen::Replay => "Replay",
+                _ => "Investigate",
+            }
         };
+        let key = format!("watch-inspect-{id}");
+        let open = if inline {
+            let opener = key.clone();
+            self.button(ActionButton::new(action).key(key).on_press_tx(
+                move |state: &mut State, tx| {
+                    state.select_vigil_observation(id, &opener, tx);
+                },
+            ))
+        } else {
+            self.link(key, action, target, Some(id))
+        };
+        if inline && self.screen == Screen::Warnings {
+            let mut subject = stack()
+                .gap(2.0)
+                .child(heading(&record.subject, self.kit).wrap_anywhere());
+            let stamp = quiet(format!("#{id} · {}", time(record.at_ms)), self.kit);
+            let wide = self.width >= 680.0;
+            if !wide {
+                subject = subject.child(stamp.clone());
+            }
+            let mut entry = rune::row()
+                .center_y()
+                .w_full()
+                .gap(10.0)
+                .key(format!("watch-record-{id}"))
+                .padding(8.0)
+                .radius(8.0);
+            if self.state.watch.selected == Some(id) {
+                entry = entry.fill(self.kit.c.bg_deep);
+            }
+            if wide {
+                entry = entry.child(rune::col().w(132.0).child(self.badge(record)));
+            } else {
+                subject = subject.child(self.badge(record));
+            }
+            return entry
+                .child(rune::col().grow(1.0).min_w(0.0).child(subject))
+                .children(wide.then_some(stamp))
+                .child(open);
+        }
         stack()
             .key(format!("watch-record-{id}"))
             .padding(10.0)
             .radius(8.0)
             .fill(self.kit.c.bg_deep)
+            .border(
+                if self.state.watch.selected == Some(id) {
+                    2.0
+                } else {
+                    0.0
+                },
+                theme::hex("#24DCE3"),
+            )
             .child(
                 row()
                     .child(self.badge(record))
                     .child(quiet(format!("#{id} · {}", time(record.at_ms)), self.kit))
                     .child(rune::col().grow(1.0))
-                    .child(self.link(format!("watch-inspect-{id}"), action, target, Some(id))),
+                    .child(open),
             )
             .child(heading(&record.subject, self.kit).wrap_anywhere())
-            .child(quiet(summary, self.kit).wrap_anywhere())
+            .children(
+                (!inline || self.state.watch.selected == Some(id))
+                    .then(|| quiet(summary, self.kit).wrap_anywhere()),
+            )
             .children(
                 record
                     .warning
@@ -200,7 +261,19 @@ impl View<'_> {
         (body, start)
     }
 
-    fn records(&self, title: &str, records: &[&Observation], target: Screen) -> El {
+    pub(super) fn feed_rows(&self, filters: El, records: &[&Observation]) -> El {
+        const PAGE: usize = 6;
+        let (toolbar, start) = self.paginate(filters, records.len(), PAGE);
+        toolbar.children(
+            records
+                .iter()
+                .skip(start)
+                .take(PAGE)
+                .map(|record| self.record_row(record, Screen::Investigation)),
+        )
+    }
+
+    pub(super) fn records(&self, title: &str, records: &[&Observation], target: Screen) -> El {
         const PAGE: usize = 6;
         let body = stack().child(heading(format!("{title}  ·  {}", records.len()), self.kit));
         if records.is_empty() {
@@ -247,18 +320,25 @@ impl View<'_> {
         if self.screen == Screen::Network {
             let latest = all.iter().rev().find(|r| r.kind == Kind::Interface);
             if let Some(latest) = latest {
-                let marks = all
+                let observations: Vec<_> = all
                     .iter()
                     .rev()
                     .filter(|r| r.kind == Kind::Interface && r.subject == latest.subject)
                     .take(6)
-                    .map(|r| {
+                    .collect();
+                let marks = observations
+                    .iter()
+                    .map(|record| {
                         ChartMark::new(
-                            format!("#{} · {}s", r.id, r.duration_ms / 1000),
-                            r.sent.into(),
+                            format!("#{} · {}s", record.id, record.duration_ms / 1000),
+                            record.sent.into(),
                         )
                     })
-                    .collect::<Vec<_>>();
+                    .collect();
+                let ids: Vec<_> = observations.iter().map(|record| record.id).collect();
+                let selected = ids
+                    .iter()
+                    .position(|id| Some(*id) == self.state.watch.selected);
                 let data = ChartData::new(
                     ChartKind::Bars,
                     "Bytes sent per observed interval · newest first",
@@ -267,12 +347,16 @@ impl View<'_> {
                 left = left
                     .child(heading(&latest.subject, kit).wrap_anywhere())
                     .child(line(display_detail(latest), kit))
-                    .children(visuals::chart(
+                    .children(visuals::chart_with_selection(
                         &data,
-                        0,
+                        2,
                         self.plot_width(),
-                        None,
-                        false,
+                        selected,
+                        Rc::new(move |state, index, key, tx| {
+                            if let Some(id) = ids.get(index) {
+                                state.select_vigil_observation(*id, key, tx);
+                            }
+                        }),
                         kit,
                     ));
             }
@@ -371,7 +455,7 @@ impl View<'_> {
         panel.child(quiet("A quiet interval can reflect missing coverage.", kit))
     }
 
-    fn evidence(&self, record: &Observation) -> El {
+    pub(super) fn evidence(&self, record: &Observation) -> El {
         let kit = self.kit;
         let mut body = stack()
             .child(row().child(self.badge(record)).child(quiet(
@@ -533,34 +617,64 @@ impl View<'_> {
             format!("{} #{}", kind_label(record.kind), record.id),
         )];
         let mut edges = Vec::new();
-        let mut edge = |id: String, label: String, kind: GraphEdgeKind| {
+        let mut targets = vec![(record.id, None)];
+        let mut edge = |id: String, label: String, kind: GraphEdgeKind, target| {
             edges.push(GraphEdge::new("root".into(), id.clone(), kind));
             nodes.push(GraphNode::new(id, label));
+            targets.push(target);
         };
         for (key, value) in [
             ("Host", &record.host),
-            ("IP", &record.ip),
-            ("App", &record.app),
+            ("Address", &record.ip),
+            ("Application", &record.app),
             ("SHA-256", &record.sha256),
         ] {
-            if let Some(value) = value {
+            if value.as_ref().is_some_and(|value| !value.is_empty()) {
                 edge(
                     key.into(),
-                    format!("{key} · {}", value.chars().take(22).collect::<String>()),
+                    key.to_owned(),
                     GraphEdgeKind::Recorded,
+                    (record.id, Some(key)),
                 );
             }
         }
-        for other in related {
+        for other in related
+            .iter()
+            .take(9usize.saturating_sub(nodes_for_fields(record)))
+        {
             edge(
                 other.id.to_string(),
                 format!("{} #{}", kind_label(other.kind), other.id),
                 observed_link(record, other),
+                (other.id, None),
             );
         }
-        if let Some(graph) =
-            visuals::relationship_graph(&nodes, &edges, 1, self.plot_width(), None, false, kit)
-        {
+        let selected = targets
+            .iter()
+            .position(|&(id, field)| {
+                self.state.watch.selected == Some(id) && self.state.watch.graph_field == field
+            })
+            .map(visuals::GraphSelection::Node);
+        let mark_targets = targets.clone();
+        let graph = visuals::graph_with_selection(
+            &nodes,
+            &edges,
+            1,
+            self.plot_width(),
+            selected,
+            Rc::new(move |state, selection, key, tx| {
+                let index = match selection {
+                    visuals::GraphSelection::Node(index) => index,
+                    visuals::GraphSelection::Edge(index) => index + 1,
+                };
+                if let Some(&(id, field)) = mark_targets.get(index) {
+                    state.select_vigil_observation(id, key, tx);
+                    state.watch.graph_field = field;
+                }
+            }),
+            kit,
+        );
+        if let Some(graph) = graph {
             body = body.child(graph);
         } else if edges.is_empty() {
             body = body.child(quiet(
@@ -568,11 +682,26 @@ impl View<'_> {
                 kit,
             ));
         } else {
-            body = body.children(
-                nodes
-                    .iter()
-                    .skip(1)
-                    .map(|node| line(&node.label, kit).wrap_anywhere()),
+            body = body.children(nodes.iter().zip(targets).enumerate().skip(1).map(
+                |(index, (node, (id, field)))| {
+                    let key = format!("watch-graph-record-{index}");
+                    let opener = key.clone();
+                    self.button(ActionButton::new(&node.label).key(key).on_press_tx(
+                        move |state: &mut State, tx| {
+                            state.select_vigil_observation(id, &opener, tx);
+                            state.watch.graph_field = field;
+                        },
+                    ))
+                },
+            ));
+        }
+        if let Some(id) = self.state.watch.selected.filter(|id| *id != record.id) {
+            body = body.child(
+                self.button(
+                    ActionButton::new(format!("Recenter on #{id}"))
+                        .key("watch-graph-recenter")
+                        .on_press(move |state: &mut State| state.watch.graph_origin = Some(id)),
+                ),
             );
         }
         body.child(quiet("Recorded fields belong to this observation. Other records may share a host, address or hash, or be candidates for comparison. Links do not establish causation.",kit))
@@ -641,12 +770,13 @@ impl View<'_> {
     }
 
     pub(super) fn investigation(&self) -> El {
-        let Some(record) = self
-            .state
-            .watch
-            .selected
-            .and_then(|id| self.state.watch.record(id))
-        else {
+        let watch = &self.state.watch;
+        let origin = if self.screen == Screen::Graph {
+            watch.graph_origin.or(watch.selected)
+        } else {
+            watch.selected
+        };
+        let Some(record) = origin.and_then(|id| watch.record(id)) else {
             return self.record_unavailable();
         };
         let related = self.related(record);
@@ -851,17 +981,46 @@ impl View<'_> {
                 .collect();
             let mut data = ChartData::new(ChartKind::Paired, "Measured bytes", marks);
             data.comparison_labels = Some(["Sent".into(), "Received".into()]);
-            left = left
-                .child(heading(subject, kit).wrap_anywhere())
-                .children(visuals::chart(
+            let intervals: Vec<_> = samples
+                .iter()
+                .rev()
+                .map(|hour| (hour.start_ms, hour.subject.clone()))
+                .collect();
+            let selected = intervals.iter().position(|(start_ms, interface)| {
+                self.state.watch.inspector.as_ref()
+                    == Some(&InspectorTarget::Interval {
+                        start_ms: *start_ms,
+                        interface: interface.clone(),
+                    })
+            });
+            left = left.child(heading(subject, kit).wrap_anywhere()).children(
+                visuals::chart_with_selection(
                     &data,
-                    0,
+                    1,
                     self.plot_width(),
-                    None,
-                    false,
+                    selected,
+                    Rc::new(move |state, index, key, tx| {
+                        if let Some((start_ms, interface)) = intervals.get(index) {
+                            state.select_vigil_interval(*start_ms, interface, key, tx);
+                        }
+                    }),
                     kit,
-                ));
+                ),
+            );
             for hour in samples {
+                let start_ms = hour.start_ms;
+                let interface = hour.subject.clone();
+                let key = format!("watch-interval-{start_ms}");
+                let opener = key.clone();
+                left = left.child(
+                    self.button(
+                        ActionButton::new(format!("Inspect interval · {}", time(start_ms)))
+                            .key(key)
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.select_vigil_interval(start_ms, &interface, &opener, tx);
+                            }),
+                    ),
+                );
                 left = left
                     .child(line(
                         format!(

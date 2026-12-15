@@ -29,6 +29,8 @@ use crate::chat::QA_THREADS_PATH;
 use crate::chat::QA_THREAD_DELETE_PATH;
 use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
+use crate::chat::QA_VIGIL_LATEST_PATH;
+use crate::chat::QA_VIGIL_THREADS_PATH;
 
 pub(super) fn is_qa_route(route: &str) -> bool {
     matches!(
@@ -37,6 +39,8 @@ pub(super) fn is_qa_route(route: &str) -> bool {
             | QA_TURNS_PATH
             | QA_LATEST_PATH
             | QA_HISTORY_PATH
+            | QA_VIGIL_LATEST_PATH
+            | QA_VIGIL_THREADS_PATH
             | QA_THREADS_PATH
             | QA_THREAD_DELETE_PATH
             | QA_THREAD_HISTORY_PATH
@@ -96,6 +100,12 @@ impl Client {
         self.get(QA_LATEST_PATH).await
     }
 
+    /// Read the latest accepted exchange with Vigil source kinds enabled.
+    pub async fn latest_vigil_qa_turn(&self) -> Result<Option<QaTurn>, ClientError> {
+        self.require_qa_registration()?;
+        self.get(QA_VIGIL_LATEST_PATH).await
+    }
+
     /// Read retained terminal exchanges for this registration, newest first.
     pub async fn qa_history(&self) -> Result<Vec<QaTurn>, ClientError> {
         self.require_qa_registration()?;
@@ -104,8 +114,17 @@ impl Client {
 
     /// Read the saved conversations still available to this registration.
     pub async fn qa_threads(&self) -> Result<Vec<QaThread>, ClientError> {
+        self.qa_threads_at(QA_THREADS_PATH).await
+    }
+
+    /// Read saved conversations including exact Vigil observation anchors.
+    pub async fn qa_threads_with_vigil(&self) -> Result<Vec<QaThread>, ClientError> {
+        self.qa_threads_at(QA_VIGIL_THREADS_PATH).await
+    }
+
+    async fn qa_threads_at(&self, path: &str) -> Result<Vec<QaThread>, ClientError> {
         self.require_qa_registration()?;
-        let threads: Vec<QaThread> = self.get(QA_THREADS_PATH).await?;
+        let threads: Vec<QaThread> = self.get(path).await?;
         if threads.len() > QA_MAX_THREADS {
             return Err(ClientError::InvalidResponse);
         }
@@ -129,7 +148,7 @@ impl Client {
             .validate()
             .map_err(|_| ClientError::InvalidRequest)?;
         let thread: QaThread = self.post(QA_THREADS_PATH, request).await?;
-        if thread.validate().is_err() || thread.scope.source() != Some(&request.source) {
+        if thread.validate().is_err() || thread.scope != request.scope() {
             return Err(ClientError::InvalidResponse);
         }
         Ok(thread)

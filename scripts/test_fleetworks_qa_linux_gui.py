@@ -15,6 +15,18 @@ import fleetworks_qa_linux_gui as linux_gui
 import fleetworks_qa_smoke as smoke
 
 
+class HealthNavigationTests(unittest.TestCase):
+    def test_gateway_search_reverses_at_boundaries_and_stops_on_the_check(self):
+        previous = "workstation-health-previous"
+        following = "workstation-health-next"
+        gateway = "readiness-trigger-gateway"
+        self.assertEqual(linux_gui.gateway_step({previous}, "next"), previous)
+        self.assertEqual(linux_gui.gateway_step({following}, "previous"), following)
+        self.assertEqual(linux_gui.gateway_step({following, previous}, "previous"), previous)
+        self.assertEqual(linux_gui.gateway_step({following, gateway}, "next"), gateway)
+        self.assertIsNone(linux_gui.gateway_step(set(), "next"))
+
+
 class QaLinuxGuiMemoryTests(unittest.TestCase):
     def test_memory_reading_is_specific_to_the_observed_thread(self):
         self.assertEqual(linux_gui.host_utilization_text("API host memory usage", 133),

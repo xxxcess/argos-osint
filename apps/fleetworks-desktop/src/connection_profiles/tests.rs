@@ -199,11 +199,17 @@ fn retained_profile_switch_confirms_dirty_drafts_and_native_setup_has_no_profile
         .to_string()
         .contains("synthetic-unsaved-key"));
     let (x, y) = runtime
-        .find("nav-setup")
-        .expect("allowlisted Workstation Setup action");
+        .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+        .expect("Workstation switcher");
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     runtime.frame(1.0 / 60.0);
+    let (x, y) = runtime
+        .find("workstation-folder-choose")
+        .expect("allowlisted Choose folder action");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(2.0 / 60.0);
     assert!(runtime.state.startup.active());
     assert!(!runtime.state.settings_open);
     assert!(runtime.find("startup-folder-grid").is_some());
@@ -215,7 +221,7 @@ fn retained_profile_switch_confirms_dirty_drafts_and_native_setup_has_no_profile
         "opening the setup chooser preserves an unrelated draft"
     );
     runtime.update(|state, _| state.confirm_profile_switch());
-    runtime.frame(2.0 / 60.0);
+    runtime.frame(3.0 / 60.0);
     assert_eq!(
         runtime.state.connection.origin.text,
         "https://gateway.example.test/"

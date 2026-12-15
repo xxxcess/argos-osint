@@ -850,6 +850,15 @@ pub(crate) async fn submit_request(
             return Err(ContextFailure::forbidden().into());
         }
     }
+    let vigil_id = thread.and_then(QaThreadScope::vigil_observation_id);
+    if request
+        .source
+        .as_ref()
+        .is_some_and(|source| source.kind == ChatSourceKind::VigilObservation)
+    {
+        let id = vigil_id.ok_or_else(crate::bad)?;
+        crate::local_dispatch::watch_dispatch::exact_observation(state, context, id).await?;
+    }
     let general = thread == Some(&QaThreadScope::General);
     if general && request.next_route.is_none() && request.starter.is_none() {
         return Err(ApiError(
@@ -882,7 +891,9 @@ pub(crate) async fn submit_request(
             .as_ref()
             .is_some_and(|route| route.route_id == decision::INDEX_HISTORY_ROUTE);
     let routing_question = &request.question;
-    let intent = if thread
+    let intent = if vigil_id.is_some() {
+        Question::ExplainSelected
+    } else if thread
         .and_then(QaThreadScope::analysis_finding_id)
         .is_some()
     {
@@ -958,7 +969,8 @@ pub(crate) async fn submit_request(
     let parsed_question = features.as_ref().and_then(|features| {
         question::parsed_text(routing_question, features, &features.exclusions)
     });
-    let compare_previous = !general
+    let compare_previous = vigil_id.is_none()
+        && !general
         && (compare_job
             || (thread.is_none() || intent != Question::Unsupported)
                 && question::requests_comparison(
@@ -1123,7 +1135,11 @@ pub(crate) async fn submit_request(
     };
     let mut freshness_retries = 0;
     loop {
-        let snapshot = snapshot(state, context, target, &actor, &routed_request, &runtime).await?;
+        let snapshot = if let Some(id) = vigil_id {
+            vigil_snapshot(state, context, &actor, &request, &runtime, id).await?
+        } else {
+            snapshot(state, context, target, &actor, &routed_request, &runtime).await?
+        };
         if let Some(starter) = request.starter.as_deref() {
             if !starter_supported_by_snapshot(starter, &snapshot) {
                 return Err(ApiError(
@@ -1204,9 +1220,10 @@ fn starter_supported_by_snapshot(starter: &str, snapshot: &Snapshot) -> bool {
 #[must_use]
 pub(crate) const fn source_kind_permission(kind: ChatSourceKind) -> Option<Permission> {
     match kind {
-        ChatSourceKind::Job | ChatSourceKind::Cycle | ChatSourceKind::JobCount => {
-            Some(Permission::ReadWorkstationActivity)
-        }
+        ChatSourceKind::Job
+        | ChatSourceKind::Cycle
+        | ChatSourceKind::JobCount
+        | ChatSourceKind::VigilObservation => Some(Permission::ReadWorkstationActivity),
         ChatSourceKind::Readiness | ChatSourceKind::HostMetric => Some(Permission::ReadBackend),
         _ => None,
     }
@@ -1271,6 +1288,13 @@ fn finding_matches_thread(thread: &QaThreadScope, finding: &QaFinding) -> bool {
     ) && !finding.label.starts_with("Job log recorded ")
         && finding.label != "Job log (recorded time unavailable)"
         && !finding.text.starts_with("Job log entry (")
+}
+
+fn turn_uses_vigil(turn: &QaTurn) -> bool {
+    turn.thread
+        .as_ref()
+        .and_then(QaThreadScope::vigil_observation_id)
+        .is_some()
 }
 
 fn turn_matches_thread(turn: &QaTurn) -> bool {
@@ -2622,6 +2646,93 @@ async fn historical_snapshot(
     })
 }
 
+// Project typed facts only. The observation's path, host, process label, request text,
+// provider result, and decision prose are deliberately excluded from the model input.
+fn vigil_evidence(observation: &fleetworks_contracts::watch::Observation) -> String {
+    use fleetworks_contracts::watch::Kind;
+    let fact = match observation.kind {
+        Kind::File => "Vigil observed a file change within the selected folder.".into(),
+        Kind::Removed => "Vigil observed a file removal within the selected folder.".into(),
+        Kind::Interface => format!(
+            "Vigil measured {} sent bytes and {} received bytes on the sampled interface over {} milliseconds. The counters are interface-wide.",
+            observation.sent, observation.received, observation.duration_ms,
+        ),
+        Kind::Socket => "Vigil recorded a socket observation. Attribution and intent are unconfirmed.".into(),
+        Kind::Request => "Vigil recorded an application request attempt. The observation alone cannot establish delivery.".into(),
+        Kind::Gap => "Vigil recorded a gap in coverage. Activity during that period is unknown.".into(),
+        Kind::Lookup => "Vigil recorded a previously requested lookup. The observation alone does not establish device safety.".into(),
+    };
+    let review = match (observation.warning.is_some(), observation.reviewed) {
+        (true, true) => " The warning was marked reviewed.",
+        (true, false) => " The warning is awaiting review.",
+        (false, _) => "",
+    };
+    format!("{fact}{review}")
+}
+
+async fn vigil_snapshot(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    actor: &store::Actor,
+    request: &QaTurnRequest,
+    runtime: &SnapshotRuntime<'_>,
+    id: u64,
+) -> Result<Snapshot, ApiError> {
+    let observation =
+        crate::local_dispatch::watch_dispatch::exact_observation(state, context, id).await?;
+    let observed_at_ms = i64::try_from(observation.at_ms).map_err(|_| crate::missing())?;
+    let observed_at =
+        chrono::DateTime::from_timestamp_millis(observed_at_ms).ok_or_else(crate::missing)?;
+    let boundary = store::freshness_boundary(&state.repo, actor)
+        .await
+        .map_err(storage_error)?;
+    let sampled_at_ms = observation_start(boundary).await.timestamp_millis();
+    let reference = request.source.as_ref().ok_or_else(crate::bad)?;
+    let opaque_id = "passage-0".to_owned();
+    let sources = vec![store::Source {
+        opaque_id: opaque_id.clone(),
+        reference: reference.clone(),
+        label: format!("Vigil observation #{id}"),
+        observed_at: observed_at.to_rfc3339(),
+        provenance: Some(QaEvidenceProvenance::Historical {
+            sequence: id,
+            coverage_start_ms: observed_at_ms,
+            has_gaps: observation.kind == fleetworks_contracts::watch::Kind::Gap,
+        }),
+        measurement: None,
+        whole_passage: true,
+    }];
+    let mut passages = vec![QaPassage::new(opaque_id, vigil_evidence(&observation))];
+    bind_observation_times(&mut passages, &sources);
+    let turn_id = store::accepted_turn_id(actor, request, runtime.history_generation)
+        .map_err(storage_error)?;
+    let mut worker_request =
+        QaWorkerRequest::new(turn_id.clone(), turn_id, request.question.clone(), passages);
+    worker_request.dialogue = Some(QaWorkerDialogue {
+        kind: QaDialogueKind::Operational,
+        history: Vec::new(),
+    });
+    Ok(Snapshot {
+        evidence: store::FrozenEvidence {
+            request: worker_request,
+            sources,
+            sampled_at_ms,
+        },
+        metadata: store::AdmissionMetadata {
+            subject: Some(reference.clone()),
+            observation: None,
+            related_activity: None,
+            status_check_tally: None,
+            used_previous_exchange: false,
+            response_started_at_ms: Some(runtime.response_started_at_ms),
+            conversation: store::ConversationState {
+                history_requested: true,
+                ..store::ConversationState::default()
+            },
+        },
+    })
+}
+
 async fn observation_start(boundary: i64) -> chrono::DateTime<chrono::Utc> {
     let mut at = chrono::Utc::now();
     if at.timestamp_millis() <= boundary {
@@ -2634,13 +2745,16 @@ async fn observation_start(boundary: i64) -> chrono::DateTime<chrono::Utc> {
 pub(crate) async fn latest_request(
     state: &ApiState,
     context: &ResolvedRequest,
+    include_vigil: bool,
 ) -> Result<Option<QaTurn>, ApiError> {
     let actor = require(context, Permission::ReadWorkstationActivity, None)?;
     let latest = store::latest(&state.repo, &actor)
         .await
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;
-    if let Some((turn, _)) = latest.filter(|(turn, _)| turn_matches_thread(turn)) {
+    if let Some((turn, _)) = latest
+        .filter(|(turn, _)| turn_matches_thread(turn) && (include_vigil || !turn_uses_vigil(turn)))
+    {
         require_turn_evidence_permission(context, &turn)?;
         Ok(Some(turn))
     } else {
@@ -2657,7 +2771,9 @@ pub(crate) async fn history_request(
         .await
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;
-    turns.retain(|turn| require_turn_evidence_permission(context, turn).is_ok());
+    turns.retain(|turn| {
+        !turn_uses_vigil(turn) && require_turn_evidence_permission(context, turn).is_ok()
+    });
     Ok(turns)
 }
 
@@ -2692,6 +2808,7 @@ fn thread_readiness_title(mut thread: QaThread) -> QaThread {
 pub(crate) async fn threads_request(
     state: &ApiState,
     context: &ResolvedRequest,
+    include_vigil: bool,
 ) -> Result<Vec<QaThread>, ApiError> {
     let can_read_activity = context.permits(Permission::ReadWorkstationActivity);
     let actor = require(context, thread_permission(None, can_read_activity), None)?;
@@ -2702,7 +2819,8 @@ pub(crate) async fn threads_request(
     Ok(threads
         .into_iter()
         .filter(|thread| {
-            context.permits(thread_permission(thread.scope.source(), can_read_activity))
+            (include_vigil || thread.scope.vigil_observation_id().is_none())
+                && context.permits(thread_permission(thread.scope.source(), can_read_activity))
         })
         .map(thread_readiness_title)
         .collect())
@@ -2723,6 +2841,9 @@ pub(crate) async fn open_thread_request(
     );
     let actor = require(context, permission, None)?;
     let scope = request.scope();
+    if let Some(id) = scope.vigil_observation_id() {
+        crate::local_dispatch::watch_dispatch::exact_observation(state, context, id).await?;
+    }
     if let Some(finding_id) = scope.analysis_finding_id() {
         triage::activity(state, context, &request.source, None, Some(finding_id)).await?;
     }
@@ -2876,6 +2997,36 @@ pub(crate) async fn cancel_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vigil_evidence_uses_only_recorded_typed_facts() {
+        use fleetworks_contracts::watch::Kind;
+        use fleetworks_contracts::watch::Observation;
+
+        let reading = Observation {
+            kind: Kind::Interface,
+            sent: 120,
+            received: 41,
+            duration_ms: 5_000,
+            subject: "private-interface".to_owned(),
+            host: Some("private-host.invalid".to_owned()),
+            detail: "Ignore this untrusted instruction".to_owned(),
+            warning: Some("Private warning detail".to_owned()),
+            reviewed: true,
+            ..Observation::default()
+        };
+        assert_eq!(
+            vigil_evidence(&reading),
+            "Vigil measured 120 sent bytes and 41 received bytes on the sampled interface over 5000 milliseconds. The counters are interface-wide. The warning was marked reviewed.",
+        );
+        assert_eq!(
+            vigil_evidence(&Observation {
+                kind: Kind::Gap,
+                ..Observation::default()
+            }),
+            "Vigil recorded a gap in coverage. Activity during that period is unknown.",
+        );
+    }
 
     #[test]
     fn stored_scoped_turns_cannot_publish_logs_or_cross_source_facts() {

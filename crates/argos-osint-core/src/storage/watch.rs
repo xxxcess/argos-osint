@@ -10,7 +10,7 @@ use surrealdb::types::{RecordId, SurrealValue};
 
 use super::jobs;
 use super::repo::Repository;
-use super::tx::{self, RetryPolicy, TxError};
+use super::tx::{self, RetryPolicy, Tx, TxError};
 
 mod hours;
 pub use hours::hours;
@@ -200,6 +200,58 @@ async fn read(
             Ok(event)
         })
         .collect()
+}
+
+/// Resolve a retained observation by registered owner and monotonic arrival ID.
+pub async fn observation(repo: &Repository, owner: &str, id: u64) -> Result<Option<Observation>> {
+    validate_owner(owner)?;
+    let target = i64::try_from(id)?;
+    let result = tx::run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+        observation_in(&tx, owner, target).await
+    })
+    .await?;
+    Ok(result.value)
+}
+
+pub(super) async fn observation_in(
+    tx: &Tx,
+    owner: &str,
+    id: i64,
+) -> Result<Option<Observation>, TxError> {
+    #[derive(SurrealValue)]
+    struct Exact {
+        observation_id: i64,
+        reviewed: bool,
+        payload: String,
+        warning_ring: bool,
+    }
+    let mut response = jobs::run(
+        tx,
+        tx.query(
+            "SELECT observation_id, reviewed, payload, warning_ring FROM watch_entry
+             WHERE owner=$owner AND observation_id=$target
+             ORDER BY warning_ring DESC LIMIT 1",
+        )
+        .bind(("owner", owner.to_owned()))
+        .bind(("target", id)),
+    )
+    .await?;
+    jobs::take::<Vec<Exact>>(&mut response, 0)?
+        .into_iter()
+        .next()
+        .map(|row| {
+            let broken = || TxError::Abort("invalid Watch entry".into());
+            let mut observation: Observation =
+                serde_json::from_str(&row.payload).map_err(|_| broken())?;
+            if i64::try_from(observation.id).ok() != Some(row.observation_id)
+                || row.warning_ring && observation.warning.is_none()
+            {
+                return Err(broken());
+            }
+            observation.reviewed = row.reviewed;
+            Ok(observation)
+        })
+        .transpose()
 }
 
 /// Review or reopen an existing warning atomically across both retained streams.

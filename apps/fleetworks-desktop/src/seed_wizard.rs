@@ -28,7 +28,7 @@ use crate::ui_components::ActionButton;
 use crate::views::heading;
 use crate::views::quiet;
 
-pub(crate) const DATA_FOCUS: &str = crate::data_catalog::FILTER;
+pub(crate) const TRIGGER: &str = "actors-seed";
 pub(crate) const CANCEL: &str = "maintenance-cancel";
 const SEED: MaintenanceOperation = MaintenanceOperation::SeedActors;
 
@@ -79,7 +79,7 @@ pub(crate) fn view(
         .py(12.0)
         .gap(8.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
         .children(can_go_back.then(|| {
             ActionButton::new("Back")
                 .key("actor-seed-wizard-back")
@@ -107,13 +107,14 @@ pub(crate) fn view(
         }));
     let panel = rune::col()
         .key("actor-seed-wizard-dialog")
+        .instant_changes()
         .role("dialog")
         .label("Seed actors")
         .w_full()
         .max_w((width - 32.0).clamp(320.0, 520.0))
         .radius(12.0)
         .modal_tx(false, State::dismiss_actor_seed_wizard)
-        .focus_return(DATA_FOCUS)
+        .focus_return(TRIGGER)
         .child(
             rune::row()
                 .w_full()

@@ -288,12 +288,16 @@ pub(crate) enum ReadResult {
 
 pub struct Backend {
     pub tools: Load<ToolCatalog>,
+    pub(crate) tool_disclosure: Option<String>,
+    pub(crate) role_disclosure: Option<String>,
     pub selected_tool: Option<String>,
     pub tool_inputs: TextEdit,
     pub models: Load<ModelDefaults>,
     pub profile: Load<ProfileSnapshot>,
     pub jobs: Load<ActivityJobs>,
     pub selected_job: Option<String>,
+    pub(crate) focused_job_row: Option<String>,
+    pub(crate) hovered_job_row: Option<String>,
     pub(crate) animate_jobs_pane: bool,
     pub detail: Load<JobDetail>,
     pub logs: Load<JobLogs>,
@@ -308,12 +312,16 @@ impl Default for Backend {
     fn default() -> Self {
         Self {
             tools: Load::Idle,
+            tool_disclosure: None,
+            role_disclosure: None,
             selected_tool: None,
             tool_inputs: TextEdit::new("{}"),
             models: Load::Idle,
             profile: Load::Idle,
             jobs: Load::Idle,
             selected_job: None,
+            focused_job_row: None,
+            hovered_job_row: None,
             animate_jobs_pane: false,
             detail: Load::Idle,
             logs: Load::Idle,

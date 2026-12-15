@@ -6,7 +6,7 @@
 
 ## Visual and interaction hierarchy
 
-Reproduce the approved [Workstation](mockups/01-workstation-status.png), [Gateway](mockups/02-setup-gateway.png), [Jobs and Logs](mockups/03-jobs-logs.png), and [Compact Workstation](mockups/04-compact-workstation.png) compositions using the shared recipes in [theme.md](theme.md). Keep status readable at a glance, then expose useful details through existing section, row and inspector affordances.
+Use [product workspace](../product-workspace.md) for the native composition and [theme.md](theme.md) for shared materials. The earlier Workstation, Gateway, Jobs and Compact mockups document historical design. Keep status readable at a glance, then expose useful details through existing section, row and inspector affordances.
 
 - The canvas blends softly into smooth matte cards and rows. Do not add decorative panel strokes, bright enclosing boxes or an extra toolbar to communicate activity.
 - Coarse matte moon-rock material is reserved for **Submit, Confirm, Create and Delete** action buttons. Utilities, navigation, toggles, filters, cards and data rows remain smooth matte. An ordinary Retry, Refresh, Back or Load more control must not inherit the coarse action material simply because it is a button.
@@ -16,11 +16,9 @@ Reproduce the approved [Workstation](mockups/01-workstation-status.png), [Gatewa
 
 ### Inbox placement
 
-Open the Inbox from its bell or an activity action. Dock it beside the destination when both fit so the operator can keep using Data and Jobs. Preserve the current destination, selection, and scroll position as the content resizes. With limited space, show the Inbox in place as a modal with a visible close control and backdrop dismissal. Closing either presentation returns focus to the opening control when it is still available. The Assistant transcript can collapse and reopen independently of the notifications.
+Inbox occupies the selected destination. It keeps scoped filters, selection, scroll position and focus on return from evidence. The bell reports unread notices separately from review. **Needs attention**, **Active work** and **Reviewed** use admitted queue sources and label partial counts.
 
-Use **Services**, **Assistant**, and **Notifications** to switch content within the Inbox. Close Inbox sits beside the tabs, and the Notifications and Services search fields sit directly below them while their results scroll. Only the incoming tab's results move briefly within the panel. Reduce Motion switches them immediately. Host CPU, memory, and disk usage sit beside the bell in the wide navigation row or compact toolbar. When space permits, a chat can open beside the list and close independently. Closing the chat returns focus to its opening action when visible, or to the selected Inbox tab. Compact layouts show the conversation inline and keep the current thread and draft.
-
-The Services badge counts the active jobs in the drawer, including queued work and scheduled retries. When a search hides jobs, the **Active Jobs** header shows the matching count out of that total.
+One shared Inspector opens on explicit context selection. If the result and pane cannot both fit, show a focused route with a named return and pinned source. Keep the composer reachable; closing the Inspector restores the invoker and preserves the admitted context.
 
 ## Current mechanisms and selected changes
 

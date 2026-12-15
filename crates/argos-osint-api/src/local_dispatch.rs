@@ -91,7 +91,7 @@ mod analysis_dispatch;
 #[path = "embedded_resource_settings.rs"]
 mod embedded_resource_settings;
 #[path = "watch_dispatch.rs"]
-mod watch_dispatch;
+pub(crate) mod watch_dispatch;
 #[cfg(unix)]
 pub use embedded_resource_settings::EmbeddedResourceSettings;
 
@@ -314,6 +314,11 @@ impl LocalGateway {
             && permissions.contains(&Permission::ReadWorkstationActivity)
         {
             extra_features.push(fleetworks_contracts::watch::WATCH_FEATURE.to_owned());
+            extra_features.push(fleetworks_contracts::watch::WATCH_OBSERVATION_FEATURE.to_owned());
+            if permissions.contains(&Permission::SubmitInteractive) {
+                extra_features
+                    .push(fleetworks_contracts::chat::QA_VIGIL_OBSERVATIONS_FEATURE.to_owned());
+            }
         }
         #[cfg(unix)]
         if self.resource_settings.is_some()
@@ -322,6 +327,8 @@ impl LocalGateway {
             extra_features.push(RESOURCE_ADMISSION_FEATURE.to_owned());
         }
         if self.dataset_analysis && permissions.contains(&Permission::ReadWorkstationActivity) {
+            extra_features.push(fleetworks_contracts::studio::CAPABILITY.to_owned());
+            extra_features.push(fleetworks_contracts::studio::REVIEW_LIST_CAPABILITY.to_owned());
             extra_features
                 .push(fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE.to_owned());
             extra_features
@@ -405,16 +412,50 @@ impl LocalGateway {
             IpcOperation::Watch(command) => {
                 Box::pin(self.dispatch_watch(principal, registration, command)).await
             }
+            IpcOperation::WatchObservation(query) => {
+                let context = self
+                    .resolve(
+                        principal,
+                        registration,
+                        Permission::ReadWorkstationActivity,
+                        ContextRequirement::Registered,
+                    )
+                    .await?;
+                let observation =
+                    watch_dispatch::exact_observation(&self.state, &context, query.id).await?;
+                json_payload(observation)
+            }
             IpcOperation::Analysis(request) => {
                 Box::pin(self.dispatch_analysis(principal, registration, request)).await
+            }
+            IpcOperation::Studio(request) => {
+                let context = self
+                    .resolve(
+                        principal,
+                        registration,
+                        Permission::ReadWorkstationActivity,
+                        ContextRequirement::Registered,
+                    )
+                    .await?;
+                let response = Box::pin(crate::studio_dispatch::dispatch(
+                    &self.state.repo,
+                    &context,
+                    request,
+                    self.dataset_analysis,
+                    self.state.workspace_root.is_some(),
+                ))
+                .await?;
+                Ok(IpcPayload::Studio(response))
             }
             op @ (IpcOperation::QaSettings
             | IpcOperation::QaSettingsUpdate(_)
             | IpcOperation::QaTurnSubmit(_)
             | IpcOperation::QaRelatedActivity(_)
             | IpcOperation::QaLatest
+            | IpcOperation::QaVigilLatest
             | IpcOperation::QaHistory
             | IpcOperation::QaThreads
+            | IpcOperation::QaVigilThreads
             | IpcOperation::QaOpenThread(_)
             | IpcOperation::QaThreadHistory(_)
             | IpcOperation::QaDeleteThread(_)
@@ -531,10 +572,11 @@ impl LocalGateway {
                 inbox_qa::source_kind_permission(request.source.kind)
                     .ok_or_else(|| DispatchError::bad_request("Invalid Assistant source"))?
             }
-            IpcOperation::QaLatest | IpcOperation::QaHistory | IpcOperation::QaEvents(_) => {
-                Permission::ReadWorkstationActivity
-            }
-            IpcOperation::QaThreads => inbox_qa::thread_permission(
+            IpcOperation::QaLatest
+            | IpcOperation::QaVigilLatest
+            | IpcOperation::QaHistory
+            | IpcOperation::QaEvents(_) => Permission::ReadWorkstationActivity,
+            IpcOperation::QaThreads | IpcOperation::QaVigilThreads => inbox_qa::thread_permission(
                 None,
                 principal.permits(Permission::ReadWorkstationActivity),
             ),
@@ -605,14 +647,16 @@ impl LocalGateway {
                 inbox_qa::related_activity_request(&self.state, &context, &self.qa, request)
                     .await?,
             ),
-            IpcOperation::QaLatest => {
-                json_payload(inbox_qa::latest_request(&self.state, &context).await?)
+            IpcOperation::QaLatest | IpcOperation::QaVigilLatest => {
+                let include_vigil = matches!(op, IpcOperation::QaVigilLatest);
+                json_payload(inbox_qa::latest_request(&self.state, &context, include_vigil).await?)
             }
             IpcOperation::QaHistory => {
                 json_payload(inbox_qa::history_request(&self.state, &context).await?)
             }
-            IpcOperation::QaThreads => {
-                json_payload(inbox_qa::threads_request(&self.state, &context).await?)
+            IpcOperation::QaThreads | IpcOperation::QaVigilThreads => {
+                let include_vigil = matches!(op, IpcOperation::QaVigilThreads);
+                json_payload(inbox_qa::threads_request(&self.state, &context, include_vigil).await?)
             }
             IpcOperation::QaOpenThread(request) => {
                 json_payload(inbox_qa::open_thread_request(&self.state, &context, request).await?)
@@ -2526,6 +2570,44 @@ mod tests {
         };
         let registration: RegisteredContext =
             serde_json::from_value(ctx_json["context"].clone()).expect("registered context");
+
+        use fleetworks_contracts::studio::Source;
+        use fleetworks_contracts::studio::StudioRequest;
+        use fleetworks_contracts::studio::StudioResponse;
+
+        let activity_reader = AuthenticatedPrincipal::for_local_ipc(
+            principal.credential_id(),
+            principal.scope_id(),
+            principal.access_epoch(),
+            vec![Permission::ReadWorkstationActivity],
+        )
+        .expect("registered activity reader without submit permission");
+        let list = IpcOperation::Studio(StudioRequest::List {
+            after: None,
+            limit: 1,
+        });
+        assert!(matches!(
+            gateway.dispatch(&activity_reader, Some(&registration), list.clone()).await,
+            IpcOutcome::Ok(IpcPayload::Studio(StudioResponse::Cases(page))) if page.cases.is_empty()
+        ));
+        assert!(matches!(
+            gateway.dispatch(&activity_reader, None, list).await,
+            IpcOutcome::Err { status: 401, .. }
+        ));
+        let create = IpcOperation::Studio(StudioRequest::Create {
+            request_id: "studio-forbidden-create".into(),
+            title: "A personal case".into(),
+            source: Source::Dataset {
+                dataset: fleetworks_contracts::analysis::DatasetKey::Actors,
+                revision: "actors-v1-unavailable".into(),
+            },
+        });
+        assert!(matches!(
+            gateway
+                .dispatch(&activity_reader, Some(&registration), create)
+                .await,
+            IpcOutcome::Err { status: 403, .. }
+        ));
 
         // Permission check: read_only cannot export configuration.
         let denied_export = gateway

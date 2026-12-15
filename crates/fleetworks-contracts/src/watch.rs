@@ -5,6 +5,15 @@ use serde::Serialize;
 
 pub const WATCH_PATH: &str = "/api/v1/watch";
 pub const WATCH_FEATURE: &str = "watch-v1";
+/// Owner-scoped lookup by monotonic arrival ID.
+pub const WATCH_OBSERVATION_PATH: &str = "/api/v1/watch/observation";
+pub const WATCH_OBSERVATION_FEATURE: &str = "watch-observation-v1";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationQuery {
+    pub id: u64,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

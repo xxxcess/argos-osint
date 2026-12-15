@@ -21,6 +21,7 @@ mod csv;
 mod graph;
 mod profile;
 mod runs;
+pub(super) use runs::read_run_in;
 #[cfg(all(test, feature = "embedded"))]
 mod tests;
 
@@ -270,7 +271,7 @@ async fn csv_dataset_in(tx: &Tx, owner: &str, id: &str) -> Result<Option<Dataset
     Ok(take::<Option<CsvDatasetRow>>(&mut output, 0)?.map(CsvDatasetRow::into_ref))
 }
 
-async fn dataset_in(
+pub(super) async fn dataset_in(
     tx: &Tx,
     owner: &str,
     key: &DatasetKey,

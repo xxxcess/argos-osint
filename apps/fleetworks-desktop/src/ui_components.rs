@@ -192,7 +192,6 @@ impl ActionButton {
                     .px(7.0)
                     .radius(999.0)
                     .fill(tone.bg())
-                    .border(1.0, tone.border())
                     .child(status_dot(tone, preferences))
                     .child(
                         text(status_label)
@@ -250,8 +249,7 @@ pub(crate) fn status_pill(
         .h(22.0)
         .px(8.0)
         .radius(999.0)
-        .fill(tone.bg().alpha(kit.c.bg_button_neutral.a))
-        .border(1.0, tone.border());
+        .fill(tone.bg().alpha(kit.c.bg_button_neutral.a));
     if let Some(glyph) = glyph {
         badge = badge.child(icon(glyph, 12.0).color(fg).a11y_hidden());
     }
@@ -379,7 +377,7 @@ pub(crate) fn glass_dialog<S: 'static>(
                 .py(10.0)
                 .gap(12.0)
                 .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
                 .child(
                     text(title)
                         .grow(1.0)
@@ -592,10 +590,10 @@ fn skeleton_card_shell(body: El, tone: StatusTone, preferences: ViewPreferences,
     let fill = if preferences.matte() {
         kit.c.surface_raised
     } else {
-        theme::hex(theme::SURFACE)
+        kit.c.surface_base
     };
     let border = if tone == StatusTone::Neutral {
-        theme::hex(theme::BORDER_SUBTLE).alpha(0.65)
+        rune::Color::TRANSPARENT
     } else {
         tone.border().alpha(0.50)
     };
@@ -1041,7 +1039,7 @@ pub(crate) fn skeleton_log_table(preferences: ViewPreferences, kit: &Kit) -> El 
                     preferences,
                 )),
         )
-        .child(row().w_full().h(1.0).fill(theme::hex(theme::BORDER_SUBTLE)));
+        .child(row().w_full().h(1.0).fill(theme::divider()));
     for summary_f in [0.84, 0.72, 0.90, 0.64, 0.78] {
         table = table.child(
             row()

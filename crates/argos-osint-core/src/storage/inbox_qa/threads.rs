@@ -61,13 +61,24 @@ fn supported_anchor(source: &ChatSourceReference) -> bool {
             ChatSourceKind::Readiness => ReadinessCheckId::ALL
                 .iter()
                 .any(|check| check.as_str() == source.id),
+            ChatSourceKind::VigilObservation => QaThreadScope::Source {
+                source: source.clone(),
+            }
+            .vigil_observation_id()
+            .is_some(),
             _ => false,
         }
 }
 
 pub(super) fn validate_binding(request: &QaTurnRequest) -> Result<(), TxError> {
     match request.thread.as_ref() {
-        None => Ok(()),
+        None if !request
+            .source
+            .as_ref()
+            .is_some_and(|source| source.kind == ChatSourceKind::VigilObservation) =>
+        {
+            Ok(())
+        }
         Some(QaThreadScope::General) if request.source.is_none() => Ok(()),
         Some(QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. })
             if supported_anchor(source) && request.source.as_ref() == Some(source) =>
@@ -78,7 +89,25 @@ pub(super) fn validate_binding(request: &QaTurnRequest) -> Result<(), TxError> {
     }
 }
 
-async fn authorize_anchor_in(tx: &Tx, actor: &Actor, scope: &QaThreadScope) -> Result<(), TxError> {
+async fn vigil_visible_in(tx: &Tx, actor: &Actor, id: u64) -> Result<bool, TxError> {
+    let id = i64::try_from(id).map_err(|_| abort("missing"))?;
+    super::super::watch::observation_in(tx, &actor.context.workstation_id, id)
+        .await
+        .map(|observation| observation.is_some())
+}
+
+pub(super) async fn authorize_anchor_in(
+    tx: &Tx,
+    actor: &Actor,
+    scope: &QaThreadScope,
+) -> Result<(), TxError> {
+    if let Some(id) = scope.vigil_observation_id() {
+        return if vigil_visible_in(tx, actor, id).await? {
+            Ok(())
+        } else {
+            Err(abort("missing"))
+        };
+    }
     match scope {
         QaThreadScope::General => Ok(()),
         QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. }
@@ -161,7 +190,9 @@ pub async fn prepare_admission(
             authorize_anchor_in(&tx, actor, scope).await?;
             let thread = record_id(owner, state.history_generation, scope)?;
             let erased_version = erasure_version_in(&tx, &thread).await?;
-            if (erased_version.is_some() || matches!(scope, QaThreadScope::SourceInstance { .. }))
+            if (erased_version.is_some()
+                || matches!(scope, QaThreadScope::SourceInstance { .. })
+                || scope.vigil_observation_id().is_some())
                 && thread_in(&tx, &thread).await?.is_none()
             {
                 return Err(abort("missing"));
@@ -194,7 +225,7 @@ pub(super) async fn verify_admission_in(
     Ok(())
 }
 
-async fn prune_invisible_job_threads_in(
+async fn prune_unavailable_threads_in(
     tx: &Tx,
     actor: &Actor,
     owner: &str,
@@ -219,17 +250,20 @@ async fn prune_invisible_job_threads_in(
     .await?;
     let rows: Vec<OwnedThreadRow> = jobs::take(&mut rows, 0)?;
     let mut job_threads = Vec::new();
+    let mut stale = Vec::new();
     for row in rows {
         let scope: QaThreadScope =
             serde_json::from_str(&row.scope).map_err(|_| abort("invalid_store"))?;
-        if let Some(source) = scope.source() {
-            if source.kind == ChatSourceKind::Job {
-                job_threads.push((row.id, source.id.clone()));
+        if let Some(id) = scope.vigil_observation_id() {
+            if !vigil_visible_in(tx, actor, id).await? {
+                stale.push(row.id);
             }
+        } else if let Some(source) = scope
+            .source()
+            .filter(|source| source.kind == ChatSourceKind::Job)
+        {
+            job_threads.push((row.id, source.id.clone()));
         }
-    }
-    if job_threads.is_empty() {
-        return Ok(0);
     }
     let job_ids = job_threads
         .iter()
@@ -240,11 +274,12 @@ async fn prune_invisible_job_threads_in(
         .into_iter()
         .map(|job| job.job_id)
         .collect();
-    let stale: Vec<RecordId> = job_threads
-        .into_iter()
-        .filter(|(_, job_id)| !visible.contains(job_id))
-        .map(|(thread_id, _)| thread_id)
-        .collect();
+    stale.extend(
+        job_threads
+            .into_iter()
+            .filter(|(_, job_id)| !visible.contains(job_id))
+            .map(|(thread_id, _)| thread_id),
+    );
     if stale.is_empty() {
         return Ok(0);
     }
@@ -288,7 +323,8 @@ async fn reserve(
     }
     let erased = erasure_version_in(tx, &id).await?.is_some();
     let instance = matches!(scope, QaThreadScope::SourceInstance { .. });
-    if (!explicit_open && (instance || erased)) || (instance && erased) {
+    let must_open = instance || scope.vigil_observation_id().is_some();
+    if (!explicit_open && (must_open || erased)) || (instance && erased) {
         return Err(abort("missing"));
     }
     let mut rows = jobs::run(
@@ -316,7 +352,7 @@ async fn reserve(
             .await?
             .is_none();
     if owned + general_slot as i64 >= QA_MAX_THREADS as i64 {
-        let pruned = prune_invisible_job_threads_in(tx, actor, owner, generation).await?;
+        let pruned = prune_unavailable_threads_in(tx, actor, owner, generation).await?;
         owned -= pruned;
         total -= pruned;
     }
@@ -522,6 +558,13 @@ async fn visible_title_in(
     actor: &Actor,
     scope: &QaThreadScope,
 ) -> Result<String, TxError> {
+    if let Some(id) = scope.vigil_observation_id() {
+        return if vigil_visible_in(tx, actor, id).await? {
+            Ok(format!("Vigil observation #{id}"))
+        } else {
+            Err(abort("missing"))
+        };
+    }
     match scope {
         QaThreadScope::General => Ok("General".to_owned()),
         QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. }
@@ -583,6 +626,14 @@ pub async fn list(repo: &Repository, actor: &Actor) -> Result<Vec<QaThread>, TxE
             for (row, scope) in rows.into_iter().zip(scopes) {
                 let title = match &scope {
                     QaThreadScope::General => Some("General".to_owned()),
+                    scope if scope.vigil_observation_id().is_some() => {
+                        let id = scope
+                            .vigil_observation_id()
+                            .expect("checked observation ID");
+                        vigil_visible_in(&tx, actor, id)
+                            .await?
+                            .then(|| format!("Vigil observation #{id}"))
+                    }
                     QaThreadScope::Source { source }
                     | QaThreadScope::SourceInstance { source, .. }
                         if source.kind == ChatSourceKind::Job =>

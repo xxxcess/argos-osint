@@ -10,6 +10,7 @@ use rune::El;
 use rune::Icon;
 use rune::TextEdit;
 use rune::Tx;
+use rune_kit::Collapsible;
 use rune_kit::Kit;
 use rune_kit::TextInput;
 
@@ -22,6 +23,7 @@ use crate::search_catalog::ACTOR_CATALOG_TRIGGER;
 use crate::theme::StatusTone;
 use crate::ui_components::ActionButton;
 use crate::views;
+use crate::workspace_navigation::WorkspaceRoute;
 
 pub(crate) const FILTER: &str = "data-name-filter";
 #[cfg(test)]
@@ -38,6 +40,7 @@ pub(crate) enum CatalogOpener {
 pub(crate) struct DataCatalog {
     filter: TextEdit,
     scroll: Rc<Cell<f32>>,
+    revision_open: Option<String>,
     pub(crate) analysis_opener: Option<CatalogOpener>,
     pub(crate) refresh_error: Option<String>,
 }
@@ -47,6 +50,7 @@ impl Default for DataCatalog {
         Self {
             filter: TextEdit::new(""),
             scroll: Rc::default(),
+            revision_open: None,
             analysis_opener: None,
             refresh_error: None,
         }
@@ -95,18 +99,25 @@ impl State {
             && !self.actor_catalog_open
             && !self.bbk.data_open
             && !self.watch.visible()
-            && (!self.analysis_supported() || self.analysis.data.is_none())
+            && (!self.analysis_supported()
+                || self.analysis.data.is_none()
+                || self.workspace_destination == Some(WorkspaceRoute::Collections))
     }
 
     pub(crate) fn restore_data_catalog(&self, opener: Option<&CatalogOpener>, tx: &mut Tx) {
         let filter = self.data_catalog.filter.text.trim().to_lowercase();
         let focus = match opener {
             Some(CatalogOpener::Ingest) if self.analysis_can_import() => Some(INGEST.to_owned()),
-            Some(CatalogOpener::Dataset(DatasetKey::Actors)) if matches_name("Actors", &filter) => {
+            Some(CatalogOpener::Dataset(DatasetKey::Actors))
+                if self.workspace_destination != Some(WorkspaceRoute::Collections)
+                    && matches_name("Actors", &filter) =>
+            {
                 Some(ACTOR_CATALOG_TRIGGER.to_owned())
             }
             Some(CatalogOpener::Dataset(DatasetKey::Bbk { .. }))
-                if self.apps_supported() && matches_name("BBK", &filter) =>
+                if self.workspace_destination != Some(WorkspaceRoute::Collections)
+                    && self.apps_supported()
+                    && matches_name("BBK", &filter) =>
             {
                 Some(crate::bbk_timeline::BBK_COLLECTION_TRIGGER.to_owned())
             }
@@ -137,23 +148,88 @@ impl State {
 }
 
 pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    catalog_view(state, preferences, kit, true, true)
+}
+
+pub(crate) fn datasets_view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    catalog_view(state, preferences, kit, true, false)
+}
+
+pub(crate) fn collections_view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    catalog_view(state, preferences, kit, false, true)
+}
+
+fn catalog_view(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    show_datasets: bool,
+    show_collections: bool,
+) -> El {
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
-    let actors = matches_name("Actors", &filter);
-    let bbk = state.apps_supported() && matches_name("BBK", &filter);
-    let watch = state.watch_supported() && matches_vigil(&filter);
-    let can_ingest = state.analysis_can_import();
+    // Actors and BBK have dedicated tabs outside the combined catalog.
+    let combined = show_datasets && show_collections;
+    let actors = combined && matches_name("Actors", &filter);
+    let bbk = combined && state.apps_supported() && matches_name("BBK", &filter);
+    let watch = show_collections && state.watch_supported() && matches_vigil(&filter);
+    let can_ingest = show_datasets && state.analysis_can_import();
+    let title = if show_datasets {
+        "Datasets"
+    } else {
+        "Collections"
+    };
     let mut catalog = rune::col().w_full();
 
     if actors || bbk || watch {
+        let collections =
+            avatar_grid("Data collections")
+                .children(actors.then(|| {
+                    collection_card(actors_avatar(kit), "Actor records", preferences, kit)
+                }))
+                .children(bbk.then(|| {
+                    collection_card(
+                        crate::bbk_timeline::collection_avatar(kit),
+                        "Game sessions",
+                        preferences,
+                        kit,
+                    )
+                }))
+                .children(watch.then(|| {
+                    collection_card(
+                        crate::watch::collection(kit),
+                        "Retained observations",
+                        preferences,
+                        kit,
+                    )
+                }));
         catalog = catalog.child(section(
             "data-collections",
-            "Collections",
-            avatar_grid("Data collections")
-                .children(actors.then(|| actors_avatar(kit)))
-                .children(bbk.then(|| crate::bbk_timeline::collection_avatar(kit)))
-                .children(watch.then(|| crate::watch::collection(kit))),
+            "Source collections",
+            collections,
             kit,
         ));
+    }
+    if show_collections && !show_datasets && filter.is_empty() && !state.watch_supported() {
+        catalog = catalog.child(
+            views::empty_workspace(
+                &icons::WATCH,
+                "No observation collections",
+                "Vigil observations are unavailable on this workstation.",
+                kit,
+            )
+            .role("status"),
+        );
+    }
+    if show_datasets && !state.analysis_supported() {
+        catalog = catalog.child(
+            views::empty_workspace(
+                &icons::DATA,
+                "Dataset inventory is unavailable on this workstation.",
+                "",
+                kit,
+            )
+            .role("status"),
+        );
     }
 
     let mut count = 0;
@@ -163,15 +239,15 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         .gap(4.0)
         .role("list")
         .label("Ingested datasets");
-    for (id, dataset) in csv_datasets(state) {
+    for (id, dataset) in csv_datasets(state).filter(|_| show_datasets) {
         count += 1;
         if matches_name(&dataset.title, &filter) {
             visible += 1;
-            datasets = datasets.child(csv_row(id, dataset, kit));
+            datasets = datasets.child(csv_row(id, dataset, state, kit));
         }
     }
 
-    if state.analysis_supported() {
+    if show_datasets && state.analysis_supported() {
         if visible > 0 {
             catalog = catalog.child(section(
                 "analysis-ingested-datasets",
@@ -181,13 +257,16 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             ));
         } else if filter.is_empty() {
             let contents = match &state.analysis.datasets {
-                Load::Ready(_) => rune::col()
-                    .gap(4.0)
-                    .child(views::quiet("No ingested datasets yet", kit))
-                    .children(
-                        can_ingest
-                            .then(|| views::quiet("Select Ingest CSV to add a dataset.", kit)),
-                    ),
+                Load::Ready(_) => views::empty_workspace(
+                    &icons::DATA,
+                    "No ingested datasets yet",
+                    if can_ingest {
+                        "Select Ingest CSV to add a dataset."
+                    } else {
+                        ""
+                    },
+                    kit,
+                ),
                 Load::Failed(_) => rune::el(),
                 _ => loading(kit),
             };
@@ -227,10 +306,12 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         && !bbk
         && !watch
         && visible == 0
-        && (!state.analysis_supported() || matches!(state.analysis.datasets, Load::Ready(_)))
+        && (!show_datasets
+            || !state.analysis_supported()
+            || matches!(state.analysis.datasets, Load::Ready(_)))
     {
         catalog = catalog.child(
-            views::quiet("No datasets match this name", kit)
+            views::quiet(format!("No {} match this name", title.to_lowercase()), kit)
                 .key("data-catalog-no-match")
                 .role("status"),
         );
@@ -260,14 +341,14 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                                 .center_y()
                                 .gap(8.0)
                                 .key("data-catalog-toolbar")
-                                .child(views::heading("Datasets", kit).role("heading"))
+                                .child(views::heading(title, kit).role("heading"))
                                 .child(rune::spacer())
                                 .child(
                                     rune::col()
                                         .grow(1.0)
                                         .min_w(156.0)
                                         .max_w(300.0)
-                                        .child(name_filter(state, kit)),
+                                        .child(name_filter(state, !show_datasets, kit)),
                                 )
                                 .children(can_ingest.then(|| {
                                     ActionButton::new("Ingest CSV")
@@ -292,10 +373,15 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         )
 }
 
-fn name_filter(state: &State, kit: &Kit) -> El {
+fn name_filter(state: &State, collections_only: bool, kit: &Kit) -> El {
+    let noun = if collections_only {
+        "collections"
+    } else {
+        "datasets"
+    };
     let field = TextInput::new(&state.data_catalog.filter)
-        .label("Filter datasets by name")
-        .placeholder("Filter datasets")
+        .label(format!("Filter {noun} by name"))
+        .placeholder(format!("Filter {noun}"))
         .leading_icon(kit.glyph.search)
         .width(None)
         .on_edit(|state: &mut State| &mut state.data_catalog.filter)
@@ -330,6 +416,20 @@ fn avatar_grid(label: &str) -> El {
         .flex_wrap()
 }
 
+fn collection_card(opener: El, kind: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+    crate::material::glass_panel(
+        rune::col()
+            .min_w(176.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(8.0)
+            .role("listitem")
+            .child(opener)
+            .child(views::quiet(kind, kit)),
+        preferences,
+    )
+}
+
 fn loading(kit: &Kit) -> El {
     views::quiet("Loading datasets…", kit)
         .key("analysis-datasets-loading")
@@ -341,7 +441,7 @@ fn actors_avatar(kit: &Kit) -> El {
         .on_press_tx(State::open_actor_catalog)
 }
 
-fn csv_row(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
+fn csv_row(id: &str, dataset: &DatasetRef, state: &State, kit: &Kit) -> El {
     let key = dataset.key.clone();
     // Only show metadata for this exact catalog entry. A previously opened
     // run may belong to an older revision, or to another dataset entirely.
@@ -350,11 +450,14 @@ fn csv_row(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
         |count| views::count_label(count, "row"),
     );
     let fields = views::count_label(dataset.fields.len() as u64, "field");
-    rune::row()
+    let open = rune::row()
         .key(csv_row_key(id))
         .role("button")
         .label(dataset.title.clone())
-        .description(format!("{rows}, {fields}. Open Studio"))
+        .description(format!(
+            "{rows}, {fields}. Revision {}. Open in Studio",
+            dataset.revision
+        ))
         .help(dataset.title.clone())
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
@@ -363,7 +466,7 @@ fn csv_row(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
         .padding(12.0)
         .gap(12.0)
         .radius(8.0)
-        .fill(kit.c.layer_01)
+        .fill(kit.c.surface_base)
         .hover(kit.c.layer_02)
         .child(
             rune::icon(&icons::PAPERCLIP, 16.0)
@@ -371,20 +474,49 @@ fn csv_row(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
                 .a11y_hidden(),
         )
         .child(
-            views::heading(&dataset.title, kit)
+            rune::col()
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate()
+                .gap(3.0)
+                .child(views::heading(&dataset.title, kit).wrap_anywhere())
+                .child(
+                    rune::row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(views::quiet(rows, kit))
+                        .child(views::quiet(fields, kit)),
+                )
                 .a11y_hidden(),
         )
-        .child(views::quiet(rows, kit).a11y_hidden())
-        .child(views::quiet(fields, kit).a11y_hidden())
+        .child(
+            crate::ui_components::status_pill("Open in Studio", None, StatusTone::Neutral, kit)
+                .a11y_hidden(),
+        )
         .child(
             rune::icon(&icons::CHEVRON_RIGHT, 14.0)
                 .color(kit.c.text_muted)
                 .a11y_hidden(),
         )
-        .on_press_tx(move |state: &mut State, tx| state.open_analysis_profile(key.clone(), tx))
+        .on_press_tx(move |state: &mut State, tx| state.open_analysis_profile(key.clone(), tx));
+    let mut schema = rune::col()
+        .w_full()
+        .gap(5.0)
+        .child(views::quiet(format!("Revision {}", dataset.revision), kit).wrap_anywhere());
+    for field in &dataset.fields {
+        schema = schema.child(views::line(field, kit).wrap_anywhere());
+    }
+    let expanded = state.data_catalog.revision_open.as_deref() == Some(id);
+    let selected = id.to_owned();
+    rune::col().w_full().gap(3.0).child(open).child(
+        Collapsible::new("Revision & schema", expanded)
+            .ghost()
+            .child(schema)
+            .on_toggle(move |state: &mut State| {
+                state.data_catalog.revision_open = (!expanded).then(|| selected.clone());
+            })
+            .build(kit)
+            .key(format!("analysis-dataset-{id}-schema")),
+    )
 }
 
 pub(crate) fn avatar(
@@ -411,7 +543,7 @@ pub(crate) fn avatar(
                 .size(46.0, 46.0)
                 .radius(23.0)
                 .center()
-                .fill(kit.c.layer_01)
+                .fill(kit.c.surface_base)
                 .border(1.0, StatusTone::Accent.border())
                 .child(
                     rune::icon(icon, 20.0)

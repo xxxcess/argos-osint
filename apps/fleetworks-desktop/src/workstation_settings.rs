@@ -35,7 +35,14 @@ pub(crate) enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 2] = [Self::General, Self::Resources];
+    pub(crate) const ALL: [Self; 2] = [Self::General, Self::Resources];
+
+    pub(crate) fn toolbar_title(self) -> &'static str {
+        match self {
+            Self::Resources => "Workstation",
+            _ => self.title(),
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
@@ -67,17 +74,28 @@ impl SettingsSection {
 }
 
 impl State {
+    pub(crate) fn settings_modal_open(&self) -> bool {
+        self.settings_open && !self.settings_window.installed()
+    }
+
     pub(crate) fn connection_setup_active(&self) -> bool {
-        self.setup_gateway
+        self.setup_gateway || self.settings_window.owns_pairing(self.connection.epoch)
     }
 
     pub(crate) fn open_workstation_settings(&mut self) {
+        if self.has_active_confirmation() {
+            return;
+        }
         self.settings_open = true;
         self.select_settings_section(self.settings_section);
+        self.publish_settings_window();
+        self.settings_window
+            .open(self.settings_section, false, None);
     }
 
     pub(crate) fn close_workstation_settings(&mut self) {
         self.settings_open = false;
+        self.settings_window.close();
     }
 
     pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
@@ -88,8 +106,19 @@ impl State {
     }
 
     pub(crate) fn open_computer_settings(&mut self) {
+        self.open_workstation_settings_at("settings-secondary-resources");
+    }
+
+    pub(crate) fn open_assistant_settings(&mut self) {
+        self.open_workstation_settings_at("settings-secondary-assistant");
+    }
+
+    fn open_workstation_settings_at(&mut self, key: &'static str) {
         self.settings_open = true;
         self.select_settings_section(SettingsSection::Resources);
+        self.publish_settings_window();
+        self.settings_window
+            .open(SettingsSection::Resources, false, Some(key));
     }
 
     /// Open Settings in the synthetic review session.
@@ -145,7 +174,7 @@ fn setting_divider() -> El {
     rune::el()
         .w_full()
         .h(1.0)
-        .fill(theme::hex(theme::BORDER_SUBTLE))
+        .fill(theme::divider())
         .a11y_hidden()
 }
 
@@ -448,7 +477,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .padding(10.0)
         .gap(4.0)
         .fill(kit.c.surface_base)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme::divider());
     for section in SettingsSection::ALL {
         let selected = current_section == section;
         let ink = theme::hex(if selected {
@@ -514,7 +543,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                 .pt(18.0)
                 .pb(14.0)
                 .gap(4.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
                 .child(
                     rune::text(current_section.title())
                         .key("settings-section-title")
@@ -683,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_keeps_standard_dismissal_and_roles_navigation() {
+    fn settings_keeps_standard_dismissal_and_system_omits_roles() {
         let mut state = crate::tests::registered_fixture();
         state.settings_open = true;
         let current_page = state.page;
@@ -724,11 +753,18 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(!runtime.state.settings_open);
 
-        let (x, y) = runtime.find("nav-models").expect("Roles in navigation");
+        let (x, y) = runtime
+            .find("workspace-group-system")
+            .expect("System in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
-        assert_eq!(runtime.state.page, Page::Models);
+        assert!(runtime.find("nav-roles").is_none());
+        let (x, y) = runtime.find("nav-tools").expect("Tools in navigation");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.page, Page::Tools);
         assert!(!runtime.state.settings_open);
     }
 

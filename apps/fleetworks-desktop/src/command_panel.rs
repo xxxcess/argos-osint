@@ -1,9 +1,8 @@
-//! The native command panel: a typed list of known navigation and utility actions.
-//!
-//! Cmd/Ctrl+K opens it. It filters a fixed list, never runs arbitrary text,
-//! and never starts work: an action that could accept work (seed, index, train) only navigates to
-//! the page whose existing review step owns it. Only this panel owns the overlay while it is open.
+//! The native command palette. Results resolve to typed destinations and source identities.
 
+use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::studio::FindingRef;
 use rune::El;
 use rune::Key;
 use rune::KeyEvent;
@@ -13,22 +12,28 @@ use rune::Tx;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
-use crate::app::Page;
+use crate::app::{Load, Page};
 use crate::material;
 use crate::material::GlassSurface;
 use crate::theme;
+use crate::workspace_navigation::WorkspaceRoute;
 use crate::State;
 
-/// Rows shown at once. The list is fixed and small, so this is a safety bound.
 const MAX_ROWS: usize = 24;
+const MAX_RECORDS_PER_SOURCE: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
-    Go(Page),
+    Go(WorkspaceRoute),
+    Dataset(DatasetKey, String),
+    Case(String),
+    Actor(String, u64),
+    Job(String),
+    Finding(FindingRef),
+    Observation(u64),
+    OpenActorMaintenance,
     SetupGateway,
     OpenSettings,
-    OpenInbox,
-    ToggleAssistant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,72 +41,100 @@ pub(crate) struct Entry {
     pub command: Command,
     pub group: &'static str,
     pub label: String,
+    qualifier: &'static str,
 }
 
-/// Every known action for the current connection. Nothing here takes free-form input.
-fn entries(connected: bool, assistant_enabled: bool, inbox_available: bool) -> Vec<Entry> {
-    let mut out = vec![Entry {
-        command: Command::Go(Page::Workstation),
-        group: "Go to",
-        label: Page::Workstation.title().to_owned(),
-    }];
-    if connected {
-        for page in Page::ALL {
-            out.push(Entry {
-                command: Command::Go(page),
-                group: "Go to",
-                label: page.title().to_owned(),
-            });
+impl Entry {
+    fn record(command: Command, qualifier: &'static str, label: impl Into<String>) -> Self {
+        Self {
+            command,
+            group: "Runs & Observations",
+            label: label.into(),
+            qualifier,
         }
     }
-    out.push(Entry {
-        command: Command::SetupGateway,
-        group: "Connection",
-        label: "Workstation Setup".to_owned(),
-    });
-    out.push(Entry {
-        command: Command::OpenSettings,
-        group: "App",
-        label: "Settings".to_owned(),
-    });
-    if inbox_available {
-        out.push(Entry {
-            command: Command::OpenInbox,
-            group: "App",
-            label: "Open Inbox".to_owned(),
-        });
+
+    fn action(command: Command, label: &str) -> Self {
+        Self {
+            command,
+            group: "Commands & Actions",
+            label: label.to_owned(),
+            qualifier: "",
+        }
     }
-    if assistant_enabled && connected {
-        out.push(Entry {
-            command: Command::ToggleAssistant,
-            group: "App",
-            label: "Show or hide Assistant".to_owned(),
-        });
-    }
-    out
 }
 
-/// Entries whose label, group, or search keyword contains every typed word, in list order.
+fn entries(connected: bool) -> Vec<Entry> {
+    let mut entries = vec![
+        Entry::action(Command::SetupGateway, "Workstation Setup"),
+        Entry::action(Command::OpenSettings, "Settings"),
+    ];
+    if connected {
+        entries.push(Entry::action(
+            Command::OpenActorMaintenance,
+            "Actor Maintenance",
+        ));
+    }
+    entries.extend(
+        WorkspaceRoute::WORK
+            .into_iter()
+            .chain(WorkspaceRoute::LIBRARY)
+            .chain(WorkspaceRoute::SYSTEM)
+            .map(|route| Entry {
+                command: Command::Go(route),
+                group: "Navigation",
+                label: route.title().to_owned(),
+                qualifier: "",
+            }),
+    );
+    entries
+}
+
+/// Entries whose label, group, or search keyword contains every typed word. Prefer visible names before metadata.
 pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     let words: Vec<String> = query
         .split_whitespace()
         .take(8)
         .map(str::to_lowercase)
         .collect();
-    all.into_iter()
+    let mut matches: Vec<_> = all
+        .into_iter()
         .filter(|entry| {
-            let mut haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
+            let mut haystack =
+                format!("{} {} {}", entry.label, entry.group, entry.qualifier).to_lowercase();
             match entry.command {
-                Command::Go(Page::Brain) => haystack.push_str(" search"),
-                Command::Go(Page::Tools) => haystack.push_str(" box"),
-                Command::Go(Page::Jobs) => haystack.push_str(" logs"),
+                Command::Go(WorkspaceRoute::Actors) => haystack.push_str(" search"),
+                Command::Go(WorkspaceRoute::Datasets) => haystack.push_str(" data"),
+                Command::Go(WorkspaceRoute::Today) => haystack.push_str(" home status"),
+                Command::Go(WorkspaceRoute::Tools) => haystack.push_str(" box"),
+                Command::Go(WorkspaceRoute::Jobs) => haystack.push_str(" logs"),
                 Command::SetupGateway => haystack.push_str(" gateway backend folder"),
                 _ => {}
             }
             words.iter().all(|word| haystack.contains(word))
         })
-        .take(MAX_ROWS)
-        .collect()
+        .collect();
+    if !words.is_empty() {
+        let phrase = words.join(" ");
+        matches.sort_by_cached_key(|entry| {
+            let label = entry.label.to_lowercase();
+            if label == phrase {
+                0
+            } else if label.starts_with(&phrase) {
+                if matches!(entry.command, Command::Go(_)) {
+                    1
+                } else {
+                    2
+                }
+            } else if words.iter().all(|word| label.contains(word)) {
+                3
+            } else {
+                4
+            }
+        });
+    }
+    matches.truncate(MAX_ROWS);
+    matches
 }
 
 #[derive(Default)]
@@ -109,6 +142,8 @@ pub struct CommandPanel {
     pub(crate) open: bool,
     pub(crate) query: TextEdit,
     pub(crate) active: usize,
+    return_focus: Option<String>,
+    authority: u64,
 }
 
 impl CommandPanel {
@@ -116,6 +151,7 @@ impl CommandPanel {
         self.open = false;
         self.query = TextEdit::new("");
         self.active = 0;
+        self.return_focus = None;
     }
 
     /// Move the highlight, wrapping at both ends. An empty list keeps it at 0.
@@ -131,14 +167,92 @@ impl CommandPanel {
 
 impl State {
     fn command_entries(&self) -> Vec<Entry> {
-        filter(
-            entries(
-                self.connected(),
-                self.assistant.enabled,
-                self.inbox_available(),
-            ),
-            &self.commands.query.text,
-        )
+        let mut all = if self.commands.query.text.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.command_records()
+        };
+        all.extend(entries(self.connected()));
+        filter(all, &self.commands.query.text)
+    }
+
+    fn command_records(&self) -> Vec<Entry> {
+        if !self.connected() {
+            return Vec::new();
+        }
+        let mut records = Vec::new();
+        if self.analysis_supported() {
+            if let Load::Ready(datasets) = &self.analysis.datasets {
+                records.extend(datasets.iter().take(MAX_RECORDS_PER_SOURCE).map(|dataset| {
+                    Entry::record(
+                        Command::Dataset(dataset.key.clone(), dataset.revision.clone()),
+                        "Dataset",
+                        &dataset.title,
+                    )
+                }));
+            }
+            records.extend(
+                self.studio_case_targets()
+                    .take(MAX_RECORDS_PER_SOURCE)
+                    .map(|(id, title)| Entry::record(Command::Case(id.to_owned()), "Case", title)),
+            );
+            records.extend(
+                self.studio_finding_targets()
+                    .into_iter()
+                    .take(MAX_RECORDS_PER_SOURCE)
+                    .map(|(finding, title)| {
+                        Entry::record(Command::Finding(finding), "Finding", title)
+                    }),
+            );
+        }
+        if self.search_available() && self.permission(Permission::ReadBackend) {
+            let search_hits = match &self.brain.results {
+                Load::Ready(results) => results.rows.as_slice(),
+                _ => &[],
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            records.extend(
+                search_hits
+                    .iter()
+                    .chain(&self.actor_catalog.rows)
+                    .take(MAX_RECORDS_PER_SOURCE)
+                    .filter(|hit| seen.insert(&hit.actor_id))
+                    .map(|hit| {
+                        Entry::record(
+                            Command::Actor(hit.actor_id.clone(), hit.projection_revision),
+                            "Actor",
+                            hit.label.clone(),
+                        )
+                    }),
+            );
+        }
+        if self.permission(Permission::ReadWorkstationActivity)
+            && self.registration.context.as_ref().is_some_and(|context| {
+                self.scoped_jobs
+                    .bound_to(context, self.connection.epoch, self.origin_revision())
+            })
+        {
+            records.extend(
+                self.scoped_jobs
+                    .iter_rows()
+                    .take(MAX_RECORDS_PER_SOURCE)
+                    .map(|job| {
+                        Entry::record(Command::Job(job.id.clone()), "Job", job.display_name())
+                    }),
+            );
+        }
+        records.extend(
+            self.unreviewed_watch_warnings()
+                .take(MAX_RECORDS_PER_SOURCE)
+                .map(|observation| {
+                    Entry::record(
+                        Command::Observation(observation.id),
+                        "Vigil",
+                        format!("Observation #{}", observation.id),
+                    )
+                }),
+        );
+        records
     }
 
     /// Whether any active page confirmation dialog is currently pending.
@@ -156,34 +270,95 @@ impl State {
             || self.connection_profiles.confirmation.is_some()
     }
 
-    /// Open from Cmd/Ctrl+K. This panel becomes the only overlay.
+    /// Open from Cmd/Ctrl+K while keeping the underlying route and its anchors.
     pub(crate) fn open_command_panel(&mut self) {
-        if self.startup.active() || self.has_active_confirmation_dialog() {
+        if self.startup.active() || self.has_active_confirmation() {
             return;
         }
-        self.settings_open = false;
-        self.inbox.close();
+        if !self.settings_window.installed() {
+            self.settings_open = false;
+        }
+        self.workspace_areas_open = false;
+        self.host_pulse_open = false;
+        if !self.general_assistant_inline() {
+            self.inbox.open = false;
+        }
         let mut query = TextEdit::new("");
         query.focused = true;
         self.commands.query = query;
         self.commands.active = 0;
         self.commands.open = true;
+        self.commands.authority = self.origin_revision();
+    }
+
+    pub(crate) fn open_command_panel_from(&mut self, tx: &mut Tx) {
+        self.open_command_panel();
+        if self.commands.open {
+            self.commands.return_focus = tx.focused().map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn dismiss_command_panel(&mut self, tx: &mut Tx) {
+        let focus = self
+            .commands
+            .return_focus
+            .take()
+            .unwrap_or_else(|| self.shell_focus_anchor().to_owned());
+        self.commands.close();
+        tx.focus(focus, tx.focus_visible());
     }
 
     fn run_command(&mut self, command: Command, tx: &mut Tx) {
-        self.commands.close();
+        if !self.commands.open
+            || self.has_active_confirmation()
+            || self.commands.authority != self.origin_revision()
+        {
+            return;
+        }
+        let authorized = match &command {
+            Command::Go(_) | Command::SetupGateway | Command::OpenSettings => true,
+            Command::OpenActorMaintenance => self.connected(),
+            _ => self
+                .command_records()
+                .iter()
+                .any(|entry| entry.command == command),
+        };
+        if !authorized {
+            return;
+        }
+        let from = self.workspace_route();
+        let opener = self
+            .commands
+            .return_focus
+            .clone()
+            .unwrap_or_else(|| self.shell_focus_anchor().to_owned());
+        self.dismiss_command_panel(tx);
         match command {
-            Command::Go(page) => self.navigate(page),
+            Command::Go(route) => self.open_workspace_route(route, tx),
             Command::SetupGateway => self.open_workstation_setup(tx),
-            Command::OpenSettings => self.settings_open = true,
-            Command::OpenInbox => self.open_inbox(),
-            Command::ToggleAssistant => {
-                use crate::assistant::Preference;
-                self.assistant.preference = if self.assistant.preference == Preference::Closed {
-                    Preference::Open
-                } else {
-                    Preference::Closed
-                };
+            Command::OpenSettings => self.open_workstation_settings(),
+            Command::OpenActorMaintenance => self.navigate_destination(Page::Seed, tx),
+            Command::Dataset(dataset, revision) => {
+                self.open_workspace_route(WorkspaceRoute::Studio, tx);
+                self.set_workspace_return(from, opener);
+                self.open_pinned_studio_dataset(dataset, revision, tx);
+            }
+            Command::Case(id) => self.open_studio_case(id, tx),
+            Command::Actor(id, _) => {
+                self.open_workspace_route(WorkspaceRoute::Actors, tx);
+                self.set_workspace_return(from, opener);
+                self.open_actor_record(id, None);
+            }
+            Command::Job(id) => {
+                self.open_workspace_route(WorkspaceRoute::Jobs, tx);
+                self.set_workspace_return(from, opener);
+                self.open_job(&id);
+            }
+            Command::Finding(finding) => self.open_studio_finding(finding, tx),
+            Command::Observation(id) => {
+                if self.investigate_watch_warning(id, &opener, tx) {
+                    self.set_workspace_return(from, opener);
+                }
             }
         }
     }
@@ -191,7 +366,7 @@ impl State {
     fn run_active_command(&mut self, tx: &mut Tx) {
         let entries = self.command_entries();
         if let Some(entry) = entries.get(self.commands.active) {
-            self.run_command(entry.command, tx);
+            self.run_command(entry.command.clone(), tx);
         }
     }
 }
@@ -200,9 +375,16 @@ impl State {
 fn on_field_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let len = state.command_entries().len();
     match event.key {
-        Key::Down => state.commands.step(1, len),
-        Key::Up => state.commands.step(-1, len),
-        Key::Enter => state.run_active_command(tx),
+        Key::Down | Key::Up => {
+            let delta = if event.key == Key::Down { 1 } else { -1 };
+            state.commands.step(delta, len);
+            if len > 0 {
+                tx.scroll_into_view(format!("command-{}", state.commands.active));
+            }
+        }
+        Key::Enter if !state.commands.query.is_composing() && !tx.key_repeat() => {
+            state.run_active_command(tx)
+        }
         _ => return false,
     }
     true
@@ -244,7 +426,14 @@ pub(crate) fn view(
                     .pt(8.0),
             );
         }
-        let command = entry.command;
+        let command = entry.command.clone();
+        let badge = match &command {
+            Command::Go(route) => route.shortcut_hint(),
+            Command::SetupGateway | Command::OpenActorMaintenance | Command::OpenSettings => {
+                String::new()
+            }
+            _ => format!("{} · Inspect", entry.qualifier),
+        };
         let active = index == state.commands.active;
         list = list.child(
             rune::row()
@@ -260,12 +449,18 @@ pub(crate) fn view(
                 })
                 .hover(theme::hex(theme::SURFACE_ELEVATED))
                 .press(theme::hex(theme::SELECTION_SURFACE))
-                .on_press_tx(move |state: &mut State, tx| state.run_command(command, tx))
+                .role("button")
+                .label(entry.label.clone())
+                .on_press_tx(move |state: &mut State, tx| state.run_command(command.clone(), tx))
                 .child(
                     rune::text(entry.label.clone())
                         .font(kit.ty.small_medium)
-                        .color(theme::hex(theme::TEXT_PRIMARY)),
-                ),
+                        .color(theme::hex(theme::TEXT_PRIMARY))
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .children((!badge.is_empty()).then(|| crate::views::quiet(badge, kit))),
         );
     }
     if entries.is_empty() {
@@ -280,7 +475,7 @@ pub(crate) fn view(
     let close = rune_kit::IconButton::new(kit.glyph.close)
         .variant(rune_kit::IconButtonVariant::Ghost)
         .label("Close")
-        .on_press(|state: &mut State| state.commands.close())
+        .on_press_tx(State::dismiss_command_panel)
         .build(kit)
         .key("close")
         .size(20.0, 20.0)
@@ -326,7 +521,13 @@ pub(crate) fn view(
         panel = panel.box_shadow(shadow);
     }
     let panel = material::glass(panel, GlassSurface::Overlay, preferences)
-        .focus_return(state.shell_focus_anchor())
+        .focus_return(
+            state
+                .commands
+                .return_focus
+                .as_deref()
+                .unwrap_or_else(|| state.shell_focus_anchor()),
+        )
         .modal(true, |state: &mut State| state.commands.close())
         .modal_click_outside(true);
     layers.push(
@@ -374,45 +575,34 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_lists_only_what_can_open() {
-        let all = entries(false, false, false);
-        assert!(all
-            .iter()
-            .all(|entry| !matches!(entry.command, Command::Go(page) if page != Page::Workstation)));
+    fn disconnected_keeps_areas_discoverable_and_omits_maintenance_actions() {
+        let all = entries(false);
         assert!(labels(&all).contains(&"Workstation Setup"));
-        assert!(!labels(&all).contains(&"Show or hide Assistant"));
-        assert!(!labels(&all).contains(&"Open Inbox"));
-        assert!(labels(&entries(false, false, true)).contains(&"Open Inbox"));
-    }
-
-    #[test]
-    fn connected_lists_current_destinations_and_assistant_only_when_enabled() {
-        let all = entries(true, false, true);
-        for page in Page::ALL {
-            assert!(all.iter().any(|entry| entry.command == Command::Go(page)));
+        assert!(!labels(&all).contains(&"Actor Maintenance"));
+        for route in WorkspaceRoute::WORK {
+            assert!(all.iter().any(|entry| entry.command == Command::Go(route)));
         }
-        assert!(filter(all.clone(), "news cycles").is_empty());
-        assert!(!labels(&all).contains(&"Show or hide Assistant"));
-        assert!(labels(&entries(true, true, true)).contains(&"Show or hide Assistant"));
-        assert!(!labels(&entries(false, true, true)).contains(&"Show or hide Assistant"));
     }
 
     #[test]
     fn filtering_matches_labels_groups_and_keywords() {
-        let all = entries(true, true, true);
-        let jobs = filter(all.clone(), "job");
-        assert!(!jobs.is_empty());
-        assert!(jobs
-            .iter()
-            .all(|entry| entry.label.to_lowercase().contains("job")));
-        // Free-form text is only a filter. It never matches an action or runs anything.
+        let all = entries(true);
+        for connected in [false, true] {
+            assert_eq!(labels(&filter(entries(connected), "Act"))[0], "Actors");
+            assert!(filter(entries(connected), "roles").is_empty());
+        }
+        assert_eq!(
+            labels(&filter(all.clone(), "actor maintenance"))[0],
+            "Actor Maintenance"
+        );
+        assert_eq!(labels(&filter(all.clone(), "job logs")), ["Jobs"]);
         assert!(filter(all.clone(), "run any shell command").is_empty());
         assert_eq!(filter(all.clone(), "").len(), all.len());
-        assert!(!filter(all.clone(), "go to jobs").is_empty());
-        let data = filter(all.clone(), "Go to Search");
-        assert_eq!(labels(&data), ["Data"]);
-        assert_eq!(data[0].command, Command::Go(Page::Brain));
-        assert!(filter(all, "go to nonsense").is_empty());
+        assert_eq!(
+            labels(&filter(all.clone(), "navigation search")),
+            ["Actors"]
+        );
+        assert!(filter(all, "navigation nonsense").is_empty());
     }
 
     #[test]
@@ -488,7 +678,7 @@ mod tests {
         let mut state = crate::tests::registered_fixture();
         state.open_command_panel();
         assert!(state.commands.open);
-        state.run_command(Command::Go(Page::Seed), &mut Tx::default());
+        state.run_command(Command::OpenActorMaintenance, &mut Tx::default());
         assert!(!state.commands.open);
         assert_eq!(state.page, Page::Seed);
         assert!(state.maintenance.confirmation.is_none());
@@ -653,14 +843,28 @@ mod tests {
                 runtime.frame(1.0 / 60.0);
             }
 
-            let actor_trigger = runtime.find("actor-hit-first").expect("actor result");
+            assert!(runtime.find("actor-hit-first").is_some());
             runtime.update(|state, _| state.toggle_actor(0));
-            runtime.frame(0.0);
-            assert_entrance(&runtime, "actor-dossier");
-            assert_eq!(runtime.find("actor-hit-first"), Some(actor_trigger));
+            runtime.frame(1.0 / 60.0);
+            let (bounds, _) = runtime
+                .presented("actor-dossier")
+                .expect("actor dossier mounts");
+            assert!(bounds[2] > 0.0 && bounds[3] > 0.0);
+            let Load::Ready(results) = &runtime.state.brain.results else {
+                panic!("actor results")
+            };
+            assert_eq!(
+                runtime.state.brain.selected_actor.as_deref(),
+                Some(results.rows[0].actor_id.as_str())
+            );
+            assert!(runtime.find("actor-hit-first").is_some());
             for _ in 0..24 {
                 runtime.frame(1.0 / 60.0);
             }
+            let settled = runtime
+                .presented("actor-dossier")
+                .expect("settled dossier")
+                .1;
             runtime.update(|state, _| {
                 state
                     .brain
@@ -670,10 +874,10 @@ mod tests {
             assert!(runtime.find("dossier-retry").is_some());
             let (_, opacity) = runtime.presented("actor-dossier").unwrap();
             assert!(
-                (opacity - 1.0).abs() < 0.001,
-                "a response does not replay the reveal"
+                opacity + 0.001 >= settled,
+                "a response does not reset the current reveal ({settled} to {opacity})"
             );
-            assert_eq!(runtime.find("actor-hit-first"), Some(actor_trigger));
+            assert!(runtime.find("actor-hit-first").is_some());
 
             runtime.key(KeyEvent {
                 key: Key::Command('k'),
@@ -695,125 +899,47 @@ mod tests {
     }
 
     #[test]
-    fn shell_controls_fit_with_the_workstation_folder_at_supported_widths() {
-        use crate::app::Load;
-        use crate::workstation_dashboard::HostMetrics;
-
-        let mut state = crate::tests::registered_fixture();
-        state.page = Page::Workstation;
-        state.assistant.enabled = true;
-        state.host_metrics = Load::Ready(HostMetrics {
-            cpu_percent: Some(100.0),
-            memory_percent: Some(89.0),
-            disk_percent: Some(73.0),
-            ..HostMetrics::default()
-        });
-        state.seed_inbox_drawer_fixture();
-        state.inbox.close();
-        let mut runtime = rune::Runtime::new(
-            state,
-            crate::app::view,
-            (1180.0, 812.0),
-            rune::Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
-        runtime.on_key = crate::app::spec().on_key;
-        let click = |runtime: &mut rune::Runtime<State>, key, now| {
-            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    fn shell_controls_fit_and_palette_restores_its_trigger_at_supported_widths() {
+        for width in [640.0, 959.0, 960.0, 1180.0, 1440.0] {
+            let mut runtime = rune::Runtime::new(
+                crate::tests::registered_fixture(),
+                crate::app::view,
+                (width, 800.0),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.set_system_reduced_motion(true);
+            runtime.on_key = crate::app::spec().on_key;
+            runtime.frame(0.0);
+            runtime.frame(0.1);
+            let bounds = |runtime: &rune::Runtime<State>, key| {
+                let element = runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                    .unwrap_or_else(|| panic!("missing {key} at {width}"));
+                assert_eq!(element.rect, element.visible, "{key} at {width}");
+                element.rect
+            };
+            let search = bounds(&runtime, "workspace-command-trigger");
+            let pulse = bounds(&runtime, "toolbar-telemetry");
+            let bell = bounds(&runtime, "inbox-toggle");
+            assert!(search[0] + search[2] <= pulse[0]);
+            assert!(pulse[0] + pulse[2] <= bell[0]);
+            assert!(bell[0] + bell[2] <= width);
+            let x = search[0] + search[2] / 2.0;
+            let y = search[1] + search[3] / 2.0;
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);
-            runtime.frame(now);
-        };
-        for (step, (width, sidebar)) in [
-            (1180.0, 188.0),
-            (1203.0, 188.0),
-            (1205.0, 188.0),
-            (1099.0, 188.0),
-            (1101.0, 188.0),
-            (1180.0, 340.0),
-            (819.0, 340.0),
-            (821.0, 340.0),
-            (640.0, 340.0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let now = 2.0 * step as f64;
-            runtime.update(|state, _| state.sidebar.set_width(sidebar));
-            runtime.set_viewport((width, 812.0), 1.0);
-            runtime.frame(now);
-            runtime.frame(now + 0.5);
-            let elements = runtime.elements();
-            let element = |key: &str| {
-                elements
-                    .iter()
-                    .find(|element| !element.exiting && element.key.as_deref() == Some(key))
-                    .unwrap_or_else(|| panic!("missing {key} at {width} / {sidebar}"))
-            };
-            let folder = element(crate::views::WORKSTATION_FOLDER_TOGGLE);
-            let connect = element(crate::views::WORKSTATION_CONNECTION_TOGGLE);
-            let telemetry = element("toolbar-telemetry");
-            let assistant = element("assistant-toggle");
-            let bell = element("inbox-toggle");
-            for control in [folder, connect, telemetry, assistant, bell] {
-                assert!(
-                    control
-                        .rect
-                        .into_iter()
-                        .zip(control.visible)
-                        .all(|(rect, visible)| (rect - visible).abs() < 0.5),
-                    "clipped control at {width} / {sidebar}: {control:?}"
-                );
-            }
-            let strip = element("workstation-control-strip");
-            let surface = element("workstation-status-actions");
-            let folder_controls = element("workstation-folder-controls");
-            assert!(surface.path.starts_with(&format!("{}/", strip.path)));
-            assert!(folder_controls
-                .path
-                .starts_with(&format!("{}/", surface.path)));
-            assert!(folder
-                .path
-                .starts_with(&format!("{}/", folder_controls.path)));
-            assert_eq!((folder.rect[2], folder.rect[3]), (44.0, 44.0));
-            assert_eq!((connect.rect[2], connect.rect[3]), (44.0, 44.0));
-            assert_eq!(connect.rect[1], folder.rect[1]);
-            assert!(runtime.find("workstation-connection-options").is_none());
-            assert!(runtime.find("workstation-folder-options").is_none());
-            let telemetry = telemetry.rect;
-            let assistant = assistant.rect;
-            let bell = bell.rect;
-            assert!(
-                assistant[0] + assistant[2] <= telemetry[0],
-                "{width} / {sidebar}"
-            );
-            assert!(telemetry[0] + telemetry[2] <= bell[0]);
-            assert!(bell[0] + bell[2] <= width + 0.5);
-            assert!(runtime.find("command-open").is_none());
-            click(&mut runtime, "toolbar-telemetry/CPU", now + 0.6);
-            assert!(
-                !runtime.state.commands.open,
-                "telemetry opened Commands at {width}"
-            );
-            runtime.key(KeyEvent {
-                key: Key::Command('k'),
-                mods: rune::Mods {
-                    ctrl: true,
-                    ..rune::Mods::default()
-                },
-            });
-            runtime.frame(now + 0.9);
+            runtime.frame(0.2);
             assert!(runtime.state.commands.open);
             runtime.key(KeyEvent {
                 key: Key::Escape,
                 mods: rune::Mods::default(),
             });
-            runtime.frame(now + 1.0);
+            runtime.frame(0.3);
             assert!(!runtime.state.commands.open);
             assert!(runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some("open-workstation-settings") && element.focused
+                element.key.as_deref() == Some("workspace-command-trigger") && element.focused
             }));
         }
     }

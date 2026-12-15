@@ -436,26 +436,6 @@ impl crate::connection::GatewayEffects {
     }
 }
 
-/// The toolbar toggle. `visible` is whether the Assistant shows right now.
-pub(crate) fn toggle(visible: bool, kit: &Kit) -> El {
-    rune_kit::IconButton::new(&icons::ASSISTANT)
-        .variant(rune_kit::IconButtonVariant::Ghost)
-        .label(if visible {
-            "Hide Assistant"
-        } else {
-            "Show Assistant"
-        })
-        .on_press(move |state: &mut State| {
-            state.assistant.preference = if visible {
-                Preference::Closed
-            } else {
-                Preference::Open
-            };
-        })
-        .build(kit)
-        .key("assistant-toggle")
-}
-
 /// The dock itself, ~380 pt wide.
 pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     let assistant = &state.assistant;
@@ -511,7 +491,7 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .w_full()
         .pb(12.0)
         .gap(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
         .child(
             rune::row()
                 .w_full()
@@ -962,7 +942,7 @@ mod render_tests {
         assert!(wide.find("assistant-dock").is_some());
         let narrow = runtime(1180.0, true, Preference::Auto);
         assert!(narrow.find("assistant-dock").is_none());
-        assert!(narrow.find("assistant-toggle").is_some());
+        assert!(narrow.find("nav-assistant").is_none());
         let asked = runtime(1180.0, true, Preference::Open);
         assert!(asked.find("assistant-overlay").is_some());
         assert!(asked.find("assistant-dock").is_some());

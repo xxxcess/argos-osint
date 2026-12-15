@@ -171,7 +171,7 @@ pub fn run_monitor(state: &mut State) {
     install(state, vec![job.clone()]);
     state.backend.selected_job = Some(job.id.clone());
     state.scoped_logs.window_focused = true;
-    state.sync_log_binding();
+    state.select_activity_tab(fleetworks_desktop::logs::ActivityTab::Logs);
     state.scoped_logs.select_target(LogTarget::Job {
         id: job.id.clone(),
         descendants: false,

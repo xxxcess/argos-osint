@@ -217,6 +217,10 @@ pub(crate) struct ActivityState {
 }
 
 impl ActivityState {
+    pub(crate) fn loaded_count(&self) -> usize {
+        self.events.len()
+    }
+
     pub(crate) fn restore_scroll(&self, tx: &mut Tx) {
         if let Some(scroll) = self.scroll.get() {
             tx.scroll_to_y(FEED_SCROLL, scroll.offset);
@@ -876,7 +880,7 @@ fn toolbar(activity: &ActivityState, preferences: ViewPreferences, kit: &Kit) ->
             (
                 theme::hex(theme::TEXT_SECONDARY),
                 theme::hex(theme::SURFACE_RAISED),
-                theme::hex(theme::BORDER_SUBTLE),
+                theme::divider(),
             )
         };
         let select = move |state: &mut State, tx: &mut Tx| {
@@ -1053,7 +1057,7 @@ fn event_row(
         );
     let body = rune::col().key(key).w_full().child(row);
     if !expanded {
-        return body.border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+        return body.border_sides([0.0, 0.0, 1.0, 0.0], theme::divider());
     }
     let mut detail = rune::col()
         .w_full()

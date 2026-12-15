@@ -50,7 +50,8 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// v20 persists confirmed product plans alongside their exact analysis runs.
 /// v21 adds optional profile-backed exploration context to new analysis runs.
 /// v22 adds the bounded, workstation-owned Watch collection.
-pub const SCHEMA_VERSION: i64 = 22;
+/// v23 adds personal Studio investigations, finding review and request receipts.
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// Module schemas in apply order: counters before the outbox; the graph
 /// before lifecycle (which indexes `brain_graph_node`); Atlas before its
@@ -58,7 +59,7 @@ pub const SCHEMA_VERSION: i64 = 22;
 /// before refresh. The event logs (`argos_event`, `investigation_event`)
 /// stand alone; telemetry writes use `profile_view`'s tables, with
 /// `telemetry_meta` after them.
-pub fn schemas() -> [(&'static str, &'static str); 62] {
+pub fn schemas() -> [(&'static str, &'static str); 63] {
     [
         ("counters", super::counters::SCHEMA),
         ("native_pairing", super::native_pairing::SCHEMA),
@@ -137,6 +138,7 @@ pub fn schemas() -> [(&'static str, &'static str); 62] {
         ("bbk", super::bbk::SCHEMA),
         ("analysis", super::analysis::SCHEMA),
         ("watch", super::watch::SCHEMA),
+        ("studio", super::studio::SCHEMA),
     ]
 }
 

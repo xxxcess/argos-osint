@@ -498,8 +498,10 @@ impl State {
         {
             return;
         }
-        self.navigate_destination(Page::Brain, tx);
-        if self.page != Page::Brain {
+        if self.workspace_route() != crate::workspace_navigation::WorkspaceRoute::Actors {
+            self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Actors, tx);
+        }
+        if !self.actor_catalog_open {
             return;
         }
         self.maintenance.clear_actor_seed_wizard_draft();
@@ -520,7 +522,11 @@ impl State {
         if self.maintenance.actor_seed_wizard_open() {
             self.discard_actor_seed_wizard();
             tx.focus(
-                crate::seed_wizard::DATA_FOCUS,
+                if crate::readiness_cards::can_seed_actor_catalog(self) {
+                    crate::seed_wizard::TRIGGER
+                } else {
+                    crate::search_catalog::ACTOR_SEARCH
+                },
                 tx.by_keys() || tx.focus_visible(),
             );
         }
@@ -558,7 +564,7 @@ impl State {
     #[doc(hidden)]
     pub fn fixture_show_actor_seed_wizard(&mut self) {
         if self.fixture {
-            self.page = Page::Brain;
+            self.fixture_show_actor_search();
             self.setup_gateway = false;
             self.maintenance.actor_seed_wizard = ActorSeedWizard::Draft;
         }

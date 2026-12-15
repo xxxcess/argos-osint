@@ -11,11 +11,14 @@ use rune_kit::Kit;
 
 use super::panels::time;
 use super::Confirmation;
+use super::InspectorTarget;
 use super::Screen;
 use super::SCROLL;
 use crate::accessibility::ViewPreferences;
 use crate::app::State;
 use crate::data_catalog::VIGIL_COLLECTION;
+use crate::evidence_inspector;
+use crate::evidence_inspector::Tab;
 use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
@@ -26,6 +29,7 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 use crate::views::scroll;
+use crate::workspace_navigation::WorkspacePanes;
 
 pub(super) fn row() -> El {
     rune::row()
@@ -38,38 +42,6 @@ pub(super) fn row() -> El {
 
 pub(super) fn stack() -> El {
     rune::col().w_full().min_w(0.0).gap(8.0)
-}
-
-pub(crate) fn launcher(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let description = if state.watch_snapshot().is_some_and(|s| s.enabled) {
-        "Last seen observing scoped files and network activity"
-    } else {
-        "Local security awareness"
-    };
-    let tile = row()
-        .key("workstation-app-watch")
-        .role("listitem")
-        .padding(12.0)
-        .radius(12.0)
-        .child(rune::icon(&icons::WATCH, 24.0).color(StatusTone::Accent.fg()))
-        .child(
-            rune::col()
-                .min_w(145.0)
-                .grow(1.0)
-                .gap(3.0)
-                .child(heading("Vigil", kit))
-                .child(quiet(description, kit)),
-        )
-        .child(
-            ActionButton::new("Open Vigil")
-                .key("watch-open")
-                .finish(MetalFinish::Fractured)
-                .on_press_tx(|s: &mut State, tx| {
-                    s.open_watch(Screen::Warnings, None, "watch-open", tx)
-                })
-                .build(kit, preferences, None),
-        );
-    material::glass_panel(tile, preferences)
 }
 
 pub(crate) fn collection(kit: &Kit) -> El {
@@ -93,7 +65,7 @@ pub(super) struct View<'a> {
     pub(super) screen: Screen,
     pub(super) kit: &'a Kit,
     preferences: ViewPreferences,
-    width: f32,
+    pub(super) width: f32,
 }
 
 impl View<'_> {
@@ -196,7 +168,7 @@ impl View<'_> {
         }
     }
 
-    fn snapshot_is_stale(&self) -> bool {
+    pub(super) fn snapshot_is_stale(&self) -> bool {
         self.state.watch.stale(
             self.state.clock,
             self.state.fixture || self.state.scoped_logs.window_focused,
@@ -228,56 +200,80 @@ impl View<'_> {
 
     fn top(&self) -> El {
         let kit = self.kit;
-        let (name, tabs): (&str, &[(Screen, &str, &str)]) = match self.screen {
-            Screen::Studio | Screen::Replay => (
-                "Vigil Studio",
-                &[
-                    (Screen::Studio, "Patterns", "studio"),
-                    (Screen::Replay, "Decision replay", "replay"),
-                    (Screen::Warnings, "Open Vigil", "warnings"),
-                ],
-            ),
-            Screen::Tools => (
-                "Vigil tools",
-                &[
-                    (Screen::Warnings, "Open Vigil", "warnings"),
-                    (Screen::Studio, "Studio", "studio"),
-                    (Screen::Settings, "Settings", "settings"),
-                ],
-            ),
-            Screen::Investigation | Screen::Graph => (
+        let (name, tabs): (&str, &[(Screen, &str, &str)]) = if self.state.watch.workspace {
+            (
                 "Vigil",
                 &[
-                    (Screen::Investigation, "Investigation", "investigation"),
-                    (Screen::Graph, "Threat Graph", "graph"),
-                    (Screen::Replay, "Replay", "replay"),
-                    (Screen::Tools, "Tools", "tools"),
-                ],
-            ),
-            _ => (
-                if self.screen == Screen::Warnings {
-                    "Fleetworks Vigil"
-                } else {
-                    "Vigil"
-                },
-                &[
-                    (Screen::Warnings, "Warnings", "warnings"),
+                    (Screen::Warnings, "Current", "warnings"),
                     (Screen::Files, "Files", "files"),
                     (Screen::Network, "Network", "network"),
-                    (Screen::Studio, "Studio", "studio"),
+                    (Screen::Studio, "History", "history-tab"),
                     (Screen::Tools, "Tools", "tools"),
-                    (Screen::Settings, "Settings", "settings"),
+                    (Screen::Settings, "Scope", "settings"),
                 ],
-            ),
+            )
+        } else {
+            match self.screen {
+                Screen::Studio | Screen::Replay => (
+                    "Vigil Studio",
+                    &[
+                        (Screen::Studio, "Patterns", "studio"),
+                        (Screen::Replay, "Decision replay", "replay"),
+                        (Screen::Warnings, "Open Vigil", "warnings"),
+                    ],
+                ),
+                Screen::Tools => (
+                    "Vigil tools",
+                    &[
+                        (Screen::Warnings, "Open Vigil", "warnings"),
+                        (Screen::Studio, "Studio", "studio"),
+                        (Screen::Settings, "Settings", "settings"),
+                    ],
+                ),
+                Screen::Investigation | Screen::Graph => (
+                    "Vigil",
+                    &[
+                        (Screen::Investigation, "Investigation", "investigation"),
+                        (Screen::Graph, "Threat Graph", "graph"),
+                        (Screen::Replay, "Replay", "replay"),
+                        (Screen::Tools, "Tools", "tools"),
+                    ],
+                ),
+                _ => (
+                    if self.screen == Screen::Warnings {
+                        "Fleetworks Vigil"
+                    } else {
+                        "Vigil"
+                    },
+                    &[
+                        (Screen::Warnings, "Warnings", "warnings"),
+                        (Screen::Files, "Files", "files"),
+                        (Screen::Network, "Network", "network"),
+                        (Screen::Studio, "Studio", "studio"),
+                        (Screen::Tools, "Tools", "tools"),
+                        (Screen::Settings, "Settings", "settings"),
+                    ],
+                ),
+            }
         };
-        let back = if self.state.watch.finding_return().is_some() {
+        let route_return = self.state.workspace_return.as_ref().filter(|point| {
+            self.state.watch.workspace && point.authority == self.state.origin_revision()
+        });
+        let back = if let Some(point) = route_return {
+            ActionButton::new(format!("Back to {}", point.route.title())).icon(&icons::CHEVRON_LEFT)
+        } else if self.state.watch.finding_return().is_some() {
             ActionButton::new("Back to finding").icon(&icons::CHEVRON_LEFT)
         } else {
             ActionButton::icon_only("Back", &icons::CHEVRON_LEFT)
         };
         let (status, tone) = self.status();
         let mut header = row()
-            .child(self.button(back.key("watch-back").on_press_tx(State::leave_watch)))
+            .children(
+                (!self.state.watch.workspace
+                    || route_return.is_some()
+                    || !self.state.watch.return_path.is_empty())
+                .then(|| self.button(back.key("watch-back").on_press_tx(State::leave_watch))),
+            )
             .child(rune::icon(&icons::WATCH, 24.0).color(StatusTone::Accent.fg()))
             .child(
                 rune::text(name)
@@ -286,9 +282,22 @@ impl View<'_> {
                         line_height: 26.0,
                         ..kit.ty.body_medium
                     })
-                    .color(kit.c.text_base),
+                    .color(kit.c.text_base)
+                    .key("watch-current-view")
+                    .focusable(self.state.watch.workspace),
             )
             .child(status_pill(status, None, tone, kit).key("watch-session-status"));
+        if self.state.watch.workspace {
+            if let Some(received_at) = self.state.watch.received_at {
+                let age = (self.state.clock - received_at).max(0.0) as u64;
+                let label = if self.snapshot_is_stale() && self.snapshot.enabled {
+                    format!("Last seen observing · {age}s ago")
+                } else {
+                    format!("Snapshot · {age}s ago")
+                };
+                header = header.child(quiet(label, kit));
+            }
+        }
         if self.state.watch.snapshot.is_some() {
             if !self.snapshot_is_stale() {
                 header = header.child(status_pill(
@@ -297,6 +306,16 @@ impl View<'_> {
                     StatusTone::Neutral,
                     kit,
                 ));
+            }
+            if self.state.watch.workspace && self.snapshot_is_stale() {
+                header = header.child(
+                    self.button(
+                        ActionButton::new("Check status")
+                            .key("watch-check-status")
+                            .disabled(self.state.watch.request.is_some())
+                            .on_press(|s: &mut State| s.watch_command(Command::Status)),
+                    ),
+                );
             }
             if self.state.watch_can_write() {
                 let toggle = if self.snapshot.enabled {
@@ -320,15 +339,24 @@ impl View<'_> {
                 _ => None,
             };
             self.link(format!("watch-{key}"), title, screen, selected)
+                .border(0.0, rune::Color::TRANSPARENT)
+                .box_shadow(rune::Shadow::default())
+                .fill(if self.screen == screen {
+                    crate::theme::hex(crate::theme::SELECTION_SURFACE)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
         }));
         stack()
             .child(header)
-            .children((self.screen == Screen::Warnings).then(|| {
-                stack()
-                    .gap(3.0)
-                    .child(quiet("Local security awareness", kit))
-                    .child(quiet("Stay aware of what changes.", kit))
-            }))
+            .children(
+                (self.screen == Screen::Warnings && !self.state.watch.workspace).then(|| {
+                    stack()
+                        .gap(3.0)
+                        .child(quiet("Local security awareness", kit))
+                        .child(quiet("Stay aware of what changes.", kit))
+                }),
+            )
             .child(tabs)
     }
 
@@ -517,6 +545,9 @@ impl View<'_> {
         {
             body = body.child(quiet("Learning a baseline for this interface.", self.kit));
         }
+        if self.screen == Screen::Warnings && self.state.watch.workspace {
+            return body.child(self.current_workspace());
+        }
         if self.screen == Screen::Warnings {
             body = body.child(self.observation_times());
         }
@@ -527,6 +558,75 @@ impl View<'_> {
             Screen::Replay | Screen::Tools => self.decisions(),
             Screen::Settings => self.settings(),
         })
+    }
+    fn inspector(&self, cx: &Cx<State>) -> Option<El> {
+        if !self.state.vigil_inspector_open() {
+            return None;
+        }
+        let target = self.state.watch.inspector.as_ref()?;
+        let (source, evidence, assistant) = match target {
+            InspectorTarget::Observation(id) => {
+                let record = self.state.watch.record(*id);
+                let source = record.map_or_else(
+                    || format!("Vigil observation #{id}"),
+                    |observation| format!("Vigil observation #{id} · {}", time(observation.at_ms)),
+                );
+                let evidence = match record {
+                    Some(record) => self.inspector_observation(record),
+                    None => stack().child(quiet(
+                        if self.state.watch.exact_unavailable {
+                            "This observation is no longer available to this workstation."
+                        } else {
+                            "Reading the retained observation…"
+                        },
+                        self.kit,
+                    )),
+                };
+                let assistant =
+                    (record.is_some() && self.state.vigil_assistant_matches(*id)).then(|| {
+                        crate::inbox_qa::assistant_tab_panel(
+                            self.state,
+                            cx,
+                            self.kit,
+                            self.preferences,
+                            false,
+                        )
+                    });
+                (source, evidence, assistant)
+            }
+            InspectorTarget::Interval {
+                start_ms,
+                interface,
+            } => {
+                let hour = self
+                    .snapshot
+                    .hours
+                    .iter()
+                    .find(|hour| hour.start_ms == *start_ms && hour.subject == *interface);
+                let evidence = hour.map_or_else(
+                    || quiet("The selected measured interval is unavailable.", self.kit),
+                    |hour| self.interval_detail(hour),
+                );
+                (format!("{interface} · {}", time(*start_ms)), evidence, None)
+            }
+        };
+        let tab = if assistant.is_some() && self.state.watch.inspector_assistant {
+            Tab::Assistant
+        } else {
+            Tab::Evidence
+        };
+        let source = quiet(source, self.kit).wrap_anywhere();
+        Some(evidence_inspector::view(
+            "Back to Vigil",
+            source,
+            evidence,
+            assistant,
+            tab,
+            State::close_vigil_inspector,
+            State::show_vigil_evidence,
+            self.preferences,
+            self.kit,
+        ))
     }
 }
 
@@ -548,9 +648,42 @@ fn access_status(access: Access) -> &'static str {
 
 pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     if !state.watch_supported() || !state.watch_scope_matches() {
-        return quiet("Vigil needs a registered Embedded connection.", kit);
+        return stack()
+            .padding(16.0)
+            .child(heading("Vigil is unavailable", kit))
+            .child(quiet(
+                "Vigil requires a registered Embedded connection with workstation activity access.",
+                kit,
+            ))
+            .child(
+                ActionButton::new("Back to Today")
+                    .on_press_tx(|state: &mut State, tx| {
+                        state.open_workspace_route(
+                            crate::workspace_navigation::WorkspaceRoute::Today,
+                            tx,
+                        );
+                    })
+                    .build(
+                        kit,
+                        state
+                            .accessibility
+                            .for_view(state.fixture, cx.is_reduced_motion()),
+                        None,
+                    ),
+            );
     }
     let empty = Snapshot::default();
+    let window = cx.layout_size("app-shell").map_or(1180.0, |size| size[0]);
+    let workspace = cx.layout_size("main-area").map_or(window, |size| size[0]);
+    let panes = WorkspacePanes::measure(window, workspace, state.vigil_inspector_open());
+    let width = if matches!(
+        panes,
+        WorkspacePanes::All | WorkspacePanes::ResultAndInspector
+    ) {
+        workspace - crate::workspace_navigation::INSPECTOR_WIDTH
+    } else {
+        workspace
+    };
     let view = View {
         state,
         kit,
@@ -559,11 +692,29 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         preferences: state
             .accessibility
             .for_view(state.fixture, cx.is_reduced_motion()),
-        width: cx
-            .layout_size(SCROLL)
-            .or_else(|| cx.layout_size("page-content"))
-            .map_or(510.0, |size| (size[0] - 40.0).max(200.0)),
+        width: (width - 40.0).max(200.0),
+    };
+    let inspector = view.inspector(cx);
+    let inspector = if panes == WorkspacePanes::FocusedInspector {
+        match inspector {
+            Some(inspector) => return inspector.grow(1.0).h_full(),
+            None => None,
+        }
+    } else {
+        inspector
     };
     let offset = Rc::clone(&state.watch.scroll);
-    scroll(view.content(), SCROLL).on_scroll_offset(move |position| offset.set(position.offset[1]))
+    let content = scroll(view.content(), SCROLL)
+        .on_scroll_offset(move |position| offset.set(position.offset[1]));
+    if let Some(inspector) = inspector {
+        rune::row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .child(content.grow(1.0).min_w(0.0))
+            .child(inspector.w(crate::workspace_navigation::INSPECTOR_WIDTH))
+    } else {
+        content
+    }
 }

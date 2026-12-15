@@ -147,8 +147,7 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
                     .gap(6.0)
                     .padding(8.0)
                     .radius(8.0)
-                    .fill(crate::theme::hex(crate::theme::SURFACE_RAISED))
-                    .border(1.0, crate::theme::hex(crate::theme::BORDER_SUBTLE))
+                    .fill(kit.c.surface_base)
                     .child(line(format!("{}. {}", index + 1, route.label()), kit))
                     .child(
                         rune::row()

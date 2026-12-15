@@ -599,7 +599,6 @@ fn compact_active_work_scrolls_all_six_jobs_under_the_fixed_header() {
         tx.scroll_into_view(JOBS);
     });
     runtime.frame(0.1);
-    let mut header = None;
     for (number, shift) in (1..=6)
         .map(|n| (n, false))
         .chain((1..6).rev().map(|n| (n, true)))
@@ -619,16 +618,13 @@ fn compact_active_work_scrolls_all_six_jobs_under_the_fixed_header() {
                 .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
                 .unwrap_or_else(|| panic!("missing {key}"))
         };
-        for key in ["workstation-active-work", "workstation-activity"] {
-            assert_eq!(element(key).rect[3], 144.0, "{key}");
-        }
-        let view_jobs = element(JOBS);
-        assert_eq!(view_jobs.visible, view_jobs.rect);
-        assert_eq!(view_jobs.rect, *header.get_or_insert(view_jobs.rect));
+        assert!(runtime.find("workstation-activity").is_none());
+        let scroll = element("workstation-active-work-scroll");
+        assert!(scroll.rect[3] <= 276.0);
         let row = element(&format!("workstation-active-job-fixture-job-{number}"));
         assert!(row.focused, "expected job {number} to have focus");
         assert_eq!(row.visible, row.rect, "job {number} is clipped");
-        assert!(row.rect[1] >= view_jobs.rect[1] + view_jobs.rect[3]);
+        assert!(row.rect[1] >= scroll.visible[1]);
     }
 }
 

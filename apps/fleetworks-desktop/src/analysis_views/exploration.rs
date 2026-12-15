@@ -1,5 +1,8 @@
 //! Visual stages and evidence for a pinned dataset revision.
 
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
 use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
@@ -24,11 +27,11 @@ use crate::analysis::exploration::Phase;
 use crate::analysis::exploration::StudioView;
 use crate::analysis::exploration::BACK_KEY;
 use crate::analysis::exploration::ENTRY_KEY;
-use crate::analysis::exploration::EVIDENCE_BACK_KEY;
 use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::exploration::PRODUCT_KEY;
 use crate::analysis::exploration::SOURCE_EXAMPLES_KEY;
 use crate::app::State;
+use crate::evidence_inspector;
 use crate::icons;
 use crate::material::MetalFinish;
 use crate::ui_components;
@@ -38,6 +41,9 @@ use crate::views::count_with_total;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
+use crate::workspace_navigation::{
+    WorkspacePanes, INSPECTOR_WIDTH, NAVIGATOR_WIDTH, WINDOW_PADDING,
+};
 
 use super::counts;
 use super::visuals;
@@ -93,9 +99,9 @@ pub(super) fn page(
         .as_ref()
         .filter(|item| item.open)?;
     let width = cx
-        .layout_size("analysis-exploration-scroll")
+        .layout_size("analysis-studio-shell")
         .or_else(|| cx.layout_size("page-content"))
-        .map_or(550.0, |size| (size[0] - 40.0).max(220.0));
+        .map_or(550.0, |size| size[0]);
     let has_snapshot = exploration.snapshot.is_some();
     let body = rune::col()
         .key("analysis-exploration-body")
@@ -160,12 +166,83 @@ pub(super) fn page(
             .as_ref()
             .map(|error| quiet(error, kit).role("alert").wrap()),
     );
+    let inspector_requested = state.studio_inspector_open();
+    let window = cx.layout_size("app-shell").map_or(640.0, |size| size[0]);
+    let layout = WorkspacePanes::measure(window, width, inspector_requested);
+    let show_inspector = matches!(
+        layout,
+        WorkspacePanes::ResultAndInspector | WorkspacePanes::All
+    );
+    let show_navigator = !exploration.studio.focus
+        && matches!(
+            layout,
+            WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
+        );
+    let inspector = exploration.snapshot.as_ref().and_then(|snapshot| {
+        if !inspector_requested {
+            return None;
+        }
+        let phase = exploration
+            .review_phase
+            .unwrap_or_else(|| Phase::current(&snapshot.run));
+        let candidates = stage_findings(snapshot, phase);
+        let &(index, finding) = candidates.get(exploration.review_step)?;
+        let evidence = evidence_content(
+            snapshot,
+            index,
+            finding,
+            &exploration.studio,
+            preferences,
+            kit,
+        );
+        let assistant = state
+            .studio_assistant_open()
+            .then(|| crate::inbox_qa::assistant_tab_panel(state, cx, kit, preferences, false));
+        let source = quiet(
+            format!(
+                "{} · Revision {} · Run {}",
+                snapshot.context.source_title, snapshot.run.scope.revision, snapshot.run.job_id
+            ),
+            kit,
+        )
+        .key("analysis-studio-evidence-source")
+        .wrap_anywhere();
+        Some(evidence_inspector::view(
+            "Back to analysis",
+            source,
+            evidence,
+            assistant,
+            exploration.studio.inspector_tab,
+            State::close_studio_inspector,
+            State::show_studio_evidence,
+            preferences,
+            kit,
+        ))
+    });
+    if inspector_requested && !show_inspector {
+        if let Some(inspector) = inspector {
+            return Some(
+                rune::row()
+                    .key("analysis-studio-shell")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .child(inspector.grow(1.0).h_full()),
+            );
+        }
+    }
     let body = if let Some(snapshot) = &exploration.snapshot {
+        let inspector_space = if show_inspector {
+            INSPECTOR_WIDTH + 8.0
+        } else {
+            0.0
+        };
         body.child(progress(
             state,
             exploration,
             snapshot,
-            width,
+            show_navigator,
+            width - WINDOW_PADDING - inspector_space,
             preferences,
             kit,
         ))
@@ -176,7 +253,23 @@ pub(super) fn page(
             .children(start_action(state, exploration, preferences, kit))
             .children(automatic_action(state, exploration, preferences, kit))
     };
-    Some(crate::views::scroll(body, "analysis-exploration-scroll"))
+    let scroll_y = exploration.scroll_y.clone();
+    Some(
+        rune::row()
+            .key("analysis-studio-shell")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .child(
+                crate::views::scroll(body, "analysis-exploration-scroll")
+                    .on_scroll_offset(move |position| scroll_y.set(position.offset[1]))
+                    .h_full()
+                    .min_w(0.0),
+            )
+            .children(inspector.map(|inspector| inspector.w(INSPECTOR_WIDTH).h_full())),
+    )
 }
 
 fn start_action(
@@ -247,6 +340,7 @@ fn progress(
     state: &State,
     exploration: &Exploration,
     snapshot: &AnalysisExploration,
+    sidebar: bool,
     width: f32,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -332,12 +426,9 @@ fn progress(
         .review_step
         .min(candidates.len().saturating_sub(1));
     let chosen = candidates.get(step).copied();
-    let can_inspect = chosen.is_some();
-    let sidebar = !exploration.studio.focus && width >= 770.0;
-    let inspector = !exploration.studio.focus && width >= 940.0 && !state.inbox_is_docked();
-    let visual_width =
-        (width - if sidebar { 184.0 } else { 0.0 } - if inspector { 300.0 } else { 0.0 } - 26.0)
-            .clamp(220.0, 1024.0);
+    let compact_result = width < 690.0 && chosen.is_some();
+    let navigator_space = if sidebar { NAVIGATOR_WIDTH + 8.0 } else { 0.0 };
+    let visual_width = (width - navigator_space - 12.0).clamp(220.0, 1024.0);
     let visual = match selected {
         Phase::Ingest => ingest(snapshot, kit),
         Phase::Initialize => schema(snapshot, visual_width, kit),
@@ -347,14 +438,14 @@ fn progress(
             .child(line(counts::reason(&snapshot.context.selection_reason), kit).wrap_anywhere())
             .child(schema(snapshot, visual_width, kit)),
         Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
+            state,
             snapshot,
             selected,
             &candidates,
             step,
             visual_width,
-            inspector,
             sidebar,
-            &exploration.studio,
+            exploration,
             preferences,
             kit,
         ),
@@ -404,70 +495,24 @@ fn progress(
     .key(format!("analysis-studio-stage-{}-{step}", selected.key()))
     .animated_changes()
     .transition(transition);
-    if !inspector && exploration.studio.evidence_opener.is_some() && can_inspect {
-        if let Some((index, finding)) = chosen {
-            return rune::col()
-                .w_full()
-                .gap(10.0)
-                .child(
-                    ActionButton::new("Back to analysis")
-                        .key(EVIDENCE_BACK_KEY)
-                        .icon(&icons::CHEVRON_LEFT)
-                        .on_press_tx(|state: &mut State, tx| {
-                            if let Some(view) = &mut state.analysis.exploration {
-                                view.studio.leave_evidence(tx);
-                            }
-                        })
-                        .build(kit, preferences, None),
-                )
-                .child(
-                    quiet(
-                        format!(
-                            "{} · Revision {}",
-                            snapshot.context.source_title, run.scope.revision
-                        ),
-                        kit,
-                    )
-                    .key("analysis-studio-evidence-source")
-                    .wrap_anywhere(),
-                )
-                .child(evidence_inspector(
-                    snapshot,
-                    index,
-                    finding,
-                    &exploration.studio,
-                    preferences,
-                    kit,
-                ));
-        }
-    }
-    let workspace =
-        rune::row()
-            .key("analysis-studio-workspace")
-            .gap(12.0)
-            .w_full()
-            .min_w(0.0)
-            .children(sidebar.then(|| {
-                step_rail(snapshot, selected, &candidates, step, preferences, kit).w(172.0)
-            }))
-            .child(stage.grow(1.0))
-            .children(inspector.then(|| {
-                chosen
-                    .map_or_else(
-                        || source_inspector(snapshot, preferences, kit),
-                        |(index, finding)| {
-                            evidence_inspector(
-                                snapshot,
-                                index,
-                                finding,
-                                &exploration.studio,
-                                preferences,
-                                kit,
-                            )
-                        },
-                    )
-                    .w(288.0)
-            }));
+    let workspace = rune::row()
+        .key("analysis-studio-workspace")
+        .gap(8.0)
+        .w_full()
+        .min_w(0.0)
+        .children(sidebar.then(|| {
+            step_rail(
+                snapshot,
+                selected,
+                &candidates,
+                step,
+                &exploration.studio,
+                preferences,
+                kit,
+            )
+            .w(NAVIGATOR_WIDTH)
+        }))
+        .child(stage.grow(1.0));
     let title = rune::col()
         .min_w(146.0)
         .grow(1.0)
@@ -480,18 +525,30 @@ fn progress(
             )
             .wrap_anywhere(),
         );
-    let ask = published
-        .then(|| {
-            super::ask_product(
-                state,
-                run,
-                run.lens.label(),
-                chosen.map(|(_, finding)| finding),
-                preferences,
-                kit,
-            )
+    let ask = chosen
+        .filter(|(_, finding)| {
+            finding
+                .id
+                .as_deref()
+                .and_then(|id| run.finding(id))
+                .is_some()
         })
-        .flatten();
+        .filter(|_| {
+            state.supports_finding_assistant() && state.analysis_assistant_source(run).is_some()
+        })
+        .map(|_| {
+            ActionButton::new("Ask Assistant")
+                .key(crate::analysis::ASK_PRODUCT)
+                .icon(&icons::ASSISTANT)
+                .on_press_tx(State::open_studio_assistant)
+                .build(kit, preferences, None)
+        });
+    let investigations = state.studio_cases_supported().then(|| {
+        ActionButton::new("Investigations")
+            .key("analysis-studio-open-cases")
+            .on_press_tx(State::show_studio_cases)
+            .build(kit, preferences, None)
+    });
     let header_actions = rune::row()
         .gap(6.0)
         .center_y()
@@ -501,11 +558,8 @@ fn progress(
             (width >= 800.0 && exploration.bookmark.is_some())
                 .then(|| resume_action(state, preferences, kit)),
         )
-        .children(if published {
-            ask
-        } else {
-            (width >= 690.0).then(|| view_job_action(preferences, kit))
-        })
+        .children((!compact_result).then_some(ask.clone()).flatten())
+        .children((!published && width >= 690.0).then(|| view_job_action(preferences, kit)))
         .children(primary)
         .child(
             ActionButton::new("More")
@@ -526,6 +580,8 @@ fn progress(
     let overflow = show_aux.then(|| {
         let menu = if exploration.studio.show_menu {
             controls
+                .children(compact_result.then_some(ask).flatten())
+                .children(compact_result.then_some(investigations.clone()).flatten())
                 .children(
                     (next_phase.is_some()
                         && !crate::analysis::active(run)
@@ -540,7 +596,11 @@ fn progress(
                     preferences,
                     kit,
                 ))
-                .child(details(exploration, snapshot, kit))
+                .children(
+                    chosen
+                        .is_none()
+                        .then(|| details(exploration, snapshot, kit)),
+                )
         } else {
             let mut live_actions = rune::row().gap(6.0).flex_wrap().center_y();
             if reviewing.is_some() {
@@ -554,16 +614,20 @@ fn progress(
         };
         super::panel(menu, preferences)
     });
+    let show_run_navigation =
+        !compact_result || exploration.studio.show_menu || exploration.retrying_start();
     let focus_action = ActionButton::new(if exploration.studio.focus {
         "Show panels"
     } else {
         "Focus"
     })
     .key("analysis-studio-focus")
-    .on_press(|state: &mut State| {
+    .on_press_tx(|state: &mut State, tx| {
         if let Some(exploration) = &mut state.analysis.exploration {
             exploration.studio.focus = !exploration.studio.focus;
-            exploration.studio.evidence_opener = None;
+        }
+        if state.studio_inspector_open() {
+            state.close_studio_inspector(tx);
         }
     })
     .build(kit, preferences, None);
@@ -578,18 +642,19 @@ fn progress(
                 .center_y()
                 .gap(8.0)
                 .child(back_action(preferences, kit))
-                .child(title)
-                .child(header_actions),
+                .children((!compact_result).then_some(title))
+                .child(header_actions)
+                .children((!compact_result).then_some(investigations).flatten()),
         )
-        .child(
+        .children(show_run_navigation.then(|| {
             rune::row()
                 .w_full()
                 .center_y()
                 .flex_wrap()
                 .gap(6.0)
                 .child(rail.grow(1.0).min_w(0.0))
-                .children((width >= 700.0).then_some(focus_action)),
-        )
+                .children((width >= 700.0).then_some(focus_action))
+        }))
         .children(overflow)
         .children(terminal_reason.map(|reason| line(reason, kit).role("alert").wrap_anywhere()))
         .children(
@@ -908,6 +973,7 @@ fn step_links(
     findings: &[(usize, &Finding)],
     selected: usize,
     sidebar: bool,
+    query: &str,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -923,6 +989,12 @@ fn step_links(
             .as_ref()
             .and_then(paired_group)
             .map_or_else(|| finding.title.clone(), |group| format!("By {group}"));
+        if !query.is_empty()
+            && !title.to_lowercase().contains(query)
+            && !finding.title.to_lowercase().contains(query)
+        {
+            continue;
+        }
         // The narrow rail otherwise clips every "Distribution of …" before the field name.
         let label = if sidebar && finding.stage == Stage::Extract {
             title
@@ -954,7 +1026,7 @@ fn step_links(
             .help(finding.title.clone()),
         );
     }
-    list.children((findings.len() > 1).then(|| {
+    list.children((query.is_empty() && findings.len() > 1).then(|| {
         let can_go_back = selected > 0;
         let can_go_forward = selected + 1 < findings.len();
         rune::row()
@@ -986,6 +1058,7 @@ fn step_rail(
     phase: Phase,
     findings: &[(usize, &Finding)],
     selected: usize,
+    view: &StudioView,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -994,24 +1067,31 @@ fn step_rail(
         .min_w(0.0)
         .gap(10.0);
     if !findings.is_empty() {
+        let search = rune_kit::TextInput::new(&view.findings_query)
+            .label("Search findings")
+            .placeholder("Search findings")
+            .width(None)
+            .on_edit(|state: &mut State| {
+                &mut state
+                    .analysis
+                    .exploration
+                    .as_mut()
+                    .expect("findings input belongs to an open exploration")
+                    .studio
+                    .findings_query
+            })
+            .build(kit)
+            .key("analysis-studio-findings-search");
+        let query = view.findings_query.text.trim().to_lowercase();
         rail = rail
-            .child(section_name(
-                format!(
-                    "{} · {}",
-                    if phase == Phase::Explore {
-                        "Analysis steps"
-                    } else {
-                        "Findings"
-                    },
-                    findings.len()
-                ),
-                kit,
-            ))
+            .child(section_name("Findings & sources", kit))
+            .child(search)
             .child(step_links(
                 phase,
                 findings,
                 selected,
                 true,
+                &query,
                 preferences,
                 kit,
             ));
@@ -1069,17 +1149,18 @@ fn step_rail(
 
 #[allow(clippy::too_many_arguments)]
 fn finding_step(
+    state: &State,
     snapshot: &AnalysisExploration,
     phase: Phase,
     candidates: &[(usize, &Finding)],
     step: usize,
     width: f32,
-    docked_inspector: bool,
     sidebar: bool,
-    view: &StudioView,
+    exploration: &Exploration,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    let view = &exploration.studio;
     let run = &snapshot.run;
     let mut content = rune::col().gap(10.0).w_full().min_w(0.0);
     let Some(&(index, finding)) = candidates.get(step) else {
@@ -1106,9 +1187,13 @@ fn finding_step(
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
             finding_button(
-                ActionButton::new(format!("Findings {} of {}", step + 1, candidates.len()))
-                    .key(FINDINGS_KEY)
-                    .icon(&icons::CHEVRON_DOWN),
+                ActionButton::new(format!(
+                    "Findings & sources · {} of {}",
+                    step + 1,
+                    candidates.len()
+                ))
+                .key(FINDINGS_KEY)
+                .icon(&icons::CHEVRON_DOWN),
                 toggle_findings,
                 true,
                 preferences,
@@ -1120,7 +1205,15 @@ fn finding_step(
     }
     content = content.child(topline);
     if view.show_findings && !sidebar {
-        content = content.child(step_links(phase, candidates, step, false, preferences, kit));
+        content = content.child(step_links(
+            phase,
+            candidates,
+            step,
+            false,
+            "",
+            preferences,
+            kit,
+        ));
     }
     content = content
         .child(
@@ -1145,6 +1238,33 @@ fn finding_step(
             )
             .wrap_anywhere(),
         );
+    content = content.child(
+        quiet(
+            format!(
+                "{} · Revision {} · Run {}",
+                snapshot.context.source_title, run.scope.revision, run.job_id
+            ),
+            kit,
+        )
+        .wrap_anywhere(),
+    );
+    let review = || crate::studio_workspace::review_action(state, run, finding, preferences, kit);
+    let method = || {
+        rune::col()
+            .gap(6.0)
+            .min_w(0.0)
+            .w_full()
+            .child(details(exploration, snapshot, kit))
+            .children(
+                exploration
+                    .details
+                    .then(|| quiet(&finding.method, kit).wrap_anywhere()),
+            )
+    };
+    let compact = width < 630.0;
+    if !compact {
+        content = content.child(review()).child(method());
+    }
     if phase == Phase::Verify {
         let receipt = run
             .receipts
@@ -1189,26 +1309,26 @@ fn finding_step(
             index,
             finding,
             width,
-            docked_inspector,
             sidebar,
             view,
             preferences,
             kit,
         ));
     }
-    if !docked_inspector {
-        content = content.child(
-            ActionButton::new("Evidence")
-                .key(EVIDENCE_KEY)
-                .icon(&icons::SOURCES)
-                .on_press_tx(|state: &mut State, tx| {
-                    if let Some(exploration) = &mut state.analysis.exploration {
-                        exploration.studio.inspect_evidence(EVIDENCE_KEY, tx);
-                    }
-                })
-                .build(kit, preferences, None),
-        );
+    if compact {
+        content = content.child(review()).child(method());
     }
+    content = content.child(
+        ActionButton::new("Evidence")
+            .key(EVIDENCE_KEY)
+            .icon(&icons::SOURCES)
+            .on_press_tx(|state: &mut State, tx| {
+                if let Some(exploration) = &mut state.analysis.exploration {
+                    exploration.studio.inspect_evidence(EVIDENCE_KEY, tx);
+                }
+            })
+            .build(kit, preferences, None),
+    );
     content.children(
         finding
             .limitations
@@ -1240,7 +1360,6 @@ fn finding_visual(
     index: usize,
     finding: &Finding,
     width: f32,
-    docked_inspector: bool,
     sidebar: bool,
     view: &StudioView,
     preferences: ViewPreferences,
@@ -1251,12 +1370,8 @@ fn finding_visual(
         Some(FindingData::Graph { nodes, edges }) => Some((nodes.as_slice(), edges.as_slice())),
         _ => None,
     };
-    let mark = chart.and_then(|chart| {
-        view.selected_mark
-            .or(view.filter)
-            .or_else(|| (!chart.marks.is_empty()).then_some(0))
-    });
-    let separate = !docked_inspector && !view.focus;
+    let mark = view.selected_mark;
+    let separate = true;
     let mut controls = rune::row().gap(6.0).center_y().flex_wrap();
     if let Some(chart) = chart {
         if phase == Phase::Explore {
@@ -1350,7 +1465,8 @@ fn finding_visual(
             );
         }
     }
-    let mut content = rune::col().w_full().min_w(0.0).gap(7.0).child(controls);
+    let compact = width < 630.0;
+    let mut content = rune::col().w_full().min_w(0.0).gap(7.0);
     if view.show_filters && phase == Phase::Explore {
         if let Some(chart) = chart {
             let mut filters = rune::row().gap(4.0).flex_wrap();
@@ -1372,7 +1488,6 @@ fn finding_visual(
                         .on_press_tx(move |state: &mut State, tx| {
                             if let Some(exploration) = &mut state.analysis.exploration {
                                 exploration.studio.filter = choice;
-                                exploration.studio.selected_mark = choice;
                                 exploration.studio.show_filters = false;
                                 focus_control(tx, FILTER_KEY);
                             }
@@ -1387,25 +1502,224 @@ fn finding_visual(
                 .child(quiet("Filter applies to this view.", kit));
         }
     }
-    let graphic = if view.table {
-        None
-    } else if let Some(chart) = chart {
-        visuals::studio_chart(chart, index, width, mark, view.filter, separate, kit)
-    } else if let Some((nodes, edges)) = graph {
-        visuals::studio_graph(
+    if let Some((nodes, edges)) = graph.filter(|_| chart.is_none()) {
+        return content.child(controls).child(studio_relationships(
             nodes,
             edges,
             index,
             width,
-            view.selected_mark.or(Some(0)),
-            separate,
+            view,
+            preferences,
+            kit,
+        ));
+    }
+    let graphic = if view.table {
+        None
+    } else {
+        chart.and_then(|chart| {
+            visuals::studio_chart(chart, index, width, mark, view.filter, separate, kit)
+        })
+    };
+    let visual =
+        graphic.unwrap_or_else(|| finding_table(finding, index, view, width, separate, kit));
+    if compact && !view.show_filters {
+        rune::col()
+            .gap(7.0)
+            .w_full()
+            .min_w(0.0)
+            .child(visual)
+            .child(controls)
+            .child(content)
+    } else {
+        rune::col()
+            .gap(7.0)
+            .w_full()
+            .min_w(0.0)
+            .child(controls)
+            .child(content)
+            .child(visual)
+    }
+}
+
+fn studio_relationships(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    index: usize,
+    width: f32,
+    view: &StudioView,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let mut actions = rune::row().gap(6.0).flex_wrap();
+    for (label, kind) in [
+        ("All", None),
+        ("Recorded", Some(GraphEdgeKind::Recorded)),
+        ("Shared attribute", Some(GraphEdgeKind::SharedAttribute)),
+        ("Candidate", Some(GraphEdgeKind::Candidate)),
+    ] {
+        actions = actions.child(
+            ActionButton::new(label)
+                .on_press(move |state: &mut State| {
+                    if let Some(exploration) = &mut state.analysis.exploration {
+                        exploration.studio.graph_kind = kind;
+                    }
+                })
+                .build(kit, preferences, None)
+                .checked(view.graph_kind == kind),
+        );
+    }
+    if let Some(node) = view
+        .graph_node
+        .as_ref()
+        .filter(|node| view.graph_origin.as_ref() != Some(node))
+    {
+        let origin = node.clone();
+        actions = actions.child(
+            ActionButton::new("Recenter")
+                .on_press(move |state: &mut State| {
+                    if let Some(exploration) = &mut state.analysis.exploration {
+                        exploration.studio.graph_origin = Some(origin.clone());
+                        exploration.studio.graph_extended = false;
+                    }
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    let origin = view
+        .graph_origin
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|node| node.id == id))
+        .or_else(|| nodes.first());
+    let mut included = BTreeSet::new();
+    let eligible = edges
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| view.graph_kind.is_none_or(|kind| edge.kind == kind))
+        .collect::<Vec<_>>();
+    if let Some(origin) = origin {
+        included.insert(origin.id.as_str());
+        for _ in 0..if view.graph_extended { 2 } else { 1 } {
+            let previous = included.clone();
+            for (_, edge) in &eligible {
+                if previous.contains(edge.from.as_str()) || previous.contains(edge.to.as_str()) {
+                    included.insert(edge.from.as_str());
+                    included.insert(edge.to.as_str());
+                }
+            }
+        }
+    }
+    let scoped_nodes: Vec<_> = nodes
+        .iter()
+        .filter(|node| included.contains(node.id.as_str()))
+        .cloned()
+        .collect();
+    let (edge_indices, scoped_edges): (Vec<_>, Vec<_>) = eligible
+        .into_iter()
+        .filter(|(_, edge)| {
+            included.contains(edge.from.as_str()) && included.contains(edge.to.as_str())
+        })
+        .map(|(absolute, edge)| (absolute, edge.clone()))
+        .unzip();
+    if scoped_nodes.len() < nodes.len() || view.graph_extended {
+        actions = actions.child(
+            ActionButton::new(if view.graph_extended {
+                "One hop"
+            } else {
+                "+1 hop"
+            })
+            .on_press(|state: &mut State| {
+                if let Some(exploration) = &mut state.analysis.exploration {
+                    exploration.studio.graph_extended = !exploration.studio.graph_extended;
+                }
+            })
+            .build(kit, preferences, None),
+        );
+    }
+    let selected_node = view
+        .graph_node
+        .as_ref()
+        .and_then(|id| scoped_nodes.iter().position(|node| &node.id == id));
+    let selected_edge = view
+        .selected_mark
+        .and_then(|index| edge_indices.iter().position(|&entry| entry == index));
+    let selected = selected_node
+        .map(visuals::GraphSelection::Node)
+        .or_else(|| selected_edge.map(visuals::GraphSelection::Edge));
+    let graphic = if view.table {
+        None
+    } else {
+        let node_ids = scoped_nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>();
+        let mapped_edges = edge_indices.clone();
+        visuals::graph_with_selection(
+            &scoped_nodes,
+            &scoped_edges,
+            index,
+            width,
+            selected,
+            Rc::new(move |state, selection, key, tx| match selection {
+                visuals::GraphSelection::Node(node) => {
+                    if let Some(id) = node_ids.get(node) {
+                        state.select_studio_node(index, id, key, tx);
+                    }
+                }
+                visuals::GraphSelection::Edge(edge) => {
+                    if let Some(&absolute) = mapped_edges.get(edge) {
+                        state.select_studio_mark(index, absolute, Some(key), tx);
+                    }
+                }
+            }),
             kit,
         )
-    } else {
-        None
     };
-    content
-        .child(graphic.unwrap_or_else(|| finding_table(finding, index, view, width, separate, kit)))
+    let fallback = || {
+        rune::col()
+            .gap(6.0)
+            .w_full()
+            .min_w(0.0)
+            .children(scoped_nodes.iter().map(|node| {
+                let id = node.id.clone();
+                let key = format!("studio-node-{id}");
+                ActionButton::new(&node.label)
+                    .key(&key)
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.select_studio_node(index, &id, &key, tx)
+                    })
+                    .build(kit, preferences, None)
+                    .checked(view.graph_node.as_ref() == Some(&node.id))
+            }))
+            .children(edge_indices.iter().map(|&edge| {
+                studio_table_item(
+                    index,
+                    edge,
+                    graph_edge_label(nodes, &edges[edge]),
+                    view.selected_mark == Some(edge),
+                    true,
+                    kit,
+                )
+            }))
+    };
+    rune::col()
+        .gap(8.0)
+        .w_full()
+        .min_w(0.0)
+        .child(actions)
+        .child(
+            quiet(
+                format!(
+                    "{} of {} preview nodes · {} of {} preview edges",
+                    scoped_nodes.len(),
+                    nodes.len(),
+                    scoped_edges.len(),
+                    edges.len()
+                ),
+                kit,
+            )
+            .wrap_anywhere(),
+        )
+        .child(graphic.unwrap_or_else(fallback))
 }
 
 fn finding_table(
@@ -1525,34 +1839,7 @@ fn graph_edge_label(nodes: &[GraphNode], edge: &GraphEdge) -> String {
     visuals::relationship_label(edge.kind, from, to)
 }
 
-fn source_inspector(snapshot: &AnalysisExploration, preferences: ViewPreferences, kit: &Kit) -> El {
-    super::panel(
-        rune::col()
-            .key("analysis-studio-source-inspector")
-            .min_w(0.0)
-            .gap(9.0)
-            .child(section_name("Source", kit))
-            .child(heading(&snapshot.context.source_title, kit))
-            .child(quiet(
-                format!(
-                    "{} profiled",
-                    count_label(snapshot.context.rows_profiled, "row")
-                ),
-                kit,
-            ))
-            .child(quiet(
-                format!(
-                    "{} observed",
-                    count_label(snapshot.context.observed_fields.len() as u64, "field")
-                ),
-                kit,
-            ))
-            .child(quiet(format!("Revision {}", snapshot.run.scope.revision), kit).wrap_anywhere()),
-        preferences,
-    )
-}
-
-fn evidence_inspector(
+fn evidence_content(
     snapshot: &AnalysisExploration,
     index: usize,
     finding: &Finding,
@@ -1565,7 +1852,7 @@ fn evidence_inspector(
         .min_w(0.0)
         .gap(8.0)
         .child(section_name("Evidence", kit));
-    let selected = view.selected_mark.or(view.filter).or(Some(0));
+    let selected = view.selected_mark;
     let mut source_mark = None;
     if let Some(chart) = &finding.chart {
         if let Some(mark) = selected.and_then(|index| chart.marks.get(index)) {
@@ -1609,7 +1896,13 @@ fn evidence_inspector(
             content = content.children(super::comparison_totals(index, finding, Some(mark), kit));
         }
     } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
-        if let Some(edge) = selected.and_then(|index| edges.get(index)) {
+        if let Some(node) = view
+            .graph_node
+            .as_ref()
+            .and_then(|id| nodes.iter().find(|node| &node.id == id))
+        {
+            content = content.child(heading(&node.label, kit).wrap_anywhere());
+        } else if let Some(edge) = selected.and_then(|index| edges.get(index)) {
             source_mark = selected;
             content = content.child(heading(graph_edge_label(nodes, edge), kit).wrap_anywhere());
         }
@@ -1644,7 +1937,7 @@ fn evidence_inspector(
                 .build(kit, preferences, None),
         );
     }
-    super::panel(content, preferences)
+    content
 }
 
 fn evidence_path(
@@ -1719,7 +2012,7 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
         .child(super::disclosure_header(
             "analysis-exploration-details",
             &icons::SOURCES,
-            "Run details".to_owned(),
+            "Method & receipts".to_owned(),
             exploration.details,
             |state: &mut State| {
                 if let Some(exploration) = &mut state.analysis.exploration {

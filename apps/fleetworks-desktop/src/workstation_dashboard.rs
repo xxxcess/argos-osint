@@ -1,10 +1,17 @@
 //! Optional gateway host metrics for workstation telemetry.
 
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::ClientError;
+use rune::Tx;
 use serde::Deserialize;
 
-use crate::app::{Load, State};
+use crate::app::Load;
+use crate::app::State;
 use crate::connection::RequestTask;
 use crate::theme::StatusTone;
+
+const HOST_METRICS_REFRESH_SECS: f64 = 5.0;
+const HOST_METRICS_MAX_AGE_SECS: f64 = 15.0;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct HostMetrics {
@@ -66,7 +73,7 @@ fn format_metrics_age(seconds: f64) -> String {
 impl State {
     pub(crate) fn host_resource_readings(&self) -> [HostResourceReading; 3] {
         let values = match &self.host_metrics {
-            Load::Ready(metrics) => [
+            Load::Ready(metrics) if self.fixture || self.permission(Permission::ReadBackend) => [
                 metrics.cpu_percent,
                 metrics.memory_percent,
                 metrics.disk_percent,
@@ -75,7 +82,7 @@ impl State {
         };
         values.map(|sample| HostResourceReading {
             value: sample.filter(|value| (0.0..=100.0).contains(value)),
-            stale: self.host_metrics_error.is_some(),
+            stale: self.host_metrics_stale(),
         })
     }
 
@@ -97,55 +104,315 @@ impl State {
         }
     }
 
-    /// Observation age and refresh error for retained host telemetry.
-    pub fn host_metrics_stale_notice(&self) -> Option<String> {
-        let error = self.host_metrics_error.as_ref()?;
-        let age = self
-            .host_metrics_observed_at
-            .map(|at| format_metrics_age((self.clock - at).max(0.0)));
-        Some(match age {
-            Some(age) => format!("Stale: last read {age} ago. Latest refresh failed: {error}"),
-            None => format!("Stale: latest refresh failed: {error}"),
-        })
+    fn host_metrics_stale_at(&self, now: f64) -> bool {
+        self.host_metrics_error.is_some()
+            || self
+                .host_metrics_observed_at
+                .is_some_and(|at| now - at >= HOST_METRICS_MAX_AGE_SECS)
     }
 
-    pub fn refresh_host_metrics(&mut self) {
-        if !self.connected()
-            || !self.permission(fleetworks_contracts::context::Permission::ReadBackend)
+    fn host_metrics_stale(&self) -> bool {
+        self.host_metrics_stale_at(self.clock)
+    }
+
+    /// Observation age and optional refresh error for retained host telemetry.
+    pub fn host_metrics_stale_notice(&self) -> Option<String> {
+        if !self.host_metrics_stale() {
+            return None;
+        }
+        let observation = self.host_metrics_observed_at.map(|at| {
+            format!(
+                "Stale: last read {} ago.",
+                format_metrics_age((self.clock - at).max(0.0))
+            )
+        });
+        match (observation, &self.host_metrics_error) {
+            (Some(age), Some(error)) => Some(format!("{age} Latest refresh failed: {error}")),
+            (Some(age), None) => Some(age),
+            (None, Some(error)) => Some(format!("Stale: latest refresh failed: {error}")),
+            (None, None) => None,
+        }
+    }
+
+    /// Forget telemetry and fence an admitted read when its authority is retired.
+    pub(crate) fn clear_host_metrics(&mut self) -> bool {
+        let changed = !matches!(self.host_metrics, Load::Idle)
+            || self.host_metrics_request.is_some()
+            || self.host_metrics_observed_at.is_some()
+            || self.host_metrics_error.is_some();
+        if changed {
+            self.host_metrics = Load::Idle;
+            self.host_metrics_request = None;
+            self.host_metrics_observed_at = None;
+            self.host_metrics_error = None;
+            self.host_metrics_revision = self.host_metrics_revision.wrapping_add(1);
+        }
+        self.host_metrics_refresh_at = 0.0;
+        changed
+    }
+
+    pub(crate) fn poll_host_metrics(&mut self, previous_clock: f64, now: f64, tx: &mut Tx) -> bool {
+        if self.fixture {
+            return false;
+        }
+        if !self.permission(Permission::ReadBackend) {
+            return self.clear_host_metrics();
+        }
+
+        // A scheduled wake runs poll without committing the view. Explicitly mark the
+        // freshness or age change even when the request is slow or paused by loss of focus.
+        let stale = self.host_metrics_stale_at(now);
+        let mut changed = stale != self.host_metrics_stale_at(previous_clock);
+        if let Some(observed) = self.host_metrics_observed_at {
+            if !stale {
+                tx.wake_at(observed + HOST_METRICS_MAX_AGE_SECS);
+            }
+            if self.host_pulse_open {
+                let age = (now - observed).max(0.0).floor();
+                tx.wake_at(observed + age + 1.0);
+                changed |= age != (previous_clock - observed).max(0.0).floor();
+            }
+        }
+
+        // Host Pulse lives in the shared toolbar. Its read cadence is independent of
+        // workspace routing and whether the operator has opened its details.
+        if self.scoped_logs.window_focused && self.host_metrics_request.is_none() {
+            if now >= self.host_metrics_refresh_at {
+                changed |= self.refresh_host_metrics();
+            }
+            if self.host_metrics_request.is_none() && self.host_metrics_refresh_at > now {
+                tx.wake_at(self.host_metrics_refresh_at);
+            }
+        }
+        changed
+    }
+
+    pub fn refresh_host_metrics(&mut self) -> bool {
+        if self.fixture
+            || !self.permission(Permission::ReadBackend)
             || self.host_metrics_request.is_some()
         {
-            return;
+            return false;
         }
         let (Some(services), Some(client)) = (&self.services, &self.client) else {
-            return;
+            return false;
         };
         let Some(ui) = services.ui.get().cloned() else {
-            return;
+            return false;
         };
         let client = client.clone();
         let epoch = self.connection.epoch;
+        let origin = self.origin_revision();
         self.host_metrics_revision = self.host_metrics_revision.wrapping_add(1);
         let revision = self.host_metrics_revision;
-        if !matches!(self.host_metrics, Load::Ready(_)) {
+        self.host_metrics_refresh_at = self.clock + HOST_METRICS_REFRESH_SECS;
+        if matches!(self.host_metrics, Load::Idle | Load::Pending) {
             self.host_metrics = Load::Loading;
         }
         let task = services.runtime.spawn(async move {
-            let result: Result<HostMetrics, _> = client.get("/api/v1/host/metrics").await;
-            ui.update(move |state, _| {
-                if state.connection.epoch != epoch || state.host_metrics_revision != revision {
-                    return;
-                }
-                state.host_metrics_request = None;
-                state.apply_host_metrics(result.map_err(|error| error.to_string()));
+            let result = client.get("/api/v1/host/metrics").await;
+            ui.update(move |state, tx| {
+                state.complete_host_metrics_refresh(epoch, origin, revision, tx.clock(), result);
             });
         });
         self.host_metrics_request = Some(RequestTask(task.abort_handle()));
+        true
+    }
+
+    fn complete_host_metrics_refresh(
+        &mut self,
+        epoch: u64,
+        origin: u64,
+        revision: u64,
+        now: f64,
+        result: Result<HostMetrics, ClientError>,
+    ) {
+        if self.connection.epoch != epoch || self.host_metrics_revision != revision {
+            return;
+        }
+        self.host_metrics_request = None;
+        if self.origin_revision() != origin || !self.permission(Permission::ReadBackend) {
+            self.clear_host_metrics();
+            return;
+        }
+        if matches!(result, Err(ClientError::Status(401 | 403))) {
+            self.host_metrics_observed_at = None;
+            self.host_metrics_error = None;
+            self.host_metrics =
+                Load::Failed("Host metrics are unavailable for this connection".into());
+            return;
+        }
+        let successful = result.is_ok();
+        self.apply_host_metrics(result.map_err(|error| error.to_string()));
+        if successful {
+            // Effect callbacks may run before the next poll updates the State clock.
+            self.host_metrics_observed_at = Some(now);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fleetworks_contracts::capabilities::Capabilities;
+    use fleetworks_contracts::ipc::read_frame;
+    use fleetworks_contracts::ipc::write_frame;
+    use fleetworks_contracts::ipc::IpcEnvelope;
+    use fleetworks_contracts::ipc::IpcHelloAck;
+    use fleetworks_contracts::ipc::IpcOperation;
+    use fleetworks_contracts::ipc::LocalIpcClient;
+    use fleetworks_contracts::Client;
+    use fleetworks_workstation::native::BackendKind;
+    use rune::Env;
+    use rune::Runtime;
+
+    use crate::app;
+    use crate::app::Page;
+    use crate::connection::ConnectionStatus;
+    use crate::connection::GatewayEffects;
+
     use super::*;
+
+    fn connected_tools() -> State {
+        let mut state = State::default();
+        state.backend_kind = BackendKind::Remote;
+        state.page = Page::Tools;
+        state.connection.status = ConnectionStatus::Connected;
+        let mut capabilities = Capabilities::default();
+        capabilities.permissions.push(Permission::ReadBackend);
+        state.connection.capabilities = Some(capabilities);
+        state
+    }
+
+    fn complete_sample(state: &mut State, now: f64, result: Result<HostMetrics, ClientError>) {
+        state.complete_host_metrics_refresh(
+            state.connection.epoch,
+            state.origin_revision(),
+            state.host_metrics_revision,
+            now,
+            result,
+        );
+    }
+
+    fn sample(cpu: f64) -> HostMetrics {
+        HostMetrics {
+            cpu_percent: Some(cpu),
+            ..HostMetrics::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_toolbar_refreshes_on_tools_with_details_closed_or_open() {
+        let (client_stream, mut companion) = tokio::io::duplex(16 * 1024);
+        let handshake = tokio::spawn(async move {
+            assert!(matches!(
+                read_frame(&mut companion).await.unwrap(),
+                Some(IpcEnvelope::Hello(_))
+            ));
+            write_frame(
+                &mut companion,
+                &IpcEnvelope::HelloAck(IpcHelloAck::compatible(None, None)),
+            )
+            .await
+            .unwrap();
+            companion
+        });
+        let ipc = LocalIpcClient::connect_stream(client_stream, "fleetworks-desktop", "0.2.1")
+            .await
+            .expect("synthetic Embedded transport");
+        let mut companion = handshake.await.unwrap();
+        let app = rune::App::new(app::spec());
+        let effects = Arc::new(GatewayEffects::new(tokio::runtime::Handle::current()));
+        effects.install_ui(app.handle()).unwrap();
+
+        let mut state = connected_tools();
+        state.backend_kind = BackendKind::Local;
+        state.scoped_logs.window_focused = true;
+        state.client = Some(Client::from_local_ipc(Arc::new(ipc)));
+        state.services = Some(effects);
+        let mut runtime = Runtime::new(state, app::view, (1100.0, 700.0), Env::new(true, 1.0));
+        runtime.poll = app::spec().poll;
+        runtime.set_system_reduced_motion(true);
+
+        async fn expect_read(companion: &mut tokio::io::DuplexStream) {
+            let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(companion))
+                .await
+                .expect("Host Pulse automatically requested data")
+                .expect("valid companion request");
+            assert!(matches!(
+                frame,
+                Some(IpcEnvelope::Request {
+                    op: IpcOperation::HostMetrics,
+                    ..
+                })
+            ));
+        }
+
+        runtime.frame(0.0);
+        assert!(runtime.find("toolbar-telemetry").is_some());
+        assert!(!runtime.state.host_pulse_open);
+        expect_read(&mut companion).await;
+        runtime.update(|state, tx| complete_sample(state, tx.clock(), Ok(sample(10.0))));
+        runtime.frame(4.5);
+        assert!(runtime.state.host_metrics_request.is_none());
+
+        runtime.frame(5.0);
+        expect_read(&mut companion).await;
+        runtime.update(|state, tx| complete_sample(state, tx.clock(), Ok(sample(88.0))));
+        runtime.frame(5.1);
+        assert_eq!(
+            runtime.state.host_resource_readings()[0].percentage(),
+            "88%"
+        );
+        assert!(!runtime.state.host_pulse_open);
+
+        runtime.update(|state, _| state.host_pulse_open = true);
+        runtime.frame(5.2);
+        assert!(runtime.accessibility_json().to_string().contains("88.0%"));
+        runtime.frame(10.0);
+        expect_read(&mut companion).await;
+        runtime.update(|state, tx| complete_sample(state, tx.clock(), Ok(sample(42.0))));
+        runtime.frame(10.1);
+        assert!(runtime.accessibility_json().to_string().contains("42.0%"));
+        assert!(runtime.state.host_pulse_open);
+    }
+
+    #[test]
+    fn aging_requests_a_view_commit_even_when_polling_is_paused() {
+        let mut state = connected_tools();
+        state.apply_host_metrics(Ok(sample(40.0)));
+        state.clock = 15.0;
+        assert!(state.poll_host_metrics(14.9, 15.0, &mut Tx::default()));
+        assert_eq!(state.host_resource_readings()[0].pressure().1, "stale");
+        assert!(state.host_metrics_stale_notice().unwrap().contains("15s"));
+        assert!(!state.poll_host_metrics(15.0, 16.0, &mut Tx::default()));
+
+        state.host_pulse_open = true;
+        state.clock = 16.0;
+        assert!(state.poll_host_metrics(15.0, 16.0, &mut Tx::default()));
+        assert!(state.host_metrics_stale_notice().unwrap().contains("16s"));
+    }
+
+    #[test]
+    fn denied_host_reads_retire_retained_values_and_old_callbacks() {
+        let mut state = connected_tools();
+        state.apply_host_metrics(Ok(sample(40.0)));
+        complete_sample(&mut state, 5.0, Err(ClientError::Status(403)));
+        assert!(matches!(state.host_metrics, Load::Failed(_)));
+        assert!(state.host_metrics_observed_at.is_none());
+        assert_eq!(state.host_resource_readings()[0].percentage(), "—");
+
+        let (epoch, origin, revision) = (
+            state.connection.epoch,
+            state.origin_revision(),
+            state.host_metrics_revision,
+        );
+        state.invalidate_origin();
+        state.complete_host_metrics_refresh(epoch, origin, revision, 10.0, Ok(sample(88.0)));
+        assert!(matches!(state.host_metrics, Load::Idle));
+    }
 
     #[test]
     fn invalid_host_readings_remain_unavailable_and_measured_zero_is_normal() {

@@ -219,3 +219,101 @@ fn read_only_access_prevents_mutation_and_scope_loss_hides_the_snapshot() {
     assert!(!state.watch_supported());
     assert!(state.unreviewed_watch_warnings().next().is_none());
 }
+
+#[test]
+fn direct_vigil_timeline_opens_evidence_without_starting_a_conversation() {
+    let mut app = runtime("app", (640.0, 480.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+    });
+    app.frame(0.2);
+    assert!(app.find("evidence-inspector").is_none());
+    let key = "watch-timeline-21";
+    press(&mut app, key);
+    assert_eq!(app.state.watch.selected, Some(21));
+    assert!(app.find("evidence-inspector").is_some());
+    let (scroll, _) = app
+        .presented("evidence-inspector-scroll")
+        .expect("Evidence scroll body");
+    assert!(
+        scroll[3] >= 200.0,
+        "compact Evidence has room for its source fields: {scroll:?}"
+    );
+    app.update(|_, tx| tx.scroll_into_view("watch-inspector-review"));
+    app.frame(0.3);
+    let (x, y) = app
+        .find("watch-inspector-review")
+        .expect("source review action");
+    assert!(app.contains("evidence-inspector-scroll", x, y));
+    assert!(app.contains("watch-inspector-review", x, y));
+    assert!(!app.state.vigil_inspector_assistant_active());
+    assert!(app.state.watch.pending.is_none());
+    press(&mut app, crate::evidence_inspector::RETURN_KEY);
+    assert!(app.find("evidence-inspector").is_none());
+    assert_eq!(app.state.watch.selected, Some(21));
+}
+
+#[test]
+fn vigil_feed_spans_the_workspace_below_the_timeline() {
+    let mut app = runtime("app", (1280.0, 800.0));
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+    });
+    app.frame(0.2);
+    app.frame(0.5);
+    let (overview, _) = app.presented("watch-overview").unwrap();
+    let (feed, _) = app.presented("watch-observations").unwrap();
+    assert!(feed[1] >= overview[1] + overview[3]);
+    assert!((feed[2] - overview[2]).abs() < 2.0);
+    assert!(feed[2] > 700.0);
+    let (search, _) = app.presented("watch-search").unwrap();
+    assert!(search[0] >= feed[0]);
+    assert!(search[0] + search[2] <= feed[0] + feed[2]);
+}
+
+#[test]
+fn warning_filter_updates_the_timeline_and_preserves_inspection() {
+    let mut app = runtime("investigation", (1280.0, 800.0));
+    app.set_system_reduced_motion(true);
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx)
+    });
+    app.frame(0.2);
+    assert!(app.find("watch-timeline-22").is_some());
+    press(&mut app, "watch-warning-filter");
+    assert!(app.find("watch-timeline-22").is_none());
+    assert!(app.find("watch-timeline-21").is_some());
+    press(&mut app, "watch-priority-21");
+    assert_eq!(app.state.watch.selected, Some(21));
+    assert!(app.find("evidence-inspector").is_some());
+}
+
+#[test]
+fn stale_workspace_can_check_status_without_changing_the_session() {
+    let mut app = runtime("app", (1280.0, 800.0));
+    app.set_system_reduced_motion(true);
+    app.update(|state, tx| {
+        state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Vigil, tx);
+        state.watch.received_at = Some(state.clock - STALE_SECONDS);
+    });
+    app.frame(0.2);
+    assert!(has_status(&app, "Snapshot stale"));
+    assert!(app
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Saved observations")));
+    press(&mut app, "watch-check-status");
+    assert!(has_status(&app, "Observing"));
+    assert_eq!(
+        app.state.watch.snapshot.as_ref().unwrap().session_after_id,
+        Some(0)
+    );
+    press(&mut app, "watch-stop");
+    assert!(has_status(&app, "Off"));
+    assert!(app
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Last recorded activity")));
+}

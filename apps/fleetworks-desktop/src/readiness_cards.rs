@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::context::Permission;
-use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::ReadinessActionId;
 use fleetworks_contracts::readiness::ReadinessCheck;
@@ -70,6 +69,55 @@ fn status_checks<'a>(
     readiness.checks.iter().filter(move |check| {
         check.id != ReadinessCheckId::ClassifierTraining && state.readiness_check_applies(check)
     })
+}
+
+/// One mark per applicable check, scoped to the current registration. An old
+/// success cannot increase the ready count or retain a green mark.
+pub(crate) fn health_overview(state: &State, kit: &Kit) -> Option<El> {
+    if !state.permission(Permission::ReadBackend) {
+        return None;
+    }
+    let snapshot = startup_checks::scoped_readiness(state)?;
+    let mut marks = Vec::new();
+    let mut ready = 0;
+    for check in status_checks(state, snapshot) {
+        let fresh = state.readiness_check_fresh(check);
+        let status = CheckStatus::of(check, fresh);
+        let (label, tone) = if fresh {
+            ready += usize::from(status == CheckStatus::Ready);
+            (status.label(), status.tone())
+        } else {
+            ("Stale", StatusTone::Neutral)
+        };
+        let label = format!("{} · {label}", title(check.id));
+        marks.push(
+            rune::el()
+                .key(format!("today-check-{}", check.id.as_str()))
+                .role("status")
+                .label(label.clone())
+                .help(label)
+                .min_w(0.0)
+                .grow(1.0)
+                .h(7.0)
+                .radius(3.0)
+                .fill(tone.fg()),
+        );
+    }
+    if marks.is_empty() {
+        return None;
+    }
+    let summary = format!("{ready} of {} checks ready", marks.len());
+    Some(
+        rune::row()
+            .key("today-check-summary")
+            .role("group")
+            .label(summary.clone())
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(rune::row().gap(4.0).grow(1.0).min_w(0.0).children(marks))
+            .child(quiet(summary, kit).a11y_hidden()),
+    )
 }
 
 pub(crate) fn workstation_health(state: &State) -> (&'static str, StatusTone) {
@@ -181,6 +229,24 @@ pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
     }
 }
 
+pub(crate) fn actor_catalog_icon(state: &State) -> &'static rune::Icon {
+    let catalog = startup_checks::scoped_readiness(state).and_then(|snapshot| {
+        snapshot
+            .checks
+            .iter()
+            .find(|check| check.id == ReadinessCheckId::ActorCatalog)
+    });
+    match catalog.map(|check| check.state) {
+        Some(ReadinessState::Ready) => &icons::PERSON,
+        Some(ReadinessState::NotReady | ReadinessState::Running) => &icons::SEED,
+        _ => &icons::DATA,
+    }
+}
+
+fn open_actors(state: &mut State, tx: &mut rune::Tx) {
+    state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Actors, tx);
+}
+
 fn actor_catalog_data_check(state: &State) -> Option<&ReadinessCheck> {
     let readiness = startup_checks::scoped_readiness(state)?;
     status_checks(state, readiness)
@@ -215,7 +281,7 @@ pub(crate) fn workstation_section(
         .gap(6.0)
         .child(
             disclosure_trigger("trigger", format!("Health · {health}"), open, kit)
-                .fill(kit.c.layer_01)
+                .fill(kit.c.surface_base)
                 .child(
                     rune::icon(&icons::SHIELD_CHECK, 16.0)
                         .key("workstation-health-icon")
@@ -238,7 +304,6 @@ pub(crate) fn workstation_section(
                             .center_y()
                             .radius(12.0)
                             .fill(tone.bg())
-                            .border(1.0, tone.border())
                             .child(
                                 ui_components::status_dot(tone, preferences)
                                     .key("workstation-health-dot"),
@@ -680,7 +745,7 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, layout: CheckLayo
             .gap(HEALTH_CARD_GAP)
             .children(
                 rows.into_iter()
-                    .map(|row| row.w(width).radius(6.0).border(1.0, kit.c.border_weak)),
+                    .map(|row| row.w(width).radius(6.0).fill(kit.c.surface_base)),
             )
     } else {
         rune::col().gap(3.0).children(header).children(rows)
@@ -760,7 +825,7 @@ fn assistant_check_row(
             row_icon(&icons::SETTINGS, "Open Assistant settings")
                 .on_press_tx(|state: &mut State, tx| {
                     if state.can_manage_inbox_qa() {
-                        state.open_computer_settings();
+                        state.open_assistant_settings();
                         tx.focus("settings-section-title", tx.by_keys() || tx.focus_visible());
                     }
                 })
@@ -838,15 +903,18 @@ fn workstation_row_action(state: &State, row: &StatusCheckRow<'_>, kit: &Kit) ->
     if let Some(job_id) = active_job.filter(|_| can_read_jobs) {
         let job_id = job_id.to_owned();
         let label = if id == ReadinessCheckId::ActorSearch {
-            "View actor index job"
+            "View actor index job logs"
         } else {
-            "View actor seed job"
+            "View actor seed job logs"
         };
         return Some(
             row_icon(&icons::JOBS, label)
                 .on_press(move |state: &mut State| {
                     if state.permission(Permission::ReadWorkstationActivity) {
                         state.open_job(&job_id);
+                        if state.backend.selected_job.as_deref() == Some(job_id.as_str()) {
+                            state.reveal_operational_logs();
+                        }
                     }
                 })
                 .build(kit)
@@ -899,18 +967,8 @@ fn check_action(state: &State, row: &StatusCheckRow<'_>, expanded: bool, kit: &K
             })
             .build(kit)
             .key(crate::maintenance::WORKSTATION_REINDEX_ACTION_KEY),
-        Some(ReadinessActionId::SeedActors)
-            if state.page == Page::Workstation && !state.setup_gateway =>
-        {
-            row_icon(&icons::SEED, "Seed DB")
-                .on_press_tx(State::open_actor_seed_wizard)
-                .build(kit)
-                .key("readiness-action-actor_catalog-SeedActors")
-        }
-        Some(ReadinessActionId::SeedActors) => row_icon(&icons::SEED, "Choose actor CSV")
-            .on_press_tx(|state: &mut State, tx| {
-                state.choose_dataset(DatasetKind::ActorCatalog, tx)
-            })
+        Some(ReadinessActionId::SeedActors) => row_icon(actor_catalog_icon(state), "Open Actors")
+            .on_press_tx(open_actors)
             .build(kit)
             .key("readiness-action-actor_catalog-SeedActors"),
         _ => {
@@ -1150,7 +1208,6 @@ fn status_tag(
         .px(7.0)
         .radius(11.0)
         .fill(tone.bg())
-        .border(1.0, tone.border())
         .children(glyph.map(|glyph| {
             rune::icon(glyph, 12.0)
                 .key(format!("readiness-icon-{check_id}"))
@@ -1283,7 +1340,7 @@ pub(crate) fn setup_primary_issue(
 
 fn maintenance_action(action: ReadinessActionId) -> Option<(MaintenanceOperation, &'static str)> {
     Some(match action {
-        ReadinessActionId::SeedActors => (MaintenanceOperation::SeedActors, "Seed actors…"),
+        ReadinessActionId::SeedActors => (MaintenanceOperation::SeedActors, "Open Actors"),
         ReadinessActionId::RebuildActorIndex => {
             (MaintenanceOperation::ReindexActors, "Build actor index")
         }
@@ -1313,31 +1370,21 @@ fn maintenance_button(
     action: ReadinessActionId,
 ) -> Option<(El, Option<String>)> {
     let (operation, caption) = maintenance_action(action)?;
-    let opens_seed_wizard = operation == MaintenanceOperation::SeedActors
-        && state.page == Page::Workstation
-        && !state.setup_gateway;
     let reason = state.maintenance_disabled_reason(operation);
-    let button = ActionButton::new(if opens_seed_wizard {
-        "Seed DB"
-    } else {
-        caption
-    })
-    .key(format!("readiness-action-{}-{action:?}", check.as_str()))
-    .finish(MetalFinish::Gunmetal)
-    .disabled(reason.is_some())
-    .on_press_tx(move |state: &mut State, tx| match operation {
-        MaintenanceOperation::SeedActors if opens_seed_wizard => {
-            state.open_actor_seed_wizard(tx);
-        }
-        MaintenanceOperation::SeedActors => state.choose_dataset(DatasetKind::ActorCatalog, tx),
-        MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
-        _ => {}
-    })
-    .build(
-        kit,
-        preferences,
-        (!preferences.matte()).then_some(&state.pointer_offset),
-    );
+    let button = ActionButton::new(caption)
+        .key(format!("readiness-action-{}-{action:?}", check.as_str()))
+        .finish(MetalFinish::Gunmetal)
+        .disabled(reason.is_some())
+        .on_press_tx(move |state: &mut State, tx| match operation {
+            MaintenanceOperation::SeedActors => open_actors(state, tx),
+            MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
+            _ => {}
+        })
+        .build(
+            kit,
+            preferences,
+            (!preferences.matte()).then_some(&state.pointer_offset),
+        );
     Some((button, reason))
 }
 
@@ -1693,6 +1740,7 @@ mod tests {
         );
         runtime.poll = crate::app::spec().poll;
         runtime.set_system_reduced_motion(true);
+        runtime.update(|state, tx| state.expand_today_health(tx));
         let assert_health =
             |runtime: &mut rune::Runtime<State>, summary, tone: StatusTone, open| {
                 runtime.settle_all();

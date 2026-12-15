@@ -1546,6 +1546,9 @@ pub async fn admit_fenced(
         async move {
             actor.validate_in(&tx).await?;
             threads::validate_binding(request)?;
+            if let Some(scope) = request.thread.as_ref().filter(|scope| scope.vigil_observation_id().is_some()) {
+                threads::authorize_anchor_in(&tx, actor, scope).await?;
+            }
             let state = settings_in(&tx).await?;
             if !state.enabled || state.generation != expected_generation {
                 return Err(abort("off"));
@@ -1986,6 +1989,18 @@ async fn latest_exchange(repo: &Repository, actor: &Actor) -> Result<Option<Exch
             if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Ok(None);
             }
+            if let Some(scope) = exchange
+                .turn
+                .thread
+                .as_ref()
+                .filter(|scope| scope.vigil_observation_id().is_some())
+            {
+                match threads::authorize_anchor_in(&tx, actor, scope).await {
+                    Ok(()) => {}
+                    Err(TxError::Abort(reason)) if reason == "inbox_qa:missing" => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(Some(exchange))
         }
     })
@@ -2194,10 +2209,25 @@ async fn live_exchange_in(
         return Ok(None);
     }
     exchange.actor.validate_in(tx).await?;
-    if exchange
-        .plan
+    let vigil_available = if let Some(scope) = exchange
+        .turn
+        .thread
         .as_ref()
-        .is_some_and(|plan| plan.decision_generation != state.decision_generation)
+        .filter(|scope| scope.vigil_observation_id().is_some())
+    {
+        match threads::authorize_anchor_in(tx, &exchange.actor, scope).await {
+            Ok(()) => true,
+            Err(TxError::Abort(reason)) if reason == "inbox_qa:missing" => false,
+            Err(error) => return Err(error),
+        }
+    } else {
+        true
+    };
+    if !vigil_available
+        || exchange
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.decision_generation != state.decision_generation)
         || !private_subjects_visible_in(
             tx,
             &exchange.actor,

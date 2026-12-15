@@ -732,6 +732,14 @@ impl QaTurnRequest {
                 return Err(ChatInputError::InvalidThreadScope);
             }
         }
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.kind == ChatSourceKind::VigilObservation)
+            && self.next_route.is_some()
+        {
+            return Err(ChatInputError::InvalidThreadScope);
+        }
         if let Some(selection) = &self.next_route {
             selection.validate()?;
             if self.job_notification || self.inbox_notifications.is_some() {

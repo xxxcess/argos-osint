@@ -1,5 +1,7 @@
 //! Live presentation state for the companion's pinned exploration job.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use fleetworks_contracts::analysis::AnalysisExploration;
@@ -9,6 +11,7 @@ use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::GraphEdgeKind;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
@@ -18,6 +21,7 @@ use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::context::Permission;
 use fleetworks_workstation::native::canonical_target_origin;
 use fleetworks_workstation::native::AnalysisBookmark;
+use fleetworks_workstation::native::AnalysisPresentation;
 use rune::Tx;
 use sha2::Digest;
 use sha2::Sha256;
@@ -25,6 +29,8 @@ use sha2::Sha256;
 use crate::app::Load;
 use crate::app::State;
 use crate::connection::RequestTask;
+use crate::evidence_inspector;
+use crate::evidence_inspector::Tab;
 
 use super::DataPage;
 use super::ProductModal;
@@ -35,7 +41,7 @@ pub(crate) const BACK_KEY: &str = "analysis-exploration-back";
 pub(crate) const PRODUCT_KEY: &str = "analysis-exploration-product";
 pub(crate) const SOURCE_EXAMPLES_KEY: &str = "analysis-studio-source-examples";
 pub(crate) const EVIDENCE_KEY: &str = "analysis-studio-open-evidence";
-pub(crate) const EVIDENCE_BACK_KEY: &str = "analysis-studio-evidence-back";
+pub(crate) const EVIDENCE_BACK_KEY: &str = evidence_inspector::RETURN_KEY;
 
 /// Studio navigation projects five views from the source and persisted receipts.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -130,13 +136,19 @@ enum Operation {
 }
 
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct StudioView {
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) selected_mark: Option<usize>,
+    pub(crate) graph_node: Option<String>,
+    pub(crate) graph_origin: Option<String>,
+    pub(crate) graph_kind: Option<GraphEdgeKind>,
+    pub(crate) graph_extended: bool,
     pub(crate) filter: Option<usize>,
     pub(crate) evidence_opener: Option<String>,
+    pub(crate) inspector_tab: Tab,
+    pub(crate) findings_query: rune::TextEdit,
     pub(crate) show_menu: bool,
     pub(crate) show_findings: bool,
     pub(crate) show_filters: bool,
@@ -145,15 +157,20 @@ pub(crate) struct StudioView {
 impl StudioView {
     fn reset_finding(&mut self) {
         self.selected_mark = None;
+        self.graph_node = None;
+        self.graph_origin = None;
+        self.graph_kind = None;
+        self.graph_extended = false;
         self.filter = None;
         self.evidence_opener = None;
+        self.inspector_tab = Tab::Evidence;
         self.show_filters = false;
     }
 
     pub(crate) fn inspect_evidence(&mut self, opener: &str, tx: &mut Tx) {
         self.evidence_opener = Some(opener.to_owned());
+        self.inspector_tab = Tab::Evidence;
         tx.focus(EVIDENCE_BACK_KEY, tx.focus_visible());
-        tx.scroll_to_y("analysis-exploration-scroll", 0.0);
     }
 
     pub(crate) fn leave_evidence(&mut self, tx: &mut Tx) {
@@ -178,6 +195,9 @@ pub(crate) struct Exploration {
     pub(crate) details: bool,
     pub(crate) evidence_path: bool,
     pub(crate) bookmark: Option<AnalysisBookmark>,
+    pub(crate) scroll_y: Rc<Cell<f32>>,
+    restore_scroll_y: Option<f32>,
+    bookmark_presentation: AnalysisPresentation,
     pub(crate) bookmark_error: Option<String>,
     pub(crate) bookmark_loading: bool,
     restoring_bookmark: Option<AnalysisBookmark>,
@@ -206,6 +226,9 @@ impl Exploration {
             details: false,
             evidence_path: false,
             bookmark: None,
+            scroll_y: Rc::default(),
+            restore_scroll_y: None,
+            bookmark_presentation: AnalysisPresentation::default(),
             bookmark_error: None,
             bookmark_loading: false,
             restoring_bookmark: None,
@@ -259,15 +282,50 @@ impl Exploration {
             self.entry_offset = (0.0, 0.0);
             self.details = false;
             self.evidence_path = false;
-        } else if self
+        } else if let Some(prior) = self
             .snapshot
             .as_ref()
-            .is_some_and(|prior| prior.run.findings != snapshot.run.findings)
+            .filter(|prior| prior.run.findings != snapshot.run.findings)
         {
-            // A refreshed run may replace the finding list before verification. Row indices
-            // from the previous snapshot cannot identify evidence in the replacement.
-            self.review_step = 0;
-            self.studio.reset_finding();
+            let prior_phase = self
+                .review_phase
+                .unwrap_or_else(|| Phase::current(&prior.run));
+            let current_phase = self
+                .review_phase
+                .unwrap_or_else(|| Phase::current(&snapshot.run));
+            let before = stage_findings(prior, prior_phase);
+            let next = stage_findings(&snapshot, current_phase);
+            let selected = before.get(self.review_step).and_then(|(_, finding)| {
+                let id = finding.id.as_deref()?;
+                prior.run.finding(id)?;
+                snapshot.run.finding(id)?;
+                let position = next
+                    .iter()
+                    .position(|(_, candidate)| candidate.id.as_deref() == Some(id))?;
+                Some((position, *finding, next[position].1))
+            });
+            if let Some((position, before, after)) = selected {
+                self.review_step = position;
+                let old_mark = self.studio.selected_mark;
+                self.studio.selected_mark = old_mark
+                    .and_then(|index| resolve_fingerprint(after, &fingerprint(before, index)?));
+                if old_mark.is_some() && self.studio.selected_mark.is_none() {
+                    self.action_error =
+                        Some("The selected datum is unavailable in the updated result.".to_owned());
+                }
+                self.studio.filter = self
+                    .studio
+                    .filter
+                    .and_then(|index| resolve_fingerprint(after, &fingerprint(before, index)?));
+                if !matches!(&after.data, Some(FindingData::Graph { nodes, .. })
+                    if self.studio.graph_node.as_ref().is_some_and(|id| nodes.iter().any(|node| &node.id == id)))
+                {
+                    self.studio.graph_node = None;
+                }
+            } else {
+                self.review_step = 0;
+                self.studio.reset_finding();
+            }
         }
         self.snapshot = Some(snapshot);
         true
@@ -323,6 +381,13 @@ impl State {
             self.analysis.exploration_generation =
                 self.analysis.exploration_generation.wrapping_add(1);
             self.analysis.exploration = Some(Exploration::new(scope, dataset.title.clone()));
+        }
+        use crate::workspace_navigation::WorkspaceRoute;
+        let from = self.workspace_route();
+        self.workspace_destination = Some(WorkspaceRoute::Studio);
+        self.studio_workspace.show_cases = false;
+        if from != WorkspaceRoute::Studio {
+            self.set_workspace_return(from, ENTRY_KEY.to_owned());
         }
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.open = true;
@@ -387,20 +452,48 @@ impl State {
         let phase = exploration
             .review_phase
             .unwrap_or_else(|| Phase::current(&snapshot.run));
-        let finding_id = stage_findings(snapshot, phase)
+        let candidates = stage_findings(snapshot, phase);
+        let finding = candidates
             .get(exploration.review_step)
-            .and_then(|(_, finding)| finding.id.clone());
-        self.analysis_bookmark_effect(Some(AnalysisBookmark {
-            job_id: snapshot.run.job_id.clone(),
-            stage: phase.bookmark_stage(),
-            finding_id,
-        }));
+            .map(|(_, finding)| *finding);
+        let finding_id = finding
+            .and_then(|finding| finding.id.as_ref())
+            .filter(|id| snapshot.run.finding(id).is_some())
+            .cloned();
+        let selection_fingerprint = exploration
+            .studio
+            .selected_mark
+            .and_then(|index| fingerprint(finding?, index));
+        let node_fingerprint = exploration
+            .studio
+            .graph_node
+            .as_deref()
+            .map(graph_node_fingerprint);
+        self.analysis_bookmark_effect(Some((
+            AnalysisBookmark {
+                job_id: snapshot.run.job_id.clone(),
+                stage: phase.bookmark_stage(),
+                finding_id,
+            },
+            AnalysisPresentation {
+                table: exploration.studio.table,
+                focused: exploration.studio.focus,
+                inspect_evidence: exploration.studio.evidence_opener.is_some(),
+                assistant_was_open: exploration.studio.inspector_tab == Tab::Assistant,
+                selection_fingerprint,
+                graph_node_fingerprint: node_fingerprint,
+                scroll_y: exploration.scroll_y.get() as u32,
+            },
+        )));
     }
 
-    fn analysis_bookmark_effect(&mut self, save: Option<AnalysisBookmark>) {
+    fn analysis_bookmark_effect(&mut self, save: Option<(AnalysisBookmark, AnalysisPresentation)>) {
         if self.fixture {
-            if let (Some(exploration), Some(bookmark)) = (&mut self.analysis.exploration, save) {
+            if let (Some(exploration), Some((bookmark, presentation))) =
+                (&mut self.analysis.exploration, save)
+            {
                 exploration.bookmark = Some(bookmark);
+                exploration.bookmark_presentation = presentation;
             }
             return;
         }
@@ -426,10 +519,10 @@ impl State {
         services.runtime.spawn(async move {
             let storage_key = key.clone();
             let result = tokio::task::spawn_blocking(move || {
-                if let Some(bookmark) = save {
-                    container.save_analysis_bookmark(&storage_key, bookmark)?;
+                if let Some((bookmark, presentation)) = save {
+                    container.save_analysis_position(&storage_key, bookmark, presentation)?;
                 }
-                container.analysis_bookmark(&storage_key)
+                container.analysis_position(&storage_key)
             })
             .await;
             ui.update(move |state, _| {
@@ -444,7 +537,11 @@ impl State {
                 };
                 exploration.bookmark_loading = false;
                 match result {
-                    Ok(Ok(bookmark)) => exploration.bookmark = bookmark,
+                    Ok(Ok(Some((bookmark, presentation)))) => {
+                        exploration.bookmark = Some(bookmark);
+                        exploration.bookmark_presentation = presentation;
+                    }
+                    Ok(Ok(None)) => exploration.bookmark = None,
                     _ => {
                         exploration.bookmark_error =
                             Some("The saved position could not be accessed.".to_owned())
@@ -472,7 +569,10 @@ impl State {
                 .is_some_and(|snapshot| snapshot.run.job_id == bookmark.job_id)
         {
             exploration.apply_bookmark(&bookmark);
-            tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+            tx.scroll_to_y(
+                "analysis-exploration-scroll",
+                exploration.restore_scroll_y.take().unwrap_or(0.0),
+            );
             return;
         }
         let job_id = bookmark.job_id.clone();
@@ -505,6 +605,132 @@ impl State {
         }
     }
 
+    pub(crate) fn studio_inspector_available(&self) -> bool {
+        if self.analysis_pinned_product_visible() {
+            return self.analysis.product_modal.as_ref().is_some_and(
+                |modal| matches!(&modal.run, Load::Ready(run) if !run.findings.is_empty()),
+            );
+        }
+        !self.studio_workspace.show_cases && self.active_studio_finding().is_some()
+    }
+
+    pub(crate) fn studio_inspector_open(&self) -> bool {
+        if self.analysis_pinned_product_visible() {
+            return self
+                .analysis
+                .product_modal
+                .as_ref()
+                .is_some_and(|modal| modal.view != ProductView::Overview);
+        }
+        self.studio_inspector_available()
+            && self
+                .analysis
+                .exploration
+                .as_ref()
+                .is_some_and(|exploration| exploration.studio.evidence_opener.is_some())
+    }
+
+    pub(crate) fn studio_owns_assistant_surface(&self) -> bool {
+        self.analysis
+            .exploration
+            .as_ref()
+            .is_some_and(|exploration| exploration.studio.evidence_opener.is_some())
+            && self.active_studio_finding().is_some_and(|(run, finding)| {
+                finding
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| self.studio_assistant_matches(&run.job_id, id))
+            })
+    }
+
+    pub(crate) fn restore_studio_scroll(&self, tx: &mut Tx) {
+        if let Some(exploration) = &self.analysis.exploration {
+            tx.scroll_to_y("analysis-exploration-scroll", exploration.scroll_y.get());
+        }
+    }
+
+    pub(crate) fn studio_inspector_toggle(&mut self, tx: &mut Tx) {
+        if self.analysis_pinned_product_visible() && self.studio_inspector_available() {
+            let next = if self.studio_inspector_open() {
+                ProductView::Overview
+            } else {
+                ProductView::Evidence
+            };
+            self.select_analysis_product_view(next, tx);
+            return;
+        }
+        if self.studio_inspector_open() {
+            self.close_studio_inspector(tx);
+        } else if self.studio_inspector_available() {
+            if let Some(exploration) = &mut self.analysis.exploration {
+                exploration.studio.inspect_evidence("toolbar-inspector", tx);
+            }
+        }
+    }
+
+    pub(crate) fn close_studio_inspector(&mut self, tx: &mut Tx) {
+        if self.studio_assistant_open() {
+            self.close_inbox(tx);
+        }
+        self.restore_studio_scroll(tx);
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.studio.leave_evidence(tx);
+        }
+    }
+
+    pub(crate) fn show_studio_evidence(&mut self, _: &mut Tx) {
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.studio.inspector_tab = Tab::Evidence;
+        }
+    }
+
+    pub(crate) fn open_studio_assistant(&mut self, tx: &mut Tx) {
+        let Some((run, finding)) = self.active_studio_finding() else {
+            return;
+        };
+        let Some(id) = finding.id.as_deref().filter(|id| run.finding(id).is_some()) else {
+            return;
+        };
+        let Some(source) = self.analysis_assistant_source(run) else {
+            return;
+        };
+        let title = self
+            .analysis_source_title(run)
+            .unwrap_or_else(|| run.lens.label().to_owned());
+        let selection = (id.to_owned(), finding.title.clone());
+        if !self.studio_assistant_matches(&source.id, id)
+            && !self.explain_analysis_selection(
+                &source,
+                &title,
+                Some((&selection.0, &selection.1)),
+                tx,
+            )
+        {
+            return;
+        }
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration
+                .studio
+                .inspect_evidence(crate::analysis::ASK_PRODUCT, tx);
+            exploration.studio.inspector_tab = Tab::Assistant;
+        }
+    }
+
+    pub(crate) fn active_studio_finding(&self) -> Option<(&AnalysisRun, &Finding)> {
+        let exploration = self
+            .analysis
+            .exploration
+            .as_ref()
+            .filter(|value| value.open)?;
+        let snapshot = exploration.snapshot.as_deref()?;
+        let phase = exploration
+            .review_phase
+            .unwrap_or_else(|| Phase::current(&snapshot.run));
+        stage_findings(snapshot, phase)
+            .get(exploration.review_step)
+            .map(|(_, finding)| (&snapshot.run, *finding))
+    }
+
     pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize, tx: &mut Tx) {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
@@ -521,12 +747,15 @@ impl State {
             .unwrap_or_else(|| Phase::current(&snapshot.run));
         exploration.review_phase = Some(phase);
         exploration.review_step = step;
-        exploration.studio.reset_finding();
+        if previous != step || previous_phase != phase {
+            exploration.studio.reset_finding();
+        }
         exploration.studio.show_findings = false;
         exploration.entry_offset = (0.0, if step >= previous { 14.0 } else { -14.0 });
         if (previous != step || previous_phase != phase) && self.studio_assistant_open() {
             self.close_inbox(tx);
         }
+        self.refresh_active_studio_review();
     }
 
     pub(crate) fn select_studio_mark(
@@ -562,7 +791,30 @@ impl State {
             return;
         }
         exploration.studio.selected_mark = Some(mark);
+        exploration.studio.graph_node = None;
         if let Some(opener) = evidence_opener {
+            exploration.studio.inspect_evidence(opener, tx);
+        }
+    }
+
+    pub(crate) fn select_studio_node(
+        &mut self,
+        finding_index: usize,
+        id: &str,
+        opener: &str,
+        tx: &mut Tx,
+    ) {
+        let Some((run, finding)) = self.active_studio_finding() else {
+            return;
+        };
+        if run.findings.get(finding_index) != Some(finding)
+            || !matches!(&finding.data, Some(FindingData::Graph { nodes, .. }) if nodes.iter().any(|node| node.id == id))
+        {
+            return;
+        }
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.studio.graph_node = Some(id.to_owned());
+            exploration.studio.selected_mark = None;
             exploration.studio.inspect_evidence(opener, tx);
         }
     }
@@ -605,6 +857,7 @@ impl State {
                 self.close_inbox(tx);
             }
         }
+        self.refresh_active_studio_review();
         tx.focus(phase.key(), tx.focus_visible());
         tx.scroll_to_y("analysis-exploration-scroll", 0.0);
     }
@@ -612,7 +865,6 @@ impl State {
     pub(crate) fn hide_analysis_exploration(&mut self) {
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.open = false;
-            exploration.automatic_remaining = 0;
         }
     }
 
@@ -621,8 +873,16 @@ impl State {
         if self.studio_assistant_open() {
             self.close_inbox(tx);
         }
-        tx.focus(ENTRY_KEY, tx.focus_visible());
-        tx.scroll_into_view(ENTRY_KEY.to_owned());
+        if self
+            .workspace_return
+            .as_ref()
+            .is_some_and(|point| point.focus == ENTRY_KEY)
+        {
+            self.return_to_workspace_route(tx);
+        } else {
+            tx.focus(ENTRY_KEY, tx.focus_visible());
+            tx.scroll_into_view(ENTRY_KEY.to_owned());
+        }
     }
 
     pub(crate) fn read_analysis_exploration(&mut self) {
@@ -787,6 +1047,12 @@ impl State {
                     state.read_analysis_exploration();
                 }
             }
+            state.refresh_active_studio_review();
+            if state.studio_assistant_open() && !state.studio_owns_assistant_surface() {
+                // The old thread retains its own history. Retire the visible binding
+                // when this snapshot can no longer resolve its finding.
+                state.retire_studio_assistant();
+            }
         });
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.request = task;
@@ -801,6 +1067,15 @@ impl State {
     }
 
     pub(super) fn poll_analysis_exploration(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if let Some(offset) = self
+            .analysis
+            .exploration
+            .as_mut()
+            .and_then(|exploration| exploration.restore_scroll_y.take())
+        {
+            tx.scroll_to_y("analysis-exploration-scroll", offset);
+        }
+
         if !self.analysis_exploration_supported() {
             return false;
         }
@@ -951,17 +1226,53 @@ impl Exploration {
         }
         self.review_phase = Some(phase);
         self.studio.reset_finding();
-        let step = bookmark.finding_id.as_ref().and_then(|id| {
-            stage_findings(snapshot, phase)
-                .iter()
-                .position(|(_, finding)| finding.id.as_ref() == Some(id))
-        });
+        let candidates = stage_findings(snapshot, phase);
+        let step = bookmark
+            .finding_id
+            .as_ref()
+            .filter(|id| snapshot.run.finding(id).is_some())
+            .and_then(|id| {
+                candidates
+                    .iter()
+                    .position(|(_, finding)| finding.id.as_ref() == Some(id))
+            });
         self.review_step = step.unwrap_or(0);
         self.bookmark_error = if bookmark.finding_id.is_some() && step.is_none() {
             Some("The saved finding is unavailable. Opened the saved stage.".to_owned())
         } else {
             None
         };
+        if let Some((_, finding)) = step.and_then(|step| candidates.get(step)) {
+            let presentation = &self.bookmark_presentation;
+            self.studio.table = presentation.table;
+            self.studio.focus = presentation.focused;
+            if let Some(saved) = &presentation.selection_fingerprint {
+                self.studio.selected_mark = resolve_fingerprint(finding, saved);
+                if self.studio.selected_mark.is_none() {
+                    self.bookmark_error =
+                        Some("The saved datum is unavailable. Opened its finding.".into());
+                }
+            }
+            if presentation.inspect_evidence {
+                self.studio.evidence_opener = Some(EVIDENCE_KEY.to_owned());
+            }
+            if let Some(saved) = &presentation.graph_node_fingerprint {
+                if let Some(FindingData::Graph { nodes, .. }) = &finding.data {
+                    let mut matches = nodes
+                        .iter()
+                        .filter(|node| graph_node_fingerprint(&node.id) == *saved);
+                    self.studio.graph_node = matches
+                        .next()
+                        .filter(|_| matches.next().is_none())
+                        .map(|node| node.id.clone());
+                }
+                if self.studio.graph_node.is_none() {
+                    self.bookmark_error =
+                        Some("The saved entity is unavailable. Opened its finding.".into());
+                }
+            }
+            self.restore_scroll_y = Some(presentation.scroll_y as f32);
+        }
         self.entry_offset = (0.0, 0.0);
     }
 
@@ -1033,6 +1344,28 @@ impl Exploration {
             self.action_error = Some(error);
         }
     }
+}
+
+fn graph_node_fingerprint(id: &str) -> String {
+    format!("{:x}", Sha256::digest(id.as_bytes()))
+}
+
+fn fingerprint(finding: &Finding, index: usize) -> Option<String> {
+    let data = match (&finding.chart, &finding.data) {
+        (Some(chart), _) => serde_json::to_vec(chart.marks.get(index)?),
+        (None, Some(FindingData::Graph { edges, .. })) => serde_json::to_vec(edges.get(index)?),
+        (None, Some(FindingData::Table { rows, .. })) => serde_json::to_vec(rows.get(index)?),
+        _ => return None,
+    }
+    .ok()?;
+    Some(format!("{:x}", Sha256::digest(data)))
+}
+
+fn resolve_fingerprint(finding: &Finding, target: &str) -> Option<usize> {
+    let mut matching =
+        (0..32).filter(|&index| fingerprint(finding, index).as_deref() == Some(target));
+    let selection = matching.next()?;
+    matching.next().is_none().then_some(selection)
 }
 
 pub(crate) fn stage_findings(

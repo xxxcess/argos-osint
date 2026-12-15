@@ -51,6 +51,9 @@ use crate::theme::StatusTone;
 use crate::State;
 
 mod job_history;
+mod triage;
+
+pub(crate) use triage::{general_assistant_page, triage_page, TriageFilter};
 
 use job_history::History;
 
@@ -247,6 +250,7 @@ struct InboxReturn {
 #[derive(Default)]
 pub struct Inbox {
     items: VecDeque<Item>,
+    triage: triage::Triage,
     next_id: u64,
     scope: Option<u64>,
     link: Link,
@@ -483,6 +487,7 @@ impl Inbox {
     }
 
     fn reset(&mut self) {
+        self.triage = Default::default();
         self.items.clear();
         self.tab = DrawerTab::Notifications;
         self.clear_chat_popout();
@@ -894,7 +899,7 @@ impl State {
         if self.inbox.open
             && previously_docked != self.inbox_is_docked()
             && !self.has_active_confirmation()
-            && !self.settings_open
+            && !self.settings_modal_open()
             && !self.commands.open
         {
             // The two presentations have different parents. Give the remounted panel a
@@ -911,7 +916,7 @@ impl State {
         self.inbox.open
             && !self.inbox_is_docked()
             && !self.has_active_confirmation()
-            && !self.settings_open
+            && !self.settings_modal_open()
             && !self.commands.open
     }
 
@@ -1479,7 +1484,7 @@ pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
             if state.inbox.open {
                 state.close_inbox(tx);
             } else if !state.has_active_confirmation()
-                && !state.settings_open
+                && !state.settings_modal_open()
                 && !state.commands.open
             {
                 state.open_inbox();
@@ -1493,7 +1498,7 @@ pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .h(28.0)
         .px(8.0)
         .radius(999.0);
-    let bell = material::glass_control(bell, preferences);
+    let bell = material::toolbar_action(bell, preferences);
     if state.inbox.open {
         bell.fill(
             theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.82 }),
@@ -1927,7 +1932,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
         .py(2.0)
         .gap(4.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
         .child(tabs)
         .child(
             IconButton::new(kit.glyph.close)
@@ -2313,7 +2318,7 @@ fn body(
                         .grow(1.0)
                         .min_h(0.0)
                         .children(chat.is_some().then(|| {
-                            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                            rune::rule(1.0, theme::divider())
                                 .key("inbox-chat-divider")
                                 .w_full()
                                 .a11y_hidden()
@@ -2395,11 +2400,7 @@ fn body(
                         .child(tab_content),
                 ),
         )
-        .children(has_bottom.then(|| {
-            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
-                .w_full()
-                .a11y_hidden()
-        }))
+        .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
         .children(
             bottom.map(|footer| {
                 footer.corners([0.0, 0.0, layout.corner_radius, layout.corner_radius])
@@ -2733,7 +2734,7 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
         .key(format!("inbox-item-{id}"))
         .w_full()
         .px(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider());
     let hover_fill =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let action = match &item.topic {
@@ -3610,7 +3611,7 @@ mod tests {
                 let mut runtime = runtime(state, size);
                 let rail = |runtime: &rune::Runtime<State>| {
                     runtime
-                        .presented("compact-icon-rail")
+                        .presented("workspace-areas")
                         .or_else(|| runtime.presented("sidebar-pane"))
                         .expect("navigation rail")
                 };
@@ -3758,7 +3759,7 @@ mod tests {
 
             click(&mut runtime, "inbox-toggle", 2.5);
             runtime.frame(2.9);
-            click(&mut runtime, "nav-brain", 3.0);
+            click(&mut runtime, "nav-datasets", 3.0);
             runtime.frame(3.4);
             assert_eq!(runtime.state.page, Page::Brain);
             assert!(runtime.state.inbox.open);
@@ -3773,11 +3774,8 @@ mod tests {
                 .to_string()
                 .contains("fixture dataset"));
             assert!(runtime.state.brain.query.text.is_empty());
-            runtime.key(rune::KeyEvent {
-                key: rune::Key::Command('5'),
-                mods: rune::Mods::default(),
-            });
-            runtime.frame(4.0);
+            click(&mut runtime, "workspace-group-system", 4.0);
+            click(&mut runtime, "nav-jobs", 4.1);
             assert_eq!(runtime.state.page, Page::Jobs);
             assert!(runtime.state.inbox.open);
             assert!(runtime.find("inbox-scrim").is_none());
@@ -3802,11 +3800,8 @@ mod tests {
         runtime.frame(1.4);
         assert!(runtime.find("inbox-scrim").is_none());
         assert!(runtime.find("assistant-dock").is_none());
-        assert!(runtime.elements().into_iter().any(|element| {
-            element.key.as_deref() == Some("assistant-toggle")
-                && element.label.as_deref() == Some("Close Inbox to show Assistant")
-                && !element.focusable
-        }));
+        assert!(runtime.find("nav-assistant").is_none());
+        assert!(runtime.find("toolbar-inspector").is_none());
 
         click(&mut runtime, "inbox-filter/value/input", 1.5);
         runtime.key(rune::KeyEvent {
@@ -3874,8 +3869,8 @@ mod tests {
             };
             let glass = build(false);
             let opaque = build(true);
-            let rail = if size.0 < 820.0 {
-                "compact-icon-rail"
+            let rail = if size.0 < 960.0 {
+                "workspace-areas"
             } else {
                 "sidebar"
             };
@@ -4669,32 +4664,23 @@ mod tests {
             .find("inbox-service-check-classifier_training")
             .is_none());
         assert!(runtime.find("inbox-services-telemetry").is_none());
-        let assert_telemetry_colors = |runtime: &rune::Runtime<State>, colors| {
-            let elements = runtime.elements();
-            for (key, color) in ["CPU-value", "MEM-value", "DSK-value"]
-                .into_iter()
-                .zip(colors)
-            {
-                let element = elements
-                    .iter()
-                    .find(|element| element.key.as_deref() == Some(key))
-                    .expect("toolbar telemetry value");
-                assert_eq!(element.text_color, Some(theme::hex(color)), "{key}");
-            }
-        };
-        assert_telemetry_colors(
-            &runtime,
-            [theme::STATUS_OK, theme::STATUS_WARN, theme::STATUS_ERR],
-        );
+        click(&mut runtime, CLOSE_TOGGLE, 0.6);
+        runtime.frame(0.7);
+        click(&mut runtime, "toolbar-telemetry", 0.75);
+        assert!(runtime.find("host-pulse-details").is_some());
+        let health = runtime.accessibility_json().to_string();
+        for reading in ["CPU · 22.0%", "Memory · 85.0%", "Disk · 95.0%"] {
+            assert!(health.contains(reading), "Host Pulse includes {reading}");
+        }
         runtime.update(|state, _| state.apply_host_metrics(Err("fixture timed out".into())));
-        runtime.frame(0.1);
-        assert_telemetry_colors(&runtime, [theme::STATUS_NEUTRAL; 3]);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("CPU 22%, memory 85%, disk 95%, stale"));
-
-        runtime.update(|state, _| {
+        runtime.frame(0.85);
+        let stale = runtime.accessibility_json().to_string();
+        assert!(stale.contains("fixture timed out"));
+        assert!(stale.contains("CPU · 22.0% · stale"));
+        runtime.update(|state, tx| {
+            state.host_pulse_open = false;
+            state.open_inbox();
+            state.select_inbox_tab(DrawerTab::Services, tx);
             state.inbox.services_query = TextEdit::new("actor");
         });
         runtime.frame(1.0);

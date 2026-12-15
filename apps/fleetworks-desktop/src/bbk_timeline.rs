@@ -1,4 +1,4 @@
-//! Data → BBK: the session list and the read-only session timeline.
+//! The BBK session catalog and read-only replay timeline.
 //!
 //! Playback reads recorded end-of-turn snapshots and events only. It never computes
 //! randomness, spends AP or runs Auto pilot. "Resume current game" opens the live head.
@@ -16,11 +16,13 @@ use fleetworks_contracts::bbk::SessionView;
 use fleetworks_contracts::bbk::Team;
 use rune::Cx;
 use rune::El;
+use rune::Key;
 use rune_kit::Kit;
 use rune_kit::SegmentedControl;
 
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
+use crate::app::Page;
 use crate::app::State;
 use crate::bbk::Timeline;
 use crate::bbk::Viewer;
@@ -259,26 +261,18 @@ fn status_text(summary: &SessionSummary) -> String {
 }
 
 fn back(label: &str, key: &str, kit: &Kit, preferences: ViewPreferences) -> El {
-    let to_list = key == "bbk-timeline-back";
     ActionButton::new(label)
         .key(key)
         .icon(&icons::CHEVRON_LEFT)
         .finish(MetalFinish::Gunmetal)
         .on_press_tx(move |state: &mut State, tx| {
-            if to_list {
-                let session = state.bbk.timeline.take().map(|timeline| timeline.session);
-                if let Some(session) = session {
-                    tx.focus(format!("bbk-session-{session}"), tx.focus_visible());
-                }
-            } else {
-                state.close_bbk_data();
-                state.restore_data_catalog(
-                    Some(&crate::data_catalog::CatalogOpener::Dataset(
-                        fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
-                    )),
-                    tx,
-                );
-            }
+            state.close_bbk_data();
+            state.restore_data_catalog(
+                Some(&crate::data_catalog::CatalogOpener::Dataset(
+                    fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
+                )),
+                tx,
+            );
         })
         .build(kit, preferences, None)
 }
@@ -292,10 +286,13 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         return crate::views::scroll(
             rune::col()
                 .gap(8.0)
-                .child(back("Back to Data", "bbk-data-back", kit, preferences))
+                .children(
+                    (state.page != Page::Bbk)
+                        .then(|| back("Back to Collections", "bbk-data-back", kit, preferences)),
+                )
                 .child(
                     line(
-                        "BBK Studio needs access to the registered Embedded workstation.",
+                        "BBK needs access to a registered Embedded workstation.",
                         kit,
                     )
                     .key("bbk-data-unavailable")
@@ -316,25 +313,40 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
 }
 
 fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut body = rune::col().key("bbk-sessions").w_full().gap(10.0).child(
-        rune::row()
-            .gap(12.0)
-            .center_y()
-            .flex_wrap()
-            .child(back("Back to Data", "bbk-data-back", kit, preferences))
-            .w_full()
-            .child(heading("BBK Studio", kit).role("heading"))
-            .child(rune::spacer())
-            .child(crate::bbk::lab::open_button(kit, preferences))
-            .children(state.analysis_supported().then(|| {
-                crate::analysis_views::source_analyze(
-                    fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
-                    "analysis-bbk-collection",
-                    preferences,
-                    kit,
+    let destination = state.page == Page::Bbk;
+    let mut body = rune::col()
+        .key("bbk-sessions")
+        .w_full()
+        .gap(10.0)
+        .child(
+            rune::row()
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .children(
+                    (!destination)
+                        .then(|| back("Back to Collections", "bbk-data-back", kit, preferences)),
                 )
-            })),
-    );
+                .w_full()
+                .child(
+                    heading(if destination { "BBK" } else { "BBK Studio" }, kit)
+                        .key("bbk-destination-heading")
+                        .role("heading")
+                        .focusable(true)
+                        .focus_ring(2.0, 2.0, kit.c.border_focus),
+                )
+                .child(rune::spacer())
+                .child(crate::bbk::lab::open_button(kit, preferences))
+                .children(state.analysis_supported().then(|| {
+                    crate::analysis_views::source_analyze(
+                        fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
+                        "analysis-bbk-collection",
+                        preferences,
+                        kit,
+                    )
+                })),
+        )
+        .children(destination.then(|| bbk_views::classic_actions(state, preferences, kit)));
     match &state.bbk.sessions {
         Load::Idle | Load::Pending | Load::Loading => {
             body = body.child(quiet("Loading games…", kit).key("bbk-sessions-loading"));
@@ -356,7 +368,11 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         }
         Load::Ready(rows) if rows.is_empty() => {
             body = body.child(
-                quiet("No BBK games yet. Start one from Apps.", kit).key("bbk-sessions-empty"),
+                quiet(
+                    "No games yet. Start a new Classic game to create a replay.",
+                    kit,
+                )
+                .key("bbk-sessions-empty"),
             );
         }
         Load::Ready(rows) => {
@@ -405,7 +421,7 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         )
                         .on_press_tx(move |state: &mut State, tx| {
                             state.bbk_open_timeline(&summary);
-                            tx.focus("bbk-timeline-back", tx.focus_visible());
+                            tx.focus("bbk-replay-back-to-apps", tx.focus_visible());
                         }),
                 );
             }
@@ -476,6 +492,35 @@ fn jump_picker(timeline: &Timeline, compact: bool, preferences: ViewPreferences,
     )
 }
 
+#[derive(Clone)]
+struct ReplayTick {
+    session: String,
+    viewer: Viewer,
+    turn: u32,
+}
+
+impl ReplayTick {
+    fn select(&self, state: &mut State, offset: isize) -> Option<u32> {
+        if !state.bbk_canvas_focused() || state.bbk_timeline_viewer() != self.viewer {
+            return None;
+        }
+        let timeline = state.bbk.timeline.as_mut()?;
+        if timeline.session != self.session {
+            return None;
+        }
+        let index = timeline
+            .turns
+            .iter()
+            .position(|turn| turn.turn == self.turn)?;
+        let target = index
+            .saturating_add_signed(offset)
+            .min(timeline.turns.len() - 1);
+        let turn = timeline.turns[target].turn;
+        timeline.select_turn(target);
+        Some(turn)
+    }
+}
+
 fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let Some(timeline) = state.bbk.timeline.as_ref() else {
         return rune::col();
@@ -484,7 +529,6 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let compact = width < 760.0;
     let viewer = state.bbk_timeline_viewer();
     let labels = Viewer::labels(viewer == Viewer::Public || state.bbk_public_view_supported());
-    let back_to_games = || back("Back to games", "bbk-timeline-back", kit, preferences);
     let actions = |row: El| {
         row.children(timeline.current().map(|turn| {
             let number = turn.turn;
@@ -543,9 +587,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             )
         }))
     };
-    let back_to_apps = ActionButton::new("Back to Apps")
+    let back_to_apps = ActionButton::new("Back to BBK")
         .key("bbk-replay-back-to-apps")
-        .icon(&icons::APPS)
+        .icon(&icons::CHEVRON_LEFT)
         .on_press_tx(State::bbk_replay_back_to_apps)
         .build(kit, preferences, None);
     let row = rune::row().w_full().gap(8.0).center_y();
@@ -553,6 +597,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         let header = row
             .key("bbk-replay-header")
             .items_start()
+            .child(back_to_apps)
             .child(
                 rune::col()
                     .grow(1.0)
@@ -560,26 +605,24 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     .gap(2.0)
                     .child(heading("BBK Studio", kit).role("heading"))
                     .child(
-                        quiet(timeline.name.clone(), kit)
+                        line(timeline.name.clone(), kit)
                             .key("bbk-timeline-name")
+                            .max_w((width - 230.0).max(160.0))
                             .wrap_anywhere(),
                     ),
-            )
-            .child(back_to_apps);
+            );
         let footer = rune::row()
             .key("bbk-replay-actions")
             .w_full()
             .gap(6.0)
             .center_y()
-            .flex_wrap()
-            .child(back_to_games());
+            .flex_wrap();
         (header, Some(actions(footer)))
     } else {
         let header = row
             .key("bbk-replay-header")
             .gap(12.0)
             .flex_wrap()
-            .child(back_to_games())
             .child(back_to_apps)
             .child(
                 heading(timeline.name.clone(), kit)
@@ -890,21 +933,20 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         (with_advanced_playback(controls), None)
     };
     // Keep nearby turns visible. Jump to turn and playback can traverse the entire archive.
+    let visible_ticks = if compact { 5 } else { 9 };
     let start = timeline
         .selected
-        .saturating_sub(4)
-        .min(timeline.turns.len().saturating_sub(9));
+        .saturating_sub(visible_ticks / 2)
+        .min(timeline.turns.len().saturating_sub(visible_ticks));
     let mut strip = rune::row()
         .gap(4.0)
         .flex_wrap()
         .key("bbk-turn-strip")
         .role("list")
         .label("Recorded turns");
-    for (index, record) in
-        timeline.turns.iter().enumerate().filter(|(index, _)| {
-            *index == 0 || *index == last || (start..start + 9).contains(index)
-        })
-    {
+    for (index, record) in timeline.turns.iter().enumerate().filter(|(index, _)| {
+        *index == 0 || *index == last || (start..start + visible_ticks).contains(index)
+    }) {
         let selected = index == timeline.selected;
         let actor = record.unit.as_deref().and_then(|id| record.end.unit(id));
         let who = actor.map_or_else(
@@ -918,6 +960,12 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         } else {
             source_text(record.source)
         };
+        let tick = ReplayTick {
+            session: timeline.session.clone(),
+            viewer,
+            turn: record.turn,
+        };
+        let keyboard = tick.clone();
         strip = strip.child(
             rune::row()
                 .key(format!("bbk-turn-{}", record.turn))
@@ -930,10 +978,18 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .py(3.0)
                 .radius(6.0)
                 .fill(if selected {
-                    crate::theme::hex(crate::theme::MOLTEN_SELECTION)
+                    crate::theme::hex(crate::theme::SELECTION_SURFACE)
                 } else {
                     kit.c.layer_01
                 })
+                .border(
+                    1.0,
+                    if selected {
+                        crate::theme::hex(crate::theme::ACCENT)
+                    } else {
+                        kit.c.border_base
+                    },
+                )
                 .child(
                     rune::row()
                         .gap(4.0)
@@ -949,9 +1005,24 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         ),
                 )
                 .on_press(move |state: &mut State| {
-                    if let Some(timeline) = state.bbk.timeline.as_mut() {
-                        timeline.select_turn(index);
+                    let _ = tick.select(state, 0);
+                })
+                .on_key(move |state: &mut State, event, tx| {
+                    if event.mods != rune::Mods::default() {
+                        return false;
                     }
+                    let offset = match event.key {
+                        Key::Left => -1,
+                        Key::Right => 1,
+                        Key::Enter => 0,
+                        _ => return false,
+                    };
+                    if !tx.key_repeat() || offset != 0 {
+                        if let Some(turn) = keyboard.select(state, offset) {
+                            tx.focus(format!("bbk-turn-{turn}"), true);
+                        }
+                    }
+                    true
                 }),
         );
     }
@@ -992,7 +1063,10 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .child(rune::row().w_full().center().child(board))
         .children(bbk_views::environment_legend(board_frame, kit))
         .children(late_controls)
-        .child(strip)
+        .child(material::glass_panel(
+            strip.padding(5.0).radius(8.0),
+            preferences,
+        ))
         .children(advanced_playback);
     if timeline.board_focused {
         return body

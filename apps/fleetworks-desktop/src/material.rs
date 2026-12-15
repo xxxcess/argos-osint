@@ -36,8 +36,6 @@ pub(crate) enum MetalFinish {
     FracturedConfirm,
     /// The destructive confirmation itself, such as Delete, with a rose tint.
     FracturedDanger,
-    /// Round Connect control with the same texture as committing actions.
-    FracturedAvatar(StatusTone),
 }
 
 impl MetalFinish {
@@ -45,10 +43,7 @@ impl MetalFinish {
     pub(crate) fn fractured(self) -> bool {
         matches!(
             self,
-            Self::Fractured
-                | Self::FracturedConfirm
-                | Self::FracturedDanger
-                | Self::FracturedAvatar(_)
+            Self::Fractured | Self::FracturedConfirm | Self::FracturedDanger
         )
     }
 }
@@ -95,17 +90,17 @@ pub(crate) fn glass_recipe(
     }
     Some(match surface {
         GlassSurface::Chrome => GlassRecipe {
-            alpha: 0.82,
+            alpha: 0.64,
             blur: 10.0,
-            rim_alpha: 0.12,
+            rim_alpha: 0.10,
         },
         GlassSurface::Panel => GlassRecipe {
-            alpha: 0.80,
+            alpha: 0.54,
             blur: 12.0,
-            rim_alpha: 0.16,
+            rim_alpha: 0.10,
         },
         GlassSurface::Control => GlassRecipe {
-            alpha: 0.82,
+            alpha: 0.78,
             blur: 0.0,
             rim_alpha: 0.14,
         },
@@ -133,10 +128,15 @@ pub(crate) fn glass(el: El, surface: GlassSurface, preferences: ViewPreferences)
                 theme::hex(theme::BORDER_SUBTLE),
             )
             .backdrop_blur(recipe.blur),
+        // Use the tint alone to group content on the continuous workspace canvas.
+        Some(recipe) if matches!(surface, GlassSurface::Chrome | GlassSurface::Panel) => {
+            el.backdrop_blur(recipe.blur)
+        }
         Some(recipe) => el
             .border(1.0, theme::hex(theme::BORDER_SUBTLE))
             .box_shadow(top_rim(recipe.rim_alpha))
             .backdrop_blur(recipe.blur),
+        None if matches!(surface, GlassSurface::Chrome | GlassSurface::Panel) => el,
         None => el.border(1.0, theme::hex(theme::BORDER_CONTROL)),
     }
 }
@@ -161,13 +161,19 @@ pub(crate) fn inbox_surface(el: El, docked: bool, preferences: ViewPreferences) 
     };
     let pane = el.fill(theme::hex(theme::SURFACE).alpha(alpha));
     if docked {
-        pane.border_sides([0.0, 0.0, 0.0, 1.0], edge)
+        pane
     } else if matte {
         pane.border(1.0, edge)
     } else {
         pane.border_gradient(1.0, rim_color(0.11), edge)
             .backdrop_blur(10.0)
     }
+}
+
+/// Toolbar actions rely on their label or icon and retain their keyboard focus ring.
+pub(crate) fn toolbar_action(el: El, preferences: ViewPreferences) -> El {
+    el.fill(GlassSurface::Control.tint(preferences))
+        .hover(GlassSurface::Overlay.tint(preferences))
 }
 
 /// A routine control keeps a crisp functional outline in both appearances.
@@ -318,7 +324,7 @@ pub(crate) fn interactive_tile(
     if selected {
         canvas_tile(tile, true, preferences)
     } else {
-        glass(tile, GlassSurface::Control, preferences).hover(control_tint(
+        glass_panel(tile, preferences).hover(control_tint(
             theme::hex(theme::SURFACE_ELEVATED),
             preferences,
         ))
@@ -354,7 +360,6 @@ fn finish_colors(finish: MetalFinish) -> (Color, Color, Color) {
         MetalFinish::Fractured => (theme::hex("#10262C"), control, theme::hex("#12282E")),
         MetalFinish::FracturedConfirm => (theme::hex("#10281F"), control, theme::hex("#122A21")),
         MetalFinish::FracturedDanger => (theme::hex("#2B1823"), control, theme::hex("#2D1A25")),
-        MetalFinish::FracturedAvatar(tone) => (tone.bg(), tone.border(), shade(tone.bg(), 2)),
     }
 }
 
@@ -435,7 +440,6 @@ pub(crate) fn apply_liquid_metal(
 ) -> El {
     let radius = match finish {
         MetalFinish::ObsidianPill => 14.0,
-        MetalFinish::FracturedAvatar(_) => 22.0,
         finish if finish.fractured() => 10.0,
         _ => 7.0,
     };
@@ -448,6 +452,11 @@ pub(crate) fn apply_liquid_metal(
     }
     let fill = control_tint(fill, preferences);
     let hover_fill = control_tint(hover_fill, preferences);
+    let border = if finish == MetalFinish::Gunmetal && !preferences.matte() {
+        border.alpha(0.26)
+    } else {
+        border
+    };
     let mut styled = button.fill(fill).border(1.0, border).radius(radius);
     if let Some(recipe) = glass_recipe(GlassSurface::Control, preferences) {
         let rim = if finish.fractured() {
@@ -513,7 +522,6 @@ pub(crate) fn finish_ink(finish: MetalFinish) -> Color {
         MetalFinish::FracturedDanger | MetalFinish::CrimsonDanger => theme::hex(theme::STATUS_ERR),
         MetalFinish::FracturedConfirm => theme::hex(theme::STATUS_OK),
         MetalFinish::Fractured | MetalFinish::GoldCta => theme::hex(theme::ACCENT),
-        MetalFinish::FracturedAvatar(tone) => tone.fg(),
         MetalFinish::Gunmetal | MetalFinish::ObsidianPill => theme::hex(theme::TEXT_PRIMARY),
     }
 }
@@ -609,8 +617,8 @@ mod glass_tests {
     #[test]
     fn recipes_stay_inside_the_spec_ranges() {
         for (surface, alpha, blur, rim) in [
-            (GlassSurface::Chrome, 0.78..=0.86, 8.0..=12.0, 0.10..=0.18),
-            (GlassSurface::Panel, 0.74..=0.84, 10.0..=14.0, 0.10..=0.18),
+            (GlassSurface::Chrome, 0.62..=0.66, 8.0..=12.0, 0.10..=0.18),
+            (GlassSurface::Panel, 0.52..=0.56, 10.0..=14.0, 0.10..=0.18),
             (GlassSurface::Control, 0.76..=0.86, 0.0..=0.0, 0.10..=0.18),
             (GlassSurface::Composer, 0.80..=0.88, 8.0..=12.0, 0.10..=0.18),
             (GlassSurface::Overlay, 0.80..=0.88, 14.0..=18.0, 0.16..=0.24),
@@ -645,7 +653,7 @@ mod glass_tests {
 mod finish_tests {
     use super::*;
 
-    const ALL: [MetalFinish; 8] = [
+    const ALL: [MetalFinish; 7] = [
         MetalFinish::GoldCta,
         MetalFinish::Gunmetal,
         MetalFinish::CrimsonDanger,
@@ -653,18 +661,16 @@ mod finish_tests {
         MetalFinish::Fractured,
         MetalFinish::FracturedConfirm,
         MetalFinish::FracturedDanger,
-        MetalFinish::FracturedAvatar(StatusTone::Warn),
     ];
 
     #[test]
-    fn committing_actions_and_the_connect_avatar_carry_texture() {
+    fn committing_actions_carry_texture() {
         for finish in ALL {
             let textured = matches!(
                 finish,
                 MetalFinish::Fractured
                     | MetalFinish::FracturedConfirm
                     | MetalFinish::FracturedDanger
-                    | MetalFinish::FracturedAvatar(_)
             );
             assert_eq!(finish.fractured(), textured, "{finish:?}");
         }

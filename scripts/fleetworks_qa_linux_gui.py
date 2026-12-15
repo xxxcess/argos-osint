@@ -31,7 +31,7 @@ from fleetworks_qa_smoke import (
 MAX_STAGE_DIAGNOSTIC_BYTES = 256 * 1024
 
 GATEWAY_QUESTION = "Is the gateway ready?"
-MEMORY_QUESTION = "What is the current memory usage ?"
+MEMORY_QUESTION = "What is the current memory usage?"
 TRACE_QUESTION = NOTIFICATION_QUESTION
 SOURCES_TOGGLE = "inbox-qa-sources-toggle"
 SOURCES_CONTENT = "inbox-qa-sources"
@@ -320,6 +320,17 @@ def settled_turn(pages, first, expected_state, *, timing=""):
     return {**final, "terminal_events": len(terminal)}
 
 
+def gateway_step(available, direction):
+    """Follow the current layout, reversing at a boundary if checks reordered."""
+    if "readiness-trigger-gateway" in available:
+        return "readiness-trigger-gateway"
+    for side in (direction, "previous" if direction == "next" else "next"):
+        key = f"workstation-health-{side}"
+        if key in available:
+            return key
+    return None
+
+
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
     button_roles = (atspi.ROLE_PUSH_BUTTON, atspi.ROLE_TOGGLE_BUTTON)
 
@@ -473,21 +484,45 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
             "the index build was available before a catalog was seeded")
     subprocess.run(["scrot", "--overwrite", str(output / "startup-workstation-status.png")],
                    check=True, timeout=5)
-    button("readiness-action-actor_catalog-SeedActors")
+    actors = wait_for(lambda: screen_bounds(find("nav-actors"), atspi), app,
+                      "Actors in Library", timeout=10, retry_stale_node=True)
+    x, y, width, height = actors
+    subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+                    "click", "1"], check=True, timeout=5)
+    button("actors-seed", "Seed actors")
     button("maintenance-bundled-csv")
-    wait_for(bundled_actor_ready, app, "validated actor CSV from Workstation Status", timeout=180)
+    wait_for(bundled_actor_ready, app, "validated actor CSV from Actors", timeout=180)
     require_no_seed()
     subprocess.run(["scrot", "--overwrite", str(output / "workstation-actor-seed-confirmation.png")],
                    check=True, timeout=5)
     button("maintenance-cancel")
-    wait_for(lambda: find("screen-brain") if find("actor-seed-wizard-dialog") is None else None,
-             app, "Data after cancelling the actor CSV wizard", timeout=4)
-    button("nav-workstation")
-    button("open-workstation-settings")
-    button("settings-category-resources", "Computer")
+    wait_for(lambda: find("actor-search") if find("actor-seed-wizard-dialog") is None else None,
+             app, "Actors after cancelling the actor CSV wizard", timeout=4)
+    button("open-workstation-settings", "Settings")
+
+    def settings_window():
+        result = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", "^Fleetworks Settings$"],
+            text=True, capture_output=True, check=False, timeout=5,
+        )
+        return result.stdout.strip() or None
+
+    settings_id = wait_for(settings_window, app, "secondary Settings window", timeout=10)
+    subprocess.run(["xdotool", "windowfocus", "--sync", settings_id], check=True, timeout=5)
+
+    def workstation_tab():
+        tabs = find("settings-toolbar-tabs")
+        if tabs is not None:
+            return next((node for node in descendants(tabs)
+                         if node.name == "Workstation" and node.getRole() == atspi.ROLE_RADIO_BUTTON), None)
+        return None
+
+    tab = wait_for(workstation_tab, app, "Workstation tab in Settings", retry_stale_node=True)
+    require(tab.queryAction().doAction(0), "Could not select Workstation settings")
+    toggle_key = "settings-secondary-assistant-toggle"
 
     def enable_assistant():
-        control = find("inbox-qa-toggle", label="Assistant")
+        control = find(toggle_key, label="Assistant")
         if control is None or control.getRole() != atspi.ROLE_TOGGLE_BUTTON:
             return None
         state = control.getState()
@@ -497,9 +532,44 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         require(control.queryAction().doAction(0), "Fleetworks could not enable Assistant")
         return True
 
-    wait_for(enable_assistant, app, "Assistant switch in Computer settings")
-    button("close", "Close")
-    wait_for(lambda: find("workstation-settings-dialog") is None, app, "Settings dismissed", timeout=4)
+    wait_for(enable_assistant, app, "Assistant switch in Workstation settings")
+
+    def assistant_enabled():
+        control = find(toggle_key, label="Assistant")
+        if control is not None and control.getState().contains(atspi.STATE_PRESSED):
+            return True
+        return None
+
+    wait_for(assistant_enabled, app, "Assistant enabled", retry_stale_node=True)
+    button("settings-readiness-open", "Open readiness")
+    wait_for(lambda: True if settings_window() is None else None, app, "Settings dismissed", timeout=8)
+    subprocess.run(["xdotool", "windowfocus", "--sync", windows[0]], check=True, timeout=5)
+    wait_for(workstation_status, app, "Today after closing Settings", timeout=8)
+
+    if legacy:
+        # Select the real readiness source. Health cards are paged by available width.
+        button("today-health-details", "Health details", timeout=8)
+
+        direction = "next"
+        controls = {"readiness-trigger-gateway", "workstation-health-previous", "workstation-health-next"}
+
+        def health_action():
+            nodes = find_many(controls, controls)
+            key = gateway_step(nodes, direction)
+            if key is None:
+                return None
+            return key, nodes[key]
+
+        for _ in range(12):
+            key, node = wait_for(health_action, app, "Gateway check or health navigation",
+                                 timeout=8, retry_stale_node=True)
+            require(node.queryAction().doAction(0), f"Could not activate {key}")
+            if key == "readiness-trigger-gateway":
+                break
+            direction = key.rsplit("-", 1)[1]
+            time.sleep(0.3)
+        wait_for(lambda: find("readiness-details-gateway"), app, "expanded Gateway", timeout=8,
+                 retry_stale_node=True)
 
     def shown_drawer():
         drawer = find(DRAWER)
@@ -613,6 +683,30 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         (output / "guided-inbox.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         return
 
+    def attach_gateway():
+        require(shown_composer() is None, "General must not expose a free-form editor")
+        # History transitions replace the pin node. Require stable geometry on
+        # two fresh reads before issuing a single pointer click.
+        previous = None
+
+        def stable_pin():
+            nonlocal previous
+            try:
+                bounds = screen_bounds(find("inbox-qa-pin-source", button=True), atspi)
+            except NotImplementedError:
+                # AT-SPI can drop the Component interface on a retiring node.
+                bounds = None
+            stable = bounds == previous
+            previous = bounds
+            return bounds if stable else None
+
+        x, y, width, height = wait_for(stable_pin, app, "visible attachment control",
+                                       timeout=110, retry_stale_node=True)
+        subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+                        "click", "1"], check=True, timeout=5)
+        wait_for(lambda: find("inbox-qa-attached-source", label="Attached evidence: Readiness: gateway"),
+                 app, "explicit Gateway attachment", timeout=8, retry_stale_node=True)
+
     def focus_composer():
         field = shown_composer()
         if field is None:
@@ -720,6 +814,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
 
     # Gateway readiness binds to one short live observation. The operational
     # freshness window must cover Sources and release, with screenshots after it.
+    attach_gateway()
     wait_for(focus_composer, app, "focused editable QA composer", timeout=110)
     companions = [row["companion_pid"] for row in read_journal(journal) if "companion_pid" in row]
     require(len(companions) == 1, "expected one IPC companion before the first Thinking pass")
@@ -795,7 +890,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "completed-turn.png")], check=True, timeout=5)
 
-    submit(MEMORY_QUESTION)
+    require(shown_composer() is None, "The Gateway attachment was not consumed")
+    button("inbox-qa-quick-memory", "Memory usage", timeout=20)
     # The metric checks use the settled reply. Pre-arm the Writing release
     # before polling the accessibility tree.
     release_gate(companion, worker)
@@ -892,6 +988,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     require(len([row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]) == 2,
             "browsing the transcript submitted another turn")
 
+    attach_gateway()
     cancel_started = submit(GATEWAY_QUESTION)
     _, _, toggle, _ = wait_for(lambda: first_frame(3, cancel_started, expanded=False), app,
                                "a separate Running turn with collapsed Sources", timeout=16, interval=0.03)
@@ -932,8 +1029,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         issue_key = "inbox-qa-execution-issue"
         description_key = "inbox-qa-execution-issue-description"
         citation_key = f"chat-citation-{canceled['turn_id']}-0"
-        hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop"}
-        visible = {issue_key, description_key, COMPOSER}
+        hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop", COMPOSER}
+        visible = {issue_key, description_key}
         keys = visible | hidden | {SOURCES_CONTENT, SOURCES_BACK, SOURCES_TOGGLE, citation_key}
         live_drawer = find(DRAWER)
         if live_drawer is None:
@@ -956,7 +1053,12 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     # Stop retires the worker held during Writing. Release the replacement's
     # initial Thinking gate while it is ready, then hold its first notification draft delta.
     trace_admissions = 4
-    trace_started = submit(TRACE_QUESTION, timeout=110, thinking_companion=cancel_companion)
+    wait_for(lambda: find("inbox-qa-quick-notifications", button=True), app,
+             "notification starter after Stop", timeout=110)
+    wait_for(lambda: release_gate(cancel_companion, worker, initial_thinking=initial_thinking),
+             app, "new isolated worker with Thinking released", timeout=110)
+    trace_started = time.monotonic()
+    button("inbox-qa-quick-notifications", "Top notifications", timeout=8)
     wait_for(lambda: held_turn(trace_admissions, trace_started, "notification turn startup"),
              app, "the notification turn to start after Stop", timeout=110)
 
@@ -993,7 +1095,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         return {"input_tokens": int(used), "window_tokens": int(window)}
 
     def visible_trace(*, running):
-        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", CONTEXT_METER, COMPOSER}
+        require(find(COMPOSER) is None, "General trace exposed an unscoped editor")
+        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", CONTEXT_METER}
         buttons = {TRACE_BACK}
         if running:
             keys.add("inbox-qa-stop")
@@ -1011,7 +1114,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     thinking_label = brain.name
     require(brain.queryAction().doAction(0), "Fleetworks could not open the Thinking trace")
     thinking_usage = wait_for(lambda: visible_trace(running=True), app,
-                              "Thinking meter, Stop and composer on the same frame", timeout=4)
+                              "Thinking meter and Stop with the General editor absent", timeout=4)
     subprocess.run(["scrot", "--overwrite", str(output / "thinking-trace-while-writing.png")],
                    check=True, timeout=5)
     button(TRACE_BACK, "Back to transcript", timeout=4)
@@ -1051,6 +1154,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                    check=True, timeout=5)
 
     unsent = "Keep this draft when reopening the transcript."
+    attach_gateway()
     enter_draft(unsent)
     button(TRANSCRIPT_TOGGLE, "Collapse transcript", timeout=4)
 

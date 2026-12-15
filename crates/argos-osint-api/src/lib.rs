@@ -33,6 +33,7 @@ mod request_reconciliation;
 #[cfg(test)]
 #[path = "../../argos-osint-core/tests/support/mod.rs"]
 mod storage_test_support;
+mod studio_dispatch;
 mod tools;
 mod topology_summary;
 mod topology_web;
@@ -400,6 +401,10 @@ fn router_with_access(
             )
             .route("/api/v1/workstation/readiness", get(workstation::read))
             .route(
+                fleetworks_contracts::studio::STUDIO_PATH,
+                post(studio_dispatch::http),
+            )
+            .route(
                 fleetworks_contracts::context::WORKSTATION_REQUEST_DETAIL_PATH,
                 get(request_reconciliation::read),
             )
@@ -732,6 +737,12 @@ async fn capabilities(
         }
         let mut features: Vec<String> = features.into_iter().map(str::to_owned).collect();
         features.push("workstation-cycle-history-v1".into());
+        if principal.purpose() == fleetworks_contracts::context::CredentialPurpose::Native
+            && principal.permits(fleetworks_contracts::context::Permission::ReadWorkstationActivity)
+        {
+            features.push(fleetworks_contracts::studio::CAPABILITY.into());
+            features.push(fleetworks_contracts::studio::REVIEW_LIST_CAPABILITY.into());
+        }
         let response = base_capabilities(
             &state.instance_id,
             features,

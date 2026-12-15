@@ -158,3 +158,16 @@ describe("Neighborhood summary authorization", () => {
     ).toBeInTheDocument();
   });
 });
+
+it("explains included and omitted relationships without generating a summary", async () => {
+  const writes = setup();
+  const guide = screen.getByRole("button", { name: /Which relationships/ });
+  expect(screen.getByText("Included · 1")).toBeVisible();
+  expect(screen.getByText("Omitted · 2")).toBeVisible();
+  expect(screen.queryByText(/Each link connects/)).toBeNull();
+  await userEvent.click(guide);
+  expect(screen.getByText(/Each link connects/)).toBeVisible();
+  await userEvent.click(guide);
+  expect(screen.queryByText(/Each link connects/)).toBeNull();
+  expect(writes).toEqual([]);
+});

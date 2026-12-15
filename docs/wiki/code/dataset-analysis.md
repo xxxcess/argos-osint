@@ -132,3 +132,11 @@ FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \
 Use the [synthetic generator](../../../tools/dataset-scenarios/README.md) for reproducible
 CSV cases with separate expected facts. Keep the [public evaluation snapshots](../../../tools/dataset-evaluation/README.md)
 reserved for frozen candidates. The generator and grader run independently of Embedded.
+
+### Reading a source and its findings
+
+A completed profile introduces the source, individual fields and a question to investigate. Use the guide controls to revisit a field or advance without submitting a run. In Studio, eligible charts can switch between a saved comparison and the records behind it. The measurement and the size of the supporting group answer different questions. A missing or incompatible denominator removes that comparison.
+
+Open a result for a visual brief. Read the finding alongside its verification state and coverage, then inspect the chart or table and the limitations below. The source references stay bound to the saved revision. In Assistant, expand an answered turn for a short walkthrough of its observations. Measurement bars use typed values from the reply. Moving through the explanation makes no new request.
+
+For native visual review use the synthetic scenes `analysis-profile`, `analysis-product-change`, `analysis-studio-explore`, `watch-replay` and `inbox-qa-measurement`. These demonstrate presentation only.

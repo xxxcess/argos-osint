@@ -149,7 +149,8 @@ impl View<'_> {
         heading(title, self.kit).role("heading").label(title)
     }
 
-    fn observation_timeline(&self, records: &[&Observation]) -> El {
+    pub(super) fn observation_timeline(&self, records: &[&Observation]) -> El {
+        let replay = self.screen == Screen::Replay;
         let width = self.width;
         let capacity = ((width - 32.0) / 37.0).floor().clamp(6.0, 24.0) as usize;
         let mut observations: Vec<_> = records.iter().copied().take(capacity).collect();
@@ -168,15 +169,37 @@ impl View<'_> {
             .iter()
             .filter(|r| r.warning.is_some() && !r.reviewed)
             .count();
-        let gaps = records.iter().filter(|r| r.kind == Kind::Gap).count();
+        let context_count = if replay {
+            (records.iter().filter(|r| r.reviewed).count(), "Reviewed")
+        } else {
+            let gaps = records.iter().filter(|r| r.kind == Kind::Gap).count();
+            (
+                gaps,
+                if gaps == 1 {
+                    "Coverage gap"
+                } else {
+                    "Coverage gaps"
+                },
+            )
+        };
         let mut body = stack()
-            .child(self.activity_heading("Observation timeline", "Saved observations"))
+            .child(if replay {
+                heading("Decision replay", self.kit)
+            } else {
+                self.activity_heading("Observation timeline", "Saved observations")
+            })
             .child(
                 row().gap(16.0).children(
                     [
                         (
                             records.len(),
-                            if records.len() == 1 {
+                            if replay {
+                                if records.len() == 1 {
+                                    "Decision"
+                                } else {
+                                    "Decisions"
+                                }
+                            } else if records.len() == 1 {
                                 "Observation"
                             } else {
                                 "Observations"
@@ -184,15 +207,7 @@ impl View<'_> {
                             theme::StatusTone::Cyan,
                         ),
                         (warnings, "Needs review", theme::StatusTone::Warn),
-                        (
-                            gaps,
-                            if gaps == 1 {
-                                "Coverage gap"
-                            } else {
-                                "Coverage gaps"
-                            },
-                            theme::StatusTone::Neutral,
-                        ),
+                        (context_count.0, context_count.1, theme::StatusTone::Neutral),
                     ]
                     .into_iter()
                     .map(|(count, label, tone)| {
@@ -224,10 +239,14 @@ impl View<'_> {
             )));
         }
         let selected = self.state.watch.selected;
-        let live = self.snapshot.enabled && !self.snapshot_is_stale();
+        let live = !replay && self.snapshot.enabled && !self.snapshot_is_stale();
         let key = |id| format!("watch-timeline-{id}");
         let mut track = row()
-            .label("Observation timeline marks")
+            .label(if replay {
+                "Saved decisions in time order"
+            } else {
+                "Observation timeline marks"
+            })
             .role("group")
             .padding(5.0)
             .radius(6.0)
@@ -294,7 +313,11 @@ impl View<'_> {
                             .a11y_hidden(),
                     )
                     .on_press_tx(move |state: &mut State, tx| {
-                        state.select_vigil_observation(id, &mark_key, tx)
+                        if replay {
+                            state.select_replay_record(id, false, tx);
+                        } else {
+                            state.select_vigil_observation(id, &mark_key, tx)
+                        }
                     })
                     .on_key(move |_: &mut State, event: &KeyEvent, tx| {
                         if event.mods.alt || event.mods.ctrl || event.mods.cmd || event.mods.shift {
@@ -303,7 +326,11 @@ impl View<'_> {
                         let destination = match event.key {
                             Key::Left => previous.as_deref(),
                             Key::Right => next.as_deref(),
-                            Key::Escape => Some("watch-current-view"),
+                            Key::Escape => Some(if replay {
+                                "watch-back"
+                            } else {
+                                "watch-current-view"
+                            }),
                             _ => None,
                         };
                         if let Some(destination) = destination {
@@ -318,15 +345,22 @@ impl View<'_> {
         let cursor = observations
             .iter()
             .find(|record| Some(record.id) == selected);
-        let caption = cursor.map_or_else(
-            || {
-                format!(
-                    "{} marks in time order · Select a mark to inspect",
-                    observations.len()
-                )
-            },
-            |record| format!("Selected #{} · {}", record.id, time(record.at_ms)),
-        );
+        let caption = if replay {
+            format!(
+                "{} marks in time order · Select a mark to replay a saved check",
+                observations.len()
+            )
+        } else {
+            cursor.map_or_else(
+                || {
+                    format!(
+                        "{} marks in time order · Select a mark to inspect",
+                        observations.len()
+                    )
+                },
+                |record| format!("Selected #{} · {}", record.id, time(record.at_ms)),
+            )
+        };
         body = body.child(
             quiet(&caption, self.kit)
                 .wrap_anywhere()

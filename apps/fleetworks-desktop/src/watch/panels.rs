@@ -124,7 +124,7 @@ impl View<'_> {
         }
     }
 
-    fn badge(&self, record: &Observation) -> El {
+    pub(super) fn badge(&self, record: &Observation) -> El {
         let (status, tone) = if record.reviewed {
             ("Reviewed", StatusTone::Neutral)
         } else if record.warning.is_some() {
@@ -152,20 +152,31 @@ impl View<'_> {
             }
         };
         let key = format!("watch-inspect-{id}");
-        let open = if inline {
-            let opener = key.clone();
-            self.button(ActionButton::new(action).key(key).on_press_tx(
-                move |state: &mut State, tx| {
-                    state.select_vigil_observation(id, &opener, tx);
-                },
-            ))
-        } else {
-            self.link(key, action, target, Some(id))
-        };
-        if inline && self.screen == Screen::Warnings {
+        let replay = self.screen == Screen::Replay && target == Screen::Replay;
+        let open =
+            if replay {
+                self.button(ActionButton::new(action).key(key).on_press_tx(
+                    move |state: &mut State, tx| state.select_replay_record(id, true, tx),
+                ))
+            } else if inline {
+                let opener = key.clone();
+                self.button(ActionButton::new(action).key(key).on_press_tx(
+                    move |state: &mut State, tx| {
+                        state.select_vigil_observation(id, &opener, tx);
+                    },
+                ))
+            } else {
+                self.link(key, action, target, Some(id))
+            };
+        if replay || (inline && self.screen == Screen::Warnings) {
             let mut subject = stack()
                 .gap(2.0)
                 .child(heading(&record.subject, self.kit).wrap_anywhere());
+            if replay {
+                if let Some(d) = &record.decision {
+                    subject = subject.child(quiet(d.selected.label(), self.kit));
+                }
+            }
             let stamp = quiet(format!("#{id} · {}", time(record.at_ms)), self.kit);
             let wide = self.width >= 680.0;
             if !wide {
@@ -225,18 +236,26 @@ impl View<'_> {
     }
 
     fn paginate(&self, mut body: El, length: usize, page_size: usize) -> (El, usize) {
-        let start = self
-            .state
-            .watch
-            .offset
-            .min(length.saturating_sub(1) / page_size * page_size);
+        let replay = self.screen == Screen::Replay;
+        let offset = if replay {
+            self.state.watch.replay.offset
+        } else {
+            self.state.watch.offset
+        };
+        let start = offset.min(length.saturating_sub(1) / page_size * page_size);
         if length > page_size {
             let page = |label: &str, offset: usize, disabled: bool| {
                 self.button(
                     ActionButton::new(label)
                         .key(format!("watch-page-{label}"))
                         .disabled(disabled)
-                        .on_press(move |state: &mut State| state.watch.offset = offset),
+                        .on_press(move |state: &mut State| {
+                            if replay {
+                                state.watch.replay.offset = offset;
+                            } else {
+                                state.watch.offset = offset;
+                            }
+                        }),
                 )
             };
             body = body.child(
@@ -263,6 +282,11 @@ impl View<'_> {
 
     pub(super) fn feed_rows(&self, filters: El, records: &[&Observation]) -> El {
         const PAGE: usize = 6;
+        let target = if self.screen == Screen::Replay {
+            Screen::Replay
+        } else {
+            Screen::Investigation
+        };
         let (toolbar, start) = self.paginate(filters, records.len(), PAGE);
         let page = &records[start..(start + PAGE).min(records.len())];
         let pinned = self
@@ -275,7 +299,7 @@ impl View<'_> {
             pinned
                 .into_iter()
                 .chain(page)
-                .map(|record| self.record_row(record, Screen::Investigation)),
+                .map(|record| self.record_row(record, target)),
         )
     }
 
@@ -594,7 +618,7 @@ impl View<'_> {
             })))
     }
 
-    fn related<'b>(&'b self, record: &Observation) -> Vec<&'b Observation> {
+    pub(super) fn related<'b>(&'b self, record: &Observation) -> Vec<&'b Observation> {
         record
             .decision
             .iter()
@@ -604,7 +628,7 @@ impl View<'_> {
             .collect()
     }
 
-    fn missing_related(&self, record: &Observation, present: usize) -> Option<El> {
+    pub(super) fn missing_related(&self, record: &Observation, present: usize) -> Option<El> {
         let expected = record
             .decision
             .as_ref()
@@ -841,52 +865,32 @@ impl View<'_> {
         self.columns(self.panel(left), self.panel(right))
     }
 
-    fn record_unavailable(&self) -> El {
+    pub(super) fn record_unavailable(&self) -> El {
         self.panel(stack()
             .child(heading("Evidence unavailable", self.kit))
             .child(quiet("The selected observation is outside the retained snapshot. Return to the list to choose another record.", self.kit))
             .child(self.link("watch-browse-findings", "Browse findings", Screen::Warnings, None)))
     }
 
-    pub(super) fn decisions(&self) -> El {
-        let replay = self.screen == Screen::Replay;
+    pub(super) fn local_checks(&self) -> El {
         let kit = self.kit;
         let records: Vec<_> = self
             .snapshot
             .observations
             .iter()
             .rev()
-            .filter(|r| {
-                if replay {
-                    r.decision.is_some()
-                } else {
-                    r.eligible().len() > 1
-                }
-            })
+            .filter(|r| r.eligible().len() > 1)
             .collect();
         let selected = match self.state.watch.selected {
             Some(id) => self.state.watch.record(id),
             None if self.state.watch.workspace => None,
             None => records.first().copied(),
         };
-        let mut left = stack()
-            .child(heading(
-                if replay {
-                    "Decision replay"
-                } else {
-                    "Local checks"
-                },
-                kit,
-            ))
-            .child(quiet(
-                if replay {
-                    "Inspect the saved choices and result at the time of each observation."
-                } else {
-                    "Choose a record to inspect using only retained workstation data."
-                },
-                kit,
-            ));
-        if self.state.watch.workspace && !replay {
+        let mut left = stack().child(heading("Local checks", kit)).child(quiet(
+            "Choose a record to inspect using only retained workstation data.",
+            kit,
+        ));
+        if self.state.watch.workspace {
             left = left.child(self.link(
                 "watch-settings",
                 "Scope and providers",
@@ -896,21 +900,7 @@ impl View<'_> {
         }
         if let Some(record) = selected {
             left = left.child(self.evidence(record));
-            if replay {
-                left = left.child(self.decision(record));
-                let related = self.related(record);
-                let ids = related
-                    .iter()
-                    .map(|r| format!("#{}", r.id))
-                    .collect::<Vec<_>>();
-                if !ids.is_empty() {
-                    left = left.child(line(
-                        format!("Earlier evidence  ·  {}", ids.join(", ")),
-                        kit,
-                    ));
-                }
-                left = left.children(self.missing_related(record, related.len()));
-            } else if record.eligible().len() > 1 {
+            if record.eligible().len() > 1 {
                 left = left.child(self.checks(record));
             } else {
                 left = left.child(quiet("No local check applies to this record.", kit));
@@ -928,15 +918,7 @@ impl View<'_> {
         }
         self.columns(
             self.panel(left),
-            self.panel(self.records(
-                if replay {
-                    "Saved decisions"
-                } else {
-                    "Available records"
-                },
-                &records,
-                self.screen,
-            )),
+            self.panel(self.records("Available records", &records, self.screen)),
         )
     }
 
@@ -1115,7 +1097,16 @@ impl View<'_> {
                     .map(|(label, count)| line(format!("{label}  ·  {count}"), kit)),
             )
             .child(self.link("watch-studio-files", "Inspect files", Screen::Files, None));
-        let patterns = self.columns(self.panel(left), self.panel(right));
+        let patterns = stack()
+            .child(self.columns(self.panel(left), self.panel(right)))
+            .children(finding.is_none().then(|| {
+                self.link(
+                    "watch-history-decision",
+                    "Open decision replay",
+                    Screen::Replay,
+                    None,
+                )
+            }));
         match selected {
             Some(record) => {
                 let related = self.related(record);

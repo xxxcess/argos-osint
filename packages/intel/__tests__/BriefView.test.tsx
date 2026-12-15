@@ -621,3 +621,18 @@ it("updates generated inference totals independently of scored inference eligibi
   expect(screen.getByText("1 claims · 1 inferences")).toBeVisible();
   expect(screen.getByText("New generated inference")).toBeVisible();
 });
+
+it("explains the evidence mix only for ready entries and resets on revision change", async () => {
+  const { rerender } = render(<View />);
+  const question = /What does this report say/;
+  await userEvent.click(screen.getByRole("button", { name: question }));
+  expect(screen.getByText(/An inference draws/)).toBeVisible();
+  expect(screen.getByText("Reported claims · 1")).toBeVisible();
+  rerender(<View data={{ ...brief, revision: "next", inferences: [] }} />);
+  expect(screen.queryByText(/An inference draws/)).toBeNull();
+  expect(screen.getByText("Inferences · 0")).toBeVisible();
+  rerender(<View data={{ ...brief, claims: [], inferences: [] }} />);
+  expect(screen.queryByRole("button", { name: question })).toBeNull();
+  rerender(<View data={{ ...brief, body_pending: true }} />);
+  expect(screen.queryByRole("button", { name: question })).toBeNull();
+});

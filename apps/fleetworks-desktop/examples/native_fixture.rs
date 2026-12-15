@@ -950,6 +950,41 @@ mod native {
         state.fixture_show_inbox_qa_trace();
     }
 
+    fn inbox_qa_measurement(state: &mut State) {
+        use fleetworks_contracts::chat::{QaMeasurement, QaMeasurementUnit};
+
+        registered(state);
+        state.seed_inbox_qa_drawer_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        let mut turn = QaTurn::queued(
+            "fixture-load".into(),
+            "fixture-load-request".into(),
+            "How much memory was in use?".into(),
+        );
+        turn.state = QaTurnState::Answered;
+        turn.cursor = 3;
+        let answer = "The workstation was using 60% of its memory.";
+        turn.reply = Some(answer.into());
+        let mut finding = QaFinding::new(
+            ChatSourceReference::new(ChatSourceKind::HostMetric, "memory".into())
+                .expect("fixture host source"),
+            "Memory".into(),
+            answer.into(),
+            0,
+            answer.chars().count() as u32,
+            "2026-01-01T00:00:00Z".into(),
+        );
+        finding.measurement = Some(QaMeasurement::new(
+            600,
+            QaMeasurementUnit::PercentTenths,
+            "Memory in use".into(),
+        ));
+        turn.findings.push(finding);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(turn));
+        state.fixture_enable_guided_inbox();
+    }
+
     fn inbox_qa_math_trace(state: &mut State) {
         registered(state);
         state.seed_inbox_qa_drawer_fixture();
@@ -1900,6 +1935,7 @@ mod native {
                     inbox_qa_answered(state);
                     state.fixture_enable_guided_inbox();
                 }),
+                ("inbox-qa-measurement", inbox_qa_measurement),
                 ("inbox-qa-sources", inbox_qa_answered),
                 ("inbox-qa-job-follow-up", inbox_qa_job_follow_up),
                 ("inbox-qa-stopped", inbox_qa_stopped),

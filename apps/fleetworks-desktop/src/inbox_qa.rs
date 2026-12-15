@@ -83,6 +83,7 @@ use crate::ui_components::ActionButton;
 use crate::State;
 
 mod execution;
+mod guide;
 mod presentation;
 mod threads;
 #[cfg(test)]
@@ -449,6 +450,7 @@ pub(crate) struct InboxQa {
     settings_loaded: bool,
     settings_read_error: Option<ClientError>,
     details_open: bool,
+    guide: Option<guide::Position>,
     sources_turn_id: Option<String>,
     trace_view: Option<TraceView>,
     trace_returning: bool,
@@ -486,6 +488,7 @@ impl Default for InboxQa {
             settings_loaded: false,
             settings_read_error: None,
             details_open: false,
+            guide: None,
             sources_turn_id: None,
             trace_view: None,
             trace_returning: false,
@@ -613,6 +616,7 @@ impl InboxQa {
     }
 
     pub(crate) fn reset_transcript_view(&mut self) {
+        self.guide = None;
         self.reset_sources_view();
         self.trace_view = None;
         self.trace_returning = false;
@@ -812,6 +816,13 @@ impl InboxQa {
     fn reconcile_history_selection(&mut self) {
         if self.history.selected.is_some() && self.browsed_turn().is_none() {
             self.history.select(None);
+        }
+        if self.guide.as_ref().is_some_and(|position| {
+            self.browsed_turn()
+                .or_else(|| self.primary_turn())
+                .is_none_or(|turn| !position.matches(turn))
+        }) {
+            self.guide = None;
         }
         if self.sources_turn_id.as_ref().is_some_and(|turn_id| {
             self.browsed_turn()
@@ -3339,12 +3350,17 @@ fn answer_observations(findings: &[QaFinding], reply: &str, kit: &Kit) -> Option
                     .font(kit.ty.text_xsmall_medium)
                     .color(kit.c.text_muted),
             )
-            .children(findings.iter().map(|finding| {
-                rune::text(finding.text.as_str())
-                    .font(kit.ty.small.lh(16.0))
-                    .color(kit.c.std_text)
-                    .wrap_anywhere()
-            }))
+            .children(
+                findings
+                    .iter()
+                    .filter(|finding| !reply.contains(finding.text.as_str()))
+                    .map(|finding| {
+                        rune::text(finding.text.as_str())
+                            .font(kit.ty.small.lh(16.0))
+                            .color(kit.c.std_text)
+                            .wrap_anywhere()
+                    }),
+            )
     })
 }
 
@@ -4317,6 +4333,7 @@ fn conversation(
             preferences,
         )
     });
+    let guide = reply.and_then(|(turn, _)| guide::view(qa, turn, kit));
     let answer = reply.map(|(turn, text)| {
         let answer = chat_ui::ChatMessage {
             id: "inbox-qa-answer".into(),
@@ -4388,7 +4405,8 @@ fn conversation(
                 .min_w(0.0)
                 .gap(8.0)
                 .children(status)
-                .children(answer),
+                .children(answer)
+                .children(guide),
         )
         .children(next_routes(state, kit, preferences));
     // Admission and streaming keep the same request key as the queued draft.
@@ -7892,6 +7910,45 @@ mod tests {
             reply_offset
         );
         assert_eq!(runtime.state.inbox_qa.draft.text, "An unsent follow-up");
+    }
+
+    #[test]
+    fn guided_reply_uses_authorized_measurements_and_never_submits_a_question() {
+        use fleetworks_contracts::chat::{QaMeasurement, QaMeasurementUnit};
+
+        let mut reply = turn(QaTurnState::Answered, 3);
+        let mut cpu = QaFinding::new(
+            ChatSourceReference::new(ChatSourceKind::HostMetric, "cpu".into()).unwrap(),
+            "CPU usage".into(),
+            "CPU usage was 60%.".into(),
+            0,
+            18,
+            "2026-01-01T00:00:00Z".into(),
+        );
+        cpu.measurement = Some(QaMeasurement::new(
+            600,
+            QaMeasurementUnit::PercentTenths,
+            "CPU usage".into(),
+        ));
+        reply.findings.insert(0, cpu);
+        reply.reply = Some(format!("CPU usage was 60%. {FINDING}"));
+        let mut runtime = qa_drawer((1280.0, 800.0), Some(reply));
+        assert!(runtime.find("inbox-qa-guide-bar").is_some());
+        assert!(runtime.find("inbox-qa-guide-step").is_none());
+        press_disclosure(&mut runtime, "inbox-qa-guide-toggle", 1.0);
+        assert!(runtime.find("inbox-qa-guide-step").is_some());
+        press_disclosure(&mut runtime, "inbox-qa-guide-next", 1.5);
+        assert!(runtime.find("inbox-qa-guide-bar").is_none());
+        assert!(runtime.find("inbox-qa-guide-back").is_some());
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        runtime.update(|state, _| {
+            let mut next = turn(QaTurnState::Answered, 3);
+            next.turn_id = "next-answer".into();
+            next.request_id = "next-request".into();
+            state.inbox_qa.adopt(Some(next));
+        });
+        runtime.frame(2.0);
+        assert!(runtime.find("inbox-qa-guide-step").is_none());
     }
 
     fn press_disclosure(runtime: &mut Runtime<State>, key: &'static str, now: f64) {

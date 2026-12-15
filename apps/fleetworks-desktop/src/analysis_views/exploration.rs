@@ -1527,6 +1527,13 @@ fn finding_visual(
             kit,
         ));
     }
+    let comparison = chart.and_then(visuals::comparison);
+    let counts = if view.compare_counts {
+        chart.and_then(visuals::count_chart)
+    } else {
+        None
+    };
+    let chart = counts.as_ref().or(chart);
     let graphic = if view.table {
         None
     } else {
@@ -1535,7 +1542,38 @@ fn finding_visual(
         })
     };
     let visual =
-        graphic.unwrap_or_else(|| finding_table(finding, index, view, width, separate, kit));
+        graphic.unwrap_or_else(|| finding_table(finding, chart, index, view, width, separate, kit));
+    let visual = if let Some(kind) = comparison {
+        let (action, cue) = match (kind, counts.is_some()) {
+            (visuals::Comparison::Periods, false) => ("Compare record counts", "Read each pair from the earlier value to the later one. Check how many records support each pair."),
+            (visuals::Comparison::Periods, true) => ("Compare periods", "Counts include both periods. More observations do not imply a larger change."),
+            (visuals::Comparison::Rate, false) => ("Compare counts", "Each percentage uses its own eligible total. Compare counts to see how many records met the condition."),
+            (visuals::Comparison::Rate, true) => ("Compare rates", "These are matching records. A larger group can have more matches even when a smaller share qualifies."),
+        };
+        let show_counts = counts.is_none();
+        rune::col()
+            .gap(6.0)
+            .w_full()
+            .min_w(0.0)
+            .child(quiet(cue, kit).role("status").wrap_anywhere())
+            .child(visual)
+            .child(
+                ActionButton::new(action)
+                    .key("analysis-studio-compare")
+                    .on_press(move |state: &mut State| {
+                        if let Some(exploration) = &mut state.analysis.exploration {
+                            exploration.studio.compare_counts = show_counts;
+                        }
+                    })
+                    .build(kit, preferences, None),
+            )
+    } else if chart.is_some_and(|data| visuals::percentage_bars(data) && data.marks.len() > 1) {
+        rune::col().gap(6.0).w_full().min_w(0.0)
+            .child(quiet("Count comparison unavailable. Each percentage needs a matching count and eligible total for the same series.", kit).wrap_anywhere())
+            .child(visual)
+    } else {
+        visual
+    };
     if compact && !view.show_filters {
         rune::col()
             .gap(7.0)
@@ -1738,13 +1776,13 @@ fn studio_relationships(
 
 fn finding_table(
     finding: &Finding,
+    chart: Option<&ChartData>,
     index: usize,
     view: &StudioView,
     width: f32,
     separate: bool,
     kit: &Kit,
 ) -> El {
-    let chart = finding.chart.as_ref();
     let mut table = rune::col().gap(5.0).w_full().min_w(0.0);
     if let Some(chart) = chart {
         for (mark_index, mark) in chart.marks.iter().enumerate() {

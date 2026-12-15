@@ -113,6 +113,8 @@ pub(crate) struct AnalysisState {
     pub(crate) profile_refresh_error: Option<String>,
     pub(crate) workspace: Load<DatasetProfile>,
     pub(crate) workspace_error: Option<String>,
+    pub(crate) guide_step: usize,
+    pub(crate) guide_field: usize,
     pub(crate) other_products_expanded: bool,
     pub(crate) show_all_products: bool,
     pub(crate) product_modal: Option<ProductModal>,
@@ -225,6 +227,8 @@ impl AnalysisState {
         self.workspace_request = None;
         self.workspace = Load::Idle;
         self.workspace_error = None;
+        self.guide_step = 0;
+        self.guide_field = 0;
         self.other_products_expanded = false;
         self.show_all_products = false;
     }
@@ -2197,6 +2201,36 @@ mod tests {
     }
 
     #[test]
+    fn profile_guide_uses_local_counts_and_resets_for_a_new_revision() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut view = runtime("profile", size);
+            assert!(view.find("analysis-guide").is_some());
+            press(&mut view, "analysis-guide-next");
+            assert!(view.find("analysis-guide-present").is_some());
+            press(&mut view, "analysis-guide-field");
+            assert_eq!(view.state.analysis.guide_field, 1);
+            press(&mut view, "analysis-guide-next");
+            assert!(view.find("analysis-guide-next").is_none());
+            press(&mut view, "analysis-guide-back");
+            assert_eq!(view.state.analysis.guide_field, 1);
+            assert!(view.state.analysis.last_request.is_none());
+            view.update(|state, _| {
+                let Load::Ready(current) = &state.analysis.profile else {
+                    panic!("expected profile fixture");
+                };
+                let mut dataset = current.clone();
+                dataset.revision.push_str("-updated");
+                state.analysis.use_profile(dataset);
+            });
+            assert_eq!(view.state.analysis.guide_step, 0);
+            assert_eq!(view.state.analysis.guide_field, 0);
+        }
+        assert!(runtime("profiling", (640.0, 480.0))
+            .find("analysis-guide")
+            .is_none());
+    }
+
+    #[test]
     fn clean_import_shows_tentative_products_and_profile_confirms_build() {
         let size = (1280.0, 800.0);
         for viewport in [size, (640.0, 480.0)] {
@@ -2919,6 +2953,17 @@ mod tests {
     #[test]
     fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
         let mut runtime = runtime("studio-explore", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-compare");
+        assert!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .studio
+                .compare_counts
+        );
         press(&mut runtime, "analysis-studio-filter");
         press(&mut runtime, "analysis-studio-filter-1");
         assert_visible_focus(&runtime, "analysis-studio-filter");
@@ -2928,6 +2973,7 @@ mod tests {
         assert_visible_focus(&runtime, "analysis-studio-finding-1");
         let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
         assert_eq!(exploration.review_step, 1);
+        assert!(!exploration.studio.compare_counts);
         assert_eq!(exploration.studio.filter, None);
         assert_eq!(exploration.studio.selected_mark, None);
         press(&mut runtime, "analysis-studio-table");

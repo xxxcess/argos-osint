@@ -1,0 +1,160 @@
+//! A reading order shared by saved products, pinned investigations and live findings.
+use fleetworks_contracts::analysis::{
+    ChartData, ChartKind, Finding, FindingData, Lens, Verification,
+};
+use rune::El;
+use rune_kit::Kit;
+
+use super::{counts, heading, line, quiet, visuals};
+
+fn question(lens: Lens) -> &'static str {
+    match lens {
+        Lens::Spectrum => "What do the fields contain?",
+        Lens::Sentinel => "Which records need a closer look?",
+        Lens::Resolve | Lens::EntityLinkReview => "What evidence connects these records?",
+        Lens::Nexus => "How are these items connected?",
+        Lens::Ensemble => "How do the groups differ?",
+        Lens::Pulse => "What pattern appears in sequence?",
+        Lens::Oracle => "How did the prediction compare with the baseline?",
+        Lens::ChangeInvestigation => "What changed between periods?",
+        Lens::ModelReadiness => "Can we evaluate this model fairly?",
+        _ => "What did the analysis find?",
+    }
+}
+
+fn chart_cue(chart: &ChartData) -> String {
+    let axis = chart
+        .x_label
+        .as_deref()
+        .filter(|name| !name.trim().is_empty());
+    match chart.kind {
+        ChartKind::Paired => match &chart.comparison_labels {
+            Some([a, b]) => format!(
+                "Read each pair from {a} to {b}. Compare the same group across both periods."
+            ),
+            None => "Read each pair from the earlier value to the later one.".into(),
+        },
+        ChartKind::Histogram => format!(
+            "Each bar counts records within one range of {}.",
+            axis.unwrap_or("values")
+        ),
+        ChartKind::Line => format!(
+            "Follow {} in order. A gap means a reading is missing.",
+            axis.unwrap_or("the points")
+        ),
+        ChartKind::Points => format!(
+            "Read each point against {}. Nearby points can represent different records.",
+            axis.unwrap_or("its position")
+        ),
+        ChartKind::Dots => "Compare the positions of the dots on the same scale.".into(),
+        ChartKind::Bars => {
+            "Compare bar lengths against the same scale. Select a bar to inspect its evidence."
+                .into()
+        }
+        _ => "Use the table to check individual values.".into(),
+    }
+}
+
+pub(super) fn opening(finding: &Finding, lens: Lens, kit: &Kit) -> El {
+    let lens = finding.lens.unwrap_or(lens);
+    let mut body = rune::col()
+        .key("analysis-brief-opening")
+        .min_w(0.0)
+        .w_full()
+        .gap(5.0)
+        .child(quiet(question(lens), kit).wrap())
+        .child(heading(&finding.title, kit).role("heading").wrap_anywhere());
+    let detail = counts::detail(finding, lens);
+    if !detail.trim().is_empty() && detail != finding.title {
+        body = body.child(line(detail, kit).wrap_anywhere());
+    }
+    body
+}
+
+pub(super) fn reading(finding: &Finding, table: bool, kit: &Kit) -> Option<El> {
+    let cue = match (&finding.chart, &finding.data) {
+        (Some(chart), _) if !chart.marks.is_empty() && !table => chart_cue(chart),
+        (Some(chart), _) if !chart.marks.is_empty() => "Select a value to see its supporting evidence.".into(),
+        (_,Some(FindingData::Graph{..})) => "Follow a connection to see what links the two items. A link alone cannot establish identity.".into(),
+        (_,Some(FindingData::Table{columns,..})) => {
+            let first = columns.first()?;
+            format!("Start with {first}. Read across each row to compare the recorded fields.")
+        }
+        _ => return None,
+    };
+    Some(
+        quiet(cue, kit)
+            .key("analysis-brief-reading")
+            .wrap_anywhere(),
+    )
+}
+
+pub(super) fn closing(finding: &Finding, lens: Lens, selected: Option<usize>, kit: &Kit) -> El {
+    let mut body = rune::col()
+        .key("analysis-brief-closing")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0);
+    if let Some((chart, mark)) = finding
+        .chart
+        .as_ref()
+        .and_then(|c| Some((c, c.marks.get(selected?)?)))
+    {
+        body = body.child(
+            line(
+                format!("Selected · {}", visuals::mark_description(mark, chart)),
+                kit,
+            )
+            .wrap_anywhere(),
+        );
+    }
+    let note = match finding.verification {
+        Verification::Estimated => {
+            "This is an estimate. Check the coverage before applying it to other records."
+        }
+        Verification::Inferred => {
+            "This is a possible explanation. Check the source before treating it as established."
+        }
+        Verification::Rejected => "This finding failed verification.",
+        Verification::Unsupported => "The available evidence does not support a conclusion.",
+        _ => match finding.lens.unwrap_or(lens) {
+            Lens::Resolve | Lens::EntityLinkReview => {
+                "Check for conflicting details before treating two records as the same entity."
+            }
+            Lens::ChangeInvestigation | Lens::Pulse => {
+                "A change alone cannot tell us what caused it."
+            }
+            Lens::ModelReadiness | Lens::Oracle => {
+                "Check how evaluation records were separated from training records."
+            }
+            Lens::Ensemble => "Check the size of each group before comparing totals.",
+            _ => "Use the source evidence to check which records support this result.",
+        },
+    };
+    body = body
+        .child(heading("What to check", kit).role("heading"))
+        .child(line(note, kit).wrap());
+    for reason in &finding.limitations {
+        body = body.child(quiet(reason, kit).wrap_anywhere());
+    }
+    if !finding.method.trim().is_empty() {
+        body = body.child(quiet(format!("Method · {}", finding.method), kit).wrap_anywhere());
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reading_cues_follow_the_saved_axis_and_periods() {
+        let mut chart = ChartData::new(ChartKind::Paired, "minutes", vec![]);
+        assert!(chart_cue(&chart).contains("earlier"));
+        chart.comparison_labels = Some(["May".into(), "June".into()]);
+        assert!(chart_cue(&chart).contains("May to June"));
+        chart.kind = ChartKind::Histogram;
+        chart.x_label = Some("Arrival delay".into());
+        assert!(chart_cue(&chart).contains("Arrival delay"));
+        assert!(!chart_cue(&chart).contains("June"));
+    }
+}

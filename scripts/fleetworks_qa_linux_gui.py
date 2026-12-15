@@ -320,6 +320,18 @@ def settled_turn(pages, first, expected_state, *, timing=""):
     return {**final, "terminal_events": len(terminal)}
 
 
+def activate_button(node, key):
+    # A refreshed control can lose its Action interface between lookup and activation.
+    # Retry discovery only before sending the action, never replay a delivered click.
+    try:
+        action = node.queryAction()
+    except NotImplementedError:
+        return None
+    if not action.doAction(0):
+        raise RuntimeError(f"Fleetworks could not activate {key}")
+    return True
+
+
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
     button_roles = (atspi.ROLE_PUSH_BUTTON, atspi.ROLE_TOGGLE_BUTTON)
 
@@ -363,9 +375,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
             node = find(key, label=label, button=True)
             if node is None:
                 return None
-            if not node.queryAction().doAction(0):
-                raise RuntimeError(f"Fleetworks could not activate {key}")
-            return True
+            return activate_button(node, key)
 
         wait_for(activate, app, key, timeout=timeout)
 

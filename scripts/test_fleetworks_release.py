@@ -82,7 +82,7 @@ class ReleasePlanTests(unittest.TestCase):
         self.commit("Preserve a historical workflow correction")
         result = self.plan()
         self.assertEqual(result["impact"], "patch")
-        self.assertTrue(result["version"].startswith("0.2.2+dev.g"))
+        self.assertTrue(result["version"].startswith("0.2.2-dev.3.g"))
         self.assertEqual(result["untyped_commits"], 2)
         self.assertLessEqual(result["untyped_commits"], result["commits"])
         self.assertEqual(self.git("log", "-1", "--format=%s"), "Preserve a historical workflow correction")
@@ -93,7 +93,7 @@ class ReleasePlanTests(unittest.TestCase):
         self.commit("Historical contract replacement\n\nBREAKING CHANGE: Callers must migrate.")
         result = self.plan()
         self.assertEqual(result["impact"], "major")
-        self.assertTrue(result["version"].startswith("2.0.0+dev.g"))
+        self.assertTrue(result["version"].startswith("2.0.0-dev.2.g"))
         self.assertEqual(result["untyped_commits"], 1)
 
     def test_real_mechanical_merge_preserves_pr_title_and_breaking_body(self):
@@ -106,19 +106,19 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(len(self.git("show", "-s", "--format=%P", "HEAD").split()), 2)
         result = self.plan()
         self.assertEqual(result["impact"], "minor")
-        self.assertTrue(result["version"].startswith("0.3.0+dev.g"))
+        self.assertTrue(result["version"].startswith("0.3.0-dev.4.g"))
         self.assertEqual(result["untyped_commits"], 0)
 
-    def test_stable_artifact_version_and_retry_bind_exact_source(self):
+    def test_dev_artifact_version_and_retry_bind_exact_source(self):
         head = self.commit("feat: selected native capability")
         self.commit("fix: selected service correction")
         head = self.head()
         first = self.plan()
         self.assertTrue(first["publish"])
-        self.assertEqual(first["version"], f"0.3.0+dev.g{head}")
-        self.assertEqual(first["image_tag"], f"stable-dev-0.3.0-g{head}")
-        self.assertEqual(first["channel"], "stable")
-        self.assertFalse(first["prerelease"])
+        self.assertEqual(first["version"], f"0.3.0-dev.3.g{head}")
+        self.assertEqual(first["image_tag"], first["version"])
+        self.assertEqual(first["channel"], "dev")
+        self.assertTrue(first["prerelease"])
         self.assertTrue(first["native"] and first["backend"])
         self.assertFalse(first["web"])
         self.assertEqual(first["commits"], 2)
@@ -137,14 +137,34 @@ class ReleasePlanTests(unittest.TestCase):
         self.git("checkout", "--quiet", "-b", "main")
         self.commit("chore: promote reviewed dev work")
         main_plan = self.plan(branch="main", base=published)
-        self.assertTrue(main_plan["version"].startswith("0.3.0+main.g"))
+        self.assertEqual(main_plan["version"], "0.3.0")
+        self.assertEqual(main_plan["tag"], "v0.3.0")
+        self.assertFalse(main_plan["prerelease"])
         self.assertEqual(main_plan["impact"], "none")
         self.assertEqual(main_plan["commits"], 1)
         self.assertNotEqual(main_plan["tag"], dev["tag"])
         self.publish_tag(main_plan)
         base = self.head()
         self.commit("fix: correct main behavior")
-        self.assertTrue(self.plan(branch="main", base=base)["version"].startswith("0.3.1+main.g"))
+        self.assertEqual(self.plan(branch="main", base=base)["version"], "0.3.1")
+
+    def test_production_maintenance_push_avoids_collision_and_retries_same_tag(self):
+        self.commit("docs: publish updated instructions")
+        plan = self.plan(branch="main")
+        self.assertEqual(plan["tag"], "v0.2.2")
+        self.assertEqual(plan["impact"], "patch")
+        self.publish_tag(plan)
+        retry = self.plan(branch="main")
+        self.assertEqual(retry["tag"], plan["tag"])
+        self.assertEqual(retry["impact"], "reused")
+
+    def test_legacy_dev_artifact_preserves_version_history(self):
+        previous = self.commit("feat: already published")
+        self.git("tag", f"fleetworks-dev-v0.3.0+dev.g{previous}")
+        self.commit("chore: promote reviewed dev release")
+        plan = self.plan(branch="main", base=previous)
+        self.assertEqual(plan["tag"], "v0.3.0")
+        self.assertEqual(plan["release_base"], previous)
 
     def test_explicit_promotion_publishes_synchronized_baseline_once(self):
         self.commit("feat: add a native workflow")
@@ -152,12 +172,12 @@ class ReleasePlanTests(unittest.TestCase):
         self.git("add", "version.txt")
         promotion = self.commit("chore(release): prepare Fleetworks 1.0.0\n\nRelease-As: 1.0.0")
         result = self.plan()
-        self.assertEqual(result["version"], f"1.0.0+dev.g{promotion}")
+        self.assertEqual(result["version"], f"1.0.0-dev.3.g{promotion}")
         self.assertEqual(result["impact"], "explicit")
         self.assertTrue(result["native_linux"])
         self.publish_tag(result)
         fix = self.commit("fix(desktop): keep focus on review")
-        self.assertEqual(self.plan(base=promotion)["version"], f"1.0.1+dev.g{fix}")
+        self.assertEqual(self.plan(base=promotion)["version"], f"1.0.1-dev.4.g{fix}")
 
     def test_native_only_promotion_keeps_unsent_runtime_changes_pending(self):
         backend = self.root / "services/api-host/src/main.rs"
@@ -170,7 +190,7 @@ class ReleasePlanTests(unittest.TestCase):
         promotion = self.commit("chore(release): prepare the native release\n\n"
                                 "Release-As: 1.0.0\nRelease-Components: native")
         result = self.plan()
-        self.assertEqual(result["version"], f"1.0.0+dev.g{promotion}")
+        self.assertEqual(result["version"], f"1.0.0-dev.3.g{promotion}")
         self.assertTrue(result["publish"] and result["native_linux"])
         self.assertFalse(result["backend"] or result["web"] or result["bert"])
         self.assertEqual(result["image_targets"], [])
@@ -199,7 +219,7 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertTrue(nightly["prerelease"])
         self.publish_tag(nightly)
         stable = self.plan()
-        self.assertTrue(stable["version"].startswith("0.3.0+dev.g"))
+        self.assertTrue(stable["version"].startswith("0.3.0-dev.2.g"))
         self.assertEqual(stable["impact"], "minor")
         self.publish_tag(stable)
         before = self.head()
@@ -214,16 +234,21 @@ class ReleasePlanTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertFalse(self.plan(event=event)["publish"])
         self.assertFalse(self.plan(branch="feat/example")["publish"])
-        self.assertFalse(self.plan(scope=self.scope(scopes=[], images=[]))["publish"])
+        for branch in ("dev", "nightly", "main"):
+            result = self.plan(branch=branch, scope=self.scope(scopes=[], images=[]))
+            self.assertTrue(result["publish"] and result["native"] and result["native_linux"])
+            self.assertEqual(result["tag"], "v" + result["version"])
+            self.assertEqual(result["scope"]["scopes"], ["desktop"])
         # A server check caused by web/API dependencies is not a Docker release.
         server = self.plan(scope=self.scope(scopes=["server"], images=[]))
-        self.assertFalse(server["publish"])
+        self.assertTrue(server["publish"] and server["native"])
+        self.assertFalse(server["backend"])
         web = self.plan(scope=self.scope(scopes=["web", "images"], images=["web"]))
         self.assertTrue(web["publish"] and web["web"])
-        self.assertFalse(web["backend"] or web["native"] or web["bert"])
+        self.assertFalse(web["backend"] or web["bert"])
         bert = self.plan(scope=self.scope(scopes=["bert"], images=[]))
         self.assertTrue(bert["publish"] and bert["bert"])
-        self.assertFalse(bert["backend"] or bert["native"] or bert["web"])
+        self.assertFalse(bert["backend"] or bert["web"])
 
     def test_intel_web_dispatch_preserves_only_the_web_image_without_publication(self):
         event = "workflow_dispatch"
@@ -244,7 +269,7 @@ class ReleasePlanTests(unittest.TestCase):
         self.git("checkout", "--quiet", "dev")
         self.commit("fix: local correction")
         result = self.plan()
-        self.assertTrue(result["version"].startswith("0.2.2+dev.g"))
+        self.assertTrue(result["version"].startswith("0.2.2-dev.2.g"))
 
     def test_initial_untagged_release_uses_bootstrap_without_replaying_history(self):
         self.git("tag", "--delete", "v0.2.1")
@@ -252,7 +277,7 @@ class ReleasePlanTests(unittest.TestCase):
         (self.root / "release-please-config.json").write_text(json.dumps({"bootstrap-sha": self.baseline}))
         self.commit("fix: first tracked change")
         result = self.plan()
-        self.assertTrue(result["version"].startswith("0.2.2+dev.g"))
+        self.assertTrue(result["version"].startswith("0.2.2-dev.2.g"))
         self.assertEqual(result["commits"], 1)
 
     def test_pending_replaced_push_is_included_in_authoritative_release_scope(self):
@@ -295,7 +320,7 @@ class ReleasePlanTests(unittest.TestCase):
         scope = self.scope(base=initial["head"], scopes=["images", "server"], images=["runtime"])
         backend = self.plan(branch="nightly", base=initial["head"], scope=scope)
         self.assertTrue(backend["publish"])
-        self.assertNotIn("inbox_qa", backend)
+        self.assertTrue(backend["inbox_qa"])
 
     def test_first_artifact_covers_production_targets_and_test_only_web_stays_checked(self):
         self.git("tag", "--delete", self.initial_artifact)
@@ -309,7 +334,7 @@ class ReleasePlanTests(unittest.TestCase):
         scope = self.scope(base=before, scopes=["web"], images=[])
         result = self.plan(base=before, scope=scope)
         self.assertFalse(result["web"], "Web verification alone does not publish an image")
-        self.assertFalse(result["publish"])
+        self.assertTrue(result["publish"] and result["native"])
         output = self.root / "check-outputs"
         from fleetworks_release import write_outputs
         write_outputs(result, output)
@@ -344,7 +369,7 @@ class ReleasePlanTests(unittest.TestCase):
             self.plan(base=unrelated)
         (self.root / "version.txt").write_text("1.0.0\n")
         self.commit("fix!: explicit v1 break\n\nBREAKING CHANGE: Migrate the caller.")
-        self.assertTrue(self.plan()["version"].startswith("2.0.0+dev.g"))
+        self.assertTrue(self.plan()["version"].startswith("2.0.0-dev.3.g"))
 
     def test_cli_outputs_are_machine_readable_and_no_source_refs_are_changed(self):
         self.commit("fix: publishable change")

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 
@@ -34,12 +33,6 @@ ARCHITECTURES = {
     "amd64": ("ubuntu-24.04", "x86_64", "ELF 64-bit.*x86-64"),
     "arm64": ("ubuntu-24.04-arm", "aarch64", "ELF 64-bit.*(aarch64|ARM aarch64)"),
 }
-MACOS_RUNNERS = {
-    "x86_64-apple-darwin": "macos-15-intel",
-    "aarch64-apple-darwin": "macos-15",
-}
-MACOS_REUSE_SECONDS = 225 * 60
-MACOS_POLL_SECONDS = 30
 SCOPES = {
     "bert", "compose", "desktop", "images", "local_backend",
     "queue", "server", "storage", "web", "web_dev",
@@ -221,7 +214,7 @@ def review_image_matrix(stage, images, scopes, *, publish, full):
     return entries
 
 
-def verification(stage, plan, *, inbox_qa=False, early_macos=False):
+def verification(stage, plan, *, inbox_qa=False):
     """Apply the pass to checks while leaving release publication inputs intact."""
     scope = plan["scope"]
     scopes = set(scope["scopes"])
@@ -246,8 +239,10 @@ def verification(stage, plan, *, inbox_qa=False, early_macos=False):
     inbox_qa_smoke = inbox_qa or inbox_qa_release
     desktop = "desktop" in scopes or inbox_qa_smoke
     companion = "local_backend" in scopes or inbox_qa_smoke
-    desktop_linux = (desktop or companion) and stage != "second"
-    desktop_macos = desktop and (stage != "first" or early_macos)
+    # Both review passes retain their backend, image and Web selections.
+    # Only branch builds and explicit standard previews package native apps.
+    desktop_linux = stage == "standard" and (desktop or companion)
+    desktop_macos = stage == "standard" and desktop
     return {
         **{name: name in scopes for name in sorted(SCOPES)},
         "desktop_linux": desktop_linux,
@@ -401,96 +396,6 @@ def promote(repository, branch, number, head, revision, standard_base, component
     return base, base_ref, latest["id"]
 
 
-def macos_verified(jobs, run_id, qa_required):
-    """Return whether the successful first pass produced all required Mac evidence."""
-    required = {}
-    early_prefixes = []
-    for target in MACOS_RUNNERS:
-        package = f"GSD Nightly: UI / Mac app / {target} / "
-        qa = f"Inbox QA Embedded / {target} / "
-        early_prefixes.extend((package, qa))
-        required[f"{package}Native app and real-view fixtures"] = True
-        if qa_required:
-            required[f"{qa}Packaged Embedded inference offline"] = False
-
-    evidence = {}
-    early_prefixes = tuple(early_prefixes)
-    for job in jobs:
-        name = job["name"]
-        if name.startswith(early_prefixes) and job["conclusion"] in {
-            "failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale",
-        }:
-            raise ValueError(f"Early Mac verification failed or was cancelled in first-pass run {run_id}")
-        if name in required:
-            if name in evidence:
-                raise ValueError(f"First-pass run {run_id} has ambiguous Mac verification evidence")
-            evidence[name] = job
-    for name, needs_archive in required.items():
-        job = evidence.get(name)
-        if job is None or not completed_success(job):
-            return False
-        if needs_archive:
-            uploads = [
-                step for step in job.get("steps", ())
-                if step["name"] == "Retain the verified debug app for pull-request review"
-            ]
-            if len(uploads) != 1 or not completed_success(uploads[0]):
-                return False
-    return True
-
-
-def bound_first_run(repository, branch, number, head, base, run_id):
-    if review_base(repository, branch, number, head)[0] != base:
-        raise ValueError("The current PR base differs from the promoted base")
-    latest = latest_first_run(repository, number, head, base)
-    if latest["id"] != run_id:
-        raise ValueError("The promoted first pass is no longer the latest run for this PR, head, and base")
-    return latest
-
-
-def reuse_macos(repository, branch, number, head, base, first_run_id, qa_required):
-    """Wait for the bound first pass, then verify its Mac results for this revision."""
-    if (
-        not re.fullmatch(r"[1-9][0-9]{0,8}", number)
-        or not exact_revision(head)
-        or not exact_revision(base)
-        or not re.fullmatch(r"[1-9][0-9]{0,19}", first_run_id)
-    ):
-        raise ValueError("Mac reuse requires the exact PR, head, base, and first-pass run ID")
-    run_id = int(first_run_id)
-    run = bound_first_run(repository, branch, number, head, base, run_id)
-    deadline = time.monotonic() + MACOS_REUSE_SECONDS
-    failed_reads = 0
-    while run["status"] != "completed":
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError(f"Timed out waiting for first-pass run {run_id} to finish")
-        time.sleep(min(MACOS_POLL_SECONDS, remaining))
-        try:
-            run = github_json(f"repos/{repository}/actions/runs/{run_id}", timeout=60)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            failed_reads += 1
-            if failed_reads >= 3:
-                raise
-            continue
-        failed_reads = 0
-        if run["id"] != run_id or not applicable_first_run(run, number, head, base):
-            raise ValueError(f"First-pass run {run_id} no longer matches the PR, head, and base")
-
-    jobs = first_run_jobs(repository, run_id)
-    current = bound_first_run(repository, branch, number, head, base, run_id)
-    if (
-        current["run_attempt"] != run["run_attempt"]
-        or current["status"] != "completed"
-        or current["conclusion"] != run["conclusion"]
-    ):
-        raise ValueError(f"First-pass run {run_id} changed while its Mac results were being verified")
-    if run["conclusion"] != "success":
-        raise ValueError(f"First-pass run {run_id} did not succeed; resolve its failed or cancelled checks")
-    require_first_gate(jobs, base)
-    return macos_verified(jobs, run_id, qa_required)
-
-
 def macos_preview(repository, branch, number, head, revision):
     """Pin a branch or an open same-repository nightly PR without reading CI status."""
     if not branch.startswith("refs/heads/") or not exact_revision(head):
@@ -521,8 +426,6 @@ def main():
     compare_parser.add_argument("--output", required=True, type=Path)
     promote_parser = commands.add_parser("promote")
     promote_parser.add_argument("--output", required=True, type=Path)
-    reuse_parser = commands.add_parser("reuse-macos")
-    reuse_parser.add_argument("--output", required=True, type=Path)
     providers_parser = commands.add_parser("providers")
     providers_parser.add_argument("--output", required=True, type=Path)
     preview_parser = commands.add_parser("macos-preview")
@@ -555,25 +458,6 @@ def main():
             print(f"first_run_id={first_run}", file=output)
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
             print(f"The required gate passed in first-pass run {first_run}.", file=summary)
-    elif args.command == "reuse-macos":
-        first_run = os.environ["FIRST_RUN_ID"]
-        try:
-            qa_required = os.environ.get("MACOS_QA_REQUIRED")
-            if qa_required not in {"true", "false"}:
-                raise ValueError("MACOS_QA_REQUIRED must be true or false")
-            reused = reuse_macos(
-                os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["PR_NUMBER"],
-                os.environ["EXPECTED_HEAD"], os.environ["EXPECTED_BASE"], first_run, qa_required == "true",
-            )
-        except (ValueError, subprocess.SubprocessError) as error:
-            raise SystemExit(str(error)) from error
-        with args.output.open("a", encoding="utf-8") as output:
-            print(f"reused={json.dumps(reused)}", file=output)
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-            if reused:
-                print(f"Using the verified Intel and Apple Silicon checks from first-pass run {first_run}.", file=summary)
-            else:
-                print(f"First-pass run {first_run} lacks early Mac evidence. This pass will build the selected packages.", file=summary)
     elif args.command == "macos-preview":
         try:
             head = macos_preview(
@@ -602,10 +486,7 @@ def main():
     else:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         inbox_qa = os.environ.get("INBOX_QA_ELIGIBLE") == "true" and inbox_qa_affected(plan["scope"])
-        selected = verification(
-            args.stage, plan, inbox_qa=inbox_qa,
-            early_macos=os.environ.get("EARLY_MACOS") == "true",
-        )
+        selected = verification(args.stage, plan, inbox_qa=inbox_qa)
         with args.output.open("a", encoding="utf-8") as output:
             for key, value in selected.items():
                 encoded = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))

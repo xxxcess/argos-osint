@@ -6,9 +6,8 @@ run-name: >-
     format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
     github.event.head_commit.message || 'Fleetworks' }}
 
-# Same-repository PRs start selected Mac packages alongside the Linux first pass.
-# Linux gates the first pass. The second pass verifies or reuses the Mac packages.
-# Branch publication keeps the complete release gates.
+# Review passes run non-native checks. Branch pushes package both native
+# platforms at the merged revision. Explicit standard previews never publish.
 on:
   push:
     branches: [dev, nightly, main]
@@ -68,7 +67,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
+  group: fleetworks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -559,9 +558,6 @@ jobs:
       - name: Select jobs for the current pass
         id: verification
         env:
-          EARLY_MACOS: >-
-            ${{ github.event_name == 'pull_request' &&
-                github.event.pull_request.head.repo.full_name == github.repository }}
           INBOX_QA_ELIGIBLE: >-
             ${{ (github.event_name == 'pull_request' &&
                  (github.event.pull_request.base.ref == 'nightly' ||
@@ -620,39 +616,6 @@ jobs:
         shell: bash
         run: |
           rm -rf "$RUNNER_TEMP/trusted-planner" "$RUNNER_TEMP/trusted-planner-ready"
-
-  reuse_macos:
-    name: Verify first-pass Mac packages
-    needs: scope
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
-      needs.scope.outputs.desktop_macos == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 230
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
-    outputs:
-      reused: ${{ steps.reuse.outputs.reused }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.scope.outputs.head }}
-          persist-credentials: false
-          lfs: false
-          sparse-checkout: .github/scripts/fleetworks_ci.py
-          sparse-checkout-cone-mode: false
-      - name: ${{ format('Await first-pass run {0} at {1}', needs.scope.outputs.first_run_id, needs.scope.outputs.promotion_base) }}
-        id: reuse
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr }}
-          EXPECTED_HEAD: ${{ needs.scope.outputs.head }}
-          EXPECTED_BASE: ${{ needs.scope.outputs.promotion_base }}
-          FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}
-          MACOS_QA_REQUIRED: ${{ needs.scope.outputs.inbox_qa }}
-        run: python3 .github/scripts/fleetworks_ci.py reuse-macos --output "$GITHUB_OUTPUT"
 
   gsd_core:
     name: "GSD Nightly: Core"
@@ -714,12 +677,10 @@ jobs:
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
-    needs: [scope, reuse_macos]
+    needs: scope
     if: >-
-      ${{ !cancelled() && needs.scope.result == 'success' &&
-        needs.scope.outputs.desktop_macos == 'true' &&
-        ((needs.reuse_macos.result == 'success' && needs.reuse_macos.outputs.reused == 'false') ||
-         (needs.reuse_macos.result == 'skipped' && inputs.stage != 'second')) }}
+      github.event_name != 'pull_request' && inputs.stage != 'second' &&
+      needs.scope.outputs.desktop_macos == 'true'
     strategy:
       fail-fast: false
       matrix: *macos_matrix
@@ -1093,7 +1054,7 @@ jobs:
 
   macos_checks:
     name: Fleetworks Mac checks
-    needs: [scope, reuse_macos, gsd_ui_macos, inbox_qa_embedded_macos]
+    needs: [scope, gsd_ui_macos, inbox_qa_embedded_macos]
     if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1107,10 +1068,6 @@ jobs:
           MAC_RESULT: ${{ needs.gsd_ui_macos.result }}
           QA_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_macos == 'true' }}
           QA_RESULT: ${{ needs.inbox_qa_embedded_macos.result }}
-          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.desktop_macos == 'true' }}
-          REUSE_RESULT: ${{ needs.reuse_macos.result }}
-          REUSED: ${{ needs.reuse_macos.outputs.reused }}
-          FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1122,17 +1079,6 @@ jobs:
               *) echo "::error::$1 selected=${2:-missing} result=${3:-missing}"; return 1 ;;
             esac
           }
-          case "$REUSE_SELECTED:$REUSE_RESULT:$REUSED" in
-            true:success:true)
-              verify "Mac packages in this run" false "$MAC_RESULT"
-              verify "Mac offline inference in this run" false "$QA_RESULT"
-              printf 'Verified Mac packages from first-pass run %s. Offline inference selected=%s.\n' \
-                "$FIRST_RUN_ID" "$QA_SELECTED" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-              ;;
-            true:success:false|false:skipped:) ;;
-            *) echo "::error::Mac reuse selected=$REUSE_SELECTED result=$REUSE_RESULT reused=${REUSED:-missing}"; exit 1 ;;
-          esac
           if [[ "$MAC_SELECTED:$FLEETWORKS_STAGE:$PUBLISH_SELECTED:$QA_SELECTED" == true:standard:false:false ]]; then
             printf 'Mac package result for this standard run: %s\n' "${MAC_RESULT:-missing}" >> "$GITHUB_STEP_SUMMARY"
             if [[ "$MAC_RESULT" != success ]]; then

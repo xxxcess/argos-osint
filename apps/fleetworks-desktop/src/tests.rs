@@ -26,13 +26,13 @@ fn compact_logo_opens_areas_and_preserves_the_today_destination() {
     wide.frame(0.0);
     wide.frame(0.02);
     assert!(wide.find("brand-mark").is_some());
-    assert_eq!(
-        status_check_element(&wide, "nav-workstation")
-            .label
-            .as_deref(),
-        Some("Return to Today")
-    );
-    assert!(wide.find("workspace-areas").is_none());
+    let mut frame = 2;
+    for open in [false, true] {
+        focus_status_check(&mut wide, "workspace-areas", &mut frame);
+        press_status_check(&mut wide, &mut frame);
+        assert_eq!(wide.state.sidebar.is_open(), open);
+        assert!(wide.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
+    }
 
     let mut narrow = Runtime::new(State::fixture(), app::view, (640.0, 480.0), env);
     narrow.frame(0.0);
@@ -50,12 +50,7 @@ fn compact_logo_opens_areas_and_preserves_the_today_destination() {
     press_status_check(&mut narrow, &mut frame);
     assert!(narrow.find("workspace-areas-menu").is_some());
     assert!(narrow.find("brand-mark").is_some());
-    assert_eq!(
-        status_check_element(&narrow, "nav-workstation")
-            .label
-            .as_deref(),
-        Some("Return to Today")
-    );
+    assert!(narrow.find("nav-today").is_some());
 }
 
 #[test]
@@ -176,7 +171,7 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
         assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Jobs);
         assert!(runtime.find("jobs-list-view").is_some());
 
-        focus_status_check(&mut runtime, "nav-workstation", &mut frame);
+        focus_status_check(&mut runtime, "nav-today", &mut frame);
         press_status_check(&mut runtime, &mut frame);
         assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Today);
     }
@@ -356,8 +351,6 @@ fn compact_workstation_menu_restores_keyboard_focus_after_folder_setup() {
     runtime.frame(0.1);
     let mut frame = 6;
 
-    focus_status_check(&mut runtime, "workspace-areas", &mut frame);
-    press_status_check(&mut runtime, &mut frame);
     focus_status_check(&mut runtime, WORKSTATION, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     let actions = assert_status_check_fully_visible(&runtime, ACTIONS);
@@ -389,11 +382,7 @@ fn compact_workstation_menu_restores_keyboard_focus_after_folder_setup() {
     runtime.key(escape());
     tick_status_checks(&mut runtime, &mut frame);
     assert!(!runtime.state.startup.active());
-    let focus = if runtime.state.workspace_areas_open {
-        WORKSTATION
-    } else {
-        "workspace-areas"
-    };
+    let focus = WORKSTATION;
     assert!(status_check_element(&runtime, focus).focused);
 }
 
@@ -600,7 +589,7 @@ fn offline_shell_keeps_destinations_discoverable_without_boundary_effects() {
         assert!(runtime.find("fixture-marker").is_some());
     }
 
-    focus_status_check(&mut runtime, "nav-workstation", &mut frame);
+    focus_status_check(&mut runtime, "nav-today", &mut frame);
     press_status_check(&mut runtime, &mut frame);
     assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Today);
     for key in [

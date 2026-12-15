@@ -6751,7 +6751,7 @@ mod tests {
         runtime.frame(0.6);
         assert!(!runtime.state.startup.active());
         assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some("workspace-areas")
+            element.key.as_deref() == Some(crate::views::WORKSTATION_FOLDER_TOGGLE)
                 && element.focused
                 && element.rect == element.visible
         }));
@@ -6993,7 +6993,6 @@ mod tests {
         assert!(runtime.find(SHORTCUT).is_some());
         assert!(runtime.find("workstation-health").is_none());
         assert!(runtime.find("status-checks-toggle/trigger").is_some());
-        press_disclosure(&mut runtime, "workspace-areas", 2.625);
         assert!(runtime
             .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
             .is_some());
@@ -8200,7 +8199,6 @@ mod tests {
         receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(missing_pack)));
         runtime.frame(2.125);
         assert_label(&runtime, STATUS, "Assistant: Files missing");
-        press_disclosure(&mut runtime, "workspace-areas", 2.25);
         assert_label(
             &runtime,
             crate::views::WORKSTATION_FOLDER_TOGGLE,

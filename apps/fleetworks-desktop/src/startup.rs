@@ -1055,11 +1055,7 @@ impl State {
             key,
             views::WORKSTATION_CONNECTION_TOGGLE | views::WORKSTATION_FOLDER_TOGGLE
         ) {
-            if self.workspace_uses_areas && !self.workspace_areas_open {
-                "workspace-areas"
-            } else {
-                views::WORKSTATION_FOLDER_TOGGLE
-            }
+            views::WORKSTATION_FOLDER_TOGGLE
         } else {
             key
         };
@@ -1600,7 +1596,7 @@ impl State {
                 })
                 .unwrap_or(views::WORKSTATION_FOLDER_TOGGLE)
         } else {
-            "nav-workstation"
+            "nav-today"
         };
         if self.is_local_backend() {
             self.remember_embedded_folder();
@@ -1770,7 +1766,7 @@ mod tests {
             runtime.frame(0.90);
             assert!(runtime.find("startup-folder-browse").is_some());
             assert!(runtime.find("startup-folder-path/value/input").is_some());
-            assert!(runtime.find("nav-workstation").is_none());
+            assert!(runtime.find("nav-today").is_none());
             assert!(!runtime.state.connected());
             assert!(runtime.state.client.is_none());
             assert_eq!(
@@ -2085,8 +2081,7 @@ mod tests {
             runtime.set_system_reduced_motion(true);
             runtime.frame(0.0);
             runtime.frame(0.02);
-            click(&mut runtime, "workspace-areas");
-            runtime.frame(0.04);
+
             click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
             runtime.frame(0.06);
             click(&mut runtime, views::CONNECT_DISTRIBUTED);

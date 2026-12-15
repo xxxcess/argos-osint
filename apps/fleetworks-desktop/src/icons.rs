@@ -72,11 +72,11 @@ pub static JOBS: Icon = Icon {
     body: r#"<path d="M10.5 3.3h1c.9 0 1.5.7 1.5 1.5v7.4c0 .9-.6 1.5-1.5 1.5h-7c-.8 0-1.5-.6-1.5-1.5V4.8c0-.8.7-1.5 1.5-1.5h1m.2 4.6h4.6m-4.6 2.7h3.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><rect x="5.5" y="2" width="5" height="2.6" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.35"/>"#,
 };
 
-/// Workstation settings sliders.
+/// Eight-tooth settings cog.
 pub static SETTINGS: Icon = Icon {
     name: "fw-settings",
     view: 16.0,
-    body: r#"<path d="M2.5 4h3m3.1 0h4.9m-11 4h6.8m3.1 0h1.1m-11 4h1.2m3.1 0h6.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="7" cy="4" r="1.45" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="10.9" cy="8" r="1.45" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="5.2" cy="12" r="1.45" fill="none" stroke="currentColor" stroke-width="1.25"/>"#,
+    body: r#"<path d="M13.05 6.74L14.91 6.90L14.91 9.10L13.05 9.26L12.46 10.68L13.66 12.11L12.11 13.66L10.68 12.46L9.26 13.05L9.10 14.91L6.90 14.91L6.74 13.05L5.32 12.46L3.89 13.66L2.34 12.11L3.54 10.68L2.95 9.26L1.09 9.10L1.09 6.90L2.95 6.74L3.54 5.32L2.34 3.89L3.89 2.34L5.32 3.54L6.74 2.95L6.90 1.09L9.10 1.09L9.26 2.95L10.68 3.54L12.11 2.34L13.66 3.89L12.46 5.32Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><circle cx="8" cy="8" r="2.25" fill="none" stroke="currentColor" stroke-width="1.35"/>"#,
 };
 
 /// Processor / CPU core.

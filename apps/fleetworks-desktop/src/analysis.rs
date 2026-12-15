@@ -527,7 +527,7 @@ impl State {
                     tx.scroll_into_view(opener.clone());
                     tx.focus(opener, tx.by_keys() || tx.focus_visible());
                 } else {
-                    tx.focus("nav-workstation", tx.by_keys() || tx.focus_visible());
+                    tx.focus("nav-today", tx.by_keys() || tx.focus_visible());
                 }
             }
             Some(ImportReturn::Studio) => {

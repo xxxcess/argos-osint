@@ -1202,7 +1202,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .finish(MetalFinish::ObsidianPill)
                 .on_press_tx(|state: &mut State, tx| {
                     state.navigate_destination(Page::Workstation, tx);
-                    tx.focus("nav-workstation", tx.focus_visible());
+                    tx.focus("nav-today", tx.focus_visible());
                 })
                 .build(kit, preferences, pointer_ref),
         );

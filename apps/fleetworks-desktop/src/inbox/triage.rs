@@ -488,6 +488,7 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
             activate: Some(|state, tx| state.set_triage_source(Some(Source::Notice), tx)),
         },
     ];
+    let compare_sources = segments.iter().filter(|part| part.count > 0).count() > 1;
     let rows: Vec<_> = rows
         .into_iter()
         .filter(|row| queue.source.is_none_or(|source| source == row.source))
@@ -533,7 +534,7 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 }),
             ),
         )
-        .children(segments.iter().any(|segment| segment.count > 0).then(|| {
+        .children(compare_sources.then(|| {
             visual_primitives::proportional_bar(
                 "inbox-source-split",
                 "Sources on this loaded page",
@@ -553,28 +554,33 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                     ),
                     kit,
                 ))
-                .children(segments.iter().filter(|part| part.count > 0).map(|part| {
-                    let color = part.color;
-                    let label = format!("{} {}", part.count, part.label);
-                    let activate = part.activate.expect("triage sources are selectable");
-                    Button::new(label.clone())
-                        .variant(ButtonVariant::Ghost)
-                        .label_with(move |font, ink| {
-                            rune::row()
-                                .gap(5.0)
-                                .center_y()
-                                .child(rune::el().size(8.0, 8.0).radius(4.0).fill(color))
-                                .child(rune::text(label).font(font).color(ink))
-                        })
-                        .on_press_tx(activate)
-                        .build(kit)
-                        .key(format!("inbox-source-label-{}", part.key))
-                        .focus_selected(
-                            queue
-                                .source
-                                .is_some_and(|source| source.label() == part.label),
-                        )
-                }))
+                .children(
+                    segments
+                        .iter()
+                        .filter(|part| compare_sources && part.count > 0)
+                        .map(|part| {
+                            let color = part.color;
+                            let label = format!("{} {}", part.count, part.label);
+                            let activate = part.activate.expect("triage sources are selectable");
+                            Button::new(label.clone())
+                                .variant(ButtonVariant::Ghost)
+                                .label_with(move |font, ink| {
+                                    rune::row()
+                                        .gap(5.0)
+                                        .center_y()
+                                        .child(rune::el().size(8.0, 8.0).radius(4.0).fill(color))
+                                        .child(rune::text(label).font(font).color(ink))
+                                })
+                                .on_press_tx(activate)
+                                .build(kit)
+                                .key(format!("inbox-source-label-{}", part.key))
+                                .focus_selected(
+                                    queue
+                                        .source
+                                        .is_some_and(|source| source.label() == part.label),
+                                )
+                        }),
+                )
                 .children(queue.source.map(|_| {
                     Button::new("Clear filter")
                         .variant(ButtonVariant::Ghost)
@@ -822,6 +828,8 @@ mod tests {
     fn selecting_a_source_label_filters_loaded_inbox_rows() {
         let mut state = crate::tests::registered_fixture();
         state.seed_watch_fixture("app");
+        crate::inbox::seed_drawer(&mut state.inbox, state.clock);
+        state.inbox.open = false;
         state.open_workspace_route(WorkspaceRoute::Inbox, &mut Tx::default());
         let mut runtime = rune::Runtime::new(
             state,
@@ -840,6 +848,9 @@ mod tests {
         runtime.frame(0.2);
         assert!(runtime.state.inbox.triage.source == Some(Source::Vigil));
         assert!(runtime.find("inbox-source-split").is_some());
+        runtime.update(|state, _| state.inbox.items.clear());
+        runtime.frame(0.3);
+        assert!(runtime.find("inbox-source-split").is_none());
     }
 
     #[test]

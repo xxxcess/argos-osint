@@ -66,7 +66,7 @@ fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access()
                 runtime.frame(0.1);
             }
             assert!(runtime.find("open-workstation-settings").is_some());
-            assert!(runtime.find("nav-workstation").is_some());
+            assert!(runtime.find("nav-today").is_some());
         }
     }
 }
@@ -84,7 +84,7 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
     );
     for mut rt in [disconnected_satin, disconnected_matte] {
         rt.frame(0.0);
-        assert!(rt.find("nav-workstation").is_some());
+        assert!(rt.find("nav-today").is_some());
         assert!(rt.find("nav-datasets").is_some());
         assert!(rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
         assert!(rt
@@ -121,7 +121,7 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         assert!(satin.find("nav-seed").is_none());
         assert!(matte.find("nav-seed").is_none());
         let page_tab = format!("nav-{}", WorkspaceRoute::from_page(page).key());
-        for key in ["inbox-toggle".to_owned(), "nav-workstation".to_owned()]
+        for key in ["inbox-toggle".to_owned(), "nav-today".to_owned()]
             .into_iter()
             .chain([page_tab])
         {
@@ -431,7 +431,7 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
         (
             Page::Workstation,
             vec![
-                "nav-workstation",
+                "nav-today",
                 "status-checks-toggle/trigger",
                 "workstation-folder-toggle",
                 "workstation-folder-choose",

@@ -1308,6 +1308,8 @@ impl State {
         } else {
             WORKSTATION_FOLDER_TOGGLE
         };
+        self.workspace_areas_open = false;
+        self.host_pulse_open = false;
         self.workstation_menu = opening.then_some(menu);
         tx.focus(focus, tx.by_keys() || tx.focus_visible());
     }
@@ -1417,7 +1419,12 @@ fn workstation_button(
         })
 }
 
-pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(crate) fn workstation_switcher(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    compact: bool,
+) -> El {
     let backend = if state.is_local_backend() {
         "Embedded"
     } else {
@@ -1443,7 +1450,8 @@ pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, 
         .expanded(expanded)
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .grow(1.0)
+        .w(if compact { 42.0 } else { 136.0 })
+        .help(format!("Workstation · {status}"))
         .min_w(0.0)
         .radius(7.0)
         .padding(4.0)
@@ -1464,19 +1472,21 @@ pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, 
             rune::row()
                 .gap(3.0)
                 .center_y()
-                .child(
+                .child(if compact {
+                    rune::icon(&crate::icons::WORKSTATION, 18.0).color(kit.c.icon_base)
+                } else {
                     rune::text("Workstation")
                         .font(kit.ty.small_medium)
-                        .color(kit.c.text_base),
-                )
+                        .color(kit.c.text_base)
+                })
                 .child(rune::icon(kit.glyph.chevron_down, 10.0).color(kit.c.icon_muted)),
         )
-        .child(
+        .children((!compact).then(|| {
             rune::text(status)
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
-                .truncate(),
-        );
+                .truncate()
+        }));
     material::toolbar_action(switcher, preferences)
 }
 
@@ -1530,7 +1540,7 @@ pub(crate) fn workstation_switcher_options(
                     .build(kit)
                     .key(CONNECT_DISTRIBUTED),
             );
-        material::glass_panel(panel, preferences)
+        material::glass(panel, crate::material::GlassSurface::Overlay, preferences)
     })
 }
 
@@ -2389,11 +2399,6 @@ mod tests {
                 &mut clock,
             );
             assert!(offline.find("workstation-activity").is_some());
-            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
-                click_within(&mut offline, "workspace-areas", size, &mut clock);
-            }
-            assert!(offline.find("nav-workstation").is_some());
-            assert!(offline.find("nav-datasets").is_some());
             click_within(
                 &mut offline,
                 super::WORKSTATION_FOLDER_TOGGLE,
@@ -2439,15 +2444,8 @@ mod tests {
                 click_within(&mut connected, "workspace-areas", size, &mut clock);
             }
             assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
-            let home = connected
-                .elements()
-                .into_iter()
-                .find(|element| element.key.as_deref() == Some("nav-workstation"))
-                .expect("brand Today button");
-            assert_eq!(home.role, "button");
-            assert_eq!(home.label.as_deref(), Some("Return to Today"));
-            assert!(connected.find("brand-mark").is_some());
-            connected.update(|_, tx| tx.focus("nav-workstation", true));
+            assert!(connected.find("nav-today").is_some());
+            connected.update(|_, tx| tx.focus("nav-today", true));
             clock += 1.0 / 60.0;
             connected.frame(clock);
             connected.key(KeyEvent {
@@ -3227,7 +3225,7 @@ mod tests {
                 assert!(rt.find("nav-jobs").is_none());
                 assert!(rt.find("workspace-areas").is_some());
                 click_within(&mut rt, "workspace-areas", size, &mut clock);
-                assert!(rt.find("nav-workstation").is_some());
+                assert!(rt.find("nav-today").is_some());
                 assert!(rt.find("nav-jobs").is_some());
                 rt.key(KeyEvent {
                     key: Key::Escape,
@@ -3237,8 +3235,8 @@ mod tests {
                 rt.frame(clock);
                 assert!(rt.find("workspace-areas-menu").is_none());
             } else {
-                assert!(rt.find("workspace-areas").is_none());
-                assert!(rt.find("nav-workstation").is_some());
+                assert!(rt.find("workspace-areas").is_some());
+                assert!(rt.find("nav-today").is_some());
                 assert!(rt.find("nav-jobs").is_some());
             }
             assert!(rt.find("inbox-toggle").is_some());

@@ -266,7 +266,6 @@ pub struct State {
     pub(crate) workspace_library_open: bool,
     pub(crate) workspace_system_open: bool,
     pub(crate) workspace_areas_open: bool,
-    pub(crate) workspace_uses_areas: bool,
     pub(crate) workspace_shortcuts_open: bool,
     pub(crate) host_pulse_open: bool,
     pub(crate) studio_workspace: crate::studio_workspace::Workspace,
@@ -370,7 +369,6 @@ impl Default for State {
             workspace_library_open: true,
             workspace_system_open: false,
             workspace_areas_open: false,
-            workspace_uses_areas: false,
             workspace_shortcuts_open: false,
             host_pulse_open: false,
             studio_workspace: Default::default(),
@@ -1670,9 +1668,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let workspace_width = cx.layout_size("workspace-shell").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
     let focused_board = state.bbk_canvas_focused();
-    let show_areas = !focused_board && (compact_shell || !state.sidebar.is_open());
-    let sidebar_el =
-        (!compact_shell && !focused_board).then(|| workspace_sidebar(state, preferences, &kit));
+    let docked = !compact_shell && !focused_board && state.sidebar.is_open();
+    let sidebar_el = (!compact_shell && !focused_board).then(|| workspace_sidebar(state, &kit));
     let inbox_dock_width = state.inbox_dock_width().filter(|_| {
         !state.has_active_confirmation()
             && !state.analysis_product_assistant()
@@ -1703,7 +1700,16 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    let toolbar = workstation_toolbar(state, &kit, preferences, show_areas, compact_shell);
+    let controls = header_controls(state, &kit, preferences, compact_shell);
+    let (fixed, inline) = if docked {
+        (
+            Some(controls.absolute(cx.titlebar_inset() + 10.0, 0.0)),
+            None,
+        )
+    } else {
+        (None, Some(controls))
+    };
+    let toolbar = workstation_toolbar(state, &kit, preferences, inline, compact_shell);
     let route = state.workspace_route();
     if state.connected() && !gateway_page {
         let scope = match route {
@@ -1862,6 +1868,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
 
     let mut split = SplitView::new(main)
+        .hide_sidebar_toggle()
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .reduced_motion(cx.is_reduced_motion());
@@ -1890,14 +1897,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let base = split
         .build(&shell_kit)
         .key("app-shell")
-        .child(toolbar_glass);
+        .child(toolbar_glass)
+        .children(fixed);
     let base = mark_fixture(state, &kit, base);
     let shell = rune_kit::root(base, layers).on_layout_tx(|state: &mut State, rect, tx| {
         state.track_inbox_popout_room(rect, tx);
-        let uses_areas = rect[2] < workspace_navigation::COMPACT_WIDTH || !state.sidebar.is_open();
-        if state.workspace_uses_areas != uses_areas {
-            state.workspace_uses_areas = uses_areas;
-        }
     });
     native_canvas(shell, cx, preferences)
 }
@@ -1936,33 +1940,43 @@ fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
         .child(view.grow(1.0).min_h(0.0))
 }
 
-fn workstation_toolbar(
+fn header_controls(
     state: &State,
     kit: &rune_kit::Kit,
     preferences: ViewPreferences,
-    show_areas: bool,
     compact: bool,
-) -> Toolbar {
-    let mut leading = rune::row().gap(6.0).center_y().min_w(0.0);
-    if show_areas {
-        let toggle = |state: &mut State| {
+) -> El {
+    let toggle = move |state: &mut State| {
+        if compact || state.bbk_canvas_focused() {
             state.workspace_areas_open = !state.workspace_areas_open;
-            state.host_pulse_open = false;
-        };
-        leading = leading.child(
+        } else {
+            state.sidebar.toggle();
+            state.workspace_areas_open = false;
+        }
+        state.host_pulse_open = false;
+    };
+    rune::row()
+        .gap(6.0)
+        .center_y()
+        .h(TOOLBAR_HEIGHT)
+        .child(
             rune::row()
                 .key("workspace-areas")
                 .role("button")
                 .label("Workspace areas")
                 .description(state.workspace_route().title())
-                .help("Workspace areas")
+                .help("Toggle sidebar")
                 .focusable(true)
                 .focus_ring(2.0, 2.0, kit.c.border_focus)
                 .size(34.0, 34.0)
                 .center()
                 .radius(17.0)
                 .hover(kit.c.pressed)
-                .expanded(state.workspace_areas_open)
+                .expanded(if compact || state.bbk_canvas_focused() {
+                    state.workspace_areas_open
+                } else {
+                    state.sidebar.is_open()
+                })
                 .child(crate::startup::rail_mark(26.0).a11y_hidden())
                 .on_press(toggle)
                 .on_key(move |state: &mut State, event, tx| {
@@ -1974,8 +1988,27 @@ fn workstation_toolbar(
                     }
                     true
                 }),
-        );
-    }
+        )
+        .child(views::workstation_switcher(
+            state,
+            preferences,
+            kit,
+            compact,
+        ))
+}
+
+fn workstation_toolbar(
+    state: &State,
+    kit: &rune_kit::Kit,
+    preferences: ViewPreferences,
+    controls: Option<El>,
+    compact: bool,
+) -> Toolbar {
+    let mut leading = rune::row()
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .children(controls);
     leading = leading.children(
         state
             .workspace_return
@@ -1984,11 +2017,15 @@ fn workstation_toolbar(
                 point.authority == state.origin_revision() && point.route != state.workspace_route()
             })
             .map(|point| {
-                Button::new(format!("Back to {}", point.route.title()))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press_tx(State::return_to_workspace_route)
-                    .build(kit)
-                    .key("workspace-route-return")
+                Button::new(if compact {
+                    "Back".to_owned()
+                } else {
+                    format!("Back to {}", point.route.title())
+                })
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(State::return_to_workspace_route)
+                .build(kit)
+                .key("workspace-route-return")
             }),
     );
     if state.workspace_route() == WorkspaceRoute::Actors
@@ -2057,10 +2094,13 @@ fn workstation_toolbar(
                 }),
         );
     }
-    Toolbar::new()
-        .leading(leading)
-        .center(material::toolbar_action(search, preferences))
-        .trailing(trailing.key("workstation-status-controls"))
+    let search = material::toolbar_action(search, preferences);
+    let toolbar = if compact {
+        Toolbar::new().leading(leading.child(search))
+    } else {
+        Toolbar::new().leading(leading).center(search)
+    };
+    toolbar.trailing(trailing.key("workstation-status-controls"))
 }
 
 impl State {
@@ -2170,11 +2210,25 @@ fn workspace_overlays(
         return;
     }
     let header = workspace_header_bottom(cx);
+    if let Some(panel) = views::workstation_switcher_options(state, preferences, kit) {
+        let left = cx
+            .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect[0])
+            .unwrap_or(cx.titlebar_inset() + 50.0);
+        layers.push(
+            panel
+                .w(234.0)
+                .absolute(left, header + 4.0)
+                .modal_tx(true, |state: &mut State, tx| {
+                    state.dismiss_workstation_actions(tx);
+                })
+                .modal_click_outside(true),
+        );
+    }
     if state.workspace_areas_open {
         let height = cx
             .layout_size("native-canvas")
             .map_or(480.0, |size| size[1]);
-        let area = workspace_sidebar(state, preferences, kit)
+        let area = workspace_sidebar(state, kit)
             .w(210.0)
             .h((height - header - 12.0).max(0.0));
         layers.push(
@@ -2292,7 +2346,7 @@ fn workspace_overlays(
     }
 }
 
-fn workspace_sidebar(state: &State, preferences: ViewPreferences, kit: &rune_kit::Kit) -> El {
+fn workspace_sidebar(state: &State, kit: &rune_kit::Kit) -> El {
     let route = state.workspace_route();
     let mut selected = kit.clone();
     selected.c.pressed = theme::hex(theme::SELECTION_SURFACE);
@@ -2336,20 +2390,6 @@ fn workspace_sidebar(state: &State, preferences: ViewPreferences, kit: &rune_kit
     let system_open = state.workspace_system_open || WorkspaceRoute::SYSTEM.contains(&route);
     let mut sidebar = Sidebar::new()
         .label("Fleetworks areas")
-        .header_gap(4.0)
-        .header_padding(8.0, 8.0)
-        .header(
-            rune::col()
-                .gap(6.0)
-                .child(
-                    rune::row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(workstation_home(state, 30.0, kit))
-                        .child(views::workstation_switcher(state, preferences, kit)),
-                )
-                .children(views::workstation_switcher_options(state, preferences, kit)),
-        )
         .child(section("Work"));
     for target in WorkspaceRoute::WORK {
         sidebar = sidebar.child(row(target));
@@ -2398,46 +2438,6 @@ fn toggle_library(state: &mut State) {
 
 fn toggle_system(state: &mut State) {
     state.workspace_system_open = !state.workspace_system_open;
-}
-
-fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El {
-    let selected =
-        !state.showing_gateway_setup_page() && state.workspace_route() == WorkspaceRoute::Today;
-    let go_home =
-        |state: &mut State, tx: &mut Tx| state.open_workspace_route(WorkspaceRoute::Today, tx);
-    rune::row()
-        .key("nav-workstation")
-        .role("button")
-        .label("Return to Today")
-        .description(if selected {
-            "Current destination"
-        } else {
-            "Fleetworks Today"
-        })
-        .help("Return to Today")
-        .focusable(true)
-        .focus_selected(selected)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .size(mark_height + 8.0, mark_height + 8.0)
-        .center()
-        .radius(999.0)
-        .fill(if selected {
-            theme::hex(theme::MOLTEN_SELECTION)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover(kit.c.pressed)
-        .child(crate::startup::rail_mark(mark_height).a11y_hidden())
-        .on_press_tx(go_home)
-        .on_key(move |state: &mut State, event, tx| {
-            if event.key != Key::Enter || event.mods != rune::Mods::default() {
-                return false;
-            }
-            if !tx.key_repeat() {
-                go_home(state, tx);
-            }
-            true
-        })
 }
 
 fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {

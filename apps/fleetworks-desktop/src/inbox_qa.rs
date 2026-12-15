@@ -2677,12 +2677,44 @@ impl State {
         }
     }
 
+    // Companions without threads have no General thread to host the starter list.
+    // Keep supported questions available between turns without a free-form editor.
+    fn legacy_questions(&self) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+        let general = !self.guided_inbox()
+            && !self.supports_inbox_threads()
+            && self.inbox_qa.selected_thread().is_none()
+            && self.inbox_qa.source.is_none()
+            && self.permission(Permission::ReadBackend);
+        [
+            (
+                "memory",
+                "Memory usage",
+                "What is the current memory usage?",
+                general,
+            ),
+            (
+                "notifications",
+                "Top notifications",
+                "What are my most important notifications?",
+                general && self.inbox_qa_supports(QA_INBOX_NOTIFICATIONS_FEATURE),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(id, label, prompt, allowed)| allowed.then_some((id, label, prompt)))
+    }
+
     pub(crate) fn activate_starter_question(&mut self, key: &str, _: &str, tx: &mut Tx) {
-        if !self.inbox.open || !self.empty_general_thread() || !self.can_send_inbox_qa() {
+        if !self.inbox.open || !self.can_send_inbox_qa() {
             return;
         }
         let guided = self.guided_inbox();
-        let approved = if guided {
+        let approved = if !self.supports_inbox_threads() {
+            self.legacy_questions()
+                .find(|(candidate, _, _)| *candidate == key)
+                .map(|(id, _, prompt)| (id, prompt))
+        } else if !self.empty_general_thread() {
+            return;
+        } else if guided {
             self.guided_starter_questions()
                 .find(|(candidate, _)| *candidate == key)
         } else {
@@ -4704,6 +4736,22 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         content = content.child(hint("A newer exchange is running.", kit).role("status"));
     }
     if !state.can_type_inbox_question() && qa.displayed_active().is_none() {
+        if ready && state.legacy_questions().next().is_some() {
+            let choices = state.legacy_questions().map(|(id, label, prompt)| {
+                ActionButton::new(label)
+                    .key(format!("inbox-qa-quick-{id}"))
+                    .disabled(!state.can_send_inbox_qa())
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.activate_starter_question(id, prompt, tx)
+                    })
+                    .build(kit, preferences, None)
+                    .description(prompt)
+            });
+            return footer_layer(
+                content.child(rune::row().flex_wrap().gap(6.0).children(choices)),
+                preferences,
+            );
+        }
         let guidance = match qa.selected_thread().and_then(QaThreadScope::source) {
             Some(source) if !state.can_ask_about_inbox_source(source) => {
                 Some("This source is unavailable.")
@@ -5731,6 +5779,33 @@ mod tests {
             );
             assert!(runtime.state.inbox_qa.pending.is_none());
         }
+    }
+
+    #[test]
+    fn unthreaded_inbox_offers_fixed_questions_and_requires_an_attachment_for_typing() {
+        let mut runtime = qa_drawer((1280.0, 800.0), None);
+        runtime.update(|state, _| {
+            state.selected_readiness = Some("gateway".into());
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .push(QA_INBOX_NOTIFICATIONS_FEATURE.into());
+        });
+        runtime.frame(0.75);
+        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime.find("inbox-qa-quick-notifications").is_some());
+        press_disclosure(&mut runtime, "inbox-qa-pin-source", 1.0);
+        assert!(runtime.find(COMPOSER).is_some());
+        assert!(runtime.find("inbox-qa-quick-memory").is_none());
+        press_disclosure(&mut runtime, "inbox-qa-clear-source", 1.25);
+        assert!(runtime.find(COMPOSER).is_none());
+        press_disclosure(&mut runtime, "inbox-qa-quick-memory", 1.5);
+        let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_eq!(request.question, "What is the current memory usage?");
+        assert!(request.source.is_none());
     }
 
     #[test]

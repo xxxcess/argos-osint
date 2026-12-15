@@ -31,7 +31,7 @@ from fleetworks_qa_smoke import (
 MAX_STAGE_DIAGNOSTIC_BYTES = 256 * 1024
 
 GATEWAY_QUESTION = "Is the gateway ready?"
-MEMORY_QUESTION = "What is the current memory usage ?"
+MEMORY_QUESTION = "What is the current memory usage?"
 TRACE_QUESTION = NOTIFICATION_QUESTION
 SOURCES_TOGGLE = "inbox-qa-sources-toggle"
 SOURCES_CONTENT = "inbox-qa-sources"
@@ -535,6 +535,24 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     subprocess.run(["xdotool", "windowfocus", "--sync", windows[0]], check=True, timeout=5)
     wait_for(workstation_status, app, "Today after closing Settings", timeout=8)
 
+    if legacy:
+        # Select the real readiness source. Health cards are paged by available width.
+        button("today-health-details", "Health details", timeout=8)
+
+        def gateway_or_next():
+            gateway = find("readiness-trigger-gateway", button=True)
+            return gateway if gateway is not None else find("workstation-health-next", button=True)
+
+        for _ in range(12):
+            node = wait_for(gateway_or_next, app, "Gateway check or next health page",
+                            timeout=8, retry_stale_node=True)
+            if node.get_accessible_id() == "readiness-trigger-gateway":
+                require(node.queryAction().doAction(0), "Could not select Gateway")
+                break
+            button("workstation-health-next", timeout=4)
+            time.sleep(0.25)
+        wait_for(lambda: find("readiness-details-gateway"), app, "expanded Gateway", timeout=8)
+
     def shown_drawer():
         drawer = find(DRAWER)
         bell = find(INBOX_DISMISS, button=True)
@@ -647,6 +665,12 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         (output / "guided-inbox.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         return
 
+    def attach_gateway():
+        require(shown_composer() is None, "General must not expose a free-form editor")
+        button("inbox-qa-pin-source", timeout=110)
+        wait_for(lambda: find("inbox-qa-attached-source", label="Attached evidence: Readiness: gateway"),
+                 app, "explicit Gateway attachment", timeout=8, retry_stale_node=True)
+
     def focus_composer():
         field = shown_composer()
         if field is None:
@@ -754,6 +778,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
 
     # Gateway readiness binds to one short live observation. The operational
     # freshness window must cover Sources and release, with screenshots after it.
+    attach_gateway()
     wait_for(focus_composer, app, "focused editable QA composer", timeout=110)
     companions = [row["companion_pid"] for row in read_journal(journal) if "companion_pid" in row]
     require(len(companions) == 1, "expected one IPC companion before the first Thinking pass")
@@ -829,7 +854,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "completed-turn.png")], check=True, timeout=5)
 
-    submit(MEMORY_QUESTION)
+    require(shown_composer() is None, "The Gateway attachment was not consumed")
+    button("inbox-qa-quick-memory", "Memory usage", timeout=20)
     # The metric checks use the settled reply. Pre-arm the Writing release
     # before polling the accessibility tree.
     release_gate(companion, worker)
@@ -926,6 +952,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     require(len([row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]) == 2,
             "browsing the transcript submitted another turn")
 
+    attach_gateway()
     cancel_started = submit(GATEWAY_QUESTION)
     _, _, toggle, _ = wait_for(lambda: first_frame(3, cancel_started, expanded=False), app,
                                "a separate Running turn with collapsed Sources", timeout=16, interval=0.03)
@@ -966,8 +993,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         issue_key = "inbox-qa-execution-issue"
         description_key = "inbox-qa-execution-issue-description"
         citation_key = f"chat-citation-{canceled['turn_id']}-0"
-        hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop"}
-        visible = {issue_key, description_key, COMPOSER}
+        hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop", COMPOSER}
+        visible = {issue_key, description_key}
         keys = visible | hidden | {SOURCES_CONTENT, SOURCES_BACK, SOURCES_TOGGLE, citation_key}
         live_drawer = find(DRAWER)
         if live_drawer is None:
@@ -990,7 +1017,12 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     # Stop retires the worker held during Writing. Release the replacement's
     # initial Thinking gate while it is ready, then hold its first notification draft delta.
     trace_admissions = 4
-    trace_started = submit(TRACE_QUESTION, timeout=110, thinking_companion=cancel_companion)
+    wait_for(lambda: find("inbox-qa-quick-notifications", button=True), app,
+             "notification starter after Stop", timeout=110)
+    wait_for(lambda: release_gate(cancel_companion, worker, initial_thinking=initial_thinking),
+             app, "new isolated worker with Thinking released", timeout=110)
+    trace_started = time.monotonic()
+    button("inbox-qa-quick-notifications", "Top notifications", timeout=8)
     wait_for(lambda: held_turn(trace_admissions, trace_started, "notification turn startup"),
              app, "the notification turn to start after Stop", timeout=110)
 
@@ -1027,7 +1059,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         return {"input_tokens": int(used), "window_tokens": int(window)}
 
     def visible_trace(*, running):
-        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", CONTEXT_METER, COMPOSER}
+        require(find(COMPOSER) is None, "General trace exposed an unscoped editor")
+        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", CONTEXT_METER}
         buttons = {TRACE_BACK}
         if running:
             keys.add("inbox-qa-stop")
@@ -1045,7 +1078,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     thinking_label = brain.name
     require(brain.queryAction().doAction(0), "Fleetworks could not open the Thinking trace")
     thinking_usage = wait_for(lambda: visible_trace(running=True), app,
-                              "Thinking meter, Stop and composer on the same frame", timeout=4)
+                              "Thinking meter and Stop with the General editor absent", timeout=4)
     subprocess.run(["scrot", "--overwrite", str(output / "thinking-trace-while-writing.png")],
                    check=True, timeout=5)
     button(TRACE_BACK, "Back to transcript", timeout=4)
@@ -1085,6 +1118,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                    check=True, timeout=5)
 
     unsent = "Keep this draft when reopening the transcript."
+    attach_gateway()
     enter_draft(unsent)
     button(TRANSCRIPT_TOGGLE, "Collapse transcript", timeout=4)
 

@@ -850,16 +850,19 @@ pub(crate) fn relationship_graph(
     graph_with_action(
         nodes,
         edges,
-        finding,
         width,
-        selected,
-        if interactive {
-            MarkAction::Product
-        } else {
-            MarkAction::None
+        Marks {
+            finding,
+            selected,
+            action: if interactive {
+                MarkAction::Product
+            } else {
+                MarkAction::None
+            },
+            chart_count: None,
+            kit,
         },
         None,
-        kit,
     )
 }
 
@@ -889,26 +892,26 @@ pub(crate) fn graph_with_selection(
     graph_with_action(
         nodes,
         edges,
-        target,
         width,
-        edge_selected,
-        MarkAction::Source(Rc::new(move |state, index, key, tx| {
-            edge_select(state, GraphSelection::Edge(index), key, tx);
-        })),
+        Marks {
+            finding: target,
+            selected: edge_selected,
+            action: MarkAction::Source(Rc::new(move |state, index, key, tx| {
+                edge_select(state, GraphSelection::Edge(index), key, tx);
+            })),
+            chart_count: None,
+            kit,
+        },
         Some((select, selected)),
-        kit,
     )
 }
 
 fn graph_with_action(
     nodes: &[GraphNode],
     edges: &[GraphEdge],
-    finding: usize,
     width: f32,
-    selected: Option<usize>,
-    action: MarkAction,
+    marks: Marks<'_>,
     node_selection: Option<(GraphSelectionHandler, Option<GraphSelection>)>,
-    kit: &Kit,
 ) -> Option<El> {
     if !(260.0..=1024.0).contains(&width)
         || !(2..=10).contains(&nodes.len())
@@ -935,13 +938,12 @@ fn graph_with_action(
         links.push(Link { from, to, edge });
     }
 
-    let marks = Marks {
+    let Marks {
         finding,
         selected,
-        action,
-        chart_count: None,
         kit,
-    };
+        ..
+    } = marks;
     let plot_width = width - INSET * 2.0;
     let layout = GraphLayout::new(plot_width, nodes.len(), &links)?;
     let mut shape = Shape::new();

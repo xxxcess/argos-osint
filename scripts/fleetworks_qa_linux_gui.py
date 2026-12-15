@@ -473,6 +473,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
             "the index build was available before a catalog was seeded")
     subprocess.run(["scrot", "--overwrite", str(output / "startup-workstation-status.png")],
                    check=True, timeout=5)
+    button("today-health-details", "Health details")
     button("readiness-action-actor_catalog-SeedActors")
     button("maintenance-bundled-csv")
     wait_for(bundled_actor_ready, app, "validated actor CSV from Workstation Status", timeout=180)
@@ -482,12 +483,31 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     button("maintenance-cancel")
     wait_for(lambda: find("screen-brain") if find("actor-seed-wizard-dialog") is None else None,
              app, "Data after cancelling the actor CSV wizard", timeout=4)
-    button("nav-workstation")
-    button("open-workstation-settings")
-    button("settings-category-resources", "Computer")
+    button("open-workstation-settings", "Settings")
+
+    def settings_window():
+        result = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", "^Fleetworks Settings$"],
+            text=True, capture_output=True, check=False, timeout=5,
+        )
+        return result.stdout.strip() or None
+
+    settings_id = wait_for(settings_window, app, "secondary Settings window", timeout=10)
+    subprocess.run(["xdotool", "windowfocus", "--sync", settings_id], check=True, timeout=5)
+
+    def workstation_tab():
+        tabs = find("settings-toolbar-tabs")
+        if tabs is not None:
+            return next((node for node in descendants(tabs)
+                         if node.name == "Workstation" and node.getRole() == atspi.ROLE_RADIO_BUTTON), None)
+        return None
+
+    tab = wait_for(workstation_tab, app, "Workstation tab in Settings", retry_stale_node=True)
+    require(tab.queryAction().doAction(0), "Could not select Workstation settings")
+    toggle_key = "settings-secondary-assistant-toggle"
 
     def enable_assistant():
-        control = find("inbox-qa-toggle", label="Assistant")
+        control = find(toggle_key, label="Assistant")
         if control is None or control.getRole() != atspi.ROLE_TOGGLE_BUTTON:
             return None
         state = control.getState()
@@ -497,9 +517,19 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         require(control.queryAction().doAction(0), "Fleetworks could not enable Assistant")
         return True
 
-    wait_for(enable_assistant, app, "Assistant switch in Computer settings")
-    button("close", "Close")
-    wait_for(lambda: find("workstation-settings-dialog") is None, app, "Settings dismissed", timeout=4)
+    wait_for(enable_assistant, app, "Assistant switch in Workstation settings")
+
+    def assistant_enabled():
+        control = find(toggle_key, label="Assistant")
+        if control is not None and control.getState().contains(atspi.STATE_PRESSED):
+            return True
+        return None
+
+    wait_for(assistant_enabled, app, "Assistant enabled", retry_stale_node=True)
+    button("settings-readiness-open", "Open readiness")
+    wait_for(lambda: True if settings_window() is None else None, app, "Settings dismissed", timeout=8)
+    subprocess.run(["xdotool", "windowfocus", "--sync", windows[0]], check=True, timeout=5)
+    wait_for(workstation_status, app, "Today after closing Settings", timeout=8)
 
     def shown_drawer():
         drawer = find(DRAWER)

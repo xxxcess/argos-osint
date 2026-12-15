@@ -20,7 +20,7 @@ use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_workstation::native::WorkspaceState;
 
 #[test]
-fn wide_rail_and_compact_areas_keep_the_accessible_today_symbol() {
+fn compact_logo_opens_areas_and_preserves_the_today_destination() {
     let env = Env::new(true, 1.0);
     let mut wide = Runtime::new(State::fixture(), app::view, (1180.0, 800.0), env);
     wide.frame(0.0);
@@ -40,10 +40,10 @@ fn wide_rail_and_compact_areas_keep_the_accessible_today_symbol() {
     assert!(narrow.find("brand-mark").is_some());
     assert!(narrow.find("compact-icon-rail").is_none());
     assert_eq!(
-        status_check_element(&narrow, "nav-workstation")
+        status_check_element(&narrow, "workspace-areas")
             .label
             .as_deref(),
-        Some("Return to Today"),
+        Some("Workspace areas"),
     );
     let mut frame = 2;
     focus_status_check(&mut narrow, "workspace-areas", &mut frame);
@@ -144,8 +144,7 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
             let selected = status_check_element(&runtime, &key);
             assert_eq!(selected.role, "listitem");
             assert!(selected.item_selected, "{selected:?}");
-            let title = status_check_element(&runtime, "workspace-route-title");
-            assert_eq!(title.text.as_deref(), Some(route.title()));
+            assert!(runtime.find("workspace-route-title").is_none());
             for (key, rect) in &anchors {
                 assert_eq!(
                     runtime.presented(key).map(|(bounds, _)| bounds),
@@ -214,6 +213,10 @@ fn host_pulse_and_unread_notices_share_the_toolbar_without_overlap() {
         let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
         assert!((center_y(metrics.rect) - center_y(bell.rect)).abs() < 0.5);
         assert!(metrics.rect[0] + metrics.rect[2] <= bell.rect[0] + 0.5);
+        let settings = assert_status_check_fully_visible(&runtime, "open-workstation-settings");
+        assert_eq!(settings.label.as_deref(), Some("Settings"));
+        assert!((center_y(settings.rect) - center_y(bell.rect)).abs() < 0.5);
+        assert!(bell.rect[0] + bell.rect[2] <= settings.rect[0] + 0.5);
         assert!(runtime.find("host-pulse-details").is_none());
 
         let mut frame = 6;

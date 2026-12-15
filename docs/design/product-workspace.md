@@ -29,7 +29,7 @@ The original symbol remains the accessible Today action. Workstation selection a
 
 ## Measured layouts
 
-Use a rail and at most two working panes by default. Measure available result width after chrome, padding and dividers. Keep the result at least 440 logical pixels and prefer 520 or more where it fits. On request, add a 280–360 logical pixel Inspector, collapsing the Findings & Sources navigator first if necessary. At 640×480, use Areas and one focused pane with a named Back control, pinned source and reachable composer. Keep selection and focus through resize, wrap critical text and contain table scrolling.
+Use a rail and at most two working panes by default. Measure available result width after chrome, padding and dividers. Keep the result at least 440 logical pixels and prefer 520 or more where it fits. On request, add a 280–360 logical pixel Inspector, collapsing the Findings & Sources navigator first if necessary. At 640×480, use the header logo to open navigation and show one focused pane with a named Back control, pinned source and reachable composer. Keep selection and focus through resize, wrap critical text and contain table scrolling.
 
 Use production controls and approved colors. Keyboard focus reaches the same actions as pointer input. Reduced Motion removes pane transitions and Reduced Transparency preserves geometry with opaque surfaces.
 

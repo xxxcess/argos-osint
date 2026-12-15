@@ -1781,22 +1781,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         screen
     };
-    let content = content
-        .children(
-            state
-                .workspace_return
-                .as_ref()
-                .filter(|point| point.authority == state.origin_revision() && point.route != route)
-                .map(|point| {
-                    Button::new(format!("Back to {}", point.route.title()))
-                        .variant(ButtonVariant::Ghost)
-                        .on_press_tx(State::return_to_workspace_route)
-                        .build(&kit)
-                        .key("workspace-route-return")
-                        .ml(12.0)
-                }),
-        )
-        .child(screen);
+    let content = content.child(screen);
     let main = rune::row().key("main-area").w_full().h_full().min_h(0.0);
     let mut workspace_body = rune::row()
         .key("workspace-body")
@@ -1974,29 +1959,51 @@ fn workstation_toolbar(
 ) -> Toolbar {
     let mut leading = rune::row().gap(6.0).center_y().min_w(0.0);
     if show_areas {
-        leading = leading.child(workstation_home(state, 26.0, kit)).child(
-            Button::new("Areas")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|state: &mut State| {
-                    state.workspace_areas_open = !state.workspace_areas_open;
-                    state.host_pulse_open = false;
-                })
-                .build(kit)
+        let toggle = |state: &mut State| {
+            state.workspace_areas_open = !state.workspace_areas_open;
+            state.host_pulse_open = false;
+        };
+        leading = leading.child(
+            rune::row()
                 .key("workspace-areas")
-                .expanded(state.workspace_areas_open),
+                .role("button")
+                .label("Workspace areas")
+                .description(state.workspace_route().title())
+                .help("Workspace areas")
+                .focusable(true)
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .size(34.0, 34.0)
+                .center()
+                .radius(17.0)
+                .hover(kit.c.pressed)
+                .expanded(state.workspace_areas_open)
+                .child(crate::startup::rail_mark(26.0).a11y_hidden())
+                .on_press(toggle)
+                .on_key(move |state: &mut State, event, tx| {
+                    if event.key != Key::Enter || event.mods != rune::Mods::default() {
+                        return false;
+                    }
+                    if !tx.key_repeat() {
+                        toggle(state);
+                    }
+                    true
+                }),
         );
     }
-    let title = if state.showing_gateway_setup_page() {
-        "Workstation setup"
-    } else {
-        state.workspace_route().title()
-    };
-    leading = leading.child(
-        rune::text(title)
-            .key("workspace-route-title")
-            .font(kit.ty.body_medium)
-            .color(kit.c.text_base)
-            .truncate(),
+    leading = leading.children(
+        state
+            .workspace_return
+            .as_ref()
+            .filter(|point| {
+                point.authority == state.origin_revision() && point.route != state.workspace_route()
+            })
+            .map(|point| {
+                Button::new(format!("Back to {}", point.route.title()))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press_tx(State::return_to_workspace_route)
+                    .build(kit)
+                    .key("workspace-route-return")
+            }),
     );
     let search = Button::new(if compact {
         "Search…"
@@ -2025,6 +2032,18 @@ fn workstation_toolbar(
             },
         ));
     }
+    trailing = trailing.child(
+        rune_kit::IconButton::new(&icons::SETTINGS)
+            .variant(rune_kit::IconButtonVariant::Ghost)
+            .label("Settings")
+            .on_press(|state: &mut State| {
+                state.host_pulse_open = false;
+                state.open_workstation_settings();
+            })
+            .build(kit)
+            .help("Settings")
+            .key("open-workstation-settings"),
+    );
     if state.workspace_can_inspect() && !state.bbk_canvas_focused() {
         trailing = trailing.child(
             Button::new(if compact { "Inspect" } else { "Inspector" })
@@ -2372,24 +2391,7 @@ fn workspace_sidebar(state: &State, preferences: ViewPreferences, kit: &rune_kit
             }
         }
     }
-    sidebar
-        .footer(
-            rune::col()
-                .gap(4.0)
-                .child(row(WorkspaceRoute::Assistant))
-                .child(
-                    Button::new("Settings")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(&icons::SETTINGS)
-                        .on_press(|state: &mut State| {
-                            state.workspace_areas_open = false;
-                            state.open_workstation_settings();
-                        })
-                        .build(kit)
-                        .key("open-workstation-settings"),
-                ),
-        )
-        .build(kit)
+    sidebar.footer(row(WorkspaceRoute::Assistant)).build(kit)
 }
 
 fn toggle_library(state: &mut State) {

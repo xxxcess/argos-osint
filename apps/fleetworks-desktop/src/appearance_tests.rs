@@ -57,7 +57,7 @@ fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access()
                 "{page:?} uses the full workspace at {width}"
             );
             if width < crate::workspace_navigation::COMPACT_WIDTH {
-                assert!(runtime.find("open-workstation-settings").is_none());
+                assert!(runtime.find("open-workstation-settings").is_some());
                 let (x, y) = runtime
                     .find("workspace-areas")
                     .expect("Areas at compact width");

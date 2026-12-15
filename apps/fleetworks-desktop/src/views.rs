@@ -3284,7 +3284,7 @@ mod tests {
             assert!(rt.find("compact-icon-rail").is_none());
             if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
                 assert!(rt.find("nav-jobs").is_none());
-                assert!(rt.find("nav-workstation").is_some());
+                assert!(rt.find("workspace-areas").is_some());
                 click_within(&mut rt, "workspace-areas", size, &mut clock);
                 assert!(rt.find("nav-workstation").is_some());
                 assert!(rt.find("nav-jobs").is_some());

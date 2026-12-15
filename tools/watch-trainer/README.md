@@ -106,3 +106,59 @@ Provide `manifest.json` with schema `watch-independent-v2`, `candidate_frozen_be
 Provide `cases.jsonl` with one row per case. Rows carry `case_id`, `session_id`, `template_id`, `panel` (`primary` or `contract`), `stratum` for primary cases, the focus observation, `eligible` actions in `scenarios.ACTIONS` order, the uniquely `preferred` action or null, and the predeclared `acceptable` action set. `evidence_arrivals` records IDs, timestamps and session IDs; `result_oracles` supplies `related` IDs in expected output order and `result_contains` literals for every eligible non-Wait action. Keep case labels and oracles separate from the runtime replay input. Native `predictions.jsonl` rows carry `case_id`, `eligible`, `selected`, `related`, and `result`.
 
 The scorer checks 3,200 multi-choice primary cases and 256 Wait-only contract cases. It reports template/episode-clustered intervals, positive target denominators, ambiguity, false and missed actions, and causal or deterministic result discrepancies. Panel passage is one qualification input. Legacy paired regression, session replay utility and redundancy, native resource measurements, and packaging evidence remain separate gates.
+
+## Open development challenge
+
+Run from the repository root with the trainer's NumPy environment.
+
+```sh
+python3 -B tools/watch-trainer/challenge.py
+python3 -B tools/watch-trainer/challenge.py --compare
+python3 -B -m unittest discover -s tools/watch-trainer
+```
+
+The standalone challenge generator builds 400 synthetic decisions in each of
+eight strata without calling the training episode generator. It mixes file and
+socket background activity with irregular requests, competing hosts, history
+pressure, delayed arrivals, gaps, and changes to interfaces and applications.
+It reads no workstation observations. The default command scores the bundled
+checkpoint. The comparison additionally fits five in-memory crossed relational
+models using only the existing training and calibration partitions. The fits
+use the same event bounds, eligibility masks and action budget as the baseline.
+The challenge never changes a checkpoint, policy threshold or runtime setting.
+
+Only uniquely preferred decisions enter the mean of the eight stratum rates.
+When two checks are supported by simultaneous cues, either is acceptable and the
+300 dual-cue decisions are scored separately. The 256 Wait-only contract cases
+also stay outside the primary score. For hard positives, an omitted match means
+the bounded encoder lost the evidence even though the full causal input
+contained it. A request for a new host with no matching history prefers
+destination review. The synthetic labels describe utility, never a threat verdict.
+
+The report identifies the checkpoint and generated panel by SHA-256 and contains
+only aggregate measurements. These are open, repeated workload patterns. Do not
+use them as independent templates or feed this output to the sealed evaluator.
+Native tool results, sustained-session utility and native CPU latency remain
+separate evidence requirements.
+
+### Development observations on the R3 checkpoint
+
+Seed 20261215, NumPy 2.3.5, generated panel SHA-256
+`58446344254beb9e59729c09937309704cb9464d2ca754730e1b6624978beb0f`.
+The comparison uses 20 epochs per seed and 1,351 parameters against 1,255 in v1.
+
+| Arm | Macro preferred | ReviewJob / 300 | LinkHost / 300 | Missed / 1,800 | Unnecessary / 1,100 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bundled v1 | 81.47% | 166 | 132 | 122 | 5 |
+| Crossed relational 913577 | 92.94% | 300 | 291 | 92 | 0 |
+| Crossed relational 913578 | 93.25% | 300 | 291 | 82 | 0 |
+| Crossed relational 913579 | 94.09% | 300 | 291 | 55 | 0 |
+| Crossed relational 913580 | 92.94% | 300 | 291 | 31 | 0 |
+| Crossed relational 913581 | 94.66% | 300 | 291 | 37 | 0 |
+
+All arms selected zero unsupported actions and passed 256/256 singleton checks.
+Keep v1 active. One fit missed more than 5% of required actions. The encoder
+omitted the matching file for nine competing-host positives. Under the separate
+retention and chronology stress, the same bounds omitted 125 of 200 positive
+links. Each refit scored 275/400 in that stratum. Test a bounded causal summary
+against an equal-cost control before considering a runtime change.

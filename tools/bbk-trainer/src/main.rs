@@ -165,6 +165,11 @@ enum Command {
         #[arg(long)]
         diagnostics: Option<PathBuf>,
     },
+    /// Compare primary and expanded sampled proposals offline on identical JSONL tables.
+    CompareSampledFields {
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Run a frozen model against JSONL tables without exporting features.
     EvaluateSampled {
         #[arg(long)]
@@ -268,6 +273,7 @@ fn main() -> Result<()> {
         Command::EncodeSampled { diagnostics } => {
             sampled::stream::stream(None, diagnostics.as_deref())
         }
+        Command::CompareSampledFields { input } => sampled::stream::compare_fields(&input),
         Command::EvaluateSampled { input, diagnostics } => {
             sampled::stream::stream(Some(&input), diagnostics.as_deref())
         }

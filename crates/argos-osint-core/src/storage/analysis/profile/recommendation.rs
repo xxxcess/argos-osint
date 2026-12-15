@@ -766,11 +766,11 @@ impl SelectionDiagnostics {
 
 // Offline only. Hold date and group fixed to isolate measure ambiguity.
 // Link alternatives have already passed the same pair evidence as the winner.
-fn compare_configurations(
+fn field_configs(
     profile: &Checkpoint,
     config: &ProductBuildConfig,
-    recognition: &mut Recognition,
-) -> Result<()> {
+    link: &value_pairs::Diagnostics,
+) -> Vec<ProductBuildConfig> {
     let mut configs = vec![config.clone()];
     if config.lens == Lens::ChangeInvestigation {
         let scope = &config.scope;
@@ -779,7 +779,7 @@ fn compare_configurations(
             .iter()
             .position(|field| Some(field) == scope.target_field.as_ref())
         else {
-            return Ok(());
+            return Vec::new();
         };
         let measures = choices(
             profile,
@@ -799,12 +799,43 @@ fn compare_configurations(
             configs.push(alternative);
         }
     } else if config.lens == Lens::EntityLinkReview {
-        for pair in &recognition.link.alternatives {
+        for pair in &link.alternatives {
             let mut alternative = config.clone();
             alternative.scope.fields = pair.map(|index| role_name(profile, index)).into();
             configs.push(alternative);
         }
     }
+    configs
+}
+
+/// Give the offline comparison the same bounded proposals as the diagnostic
+/// sidecar. Keep both primary configurations first for stable score ties.
+#[allow(dead_code)] // Only the standalone trainer runs this experiment.
+pub(super) fn offline_field_configs(profile: &Checkpoint) -> Vec<(bool, ProductBuildConfig)> {
+    let mut link = value_pairs::Diagnostics::default();
+    let primary = [
+        change_config(profile),
+        link_config_diagnosed(profile, Some(&mut link)),
+    ];
+    let mut configs = Vec::new();
+    for config in primary.into_iter().flatten() {
+        for (index, candidate) in field_configs(profile, &config, &link)
+            .into_iter()
+            .enumerate()
+        {
+            configs.push((index == 0, candidate));
+        }
+    }
+    configs.sort_by_key(|(primary, _)| !primary);
+    configs
+}
+
+fn compare_configurations(
+    profile: &Checkpoint,
+    config: &ProductBuildConfig,
+    recognition: &mut Recognition,
+) -> Result<()> {
+    let configs = field_configs(profile, config, &recognition.link);
     for (index, candidate) in configs.into_iter().enumerate() {
         let fields = candidate
             .scope

@@ -55,7 +55,7 @@ fn focused(runtime: &Runtime<State>, key: &str) -> bool {
 }
 
 #[test]
-fn collections_keeps_game_sessions_and_routes_actor_search_through_library() {
+fn collections_omits_bbk_and_actors_without_losing_library_search() {
     for size in [(640.0, 480.0), (1280.0, 800.0)] {
         let mut runtime = runtime(size);
         runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Collections, tx));
@@ -64,7 +64,8 @@ fn collections_keeps_game_sessions_and_routes_actor_search_through_library() {
         assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_none());
         assert!(runtime
             .find(crate::bbk_timeline::BBK_COLLECTION_TRIGGER)
-            .is_some());
+            .is_none());
+        assert!(runtime.find(FILTER).is_some());
         runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Actors, tx));
         runtime.frame(0.3);
         assert!(runtime.find(crate::search_catalog::ACTOR_SEARCH).is_some());

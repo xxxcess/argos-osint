@@ -115,7 +115,9 @@ impl State {
                 Some(ACTOR_CATALOG_TRIGGER.to_owned())
             }
             Some(CatalogOpener::Dataset(DatasetKey::Bbk { .. }))
-                if self.apps_supported() && matches_name("BBK", &filter) =>
+                if self.workspace_destination != Some(WorkspaceRoute::Collections)
+                    && self.apps_supported()
+                    && matches_name("BBK", &filter) =>
             {
                 Some(crate::bbk_timeline::BBK_COLLECTION_TRIGGER.to_owned())
             }
@@ -165,9 +167,10 @@ fn catalog_view(
     show_collections: bool,
 ) -> El {
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
-    // Only the combined catalog needs a shortcut. Library has its own Actors tab.
-    let actors = show_datasets && show_collections && matches_name("Actors", &filter);
-    let bbk = show_collections && state.apps_supported() && matches_name("BBK", &filter);
+    // Actors and BBK have dedicated tabs outside the combined catalog.
+    let combined = show_datasets && show_collections;
+    let actors = combined && matches_name("Actors", &filter);
+    let bbk = combined && state.apps_supported() && matches_name("BBK", &filter);
     let watch = show_collections && state.watch_supported() && matches_vigil(&filter);
     let can_ingest = show_datasets && state.analysis_can_import();
     let title = if show_datasets {
@@ -206,22 +209,14 @@ fn catalog_view(
             kit,
         ));
     }
-    if show_collections && !show_datasets && filter.is_empty() {
-        catalog = catalog
-            .children((!state.apps_supported()).then(|| {
-                views::quiet(
-                    "BBK sessions require a registered Embedded workstation.",
-                    kit,
-                )
-                .role("status")
-            }))
-            .children((!state.watch_supported()).then(|| {
-                views::quiet(
-                    "Vigil observations are unavailable on this workstation.",
-                    kit,
-                )
-                .role("status")
-            }));
+    if show_collections && !show_datasets && filter.is_empty() && !state.watch_supported() {
+        catalog = catalog.child(
+            views::quiet(
+                "Vigil observations are unavailable on this workstation.",
+                kit,
+            )
+            .role("status"),
+        );
     }
     if show_datasets && !state.analysis_supported() {
         catalog = catalog.child(

@@ -150,7 +150,11 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
     let mut best = f32::NEG_INFINITY;
     for (primary, config) in recommendation::offline_field_configs(&profile) {
         let lens = config.lens;
-        let fields: Vec<_> = config
+        // Planning normalizes the field order. Match the production receipt,
+        // retaining proposal order only when admission rejected the plan.
+        let plan = recommendation::plan(&profile, config.clone())?;
+        let canonical = plan.as_ref().map_or(&config, |p| &p.config);
+        let fields: Vec<_> = canonical
             .scope
             .fields
             .iter()
@@ -161,11 +165,22 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
                     .ok_or_else(|| anyhow::anyhow!("unknown candidate field"))
             })
             .collect::<Result<_>>()?;
-        let plan = recommendation::plan(&profile, config)?;
+        let mut trace = recommendation::SelectionDiagnostics::default();
         let score = plan
             .as_ref()
             .ok()
-            .and_then(|plan| recommendation::rank_sampled(&profile, plan, model, None));
+            .and_then(|plan| recommendation::rank_sampled(&profile, plan, model, Some(&mut trace)));
+        let stage = if plan.is_err() {
+            "plan_rejected"
+        } else if trace.score_calls == 0 {
+            "no_observation"
+        } else if trace.scores == 0 {
+            "scorer_rejected"
+        } else if score.is_none() {
+            "below_cutoff"
+        } else {
+            "above_cutoff"
+        };
         if let Some(value) = score.filter(|value| *value > best) {
             best = value;
             expanded_winner = Some(candidates.len());
@@ -179,6 +194,7 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
                 "primary": primary,
                 "fields": fields,
                 "admitted": plan.is_ok(),
+                "stage": stage,
                 "score": score,
             }),
             plan.ok(),
@@ -364,6 +380,7 @@ mod tests {
             assert!(winner.is_null());
         } else {
             assert_eq!(winner["lens"], baseline["lens"]);
+            assert_eq!(winner["stage"], "above_cutoff");
             assert_eq!(winner["verified"], baseline["verified"]);
             let names = table().fields;
             let chosen: Vec<_> = winner["fields"]

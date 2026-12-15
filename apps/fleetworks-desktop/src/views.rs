@@ -70,6 +70,19 @@ pub(crate) fn quiet(value: impl Into<String>, kit: &Kit) -> El {
         .selectable(true)
 }
 
+/// Task headings describe the current decision, including on compact layouts.
+pub(crate) fn task_heading(label: impl Into<String>, kit: &Kit) -> El {
+    rune::text(label.into())
+        .role("heading")
+        .font(rune::TextStyle {
+            size: 23.0,
+            line_height: 30.0,
+            ..kit.ty.body_medium
+        })
+        .color(kit.c.text_base)
+        .wrap_anywhere()
+}
+
 pub(crate) fn heading(value: impl Into<String>, kit: &Kit) -> El {
     rune::text(value.into())
         .font(kit.ty.body_medium)

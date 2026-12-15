@@ -2449,7 +2449,7 @@ fn workspace_sidebar(state: &State, kit: &rune_kit::Kit) -> El {
             }
         }
     }
-    sidebar.footer(row(WorkspaceRoute::Assistant)).build(kit)
+    sidebar.build(kit)
 }
 
 fn toggle_library(state: &mut State) {

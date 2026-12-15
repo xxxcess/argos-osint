@@ -80,7 +80,6 @@ fn entries(connected: bool) -> Vec<Entry> {
             .into_iter()
             .chain(WorkspaceRoute::LIBRARY)
             .chain(WorkspaceRoute::SYSTEM)
-            .chain([WorkspaceRoute::Assistant])
             .map(|route| Entry {
                 command: Command::Go(route),
                 group: "Navigation",

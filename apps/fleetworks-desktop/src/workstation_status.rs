@@ -186,6 +186,59 @@ pub(crate) fn view(
             .filter(|review| review.reviewed)
             .count();
     let (health, tone) = crate::readiness_cards::connect_health(state);
+    let first_check = actionable_health(state).next().map(|check| check.id);
+    let needs_catalog = crate::readiness_cards::actor_catalog_needs_data(state);
+    let (summary, action, route) = if needs_catalog {
+        (
+            "The actor catalog needs data".to_owned(),
+            "Open Actors",
+            Some(crate::workspace_navigation::WorkspaceRoute::Actors),
+        )
+    } else if warning_count > 0 {
+        (
+            format!(
+                "{} to review",
+                crate::views::count_label(warning_count as u64, "Vigil warning")
+            ),
+            "Review warnings",
+            Some(crate::workspace_navigation::WorkspaceRoute::Inbox),
+        )
+    } else if let Some(id) = first_check {
+        (
+            format!("Check {}", crate::readiness_cards::title(id)),
+            "View check",
+            None,
+        )
+    } else if let Some(count) = active_count.filter(|count| *count > 0) {
+        (
+            format!("{} in progress", crate::views::count_label(count, "job")),
+            "Track jobs",
+            Some(crate::workspace_navigation::WorkspaceRoute::Jobs),
+        )
+    } else {
+        (health.to_owned(), "Health details", None)
+    };
+    let primary = Button::new(action)
+        .variant(ButtonVariant::Ghost)
+        .icon(&icons::CHEVRON_RIGHT)
+        .on_press_tx(move |state: &mut State, tx| {
+            use crate::workspace_navigation::WorkspaceRoute;
+            match route {
+                Some(WorkspaceRoute::Inbox) => open_attention_inbox(state, tx),
+                Some(destination) => state.open_workspace_route(destination, tx),
+                None => {
+                    if let Some(id) = first_check {
+                        state.reveal_readiness_check(id, tx);
+                    } else {
+                        state.expand_today_health(tx);
+                    }
+                }
+            }
+        })
+        .build(kit)
+        .key("today-next-action")
+        .fill(crate::theme::hex(crate::theme::SELECTION_SURFACE));
+    let highlight = route.is_some() || first_check.is_some();
     let orientation =
         material::glass_panel(
             rune::col()
@@ -195,6 +248,18 @@ pub(crate) fn view(
                 .gap(6.0)
                 .padding(12.0)
                 .radius(12.0)
+                .children(highlight.then(|| {
+                    rune::row()
+                        .w_full()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            crate::views::task_heading(summary, kit)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(primary)
+                }))
                 .child(
                     rune::row()
                         .w_full()
@@ -206,10 +271,14 @@ pub(crate) fn view(
                                 .a11y_hidden(),
                         )
                         .child(
-                            crate::views::heading(health, kit)
-                                .role("heading")
-                                .grow(1.0)
-                                .min_w(0.0),
+                            (if highlight {
+                                crate::views::heading(format!("Workstation · {health}"), kit)
+                            } else {
+                                crate::views::task_heading(health, kit)
+                            })
+                            .role("heading")
+                            .grow(1.0)
+                            .min_w(0.0),
                         )
                         .children(state.connected().then(|| {
                             Button::new(if state.workstation_status.health_open {
@@ -482,7 +551,7 @@ fn section_title(kit: &Kit) -> El {
                 .a11y_hidden(),
         )
         .child(
-            rune::text("Active work")
+            rune::text("Jobs in progress")
                 .key("workstation-active-work-heading")
                 .role("heading")
                 .font(kit.ty.body_medium)
@@ -745,7 +814,7 @@ fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .a11y_hidden(),
                 )
                 .child(
-                    rune::text("Needs attention")
+                    rune::text("Review queue")
                         .role("heading")
                         .font(kit.ty.body_medium)
                         .grow(1.0)
@@ -753,7 +822,7 @@ fn needs_attention(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .wrap(),
                 )
                 .children(state.inbox_available().then(|| {
-                    Button::new("Show all")
+                    Button::new("Open Inbox")
                         .variant(ButtonVariant::Ghost)
                         .on_press_tx(open_attention_inbox)
                         .build(kit)

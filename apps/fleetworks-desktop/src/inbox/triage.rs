@@ -448,6 +448,14 @@ fn list_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let queue = &state.inbox.triage;
     let rows = state.queue_rows(queue.filter);
+    let total = rows.len();
+    let count = |filter| {
+        if filter == queue.filter {
+            total
+        } else {
+            state.queue_rows(filter).len()
+        }
+    };
     let notices = rows
         .iter()
         .filter(|row| row.source == Source::Notice)
@@ -505,7 +513,15 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
         .collect();
     let pending = loaded - rows.len();
     let header = rune::col()
-        .gap(7.0)
+        .gap(12.0)
+        .child(crate::views::task_heading(
+            match queue.filter {
+                TriageFilter::Attention => "Review incoming items",
+                TriageFilter::Active => "Track work in progress",
+                TriageFilter::Reviewed => "Revisit reviewed items",
+            },
+            kit,
+        ))
         .child(
             rune::row().gap(6.0).flex_wrap().children(
                 [
@@ -515,7 +531,27 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 ]
                 .into_iter()
                 .map(|filter| {
-                    Button::new(filter.label())
+                    let (icon, color) = match filter {
+                        TriageFilter::Attention => {
+                            (&crate::icons::INBOX, crate::theme::StatusTone::Warn.fg())
+                        }
+                        TriageFilter::Active => {
+                            (&crate::icons::JOBS, crate::theme::StatusTone::Cyan.fg())
+                        }
+                        TriageFilter::Reviewed => {
+                            (&crate::icons::CHECK, crate::theme::StatusTone::Ok.fg())
+                        }
+                    };
+                    let n = count(filter);
+                    Button::new(format!("{} · {n} loaded", filter.label()))
+                        .label_with(move |font, ink| {
+                            rune::row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(rune::icon(icon, 16.0).color(color))
+                                .child(rune::text(filter.label()).font(font).color(ink))
+                                .child(rune::text(n.to_string()).font(font).color(color))
+                        })
                         .variant(ButtonVariant::Ghost)
                         .on_press_tx(move |state: &mut State, tx| {
                             state.set_triage_filter(filter, tx)
@@ -547,13 +583,15 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
-                .child(quiet(
-                    queue.source.map_or_else(
-                        || format!("{loaded} loaded"),
-                        |source| format!("{loaded} from {}", source.label()),
-                    ),
-                    kit,
-                ))
+                .children((compare_sources || queue.source.is_some()).then(|| {
+                    quiet(
+                        queue.source.map_or_else(
+                            || format!("{loaded} loaded"),
+                            |source| format!("{loaded} from {}", source.label()),
+                        ),
+                        kit,
+                    )
+                }))
                 .children(
                     segments
                         .iter()
@@ -613,12 +651,56 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 .map(|row| queue_row(state, row, preferences, kit)),
         )
         .children(rows.is_empty().then(|| {
-            let message = if state.connected() {
-                "No items in this loaded view."
+            let (title, guidance, icon) = if !state.connected() {
+                (
+                    "Connect a workstation",
+                    "Workstation notices, jobs and findings appear here.",
+                    &crate::icons::WORKSTATION,
+                )
+            } else if queue.source.is_some() && loaded == 0 {
+                (
+                    "No matches for this source",
+                    "Clear the filter to see other sources.",
+                    &crate::icons::INBOX,
+                )
+            } else if pending > 0 {
+                (
+                    "New items are waiting",
+                    "Show new items to update this list.",
+                    &crate::icons::INBOX,
+                )
             } else {
-                "Connect a workstation to load its review queue."
+                match queue.filter {
+                    TriageFilter::Attention => (
+                        "Nothing awaiting review",
+                        "New warnings, findings and workstation notices appear here.",
+                        &crate::icons::CHECK,
+                    ),
+                    TriageFilter::Active => (
+                        "No active jobs loaded",
+                        "Running and queued jobs appear here.",
+                        &crate::icons::JOBS,
+                    ),
+                    TriageFilter::Reviewed => (
+                        "No reviewed items loaded",
+                        "Findings and warnings you mark reviewed appear here.",
+                        &crate::icons::INBOX,
+                    ),
+                }
             };
-            line(message, kit)
+            rune::col()
+                .w_full()
+                .center()
+                .padding(28.0)
+                .gap(9.0)
+                .child(rune::icon(icon, 30.0).color(kit.c.icon_muted).a11y_hidden())
+                .child(heading(title, kit))
+                .child(quiet(guidance, kit))
+                .children((!state.connected()).then(|| {
+                    Button::new("Workstation setup")
+                        .on_press_tx(State::open_workstation_setup)
+                        .build(kit)
+                }))
         }))
         .children((rows.len() > DISPLAY_LIMIT + queue.older).then(|| {
             Button::new("Show older loaded items")

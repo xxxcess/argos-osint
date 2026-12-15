@@ -3800,7 +3800,7 @@ mod tests {
         runtime.frame(1.4);
         assert!(runtime.find("inbox-scrim").is_none());
         assert!(runtime.find("assistant-dock").is_none());
-        assert!(runtime.find("nav-assistant").is_some());
+        assert!(runtime.find("nav-assistant").is_none());
         assert!(runtime.find("toolbar-inspector").is_none());
 
         click(&mut runtime, "inbox-filter/value/input", 1.5);

@@ -942,7 +942,7 @@ mod render_tests {
         assert!(wide.find("assistant-dock").is_some());
         let narrow = runtime(1180.0, true, Preference::Auto);
         assert!(narrow.find("assistant-dock").is_none());
-        assert!(narrow.find("nav-assistant").is_some());
+        assert!(narrow.find("nav-assistant").is_none());
         let asked = runtime(1180.0, true, Preference::Open);
         assert!(asked.find("assistant-overlay").is_some());
         assert!(asked.find("assistant-dock").is_some());

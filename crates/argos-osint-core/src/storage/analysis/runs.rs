@@ -1,14 +1,21 @@
 //! Analysis receipts live on the same transactional fence as their Jobs task.
 
 use anyhow::Result;
+use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisExploration;
+use fleetworks_contracts::analysis::EvidenceResolution;
+use fleetworks_contracts::analysis::EvidenceUnavailableReason;
 use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::FindingProvenance;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::ProductBuildPublication;
 use fleetworks_contracts::analysis::PublishedProduct;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::UNKNOWN_PROVENANCE;
 use fleetworks_contracts::analysis::{AnalysisRun, AnalysisScope, Lens, RunStatus, StageStatus};
 use fleetworks_contracts::context::ActivityScope;
 use surrealdb::types::{RecordId, SurrealValue};
@@ -615,6 +622,139 @@ fn phase(run: &AnalysisRun) -> &'static str {
         .unwrap_or("Analysis")
 }
 
+fn scope_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
+    let mut roles = Vec::new();
+    if let Some(order) = &scope.order_field {
+        roles.push(FindingRole::new("order".to_owned(), order.clone()));
+    }
+    if let Some(group) = &scope.group_field {
+        roles.push(FindingRole::new("group".to_owned(), group.clone()));
+    }
+    if let Some(target) = &scope.target_field {
+        roles.push(FindingRole::new("target".to_owned(), target.clone()));
+    }
+    for field in &scope.fields {
+        roles.push(FindingRole::new("field".to_owned(), field.clone()));
+    }
+    roles
+}
+
+fn stage_coverage(run: &AnalysisRun, stage: Stage) -> Option<AnalysisCoverage> {
+    run.receipts
+        .iter()
+        .find(|receipt| receipt.stage == stage && receipt.coverage.is_some())
+        .or_else(|| {
+            run.receipts
+                .iter()
+                .rev()
+                .find(|receipt| receipt.coverage.is_some())
+        })
+        .and_then(|receipt| receipt.coverage)
+}
+
+fn producer_for_run(exploration: Option<&str>) -> FindingProducer {
+    let Some(raw) = exploration else {
+        return FindingProducer::ExplicitRun;
+    };
+    let Ok(context) = serde_json::from_str::<ExplorationContext>(raw) else {
+        return FindingProducer::Unknown;
+    };
+    if let Some(receipt) = context.selection_receipt {
+        let model_or_policy = receipt
+            .used_model
+            .or_else(|| (!context.policy_version.is_empty()).then_some(context.policy_version));
+        FindingProducer::from_selection(receipt.producer, model_or_policy, context.previous_job_id)
+    } else {
+        FindingProducer::DeterministicRule {
+            policy_version: (!context.policy_version.is_empty()).then_some(context.policy_version),
+        }
+    }
+}
+
+fn bind_finding_provenance(run: &mut AnalysisRun, owner: &str, producer: &FindingProducer) {
+    let roles = scope_roles(&run.scope);
+    let revision = run.scope.revision.clone();
+    let fallback_coverages: Vec<Option<AnalysisCoverage>> = run
+        .findings
+        .iter()
+        .map(|finding| {
+            finding
+                .coverage
+                .or_else(|| stage_coverage(run, finding.stage))
+        })
+        .collect();
+    for (finding, coverage) in run.findings.iter_mut().zip(fallback_coverages) {
+        if finding.provenance.is_some() {
+            continue;
+        }
+        let method = if finding.method.trim().is_empty() {
+            UNKNOWN_PROVENANCE.to_owned()
+        } else {
+            finding.method.clone()
+        };
+        let evidence_ids = finding.collected_evidence_ids();
+        finding.provenance = Some(FindingProvenance::new(
+            owner.to_owned(),
+            revision.clone(),
+            method,
+            roles.clone(),
+            coverage,
+            evidence_ids,
+            producer.clone(),
+        ));
+    }
+}
+
+/// Resolve a cited evidence row with an explicit `Unavailable` status when
+/// the source has expired, been removed, or changed revision. Never substitutes
+/// another source, revision, or owner.
+pub async fn resolve_evidence(
+    repo: &Repository,
+    owner: &str,
+    scope: &AnalysisScope,
+    row_id: &str,
+) -> Result<EvidenceResolution> {
+    match super::evidence(repo, owner, scope, row_id).await {
+        Ok(Some(row)) => Ok(EvidenceResolution::available(row)),
+        Err(error) => match error.downcast_ref::<super::ScopeError>() {
+            Some(super::ScopeError::SourceChanged) => Ok(EvidenceResolution::unavailable(
+                EvidenceUnavailableReason::RevisionChanged,
+                row_id.to_owned(),
+                scope.revision.clone(),
+            )),
+            Some(super::ScopeError::Missing) => Ok(EvidenceResolution::unavailable(
+                EvidenceUnavailableReason::SourceExpiredOrRemoved,
+                row_id.to_owned(),
+                scope.revision.clone(),
+            )),
+            _ => Err(error),
+        },
+        Ok(None) => match super::dataset_for_scope(repo, owner, scope).await {
+            Ok(Some(_)) => Ok(EvidenceResolution::unavailable(
+                EvidenceUnavailableReason::RowMissing,
+                row_id.to_owned(),
+                scope.revision.clone(),
+            )),
+            Ok(None) => Ok(EvidenceResolution::unavailable(
+                EvidenceUnavailableReason::SourceExpiredOrRemoved,
+                row_id.to_owned(),
+                scope.revision.clone(),
+            )),
+            Err(error)
+                if error.downcast_ref::<super::ScopeError>()
+                    == Some(&super::ScopeError::SourceChanged) =>
+            {
+                Ok(EvidenceResolution::unavailable(
+                    EvidenceUnavailableReason::RevisionChanged,
+                    row_id.to_owned(),
+                    scope.revision.clone(),
+                ))
+            }
+            Err(error) => Err(error),
+        },
+    }
+}
+
 /// Commit the checkpoint under the exact lease, operation and Jobs guard.
 /// Final output visibility and the finished task commit together.
 pub async fn save_run_for_worker(
@@ -658,36 +798,48 @@ pub async fn save_run_for_worker(
                 return Ok(false);
             }
             let row = rid("analysis_run", &run.job_id);
+            #[derive(SurrealValue)]
+            struct RunMeta {
+                owner: String,
+                exploration: Option<String>,
+            }
+            let mut meta_out = query(
+                &tx,
+                tx.query("SELECT owner, exploration FROM ONLY $row")
+                    .bind(("row", row.clone())),
+            )
+            .await?;
+            let meta = take::<Option<RunMeta>>(&mut meta_out, 0)?
+                .ok_or_else(|| invalid("analysis_plan_missing"))?;
+            let producer = producer_for_run(meta.exploration.as_deref());
+            let mut published_run = run.clone();
             if complete {
-                let mut owner = query(
-                    &tx,
-                    tx.query("SELECT VALUE owner FROM ONLY $row")
-                        .bind(("row", row.clone())),
-                )
-                .await?;
-                let owner = take::<Option<String>>(&mut owner, 0)?
-                    .ok_or_else(|| invalid("analysis_plan_missing"))?;
-                if scoped_dataset_in(&tx, &owner, &run.scope).await?.is_none() {
+                if scoped_dataset_in(&tx, &meta.owner, &run.scope)
+                    .await?
+                    .is_none()
+                {
                     return Err(invalid(SOURCE_CHANGED));
                 }
                 if run.receipts.iter().any(|receipt| {
                     receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
                 }) {
-                    let mut findings = Box::pin(graph::publish_in(&tx, &owner, run)).await?;
+                    let mut findings = Box::pin(graph::publish_in(&tx, &meta.owner, run)).await?;
                     if !findings.is_empty() {
                         crate::analysis::identify_findings(&run.job_id, &mut findings)
                             .map_err(|_| invalid("analysis_payload_invalid"))?;
-                        let mut published = run.clone();
                         findings.retain(|finding| {
-                            !published
+                            !published_run
                                 .findings
                                 .iter()
                                 .any(|saved| saved.id == finding.id)
                         });
-                        published.findings.extend(findings);
-                        payload = encode(&published)?;
+                        published_run.findings.extend(findings);
                     }
                 }
+            }
+            if !published_run.findings.is_empty() {
+                bind_finding_provenance(&mut published_run, &meta.owner, &producer);
+                payload = encode(&published_run)?;
             }
             let mut changed = query(
                 &tx,

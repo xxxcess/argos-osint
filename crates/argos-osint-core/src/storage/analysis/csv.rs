@@ -31,6 +31,7 @@ const MAX_BATCH_ROWS: usize = 128;
 const MAX_BATCH_BYTES: usize = 512 * 1024;
 const CAPACITY: &str = "analysis_dataset_capacity";
 const CANCELLED: &str = "analysis_csv_cancelled";
+const INTEGRITY: &str = "analysis_csv_integrity";
 const UNAUTHORIZED: &str = "analysis_csv_authority_changed";
 
 /// Client-safe import diagnostics. No source bytes, column values, titles or paths.
@@ -106,6 +107,7 @@ fn import_error(error: TxError) -> anyhow::Error {
     match &error {
         TxError::Abort(reason) if reason == CAPACITY => CsvImportError::Capacity.into(),
         TxError::Abort(reason) if reason == CANCELLED => CsvImportError::Cancelled.into(),
+        TxError::Abort(reason) if reason == INTEGRITY => CsvImportError::Integrity.into(),
         TxError::Abort(reason) if reason == UNAUTHORIZED => CsvImportError::AccessChanged.into(),
         _ => error.into(),
     }
@@ -293,7 +295,7 @@ fn scan(
     request: &CsvUploadRequest,
     cancel: &AtomicBool,
     delimiter: u8,
-    mut on_row: impl FnMut(u64, &::csv::StringRecord) -> Result<()>,
+    mut on_row: impl FnMut(u64, u64, &::csv::StringRecord) -> Result<()>,
 ) -> Result<Scan> {
     let input = Input::new(reader, cancel, delimiter, request.size_bytes);
     let mut reader = ::csv::ReaderBuilder::new()
@@ -323,7 +325,8 @@ fn scan(
             }
             .into());
         }
-        on_row(rows, &row)?;
+        let byte_offset = reader.position().byte();
+        on_row(rows, byte_offset, &row)?;
     }
     let input = reader.into_inner();
     if input.bytes != request.size_bytes
@@ -358,6 +361,18 @@ fn open_staged(path: &Path, bytes: u64) -> Result<File> {
 struct StagedHead {
     ready: bool,
     rows_written: i64,
+    committed_offset: Option<i64>,
+    source_hash: String,
+    source_bytes: i64,
+    revision: String,
+}
+
+async fn ensure_checkpoint_schema(repo: &Repository) -> Result<()> {
+    repo.db()
+        .query("DEFINE FIELD IF NOT EXISTS committed_offset ON analysis_dataset TYPE option<int>;")
+        .await?
+        .check()?;
+    Ok(())
 }
 
 async fn prepare(
@@ -370,18 +385,37 @@ async fn prepare(
     auth: Auth<'_>,
 ) -> Result<StagedHead> {
     let row = rid("analysis_dataset", id);
+    let expected_hash = request.sha256.to_ascii_lowercase();
     run_tx(repo.db(), RetryPolicy::default(), |tx| {
         let row = row.clone();
+        let expected_hash = expected_hash.clone();
         async move {
             authorize(&tx, owner, auth).await?;
             let mut output = run(
                 &tx,
-                tx.query("SELECT ready, rows_written FROM ONLY $row WHERE owner=$owner")
-                    .bind(("row", row.clone()))
-                    .bind(("owner", owner.to_owned())),
+                tx.query(
+                    "SELECT ready, rows_written, committed_offset, source_hash, source_bytes,
+                     revision FROM ONLY $row WHERE owner=$owner",
+                )
+                .bind(("row", row.clone()))
+                .bind(("owner", owner.to_owned())),
             )
             .await?;
             if let Some(head) = take::<Option<StagedHead>>(&mut output, 0)? {
+                let offset_invalid = head.committed_offset.is_some_and(|offset| {
+                    offset < 0
+                        || offset as u64 > request.size_bytes
+                        || (head.rows_written > 0 && offset == 0)
+                });
+                if !head.source_hash.eq_ignore_ascii_case(&expected_hash)
+                    || head.source_bytes != request.size_bytes as i64
+                    || head.revision != revision
+                    || head.rows_written < 0
+                    || head.rows_written as u64 > scan.rows
+                    || offset_invalid
+                {
+                    return Err(TxError::Abort(INTEGRITY.into()));
+                }
                 return Ok(head);
             }
             let mut output = run(
@@ -398,8 +432,8 @@ async fn prepare(
                 &tx,
                 tx.query(
                     "CREATE $row SET owner=$owner, title=$title, revision=$revision,
-                     fields=$fields, row_count=$count, rows_written=0, ready=false,
-                     source_hash=$hash, source_bytes=$bytes, delimiter=$delimiter,
+                     fields=$fields, row_count=$count, rows_written=0, committed_offset=0,
+                     ready=false, source_hash=$hash, source_bytes=$bytes, delimiter=$delimiter,
                      imported_at=time::now() RETURN NONE",
                 )
                 .bind(("row", row))
@@ -408,7 +442,7 @@ async fn prepare(
                 .bind(("revision", revision.to_owned()))
                 .bind(("fields", scan.fields.clone()))
                 .bind(("count", scan.rows as i64))
-                .bind(("hash", request.sha256.to_ascii_lowercase()))
+                .bind(("hash", expected_hash.clone()))
                 .bind(("bytes", request.size_bytes as i64))
                 .bind(("delimiter", char::from(scan.delimiter).to_string())),
             )
@@ -416,6 +450,10 @@ async fn prepare(
             Ok(StagedHead {
                 ready: false,
                 rows_written: 0,
+                committed_offset: Some(0),
+                source_hash: expected_hash,
+                source_bytes: request.size_bytes as i64,
+                revision: revision.to_owned(),
             })
         }
     })
@@ -433,8 +471,11 @@ struct RowWrite {
 struct Batch {
     rows: Vec<RowWrite>,
     last: u64,
+    committed_offset: u64,
+    previous_offset: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_batches(
     file: File,
     validated: &Scan,
@@ -442,95 +483,203 @@ fn stream_batches(
     cancel: &AtomicBool,
     id: &str,
     already_written: u64,
+    expected_offset: Option<u64>,
     output: &mpsc::Sender<Batch>,
     grant: Option<&Grant>,
 ) -> Result<()> {
     let mut batch = Vec::new();
     let mut retained = 0;
     let mut last = already_written;
+    let mut last_offset = expected_offset.unwrap_or(0);
+    let mut batch_prev_offset = expected_offset;
     let cpu_limit = || grant.map_or(1_000, Grant::checkpoint_cpu);
     let mut cpu = CpuSlice::start(cpu_limit());
-    let streamed = scan(file, request, cancel, validated.delimiter, |number, row| {
-        if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
-            cpu.checkpoint(cancel, cpu_limit());
-        }
-        if number > already_written {
-            // Charge each String allocation and the record key as well as the
-            // UTF-8 payload. One wide row can fit independently of the batch.
-            let bytes = 128
-                + row
-                    .iter()
-                    .map(|value| value.len() + std::mem::size_of::<String>())
-                    .sum::<usize>();
-            if batch.len() >= MAX_BATCH_ROWS || retained + bytes > MAX_BATCH_BYTES {
-                output
-                    .blocking_send(Batch {
-                        rows: std::mem::take(&mut batch),
-                        last,
-                    })
-                    .map_err(|_| CsvImportError::Cancelled)?;
-                retained = 0;
+    let streamed = scan(
+        file,
+        request,
+        cancel,
+        validated.delimiter,
+        |number, byte_offset, row| {
+            if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
+                cpu.checkpoint(cancel, cpu_limit());
             }
-            retained += bytes;
-            last = number;
-            batch.push(RowWrite {
-                id: rid("analysis_csv_row", &csv_row_key(id, number)),
-                cells: row.iter().map(str::to_owned).collect(),
-            });
-        }
-        Ok(())
-    })?;
+            if already_written > 0 && number == already_written {
+                if let Some(expected) = expected_offset {
+                    if byte_offset != expected {
+                        return Err(CsvImportError::Integrity.into());
+                    }
+                }
+                last_offset = byte_offset;
+            }
+            if number > already_written {
+                // Charge each String allocation and the record key as well as the
+                // UTF-8 payload. One wide row can fit independently of the batch.
+                let bytes = 128
+                    + row
+                        .iter()
+                        .map(|value| value.len() + std::mem::size_of::<String>())
+                        .sum::<usize>();
+                if !batch.is_empty()
+                    && (batch.len() >= MAX_BATCH_ROWS || retained + bytes > MAX_BATCH_BYTES)
+                {
+                    output
+                        .blocking_send(Batch {
+                            rows: std::mem::take(&mut batch),
+                            last,
+                            committed_offset: last_offset,
+                            previous_offset: batch_prev_offset,
+                        })
+                        .map_err(|_| CsvImportError::Cancelled)?;
+                    batch_prev_offset = Some(last_offset);
+                    retained = 0;
+                }
+                retained += bytes;
+                last = number;
+                last_offset = byte_offset;
+                batch.push(RowWrite {
+                    id: rid("analysis_csv_row", &csv_row_key(id, number)),
+                    cells: row.iter().map(str::to_owned).collect(),
+                });
+            }
+            Ok(())
+        },
+    )?;
     cpu.checkpoint(cancel, cpu_limit());
     if &streamed != validated || already_written > streamed.rows {
         return Err(CsvImportError::Integrity.into());
     }
     if !batch.is_empty() {
         output
-            .blocking_send(Batch { rows: batch, last })
+            .blocking_send(Batch {
+                rows: batch,
+                last,
+                committed_offset: last_offset,
+                previous_offset: batch_prev_offset,
+            })
             .map_err(|_| CsvImportError::Cancelled)?;
     }
     Ok(())
+}
+
+#[derive(SurrealValue)]
+struct CheckpointHead {
+    ready: bool,
+    rows_written: i64,
+    committed_offset: Option<i64>,
+    row_count: i64,
+    source_hash: String,
+    revision: String,
 }
 
 async fn save_batch(
     repo: &Repository,
     owner: &str,
     id: &str,
+    source_hash: &str,
+    revision: &str,
     batch: Batch,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let batch = Arc::new(batch);
+    let source_hash = source_hash.to_owned();
+    let revision = revision.to_owned();
     run_tx(repo.db(), RetryPolicy::default(), |tx| {
         let batch = batch.clone();
+        let source_hash = source_hash.clone();
+        let revision = revision.clone();
         async move {
             if cancel.load(Ordering::Acquire) {
                 return Err(TxError::Abort(CANCELLED.into()));
             }
-            run(
+            let dataset = rid("analysis_dataset", id);
+            let mut out = run(
                 &tx,
                 tx.query(
-                    "LET $head=(SELECT ready, rows_written, row_count FROM ONLY $dataset WHERE owner=$owner);
-                     IF $head=NONE OR $head.row_count<$last { THROW 'analysis_csv_checkpoint_invalid'; };
-                     IF !$head.ready AND $head.rows_written<$last {
-                         IF $head.rows_written!=$previous { THROW 'analysis_csv_checkpoint_gap'; };
-                         INSERT INTO analysis_csv_row $rows ON DUPLICATE KEY UPDATE
-                             cells=$input.cells RETURN NONE;
-                         UPDATE $dataset SET rows_written=$last RETURN NONE;
-                     };",
+                    "SELECT ready, rows_written, committed_offset, row_count, source_hash, revision
+                     FROM ONLY $dataset WHERE owner=$owner",
                 )
-                .bind(("dataset", rid("analysis_dataset", id)))
-                .bind(("owner", owner.to_owned()))
-                .bind(("last", batch.last as i64))
-                .bind(("previous", (batch.last - batch.rows.len() as u64) as i64))
-                .bind(("rows", batch.rows.clone())),
+                .bind(("dataset", dataset.clone()))
+                .bind(("owner", owner.to_owned())),
             )
             .await?;
+            let Some(head) = take::<Option<CheckpointHead>>(&mut out, 0)? else {
+                return Err(TxError::Abort(INTEGRITY.into()));
+            };
+            let last = batch.last as i64;
+            let previous = (batch.last - batch.rows.len() as u64) as i64;
+            if head.row_count < last
+                || !head.source_hash.eq_ignore_ascii_case(&source_hash)
+                || head.revision != revision
+            {
+                return Err(TxError::Abort(INTEGRITY.into()));
+            }
+            if !head.ready && head.rows_written < last {
+                if head.rows_written != previous {
+                    return Err(TxError::Abort(INTEGRITY.into()));
+                }
+                if let (Some(expected_prev), Some(stored_offset)) =
+                    (batch.previous_offset, head.committed_offset)
+                {
+                    if stored_offset != expected_prev as i64 {
+                        return Err(TxError::Abort(INTEGRITY.into()));
+                    }
+                }
+                run(
+                    &tx,
+                    tx.query(
+                        "INSERT INTO analysis_csv_row $rows ON DUPLICATE KEY UPDATE
+                             cells=$input.cells RETURN NONE;
+                         UPDATE $dataset SET rows_written=$last, committed_offset=$offset RETURN NONE;",
+                    )
+                    .bind(("dataset", dataset))
+                    .bind(("last", last))
+                    .bind(("offset", batch.committed_offset as i64))
+                    .bind(("rows", batch.rows.clone())),
+                )
+                .await?;
+            }
             Ok(())
         }
     })
     .await
     .map(|_| ())
     .map_err(import_error)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct CsvImportFaults {
+    /// Cancel after committing at least this many rows.
+    pub interrupt_after_rows: Option<u64>,
+    /// Simulate disk-full (`CsvImportError::Capacity`) after committing at least this many rows.
+    pub disk_full_after_rows: Option<u64>,
+    /// Cancel right before atomic `ready=true` publish.
+    pub cancel_before_publish: bool,
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn import_csv_with_faults(
+    repo: &Repository,
+    owner: &str,
+    request: &CsvUploadRequest,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    auth: Auth<'_>,
+    grant: Option<Arc<Grant>>,
+    faults: CsvImportFaults,
+) -> Result<DatasetRef> {
+    import_csv_inner(
+        repo,
+        owner,
+        request,
+        path,
+        cancel,
+        auth,
+        grant,
+        Some(faults),
+    )
+    .await
 }
 
 /// Import the companion's own sealed staging file. Preflight verifies the
@@ -557,6 +706,27 @@ pub async fn import_csv_with_resources(
     auth: Auth<'_>,
     grant: Option<Arc<Grant>>,
 ) -> Result<DatasetRef> {
+    #[cfg(test)]
+    {
+        import_csv_inner(repo, owner, request, path, cancel, auth, grant, None).await
+    }
+    #[cfg(not(test))]
+    {
+        import_csv_inner(repo, owner, request, path, cancel, auth, grant).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_csv_inner(
+    repo: &Repository,
+    owner: &str,
+    request: &CsvUploadRequest,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    auth: Auth<'_>,
+    grant: Option<Arc<Grant>>,
+    #[cfg(test)] faults: Option<CsvImportFaults>,
+) -> Result<DatasetRef> {
     request.validate().map_err(|_| CsvImportError::Header)?;
     let _permit = repo
         .try_lock_analysis_import()
@@ -571,7 +741,7 @@ pub async fn import_csv_with_resources(
             let cpu_limit = || grant.as_deref().map_or(1_000, Grant::checkpoint_cpu);
             let mut cpu = CpuSlice::start(cpu_limit());
             let delimiter = detect_delimiter(&mut file, &request, &cancel)?;
-            let validated = scan(&mut file, &request, &cancel, delimiter, |number, _| {
+            let validated = scan(&mut file, &request, &cancel, delimiter, |number, _, _| {
                 if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
                     cpu.checkpoint(&cancel, cpu_limit());
                 }
@@ -584,18 +754,19 @@ pub async fn import_csv_with_resources(
         }
     })
     .await??;
-    let revision = hash(&[
-        "csv-v1",
-        &request.sha256.to_ascii_lowercase(),
-        &validated.delimiter.to_string(),
-    ]);
+    let source_hash = request.sha256.to_ascii_lowercase();
+    let revision = hash(&["csv-v1", &source_hash, &validated.delimiter.to_string()]);
     let id = hash(&["workstation-csv-v1", owner, &revision]);
     if cancel.load(Ordering::Acquire) {
         return Err(CsvImportError::Cancelled.into());
     }
+    ensure_checkpoint_schema(repo).await?;
     let head = prepare(repo, owner, &id, &revision, request, &validated, auth).await?;
     if !head.ready {
         let (send, mut batches) = mpsc::channel(2);
+        let expected_offset = head
+            .committed_offset
+            .and_then(|offset| u64::try_from(offset).ok());
         let parser = tokio::task::spawn_blocking({
             let id = id.clone();
             let request = request.clone();
@@ -609,6 +780,7 @@ pub async fn import_csv_with_resources(
                     &cancel,
                     &id,
                     head.rows_written as u64,
+                    expected_offset,
                     &send,
                     grant.as_deref(),
                 )
@@ -630,10 +802,32 @@ pub async fn import_csv_with_resources(
                     break;
                 }
             }
-            if let Err(error) = save_batch(repo, owner, &id, batch, &cancel).await {
+            let batch_last = batch.last;
+            if let Err(error) =
+                save_batch(repo, owner, &id, &source_hash, &revision, batch, &cancel).await
+            {
                 outcome = Err(error);
                 break;
             }
+            #[cfg(test)]
+            if let Some(faults) = faults {
+                if faults
+                    .disk_full_after_rows
+                    .is_some_and(|limit| batch_last >= limit)
+                {
+                    outcome = Err(CsvImportError::Capacity.into());
+                    break;
+                }
+                if faults
+                    .interrupt_after_rows
+                    .is_some_and(|limit| batch_last >= limit)
+                {
+                    outcome = Err(CsvImportError::Cancelled.into());
+                    break;
+                }
+            }
+            #[cfg(not(test))]
+            let _ = batch_last;
         }
         drop(batches);
         let parsed = parser.await?;
@@ -646,7 +840,10 @@ pub async fn import_csv_with_resources(
                 // The verified source did not survive the second pass. A new
                 // attempt must replace every potentially affected staged row.
                 repo.db()
-                    .query("UPDATE $row SET rows_written=0 WHERE !ready RETURN NONE")
+                    .query(
+                        "UPDATE $row SET rows_written=0, committed_offset=0
+                         WHERE !ready RETURN NONE",
+                    )
                     .bind(("row", rid("analysis_dataset", &id)))
                     .await?
                     .check()?;
@@ -654,9 +851,15 @@ pub async fn import_csv_with_resources(
             return Err(error);
         }
     }
+    #[cfg(test)]
+    if faults.is_some_and(|faults| faults.cancel_before_publish) {
+        return Err(CsvImportError::Cancelled.into());
+    }
     run_tx(repo.db(), RetryPolicy::default(), |tx| {
         let id = id.as_str();
         let cancel = &cancel;
+        let source_hash = source_hash.clone();
+        let revision = revision.clone();
         async move {
             authorize(&tx, owner, auth).await?;
             if cancel.load(Ordering::Acquire) {
@@ -666,10 +869,13 @@ pub async fn import_csv_with_resources(
                 &tx,
                 tx.query(
                     "UPDATE $row SET ready=true, imported_at=time::now()
-                     WHERE owner=$owner AND !ready AND rows_written=row_count RETURN NONE",
+                     WHERE owner=$owner AND !ready AND rows_written=row_count
+                     AND source_hash=$hash AND revision=$revision RETURN NONE",
                 )
                 .bind(("row", rid("analysis_dataset", id)))
-                .bind(("owner", owner.to_owned())),
+                .bind(("owner", owner.to_owned()))
+                .bind(("hash", source_hash))
+                .bind(("revision", revision)),
             )
             .await?;
             csv_dataset_in(&tx, owner, id)
@@ -706,7 +912,7 @@ mod tests {
             &request(input, CsvDelimiter::Comma),
             &AtomicBool::new(false),
             b',',
-            |id, row| {
+            |id, _, row| {
                 values.push((id, row.iter().map(str::to_owned).collect::<Vec<_>>()));
                 Ok(())
             },
@@ -732,7 +938,7 @@ mod tests {
                 &request(data, CsvDelimiter::Comma),
                 &AtomicBool::new(false),
                 b',',
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
             )
             .unwrap_err();
             assert!(error.downcast_ref::<CsvImportError>().is_some());
@@ -772,7 +978,7 @@ mod tests {
                 &declaration,
                 &AtomicBool::new(false),
                 b',',
-                |_, _| Ok(())
+                |_, _, _| Ok(())
             )
             .unwrap_err()
             .downcast_ref::<CsvImportError>(),
@@ -784,7 +990,7 @@ mod tests {
                 &declaration,
                 &AtomicBool::new(true),
                 b',',
-                |_, _| Ok(())
+                |_, _, _| Ok(())
             )
             .unwrap_err()
             .downcast_ref::<CsvImportError>(),
@@ -797,7 +1003,7 @@ mod tests {
                 &request(data.as_bytes(), CsvDelimiter::Comma),
                 &AtomicBool::new(false),
                 b',',
-                |_, _| Ok(())
+                |_, _, _| Ok(())
             )
             .unwrap_err()
             .downcast_ref::<CsvImportError>(),

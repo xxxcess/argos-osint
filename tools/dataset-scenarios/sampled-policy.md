@@ -37,7 +37,10 @@ order. Use a private working directory for the inputs.
 
 The `sampled-field-comparison-v1` report contains a model identity, table ID,
 primary-only and expanded decisions, and a bounded candidate list. Field indices
-are zero-based. No header or cell contents are exported. Each lens contributes at
+are zero-based and follow the validated plan's canonical field order when
+admitted, otherwise the original proposal order. The candidate `stage`
+distinguishes plan rejection, missing observation, scorer rejection and
+scores below or above the strict cutoff. No header or cell contents are exported. Each lens contributes at
 most one primary and two alternatives. Change varies only the measure. Link
 uses ranked pairs that passed the same evidence checks. Both arms share one
 profile, sample, recipe validation and model. A null score indicates no

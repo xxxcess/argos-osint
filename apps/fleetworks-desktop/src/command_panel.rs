@@ -590,6 +590,7 @@ mod tests {
         let all = entries(true);
         for connected in [false, true] {
             assert_eq!(labels(&filter(entries(connected), "Act"))[0], "Actors");
+            assert!(filter(entries(connected), "roles").is_empty());
         }
         assert_eq!(
             labels(&filter(all.clone(), "actor maintenance"))[0],

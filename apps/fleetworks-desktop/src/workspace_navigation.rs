@@ -33,7 +33,7 @@ impl WorkspaceRoute {
         Self::Bbk,
     ];
     pub(crate) const LIBRARY: [Self; 3] = [Self::Datasets, Self::Actors, Self::Collections];
-    pub(crate) const SYSTEM: [Self; 4] = [Self::Jobs, Self::Tools, Self::Roles, Self::Vault];
+    pub(crate) const SYSTEM: [Self; 3] = [Self::Jobs, Self::Tools, Self::Vault];
 
     pub(crate) fn page(self) -> Page {
         match self {

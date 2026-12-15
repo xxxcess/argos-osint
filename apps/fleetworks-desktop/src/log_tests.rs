@@ -642,12 +642,12 @@ fn actual_shell_log_disclosure_reads_safe_logs_and_fences_hidden_replies() {
         .follow()
         .expect("visible finite follow");
     let (x, y) = runtime
-        .find("nav-roles")
+        .find("nav-tools")
         .expect("current sidebar navigation");
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     runtime.frame(0.75);
-    assert_eq!(runtime.state.page, crate::app::Page::Models);
+    assert_eq!(runtime.state.page, crate::app::Page::Tools);
     assert!(!runtime.state.scoped_logs.following && !runtime.state.scoped_logs.busy());
     runtime.state.complete_scoped_logs(
         pending,

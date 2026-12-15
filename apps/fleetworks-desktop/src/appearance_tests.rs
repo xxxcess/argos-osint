@@ -123,7 +123,7 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         let page_tab = format!("nav-{}", WorkspaceRoute::from_page(page).key());
         for key in ["inbox-toggle".to_owned(), "nav-today".to_owned()]
             .into_iter()
-            .chain([page_tab])
+            .chain((page != Page::Models).then_some(page_tab))
         {
             let satin_box = satin
                 .presented(&key)

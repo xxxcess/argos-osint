@@ -14,7 +14,7 @@ Revision 3 defines the native workspace target for macOS and Linux. Each route o
 | Vigil | Observations and current timeline with actual collection state, freshness and coverage. | Current, Files, Network, History and Tools lenses. Inspect exact observation IDs, open interval details, review and ask from authorized source actions. |
 | BBK | Board-first Classic or replay. | Turn and clock selection, authorized perspectives, recorded decisions and Laboratory. |
 | Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
-| System | Collapsed group containing Jobs, Tools, Roles and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration, model assignment capabilities and guarded keys. |
+| System | Collapsed group containing Jobs, Tools and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration and guarded keys. |
 | Assistant | General starters. | The shared source-scoped conversation opens from an admitted source. |
 | Settings | Secondary native window with General and Workstation tabs. General keeps display preferences collapsed. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
 

@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_keeps_standard_dismissal_and_roles_navigation() {
+    fn settings_keeps_standard_dismissal_and_system_omits_roles() {
         let mut state = crate::tests::registered_fixture();
         state.settings_open = true;
         let current_page = state.page;
@@ -759,11 +759,12 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
-        let (x, y) = runtime.find("nav-roles").expect("Roles in navigation");
+        assert!(runtime.find("nav-roles").is_none());
+        let (x, y) = runtime.find("nav-tools").expect("Tools in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
-        assert_eq!(runtime.state.page, Page::Models);
+        assert_eq!(runtime.state.page, Page::Tools);
         assert!(!runtime.state.settings_open);
     }
 

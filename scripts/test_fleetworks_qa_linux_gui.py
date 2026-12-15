@@ -9,25 +9,22 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
 
 import fleetworks_qa_ipc_observer as observer
 import fleetworks_qa_linux_gui as linux_gui
 import fleetworks_qa_smoke as smoke
 
 
-class QaButtonTests(unittest.TestCase):
-    def test_only_retry_before_action_delivery(self):
-        node = Mock()
-        action = Mock()
-        node.queryAction.side_effect = [NotImplementedError, action, action]
-        self.assertIsNone(linux_gui.activate_button(node, "attach"))
-        action.doAction.assert_not_called()
-        self.assertTrue(linux_gui.activate_button(node, "attach"))
-        action.doAction.assert_called_once_with(0)
-        action.doAction.side_effect = NotImplementedError
-        with self.assertRaises(NotImplementedError):
-            linux_gui.activate_button(node, "attach")
+class HealthNavigationTests(unittest.TestCase):
+    def test_gateway_search_reverses_at_boundaries_and_stops_on_the_check(self):
+        previous = "workstation-health-previous"
+        following = "workstation-health-next"
+        gateway = "readiness-trigger-gateway"
+        self.assertEqual(linux_gui.gateway_step({previous}, "next"), previous)
+        self.assertEqual(linux_gui.gateway_step({following}, "previous"), following)
+        self.assertEqual(linux_gui.gateway_step({following, previous}, "previous"), previous)
+        self.assertEqual(linux_gui.gateway_step({following, gateway}, "next"), gateway)
+        self.assertIsNone(linux_gui.gateway_step(set(), "next"))
 
 
 class QaLinuxGuiMemoryTests(unittest.TestCase):

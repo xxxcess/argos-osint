@@ -320,16 +320,15 @@ def settled_turn(pages, first, expected_state, *, timing=""):
     return {**final, "terminal_events": len(terminal)}
 
 
-def activate_button(node, key):
-    # A refreshed control can lose its Action interface between lookup and activation.
-    # Retry discovery only before sending the action, never replay a delivered click.
-    try:
-        action = node.queryAction()
-    except NotImplementedError:
-        return None
-    if not action.doAction(0):
-        raise RuntimeError(f"Fleetworks could not activate {key}")
-    return True
+def gateway_step(available, direction):
+    """Follow the current layout, reversing at a boundary if checks reordered."""
+    if "readiness-trigger-gateway" in available:
+        return "readiness-trigger-gateway"
+    for side in (direction, "previous" if direction == "next" else "next"):
+        key = f"workstation-health-{side}"
+        if key in available:
+            return key
+    return None
 
 
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
@@ -375,7 +374,9 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
             node = find(key, label=label, button=True)
             if node is None:
                 return None
-            return activate_button(node, key)
+            if not node.queryAction().doAction(0):
+                raise RuntimeError(f"Fleetworks could not activate {key}")
+            return True
 
         wait_for(activate, app, key, timeout=timeout)
 
@@ -549,19 +550,26 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         # Select the real readiness source. Health cards are paged by available width.
         button("today-health-details", "Health details", timeout=8)
 
-        def gateway_or_next():
-            gateway = find("readiness-trigger-gateway", button=True)
-            return gateway if gateway is not None else find("workstation-health-next", button=True)
+        direction = "next"
+        controls = {"readiness-trigger-gateway", "workstation-health-previous", "workstation-health-next"}
+
+        def health_action():
+            nodes = find_many(controls, controls)
+            key = gateway_step(nodes, direction)
+            if key is None:
+                return None
+            return key, nodes[key]
 
         for _ in range(12):
-            node = wait_for(gateway_or_next, app, "Gateway check or next health page",
-                            timeout=8, retry_stale_node=True)
-            if node.get_accessible_id() == "readiness-trigger-gateway":
-                require(node.queryAction().doAction(0), "Could not select Gateway")
+            key, node = wait_for(health_action, app, "Gateway check or health navigation",
+                                 timeout=8, retry_stale_node=True)
+            require(node.queryAction().doAction(0), f"Could not activate {key}")
+            if key == "readiness-trigger-gateway":
                 break
-            button("workstation-health-next", timeout=4)
-            time.sleep(0.25)
-        wait_for(lambda: find("readiness-details-gateway"), app, "expanded Gateway", timeout=8)
+            direction = key.rsplit("-", 1)[1]
+            time.sleep(0.3)
+        wait_for(lambda: find("readiness-details-gateway"), app, "expanded Gateway", timeout=8,
+                 retry_stale_node=True)
 
     def shown_drawer():
         drawer = find(DRAWER)
@@ -677,7 +685,25 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
 
     def attach_gateway():
         require(shown_composer() is None, "General must not expose a free-form editor")
-        button("inbox-qa-pin-source", timeout=110)
+        # History transitions replace the pin node. Require stable geometry on
+        # two fresh reads before issuing a single pointer click.
+        previous = None
+
+        def stable_pin():
+            nonlocal previous
+            try:
+                bounds = screen_bounds(find("inbox-qa-pin-source", button=True), atspi)
+            except NotImplementedError:
+                # AT-SPI can drop the Component interface on a retiring node.
+                bounds = None
+            stable = bounds == previous
+            previous = bounds
+            return bounds if stable else None
+
+        x, y, width, height = wait_for(stable_pin, app, "visible attachment control",
+                                       timeout=110, retry_stale_node=True)
+        subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+                        "click", "1"], check=True, timeout=5)
         wait_for(lambda: find("inbox-qa-attached-source", label="Attached evidence: Readiness: gateway"),
                  app, "explicit Gateway attachment", timeout=8, retry_stale_node=True)
 

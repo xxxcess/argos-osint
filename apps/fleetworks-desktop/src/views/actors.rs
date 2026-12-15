@@ -52,8 +52,7 @@ fn panel(kit: &Kit) -> El {
         .gap(8.0)
         .padding(12.0)
         .radius(9.0)
-        .fill(kit.c.layer_02)
-        .border(1.0, kit.c.border_base)
+        .fill(kit.c.surface_base)
 }
 
 fn bars<'a>(
@@ -196,7 +195,7 @@ fn control(key: &str, label: &str, active: bool, kit: &Kit) -> El {
             if active {
                 StatusTone::Cyan.border()
             } else {
-                kit.c.border_base
+                rune::Color::TRANSPARENT
             },
         )
         .hover(kit.c.hover)

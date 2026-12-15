@@ -324,7 +324,7 @@ pub(crate) fn interactive_tile(
     if selected {
         canvas_tile(tile, true, preferences)
     } else {
-        glass(tile, GlassSurface::Control, preferences).hover(control_tint(
+        glass_panel(tile, preferences).hover(control_tint(
             theme::hex(theme::SURFACE_ELEVATED),
             preferences,
         ))

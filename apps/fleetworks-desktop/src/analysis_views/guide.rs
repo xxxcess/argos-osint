@@ -42,7 +42,12 @@ fn coverage(key: &str, label: &str, observed: u64, remaining: u64, kit: &Kit) ->
     )
 }
 
-fn source(dataset: &DatasetRef, profile: &DatasetProfile, kit: &Kit) -> El {
+fn source(
+    dataset: &DatasetRef,
+    profile: &DatasetProfile,
+    state_preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let meaning = match &dataset.key {
         DatasetKey::Actors => {
             "These records describe the actor catalog. A shared name alone cannot establish identity."
@@ -75,7 +80,28 @@ fn source(dataset: &DatasetRef, profile: &DatasetProfile, kit: &Kit) -> El {
         .map(|c| c.name.clone())
         .collect();
     if !fields.is_empty() {
-        body = body.child(super::field_chips(&fields, kit).key("analysis-guide-fields"));
+        let mut strip = rune::row()
+            .key("analysis-guide-fields")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0);
+        for (index, name) in fields.into_iter().enumerate() {
+            strip = strip.child(
+                ActionButton::new(name)
+                    .key(format!("analysis-guide-column-{index}"))
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press(move |state: &mut State| {
+                        state.analysis.guide_field = index;
+                        state.analysis.guide_step = 1;
+                        state.reveal_control("analysis-guide-next");
+                    })
+                    .build(kit, state_preferences, None)
+                    .max_w(210.0),
+            );
+        }
+        body = body
+            .child(quiet("Select a field to check its coverage.", kit).wrap())
+            .child(strip);
     }
     if let Some(total) = profile.total_rows.filter(|total| *total >= rows) {
         body = body
@@ -139,36 +165,42 @@ pub(super) fn view(
     let count = profile.columns.len();
     let last = if rows == 0 || count == 0 { 0 } else { 2 };
     let step = state.analysis.guide_step.min(last);
-    let title = [
+    let titles = [
         "What does a row represent?",
         "How complete is this field?",
         "What can we ask next?",
-    ][step];
+    ];
+    let Some(chapter) = crate::presentation::Chapter::at(&titles[..=last], step) else {
+        return rune::col();
+    };
     let mut card = rune::col()
         .key("analysis-guide")
         .min_w(0.0)
         .w_full()
         .gap(9.0)
         .child(
-            heading(format!("{} of {}  ·  {title}", step + 1, last + 1), kit)
-                .role("status")
-                .wrap(),
+            heading(
+                format!("{}  ·  {}", chapter.progress(), chapter.selected),
+                kit,
+            )
+            .role("status")
+            .wrap(),
         );
     let mut controls = rune::row().center_y().gap(7.0).flex_wrap();
-    if step > 0 {
+    if let Some(previous) = chapter.previous() {
         controls = controls.child(
             ActionButton::new("Back")
                 .key("analysis-guide-back")
                 .finish(MetalFinish::Gunmetal)
                 .on_press(move |state: &mut State| {
-                    state.analysis.guide_step = step - 1;
+                    state.analysis.guide_step = previous;
                     state.reveal_control("analysis-guide-next");
                 })
                 .build(kit, preferences, None),
         );
     }
     if step == 0 {
-        card = card.child(source(dataset, profile, kit));
+        card = card.child(source(dataset, profile, preferences, kit));
     } else if step == 1 {
         let index = state.analysis.guide_field.min(count - 1);
         let field = &profile.columns[index];
@@ -252,7 +284,7 @@ pub(super) fn view(
     } else {
         card = card.child(line("No analysis was recommended. Open Columns below to review which fields could answer your question.",kit).wrap());
     }
-    if step < last {
+    if let Some(next) = chapter.next() {
         controls = controls.child(
             ActionButton::new(if step == 0 {
                 "Explore a field"
@@ -261,8 +293,8 @@ pub(super) fn view(
             })
             .key("analysis-guide-next")
             .on_press(move |state: &mut State| {
-                state.analysis.guide_step = step + 1;
-                state.reveal_control(if step + 1 == last {
+                state.analysis.guide_step = next;
+                state.reveal_control(if next == last {
                     "analysis-guide-back"
                 } else {
                     "analysis-guide-next"

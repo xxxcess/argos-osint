@@ -269,7 +269,7 @@ pub(crate) fn view(
                         .child(primary)
                         .children(
                             (content_width >= SIDE_BY_SIDE_WIDTH)
-                                .then(|| crate::orbit::today_horizon(content_width / 3.0)),
+                                .then(|| crate::orbit::today_horizon(content_width / 4.0).h(56.0)),
                         )
                 }))
                 .child(
@@ -357,21 +357,16 @@ pub(crate) fn view(
             preferences,
         );
     let active = active_work(state, preferences, kit);
-    let resume = continue_working(state, preferences, kit);
-    let secondary = rune::col()
-        .min_w(0.0)
-        .gap(GAP)
-        .children(resume)
-        .child(active);
+    let mut resume = continue_working(state, preferences, kit);
     let attention = needs_attention(state, preferences, kit);
-    let work = if content_width >= SIDE_BY_SIDE_WIDTH {
-        let column = (content_width - GAP) / 2.0;
-        rune::row()
-            .items_start()
-            .child(attention.w(column).min_w(0.0).shrink())
-            .child(secondary.w(column).min_w(0.0).shrink())
+    let wide = content_width >= SIDE_BY_SIDE_WIDTH;
+    let work = if wide {
+        dashboard_row(content_width, active, attention)
     } else {
-        rune::col().child(attention).child(secondary)
+        rune::col()
+            .child(attention)
+            .children(resume.take())
+            .child(active)
     }
     .w_full()
     .min_w(0.0)
@@ -380,7 +375,7 @@ pub(crate) fn view(
         .layout_size("native-canvas")
         .map_or(480.0, |size| size[1]);
     let activity_height = (height - 210.0).clamp(270.0, 300.0);
-    let count = state.workstation_activity.loaded_count();
+    let count = state.workstation_activity.loaded_count(state);
     let activity = Button::new(format!("Recent activity ({count})"))
         .variant(ButtonVariant::Ghost)
         .on_press(|state: &mut State| {
@@ -390,6 +385,26 @@ pub(crate) fn view(
         .key("workstation-activity-toggle")
         .self_start()
         .expanded(state.workstation_status.activity_open);
+    // Keep the full activity feed at canvas width for its search, filters and keyboard navigation.
+    let activity = if wide {
+        let mut recent = rune::col()
+            .key("today-recent-activity")
+            .min_w(0.0)
+            .gap(6.0)
+            .padding(10.0)
+            .radius(12.0)
+            .child(activity);
+        if !state.workstation_status.activity_open {
+            recent = recent.child(crate::workstation_activity::preview(state, kit));
+        }
+        let recent = material::glass_panel(recent, preferences);
+        match resume {
+            Some(resume) => dashboard_row(content_width, resume, recent),
+            None => recent.w_full(),
+        }
+    } else {
+        activity
+    };
     let offset = Rc::clone(&state.workstation_status.scroll);
 
     rune::col()
@@ -421,6 +436,16 @@ pub(crate) fn view(
         )
 }
 
+fn dashboard_row(width: f32, left: El, right: El) -> El {
+    let column = (width - GAP) / 2.0;
+    rune::row()
+        .w_full()
+        .gap(GAP)
+        .items_start()
+        .child(left.w(column).min_w(0.0).shrink())
+        .child(right.w(column).min_w(0.0).shrink())
+}
+
 impl State {
     pub(crate) fn expand_today_health(&mut self, tx: &mut Tx) {
         self.workstation_status.health_open = true;
@@ -436,6 +461,11 @@ fn queue_count(count: u64, filter: crate::inbox::TriageFilter, kit: &Kit) -> El 
         TriageFilter::Attention => ("Vigil warnings", &icons::ALERT, StatusTone::Warn),
         TriageFilter::Active => ("Active jobs", &icons::JOBS, StatusTone::Info),
         TriageFilter::Reviewed => ("Reviewed sources", &icons::CHECK, StatusTone::Ok),
+    };
+    let label = if count == 1 {
+        label.trim_end_matches('s')
+    } else {
+        label
     };
     let scope = if filter == TriageFilter::Active {
         "Workstation"
@@ -568,7 +598,7 @@ fn section_title(kit: &Kit) -> El {
                 .a11y_hidden(),
         )
         .child(
-            rune::text("Jobs in progress")
+            rune::text("Active work")
                 .key("workstation-active-work-heading")
                 .role("heading")
                 .font(kit.ty.body_medium)

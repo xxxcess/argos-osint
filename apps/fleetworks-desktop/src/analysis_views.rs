@@ -41,6 +41,7 @@ use crate::app::State;
 use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
+use crate::presentation::comparison;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
@@ -1460,7 +1461,14 @@ fn product_overview(
                 finding_coverage(run.lens, finding).map(|coverage| quiet(coverage, kit).wrap()),
             ),
     );
-    summary = summary.children(brief::reading(finding, modal.table, kit));
+    let counts = finding
+        .chart
+        .as_ref()
+        .filter(|_| modal.compare_finding == Some(index))
+        .and_then(comparison::count_chart);
+    if counts.is_none() {
+        summary = summary.children(brief::reading(finding, modal.table, kit));
+    }
 
     let supplement = run
         .findings
@@ -1523,7 +1531,7 @@ fn product_overview(
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
     if let Some(chart) = &finding.chart {
-        let chart_controls = [(false, "Chart"), (true, "Table")].into_iter().fold(
+        let mut chart_controls = [(false, "Chart"), (true, "Table")].into_iter().fold(
             rune::row()
                 .gap(6.0)
                 .flex_wrap()
@@ -1548,6 +1556,30 @@ fn product_overview(
                 )
             },
         );
+        if let Some(kind) = comparison::comparison(chart) {
+            let showing = counts.is_some();
+            let (label, cue) = kind.guidance(showing);
+            chart_controls = chart_controls.child(
+                ActionButton::new(label)
+                    .key("analysis-product-compare")
+                    .on_press(move |state: &mut State| {
+                        if let Some(modal) = &mut state.analysis.product_modal {
+                            modal.compare_finding = (!showing).then_some(index);
+                        }
+                    })
+                    .build(kit, preferences, None)
+                    .checked(showing),
+            );
+            if showing {
+                summary = summary.child(
+                    quiet(cue, kit)
+                        .key("analysis-brief-reading")
+                        .role("status")
+                        .wrap_anywhere(),
+                );
+            }
+        }
+        let chart = counts.as_ref().unwrap_or(chart);
         summary =
             summary
                 .child(chart_controls)

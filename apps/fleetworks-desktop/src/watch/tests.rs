@@ -404,6 +404,12 @@ fn replay_timeline_and_feed_select_one_read_only_summary() {
         let mut app = runtime("replay", size);
         app.set_system_reduced_motion(true);
         assert!(app.find("watch-timeline-22").is_none());
+        let original = app.state.watch.selected;
+        press(&mut app, "watch-replay-older");
+        assert_ne!(app.state.watch.selected, original);
+        press(&mut app, "watch-replay-newer");
+        assert_eq!(app.state.watch.selected, original);
+        assert!(!app.state.vigil_inspector_open());
         assert!(app.find("watch-replay-receipt").is_none());
         press(&mut app, "watch-replay-details");
         assert!(app.find("watch-replay-receipt").is_some());
@@ -413,6 +419,7 @@ fn replay_timeline_and_feed_select_one_read_only_summary() {
         assert!(!app.state.vigil_inspector_open());
         press(&mut app, "watch-replay-warnings");
         assert!(app.find("watch-replay-outside").is_some());
+        assert!(app.find("watch-replay-position").is_none());
         assert!(app.find("watch-record-20").is_none());
         assert!(!app.state.watch.warnings_only);
         press(&mut app, "watch-inspect-21");

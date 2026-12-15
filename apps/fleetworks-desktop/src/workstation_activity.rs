@@ -217,8 +217,16 @@ pub(crate) struct ActivityState {
 }
 
 impl ActivityState {
-    pub(crate) fn loaded_count(&self) -> usize {
-        self.events.len()
+    pub(crate) fn loaded_count(&self, state: &State) -> usize {
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.matches(state))
+        {
+            self.events.len()
+        } else {
+            0
+        }
     }
 
     pub(crate) fn restore_scroll(&self, tx: &mut Tx) {
@@ -624,6 +632,57 @@ impl State {
             observe_at(self, time, None);
         }
     }
+}
+
+// Only project events already visible in this connection's retained window.
+// Do not drain queued arrivals or alter the full feed's filter or scroll anchor.
+fn recent_events(state: &State) -> Vec<&Event> {
+    let activity = &state.workstation_activity;
+    if activity.loaded_count(state) == 0 {
+        return Vec::new();
+    }
+    let mut recent: Vec<_> = activity.events.iter().collect();
+    recent.sort_unstable_by_key(|event| std::cmp::Reverse((event.at, event.sequence)));
+    recent.truncate(3);
+    recent
+}
+
+pub(crate) fn preview(state: &State, kit: &Kit) -> El {
+    let events = recent_events(state);
+    if events.is_empty() {
+        return crate::views::quiet("No activity to show yet.", kit).wrap();
+    }
+    rune::col()
+        .w_full()
+        .gap(6.0)
+        .children(events.into_iter().map(|event| {
+            rune::row()
+                .key(format!("today-recent-{}", event.sequence))
+                .center_y()
+                .w_full()
+                .min_h(28.0)
+                .gap(8.0)
+                .child(
+                    rune::icon(event.source.icon(), 14.0)
+                        .color(event.tone.fg())
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::text(event.title.clone())
+                        .font(kit.ty.ui)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .wrap_anywhere(),
+                )
+                .child(crate::views::quiet(
+                    event
+                        .at
+                        .with_timezone(&Local)
+                        .format("%b %-d · %H:%M")
+                        .to_string(),
+                    kit,
+                ))
+        }))
 }
 
 pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

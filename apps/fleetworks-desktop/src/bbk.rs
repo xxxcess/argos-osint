@@ -228,10 +228,14 @@ pub(crate) struct Timeline {
 impl Timeline {
     #[must_use]
     pub(crate) fn current(&self) -> Option<&TurnRecord> {
+        Some(self.chapter()?.selected)
+    }
+
+    pub(crate) fn chapter(&self) -> Option<crate::presentation::Chapter<'_, TurnRecord>> {
         if self.restore_turn.is_some() && self.next_after_turn.is_some() {
             return None;
         }
-        self.turns.get(self.selected)
+        crate::presentation::Chapter::at(&self.turns, self.selected)
     }
 
     fn select_loaded_turn(&mut self, first_page: bool) {

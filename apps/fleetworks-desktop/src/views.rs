@@ -2012,16 +2012,23 @@ pub(crate) fn actors_view(
     let results = if !state.brain.showing_detail && !rows.is_empty() {
         rune::col()
             .gap(4.0)
-            .children(actors::types_overview(rows, kit))
+            .child(quiet(format!("{} loaded", rows.len()), kit).role("status"))
             .child(
                 Collapsible::new("Coverage details", state.brain.coverage_open)
                     .ghost()
-                    .child(actors::coverage(state, kit))
+                    .child(
+                        rune::col()
+                            .w_full()
+                            .gap(8.0)
+                            .children(actors::types_overview(rows, kit))
+                            .child(actors::coverage(state, kit)),
+                    )
                     .on_toggle(|state: &mut State| {
                         state.brain.coverage_open = !state.brain.coverage_open;
                     })
                     .build(kit),
             )
+            .children(compact.is_none().then(|| actors::directory_header(kit)))
             .child(records)
     } else {
         records
@@ -2201,6 +2208,7 @@ fn actor_record(
     let selected = expanded || (index.is_some() && state.brain.highlighted == index);
     let id = hit.actor_id.clone();
     let key_id = id.clone();
+    let directory = compact.is_none() && !state.brain.showing_detail;
     let tile = rune::row()
         .w_full()
         .padding(8.0)
@@ -2221,27 +2229,7 @@ fn actor_record(
             },
             preferences,
         ))
-        .child(
-            rune::row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    rune::text(hit.label.clone())
-                        .min_w(0.0)
-                        .font(kit.ty.ui_medium)
-                        .color(kit.c.text_base)
-                        .wrap_anywhere(),
-                )
-                .children(
-                    hit.actor_type
-                        .as_deref()
-                        .filter(|value| !value.trim().is_empty())
-                        .map(|value| quiet(value, kit).wrap_anywhere()),
-                ),
-        )
+        .child(actors::directory_entry(hit, directory, kit))
         .child(
             rune::icon(
                 if expanded {
@@ -2256,6 +2244,11 @@ fn actor_record(
         )
         .key(format!("actor-hit-{}", hit.actor_id))
         .role("button")
+        .description(if hit.countries.is_empty() {
+            "Countries unavailable".to_owned()
+        } else {
+            format!("Countries listed · {}", hit.countries.join(" · "))
+        })
         .label(
             match hit
                 .actor_type

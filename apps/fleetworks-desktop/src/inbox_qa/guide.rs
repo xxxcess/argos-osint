@@ -136,14 +136,16 @@ pub(super) fn view(qa: &InboxQa, turn: &QaTurn, kit: &Kit) -> Option<El> {
         .as_ref()
         .filter(|p| p.matches(turn))
         .map(|p| p.index);
-    let finding = turn.findings.get(index.unwrap_or_default())?;
+    let count = turn.findings.len().min(MAX_STEPS);
+    let chapter =
+        crate::presentation::Chapter::at(&turn.findings[..count], index.unwrap_or_default())?;
+    let finding = chapter.selected;
     let mut pane = rune::col().w_full().min_w(0.0).gap(5.0);
     if let Some(chart) = visual(finding, kit) {
         pane = pane.child(chart);
     }
     let mut controls = rune::row().w_full().min_w(0.0).gap(4.0).flex_wrap();
-    if let Some(i) = index {
-        let count = turn.findings.len().min(MAX_STEPS);
+    if index.is_some() {
         let age = match finding.provenance {
             Some(QaEvidenceProvenance::PreviousObservation) => "Previous reading",
             Some(QaEvidenceProvenance::Historical { has_gaps: true, .. }) => "History with gaps",
@@ -151,8 +153,8 @@ pub(super) fn view(qa: &InboxQa, turn: &QaTurn, kit: &Kit) -> Option<El> {
             _ => "Observed",
         };
         let heading = format!(
-            "{} of {count} · {} · {age} {}",
-            i + 1,
+            "{} · {} · {age} {}",
+            chapter.progress(),
             finding.label,
             finding.observed_at
         );
@@ -178,23 +180,17 @@ pub(super) fn view(qa: &InboxQa, turn: &QaTurn, kit: &Kit) -> Option<El> {
                     .wrap_anywhere(),
             );
         }
-        if i > 0 {
+        if let Some(previous) = chapter.previous() {
             controls = controls.child(action(
                 turn,
                 "Back",
                 "inbox-qa-guide-back",
-                Some(i - 1),
+                Some(previous),
                 kit,
             ));
         }
-        if i + 1 < count {
-            controls = controls.child(action(
-                turn,
-                "Next",
-                "inbox-qa-guide-next",
-                Some(i + 1),
-                kit,
-            ));
+        if let Some(next) = chapter.next() {
+            controls = controls.child(action(turn, "Next", "inbox-qa-guide-next", Some(next), kit));
         }
         controls = controls.child(action(turn, "Hide explanation", TOGGLE, None, kit));
     } else {

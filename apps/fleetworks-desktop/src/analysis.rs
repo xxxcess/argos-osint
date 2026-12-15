@@ -92,6 +92,7 @@ pub(crate) struct ProductModal {
     pub(crate) finding: Option<usize>,
     pub(crate) mark: Option<usize>,
     pub(crate) table: bool,
+    pub(crate) compare_finding: Option<usize>,
     from_inbox: bool,
     ask_on_load: bool,
     require_publication: bool,
@@ -1056,6 +1057,7 @@ impl State {
                 finding: None,
                 mark: None,
                 table: false,
+                compare_finding: None,
                 from_inbox: false,
                 ask_on_load: false,
                 require_publication: true,
@@ -1079,6 +1081,7 @@ impl State {
                     finding: None,
                     mark: None,
                     table: false,
+                    compare_finding: None,
                     from_inbox: false,
                     ask_on_load: false,
                     require_publication: false,
@@ -1152,6 +1155,7 @@ impl State {
                 finding: None,
                 mark: None,
                 table: false,
+                compare_finding: None,
                 from_inbox,
                 ask_on_load: ask,
                 require_publication: true,
@@ -1189,6 +1193,7 @@ impl State {
                 finding: None,
                 mark: None,
                 table: false,
+                compare_finding: None,
                 from_inbox: false,
                 ask_on_load: false,
                 require_publication: false,
@@ -1562,6 +1567,7 @@ impl State {
                 modal.view = ProductView::Overview;
             }
             modal.finding = Some(index);
+            modal.compare_finding = None;
             modal.mark = None;
             self.analysis.picker = None;
             if assistant_open {
@@ -2232,6 +2238,33 @@ mod tests {
         assert!(runtime("profiling", (640.0, 480.0))
             .find("analysis-guide")
             .is_none());
+    }
+
+    #[test]
+    fn product_comparison_keeps_the_original_rows_and_resets_on_selection() {
+        let mut view = runtime("product-change", (1280.0, 800.0));
+        press(&mut view, "analysis-product-compare");
+        assert_eq!(
+            view.state
+                .analysis
+                .product_modal
+                .as_ref()
+                .unwrap()
+                .compare_finding,
+            Some(0)
+        );
+        press(&mut view, "analysis-product-table");
+        assert!(view.find("analysis-product-table-mark-2").is_some());
+        view.update(|state, _| state.select_analysis_product_finding(0));
+        assert_eq!(
+            view.state
+                .analysis
+                .product_modal
+                .as_ref()
+                .unwrap()
+                .compare_finding,
+            None
+        );
     }
 
     #[test]

@@ -184,7 +184,7 @@ impl View<'_> {
         };
         let mut body = stack()
             .child(if replay {
-                heading("Decision replay", self.kit)
+                self.replay_heading(records)
             } else {
                 self.activity_heading("Observation timeline", "Saved observations")
             })

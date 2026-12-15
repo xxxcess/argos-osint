@@ -48,7 +48,6 @@ use crate::views::line;
 use crate::views::quiet;
 use crate::views::scroll;
 use crate::views::search_landing;
-use crate::visual_primitives::Segment;
 
 const TOOL_TILE_WIDTH: f32 = 168.0;
 const VAULT_TILE_WIDTH: f32 = 138.0;
@@ -1061,6 +1060,27 @@ fn jobs(state: &State, preferences: ViewPreferences, kit: &Kit, log_width: f32) 
         )
 }
 
+fn loaded_status_button(
+    group: Option<&'static str>,
+    count: usize,
+    selected: bool,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let label = group.unwrap_or("All");
+    let mut action = ActionButton::new(format!("{label}  {count}"))
+        .key(format!("jobs-loaded-{}", label.to_ascii_lowercase()))
+        .finish(MetalFinish::ObsidianPill)
+        .on_press(move |state: &mut State| state.backend.jobs_filter.group = group);
+    if selected {
+        action = action.icon(&icons::CHECK);
+    }
+    action.build(kit, preferences, None).label(format!(
+        "{label}, {count} loaded{}",
+        if selected { ", selected" } else { "" }
+    ))
+}
+
 fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let header_count = match (&state.scoped_jobs.page, state.scoped_jobs.status) {
@@ -1110,7 +1130,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     } else {
         None
     };
-    let mut body = rune::col().gap(12.0).child(ui_components::section_header(
+    let mut body = rune::col().gap(6.0).child(ui_components::section_header(
         Page::Jobs.icon(),
         Page::Jobs.title(),
         None,
@@ -1224,7 +1244,16 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 ("Completed", Vec::new()),
                 ("Other", Vec::new()),
             ];
+            let filter = &state.backend.jobs_filter;
+            let query = filter.search.text.trim().to_lowercase();
             for job in &jobs.rows {
+                // Only search values already visible on the collapsed row.
+                if !query.is_empty()
+                    && !job.display_name().to_lowercase().contains(&query)
+                    && !job.app.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
                 let group = match job.state.as_str() {
                     "running" => 0,
                     "queued" | "retry_scheduled" => 1,
@@ -1235,40 +1264,57 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 };
                 groups[group].1.push(job);
             }
-            let slate = theme::hex("#647587");
-            let segments = [
-                ("running", "Running", 0, theme::hex("#24DCE3")),
-                ("queued", "Queued", 1, slate),
-                ("paused", "Paused", 2, slate),
-                ("failed", "Failed", 3, theme::hex("#E5B869")),
-                ("completed", "Completed", 4, slate),
-                ("other", "Other", 5, slate),
-            ]
-            .map(|(key, label, index, color)| Segment {
-                key,
-                label,
-                count: groups[index].1.len() as u64,
-                color,
-                activate: None,
-            });
-            body = body.child(
-                rune::col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(quiet("Loaded jobs by status", kit))
-                    .child(crate::visual_primitives::proportional_bar(
-                        "jobs-status-bar",
-                        "Loaded jobs",
-                        &segments,
+            let search = TextInput::new(&filter.search)
+                .label("Search loaded jobs by name or app")
+                .placeholder("Search loaded jobs by name or app")
+                .width(None)
+                .on_edit(|state: &mut State| &mut state.backend.jobs_filter.search)
+                .build(kit)
+                .key("jobs-loaded-search")
+                .w_full();
+            let total = groups.iter().map(|(_, rows)| rows.len()).sum();
+            let mut statuses = rune::row()
+                .key("jobs-status-bar")
+                .role("group")
+                .label("Loaded jobs by status")
+                .gap(5.0)
+                .flex_wrap()
+                .child(loaded_status_button(
+                    None,
+                    total,
+                    filter.group.is_none(),
+                    preferences,
+                    kit,
+                ));
+            for (label, rows) in &groups {
+                let label = *label;
+                let selected = filter.group == Some(label);
+                if selected || !rows.is_empty() {
+                    statuses = statuses.child(loaded_status_button(
+                        Some(label),
+                        rows.len(),
+                        selected,
+                        preferences,
                         kit,
-                    )),
-            );
+                    ));
+                }
+            }
+            body = body
+                .child(material::glass_control(search, preferences))
+                .child(statuses);
+            let mut any_visible = false;
             // Keep every row under the same parent when refreshed jobs move between groups.
-            for (label, rows) in groups.into_iter().filter(|(_, rows)| !rows.is_empty()) {
+            for (label, rows) in groups.into_iter().filter(|(label, rows)| {
+                !rows.is_empty() && filter.group.is_none_or(|selected| selected == *label)
+            }) {
+                any_visible = true;
                 body = body.child(jobs_group_heading(label, rows.len(), kit));
                 for job in rows {
                     body = body.child(job_row(state, job, preferences, kit));
                 }
+            }
+            if !any_visible {
+                body = body.child(quiet("No loaded jobs match these filters.", kit).role("status"));
             }
         }
         body = body.child(jobs_tail(
@@ -1283,9 +1329,16 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
 }
 
 fn jobs_group_heading(label: &str, count: usize, kit: &Kit) -> El {
-    quiet(format!("{label} · {count}"), kit)
+    rune::row()
         .key(format!("jobs-group-{}", label.to_ascii_lowercase()))
         .role("heading")
+        .label(format!("{label} · {count}"))
+        .w_full()
+        .px(9.0)
+        .py(5.0)
+        .radius(5.0)
+        .fill(kit.c.layer_02)
+        .child(quiet(format!("{label} · {count}"), kit).a11y_hidden())
 }
 
 fn activity_job_key(id: &str) -> String {
@@ -1412,7 +1465,7 @@ fn job_row(
                 )
                 .child(quiet(format!("{percent}%"), kit).a11y_hidden())
         }))
-        .child(quiet(activity, kit))
+        .child(ui_components::status_pill(activity, None, tone, kit))
         .child(
             rune::icon(&icons::CHEVRON_RIGHT, 14.0)
                 .color(kit.c.text_muted)
@@ -3554,8 +3607,12 @@ fn jobs_tail(
             .child(more("Retry").build(kit, preferences, pointer_ref))
             .child(quiet(reason.to_owned(), kit));
     } else if jobs.can_load_more() {
+        footer = footer.child(more("Load more").build(kit, preferences, pointer_ref));
+        // A narrow local search must not silently walk every server page.
+        if state.backend.jobs_filter.active() {
+            return footer;
+        }
         footer = footer
-            .child(more("Load more").build(kit, preferences, pointer_ref))
             // A one-pixel sentinel, new for every loaded count: when it comes on screen the next
             // segment loads, and a segment that leaves it on screen loads another.
             .child(
@@ -3750,6 +3807,45 @@ mod workflow_tests {
         });
         runtime.frame(0.25);
         assert_eq!(label(&runtime).as_deref(), Some("View findings"));
+    }
+
+    #[test]
+    fn jobs_loaded_filter_matches_visible_fields_and_clears_with_activity() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Jobs;
+        let job = serde_json::from_value(serde_json::json!({
+            "id": "restricted-row",
+            "app": "synthetic-source",
+            "title": "Synthetic brief",
+            "operation": "focus_brief",
+            "state": "running",
+            "phase": "restricted-detail",
+            "error_summary": "",
+            "private_details_available": false,
+            "activity_actions_available": false,
+            "status_only": true
+        }))
+        .unwrap();
+        state.backend.jobs = Load::Ready(crate::backend::ActivityJobs {
+            rows: vec![job],
+            activity_scope: fleetworks_contracts::context::ActivityScope::for_workstation(
+                state.registration.context.as_ref().unwrap(),
+            ),
+            relation_counts_available: false,
+            activity_actions_available: false,
+        });
+        state.backend.jobs_filter.search = rune::TextEdit::new("restricted-detail");
+        let mut runtime = render(state, (640.0, 480.0));
+        assert!(runtime.find("activity-job-restricted-row").is_none());
+        runtime.update(|state, _| {
+            state.backend.jobs_filter.search = rune::TextEdit::new("SYNTHETIC-SOURCE");
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("activity-job-restricted-row").is_some());
+        click(&mut runtime, "jobs-loaded-running");
+        assert_eq!(runtime.state.backend.jobs_filter.group, Some("Running"));
+        runtime.update(|state, _| state.backend.invalidate_activity());
+        assert!(!runtime.state.backend.jobs_filter.active());
     }
 
     #[test]

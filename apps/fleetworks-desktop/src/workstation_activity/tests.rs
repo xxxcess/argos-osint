@@ -569,6 +569,26 @@ fn access_rejection_hides_retained_job_activity_immediately() {
         .as_ref()
         .expect("prior activity scope")
         .matches(&state));
+    assert!(recent_events(&state).is_empty());
+    assert_eq!(state.workstation_activity.loaded_count(&state), 0);
     state.fixture_observe_workstation_activity(at(3));
     assert!(state.workstation_activity.events.is_empty());
+}
+
+#[test]
+fn today_preview_shows_three_newest_events_without_mutating_the_feed() {
+    let state = activity_fixture(7, Source::Connection);
+    let titles: Vec<_> = recent_events(&state)
+        .into_iter()
+        .map(|event| event.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "Synthetic transition 7",
+            "Synthetic transition 6",
+            "Synthetic transition 5"
+        ]
+    );
+    assert_eq!(state.workstation_activity.loaded_count(&state), 7);
 }

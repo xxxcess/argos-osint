@@ -2020,7 +2020,8 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     tick_status_checks(&mut runtime, &mut frame);
     assert!(!runtime.state.settings_open);
     assert!(runtime.find("workstation-connection-details").is_none());
-    assert!(runtime.find("status-checks-toggle/trigger").is_some());
+    assert!(runtime.find("today-setup").is_some());
+    assert!(runtime.find("status-checks-toggle/trigger").is_none());
     assert!(status_check_element(&runtime, SETTINGS).focused);
 }
 

@@ -126,6 +126,7 @@ struct SettingsWindowState {
     accessibility: Accessibility,
     pairing_draft: Option<PairingDraft>,
     diagnostics_open: bool,
+    display_open: bool,
     copied: bool,
     visible: bool,
     focused: bool,
@@ -184,7 +185,8 @@ pub(crate) fn install(app: &mut App<State>) -> SettingsWindow {
         poll: Some(poll),
         scenes: &[
             ("settings-appearance", |state| {
-                settings_fixture(state, SettingsSection::Appearance);
+                settings_fixture(state, SettingsSection::General);
+                state.display_open = true;
                 state.snapshot.appearance.reduced_motion = true;
                 state.snapshot.appearance.reduced_transparency = true;
                 state.accessibility.appearance = state.snapshot.appearance;
@@ -793,6 +795,7 @@ impl SettingsWindowState {
         if self.section != section {
             self.section = section;
             self.diagnostics_open = false;
+            self.display_open = false;
             self.copied = false;
             self.send(Command::Select(section));
         }
@@ -902,6 +905,9 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
     }
     let mut kit = theme::kit();
     material::configure_kit(&mut kit, preferences);
+    let [width, height] = cx
+        .layout_size("settings-secondary-root")
+        .unwrap_or([960.0, 640.0]);
     let sections = SettingsSection::ALL;
     let labels = sections.map(SettingsSection::toolbar_title);
     let selection = sections
@@ -916,11 +922,34 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
                 tx.scroll_to("settings-secondary-scroll", 0.0, 0.0);
             }
         })
-        .build(&kit)
+        .build(&selector_kit(&kit))
         .key("settings-toolbar-tabs");
     let body = match state.section {
-        SettingsSection::General => general(state, &kit, preferences),
-        SettingsSection::Appearance => appearance(state, os, &kit, preferences),
+        SettingsSection::General => rune::col()
+            .gap(12.0)
+            .child(general(state, &kit, preferences))
+            .child(
+                ActionButton::new(if state.display_open {
+                    "Hide display preferences"
+                } else {
+                    "Display preferences ▸"
+                })
+                .key("settings-display-toggle")
+                .finish(MetalFinish::Gunmetal)
+                .on_press(|state: &mut SettingsWindowState| {
+                    state.display_open = !state.display_open
+                })
+                .build(&kit, preferences, None)
+                .border(0.0, rune::Color::TRANSPARENT)
+                .box_shadow(rune::Shadow::default())
+                .self_start()
+                .expanded(state.display_open),
+            )
+            .children(
+                state
+                    .display_open
+                    .then(|| appearance(state, os, &kit, preferences)),
+            ),
         SettingsSection::Resources => workstation(state, &kit, preferences),
     };
     let mut root = rune::col()
@@ -928,6 +957,11 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
         .w_full()
         .h_full()
         .fill(theme::hex(theme::BACKGROUND))
+        .child(crate::orbit::space_backdrop(
+            !preferences.reduced_motion,
+            width,
+            height,
+        ))
         .child(material::glass(
             rune::row().w_full().padding(16.0).child(tabs),
             material::GlassSurface::Chrome,
@@ -1001,7 +1035,10 @@ fn general(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences)
                 .key("settings-copy-diagnostics")
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(copy_report)
-                .build(kit, preferences, None),
+                .build(kit, preferences, None)
+                .border(0.0, rune::Color::TRANSPARENT)
+                .box_shadow(rune::Shadow::default())
+                .self_start(),
             )
             .children(state.copied.then(|| {
                 hint("Diagnostics copied", kit)
@@ -1056,7 +1093,7 @@ fn appearance(
             .segment_state(1, rune_kit::State::Disabled);
     }
     let controls = material_selector
-        .build(kit)
+        .build(&selector_kit(kit))
         .key("settings-appearance-material");
     let motion = Switch::new(persisted.reduced_motion)
         .label("Reduce motion")
@@ -1155,35 +1192,43 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
         ))
         .child(hint(snapshot.health, kit))
         .child(
-            ActionButton::new(
-                if snapshot.owns_pairing && snapshot.pairing != PairingStage::Connected {
-                    "Open pairing…"
-                } else {
-                    "Pair Distributed…"
-                },
-            )
-            .key(PAIR_BUTTON)
-            .disabled(!snapshot.can_pair && !snapshot.owns_pairing)
-            .finish(MetalFinish::Gunmetal)
-            .on_press_tx(SettingsWindowState::open_pairing)
-            .build(kit, preferences, None),
-        )
-        .children(snapshot.can_register.then(|| {
-            action(
-                "Retry registration",
-                "settings-retry-registration",
-                Command::RetryRegistration,
-                kit,
-                preferences,
-            )
-        }))
-        .child(action(
-            "Open readiness",
-            "settings-readiness-open",
-            Command::Readiness,
-            kit,
-            preferences,
-        ));
+            rune::row()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    ActionButton::new(
+                        if snapshot.owns_pairing && snapshot.pairing != PairingStage::Connected {
+                            "Open pairing…"
+                        } else {
+                            "Pair Distributed…"
+                        },
+                    )
+                    .key(PAIR_BUTTON)
+                    .disabled(!snapshot.can_pair && !snapshot.owns_pairing)
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press_tx(SettingsWindowState::open_pairing)
+                    .build(kit, preferences, None)
+                    .border(0.0, rune::Color::TRANSPARENT)
+                    .box_shadow(rune::Shadow::default())
+                    .self_start(),
+                )
+                .children(snapshot.can_register.then(|| {
+                    action(
+                        "Retry registration",
+                        "settings-retry-registration",
+                        Command::RetryRegistration,
+                        kit,
+                        preferences,
+                    )
+                }))
+                .child(action(
+                    "Open readiness",
+                    "settings-readiness-open",
+                    Command::Readiness,
+                    kit,
+                    preferences,
+                )),
+        );
     let mut assistant = rune::col().gap(8.0).child(hint(
         snapshot
             .assistant
@@ -1289,8 +1334,8 @@ fn resources(snapshot: &Snapshot, kit: &Kit, preferences: ViewPreferences) -> El
                         .gap(8.0)
                         .center_y()
                         .flex_wrap()
-                        .child(hint(resource.label(), kit).grow(1.0))
-                        .child(presets.build(kit).key(resource.key())),
+                        .child(hint(resource.label(), kit).w(148.0))
+                        .child(presets.build(&selector_kit(kit)).key(resource.key())),
                 )
                 .child(allocation("Desired", desired, theme::ACCENT_HIGHLIGHT, kit))
                 .child(allocation("Effective", effective, theme::TEXT_MUTED, kit)),
@@ -1585,6 +1630,15 @@ fn hint(text: impl Into<String>, kit: &Kit) -> El {
         .wrap_anywhere()
 }
 
+// Selection uses a tinted fill. Focus rings still use the system focus color.
+fn selector_kit(kit: &Kit) -> Kit {
+    let mut selector = kit.clone();
+    selector.c.border_base = rune::Color::TRANSPARENT;
+    selector.c.border_strong = rune::Color::TRANSPARENT;
+    selector.c.bg_base = theme::hex(theme::SELECTION_SURFACE);
+    selector
+}
+
 fn card(title: &str, body: El, kit: &Kit, preferences: ViewPreferences) -> El {
     material::glass_panel(
         rune::col()
@@ -1615,6 +1669,9 @@ fn toggle_details(expanded: bool, label: &str, kit: &Kit, preferences: ViewPrefe
     .finish(MetalFinish::Gunmetal)
     .on_press(|state: &mut SettingsWindowState| state.diagnostics_open = !state.diagnostics_open)
     .build(kit, preferences, None)
+    .border(0.0, rune::Color::TRANSPARENT)
+    .box_shadow(rune::Shadow::default())
+    .self_start()
     .expanded(expanded)
 }
 
@@ -1624,6 +1681,9 @@ fn action(label: &str, key: &str, command: Command, kit: &Kit, preferences: View
         .finish(MetalFinish::Gunmetal)
         .on_press(move |state: &mut SettingsWindowState| state.send(command.clone()))
         .build(kit, preferences, None)
+        .border(0.0, rune::Color::TRANSPARENT)
+        .box_shadow(rune::Shadow::default())
+        .self_start()
 }
 
 #[cfg(test)]
@@ -1635,6 +1695,31 @@ mod tests {
     use rune::Runtime;
 
     use super::*;
+
+    #[test]
+    fn general_keeps_display_controls_optional_with_two_tabs() {
+        assert_eq!(
+            SettingsSection::ALL.map(SettingsSection::toolbar_title),
+            ["General", "Workstation"]
+        );
+        let mut runtime = Runtime::new(
+            SettingsWindowState {
+                fixture: true,
+                ..Default::default()
+            },
+            view,
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(runtime.find("settings-appearance-material").is_none());
+        let (x, y) = runtime.find("settings-display-toggle").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.1);
+        assert!(runtime.find("settings-appearance-motion").is_some());
+        assert!(runtime.find("settings-appearance-transparency").is_some());
+    }
 
     #[test]
     fn compact_secondary_window_opens_and_dismisses_local_pairing_draft() {

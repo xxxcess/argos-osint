@@ -31,13 +31,11 @@ pub(crate) const PRODUCT_NAME: &str = "Fleetworks";
 pub(crate) enum SettingsSection {
     #[default]
     General,
-    Appearance,
     Resources,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 3] = [Self::General, Self::Appearance, Self::Resources];
-    const FIXTURE_SECTIONS: [Self; 2] = [Self::General, Self::Resources];
+    pub(crate) const ALL: [Self; 2] = [Self::General, Self::Resources];
 
     pub(crate) fn toolbar_title(self) -> &'static str {
         match self {
@@ -49,7 +47,6 @@ impl SettingsSection {
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Appearance => "Appearance",
             Self::Resources => "Computer",
         }
     }
@@ -57,14 +54,13 @@ impl SettingsSection {
     fn key(self) -> &'static str {
         match self {
             Self::General => "settings-category-general",
-            Self::Appearance => "settings-category-appearance",
             Self::Resources => "settings-category-resources",
         }
     }
 
     fn icon(self) -> &'static Icon {
         match self {
-            Self::General | Self::Appearance => &icons::SETTINGS,
+            Self::General => &icons::SETTINGS,
             Self::Resources => &icons::WORKSTATION,
         }
     }
@@ -72,7 +68,7 @@ impl SettingsSection {
     fn summary(self) -> Option<&'static str> {
         match self {
             Self::General => Some("About and workstation readiness"),
-            Self::Appearance | Self::Resources => None,
+            Self::Resources => None,
         }
     }
 }
@@ -405,7 +401,7 @@ fn section_content(
     kit: &Kit,
 ) -> El {
     match section {
-        SettingsSection::General | SettingsSection::Appearance => rune::col()
+        SettingsSection::General => rune::col()
             .w_full()
             .gap(22.0)
             .child(setting_group(
@@ -482,7 +478,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .gap(4.0)
         .fill(kit.c.surface_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme::divider());
-    for section in SettingsSection::FIXTURE_SECTIONS {
+    for section in SettingsSection::ALL {
         let selected = current_section == section;
         let ink = theme::hex(if selected {
             theme::MOLTEN_ACCENT

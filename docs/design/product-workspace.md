@@ -16,7 +16,7 @@ Revision 3 defines the native workspace target for macOS and Linux. Each route o
 | Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
 | System | Collapsed group containing Jobs, Tools, Roles and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration, model assignment capabilities and guarded keys. |
 | Assistant | General starters. | The shared source-scoped conversation opens from an admitted source. |
-| Settings | Secondary native window with General, Appearance and Workstation. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
+| Settings | Secondary native window with General and Workstation tabs. General keeps display preferences collapsed. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
 
 The header logo toggles the sidebar or opens navigation in a compact window. The adjacent Workstation dropdown controls folder selection and deliberate start/stop. The toolbar keeps one command entry, Host Pulse, the notification bell, the Settings cog immediately to its right and a contextual Inspector toggle. Cmd/Ctrl+1–5 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
 

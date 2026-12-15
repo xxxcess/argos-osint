@@ -9,6 +9,7 @@ use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
 use crate::app::State;
+use crate::icons;
 use crate::material::MetalFinish;
 use crate::theme;
 use crate::ui_components::ActionButton;
@@ -73,56 +74,66 @@ fn source(
             .wrap(),
         );
     }
-    let fields: Vec<_> = profile
-        .columns
-        .iter()
-        .take(4)
-        .map(|c| c.name.clone())
-        .collect();
-    if !fields.is_empty() {
+    if !profile.columns.is_empty() {
         let mut strip = rune::row()
             .key("analysis-guide-fields")
             .w_full()
             .flex_wrap()
-            .gap(6.0);
-        for (index, name) in fields.into_iter().enumerate() {
-            strip = strip.child(
-                ActionButton::new(name)
-                    .key(format!("analysis-guide-column-{index}"))
-                    .finish(MetalFinish::Gunmetal)
-                    .on_press(move |state: &mut State| {
-                        state.analysis.guide_field = index;
-                        state.analysis.guide_step = 1;
-                        state.reveal_control("analysis-guide-next");
-                    })
-                    .build(kit, state_preferences, None)
-                    .max_w(210.0),
-            );
+            .gap(8.0);
+        for (index, field) in profile.columns.iter().take(4).enumerate() {
+            let mut column = rune::col()
+                .key(format!("analysis-guide-field-preview-{index}"))
+                .w(132.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    ActionButton::new(field.name.clone())
+                        .key(format!("analysis-guide-column-{index}"))
+                        .finish(MetalFinish::Gunmetal)
+                        .truncate_label()
+                        .on_press(move |state: &mut State| {
+                            state.analysis.guide_field = index;
+                            state.analysis.guide_step = 1;
+                            state.reveal_control("analysis-guide-next");
+                        })
+                        .build(kit, state_preferences, None)
+                        .w_full(),
+                );
+            if let Some(present) = rows.checked_sub(field.missing) {
+                column = column
+                    .child(
+                        coverage(
+                            &format!("analysis-guide-share-{index}"),
+                            &field.name,
+                            present,
+                            field.missing,
+                            kit,
+                        )
+                        .h(5.0),
+                    )
+                    .child(quiet(format!("{present} of {rows} present"), kit).wrap());
+            } else {
+                column = column.child(quiet("Coverage unavailable", kit).wrap());
+            }
+            strip = strip.child(column);
         }
         body = body
-            .child(quiet("Select a field to check its coverage.", kit).wrap())
+            .child(quiet("Choose a field to inspect its values and gaps.", kit).wrap())
             .child(strip);
     }
     if let Some(total) = profile.total_rows.filter(|total| *total >= rows) {
-        body = body
-            .child(coverage(
-                "analysis-guide-coverage",
-                "Rows examined",
-                rows,
-                total - rows,
+        body = body.child(
+            quiet(
+                format!(
+                    "{rows} of {total} rows examined  ·  {} outside this profile",
+                    total - rows
+                ),
                 kit,
-            ))
-            .child(
-                quiet(
-                    format!(
-                        "{} examined · {} outside this profile",
-                        count_label(rows, "row"),
-                        total - rows
-                    ),
-                    kit,
-                )
-                .wrap(),
-            );
+            )
+            .key("analysis-guide-coverage")
+            .wrap(),
+        );
     } else {
         body = body.child(
             quiet(
@@ -173,19 +184,48 @@ pub(super) fn view(
     let Some(chapter) = crate::presentation::Chapter::at(&titles[..=last], step) else {
         return rune::col();
     };
-    let mut card = rune::col()
-        .key("analysis-guide")
-        .min_w(0.0)
-        .w_full()
-        .gap(9.0)
+    let mut progress = rune::row()
+        .key("analysis-guide-progress")
+        .center_y()
+        .gap(5.0)
         .child(
-            heading(
-                format!("{}  ·  {}", chapter.progress(), chapter.selected),
-                kit,
-            )
-            .role("status")
-            .wrap(),
+            rune::text(format!("DATASET GUIDE   /   {}", chapter.progress()))
+                .font(kit.ty.small_medium)
+                .color(theme::hex(visual_primitives::CYAN))
+                .role("status")
+                .wrap(),
         );
+    for index in 0..chapter.count {
+        let color = match index.cmp(&step) {
+            std::cmp::Ordering::Less => theme::hex(visual_primitives::CYAN),
+            std::cmp::Ordering::Equal => theme::hex(visual_primitives::GOLD),
+            std::cmp::Ordering::Greater => kit.c.layer_02,
+        };
+        progress = progress.child(
+            rune::el()
+                .size(24.0, 4.0)
+                .radius(2.0)
+                .fill(color)
+                .a11y_hidden(),
+        );
+    }
+    let title = rune::col()
+        .min_w(230.0)
+        .grow(1.0)
+        .gap(6.0)
+        .child(progress)
+        .child(
+            rune::text(*chapter.selected)
+                .font(rune::TextStyle {
+                    size: 20.0,
+                    line_height: 25.0,
+                    ..kit.ty.body_medium
+                })
+                .color(kit.c.text_base)
+                .role("heading")
+                .wrap(),
+        );
+    let mut card = rune::col().min_w(0.0).w_full().gap(10.0);
     let mut controls = rune::row().center_y().gap(7.0).flex_wrap();
     if let Some(previous) = chapter.previous() {
         controls = controls.child(
@@ -262,7 +302,11 @@ pub(super) fn view(
         .find(|product| product.status == ProductStatus::Recommended)
     {
         card = card
-            .child(line(question(product.lens), kit).wrap())
+            .child(
+                heading(question(product.lens), kit)
+                    .color(theme::hex(visual_primitives::GOLD))
+                    .wrap(),
+            )
             .child(
                 quiet(
                     format!(
@@ -292,6 +336,8 @@ pub(super) fn view(
                 "See next question"
             })
             .key("analysis-guide-next")
+            .icon(&icons::CHEVRON_RIGHT)
+            .finish(MetalFinish::GoldCta)
             .on_press(move |state: &mut State| {
                 state.analysis.guide_step = next;
                 state.reveal_control(if next == last {
@@ -315,8 +361,21 @@ pub(super) fn view(
             );
         }
     }
-    if last > 0 {
-        card = card.child(controls);
-    }
-    super::panel(card, preferences)
+    let header = rune::row()
+        .w_full()
+        .center_y()
+        .flex_wrap()
+        .gap(8.0)
+        .child(title)
+        .children((last > 0).then_some(controls));
+    super::panel(
+        rune::col()
+            .key("analysis-guide")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(header)
+            .child(card),
+        preferences,
+    )
 }

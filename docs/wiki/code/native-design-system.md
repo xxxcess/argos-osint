@@ -47,6 +47,8 @@ Choose the layout for the task. Today summarizes work in progress and items need
 
 The native [presentation module](../../../apps/fleetworks-desktop/src/presentation.rs) shares bounded chapters, visual primitives, comparison validation and the Evidence and Assistant inspector. Chapters borrow the current authorized items. Each source owns permission checks, revision changes and selection invalidation. Studio field selection opens a coverage chapter. Vigil and BBK navigate only loaded observations or turns. Assistant explanations stay attached to the answered turn.
 
+In Guided Analysis, show the saved revision and profile totals before asking the analyst to choose a field. Keep field buttons and source map selections in sync. Show populated and missing counts together and omit the percentage when the denominator is unavailable. Keep verification progress separate from completed evidence.
+
 Eligible paired periods or percentages in Studio and product briefs can switch to counts. The derived view preserves original mark order and source references. Period counts cover both periods. An incomplete or inconsistent denominator disables the rate comparison. Chart and table selections resolve evidence through the original finding. No chapter opens an external service or starts analysis.
 
 ## Complete native control allowlist

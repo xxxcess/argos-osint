@@ -3487,6 +3487,38 @@ mod tests {
     }
 
     #[test]
+    fn guided_fields_follow_the_saved_profile_at_all_review_sizes() {
+        for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
+            let mut view = runtime("exploration-explore", size);
+            let field = |runtime: &rune::Runtime<State>| {
+                runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some("studio-profile-name"))
+                    .and_then(|element| element.text.clone())
+                    .expect("selected profile field")
+            };
+            assert_eq!(field(&view), "event_time");
+            press(&mut view, "studio-profile-field-1");
+            assert_eq!(field(&view), "carrier");
+            press(&mut view, "source-graph-0-node-3");
+            assert_eq!(field(&view), "region");
+            assert!(view.find("studio-profile-coverage").is_some());
+            assert!(view.state.analysis.last_request.is_none());
+            let verify = runtime("exploration-verify", size);
+            assert!(verify.find("analysis-studio-verification-path").is_some());
+            if size.0 >= 1280.0 {
+                let product = runtime("exploration-publish", size);
+                assert!(product.find("analysis-studio-period-summary").is_some());
+                assert!(product
+                    .elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("+18 minutes")));
+            }
+        }
+    }
+
+    #[test]
     fn exploration_fixture_reserves_verified_for_the_completed_scan() {
         for (scene, expected, unexpected) in [
             ("exploration-verify", "Observed", "Verified"),

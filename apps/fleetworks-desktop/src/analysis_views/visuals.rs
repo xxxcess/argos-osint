@@ -1013,8 +1013,14 @@ fn graph_with_action(
             let node = GraphSelection::Node(index);
             let key = format!("source-graph-{finding}-node-{index}");
             let select = Rc::clone(select);
+            let highlighted = *selected == Some(node)
+                || matches!(selected, Some(GraphSelection::Edge(edge)) if links.get(*edge).is_some_and(|link| link.to == index));
+            if highlighted {
+                target = target.border(1.5, crate::theme::hex(crate::theme::ACCENT));
+            }
             target = target
                 .role("button")
+                .label(nodes[index].label.clone())
                 .key(key.clone())
                 .help(format!("Inspect {}", nodes[index].label))
                 .focusable(true)

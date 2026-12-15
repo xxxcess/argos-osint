@@ -138,6 +138,7 @@ enum Operation {
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) profile_field: usize,
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) compare_counts: bool,

@@ -491,7 +491,7 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .w_full()
         .pb(12.0)
         .gap(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
         .child(
             rune::row()
                 .w_full()

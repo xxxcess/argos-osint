@@ -1884,6 +1884,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .a11y_hidden(),
     );
     let mut shell_kit = kit.clone();
+    shell_kit.c.border_muted = rune::Color::TRANSPARENT;
     shell_kit.c.bg_base = rune::Color::TRANSPARENT;
     shell_kit.c.bg_deep = rune::Color::TRANSPARENT;
     let base = split
@@ -2058,7 +2059,7 @@ fn workstation_toolbar(
     }
     Toolbar::new()
         .leading(leading)
-        .center(material::glass_control(search, preferences))
+        .center(material::toolbar_action(search, preferences))
         .trailing(trailing.key("workstation-status-controls"))
 }
 
@@ -2155,7 +2156,7 @@ fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) 
                 }))
                 .a11y_hidden()
         }));
-    material::glass_control(pulse, preferences)
+    material::toolbar_action(pulse, preferences)
 }
 
 fn workspace_overlays(

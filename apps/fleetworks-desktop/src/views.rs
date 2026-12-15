@@ -1477,7 +1477,7 @@ pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, 
                 .color(kit.c.text_muted)
                 .truncate(),
         );
-    material::glass_control(switcher, preferences)
+    material::toolbar_action(switcher, preferences)
 }
 
 pub(crate) fn workstation_switcher_options(

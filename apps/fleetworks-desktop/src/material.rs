@@ -128,15 +128,15 @@ pub(crate) fn glass(el: El, surface: GlassSurface, preferences: ViewPreferences)
                 theme::hex(theme::BORDER_SUBTLE),
             )
             .backdrop_blur(recipe.blur),
-        // Keep structural edges quiet where adjacent panels share the moving canvas.
-        Some(recipe) if matches!(surface, GlassSurface::Chrome | GlassSurface::Panel) => el
-            .border(1.0, theme::hex(theme::BORDER_SUBTLE).alpha(0.58))
-            .box_shadow(top_rim(recipe.rim_alpha))
-            .backdrop_blur(recipe.blur),
+        // Use the tint alone to group content on the continuous workspace canvas.
+        Some(recipe) if matches!(surface, GlassSurface::Chrome | GlassSurface::Panel) => {
+            el.backdrop_blur(recipe.blur)
+        }
         Some(recipe) => el
             .border(1.0, theme::hex(theme::BORDER_SUBTLE))
             .box_shadow(top_rim(recipe.rim_alpha))
             .backdrop_blur(recipe.blur),
+        None if matches!(surface, GlassSurface::Chrome | GlassSurface::Panel) => el,
         None => el.border(1.0, theme::hex(theme::BORDER_CONTROL)),
     }
 }
@@ -161,13 +161,19 @@ pub(crate) fn inbox_surface(el: El, docked: bool, preferences: ViewPreferences) 
     };
     let pane = el.fill(theme::hex(theme::SURFACE).alpha(alpha));
     if docked {
-        pane.border_sides([0.0, 0.0, 0.0, 1.0], edge)
+        pane
     } else if matte {
         pane.border(1.0, edge)
     } else {
         pane.border_gradient(1.0, rim_color(0.11), edge)
             .backdrop_blur(10.0)
     }
+}
+
+/// Toolbar actions rely on their label or icon and retain their keyboard focus ring.
+pub(crate) fn toolbar_action(el: El, preferences: ViewPreferences) -> El {
+    el.fill(GlassSurface::Control.tint(preferences))
+        .hover(GlassSurface::Overlay.tint(preferences))
 }
 
 /// A routine control keeps a crisp functional outline in both appearances.
@@ -446,6 +452,11 @@ pub(crate) fn apply_liquid_metal(
     }
     let fill = control_tint(fill, preferences);
     let hover_fill = control_tint(hover_fill, preferences);
+    let border = if finish == MetalFinish::Gunmetal && !preferences.matte() {
+        border.alpha(0.26)
+    } else {
+        border
+    };
     let mut styled = button.fill(fill).border(1.0, border).radius(radius);
     if let Some(recipe) = glass_recipe(GlassSurface::Control, preferences) {
         let rim = if finish.fractured() {

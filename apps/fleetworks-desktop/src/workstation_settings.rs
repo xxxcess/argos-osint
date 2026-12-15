@@ -178,7 +178,7 @@ fn setting_divider() -> El {
     rune::el()
         .w_full()
         .h(1.0)
-        .fill(theme::hex(theme::BORDER_SUBTLE))
+        .fill(theme::divider())
         .a11y_hidden()
 }
 
@@ -481,7 +481,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .padding(10.0)
         .gap(4.0)
         .fill(kit.c.surface_base)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme::divider());
     for section in SettingsSection::FIXTURE_SECTIONS {
         let selected = current_section == section;
         let ink = theme::hex(if selected {
@@ -547,7 +547,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                 .pt(18.0)
                 .pb(14.0)
                 .gap(4.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
                 .child(
                     rune::text(current_section.title())
                         .key("settings-section-title")

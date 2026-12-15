@@ -3262,7 +3262,7 @@ fn answer_observations(findings: &[QaFinding], reply: &str, kit: &Kit) -> Option
             .min_w(0.0)
             .pt(6.0)
             .gap(4.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
             .label("Workstation observations")
             .child(
                 rune::text("Workstation observations")
@@ -3464,10 +3464,8 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                         }),
                                 );
                             if group_index > 0 {
-                                item.pt(6.0).border_sides(
-                                    [1.0, 0.0, 0.0, 0.0],
-                                    theme::hex(theme::BORDER_SUBTLE),
-                                )
+                                item.pt(6.0)
+                                    .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
                             } else {
                                 item
                             }
@@ -4487,7 +4485,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
             .role("region")
             .label("Collapsed Assistant transcript")
     } else {
-        header.border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        header.border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
     }
 }
 
@@ -4583,7 +4581,7 @@ pub(crate) fn transcript_footer(
                 .px(12.0)
                 .gap(6.0)
                 .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
                 // Equal side slots center Thinking independently of Sources and context widths.
                 .child(actions)
                 .children(trace)
@@ -4956,11 +4954,7 @@ pub(crate) fn assistant_tab_panel(
                     .padding(12.0)
                     .child(status_card),
             )
-            .children(has_bottom.then(|| {
-                rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
-                    .w_full()
-                    .a11y_hidden()
-            }))
+            .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
             .children(bottom);
     }
 
@@ -5073,11 +5067,7 @@ pub(crate) fn assistant_tab_panel(
     tab.child(transcript_header(state, kit))
         .child(transcript_scroll(state, chat, PADDING))
         .children(transcript_footer(state, kit, preferences))
-        .children(has_bottom.then(|| {
-            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
-                .w_full()
-                .a11y_hidden()
-        }))
+        .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
         .children(bottom)
 }
 
@@ -5100,7 +5090,7 @@ pub(crate) fn chat_popout(
         .px(12.0)
         .gap(8.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
         .child(
             rune::text(title.clone())
                 .role("heading")
@@ -5131,11 +5121,7 @@ pub(crate) fn chat_popout(
         .child(header)
         .child(transcript_scroll(state, chat, PADDING))
         .children(transcript_footer(state, kit, preferences))
-        .children(has_bottom.then(|| {
-            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
-                .w_full()
-                .a11y_hidden()
-        }))
+        .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
         .children(bottom.map(|footer| footer.corners([0.0, 0.0, 16.0, 16.0])))
 }
 

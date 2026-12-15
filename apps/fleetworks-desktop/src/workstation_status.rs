@@ -827,7 +827,6 @@ fn attention_row(
         .center_y()
         .padding(8.0)
         .gap(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_weak)
         .child(
             rune::icon(&icons::CHEVRON_RIGHT, 12.0)
                 .color(tone.fg())
@@ -977,7 +976,6 @@ fn job_row(job: &ActivityJob, observed: &str, preferences: ViewPreferences, kit:
         .gap(8.0)
         .center_y()
         .radius(8.0)
-        .border(1.0, kit.c.border_weak)
         .hover(kit.c.layer_02)
         .child(ui_components::status_dot(tone, preferences))
         .child(summary)

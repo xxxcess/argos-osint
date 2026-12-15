@@ -880,7 +880,7 @@ fn toolbar(activity: &ActivityState, preferences: ViewPreferences, kit: &Kit) ->
             (
                 theme::hex(theme::TEXT_SECONDARY),
                 theme::hex(theme::SURFACE_RAISED),
-                theme::hex(theme::BORDER_SUBTLE),
+                theme::divider(),
             )
         };
         let select = move |state: &mut State, tx: &mut Tx| {
@@ -1057,7 +1057,7 @@ fn event_row(
         );
     let body = rune::col().key(key).w_full().child(row);
     if !expanded {
-        return body.border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+        return body.border_sides([0.0, 0.0, 1.0, 0.0], theme::divider());
     }
     let mut detail = rune::col()
         .w_full()

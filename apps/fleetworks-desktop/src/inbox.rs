@@ -1498,7 +1498,7 @@ pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .h(28.0)
         .px(8.0)
         .radius(999.0);
-    let bell = material::glass_control(bell, preferences);
+    let bell = material::toolbar_action(bell, preferences);
     if state.inbox.open {
         bell.fill(
             theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.82 }),
@@ -1932,7 +1932,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
         .py(2.0)
         .gap(4.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::divider())
         .child(tabs)
         .child(
             IconButton::new(kit.glyph.close)
@@ -2318,7 +2318,7 @@ fn body(
                         .grow(1.0)
                         .min_h(0.0)
                         .children(chat.is_some().then(|| {
-                            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                            rune::rule(1.0, theme::divider())
                                 .key("inbox-chat-divider")
                                 .w_full()
                                 .a11y_hidden()
@@ -2400,11 +2400,7 @@ fn body(
                         .child(tab_content),
                 ),
         )
-        .children(has_bottom.then(|| {
-            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
-                .w_full()
-                .a11y_hidden()
-        }))
+        .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
         .children(
             bottom.map(|footer| {
                 footer.corners([0.0, 0.0, layout.corner_radius, layout.corner_radius])
@@ -2738,7 +2734,7 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
         .key(format!("inbox-item-{id}"))
         .w_full()
         .px(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider());
     let hover_fill =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let action = match &item.topic {

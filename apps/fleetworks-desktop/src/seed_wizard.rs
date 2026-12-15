@@ -79,7 +79,7 @@ pub(crate) fn view(
         .py(12.0)
         .gap(8.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
         .children(can_go_back.then(|| {
             ActionButton::new("Back")
                 .key("actor-seed-wizard-back")

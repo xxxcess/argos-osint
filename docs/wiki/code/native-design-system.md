@@ -138,7 +138,7 @@ Source status, not visual or runtime approval. Items below not listed here remai
 
 ## Layout, transitions and progressive disclosure
 
-Native content panels use 54% tint and the rail and toolbar use 64% tint so the shared backdrop remains slightly visible. Use the panel tint for repeated rows. Inputs, popovers and dialogs retain stronger fills. Reduced transparency makes these surfaces opaque.
+Native content panels use 54% tint and the rail and toolbar use 64% tint so the shared backdrop remains slightly visible. Use tint and spacing to group panels and repeated rows. Keep the rail, screen, header and passive status pills free of outlines. Reserve strong edges for focus, input boundaries, selected items and floating controls. Inputs, popovers and dialogs retain stronger fills. Reduced transparency makes these surfaces opaque.
 
 Keep the 1440×860 initial convention and 640×480 minimum. The rail uses 188–216 logical pixels, the source navigator 184–240 and the Inspector 280–360. Measure the result after chrome, padding and dividers. Keep a 440 logical pixel result body and target 520 where available. Collapse the navigator to a named route first; when result and Inspector cannot both fit, open focused evidence with a named return, pinned source and reachable composer. Below 960 use the logo menu and a single focused route. Restore focus, selection and scroll through resize, disclosure and return.
 

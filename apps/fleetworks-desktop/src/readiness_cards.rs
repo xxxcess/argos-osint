@@ -255,7 +255,6 @@ pub(crate) fn workstation_section(
                             .center_y()
                             .radius(12.0)
                             .fill(tone.bg())
-                            .border(1.0, tone.border())
                             .child(
                                 ui_components::status_dot(tone, preferences)
                                     .key("workstation-health-dot"),
@@ -697,7 +696,7 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, layout: CheckLayo
             .gap(HEALTH_CARD_GAP)
             .children(
                 rows.into_iter()
-                    .map(|row| row.w(width).radius(6.0).border(1.0, kit.c.border_weak)),
+                    .map(|row| row.w(width).radius(6.0).fill(kit.c.surface_base)),
             )
     } else {
         rune::col().gap(3.0).children(header).children(rows)
@@ -1160,7 +1159,6 @@ fn status_tag(
         .px(7.0)
         .radius(11.0)
         .fill(tone.bg())
-        .border(1.0, tone.border())
         .children(glyph.map(|glyph| {
             rune::icon(glyph, 12.0)
                 .key(format!("readiness-icon-{check_id}"))

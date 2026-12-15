@@ -17,6 +17,10 @@ pub const SURFACE_ELEVATED: &str = "#19212B";
 pub const SURFACE_INSET: &str = "#060709";
 /// Decorative framing; essential controls use BORDER_CONTROL.
 pub const BORDER_SUBTLE: &str = "#2B343F";
+pub(crate) fn divider() -> Color {
+    hex(BORDER_SUBTLE).alpha(0.32)
+}
+
 pub const BORDER_CONTROL: &str = "#647587";
 pub const TEXT_PRIMARY: &str = "#D5DCE5";
 pub const TEXT_SECONDARY: &str = "#A8B6C5";

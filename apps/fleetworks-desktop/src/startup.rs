@@ -1596,7 +1596,7 @@ impl State {
                 })
                 .unwrap_or(views::WORKSTATION_FOLDER_TOGGLE)
         } else {
-            "nav-today"
+            "workspace-areas"
         };
         if self.is_local_backend() {
             self.remember_embedded_folder();
@@ -1766,7 +1766,7 @@ mod tests {
             runtime.frame(0.90);
             assert!(runtime.find("startup-folder-browse").is_some());
             assert!(runtime.find("startup-folder-path/value/input").is_some());
-            assert!(runtime.find("nav-today").is_none());
+            assert!(runtime.find("workspace-areas").is_none());
             assert!(!runtime.state.connected());
             assert!(runtime.state.client.is_none());
             assert_eq!(

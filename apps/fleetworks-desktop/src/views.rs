@@ -1533,6 +1533,7 @@ pub(crate) fn workstation_switcher_options(
                 action("Connect to Distributed")
                     .disabled(state.connection_action_pending())
                     .on_press_tx(|state: &mut State, tx| {
+                        state.workstation_menu = None;
                         if !state.open_pairing_settings() {
                             state.open_distributed_dialog(tx);
                         }
@@ -2445,15 +2446,7 @@ mod tests {
             }
             assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
             assert!(connected.find("nav-today").is_some());
-            connected.update(|_, tx| tx.focus("nav-today", true));
-            clock += 1.0 / 60.0;
-            connected.frame(clock);
-            connected.key(KeyEvent {
-                key: Key::Enter,
-                mods: Mods::default(),
-            });
-            clock += 1.0 / 60.0;
-            connected.frame(clock);
+            click_within(&mut connected, "nav-today", size, &mut clock);
             assert_eq!(connected.state.workspace_route(), WorkspaceRoute::Today);
 
             click_within(

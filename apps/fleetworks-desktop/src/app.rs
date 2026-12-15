@@ -1739,6 +1739,24 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         format!("screen-{}", state.page.key())
     };
+    // Keep the dropdown below any confirmation dialog, including when a profile
+    // draft is retained but its editor is not on screen.
+    if !state.commands.open {
+        if let Some(panel) = views::workstation_switcher_options(state, preferences, &kit) {
+            let left = cx
+                .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect[0])
+                .unwrap_or(cx.titlebar_inset() + 50.0);
+            layers.push(
+                panel
+                    .w(234.0)
+                    .absolute(left, workspace_header_bottom(cx) + 4.0)
+                    .modal_tx(true, |state: &mut State, tx| {
+                        state.dismiss_workstation_actions(tx);
+                    })
+                    .modal_click_outside(true),
+            );
+        }
+    }
     let page_body = views::page(state, cx, &kit, &mut layers);
     crate::analysis_views::published_dialog(state, cx, preferences, &kit, &mut layers);
     if state.page == Page::Brain {
@@ -2210,20 +2228,6 @@ fn workspace_overlays(
         return;
     }
     let header = workspace_header_bottom(cx);
-    if let Some(panel) = views::workstation_switcher_options(state, preferences, kit) {
-        let left = cx
-            .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect[0])
-            .unwrap_or(cx.titlebar_inset() + 50.0);
-        layers.push(
-            panel
-                .w(234.0)
-                .absolute(left, header + 4.0)
-                .modal_tx(true, |state: &mut State, tx| {
-                    state.dismiss_workstation_actions(tx);
-                })
-                .modal_click_outside(true),
-        );
-    }
     if state.workspace_areas_open {
         let height = cx
             .layout_size("native-canvas")

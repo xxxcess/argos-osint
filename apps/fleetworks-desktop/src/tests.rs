@@ -171,8 +171,7 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
         assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Jobs);
         assert!(runtime.find("jobs-list-view").is_some());
 
-        focus_status_check(&mut runtime, "nav-today", &mut frame);
-        press_status_check(&mut runtime, &mut frame);
+        click_shell_element(&mut runtime, "nav-today", &mut frame);
         assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Today);
     }
 }
@@ -589,8 +588,7 @@ fn offline_shell_keeps_destinations_discoverable_without_boundary_effects() {
         assert!(runtime.find("fixture-marker").is_some());
     }
 
-    focus_status_check(&mut runtime, "nav-today", &mut frame);
-    press_status_check(&mut runtime, &mut frame);
+    click_shell_element(&mut runtime, "nav-today", &mut frame);
     assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Today);
     for key in [
         "deployment",

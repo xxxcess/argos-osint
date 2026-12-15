@@ -50,9 +50,11 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 
+mod brief;
 pub(crate) mod build;
 mod counts;
 mod exploration;
+mod guide;
 pub(crate) mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -572,9 +574,34 @@ fn studio_products(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let recommended = products
-        .iter()
-        .filter(|product| product.status == ProductStatus::Recommended);
+    // A matching plan and product share one card. Keep independent attempts
+    // visible because their retry and resume actions belong to distinct slots.
+    let builds = &state.analysis.builds;
+    let scope = state.analysis.scope.as_ref();
+    let combined = match &builds.recommendation {
+        Load::Ready(Some(plan))
+            if state.product_build_supported()
+                && state.analysis.profile_completed()
+                && builds.history_error.is_none()
+                && builds
+                    .attempt(scope, ProductBuildAction::Recommended)
+                    .is_none()
+                && builds
+                    .attempt(scope, ProductBuildAction::Lens(plan.config.lens))
+                    .is_none()
+                && state.analysis.published_product(plan.config.lens).is_none()
+                && state.analysis.current_run(plan.config.lens).is_none()
+                && products.iter().any(|product| {
+                    product.status == ProductStatus::Recommended && product.lens == plan.config.lens
+                }) =>
+        {
+            Some(plan.config.lens)
+        }
+        _ => None,
+    };
+    let recommended = products.iter().filter(|product| {
+        product.status == ProductStatus::Recommended && Some(product.lens) != combined
+    });
     let mut other = products
         .iter()
         .filter(|product| product.status != ProductStatus::Recommended)
@@ -590,7 +617,7 @@ fn studio_products(
         .child(heading("Recommended products", kit).role("heading"))
         .child(
             product_list("analysis-product-list")
-                .child(build::recommendation(state, preferences, kit))
+                .child(build::recommendation(state, combined, preferences, kit))
                 .children(
                     recommended.map(|product| product_row(Some(state), product, preferences, kit)),
                 ),
@@ -738,7 +765,7 @@ fn profile_columns(
     panel(columns, preferences)
 }
 
-fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let actors = matches!(&state.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors);
     let refreshing = state.analysis.profile_pending();
     let mut body = rune::col()
@@ -839,39 +866,21 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
     let manual = panel(manual, preferences);
     match &state.analysis.workspace {
         Load::Ready(profile) => {
-            let profile_view = rune::col()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(heading("Dataset profile", kit).role("heading"))
-                .child(profile_progress(
-                    profile,
-                    state.analysis.workspace_error.as_deref(),
-                    preferences,
-                    kit,
-                ))
-                .child(profile_columns(state, profile, preferences, kit));
-            let mut analysis_view = rune::col().min_w(0.0).gap(8.0);
+            body = body.child(profile_progress(
+                profile,
+                state.analysis.workspace_error.as_deref(),
+                preferences,
+                kit,
+            ));
+            if profile.status == RunStatus::Completed {
+                body = body.child(guide::view(state, dataset, profile, preferences, kit));
+            }
+            body = body.child(profile_columns(state, profile, preferences, kit));
             if state.analysis_exploration_available() {
-                analysis_view = analysis_view.child(exploration::entry(preferences, kit));
+                body = body.child(exploration::entry(preferences, kit));
             }
-            analysis_view = analysis_view
-                .child(studio_products(state, &profile.products, preferences, kit))
-                .child(manual);
-            if cx
-                .layout_size("app-shell")
-                .is_some_and(|size| size[0] >= 1080.0)
-            {
-                body.child(
-                    rune::row()
-                        .w_full()
-                        .gap(12.0)
-                        .child(analysis_view.grow(1.0))
-                        .child(profile_view.w(265.0)),
-                )
-            } else {
-                body.child(profile_view.w_full())
-                    .child(analysis_view.w_full())
-            }
+            body.child(studio_products(state, &profile.products, preferences, kit))
+                .child(manual)
         }
         Load::Failed(error) => body
             .child(status_retry(
@@ -1365,13 +1374,25 @@ fn product_overview(
                 })
             });
         let mut summary = rune::col().gap(8.0).w_full().min_w(0.0);
-        if let Some((_, finding)) = legacy {
+        if let Some((index, finding)) = legacy {
             summary = summary
-                .child(heading(&finding.title, kit).role("heading").wrap())
-                .child(quiet(counts::detail(finding, run.lens), kit).wrap());
+                .child(brief::opening(finding, run.lens, kit))
+                .child(quiet(finding.verification.label(), kit))
+                .children(finding_coverage(run.lens, finding).map(|text| quiet(text, kit).wrap()))
+                .children(brief::reading(finding, true, kit));
             if let Some(FindingData::Table { columns, rows }) = &finding.data {
                 summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
             }
+            summary = summary
+                .child(brief::closing(finding, run.lens, None, kit))
+                .child(
+                    ActionButton::new("View evidence")
+                        .key("analysis-brief-evidence")
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.select_analysis_product_evidence(index, tx)
+                        })
+                        .build(kit, preferences, None),
+                );
         } else {
             summary =
                 summary.child(quiet("Open Evidence to review the saved findings.", kit).wrap());
@@ -1423,7 +1444,7 @@ fn product_overview(
         ));
     }
     let (glyph, tone) = verification_signal(finding.verification);
-    summary = summary.child(heading(&finding.title, kit).role("heading").wrap());
+    summary = summary.child(brief::opening(finding, run.lens, kit));
     summary = summary.child(
         rune::row()
             .gap(8.0)
@@ -1439,15 +1460,7 @@ fn product_overview(
                 finding_coverage(run.lens, finding).map(|coverage| quiet(coverage, kit).wrap()),
             ),
     );
-    summary = summary.child(crate::studio_workspace::review_action(
-        state,
-        run,
-        finding,
-        preferences,
-        kit,
-    ));
-    summary = summary.child(quiet(counts::detail(finding, run.lens), kit).wrap());
-    summary = summary.child(quiet(&finding.method, kit).wrap_anywhere());
+    summary = summary.children(brief::reading(finding, modal.table, kit));
 
     let supplement = run
         .findings
@@ -1506,9 +1519,6 @@ fn product_overview(
                 })
                 .build(kit, preferences, None),
         );
-    }
-    if supplement.is_some() || !finding.evidence.is_empty() {
-        summary = summary.child(actions);
     }
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
@@ -1576,9 +1586,17 @@ fn product_overview(
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
     }
-    for reason in &finding.limitations {
-        summary = summary.child(quiet(reason, kit).wrap());
+    summary = summary.child(brief::closing(finding, run.lens, mark, kit));
+    if supplement.is_some() || !finding.evidence.is_empty() {
+        summary = summary.child(actions);
     }
+    summary = summary.child(crate::studio_workspace::review_action(
+        state,
+        run,
+        finding,
+        preferences,
+        kit,
+    ));
     summary
 }
 

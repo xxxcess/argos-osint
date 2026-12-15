@@ -1,5 +1,6 @@
 "use client";
 import React from "react";
+import { EvidenceGuide } from "../EvidenceGuide";
 import { View, Text, StyleSheet } from "react-native";
 import {
   BRIEF_FACETS,
@@ -104,6 +105,16 @@ export function NeighborhoodSummary({
         {brief.coverage.discovered_edges} relationships ·{" "}
         {brief.coverage.payload_reads_skipped} payload reads skipped
       </Copy>
+      {brief.coverage.admitted_edges + brief.coverage.omitted_edges ===
+      brief.coverage.discovered_edges ? (
+        <EvidenceGuide
+          key={brief.basis_key}
+          question="Which relationships made it into this summary?"
+          first={{ label: "Included", count: brief.coverage.admitted_edges }}
+          second={{ label: "Omitted", count: brief.coverage.omitted_edges }}
+          explanation="Each link connects two records. Read the arrow from the first record through the relationship label to the second. A link alone cannot establish cause. Only the included links contribute to this summary."
+        />
+      ) : null}
       {current?.kind === "failed" ? (
         <Notice>Generation unavailable: {current.diagnostic.message}</Notice>
       ) : null}

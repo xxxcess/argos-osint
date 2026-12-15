@@ -59,6 +59,9 @@ fn watch_scenes_expose_navigation_in_both_window_sizes() {
             "settings",
         ] {
             let app = runtime(scene, size);
+            if scene == "studio" {
+                assert!(app.find("watch-check-share-0").is_some());
+            }
             assert!(app.find("watch-back").is_some(), "{scene} {size:?}");
             assert!(app.find("watch-stop").is_some(), "{scene} {size:?}");
         }
@@ -393,4 +396,55 @@ fn expired_vigil_context_disables_submission_and_retires_the_attachment() {
         assert_eq!(state.watch.selected, Some(22));
         assert!(!state.vigil_inspector_assistant_active());
     });
+}
+
+#[test]
+fn replay_timeline_and_feed_select_one_read_only_summary() {
+    for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        let mut app = runtime("replay", size);
+        app.set_system_reduced_motion(true);
+        assert!(app.find("watch-timeline-22").is_none());
+        assert!(app.find("watch-replay-receipt").is_none());
+        press(&mut app, "watch-replay-details");
+        assert!(app.find("watch-replay-receipt").is_some());
+        press(&mut app, "watch-timeline-20");
+        assert_eq!(app.state.watch.selected, Some(20));
+        assert!(app.find("watch-replay-receipt").is_none());
+        assert!(!app.state.vigil_inspector_open());
+        press(&mut app, "watch-replay-warnings");
+        assert!(app.find("watch-replay-outside").is_some());
+        assert!(app.find("watch-record-20").is_none());
+        assert!(!app.state.watch.warnings_only);
+        press(&mut app, "watch-inspect-21");
+        assert_eq!(app.state.watch.selected, Some(21));
+        assert_eq!(app.state.watch.screen, Some(Screen::Replay));
+        assert!(app.find("watch-replay-outside").is_none());
+        assert!(!app.state.vigil_inspector_open());
+        assert!(!app.state.watch.record(21).unwrap().reviewed);
+        assert!(!app.state.watch.writing());
+        press(&mut app, "watch-replay-clear");
+        press(&mut app, "watch-page-Older");
+        assert_eq!(app.state.watch.replay.offset, 6);
+        assert_eq!(app.state.watch.offset, 0);
+        assert!(app.find("watch-record-21").is_some());
+    }
+}
+
+#[test]
+fn replay_does_not_substitute_a_different_record_after_expiry() {
+    let mut app = runtime("studio", (1280.0, 800.0));
+    press(&mut app, "watch-history-decision");
+    assert_eq!(app.state.watch.selected, Some(21));
+    app.update(|state, _| {
+        let mut snapshot = state.watch.snapshot.take().unwrap();
+        snapshot.observations.retain(|record| record.id != 21);
+        state.watch.receive(Ok(snapshot), state.clock);
+    });
+    app.frame(0.6);
+    assert_eq!(app.state.watch.selected, Some(21));
+    assert!(app.find("watch-browse-findings").is_some());
+    app.update(|state, _| state.watch.selected = Some(22));
+    app.frame(0.7);
+    assert!(app.find("watch-replay-browse").is_some());
+    assert!(app.find("watch-replay-details").is_none());
 }

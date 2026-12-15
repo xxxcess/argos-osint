@@ -562,7 +562,8 @@ impl View<'_> {
             Screen::Warnings | Screen::Files | Screen::Network => self.monitor(),
             Screen::Investigation | Screen::Graph => self.investigation(),
             Screen::Studio => self.studio(),
-            Screen::Replay | Screen::Tools => self.decisions(),
+            Screen::Replay => self.replay_workspace(),
+            Screen::Tools => self.local_checks(),
             Screen::Settings => self.settings(),
         })
     }

@@ -24,7 +24,12 @@ use crate::views::count_label;
 use crate::views::heading;
 use crate::views::quiet;
 
-pub(super) fn recommendation(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(super) fn recommendation(
+    state: &State,
+    combined: Option<Lens>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let builds = &state.analysis.builds;
     let action = ProductBuildAction::Recommended;
     let attempt = builds.attempt(state.analysis.scope.as_ref(), action);
@@ -108,7 +113,7 @@ pub(super) fn recommendation(state: &State, preferences: ViewPreferences, kit: &
             }
         }
     };
-    let card = base.child(
+    let mut card = base.child(
         rune::row()
             .gap(8.0)
             .center_y()
@@ -136,6 +141,23 @@ pub(super) fn recommendation(state: &State, preferences: ViewPreferences, kit: &
                 kit,
             )),
     );
+    if let Some(target) = combined {
+        card = rune::col()
+            .key(format!("analysis-product-{}", target.id()))
+            .min_w(0.0)
+            .w_full()
+            .child(
+                card.child(
+                    ActionButton::new("Open analysis setup")
+                        .key(format!("analysis-product-{}-open", target.id()))
+                        .finish(MetalFinish::Gunmetal)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.open_analysis_product(target, true, tx)
+                        })
+                        .build(kit, preferences, None),
+                ),
+            );
+    }
     super::panel(card, preferences)
 }
 

@@ -239,6 +239,33 @@ impl<'a> Evidence<'a> {
                 )
                 .key("bbk-why-estimate"),
             );
+        // Use only the authorized observation and the recorded projection. One tile per AP.
+        if unit.ap > 0 && unit.ap <= 12 {
+            let caption = format!(
+                "Planned action points · {} of {} used",
+                choice.ap_cost, unit.ap
+            );
+            let tiles = rune::row()
+                .key("bbk-why-ap-budget")
+                .w_full()
+                .role("group")
+                .label(caption.clone())
+                .gap(4.0)
+                .children((0..unit.ap).map(|i| {
+                    rune::el()
+                        .h(8.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .radius(2.0)
+                        .fill(if i < choice.ap_cost {
+                            crate::theme::StatusTone::Cyan.fg()
+                        } else {
+                            kit.c.layer_02
+                        })
+                        .a11y_hidden()
+                }));
+            block = block.child(quiet(caption, kit).wrap()).child(tiles);
+        }
         if let Some(other) = self.options.iter().find(|other| {
             other.ap_cost != choice.ap_cost
                 || other.projection.map(|p| p.incoming_threat)

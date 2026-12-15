@@ -140,6 +140,7 @@ enum Operation {
 pub(crate) struct StudioView {
     pub(crate) focus: bool,
     pub(crate) table: bool,
+    pub(crate) compare_counts: bool,
     pub(crate) selected_mark: Option<usize>,
     pub(crate) graph_node: Option<String>,
     pub(crate) graph_origin: Option<String>,
@@ -156,6 +157,7 @@ pub(crate) struct StudioView {
 
 impl StudioView {
     fn reset_finding(&mut self) {
+        self.compare_counts = false;
         self.selected_mark = None;
         self.graph_node = None;
         self.graph_origin = None;
@@ -306,6 +308,9 @@ impl Exploration {
             });
             if let Some((position, before, after)) = selected {
                 self.review_step = position;
+                if before.chart != after.chart {
+                    self.studio.compare_counts = false;
+                }
                 let old_mark = self.studio.selected_mark;
                 self.studio.selected_mark = old_mark
                     .and_then(|index| resolve_fingerprint(after, &fingerprint(before, index)?));

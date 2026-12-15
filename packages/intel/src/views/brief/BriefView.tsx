@@ -12,6 +12,7 @@ import { ActorChips } from "./ActorChips";
 import { ClaimList } from "./ClaimList";
 import { InferenceList } from "./InferenceList";
 import { BriefAction, extractedBriefSeed, topologyTarget } from "./BriefAction";
+import { EvidenceGuide } from "../../EvidenceGuide";
 import { BriefHeader } from "./BriefHeader";
 import type { JobState } from "../../shell/jobState";
 
@@ -96,6 +97,12 @@ export function BriefView({
         topology_seed: retained?.topology_seed,
       };
     });
+  const evidenceReady = !stages?.some(
+    (stage) =>
+      (stage.operation === "intel_brief_claims" ||
+        stage.operation === "intel_brief_inferences") &&
+      stage.state !== "completed",
+  );
   const extracted = extractedBriefSeed(article);
   const launch = topologyTarget(brief?.topology_seed, extracted);
   const sourceName =
@@ -134,6 +141,19 @@ export function BriefView({
             claimCount={claims.length}
             inferenceCount={inferences.length}
           />
+          {brief && evidenceReady && !brief.body_pending ? (
+            <EvidenceGuide
+              key={JSON.stringify([
+                brief.article.run_id,
+                brief.article.id,
+                brief.revision,
+              ])}
+              question="What does this report say, and what is inferred?"
+              first={{ label: "Reported claims", count: claims.length }}
+              second={{ label: "Inferences", count: inferences.length }}
+              explanation="The bar counts entries in this brief. A claim describes what was reported. An inference draws a conclusion from evidence. Check the source before treating either as confirmed. The split does not measure confidence."
+            />
+          ) : null}
           <ActorChips
             actors={actors}
             pending={

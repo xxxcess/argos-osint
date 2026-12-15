@@ -95,11 +95,23 @@ pub(super) fn counts(actor: &ActorDossier, kit: &Kit) -> El {
         .flex_wrap()
         .center_y()
         .child(quiet("Loaded", kit));
+    let mut mix = Vec::new();
     for (label, count, kind) in [
         ("claim", actor.claims.len(), Kind::Claim),
         ("brief mention", actor.briefs.len(), Kind::Mention),
         ("inference", actor.inferences.len(), Kind::Inference),
     ] {
+        mix.push(crate::visual_primitives::Segment {
+            key: match kind {
+                Kind::Claim => "claims",
+                Kind::Mention => "mentions",
+                Kind::Inference => "inferences",
+            },
+            label: kind.label(),
+            count: count as u64,
+            color: kind.tone().fg(),
+            activate: None,
+        });
         row = row.child(status_pill(
             crate::views::count_label(count as u64, label),
             None,
@@ -107,7 +119,27 @@ pub(super) fn counts(actor: &ActorDossier, kit: &Kit) -> El {
             kit,
         ));
     }
-    row
+    if mix.iter().filter(|s| s.count > 0).count() < 2 {
+        return row;
+    }
+    rune::col()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(row)
+        .child(crate::visual_primitives::proportional_bar(
+            "actor-evidence-mix",
+            "Loaded evidence entries",
+            &mix,
+            kit,
+        ))
+        .child(
+            quiet(
+                "Each segment counts entries by type. Several entries can share one source.",
+                kit,
+            )
+            .wrap(),
+        )
 }
 
 pub(super) fn view(
@@ -622,6 +654,7 @@ mod tests {
         };
         click(&mut runtime, "actor-tab-Connections");
         assert!(runtime.find("actor-map").is_some());
+        assert!(runtime.find("actor-evidence-mix").is_some());
         let elements = runtime.elements();
         for label in ["2 claims", "1 brief mention", "1 inference"] {
             assert!(

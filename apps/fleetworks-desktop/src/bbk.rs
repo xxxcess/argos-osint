@@ -3571,6 +3571,7 @@ mod tests {
     fn studio_preview_uses_the_observation_then_restores_the_recorded_outcome() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut replay = runtime("studio-why", size);
+            assert!(replay.find("bbk-why-ap-budget").is_some());
             let original = replay.state.bbk.timeline.as_ref().unwrap().frame().unwrap();
             assert!(text_of(&replay, "bbk-why-observation")
                 .unwrap()
@@ -3611,6 +3612,7 @@ mod tests {
     fn studio_view_record_opens_the_saved_decision_at_both_sizes() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut replay = runtime("studio-why", size);
+            assert!(replay.find("bbk-why-ap-budget").is_some());
             if size.0 == 640.0 {
                 press_with_keyboard(&mut replay, "bbk-replay-details");
             }

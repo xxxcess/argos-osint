@@ -5,6 +5,7 @@ mod current;
 mod fixtures;
 mod panels;
 mod presentation;
+mod replay;
 #[cfg(test)]
 mod tests;
 
@@ -105,6 +106,7 @@ pub(crate) struct WatchState {
     workspace: bool,
     search: TextEdit,
     warnings_only: bool,
+    replay: replay::ReplayState,
     inspector: Option<InspectorTarget>,
     graph_origin: Option<u64>,
     graph_field: Option<&'static str>,
@@ -148,6 +150,7 @@ impl WatchState {
         self.selected = None;
         self.search = TextEdit::new("");
         self.warnings_only = false;
+        self.replay = replay::ReplayState::default();
         self.inspector = None;
         self.graph_origin = None;
         self.graph_field = None;
@@ -247,6 +250,7 @@ impl WatchState {
                     self.result = snapshot.result.take();
                 }
                 self.snapshot = Some(snapshot);
+                self.preview_latest_decision();
                 if self
                     .confirm
                     .as_ref()
@@ -409,9 +413,9 @@ impl State {
         self.watch.inspector_assistant = false;
     }
 
-    fn select_vigil_observation(&mut self, id: u64, key: &str, tx: &mut Tx) {
+    fn focus_vigil_record(&mut self, id: u64, tx: &mut Tx) -> bool {
         if !self.watch_supported() || !self.watch_scope_matches() || self.watch.confirming() {
-            return;
+            return false;
         }
         if self.watch.selected != Some(id) {
             self.close_vigil_assistant(tx);
@@ -420,6 +424,13 @@ impl State {
         }
         self.watch.selected = Some(id);
         self.watch.graph_field = None;
+        true
+    }
+
+    fn select_vigil_observation(&mut self, id: u64, key: &str, tx: &mut Tx) {
+        if !self.focus_vigil_record(id, tx) {
+            return;
+        }
         self.watch.inspector = Some(InspectorTarget::Observation(id));
         self.watch.inspector_assistant = false;
         self.watch.inspector_opener = Some(key.to_owned());
@@ -572,6 +583,12 @@ impl State {
             }
             self.watch = watch;
         }
+        if screen == Screen::Replay {
+            self.watch.replay.expanded = false;
+            if self.watch.inspector.is_some() {
+                self.close_vigil_inspector(tx);
+            }
+        }
         if self.watch.selected != selected {
             self.watch.reset_exact();
             if self.watch.inspector.is_some() {
@@ -581,6 +598,7 @@ impl State {
         self.watch.screen = Some(screen);
         self.watch.graph_origin = (screen == Screen::Graph).then_some(selected).flatten();
         self.watch.selected = selected;
+        self.watch.preview_latest_decision();
         self.watch.result = None;
         self.watch.confirm = None;
         true

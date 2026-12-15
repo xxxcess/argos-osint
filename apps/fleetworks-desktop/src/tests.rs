@@ -1118,7 +1118,12 @@ fn compact_connected_setup_readiness_toggle(kind: fleetworks_workstation::native
         })
         .expect("visible readiness switch description");
     assert_eq!(switch.role, "switch");
-    assert_eq!(switch.label.as_deref(), Some("Status checks · 1 passed"),);
+    assert_eq!(switch.label.as_deref(), Some("Status checks · 1 passed"));
+    let row = elements
+        .iter()
+        .find(|element| element.path.ends_with("setup-advanced-toggle"))
+        .expect("clickable readiness row");
+    assert_eq!(row.label, switch.label);
     assert_eq!(
         switch.visible, switch.rect,
         "entire {kind:?} switch must fit"

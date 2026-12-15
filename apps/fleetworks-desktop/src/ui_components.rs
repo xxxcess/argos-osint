@@ -440,7 +440,7 @@ pub(crate) fn inline_toggle_row<S: 'static>(
         .center();
 
     let mut copy = col().key("copy").grow(1.0).min_w(0.0).gap(2.0).child(
-        text(label)
+        text(label.clone())
             .key("label")
             .font(kit.ty.text_small)
             .color(kit.c.std_text)
@@ -478,6 +478,7 @@ pub(crate) fn inline_toggle_row<S: 'static>(
         control
     } else {
         control
+            .label(label)
             .on_press_tx(move |state, tx| {
                 on_toggle(state);
                 tx.focus(&focus_key, false);

@@ -2049,6 +2049,7 @@ impl State {
         };
         let job_id = run.job_id.clone();
         let scope = run.scope.clone();
+        let requested_scope = scope.clone();
         let key = row_id.clone();
         self.analysis.evidence.insert(key.clone(), Load::Loading);
         if let Some(request) = self.analysis_request(AnalysisRequest::Evidence { scope, row_id }, {
@@ -2057,13 +2058,13 @@ impl State {
                 if state
                     .analysis
                     .displayed_run()
-                    .is_none_or(|run| run.job_id != job_id)
+                    .is_none_or(|run| run.job_id != job_id || run.scope != requested_scope)
                 {
                     return;
                 }
                 state.analysis.evidence_requests.remove(&key);
                 let evidence = match result {
-                    Ok(AnalysisResponse::Evidence(row)) => Load::Ready(row),
+                    Ok(AnalysisResponse::Evidence(row)) if row.id == key => Load::Ready(row),
                     Err(error) => Load::Failed(error),
                     _ => Load::Failed("Source row unavailable".to_owned()),
                 };

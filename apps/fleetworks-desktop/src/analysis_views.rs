@@ -1078,7 +1078,7 @@ fn product_layout(
             } else {
                 content = content.child(run_status(run.status, kit));
             }
-            let revision = format!("Revision {}", run.scope.revision);
+            let revision = format!("Revision {} · Run {}", run.scope.revision, run.job_id);
             content = content.child(
                 quiet(
                     state
@@ -1488,7 +1488,15 @@ fn product_overview(
                 .build(kit, preferences, None),
         );
     }
-    if !finding.evidence.is_empty() {
+    if !finding.evidence.is_empty() && state.current_analysis_revision(run).is_some() {
+        actions = actions.child(
+            quiet(
+                "The dataset changed. Open Evidence for the saved references.",
+                kit,
+            )
+            .wrap(),
+        );
+    } else if !finding.evidence.is_empty() {
         actions = actions.child(
             ActionButton::new("Review source rows")
                 .key("analysis-product-citations")

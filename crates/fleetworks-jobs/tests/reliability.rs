@@ -137,15 +137,12 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
                 let dup_cmd =
                     owned_submit(&dup_id, TENANT, &req_id, POOL, &format!("task-{idx:04}-b"));
                 let now = 10_000 + idx as i64;
+                let submit_a_key = format!("submit-a-{idx:04}");
+                let submit_b_key = format!("submit-b-{idx:04}");
                 let (first, second, replay) = tokio::join!(
-                    exec(
-                        &store,
-                        &format!("submit-a-{idx:04}"),
-                        now,
-                        primary_cmd.clone()
-                    ),
-                    exec(&store, &format!("submit-b-{idx:04}"), now + 1, dup_cmd),
-                    exec(&store, &format!("submit-a-{idx:04}"), now + 2, primary_cmd),
+                    exec(&store, &submit_a_key, now, primary_cmd.clone()),
+                    exec(&store, &submit_b_key, now + 1, dup_cmd),
+                    exec(&store, &submit_a_key, now + 2, primary_cmd),
                 );
                 let Response::Job(Some(first_job)) = first? else {
                     anyhow::bail!("primary submit failed for {idx}");

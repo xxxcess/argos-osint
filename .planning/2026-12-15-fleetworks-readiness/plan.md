@@ -60,6 +60,11 @@
 - **Scope:** Run sealed `VAL` graders (`qualification.py`, `holdout_v2.py`), 10-participant/OS uncoached Journey A & B studies, and clean-machine `PKG` installs across Linux x86_64, Intel Mac, and Apple Silicon. Populate a fresh `ledger.json` for the frozen SHA, triage all critical/high blockers, and run `python3 readiness.py ledger.json` (must exit `0`, minimum score `≥90`).
 - **Merge evidence & rollback:** Reopen all affected checks after any fix. A failed sealed panel becomes development evidence; reserve a new panel before any new superiority claim.
 
-## Next step
+## Evidence tracking
 
-Complete Slice 01–02 implementation branches (`swarm/plan-kit`, `swarm/jobs-author`, `swarm/ing-evd-author`, `swarm/pkg-val-author`), verify via `@verifier`, and integrate onto `codex/analytical-presentation` for hosted GitHub CI verification.
+The [ledger](ledger.json) records the development assessment for the source revision named in its `revision` field. The [local results](development-results.json) list the test commands, aggregate counts, Studio panel availability and Vigil replay measurements for that revision. The results cover 166 local tests. The tracking commit follows the code it evaluates.
+
+- **Integration.** #140 merged into Nightly. Follow #141, #142, #143 and #144 in that order. Recheck the head, base, CI and review state before each merge.
+- **Evidence.** Read blocked rows as partial observations and missing checks. Source paths identify the implementation or test under review. Only an independently reviewed result satisfying the full criterion can receive points. Extension gates remain open.
+- **Candidate changes.** Preserve the previous assessment in Git. Re-run affected checks and refresh the ledger for one frozen candidate before claiming readiness. Keep private source records and reviewer labels with the evaluator. Reference only aggregate receipts and artifact digests.
+- **Validation.** Run `python3 readiness.py ledger.json` from this directory. Exit 1 means incomplete evidence and exit 2 indicates invalid input. A zero result requires the recorded gates and blocker review to pass.

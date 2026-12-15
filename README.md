@@ -129,9 +129,9 @@ Choose the shortest loop for the changed surface. The native app/fixture graph i
 | Dependencies, Dockerfile, Compose or private search | Build the affected image with `docker buildx bake -f deploy/docker-bake.hcl <target>`, then use its isolated deployment checks. |
 | Packaging or release | Push and read the hosted CI results for that revision. |
 
-PRs targeting `dev`, `nightly` or `main` run affected Linux x86_64 native and AMD64 backend checks when opened or updated. First-pass checks gate the Nightly merge. Selected Mac packages start alongside Linux and count toward second-pass verification for promotion to `dev`. Track affected app and Web review with the corresponding CI pass. [Nightly merge and dev promotion](docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
+PRs run policy and affected backend and Web checks. Neither pass builds native apps. The first pass gates Nightly merges. The second pass and verification of the resulting Nightly packages gate promotion to `dev`. [Nightly merge and dev promotion](docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
 
-Trusted pushes publish selected verified unsigned Mac ZIPs and dual-architecture GHCR images. The `nightly` branch publishes to the nightly channel, while `dev` and `main` publish to stable. [Visual checks and publication](docs/diagrams/native-release.html) · [Artifact identities and limits](docs/wiki/code/build-artifacts.md#hosted-artifacts-and-publication)
+Trusted pushes build all three native apps and publish verified unsigned Mac ZIPs and selected GHCR images. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Visual checks and publication](docs/diagrams/native-release.html) · [Artifact identities and limits](docs/wiki/code/build-artifacts.md#hosted-artifacts-and-publication)
 
 Run host checks first, then the affected container loop, then hosted CI. [Full loop guide](docs/wiki/code/contributing.md#development-loops-local-cli-and-docker)
 

@@ -1246,15 +1246,21 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 color,
                 activate: None,
             });
-            body = body.child(crate::visual_primitives::proportional_bar(
-                "jobs-status-bar",
-                "Loaded jobs",
-                &segments,
-                kit,
-            ));
+            body = body.child(
+                rune::col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(quiet("Loaded jobs by status", kit))
+                    .child(crate::visual_primitives::proportional_bar(
+                        "jobs-status-bar",
+                        "Loaded jobs",
+                        &segments,
+                        kit,
+                    )),
+            );
             // Keep every row under the same parent when refreshed jobs move between groups.
             for (label, rows) in groups.into_iter().filter(|(_, rows)| !rows.is_empty()) {
-                body = body.child(jobs_group_heading(label, kit));
+                body = body.child(jobs_group_heading(label, rows.len(), kit));
                 for job in rows {
                     body = body.child(job_row(state, job, preferences, kit));
                 }
@@ -1271,8 +1277,8 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     scroll(body, "jobs-body")
 }
 
-fn jobs_group_heading(label: &str, kit: &Kit) -> El {
-    heading(label, kit)
+fn jobs_group_heading(label: &str, count: usize, kit: &Kit) -> El {
+    quiet(format!("{label} · {count}"), kit)
         .key(format!("jobs-group-{}", label.to_ascii_lowercase()))
         .role("heading")
 }
@@ -1310,6 +1316,7 @@ fn job_row(
 ) -> El {
     let id = job.id.clone();
     let hovered_id = id.clone();
+    let open_id = id.clone();
     let tone = if job.resource_wait().is_some() || job.resource_draining() {
         StatusTone::Warn
     } else {
@@ -1346,6 +1353,15 @@ fn job_row(
             (seconds >= 0).then(|| format!("{}m {:02}s", seconds / 60, seconds % 60))
         })
         .flatten();
+    let progress = if private && crate::backend::job_is_active(&job.state) {
+        job.progress_done
+            .zip(job.progress_total)
+            .and_then(|(done, total)| {
+                progress_percentage(u64::try_from(done).ok()?, u64::try_from(total).ok()?)
+            })
+    } else {
+        None
+    };
     let row = rune::row()
         .w_full()
         .padding(7.0)
@@ -1353,20 +1369,45 @@ fn job_row(
         .center_y()
         .child(ui_components::status_dot(tone, preferences))
         .child(
-            rune::col()
+            rune::row()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
                 .child(
                     rune::text(title.clone())
                         .font(kit.ty.ui_medium)
                         .color(theme::hex(theme::TEXT_PRIMARY))
-                        .wrap(),
+                        .wrap_anywhere(),
                 )
                 .child(quiet(format!("{}{visibility}", job.app), kit).wrap()),
         )
         .children(duration.map(|duration| quiet(duration, kit)))
-        .child(ui_components::status_pill(activity, None, tone, kit))
+        .children(progress.map(|percent| {
+            rune::row()
+                .key(format!("job-progress-{}", job.id))
+                .center_y()
+                .gap(4.0)
+                .role("progressbar")
+                .label("Recorded progress")
+                .a11y_value(format!("{percent}%"))
+                .child(
+                    rune::row()
+                        .size(36.0, 4.0)
+                        .radius(2.0)
+                        .fill(kit.c.layer_03)
+                        .child(
+                            rune::el()
+                                .w_frac(f32::from(percent) / 100.0)
+                                .h_full()
+                                .radius(2.0)
+                                .fill(tone.fg()),
+                        ),
+                )
+                .child(quiet(format!("{percent}%"), kit).a11y_hidden())
+        }))
+        .child(quiet(activity, kit))
         .child(
             rune::icon(&icons::CHEVRON_RIGHT, 14.0)
                 .color(kit.c.text_muted)
@@ -1374,53 +1415,49 @@ fn job_row(
         );
     let mut tile_content = rune::col().w_full().child(row);
     if private && expanded {
-        let progress = job
-            .progress_done
-            .zip(job.progress_total)
-            .and_then(|(done, total)| {
-                progress_percentage(u64::try_from(done).ok()?, u64::try_from(total).ok()?)
-            });
         tile_content = tile_content.child(
             rune::col()
                 .w_full()
                 .gap(5.0)
                 .px(8.0)
                 .pb(8.0)
-                .child(quiet(&metadata, kit).wrap_anywhere())
-                .children(timeline.map(|timeline| quiet(timeline, kit).wrap()))
-                .children(progress.map(|percent| {
-                    Progress::new(Some(f32::from(percent) / 100.0))
-                        .label(format!("Progress · {percent}%"))
-                        .build(kit)
-                })),
+                .child(quiet(timeline.unwrap_or(metadata), kit).wrap_anywhere()),
         );
     }
-    material::interactive_tile(
-        tile_content,
-        false,
-        tone,
-        preferences,
-        (!preferences.matte()).then_some(&state.pointer_offset),
-        (!preferences.matte()).then_some(&state.shadow_offset),
-    )
-    .key(activity_job_key(&job.id))
-    .role("button")
-    .label(format!("{title} · {activity}{visibility}"))
-    .expanded(expanded)
-    .focusable(true)
-    .on_hover_change(move |state: &mut State, hovered, _| {
-        if hovered {
-            state.backend.hovered_job_row = Some(hovered_id.clone());
-        } else if state.backend.hovered_job_row.as_deref() == Some(hovered_id.as_str()) {
-            state.backend.hovered_job_row = None;
-        }
-    })
-    .on_press_tx(move |state: &mut State, tx| {
-        state.select_job(&id);
-        if state.backend.selected_job.as_deref() == Some(id.as_str()) {
-            tx.focus("jobs-back-to-list", tx.focus_visible());
-        }
-    })
+    tile_content
+        .radius(6.0)
+        .hover(kit.c.hover)
+        .key(activity_job_key(&job.id))
+        .role("button")
+        .label(format!("{title} · {activity}{visibility}"))
+        .expanded(expanded)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .on_hover_change(move |state: &mut State, hovered, _| {
+            if hovered {
+                state.backend.hovered_job_row = Some(hovered_id.clone());
+            } else if state.backend.hovered_job_row.as_deref() == Some(hovered_id.as_str()) {
+                state.backend.hovered_job_row = None;
+            }
+        })
+        .on_press_tx(move |state: &mut State, tx| {
+            state.select_job(&id);
+            if state.backend.selected_job.as_deref() == Some(id.as_str()) {
+                tx.focus("jobs-back-to-list", tx.focus_visible());
+            }
+        })
+        .on_key(move |state: &mut State, event, tx| {
+            if event.key != Key::Enter || event.mods != rune::Mods::default() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                state.select_job(&open_id);
+                if state.backend.selected_job.as_deref() == Some(open_id.as_str()) {
+                    tx.focus("jobs-back-to-list", tx.focus_visible());
+                }
+            }
+            true
+        })
 }
 
 const JOB_RETRY_KEY: &str = "job-retry-preview";

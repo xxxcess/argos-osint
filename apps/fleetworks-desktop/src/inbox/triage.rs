@@ -480,6 +480,13 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
             count: rows.iter().filter(|row| row.source == Source::Jobs).count() as u64,
             activate: Some(|state, tx| state.set_triage_source(Some(Source::Jobs), tx)),
         },
+        Segment {
+            key: "notice",
+            label: "Workstation",
+            color: crate::theme::StatusTone::Violet.fg(),
+            count: notices as u64,
+            activate: Some(|state, tx| state.set_triage_source(Some(Source::Notice), tx)),
+        },
     ];
     let rows: Vec<_> = rows
         .into_iter()
@@ -540,20 +547,34 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 .center_y()
                 .flex_wrap()
                 .child(quiet(
-                    format!(
-                        "{} loaded{}{}",
-                        loaded,
-                        queue
-                            .source
-                            .map_or(String::new(), |source| format!(" · {}", source.label())),
-                        if notices > 0 && queue.source.is_none() {
-                            format!(" · {notices} workstation notices")
-                        } else {
-                            String::new()
-                        }
+                    queue.source.map_or_else(
+                        || format!("{loaded} loaded"),
+                        |source| format!("{loaded} from {}", source.label()),
                     ),
                     kit,
                 ))
+                .children(segments.iter().filter(|part| part.count > 0).map(|part| {
+                    let color = part.color;
+                    let label = format!("{} {}", part.count, part.label);
+                    let activate = part.activate.expect("triage sources are selectable");
+                    Button::new(label.clone())
+                        .variant(ButtonVariant::Ghost)
+                        .label_with(move |font, ink| {
+                            rune::row()
+                                .gap(5.0)
+                                .center_y()
+                                .child(rune::el().size(8.0, 8.0).radius(4.0).fill(color))
+                                .child(rune::text(label).font(font).color(ink))
+                        })
+                        .on_press_tx(activate)
+                        .build(kit)
+                        .key(format!("inbox-source-label-{}", part.key))
+                        .focus_selected(
+                            queue
+                                .source
+                                .is_some_and(|source| source.label() == part.label),
+                        )
+                }))
                 .children(queue.source.map(|_| {
                     Button::new("Clear filter")
                         .variant(ButtonVariant::Ghost)
@@ -568,13 +589,13 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 .build(kit)
                 .key("inbox-new-items")
                 .self_start()
-        }))
-        .child(quiet("J/K navigate · Enter inspect · E mark reviewed", kit));
+        }));
     let scroll = Rc::clone(&queue.scroll);
     let list = rune::col()
         .key(LIST)
         .role("list")
         .label("Inbox triage")
+        .description("J/K navigate · Enter inspect · E mark reviewed")
         .w_full()
         .gap(5.0)
         .focusable(true)
@@ -796,6 +817,30 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_a_source_label_filters_loaded_inbox_rows() {
+        let mut state = crate::tests::registered_fixture();
+        state.seed_watch_fixture("app");
+        state.open_workspace_route(WorkspaceRoute::Inbox, &mut Tx::default());
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        let (x, y) = runtime
+            .find("inbox-source-label-vigil")
+            .expect("Vigil legend");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.2);
+        assert!(runtime.state.inbox.triage.source == Some(Source::Vigil));
+        assert!(runtime.find("inbox-source-split").is_some());
+    }
 
     #[test]
     fn inspecting_or_focusing_an_observation_leaves_review_to_the_source_acknowledgement() {

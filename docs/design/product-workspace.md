@@ -8,17 +8,17 @@ Revision 3 defines the native workspace target for macOS and Linux. Each route o
 
 | Destination | First view and next action | Available detail |
 | --- | --- | --- |
-| Today | Computed briefing and health, scoped queue counts, three attention items at most, active work. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
-| Inbox | Full-page Needs attention, Active work and Reviewed queue with labeled source filtering. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
-| Studio | Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases group references and keep source ownership. |
+| Today | One mark per applicable health check, a count of current ready checks, scoped queue counts and up to three attention items. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
+| Inbox | The source chart and its selectable legend filter loaded items across Vigil, Studio, Jobs and workstation notices. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
+| Studio | Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases show source availability first and preserve ownership. |
 | Vigil | Observations and current timeline with actual collection state, freshness and coverage. | Current, Files, Network, History and Tools lenses. Inspect exact observation IDs, open interval details, review and ask from authorized source actions. |
 | BBK | Board-first Classic or replay. | Turn and clock selection, authorized perspectives, recorded decisions and Laboratory. |
 | Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
-| System | Collapsed group containing Jobs, Tools, Roles and Vault. | Scoped logs, tool configuration, model assignment capabilities and guarded keys. |
+| System | Collapsed group containing Jobs, Tools, Roles and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration, model assignment capabilities and guarded keys. |
 | Assistant | General starters. | The shared source-scoped conversation opens from an admitted source. |
 | Settings | Secondary native window with General, Appearance and Workstation. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
 
-The original symbol remains the accessible Today action. Workstation selection and deliberate start/stop live in the labeled Workstation switcher. The toolbar keeps one command entry, Host Pulse, the unread notice count and a contextual Inspector toggle. Cmd/Ctrl+1–5 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
+When the rail is hidden, the header logo opens navigation. The rail logo returns to Today. Workstation selection and deliberate start/stop live in the labeled Workstation switcher. The toolbar keeps one command entry, Host Pulse, the notification bell, Settings immediately to its right and a contextual Inspector toggle. Cmd/Ctrl+1–5 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
 
 ## Scope and continuity
 

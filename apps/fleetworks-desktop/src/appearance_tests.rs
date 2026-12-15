@@ -258,6 +258,8 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         .find(|element| element.key.as_deref() == Some("readiness-unsynced-gateway"))
         .expect("unsynced glyph for the last gateway observation");
     assert!(unsynced_glyph.visible[2] > 0.0 && unsynced_glyph.visible[3] > 0.0);
+    assert!(tree.contains("0 of 2 checks ready"));
+    assert!(tree.contains("Gateway · Stale"));
     assert!(tree.contains("Gateway: Last ready"));
     assert!(tree.contains("Gateway observation unsynced."));
     assert!(!tree.contains("Gateway: Ready"));
@@ -275,6 +277,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     });
     runtime.frame(5.0 / 60.0);
     let offline = runtime.accessibility_json().to_string();
+    assert!(!offline.contains("today-check-summary"));
     assert!(offline.contains("Health · Backend offline"));
     assert!(offline.contains("Connect a backend to see status checks."));
     assert!(!offline.contains("Gateway: Last ready"));

@@ -15,9 +15,10 @@ use crate::accessibility::ViewPreferences;
 use crate::app::{Load, State};
 use crate::connection::RequestTask;
 use crate::icons;
-use crate::material;
+use crate::theme;
 use crate::ui_components::ActionButton;
 use crate::views;
+use crate::visual_primitives::{self, Segment};
 use crate::workspace_navigation::WorkspaceRoute;
 
 #[derive(Clone)]
@@ -757,16 +758,15 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let allowed = state.studio_cases_supported();
     let writable = allowed && state.permission(Permission::SubmitInteractive);
     let occupied = studio.request.is_some() || studio.uncertain.is_some();
-    let title = studio
-        .case
-        .as_ref()
-        .map_or("Investigations", |case| case.title.as_str());
+    let case = studio.case.as_ref().filter(|_| allowed);
+    let title = case.map_or("Investigations", |case| case.title.as_str());
     let mut content = rune::col()
         .key("analysis-studio-cases")
         .w_full()
         .min_w(0.0)
-        .gap(12.0)
-        .child(views::heading(title, kit).role("heading").wrap_anywhere());
+        .gap(8.0)
+        .child(views::heading(title, kit).role("heading").wrap_anywhere())
+        .children(case.map(|case| evidence_availability(case, kit)));
     if state.analysis.data.is_some() {
         content = content.child(
             ActionButton::new("Return to result")
@@ -821,7 +821,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                 ),
         );
     }
-    if let Some(case) = &studio.case {
+    if let Some(case) = case {
         content = content
             .child(
                 ActionButton::new("Back to investigations")
@@ -921,26 +921,19 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         }
         for case in cases {
             let id = case.id.clone();
-            content = content.child(material::glass_panel(
-                rune::row()
-                    .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .padding(10.0)
-                    .center_y()
-                    .child(views::quiet(&case.updated_at, kit).wrap_anywhere())
-                    .child(
-                        ActionButton::new(&case.title)
-                            .key(format!("studio-case-{id}"))
-                            .icon(&icons::DATA)
-                            .disabled(occupied)
-                            .on_press_tx(move |state: &mut State, tx| {
-                                state.open_studio_case(id.clone(), tx)
-                            })
-                            .build(kit, preferences, None),
-                    ),
-                preferences,
-            ));
+            content = content.child(
+                rune::row().w_full().gap(8.0).flex_wrap().center_y().child(
+                    ActionButton::new(&case.title)
+                        .key(format!("studio-case-{id}"))
+                        .icon(&icons::DATA)
+                        .disabled(occupied)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.open_studio_case(id.clone(), tx)
+                        })
+                        .build(kit, preferences, None)
+                        .help(format!("Last updated {}", case.updated_at)),
+                ),
+            );
         }
         if studio.cursor.is_some() {
             content = content.child(
@@ -954,6 +947,89 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     views::scroll(content, "studio-investigations-scroll")
 }
 
+fn evidence_availability(case: &Case, kit: &Kit) -> El {
+    if case.members.is_empty() {
+        let label = if case.archived {
+            "Archived · No sources added"
+        } else {
+            "No sources added"
+        };
+        return views::quiet(label, kit).role("status");
+    }
+    let mut available = 0;
+    let mut expired = 0;
+    let mut unavailable = 0;
+    for member in &case.members {
+        match member.availability {
+            Availability::Available if member.source.is_some() => available += 1,
+            Availability::Expired => expired += 1,
+            _ => unavailable += 1,
+        }
+    }
+    let segments = [
+        Segment {
+            key: "available",
+            label: "Available",
+            count: available,
+            color: theme::hex(visual_primitives::CYAN),
+            activate: None,
+        },
+        Segment {
+            key: "expired",
+            label: "Expired",
+            count: expired,
+            color: theme::hex(visual_primitives::SLATE),
+            activate: None,
+        },
+        Segment {
+            key: "unavailable",
+            label: "Unavailable",
+            count: unavailable,
+            color: theme::hex(visual_primitives::GOLD),
+            activate: None,
+        },
+    ];
+    let legend = rune::row()
+        .gap(12.0)
+        .flex_wrap()
+        .children(
+            segments
+                .iter()
+                .filter(|segment| segment.count > 0)
+                .map(|segment| {
+                    rune::row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(
+                            rune::el()
+                                .size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(segment.color)
+                                .a11y_hidden(),
+                        )
+                        .child(views::quiet(
+                            format!("{} {}", segment.count, segment.label),
+                            kit,
+                        ))
+                }),
+        )
+        .children(case.archived.then(|| views::quiet("Archived", kit)));
+    rune::col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            visual_primitives::proportional_bar(
+                "studio-evidence-availability",
+                "Sources in this investigation",
+                &segments,
+                kit,
+            )
+            .max_w(320.0),
+        )
+        .child(legend)
+}
+
 fn case_detail(
     case: &Case,
     writable: bool,
@@ -961,18 +1037,7 @@ fn case_detail(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let mut body = rune::col().w_full().min_w(0.0).gap(10.0).child(
-        views::quiet(
-            format!(
-                "{} · Revision {} · Updated {}",
-                if case.archived { "Archived" } else { "Open" },
-                case.revision,
-                case.updated_at
-            ),
-            kit,
-        )
-        .wrap_anywhere(),
-    );
+    let mut body = rune::col().w_full().min_w(0.0).gap(8.0);
     if writable {
         body = body.child(
             rune::row()
@@ -1109,7 +1174,7 @@ fn case_detail(
                 }
             }
         }
-        body = body.child(material::glass_panel(row.padding(10.0), preferences));
+        body = body.child(row.py(3.0));
     }
     body
 }
@@ -1157,9 +1222,8 @@ fn case_timeline(case: &Case, state: &State, preferences: ViewPreferences, kit: 
         body = body.child(timeline_lane(
             "studio-case-timeline-runs",
             title,
-            "Submission timestamps where available",
+            "By submission",
             ticks,
-            preferences,
             kit,
         ));
     }
@@ -1192,9 +1256,8 @@ fn case_timeline(case: &Case, state: &State, preferences: ViewPreferences, kit: 
         let mut track = timeline_lane(
             "studio-case-timeline-vigil",
             title,
-            "Observation arrival order · Clock alignment with Studio unavailable",
+            "By arrival · Clock alignment unknown",
             ticks,
-            preferences,
             kit,
         );
         if expired > 0 {
@@ -1263,28 +1326,29 @@ fn timeline_lane(
     title: String,
     chronology: &str,
     ticks: impl IntoIterator<Item = El>,
-    preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    material::glass_panel(
-        rune::col()
-            .key(key)
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .padding(10.0)
-            .child(views::heading(title, kit).role("heading").wrap_anywhere())
-            .child(views::quiet(chronology, kit).wrap_anywhere())
-            .child(
-                rune::row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .children(ticks),
-            ),
-        preferences,
-    )
+    rune::col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            rune::row()
+                .center_y()
+                .gap(8.0)
+                .flex_wrap()
+                .child(views::heading(title, kit).role("heading").wrap_anywhere())
+                .child(views::quiet(chronology, kit).wrap_anywhere()),
+        )
+        .child(
+            rune::row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .children(ticks),
+        )
 }
 
 fn timeline_tick(
@@ -1329,7 +1393,7 @@ fn case_draft(
     let studio = &state.studio_workspace;
     let need_title = matches!(draft, Draft::Create | Draft::Rename);
     let need_source = matches!(draft, Draft::Create | Draft::Add);
-    let mut form = rune::col().min_w(0.0).w_full().gap(8.0).padding(12.0);
+    let mut form = rune::col().min_w(0.0).w_full().gap(8.0);
     if need_title {
         form = form.child(
             TextInput::new(&studio.title)
@@ -1395,7 +1459,7 @@ fn case_draft(
                     .build(kit, preferences, None),
             ),
     );
-    material::glass_panel(form, preferences)
+    form
 }
 
 fn source_choices(state: &State, all_sources: bool) -> Vec<(Source, String)> {
@@ -1599,7 +1663,6 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
         .child(
             views::quiet(format!("Vigil · Observation {id} · {observed_at}"), kit).wrap_anywhere(),
         )
-        .child(views::line(&observation.detail, kit).wrap_anywhere())
         .children(observation.warning.as_ref().map(|warning| {
             views::quiet(
                 format!(
@@ -1614,9 +1677,9 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
             )
             .wrap_anywhere()
         }))
-        .child(views::quiet("Retained Vigil timeline", kit))
+        .child(views::line(&observation.detail, kit).wrap_anywhere())
         .child(
-            ActionButton::new(format!("Observation {id}"))
+            ActionButton::new("Open in Vigil")
                 .key("studio-observation-timeline-tick")
                 .icon(&icons::OBSERVE)
                 .on_press_tx(move |state: &mut State, tx| {
@@ -1626,8 +1689,7 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
                         tx,
                     );
                 })
-                .build(kit, preferences, None)
-                .checked(true),
+                .build(kit, preferences, None),
         )
         .child(
             ActionButton::new("Investigations")
@@ -1696,6 +1758,14 @@ mod tests {
                 Some("Private expired label".into()),
             )
             .with_recorded_at_ms(Some(200)),
+            Member::new(
+                "revoked".into(),
+                Source::Actor {
+                    actor_id: "revoked-actor".into(),
+                },
+                Availability::Unavailable,
+                Some("Private unavailable label".into()),
+            ),
         ];
         state.studio_workspace.selected_case = Some(case.id.clone());
         state.studio_workspace.case = Some(case);
@@ -1722,9 +1792,14 @@ mod tests {
                 .unwrap()
         };
         assert!(index("studio-timeline-vigil-older") < index("studio-timeline-vigil-newer"));
+        assert!(index("studio-evidence-availability") < index("studio-case-timeline-runs"));
         let tree = runtime.accessibility_json().to_string();
+        for label in ["3 Available", "1 Expired", "1 Unavailable"] {
+            assert!(tree.contains(label), "missing source count {label}");
+        }
         assert!(tree.contains("Expired observations"));
         assert!(tree.contains("Unlinked (3)"));
         assert!(!tree.contains("Private expired label"));
+        assert!(!tree.contains("Private unavailable label"));
     }
 }

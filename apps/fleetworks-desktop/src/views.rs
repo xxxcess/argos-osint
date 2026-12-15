@@ -1924,17 +1924,16 @@ pub(crate) fn actors_view(
     let rows = actors::loaded(state);
     let results = if !state.brain.showing_detail && !rows.is_empty() {
         rune::col()
+            .gap(4.0)
+            .children(actors::types_overview(rows, kit))
             .child(
-                Collapsible::new(
-                    format!("Coverage · {} loaded", rows.len()),
-                    state.brain.coverage_open,
-                )
-                .ghost()
-                .child(actors::coverage(state, kit))
-                .on_toggle(|state: &mut State| {
-                    state.brain.coverage_open = !state.brain.coverage_open;
-                })
-                .build(kit),
+                Collapsible::new("Coverage details", state.brain.coverage_open)
+                    .ghost()
+                    .child(actors::coverage(state, kit))
+                    .on_toggle(|state: &mut State| {
+                        state.brain.coverage_open = !state.brain.coverage_open;
+                    })
+                    .build(kit),
             )
             .child(records)
     } else {
@@ -2102,89 +2101,80 @@ fn actor_record(
     kit: &Kit,
     compact: Option<f32>,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
     let expanded = state.brain.showing_detail
         && state.brain.selected_actor.as_deref() == Some(hit.actor_id.as_str());
     let selected = expanded || (index.is_some() && state.brain.highlighted == index);
     let id = hit.actor_id.clone();
     let key_id = id.clone();
-    let tile = material::interactive_tile(
-        rune::row()
-            .w_full()
-            .padding(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(ui_components::status_dot(
-                if selected {
-                    StatusTone::Accent
+    let tile = rune::row()
+        .w_full()
+        .padding(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if selected {
+            kit.c.layer_02
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover(kit.c.hover)
+        .child(ui_components::status_dot(
+            if selected {
+                StatusTone::Accent
+            } else {
+                StatusTone::Violet
+            },
+            preferences,
+        ))
+        .child(
+            rune::text(hit.label.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .wrap_anywhere(),
+        )
+        .children(
+            hit.actor_type
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| quiet(value, kit).max_w(104.0).wrap_anywhere()),
+        )
+        .child(
+            rune::icon(
+                if expanded {
+                    &icons::CHEVRON_DOWN
                 } else {
-                    StatusTone::Violet
+                    &icons::CHEVRON_RIGHT
                 },
-                preferences,
-            ))
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        rune::text(hit.label.clone())
-                            .font(kit.ty.ui_medium)
-                            .color(kit.c.text_base)
-                            .wrap_anywhere(),
-                    )
-                    .child(
-                        rune::text(hit.actor_id.clone())
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted)
-                            .wrap_anywhere(),
-                    ),
+                14.0,
             )
-            .child(
-                rune::icon(
-                    if expanded {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    14.0,
-                )
-                .color(kit.c.icon_muted)
-                .a11y_hidden(),
-            ),
-        selected,
-        if selected {
-            StatusTone::Accent
-        } else {
-            StatusTone::Violet
-        },
-        preferences,
-        pointer_ref,
-        shadow_ref,
-    )
-    .key(format!("actor-hit-{}", hit.actor_id))
-    .role("button")
-    .label(format!("{} · {}", hit.label, hit.actor_id))
-    .expanded(expanded)
-    .focusable(true)
-    .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
-    .press(theme::hex(theme::SELECTION_SURFACE))
-    .on_press_tx(move |state: &mut State, tx| {
-        state.toggle_actor_record(id.clone(), index);
-        tx.scroll_to_y("actor-studio-scroll", 0.0);
-    })
-    .on_key(move |state: &mut State, event, tx| {
-        if event.key == rune::Key::Enter && event.mods == rune::Mods::default() {
-            if !tx.key_repeat() {
-                state.toggle_actor_record(key_id.clone(), index);
-                tx.scroll_to_y("actor-studio-scroll", 0.0);
+            .color(kit.c.icon_muted)
+            .a11y_hidden(),
+        )
+        .key(format!("actor-hit-{}", hit.actor_id))
+        .role("button")
+        .label(format!("{} · {}", hit.label, hit.actor_id))
+        .help(format!("Actor ID · {}", hit.actor_id))
+        .expanded(expanded)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
+        .press(theme::hex(theme::SELECTION_SURFACE))
+        .on_press_tx(move |state: &mut State, tx| {
+            state.toggle_actor_record(id.clone(), index);
+            tx.scroll_to_y("actor-studio-scroll", 0.0);
+        })
+        .on_key(move |state: &mut State, event, tx| {
+            if event.key == rune::Key::Enter && event.mods == rune::Mods::default() {
+                if !tx.key_repeat() {
+                    state.toggle_actor_record(key_id.clone(), index);
+                    tx.scroll_to_y("actor-studio-scroll", 0.0);
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
-        }
-    });
+        });
     let mut record = rune::col()
         .key(format!("actor-record-{}", hit.actor_id))
         .w_full()
@@ -2243,26 +2233,8 @@ fn actor_catalog_records(
 
 fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
     let body = match &state.brain.dossier {
-        Load::Idle => material::luminous_card(
-            rune::col()
-                .padding(12.0)
-                .gap(8.0)
-                .child(ui_components::section_header(
-                    &icons::BRAIN,
-                    "Actor dossier",
-                    Some("Select an actor result to reveal intelligence attributes & links."),
-                    None,
-                    None,
-                    kit,
-                )),
-            StatusTone::Neutral,
-            false,
-            preferences,
-            pointer_ref,
-            shadow_ref,
-        ),
+        Load::Idle => quiet("Select an actor to open their dossier.", kit).role("status"),
         Load::Pending | Load::Loading => ui_components::skeleton_dossier(preferences, kit),
         Load::Failed(error) => rune::col()
             .gap(8.0)
@@ -2276,14 +2248,9 @@ fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -
                     })
                     .build(kit, preferences, pointer_ref),
             ),
-        Load::Ready(actor) => material::luminous_card(
-            actors::detail(state, actor, (width - 112.0).max(0.0), preferences, kit),
-            StatusTone::Violet,
-            false,
-            preferences,
-            pointer_ref,
-            shadow_ref,
-        ),
+        Load::Ready(actor) => {
+            actors::detail(state, actor, (width - 112.0).max(0.0), preferences, kit)
+        }
     };
     rune::col()
         .key("actor-dossier")

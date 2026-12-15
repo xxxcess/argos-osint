@@ -55,6 +55,74 @@ fn panel(kit: &Kit) -> El {
         .fill(kit.c.surface_base)
 }
 
+pub(super) fn types_overview(rows: &[ActorSearchHit], kit: &Kit) -> Option<El> {
+    let mut by_type = BTreeMap::<&str, usize>::new();
+    let mut unknown = 0;
+    for row in rows {
+        if let Some(category) = nonempty(row.actor_type.as_deref()) {
+            *by_type.entry(category).or_default() += 1;
+        } else {
+            unknown += 1;
+        }
+    }
+    if by_type.is_empty() {
+        return None;
+    }
+
+    let mut ranked: Vec<_> = by_type.into_iter().collect();
+    ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let other: usize = ranked.iter().skip(3).map(|(_, count)| count).sum();
+    let colors = [
+        StatusTone::Cyan.fg(),
+        StatusTone::Info.fg(),
+        StatusTone::Violet.fg(),
+    ];
+    let segments = ranked
+        .into_iter()
+        .take(3)
+        .zip(colors)
+        .map(|((category, count), color)| (category, count, color))
+        .chain((other > 0).then_some(("Other types", other, kit.c.icon_faint)))
+        .chain((unknown > 0).then_some(("Type unavailable", unknown, kit.c.border_base)));
+    let mut bar = rune::row().w_full().h(6.0).radius(3.0).a11y_hidden();
+    let mut legend = rune::row().gap(10.0).center_y().flex_wrap();
+    for (category, count, color) in segments {
+        bar = bar.child(
+            rune::el()
+                .grow(count as f32 / rows.len() as f32)
+                .min_w(0.0)
+                .h_full()
+                .fill(color),
+        );
+        legend = legend.child(
+            rune::row()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    rune::el()
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(color)
+                        .a11y_hidden(),
+                )
+                .child(
+                    quiet(format!("{category} · {count}"), kit)
+                        .max_w(130.0)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    Some(
+        rune::col()
+            .key("actor-type-coverage")
+            .w_full()
+            .gap(4.0)
+            .child(quiet(format!("Actor types · {} loaded", rows.len()), kit))
+            .child(bar)
+            .child(legend),
+    )
+}
+
 fn bars<'a>(
     title: &str,
     values: impl Iterator<Item = &'a str>,
@@ -68,33 +136,32 @@ fn bars<'a>(
     }
     let mut ranked: Vec<_> = counts.into_iter().collect();
     ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    let mut chart = panel(kit).child(heading(title, kit));
+    let mut chart = rune::col().w_full().gap(4.0).child(heading(title, kit));
     if ranked.len() > 6 {
         chart = chart.child(quiet(format!("Top 6 of {} categories", ranked.len()), kit));
     }
     for (label, count) in ranked.into_iter().take(6) {
-        chart = chart
-            .child(
-                rune::row()
-                    .gap(10.0)
-                    .center_y()
-                    .child(line(label, kit).min_w(0.0).grow(1.0))
-                    .child(heading(count.to_string(), kit)),
-            )
-            .child(
-                rune::row()
-                    .h(5.0)
-                    .radius(3.0)
-                    .w_full()
-                    .fill(kit.c.border_base)
-                    .child(
-                        rune::row()
-                            .h(5.0)
-                            .radius(3.0)
-                            .w_frac(count as f32 / total as f32)
-                            .fill(tone.fg()),
-                    ),
-            );
+        chart = chart.child(
+            rune::row()
+                .gap(10.0)
+                .center_y()
+                .child(quiet(label, kit).min_w(0.0).grow(1.0).wrap_anywhere())
+                .child(
+                    rune::row()
+                        .size(90.0, 4.0)
+                        .radius(2.0)
+                        .fill(kit.c.layer_03)
+                        .child(
+                            rune::el()
+                                .h_full()
+                                .radius(2.0)
+                                .w_frac(count as f32 / total as f32)
+                                .fill(tone.fg()),
+                        )
+                        .a11y_hidden(),
+                )
+                .child(quiet(count.to_string(), kit).w(26.0)),
+        );
     }
     chart
 }
@@ -108,38 +175,28 @@ pub(super) fn coverage(state: &State, kit: &Kit) -> El {
             kit,
         ));
     }
-    let (scope, stale) = match &state.brain.results {
-        Load::Ready(search) => ("Search results", search.index.state != IndexState::Ready),
-        _ => ("Catalog", state.actor_catalog.error.is_some()),
+    let stale = match &state.brain.results {
+        Load::Ready(search) => search.index.state != IndexState::Ready,
+        _ => state.actor_catalog.error.is_some(),
     };
     let names = rows
         .iter()
         .map(|r| r.label.trim().to_lowercase())
         .collect::<BTreeSet<_>>();
     let ids = rows.iter().map(|r| &r.actor_id).collect::<BTreeSet<_>>();
-    let mut head = rune::row()
-        .center_y()
-        .flex_wrap()
-        .gap(8.0)
-        .child(heading(format!("{scope} · loaded coverage"), kit).role("heading"))
-        .child(status_pill(
-            format!("{} IDs", ids.len()),
-            None,
-            StatusTone::Cyan,
+    pane = pane
+        .child(quiet(
+            format!("{} unique IDs · {} unique names", ids.len(), names.len()),
             kit,
         ))
-        .child(status_pill(
-            format!("{} names", names.len()),
-            None,
-            StatusTone::Violet,
+        .children(stale.then(|| quiet("Coverage may be stale", kit).role("status")))
+        .child(bars(
+            "Actor types",
+            rows.iter().map(|row| available(row.actor_type.as_deref())),
+            rows.len(),
+            StatusTone::Cyan,
             kit,
         ));
-    if stale {
-        head = head.child(status_pill("May be stale", None, StatusTone::Warn, kit));
-    }
-    pane = pane.child(head)
-        .child(quiet(format!("Based on {} loaded records. Select a record to explore its dossier or compare IDs.", rows.len()), kit))
-        .child(bars("Actor types", rows.iter().map(|row| available(row.actor_type.as_deref())), rows.len(), StatusTone::Cyan, kit));
     let countries = rows.iter().flat_map(|row| {
         let mut unique = row
             .countries
@@ -159,17 +216,15 @@ pub(super) fn coverage(state: &State, kit: &Kit) -> El {
         StatusTone::Violet,
         kit,
     ))
-    .child(quiet(
-        "A projection can list multiple countries. Check the dossier for origin and operations.",
-        kit,
-    ))
+    .child(quiet("Records may list multiple countries.", kit))
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 fn available(value: Option<&str>) -> &str {
-    value
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("Unavailable")
+    nonempty(value).unwrap_or("Unavailable")
 }
 
 fn control(key: &str, label: &str, active: bool, kit: &Kit) -> El {
@@ -307,14 +362,20 @@ fn attribute(label: &str, value: &str, kit: &Kit) -> El {
 fn profile(actor: &ActorDossier, kit: &Kit) -> El {
     let mut body = rune::col()
         .gap(10.0)
-        .child(line(available(actor.description.as_deref()), kit).wrap_anywhere())
         .child(evidence::counts(actor, kit))
+        .children(
+            nonempty(actor.description.as_deref())
+                .map(|description| line(description, kit).wrap_anywhere()),
+        )
         .child(attribute(
             "Aliases",
             available(Some(&actor.aliases.join(" · "))),
             kit,
         ));
-    let mut fields = panel(kit).child(heading("Geography and sources", kit));
+    let mut fields = rune::col()
+        .w_full()
+        .gap(8.0)
+        .child(heading("Geography and sources", kit));
     for (key, label) in [
         ("country_of_origin", "Country of origin"),
         ("countries_operated_in", "Operating countries"),

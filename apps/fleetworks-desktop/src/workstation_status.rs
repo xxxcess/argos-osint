@@ -151,90 +151,96 @@ pub(crate) fn view(
             .studio_reviews()
             .filter(|review| review.reviewed)
             .count();
-    let briefing = match (state.connected(), active_count, warning_count) {
-        (false, _, _) => {
-            "Choose a workstation to see its latest work and attention items.".to_owned()
-        }
-        (true, _, 1..) => format!(
-            "{warning_count} loaded Vigil {} need review.",
-            if warning_count == 1 {
-                "warning"
-            } else {
-                "warnings"
-            }
-        ),
-        (true, Some(0), _) => {
-            "There are no active jobs in the current workstation queue.".to_owned()
-        }
-        (true, Some(count), _) => format!(
-            "{count} {} active in the current workstation queue.",
-            if count == 1 { "job is" } else { "jobs are" }
-        ),
-        _ => "Review the latest work available to this workstation.".to_owned(),
-    };
-    let health = crate::readiness_cards::connect_health(state).0;
-    let orientation = material::glass_panel(
-        rune::col()
-            .key(HEALTH)
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .padding(12.0)
-            .radius(12.0)
-            .child(crate::views::heading(briefing, kit))
-            .children(state.connected().then(|| {
-                rune::row()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(queue_count(
-                        format!("{warning_count} Vigil warnings loaded"),
-                        crate::inbox::TriageFilter::Attention,
-                        kit,
-                    ))
-                    .children(active_count.map(|count| {
-                        queue_count(
-                            format!("{count} active jobs"),
-                            crate::inbox::TriageFilter::Active,
+    let (health, tone) = crate::readiness_cards::connect_health(state);
+    let orientation =
+        material::glass_panel(
+            rune::col()
+                .key(HEALTH)
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .padding(12.0)
+                .radius(12.0)
+                .child(
+                    rune::row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            rune::icon(&icons::SHIELD_CHECK, 18.0)
+                                .color(tone.fg())
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            crate::views::heading(health, kit)
+                                .role("heading")
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .children(state.connected().then(|| {
+                            Button::new(if state.workstation_status.health_open {
+                                "Hide checks"
+                            } else {
+                                "Health details"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|state: &mut State| {
+                                state.workstation_status.health_open =
+                                    !state.workstation_status.health_open;
+                                if state.workstation_status.health_open {
+                                    state.workstation_status_checks_open = true;
+                                }
+                            })
+                            .build(kit)
+                            .key("today-health-details")
+                            .expanded(state.workstation_status.health_open)
+                        })),
+                )
+                .children(crate::readiness_cards::health_overview(state, kit))
+                .children(health_notice)
+                .children(
+                    (!state.connected())
+                        .then(|| quiet("Choose a workstation to see its latest work.", kit)),
+                )
+                .children(state.connected().then(|| {
+                    rune::row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .children((warning_count > 0).then(|| {
+                            queue_count(
+                                warning_count as u64,
+                                crate::inbox::TriageFilter::Attention,
+                                kit,
+                            )
+                        }))
+                        .children(active_count.map(|count| {
+                            queue_count(count, crate::inbox::TriageFilter::Active, kit)
+                        }))
+                        .children((retained_review_count > 0).then(|| {
+                            queue_count(
+                                retained_review_count as u64,
+                                crate::inbox::TriageFilter::Reviewed,
+                                kit,
+                            )
+                        }))
+                }))
+                .children(
+                    (state.workstation_status.health_open
+                        || state.fixture && state.workstation_status_checks_open
+                        || !state.connected()
+                        || state.workstation_status.health_anchor.is_some())
+                    .then(|| {
+                        crate::readiness_cards::workstation_section(
+                            state,
+                            (content_width - 2.0 * PANEL_PADDING).max(0.0),
+                            content_width <= COMPACT_HEALTH_WIDTH,
+                            preferences,
                             kit,
                         )
-                    }))
-                    .child(queue_count(
-                        format!("{retained_review_count} reviewed sources loaded"),
-                        crate::inbox::TriageFilter::Reviewed,
-                        kit,
-                    ))
-            }))
-            .child(quiet(format!("Workstation · {health}"), kit))
-            .children(health_notice)
-            .children(state.connected().then(|| {
-                Button::new("Health details")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|state: &mut State| {
-                        state.workstation_status.health_open =
-                            !state.workstation_status.health_open;
-                    })
-                    .build(kit)
-                    .key("today-health-details")
-                    .self_start()
-                    .expanded(state.workstation_status.health_open)
-            }))
-            .children(
-                (state.workstation_status.health_open
-                    || state.fixture && state.workstation_status_checks_open
-                    || !state.connected()
-                    || state.workstation_status.health_anchor.is_some())
-                .then(|| {
-                    crate::readiness_cards::workstation_section(
-                        state,
-                        (content_width - 2.0 * PANEL_PADDING).max(0.0),
-                        content_width <= COMPACT_HEALTH_WIDTH,
-                        preferences,
-                        kit,
-                    )
-                }),
-            ),
-        preferences,
-    );
+                    }),
+                ),
+            preferences,
+        );
     let active = active_work(state, preferences, kit);
     let attention = needs_attention(state, preferences, kit);
     let work = if content_width >= SIDE_BY_SIDE_WIDTH {
@@ -304,9 +310,28 @@ impl State {
     }
 }
 
-fn queue_count(label: String, filter: crate::inbox::TriageFilter, kit: &Kit) -> El {
-    Button::new(label)
+fn queue_count(count: u64, filter: crate::inbox::TriageFilter, kit: &Kit) -> El {
+    use crate::inbox::TriageFilter;
+    let (label, icon, tone) = match filter {
+        TriageFilter::Attention => ("Vigil warnings", &icons::ALERT, StatusTone::Warn),
+        TriageFilter::Active => ("Active jobs", &icons::JOBS, StatusTone::Info),
+        TriageFilter::Reviewed => ("Reviewed sources", &icons::CHECK, StatusTone::Ok),
+    };
+    let scope = if filter == TriageFilter::Active {
+        "Workstation"
+    } else {
+        "Loaded"
+    };
+    Button::new(format!("{scope} · {label} · {count}"))
         .variant(ButtonVariant::Ghost)
+        .label_with(move |font, color| {
+            rune::row()
+                .center_y()
+                .gap(6.0)
+                .child(rune::icon(icon, 14.0).color(tone.fg()))
+                .child(rune::text(count.to_string()).font(font).color(tone.fg()))
+                .child(rune::text(label).font(font).color(color))
+        })
         .on_press_tx(move |state: &mut State, tx| state.open_triage_filter(filter, tx))
         .build(kit)
 }

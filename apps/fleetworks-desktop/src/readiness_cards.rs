@@ -71,6 +71,55 @@ fn status_checks<'a>(
     })
 }
 
+/// One mark per applicable check, scoped to the current registration. An old
+/// success cannot increase the ready count or retain a green mark.
+pub(crate) fn health_overview(state: &State, kit: &Kit) -> Option<El> {
+    if !state.permission(Permission::ReadBackend) {
+        return None;
+    }
+    let snapshot = startup_checks::scoped_readiness(state)?;
+    let mut marks = Vec::new();
+    let mut ready = 0;
+    for check in status_checks(state, snapshot) {
+        let fresh = state.readiness_check_fresh(check);
+        let status = CheckStatus::of(check, fresh);
+        let (label, tone) = if fresh {
+            ready += usize::from(status == CheckStatus::Ready);
+            (status.label(), status.tone())
+        } else {
+            ("Stale", StatusTone::Neutral)
+        };
+        let label = format!("{} · {label}", title(check.id));
+        marks.push(
+            rune::el()
+                .key(format!("today-check-{}", check.id.as_str()))
+                .role("status")
+                .label(label.clone())
+                .help(label)
+                .min_w(0.0)
+                .grow(1.0)
+                .h(7.0)
+                .radius(3.0)
+                .fill(tone.fg()),
+        );
+    }
+    if marks.is_empty() {
+        return None;
+    }
+    let summary = format!("{ready} of {} checks ready", marks.len());
+    Some(
+        rune::row()
+            .key("today-check-summary")
+            .role("group")
+            .label(summary.clone())
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(rune::row().gap(4.0).grow(1.0).min_w(0.0).children(marks))
+            .child(quiet(summary, kit).a11y_hidden()),
+    )
+}
+
 pub(crate) fn workstation_health(state: &State) -> (&'static str, StatusTone) {
     if state.local_backend.pressure_paused.is_some() && state.is_local_backend() {
         return ("Resource pressure", StatusTone::Warn);

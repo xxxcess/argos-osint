@@ -69,8 +69,9 @@ pub(crate) struct GlassRecipe {
 impl GlassSurface {
     fn base(self) -> Color {
         theme::hex(match self {
-            Self::Chrome | Self::Panel => theme::SURFACE,
-            Self::Control | Self::Composer | Self::Overlay => theme::SURFACE_RAISED,
+            Self::Chrome => theme::SURFACE,
+            Self::Panel => theme::SURFACE_RAISED,
+            Self::Control | Self::Composer | Self::Overlay => theme::SURFACE_ELEVATED,
         })
     }
 
@@ -143,7 +144,14 @@ pub(crate) fn glass(el: El, surface: GlassSurface, preferences: ViewPreferences)
 
 /// Repeated and nested panels share the glass tint over a backdrop that is already flat or blurred.
 pub(crate) fn glass_panel(el: El, preferences: ViewPreferences) -> El {
-    glass(el, GlassSurface::Panel, preferences).backdrop_blur(0.0)
+    let panel = glass(el, GlassSurface::Panel, preferences)
+        .backdrop_blur(0.0)
+        .radius(10.0);
+    if preferences.matte() {
+        panel.border(1.0, theme::hex(theme::BORDER_CONTROL))
+    } else {
+        panel.border_gradient(1.0, rim_color(0.14), theme::hex(theme::BORDER_SUBTLE))
+    }
 }
 
 /// The Inbox dock shares the window canvas. Floating panes frost the workspace below them.

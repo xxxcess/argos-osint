@@ -266,13 +266,11 @@ pub(crate) fn view(
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .children((content_width >= 840.0).then(|| {
-                            rune::icon(&icons::HORIZON, 84.0)
-                                .color(crate::theme::hex(crate::theme::MOLTEN_ACCENT))
-                                .inert()
-                                .a11y_hidden()
-                        }))
                         .child(primary)
+                        .children(
+                            (content_width >= SIDE_BY_SIDE_WIDTH)
+                                .then(|| crate::orbit::today_horizon(content_width / 3.0)),
+                        )
                 }))
                 .child(
                     rune::row()
@@ -359,15 +357,21 @@ pub(crate) fn view(
             preferences,
         );
     let active = active_work(state, preferences, kit);
+    let resume = continue_working(state, preferences, kit);
+    let secondary = rune::col()
+        .min_w(0.0)
+        .gap(GAP)
+        .children(resume)
+        .child(active);
     let attention = needs_attention(state, preferences, kit);
     let work = if content_width >= SIDE_BY_SIDE_WIDTH {
         let column = (content_width - GAP) / 2.0;
         rune::row()
             .items_start()
             .child(attention.w(column).min_w(0.0).shrink())
-            .child(active.w(column).min_w(0.0).shrink())
+            .child(secondary.w(column).min_w(0.0).shrink())
     } else {
-        rune::col().child(attention).child(active)
+        rune::col().child(attention).child(secondary)
     }
     .w_full()
     .min_w(0.0)
@@ -410,7 +414,6 @@ pub(crate) fn view(
                 .gap(GAP)
                 .child(orientation)
                 .child(work)
-                .children(continue_working(state, preferences, kit))
                 .child(activity)
                 .children(state.workstation_status.activity_open.then(|| {
                     crate::workstation_activity::section(state, preferences, kit).h(activity_height)
@@ -515,7 +518,7 @@ fn continue_working(state: &State, preferences: ViewPreferences, kit: &Kit) -> O
                 .radius(12.0)
                 .gap(6.0)
                 .child(crate::views::heading("Continue working", kit))
-                .child(rune::row().gap(6.0).flex_wrap().children(cards)),
+                .child(rune::col().w_full().min_w(0.0).gap(6.0).children(cards)),
             preferences,
         )
     })
@@ -686,7 +689,7 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
     }
     if let Some(page) = &query.page {
-        let rows: Vec<_> = query.iter_rows().take(3).collect();
+        let rows: Vec<_> = query.iter_rows().take(8).collect();
         if rows.is_empty() && !page.has_more && page.matched_total.unwrap_or_default() == 0 {
             content = content.child(quiet("No active work.", kit).px(8.0).py(4.0));
         } else {

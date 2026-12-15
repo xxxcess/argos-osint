@@ -769,13 +769,15 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
     let preview = state.inbox.triage.hover.as_ref() == Some(&target);
     let select_key = key.clone();
     let open = target.clone();
-    let primary = Button::new(row.primary())
-        .variant(ButtonVariant::Ghost)
-        .on_press_tx(move |state: &mut State, tx| {
-            state.inspect_queue_target(open.clone(), false, tx)
-        })
-        .build(kit)
-        .key(format!("{key}-open"));
+    let primary = Button::new(row.primary()).on_press_tx(move |state: &mut State, tx| {
+        state.inspect_queue_target(open.clone(), false, tx)
+    });
+    let primary = if selected {
+        crate::material::primary_action(primary, kit)
+    } else {
+        primary.variant(ButtonVariant::Ghost).build(kit)
+    }
+    .key(format!("{key}-open"));
     let content = rune::row()
         .w_full()
         .center_y()
@@ -841,11 +843,12 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
             _ => None,
         };
         entry = entry
+            .fill(crate::theme::hex(crate::theme::SURFACE_RAISED))
             .border_sides(
                 [0.0, 0.0, 0.0, 2.0],
-                crate::theme::hex(visual_primitives::CYAN),
+                crate::theme::hex(crate::theme::NAV_MARK),
             )
-            .child(quiet(row.detail.clone(), kit))
+            .child(quiet(row.detail.clone(), kit).wrap_anywhere())
             .child(
                 rune::row()
                     .gap(6.0)

@@ -1921,6 +1921,19 @@ fn observation_view(
 }
 
 #[cfg(test)]
+impl State {
+    pub(crate) fn fixture_review_queue(&mut self, reviews: Vec<ReviewSummary>) {
+        self.connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .features
+            .extend([CAPABILITY.to_owned(), REVIEW_LIST_CAPABILITY.to_owned()]);
+        self.studio_workspace.review_queue = reviews;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use fleetworks_contracts::analysis::DatasetKey;
     use fleetworks_contracts::studio::Member;
@@ -2067,18 +2080,5 @@ mod tests {
         assert!(tree.contains("Unlinked (3)"));
         assert!(!tree.contains("Private expired label"));
         assert!(!tree.contains("Private unavailable label"));
-    }
-}
-
-#[cfg(test)]
-impl State {
-    pub(crate) fn fixture_review_queue(&mut self, reviews: Vec<ReviewSummary>) {
-        self.connection
-            .capabilities
-            .as_mut()
-            .unwrap()
-            .features
-            .extend([CAPABILITY.to_owned(), REVIEW_LIST_CAPABILITY.to_owned()]);
-        self.studio_workspace.review_queue = reviews;
     }
 }

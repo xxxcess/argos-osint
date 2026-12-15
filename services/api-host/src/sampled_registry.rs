@@ -186,9 +186,14 @@ fn read_revocations(dir: &Path, uid: u32, inline: &[String]) -> Result<BTreeSet<
     Ok(revoked)
 }
 
-fn read_registry(
-    root: &Path,
-) -> Result<Option<(std::path::PathBuf, u32, Registry, BTreeSet<String>)>> {
+struct RegistrySnapshot {
+    dir: std::path::PathBuf,
+    uid: u32,
+    registry: Registry,
+    revoked: BTreeSet<String>,
+}
+
+fn read_registry(root: &Path) -> Result<Option<RegistrySnapshot>> {
     let Some((dir, uid)) = sampled_dir(root)? else {
         return Ok(None);
     };
@@ -206,7 +211,12 @@ fn read_registry(
         "invalid sampled policy registry"
     );
     let revoked = read_revocations(&dir, uid, &registry.revoked)?;
-    Ok(Some((dir, uid, registry, revoked)))
+    Ok(Some(RegistrySnapshot {
+        dir,
+        uid,
+        registry,
+        revoked,
+    }))
 }
 
 fn has_interrupted_install(dir: &Path, id: &str) -> bool {
@@ -343,7 +353,12 @@ pub(crate) fn activate_with_identity(
         Ok(None) => {
             activation.requested = Some(bundled_digest.clone());
         }
-        Ok(Some((dir, uid, registry, revoked))) => {
+        Ok(Some(RegistrySnapshot {
+            dir,
+            uid,
+            registry,
+            revoked,
+        })) => {
             identity.staged_digest = registry
                 .staged
                 .clone()

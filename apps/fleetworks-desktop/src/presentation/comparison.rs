@@ -11,6 +11,17 @@ pub(crate) enum Comparison {
     Rate,
 }
 
+impl Comparison {
+    pub(crate) fn guidance(self, counts: bool) -> (&'static str, &'static str) {
+        match (self, counts) {
+            (Self::Periods, false) => ("Compare record counts", "Read each pair from the earlier value to the later one. Check how many records support each pair."),
+            (Self::Periods, true) => ("Compare periods", "Counts include both periods. More observations do not imply a larger change."),
+            (Self::Rate, false) => ("Compare counts", "Each percentage uses its own eligible total. Compare counts to see how many records met the condition."),
+            (Self::Rate, true) => ("Compare rates", "These are matching records. A larger group can have more matches even when a smaller share qualifies."),
+        }
+    }
+}
+
 pub(crate) fn percentage_bars(data: &ChartData) -> bool {
     data.kind == ChartKind::Bars
         && (data.unit.ends_with("(%)")

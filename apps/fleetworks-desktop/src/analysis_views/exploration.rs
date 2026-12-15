@@ -1537,12 +1537,7 @@ fn finding_visual(
     let visual =
         graphic.unwrap_or_else(|| finding_table(finding, chart, index, view, width, separate, kit));
     let visual = if let Some(kind) = comparison {
-        let (action, cue) = match (kind, counts.is_some()) {
-            (comparison::Comparison::Periods, false) => ("Compare record counts", "Read each pair from the earlier value to the later one. Check how many records support each pair."),
-            (comparison::Comparison::Periods, true) => ("Compare periods", "Counts include both periods. More observations do not imply a larger change."),
-            (comparison::Comparison::Rate, false) => ("Compare counts", "Each percentage uses its own eligible total. Compare counts to see how many records met the condition."),
-            (comparison::Comparison::Rate, true) => ("Compare rates", "These are matching records. A larger group can have more matches even when a smaller share qualifies."),
-        };
+        let (action, cue) = kind.guidance(counts.is_some());
         let show_counts = counts.is_none();
         rune::col()
             .gap(6.0)

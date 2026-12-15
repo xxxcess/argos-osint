@@ -1331,6 +1331,7 @@ impl State {
                         finding: evidence.then_some(0).or(reviewed_finding),
                         mark: evidence.then_some(1),
                         table: false,
+                        compare_finding: None,
                         from_inbox: false,
                         ask_on_load: false,
                         require_publication: true,

@@ -462,6 +462,11 @@ fn queue_count(count: u64, filter: crate::inbox::TriageFilter, kit: &Kit) -> El 
         TriageFilter::Active => ("Active jobs", &icons::JOBS, StatusTone::Info),
         TriageFilter::Reviewed => ("Reviewed sources", &icons::CHECK, StatusTone::Ok),
     };
+    let label = if count == 1 {
+        label.trim_end_matches('s')
+    } else {
+        label
+    };
     let scope = if filter == TriageFilter::Active {
         "Workstation"
     } else {

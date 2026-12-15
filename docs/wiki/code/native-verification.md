@@ -140,7 +140,7 @@ free of backend Docker engines.
 | Unit tests | `not_run_by_this_command`; retain scoped test results separately |
 | Backend/inference | Not exercised; source-to-visible search and real model/checkpoint gates remain separate |
 
-The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the first-pass debug package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. Linux and shared checks gate the Nightly merge. Selected Mac checks gate dev promotion even if their builds started during the first pass. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
+The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the branch-push package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
 
 For a shared backend change, exercise the same affected native operation with Embedded IPC and Distributed HTTP under equivalent capabilities and authority.
 
@@ -170,9 +170,9 @@ For affected Inbox Assistant changes, the user can choose scoped local checks an
 
 ## Hosted macOS packages
 
-For same-repository Nightly PRs, the selected
+On pushes to `nightly`, `dev` and `main`, the
 [dual-Mac workflow](../../../.github/workflows/fleetworks-native.yml) jobs start
-in the first pass alongside Linux. The workflow runs on `macos-15-intel`
+alongside Linux. The workflow runs on `macos-15-intel`
 and `macos-15`. It runs `cargo fmt --check`,
 scoped `fleetworks-desktop`, `fleetworks-workstation` and `fleetworks-contracts`
 unit tests, and then invokes this same `native-ui --agent --require-clean`
@@ -180,11 +180,11 @@ helper across its explicit `--scene` and `--script` selections (`1280x800` and
 `640x480` at `1×` and `2×`) before building the debug `.app` (or packaging and
 verifying the release ZIP on trusted channel runs). The debug app ZIP, checksum
 and manifest are retained for review even when the Inbox Assistant smoke is
-outside the scope. Pass two reuses successful package and upload records for
-both architectures from the matching first pass. Adding or renaming native scenes
+outside the scope. Both PR passes omit native packages.
+Adding or renaming native scenes
 or interaction scripts requires coordinating
 `.github/workflows/fleetworks-native.yml` updates with Code Architect.
-[Mac package checks](ci.md#start-mac-packages-early)
+[Mac package checks](ci.md#mac-packages-and-manual-previews)
 
 Use the exact-revision debug package that matches the review host's OS and architecture. Record the revision, backend type, interaction results and remaining gaps. Inspect the generated captures and verify live and installed-app behavior as separate checks.
 
@@ -257,7 +257,7 @@ target-review addition records no new product test, capture or GUI pass.
 
 ## Dispatchable UI visual review
 
-Use the normal first-pass Linux and Mac artifacts for same-repository Nightly native review. For additional native or Web capture, dispatch
+Use the merged revision’s Linux and Mac artifacts for Nightly native review. For additional native or Web capture, dispatch
 [`ui-visual-review.yml`](../../../.github/workflows/ui-visual-review.yml) with the
 open PR number, full head SHA and the smallest affected capture selection. The
 workflow checks out the exact revision, generates Rune/Playwright images, retains

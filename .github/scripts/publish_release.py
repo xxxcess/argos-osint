@@ -354,8 +354,18 @@ def advance_channel(plan, *, update=True):
 
 
 def publish(plan, directory):
-    if not plan["publish"] or plan["channel"] not in {"stable", "nightly"} or not re.fullmatch(r"[0-9a-f]{40}", plan["head"]):
+    channels = {"refs/heads/main": "stable", "refs/heads/dev": "dev", "refs/heads/nightly": "nightly"}
+    channel = channels.get(plan.get("ref"))
+    if (not plan["publish"] or plan.get("event") != "push" or not channel
+            or plan["channel"] != channel or plan["prerelease"] is not (channel != "stable")
+            or not re.fullmatch(r"[0-9a-f]{40}", plan["head"])):
         raise ValueError("Trusted exact-source publish plan required")
+    version_pattern = r"[0-9]+\.[0-9]+\.[0-9]+"
+    if channel != "stable":
+        version_pattern += rf"-{channel}\.[1-9][0-9]*\.g{plan['head']}"
+    if (not re.fullmatch(version_pattern, plan["version"]) or plan["tag"] != "v" + plan["version"]
+            or plan["image_tag"] != plan["version"]):
+        raise ValueError("Release version and tags must match the trusted branch and source")
     ship_qa = plan.get("inbox_qa", False)
     if type(ship_qa) is not bool or (ship_qa and (
         plan["channel"] != "nightly" or plan.get("native") is not True

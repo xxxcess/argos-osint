@@ -116,16 +116,17 @@ maintainer baseline/repair tasks may update them together and must pass the chec
 | Landing branch | Artifact channel | Version shape |
 | --- | --- | --- |
 | `nightly` | `nightly` | `X.Y.Z-nightly.<commit-count>.g<full-sha>` |
-| `dev`, `main` | `stable` | `X.Y.Z+<branch>.g<full-sha>` |
+| `dev` | `dev` | `X.Y.Z-dev.<commit-count>.g<full-sha>` |
+| `main` | `stable` | `X.Y.Z` |
 
 The [release planner](../../../scripts/fleetworks_release.py) runs without network
 writes. It takes an exact source/scope plan, finds reachable published ancestors,
-and applies the highest Conventional Commit impact since those releases. Stable
-`dev` and `main` share reachable stable history: promoting already released dev
-commits does not bump them again. Stable excludes nightly prereleases as release
-anchors, so nightly publication cannot hide unreleased stable changes.
+and applies the highest Conventional Commit impact since those releases.
+Production uses stable history. Prereleases cannot hide unreleased changes on
+`main`. A new production build advances at least one patch when the previous
+release already used that version. Retries preserve the exact revision’s tag.
 
-Stable releases on `dev` and `main` use GitHub-hosted runners and build release
+Releases on `dev` and `main` use GitHub-hosted runners and build release
 images with Docker Buildx. Image staging and publication require owner approval
 through `fleetworks-stable-release`. Nightly prereleases use `fleetworks-release-images`.
 
@@ -142,7 +143,7 @@ malformed breaking commits still fail policy. The PR title/body gate and
 integration first-parent landing checks permit feature WIP without requiring
 history rewrites.
 
-Every artifact identity includes its full source SHA. Maintenance-only changes
+Every release inventory records the full source SHA. Maintenance-only changes
 can rebuild an affected component with the same base SemVer and a distinct build
 identity. The workspace baseline remains a floor; source version files and
 changelog are not rewritten on every build.
@@ -151,11 +152,11 @@ changelog are not rewritten on every build.
 
 | Output | Identity / ownership |
 | --- | --- |
-| Immutable GitHub Release tag | `fleetworks-<branch>-v<artifact-version>`; never repointed |
+| Immutable GitHub Release tag | `v<artifact-version>` using the table above. Never repoint published tags. |
 | Native app | Versioned ZIPs for both supported Mac targets and a versioned tarball for Linux x86_64, each with a SHA256 and source/bundle manifest |
-| Immutable GHCR image & archive | `ghcr.io/<owner>/fleetworks-<role>:<channel>-<branch>-X.Y.Z-g<full-sha>` verified AMD64/ARM64 index, plus `fleetworks-images-linux-{amd64,arm64}.tar.gz` and `.sha256` |
+| Immutable GHCR image & archive | `ghcr.io/<owner>/fleetworks-<role>:<artifact-version>` verified AMD64/ARM64 index, plus `fleetworks-images-linux-{amd64,arm64}.tar.gz` and `.sha256` |
 | Atlas BERT worker bundle | `atlas-bert-linux-{amd64,arm64}.tar.gz`, `.sha256` and `atlas-bert-evidence-{amd64,arm64}.json` when selected |
-| Channel aliases | Git refs `nightly` / `stable` and selected image `:nightly` / `:stable`; advance only after artifact verification |
+| Channel aliases | Git refs `nightly` / `dev` / `stable` and corresponding image aliases; advance only after artifact verification |
 | Release inventory | `release.json` and per-architecture image identity/digest records; exact source, version and selected components |
 
 Runtime, SurrealDB, private search and Web are the only production image targets.
@@ -167,7 +168,7 @@ Verified Rust-BERT Linux worker bundles and exported image archives are attached
 
 ```mermaid
 flowchart LR
-  A[Nightly PR creation / update] --> B[Linux and policy first pass]
+  A[Nightly PR creation / update] --> B[Backend and policy first pass]
   B --> C[Merge into nightly]
   C --> I[Verify selected second-pass checks for promotion]
   I --> J[Merge verified revision into dev]
@@ -182,10 +183,10 @@ flowchart LR
 Publication scope includes every changed component since the last reachable
 published artifact, even when a pending workflow was replaced or an earlier
 build failed. The first publication covers all production targets. Later
-native-only or web-only changes leave unrelated images alone; documentation-only
-changes publish nothing once that baseline exists.
+native-only or web-only changes leave unrelated images alone; every branch push,
+including a documentation-only change, builds all three native packages.
 
-First-pass checks gate entry to `nightly`. Second-pass checks for the selected
+First-pass checks gate entry to `nightly`. Post-merge native and second-pass checks for the selected
 revision gate promotion to `dev`. Trusted integration pushes publish only after
 their selected checks pass. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
 
@@ -235,7 +236,7 @@ workflow does not prove that its hosted builds or publication passed.
    channel refs to advance. Existing package ownership or organization policies
    may require granting this repository Actions access to its GHCR packages.
 5. After landing, inspect the exact revision's required checks, Release assets,
-   both native architecture records and multiarchitecture registry digests.
+   all three native target records and multiarchitecture registry digests.
    Missing or pending hosted evidence stays unverified.
 
 An explicit promotion to `1.0.0` remains a maintainer decision after assessing

@@ -135,6 +135,9 @@ pub struct InferenceReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_sha256: Option<String>,
     pub cutoff_id: u64,
+    /// Size of the original deterministic check window before model truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_rows: Option<u16>,
     pub eligible_mask: u8,
     pub reason: InferenceReason,
     pub coverage: InferenceCoverage,

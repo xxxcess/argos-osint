@@ -28,11 +28,13 @@ The [sampler](../../../crates/argos-osint-core/src/watch.rs) runs every five sec
 | Linux TCP | Bounded snapshots of visible established connections for the current user. Attribution can be missing. macOS reports unavailable socket coverage. Interface bytes cannot be assigned to an application. |
 | Registered tool requests | Send attempts through the instrumented durable executor. Retains the host, tool, job reference and time. No URL path, query, bodies or credentials. Other network clients are outside this source. |
 
-Review rules run independently of the policy, including ten requests to the same host in a minute and an outbound sample of at least 8 MiB exceeding six times the prior rate after one minute of coverage. A cold baseline, missing visibility or a provider miss leaves uncertainty. Vigil observes and reports activity for operator review.
+Review rules run independently of the policy, including ten requests to the same host in a minute and an outbound sample of at least 8 MiB exceeding six times the prior rate after one minute of coverage. Each new sampler starts a fresh interface baseline. Previous sessions remain available for review. A cold baseline, missing visibility or a provider miss leaves uncertainty. Vigil observes and reports activity for operator review.
 
 ## Retention and decisions
 
 The workstation owns up to 8,192 recent observations and 256 warnings. The running context holds up to 2,048 earlier observations. The native snapshot returns up to 512 records including up to 128 warnings, plus up to 2,048 hourly records within the 28-day window. Paths, destination identifiers and hashes can be sensitive. Protect the workstation store accordingly.
+
+Manual checks reconstruct the recorded number of earlier observations from the registered workstation’s event history. The original decision stays unchanged. A warning can outlive its supporting observations. In that case, the result reports partial or unavailable history. Older decisions without a recorded window use a partial recheck where possible. A traffic comparison requires a known baseline boundary.
 
 A small bundled Deep Sets and GRU model ranks eligible local checks over at most 32 preceding arrivals and the current event. The policy and deterministic checks use evidence at or before the focus event's timestamp and before its arrival ID. The backend records the selected action, alternatives, model version, result and related IDs. When a request observation records a trusted job reference, the request check links earlier attempts from that job and reports attempts whose job identity is unknown separately. Requests without a job reference can still be reviewed by tool and destination.
 

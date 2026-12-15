@@ -56,7 +56,7 @@ impl Controller {
             return;
         }
         let session = self.session.clone();
-        let session_after_id = session.lock().await.latest_observation_id();
+        let session_after_id = session.lock().await.begin_sampling();
         let owner = self.registration.workstation_id.clone();
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {

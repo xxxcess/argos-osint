@@ -340,7 +340,7 @@ pub(crate) fn today_horizon(width: f32) -> El {
                     let distance = v - (0.20 + (1.0 - u).powi(2));
                     let noise = rock::noise(x, y, 71);
                     let fade = (u * 2.0).min(1.0) * ((1.0 - v) * 6.0).min(1.0);
-                    let pixel = if distance < -0.12 && noise % 1973 == 0 {
+                    let pixel = if distance < -0.12 && noise.is_multiple_of(1973) {
                         [226, 237, 248, (170.0 * fade) as u8]
                     } else {
                         let glow = (-distance.abs() * 12.0).exp();

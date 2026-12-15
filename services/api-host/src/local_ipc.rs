@@ -572,7 +572,10 @@ mod embedded {
             let loaded = tokio::task::spawn_blocking(move || {
                 let mut policy = load_analysis_policy(&policy_root)?;
                 match super::sampled_registry::activate(&mut policy, &policy_root) {
-                    Ok(digest) => tracing::info!(%digest, "Sampled dataset policy ready"),
+                    Ok(()) => tracing::info!(
+                        activation = ?policy.sampled_activation(),
+                        "Sampled dataset policy ready"
+                    ),
                     Err(error) => {
                         tracing::warn!(%error, "Sampled dataset ranking unavailable, using rules")
                     }

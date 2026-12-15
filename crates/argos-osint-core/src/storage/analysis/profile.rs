@@ -45,6 +45,7 @@ mod eligibility;
 mod recommendation;
 use checkpoint::Checkpoint;
 use checkpoint::POLICY_VERSION;
+use continuation::rank_product;
 use continuation::select_exploration;
 use eligibility::ColumnFacts;
 
@@ -201,12 +202,15 @@ pub async fn recommend_product_with_policy(
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    if let Some(policy) = policy {
-        if let Some((plan, _)) = recommendation::model_ranked(&profile, policy, |_| true)? {
-            return Ok(Some(plan));
-        }
-    }
-    recommendation::suggest(&profile)
+    let (ranked, receipt) = rank_product(&profile, policy, |_| true)?;
+    let plan = match ranked {
+        Some((plan, _)) => Some(plan),
+        None => recommendation::suggest(&profile)?,
+    };
+    Ok(plan.map(|mut plan| {
+        plan.selection_receipt = Some(receipt);
+        plan
+    }))
 }
 
 /// Select one eligible lens from the pinned profile using the same bounded

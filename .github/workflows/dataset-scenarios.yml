@@ -4,9 +4,20 @@ on:
     paths:
       - 'tools/dataset-scenarios/**'
       - 'tools/dataset-evaluation/**'
+      - 'tools/bbk-trainer/Cargo.toml'
+      - 'tools/bbk-trainer/src/main.rs'
       - 'tools/bbk-trainer/src/sampled*.rs'
       - 'tools/bbk-trainer/neural/sampled_policy.py'
       - 'scripts/*fleetworks_policy.py'
+      - 'crates/argos-osint-core/src/analysis.rs'
+      - 'crates/argos-osint-core/src/analysis/**'
+      - 'crates/argos-osint-core/src/storage/analysis.rs'
+      - 'crates/argos-osint-core/src/storage/analysis/**'
+      - 'crates/fleetworks-contracts/src/analysis.rs'
+      - 'crates/fleetworks-contracts/src/analysis/**'
+      - 'services/api-host/models/analysis-*.json'
+      - 'services/api-host/src/analysis_job.rs'
+      - 'services/api-host/src/local_ipc.rs'
       - 'services/api-host/src/sampled_registry.rs'
       - '.github/workflows/dataset-scenarios.yml'
   workflow_dispatch:
@@ -17,7 +28,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   corpus:
-    name: Synthetic corpus and real evaluation integrity
+    name: Synthetic corpus and legacy snapshot integrity
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -55,7 +66,7 @@ jobs:
           retention-days: 14
 
   train:
-    name: Fit and qualify sampled Dataset Studio policy
+    name: Fit and qualify sampled Dataset Studio policy on the synthetic benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -89,11 +100,31 @@ jobs:
           trainer=target/agents/release/bbk-trainer
           python="$RUNNER_TEMP/fit/bin/python"
           "$python" tools/dataset-scenarios/encode_policy.py --trainer "$trainer" --workers 4 \
-            --output "$RUNNER_TEMP/cases.jsonl"
+            --output "$RUNNER_TEMP/cases.jsonl" --admission-report "$RUNNER_TEMP/admission.json"
           "$python" tools/dataset-scenarios/train_policy.py --trainer "$trainer" \
             --cases "$RUNNER_TEMP/cases.jsonl" --out "$RUNNER_TEMP/policy"
-          jq '{qualified,checks,test,partitions}' "$RUNNER_TEMP/policy/qualification.json" >> "$GITHUB_STEP_SUMMARY"
-      - name: Evaluate frozen weights separately on reserved snapshots
+          cp "$RUNNER_TEMP/admission.json" "$RUNNER_TEMP/policy/admission.json"
+          printf '## Synthetic model qualification\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
+          jq '{qualified,checks,test,conditional_test_selection,partitions}' "$RUNNER_TEMP/policy/qualification.json" >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Replay frozen weights on legacy regression snapshots
+        env:
+          LEGACY_SOURCE: db11330fd606c9a3410dd658e207d706ea8770e1
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$LEGACY_SOURCE^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$LEGACY_SOURCE"
+          fi
+          git show "$LEGACY_SOURCE:services/api-host/models/analysis-sampled.json" \
+            > "$RUNNER_TEMP/legacy-baseline.json"
+          git show "$LEGACY_SOURCE:tools/dataset-scenarios/checkpoints/sampled-v2/candidate.json" \
+            > "$RUNNER_TEMP/legacy-candidate.json"
+          "$RUNNER_TEMP/fit/bin/python" tools/dataset-evaluation/compare_sampled.py \
+            --trainer target/agents/release/bbk-trainer --legacy-regression \
+            --source-commit "$SOURCE" --build-mode release \
+            --baseline "$RUNNER_TEMP/legacy-baseline.json" --candidate "$RUNNER_TEMP/legacy-candidate.json" \
+            > "$RUNNER_TEMP/policy/legacy-regression.json"
+      - name: Compare the synthetic candidate on the legacy snapshots
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/policy"
@@ -103,12 +134,49 @@ jobs:
             model=(--research --candidate "$out/research.json")
           fi
           "$RUNNER_TEMP/fit/bin/python" tools/dataset-evaluation/compare_sampled.py \
-            --trainer target/agents/release/bbk-trainer "${model[@]}" > "$out/real.json"
+            --trainer target/agents/release/bbk-trainer --diagnostics \
+            --source-commit "$SOURCE" --build-mode release "${model[@]}" \
+            > "$out/real.json"
           echo "$SOURCE" > "$out/revision.txt"
-      - name: Archive research, qualification and evaluation without installing
+      - name: Record bundled source inputs
+        run: |
+          set -euo pipefail
+          sha256sum services/api-host/models/analysis-{deep-sets,sampled}.json \
+            > "$RUNNER_TEMP/policy/bundled-source-inputs.sha256"
+      - name: Archive research, synthetic qualification and legacy regression evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Fleetworks-sampled-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
           path: ${{ runner.temp }}/policy/
+          if-no-files-found: error
+          retention-days: 30
+
+  independent:
+    name: Report independent real-task qualification availability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Record qualification status without sealed inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          report="$RUNNER_TEMP/independent-qualification.json"
+          python3 -B tools/dataset-evaluation/qualification.py > "$report"
+          jq -e '.qualified == false and .status == "not_qualified"' "$report" > /dev/null
+          printf '## Independent real-task qualification\n\n' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Status **not qualified**. The sealed panel and independent evaluator run outside this workflow.\n' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Packaged model identity and installed activation require their own evidence.\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive independent qualification status
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-independent-qualification-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/independent-qualification.json
           if-no-files-found: error
           retention-days: 30

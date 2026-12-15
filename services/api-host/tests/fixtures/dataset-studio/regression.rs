@@ -69,6 +69,20 @@ pub(super) async fn run(
                 assert_eq!(started.run.lens, Lens::ChangeInvestigation);
                 assert_eq!(started.context.rows_profiled, count);
                 assert!(started.context.selection_reason.contains("256-row sample"));
+                let selection = started.context.selection_receipt.as_ref().unwrap();
+                assert_eq!(selection.producer, SelectionProducer::NeuralPolicy);
+                assert_eq!(selection.model_stage, Some(SelectionStage::Selected));
+                assert_eq!(
+                    selection.used_model.as_deref(),
+                    Some(started.context.policy_version.as_str())
+                );
+                assert_eq!(
+                    selection.model.as_ref().unwrap().loaded,
+                    selection.used_model
+                );
+                let funnel = selection.model_funnel.as_ref().unwrap();
+                assert_eq!(funnel.sample_count, 256);
+                assert!(funnel.counts.score_calls > 0);
                 let checked = await_analysis_with_timeout(
                     client,
                     &started.run.job_id,
@@ -80,7 +94,27 @@ pub(super) async fn run(
                     .iter()
                     .any(|receipt| receipt.stage == Stage::Verify
                         && receipt.status == StageStatus::Complete
+                        && matches!(
+                            receipt.verification,
+                            Some(VerificationReceipt::Passed { .. })
+                        )
                         && receipt.rows_read == count));
+                let request = AnalysisRequest::ExplorationJob {
+                    job_id: checked.job_id.clone(),
+                };
+                let AnalysisResponse::Exploration(Some(completed)) =
+                    client.analysis(request).await.unwrap()
+                else {
+                    panic!("expected the saved sampled delivery exploration");
+                };
+                assert_eq!(
+                    completed.context.selection_receipt,
+                    started.context.selection_receipt
+                );
+                assert_eq!(
+                    completed.publication.as_ref().unwrap().job_id,
+                    checked.job_id
+                );
                 scope.fields = ["event_time", "region", "delivery_minutes", "carrier"]
                     .into_iter()
                     .map(str::to_owned)

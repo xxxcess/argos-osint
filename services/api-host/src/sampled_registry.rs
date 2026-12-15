@@ -8,6 +8,9 @@ use std::path::Path;
 use anyhow::ensure;
 use anyhow::Result;
 use argos_osint_core::analysis::deep_sets::{DeepSetsPolicy, MAX_ARTIFACT_BYTES};
+use fleetworks_contracts::analysis::ModelActivation;
+use fleetworks_contracts::analysis::ModelActivationStatus;
+use fleetworks_contracts::analysis::ModelRejection;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -42,7 +45,7 @@ fn read_regular(path: &Path, uid: u32, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn selected(root: &Path) -> Result<Option<Vec<u8>>> {
+fn selected(root: &Path, requested: &mut Option<String>) -> Result<Option<Vec<u8>>> {
     let uid = fs::metadata(root)?.uid();
     let mut dir = root.to_owned();
     for part in ["models", "sampled"] {
@@ -68,6 +71,7 @@ fn selected(root: &Path) -> Result<Option<Vec<u8>>> {
     if registry.active == "bundled" {
         return Ok(None);
     }
+    *requested = Some(registry.active.clone());
     let path = dir.join(format!("{}.json", registry.active));
     let bytes = read_regular(&path, uid, MAX_ARTIFACT_BYTES)?;
     ensure!(
@@ -77,26 +81,49 @@ fn selected(root: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Return the exact loaded digest. Recheck qualification and inference parity
-/// independently of the CLI. Invalid local data cannot disable bundled weights.
-pub(super) fn activate(policy: &mut DeepSetsPolicy, root: &Path) -> Result<String> {
-    let installed = selected(root).and_then(|candidate| {
+/// Recheck qualification and parity independently of the CLI. Record the
+/// request and loaded artifact even when activation recovers to bundled weights.
+pub(super) fn activate(policy: &mut DeepSetsPolicy, root: &Path) -> Result<()> {
+    let mut activation = ModelActivation::new(ModelActivationStatus::BundledDefault);
+    let bundled_digest = format!("{:x}", Sha256::digest(BUNDLED));
+    let installed = selected(root, &mut activation.requested).and_then(|candidate| {
         candidate
-            .map(|bytes| {
-                policy.install_sampled(&bytes)?;
-                Ok(format!("{:x}", Sha256::digest(&bytes)))
-            })
+            .map(|bytes| policy.install_sampled(&bytes))
             .transpose()
     });
     match installed {
-        Ok(Some(digest)) => return Ok(digest),
-        Ok(None) => {}
+        Ok(Some(())) => {
+            activation.status = ModelActivationStatus::Loaded;
+            policy.record_sampled_activation(activation);
+            return Ok(());
+        }
+        Ok(None) => activation.requested = Some(bundled_digest.clone()),
         Err(error) => {
-            tracing::warn!(%error, "Rejected local sampled policy, using bundled weights")
+            activation.status = ModelActivationStatus::BundledRecovery;
+            activation.rejected.clone_from(&activation.requested);
+            activation.rejection = Some(if activation.rejected.is_some() {
+                ModelRejection::RequestedArtifact
+            } else {
+                ModelRejection::Registry
+            });
+            tracing::warn!(
+                %error,
+                requested = ?activation.requested,
+                rejection = ?activation.rejection,
+                "Rejected local sampled policy; trying bundled weights"
+            );
         }
     }
-    policy.install_sampled(BUNDLED)?;
-    Ok(format!("{:x}", Sha256::digest(BUNDLED)))
+    let result = policy.install_sampled(BUNDLED);
+    if result.is_err() {
+        activation.status = ModelActivationStatus::Unavailable;
+        if activation.rejection.is_none() {
+            activation.rejected = Some(bundled_digest);
+            activation.rejection = Some(ModelRejection::BundledArtifact);
+        }
+    }
+    policy.record_sampled_activation(activation);
+    result
 }
 
 #[cfg(test)]
@@ -116,7 +143,13 @@ mod tests {
         let root = temp.path();
         let mut policy =
             DeepSetsPolicy::from_json(include_bytes!("../models/analysis-deep-sets.json")).unwrap();
-        let bundled = activate(&mut policy, root).unwrap();
+        let bundled = format!("{:x}", Sha256::digest(BUNDLED));
+        activate(&mut policy, root).unwrap();
+        let activation = policy.sampled_activation();
+        assert_eq!(activation.status, ModelActivationStatus::BundledDefault);
+        assert_eq!(activation.requested.as_deref(), Some(bundled.as_str()));
+        let bundled_identity = activation.loaded.clone().unwrap();
+        assert!(bundled_identity.ends_with(&bundled));
         let dir = root.join("models/sampled");
         fs::create_dir_all(&dir).unwrap();
         let pointer = dir.join("registry.json");
@@ -133,19 +166,47 @@ mod tests {
         write(&file, candidate);
         select(&id);
         assert_ne!(id, bundled);
-        assert_eq!(activate(&mut policy, root).unwrap(), id);
+        activate(&mut policy, root).unwrap();
+        let activation = policy.sampled_activation();
+        assert_eq!(activation.status, ModelActivationStatus::Loaded);
+        assert_eq!(activation.requested.as_deref(), Some(id.as_str()));
+        assert!(activation.loaded.as_deref().unwrap().ends_with(&id));
+        assert!(activation.rejected.is_none());
         write(&file, b"{}");
-        assert_eq!(activate(&mut policy, root).unwrap(), bundled);
+        activate(&mut policy, root).unwrap();
+        let activation = policy.sampled_activation();
+        assert_eq!(activation.status, ModelActivationStatus::BundledRecovery);
+        assert_eq!(activation.requested.as_deref(), Some(id.as_str()));
+        assert_eq!(activation.rejected.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            activation.rejection,
+            Some(ModelRejection::RequestedArtifact)
+        );
+        assert_eq!(
+            activation.loaded.as_deref(),
+            Some(bundled_identity.as_str())
+        );
         let bad = format!("{:x}", Sha256::digest(b"{}"));
         write(&dir.join(format!("{bad}.json")), b"{}");
         select(&bad);
-        assert_eq!(activate(&mut policy, root).unwrap(), bundled);
+        activate(&mut policy, root).unwrap();
+        assert_eq!(
+            policy.sampled_activation().rejected.as_deref(),
+            Some(bad.as_str())
+        );
         select("../escape");
-        assert!(selected(root).is_err());
+        activate(&mut policy, root).unwrap();
+        let activation = policy.sampled_activation();
+        assert_eq!(activation.rejection, Some(ModelRejection::Registry));
+        assert!(activation.requested.is_none());
+        assert_eq!(
+            activation.loaded.as_deref(),
+            Some(bundled_identity.as_str())
+        );
         select("bundled");
-        assert!(selected(root).unwrap().is_none());
+        assert!(selected(root, &mut None).unwrap().is_none());
         fs::remove_file(&pointer).unwrap();
         symlink(&file, &pointer).unwrap();
-        assert!(selected(root).is_err());
+        assert!(selected(root, &mut None).is_err());
     }
 }

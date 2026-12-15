@@ -23,6 +23,7 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::VerificationReceipt;
 
 use super::cell;
 use super::composition::ChangeSummary;
@@ -435,9 +436,15 @@ impl FullSource {
         ));
         let findings = match stage {
             Stage::Verify => match self.verify(lens, upstream) {
-                Ok(finding) => vec![finding],
+                Ok(finding) => {
+                    receipt.verification = Some(VerificationReceipt::Passed {
+                        cited_rows: finding.evidence.len(),
+                    });
+                    vec![finding]
+                }
                 Err(reason) => {
                     receipt.status = StageStatus::Failed;
+                    receipt.verification = Some(VerificationReceipt::Failed);
                     receipt.detail = Some(reason.to_owned());
                     vec![Finding::new(
                         "Verification failed".to_owned(),

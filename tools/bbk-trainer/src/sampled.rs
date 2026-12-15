@@ -202,6 +202,24 @@ fn scenario(seed: usize, split: &'static str, export: bool) -> Result<Scenario> 
 // Train only on decisions with reproducible, published analytical support.
 // A link merits review only when both fields corroborate the same pair.
 fn verify(dataset: &DatasetRef, rows: &[AnalysisRow], config: &ProductBuildConfig) -> Result<bool> {
+    verify_diagnosed(dataset, rows, config, None)
+}
+
+#[derive(Default, Serialize)]
+struct VerificationDiagnostic {
+    first_failing_stage: Option<Stage>,
+    missing_support: bool,
+    computation_scope: &'static str,
+    computed_rows: usize,
+    supporting_evidence_rows: usize,
+}
+
+fn verify_diagnosed(
+    dataset: &DatasetRef,
+    rows: &[AnalysisRow],
+    config: &ProductBuildConfig,
+    mut diagnostics: Option<&mut VerificationDiagnostic>,
+) -> Result<bool> {
     let lens = config.lens;
     let scope = &config.scope;
     let window = &rows[..rows.len().min(analysis::MAX_ANALYSIS_ROWS)];
@@ -215,6 +233,13 @@ fn verify(dataset: &DatasetRef, rows: &[AnalysisRow], config: &ProductBuildConfi
     } else {
         None
     };
+    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+        (diagnostics.computation_scope, diagnostics.computed_rows) = if full.is_some() {
+            ("full_source", rows.len())
+        } else {
+            ("bounded_window", window.len())
+        };
+    }
     let mut findings = Vec::new();
     for stage in Stage::ALL {
         let result = match &full {
@@ -232,11 +257,14 @@ fn verify(dataset: &DatasetRef, rows: &[AnalysisRow], config: &ProductBuildConfi
         if matches!(stage, Stage::Analyze | Stage::Verify | Stage::Publish)
             && result.receipt.status != StageStatus::Complete
         {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.first_failing_stage = Some(stage);
+            }
             return Ok(false);
         }
         findings.extend(result.findings);
     }
-    Ok(findings.iter().any(|f| {
+    let support = findings.iter().find(|f| {
         if f.stage != Stage::Analyze {
             return false;
         }
@@ -271,7 +299,12 @@ fn verify(dataset: &DatasetRef, rows: &[AnalysisRow], config: &ProductBuildConfi
                                 })
                         })
                 })
-    }))
+    });
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.missing_support = support.is_none();
+        diagnostics.supporting_evidence_rows = support.map_or(0, |finding| finding.evidence.len());
+    }
+    Ok(support.is_some())
 }
 
 fn choice<'a>(model: &Model, examples: &'a [Example]) -> Option<&'a Example> {

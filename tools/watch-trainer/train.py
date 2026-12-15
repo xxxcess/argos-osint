@@ -14,7 +14,7 @@ for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 import numpy as np
 
 from network import fit, forward, probabilities
-from scenarios import ACTIONS, FEATURES, SEED, SPLITS, eligible, encode, episode
+from scenarios import ACTIONS, FEATURES, SEED, SPLITS, eligible, encode, episode, record
 
 WAIT = ACTIONS.index("wait")
 ROOT = Path(__file__).resolve().parent
@@ -154,13 +154,75 @@ def evaluate(tx, tm, ty, test_rows, weights, threshold, isolated, isolated_thres
     return report, probes
 
 
+def replay_boundaries():
+    now = 4_000_000
+    host = "replay.invalid"
+    focus = record("request", "example-tool", now, host=host)
+
+    def arrived(prior, current):
+        return [dict(row, id=i) for i, row in enumerate([*prior, current], 1)]
+
+    def history(ages):
+        return [record("file", "synthetic.csv", now - age, host=host) for age in ages]
+
+    for age in (15_000, 15_001, 60_000, 60_001, 600_000, 600_001, 3_600_000, 3_600_001):
+        yield f"age-{age}", arrived(history([age]), focus), ACTIONS
+    for size in (8, 9):
+        yield f"bucket-{size}", arrived(history(range(size)), focus), ACTIONS
+    ages = [600_001 + i for i in range(8)] + [60_001 + i for i in range(8)]
+    ages += [15_001 + i for i in range(8)] + list(range(9))
+    for size in (32, 33):
+        yield f"arrival-{size}", arrived(history(ages[:size]), focus), ACTIONS
+    yield "later-time", arrived(history([-1]), focus), ACTIONS
+    late_arrival = arrived(history([0]), focus)
+    late_arrival[0]["id"] = late_arrival[-1]["id"] + 1
+    yield "later-arrival", late_arrival, ACTIONS
+    for kind in ("gap", "lookup", "removed"):
+        yield kind, arrived(history([0]), record(kind, "synthetic.csv", now)), ACTIONS
+    blank = record("file", "synthetic.csv", now, host="", sha256="", ip="", app="")
+    yield "empty-fields", arrived(history([0]), blank), ACTIONS
+    yield "caller-mask", arrived(history([0]), focus), ("file_history", "destination")
+
+
+def export_native_replay(path):
+    _, _, _, legacy, receipt = build("holdout", None)
+    model_bytes = (MODEL / "v1.json").read_bytes()
+    model = json.loads(model_bytes)
+    weights = {key: np.array(value) for key, value in model["weights"].items()}
+    cases = [(f"legacy-{i}", row["observations"], ACTIONS) for i, row in enumerate(legacy)]
+    cases.extend(replay_boundaries())
+    x = np.stack([encode(events) for _, events, _ in cases])
+    masks = np.array([[selected and (action in allowed or action == "wait")
+                       for action, selected in zip(ACTIONS, eligible(events[-1]), strict=True)]
+                      for _, events, allowed in cases])
+    logits, _ = forward(x, weights)
+    selected = predict(logits, masks, model["threshold"])
+    manifest = dict(schema="watch-native-replay-v1", cases=len(cases),
+                    legacy_cases=len(legacy), legacy_sha256=receipt["sha256"],
+                    checkpoint_sha256=hashlib.sha256(model_bytes).hexdigest())
+    with path.open("x", encoding="utf-8") as output:
+        output.write(serialized(manifest))
+        for (case_id, events, allowed), mask, scores, choice in zip(
+                cases, masks, logits, selected, strict=True):
+            bits = sum(1 << i for i, available in enumerate(mask) if available)
+            output.write(serialized(dict(case_id=case_id, events=events, caller_eligible=allowed,
+                                         eligible_mask=bits, logits=scores.tolist(),
+                                         selected=ACTIONS[choice])))
+    print(serialized(manifest), end="")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--export", type=Path, help="Directory for synthetic JSONL partitions")
     parser.add_argument("--data-only", action="store_true", help="Only generate the JSONL datasets")
     parser.add_argument("--check", action="store_true", help="Compare against committed artifacts")
+    parser.add_argument("--native-replay", type=Path, help="Write frozen v1 native parity JSONL")
     args = parser.parse_args()
-    if args.data_only:
+    if args.native_replay:
+        if args.data_only or args.export or args.check:
+            parser.error("--native-replay runs independently of --export, --data-only and --check")
+        export_native_replay(args.native_replay)
+    elif args.data_only:
         if not args.export or args.check:
             parser.error("--data-only requires --export and excludes --check")
         args.export.mkdir(parents=True, exist_ok=True)

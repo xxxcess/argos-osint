@@ -15,6 +15,7 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::VerificationReceipt;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
 use sha2::Digest;
@@ -123,6 +124,9 @@ pub fn run_stage(
     let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
     receipt.rows_read = rows.len() as u64;
     receipt.rows_total = total_rows;
+    if stage == Stage::Verify {
+        receipt.verification = Some(VerificationReceipt::NotRun);
+    }
     let valid = validate_scope(scope, dataset);
     if let Err(reason) = valid {
         receipt.status = StageStatus::Failed;
@@ -201,9 +205,15 @@ pub fn run_stage(
             }
         }
         Stage::Verify => match verify(lens, &source, upstream_findings) {
-            Ok(finding) => vec![finding],
+            Ok(finding) => {
+                receipt.verification = Some(VerificationReceipt::Passed {
+                    cited_rows: finding.evidence.len(),
+                });
+                vec![finding]
+            }
             Err(reason) => {
                 receipt.status = StageStatus::Failed;
+                receipt.verification = Some(VerificationReceipt::Failed);
                 receipt.detail = Some(reason.to_owned());
                 vec![Finding::new(
                     "Verification failed".to_owned(),
@@ -278,6 +288,7 @@ pub fn run_full_stage(
     receipt.rows_total = total_rows;
     let mut findings = Vec::new();
     let (mut complete, mut skipped, mut failed) = (0, 0, 0);
+    let mut ran_verifier = false;
     for lens in Lens::ALL {
         let relevant: Vec<_> = upstream_findings
             .iter()
@@ -292,6 +303,10 @@ pub fn run_full_stage(
         if receipt.coverage.is_none() {
             receipt.coverage = output.receipt.coverage;
         }
+        ran_verifier |= matches!(
+            output.receipt.verification,
+            Some(VerificationReceipt::Passed { .. } | VerificationReceipt::Failed)
+        );
         match output.receipt.status {
             StageStatus::Complete => complete += 1,
             StageStatus::Skipped => skipped += 1,
@@ -309,6 +324,20 @@ pub fn run_full_stage(
     } else {
         StageStatus::Complete
     };
+    if stage == Stage::Verify {
+        receipt.verification = Some(if !ran_verifier {
+            VerificationReceipt::NotRun
+        } else if receipt.status == StageStatus::Complete {
+            let cited_rows = findings
+                .iter()
+                .flat_map(|finding| &finding.evidence)
+                .collect::<BTreeSet<_>>()
+                .len();
+            VerificationReceipt::Passed { cited_rows }
+        } else {
+            VerificationReceipt::Failed
+        });
+    }
     receipt.detail = Some(format!(
         "{complete} lenses complete, {skipped} skipped, {failed} failed."
     ));

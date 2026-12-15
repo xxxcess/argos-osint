@@ -1,6 +1,7 @@
 //! Offline JSONL bridge. Ground truth and partition metadata never enter
 //! the profile. Each process retains only the current table and its sample.
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -9,10 +10,11 @@ use fleetworks_contracts::analysis::{
     AnalysisRow, AnalysisScope, DatasetKey, DatasetRef, Lens, MAX_ANALYSIS_FIELDS,
 };
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{recommendation, verify, Checkpoint, Model};
+use super::{recommendation, verify, verify_diagnosed, Checkpoint, Model, VerificationDiagnostic};
 use crate::analysis::deep_sets::{DeepSetsPolicy, MAX_ARTIFACT_BYTES};
 
 #[derive(Deserialize)]
@@ -92,7 +94,18 @@ pub(crate) fn validate(path: &Path, replay: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn process(table: Table, model: Option<&Model>) -> Result<serde_json::Value> {
+#[derive(Serialize)]
+struct VerificationAttempt {
+    lens: Lens,
+    status: &'static str,
+    detail: VerificationDiagnostic,
+}
+
+fn process(
+    table: Table,
+    model: Option<&Model>,
+    diagnose: bool,
+) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
     let Table { id, fields, rows } = table;
     ensure!(
         (257..=48_000).contains(&rows.len()),
@@ -129,50 +142,90 @@ fn process(table: Table, model: Option<&Model>) -> Result<serde_json::Value> {
             (row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>()) as u64;
         source.push(row);
     }
+    let mut diagnostics = diagnose.then(|| recommendation::SelectionDiagnostics::offline(&profile));
+    let plans = recommendation::validated_candidates(&profile, |_| true, diagnostics.as_mut())?;
     let mut examples = Vec::new();
+    let mut attempts = Vec::new();
     let mut choice = json!({"id":id, "lens":"abstain", "fields":[], "verified":false});
+    let mut selected = None;
     let mut best = f32::NEG_INFINITY;
-    for config in recommendation::combined_configs(&profile) {
-        let Ok(plan) = recommendation::plan(&profile, config)? else {
-            continue;
-        };
-        let observation = if model.is_none_or(Model::uses_evidence) {
-            recommendation::enriched_observation(&profile, &plan)
-        } else {
-            recommendation::sampled_observation(&profile, &plan)
-        };
-        let Some(input) = observation else {
-            continue;
-        };
+    for plan in plans {
+        let lens = plan.config.lens;
         let scope = &plan.config.scope;
-        if let Some(policy) = model {
-            if let Some(score) = policy.rank(&input).filter(|score| *score > best) {
-                best = score;
-                choice = json!({"id":id, "lens":plan.config.lens,"fields":scope.fields,
-                    "verified":verify(&data,&source,&plan.config)?});
+        let mut verify_plan = || {
+            if !diagnose {
+                return verify(&data, &source, &plan.config);
             }
-        } else {
-            let roles = if plan.config.lens == Lens::ChangeInvestigation {
+            let mut detail = VerificationDiagnostic::default();
+            let verified = verify_diagnosed(&data, &source, &plan.config, Some(&mut detail))?;
+            attempts.push(VerificationAttempt {
+                lens,
+                status: if verified { "passed" } else { "failed" },
+                detail,
+            });
+            Ok(verified)
+        };
+        if let Some(policy) = model {
+            let score = recommendation::rank_sampled(&profile, &plan, policy, diagnostics.as_mut());
+            if let Some(score) = score.filter(|score| *score > best) {
+                best = score;
+                selected = Some(lens);
+                choice = json!({"id":id, "lens":lens,"fields":scope.fields,
+                    "verified":verify_plan()?});
+            }
+        } else if let Some(input) =
+            recommendation::encode_candidate(&profile, &plan, true, diagnostics.as_mut())
+        {
+            let roles = if lens == Lens::ChangeInvestigation {
                 json!([scope.order_field, scope.group_field, scope.target_field])
             } else {
                 json!(scope.fields)
             };
-            examples.push(json!({"input":input, "roles":roles, "verified":verify(&data,&source,&plan.config)?}));
+            examples.push(json!({"input":input, "roles":roles, "verified":verify_plan()?}));
         }
     }
-    Ok(if model.is_some() {
+    let sidecar = diagnostics.map(|mut diagnostics| {
+        diagnostics.finish(selected, model.is_none());
+        let verification = selected
+            .and_then(|lens| attempts.iter().find(|attempt| attempt.lens == lens))
+            .map_or("not_run", |attempt| attempt.status);
+        json!({
+            "schema": "sampled-diagnostics-v1",
+            "id": id,
+            "source_revision": data.revision,
+            "mode": if model.is_some() { "evaluate" } else { "encode" },
+            "loaded_model": model.map(Model::artifact_identity),
+            "selection": diagnostics,
+            "selected_verification": verification,
+            "verification_calls": attempts.len(),
+            "verification_attempts": attempts,
+        })
+    });
+    let result = if model.is_some() {
         choice
     } else {
         json!({"id":id,"examples":examples})
-    })
+    };
+    Ok((result, sidecar))
 }
 
-pub(crate) fn stream(path: Option<&Path>) -> Result<()> {
+pub(crate) fn stream(path: Option<&Path>, diagnostics: Option<&Path>) -> Result<()> {
     let policy = path.map(load).transpose()?;
-    let model = policy.as_ref().and_then(DeepSetsPolicy::sampled);
+    let model = policy
+        .as_ref()
+        .map(|policy| policy.sampled().expect("installed by load"));
+    let mut sidecar = diagnostics
+        .map(File::create_new)
+        .transpose()?
+        .map(io::BufWriter::new);
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
-        let result = process(serde_json::from_str(&line?)?, model)?;
+        let (result, record) = process(serde_json::from_str(&line?)?, model, sidecar.is_some())?;
+        if let (Some(sidecar), Some(record)) = (&mut sidecar, record) {
+            serde_json::to_writer(&mut *sidecar, &record)?;
+            writeln!(sidecar)?;
+            sidecar.flush()?;
+        }
         serde_json::to_writer(&mut out, &result)?;
         writeln!(out)?;
         out.flush()?;
@@ -197,14 +250,83 @@ mod tests {
             "../../../services/api-host/models/analysis-sampled.json"
         ))
         .unwrap();
-        let exported = process(data(), None).unwrap();
+        let (exported, _) = process(data(), None, false).unwrap();
         assert_eq!(exported["examples"][0]["roles"], json!(["a", "b"]));
         assert_eq!(exported["examples"][0]["verified"], true);
-        let actual = process(data(), Some(&model)).unwrap();
+        let (actual, _) = process(data(), Some(&model), false).unwrap();
+        let (diagnosed, sidecar) = process(data(), Some(&model), true).unwrap();
+        assert_eq!(diagnosed, actual);
+        let sidecar = sidecar.unwrap();
+        assert_eq!(sidecar["selection"]["stage"], "selected");
+        assert_eq!(sidecar["selection"]["score_calls"], 1);
+        assert_eq!(sidecar["verification_calls"], 1);
+        assert_eq!(sidecar["selected_verification"], "passed");
+        assert!(!sidecar.to_string().contains("E123"));
         assert_eq!(actual["lens"], "entity_link_review");
         assert_eq!(actual["verified"], true);
         let mut malformed = data();
         malformed.rows[0].pop();
-        assert!(process(malformed, None).is_err());
+        assert!(process(malformed, None, true).is_err());
+    }
+    #[test]
+    fn no_configuration_skips_inference_and_verification() {
+        let table = || Table {
+            id: 0,
+            fields: vec!["a".into()],
+            rows: (0..257).map(|i| vec![i.to_string()]).collect(),
+        };
+        let model = Model::load(include_bytes!(
+            "../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        let (encoded, _) = process(table(), None, false).unwrap();
+        assert_eq!(encoded, json!({"id":0, "examples":[]}));
+        let (decision, diagnostics) = process(table(), Some(&model), true).unwrap();
+        assert_eq!(
+            decision,
+            json!({"id":0,"lens":"abstain","fields":[],"verified":false})
+        );
+        let diagnostics = diagnostics.unwrap();
+        assert_eq!(diagnostics["selection"]["stage"], "no_configuration");
+        assert_eq!(diagnostics["selection"]["score_calls"], 0);
+        assert_eq!(diagnostics["verification_calls"], 0);
+        assert_eq!(diagnostics["selected_verification"], "not_run");
+        assert!(diagnostics["selection"]["used_model"].is_null());
+    }
+
+    #[test]
+    fn a_logit_equal_to_the_cutoff_does_not_execute_verification() {
+        let mut weights: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        let cutoff = weights["threshold"].clone();
+        weights["scorer"]["bias"] = json!([cutoff]);
+        for value in weights["scorer"]["weights"][0].as_array_mut().unwrap() {
+            *value = json!(0.0);
+        }
+        for probe in weights["probes"].as_array_mut().unwrap() {
+            probe["logit"] = cutoff.clone();
+        }
+        let model = Model::load(&serde_json::to_vec(&weights).unwrap()).unwrap();
+        let data = Table {
+            id: 10,
+            fields: vec!["a".into(), "b".into()],
+            rows: (0..384)
+                .map(|i| vec![format!("E{}", i / 3), format!("C{}", i / 3)])
+                .collect(),
+        };
+        let (choice, diagnostics) = process(data, Some(&model), true).unwrap();
+        let diagnostics = diagnostics.unwrap();
+        let selection = &diagnostics["selection"];
+        assert_eq!(choice["lens"], "abstain");
+        assert_eq!(selection["stage"], "all_scores_below_threshold");
+        assert_eq!(selection["score_calls"], 1);
+        let score = &selection["candidates"][0]["score"];
+        assert_eq!(score["logit"], cutoff);
+        assert_eq!(score["margin"], 0.0);
+        assert_eq!(score["above_threshold"], false);
+        assert_eq!(diagnostics["verification_calls"], 0);
+        assert_eq!(diagnostics["selected_verification"], "not_run");
     }
 }

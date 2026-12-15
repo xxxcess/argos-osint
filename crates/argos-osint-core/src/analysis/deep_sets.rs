@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ModelActivation;
+use fleetworks_contracts::analysis::ModelActivationStatus;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -137,6 +139,7 @@ struct Artifact {
 #[derive(Debug)]
 pub struct DeepSetsPolicy {
     sampled: Option<sampled_policy::Model>,
+    sampled_activation: ModelActivation,
     artifact: Artifact,
     identity: String,
 }
@@ -185,6 +188,7 @@ impl DeepSetsPolicy {
         );
         let policy = Self {
             sampled: None,
+            sampled_activation: ModelActivation::new(ModelActivationStatus::Unavailable),
             identity: format!("deep-sets-v1:{:x}", Sha256::digest(bytes)),
             artifact,
         };
@@ -206,21 +210,39 @@ impl DeepSetsPolicy {
     /// Install the independently qualified sampled-profile head. Rejecting a
     /// replacement leaves the original complete-profile policy intact.
     pub fn install_sampled(&mut self, bytes: &[u8]) -> Result<()> {
-        self.sampled = Some(sampled_policy::Model::load(bytes)?);
+        let model = sampled_policy::Model::load(bytes)?;
+        let mut activation = ModelActivation::new(ModelActivationStatus::Loaded);
+        activation.requested = Some(format!("{:x}", Sha256::digest(bytes)));
+        self.sampled = Some(model);
+        self.record_sampled_activation(activation);
         Ok(())
+    }
+
+    /// Save the operator request and recovery status, binding the loaded identity
+    /// to the model actually installed by validated activation.
+    pub fn record_sampled_activation(&mut self, mut activation: ModelActivation) {
+        activation.loaded = self.sampled().map(|model| model.identity.clone());
+        self.sampled_activation = activation;
+    }
+
+    /// Report the requested and actually loaded sampled artifacts.
+    #[must_use]
+    pub fn sampled_activation(&self) -> &ModelActivation {
+        &self.sampled_activation
+    }
+
+    pub(crate) fn profile_activation(&self, rows: u64) -> ModelActivation {
+        if rows > sampled_policy::SAMPLE_ROWS as u64 {
+            return self.sampled_activation.clone();
+        }
+        let mut activation = ModelActivation::new(ModelActivationStatus::Loaded);
+        activation.requested = Some(self.identity().to_owned());
+        activation.loaded = Some(self.identity().to_owned());
+        activation
     }
 
     pub(crate) fn sampled(&self) -> Option<&sampled_policy::Model> {
         self.sampled.as_ref()
-    }
-
-    pub(crate) fn profile_identity(&self, rows: u64) -> &str {
-        if rows > sampled_policy::SAMPLE_ROWS as u64 {
-            return self
-                .sampled()
-                .map_or("rule-based-v1", |model| model.identity.as_str());
-        }
-        self.identity()
     }
 
     /// Return the index of the highest-scoring validated candidate above abstention.
@@ -239,7 +261,11 @@ impl DeepSetsPolicy {
         best
     }
 
-    fn score(&self, candidate: &CandidateSet) -> Option<f32> {
+    pub(crate) fn abstain_logit(&self) -> f32 {
+        self.artifact.abstain_logit
+    }
+
+    pub(crate) fn score(&self, candidate: &CandidateSet) -> Option<f32> {
         if !candidate.valid() {
             return None;
         }

@@ -99,8 +99,9 @@ impl WorkspaceRoute {
 
     pub(crate) fn icon(self, state: &State) -> &'static Icon {
         match self {
-            Self::Inbox => &icons::JOBS,
-            Self::Studio | Self::Datasets => &icons::DATA,
+            Self::Inbox => &icons::INBOX,
+            Self::Studio => &icons::STUDIO,
+            Self::Datasets => &icons::DATA,
             Self::Actors => crate::readiness_cards::actor_catalog_icon(state),
             Self::Collections => &icons::WORKSTATION,
             Self::Assistant => &icons::ASSISTANT,
@@ -279,6 +280,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_splits_only_when_the_actual_content_fits() {
+        use WorkspacePanes::*;
+        for (window, workspace, expected) in [
+            (959.0, 959.0, FocusedInspector),
+            (960.0, 796.0, ResultAndInspector),
+            (1279.0, 1100.0, ResultAndInspector),
+            (1280.0, 1007.0, ResultAndInspector),
+            (1280.0, 1008.0, All),
+        ] {
+            assert_eq!(WorkspacePanes::measure(window, workspace, true), expected);
+        }
+    }
 
     #[test]
     fn layout_reserves_a_result_body_and_uses_a_focused_inspector_on_compact_windows() {

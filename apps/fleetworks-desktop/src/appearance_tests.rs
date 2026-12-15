@@ -540,3 +540,21 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
         );
     }
 }
+
+#[test]
+fn primary_actions_and_navigation_preserve_contrast() {
+    use crate::theme::*;
+    let luminance = |name| {
+        let color = hex(name);
+        0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+    };
+    let contrast = |light, dark| (luminance(light) + 0.05) / (luminance(dark) + 0.05);
+    for fill in [ACTION, ACTION_HOVER, ACTION_PRESSED] {
+        assert!(contrast(fill, ON_ACTION) >= 4.5, "{fill}");
+    }
+    assert!(contrast(NAV_INK, NAV_SELECTED) >= 4.5);
+    assert!(contrast(NAV_MARK, NAV_SELECTED) >= 3.0);
+    for background in [BACKGROUND, SURFACE_RAISED, SURFACE_ELEVATED, NAV_SELECTED] {
+        assert!(contrast(ACCENT, background) >= 3.0);
+    }
+}

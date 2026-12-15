@@ -124,8 +124,8 @@ pub(crate) fn task_heading(label: impl Into<String>, kit: &Kit) -> El {
     rune::text(label.into())
         .role("heading")
         .font(rune::TextStyle {
-            size: 23.0,
-            line_height: 30.0,
+            size: 28.0,
+            line_height: 34.0,
             ..kit.ty.body_medium
         })
         .color(kit.c.text_base)

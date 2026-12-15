@@ -176,6 +176,22 @@ pub(crate) fn toolbar_action(el: El, preferences: ViewPreferences) -> El {
         .hover(GlassSurface::Overlay.tint(preferences))
 }
 
+/// Limit the emerald palette to the primary action. Other contrast controls
+/// (including destructive confirmations) retain their own interaction states.
+pub(crate) fn primary_action(button: rune_kit::Button, kit: &Kit) -> El {
+    let mut primary = kit.clone();
+    primary.c.bg_icon_button_contrast = theme::hex(theme::ACTION);
+    primary.c.submit_hover = theme::hex(theme::ACTION_HOVER);
+    primary.c.contrast_pressed = theme::hex(theme::ACTION_PRESSED);
+    primary.c.submit_fg = theme::hex(theme::ON_ACTION);
+    primary.c.submit_icon = primary.c.submit_fg;
+    button
+        .variant(rune_kit::ButtonVariant::Submit)
+        .build(&primary)
+        .h(44.0)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+}
+
 /// A routine control keeps a crisp functional outline in both appearances.
 pub(crate) fn glass_control(el: El, preferences: ViewPreferences) -> El {
     glass(el, GlassSurface::Control, preferences).border(1.0, theme::hex(theme::BORDER_CONTROL))

@@ -159,12 +159,15 @@ pub(crate) fn view(
                     ))
                     .children(health_notice)
                     .child(
-                        Button::new("Open workstation setup")
-                            .on_press_tx(|state: &mut State, tx| {
-                                state.open_workstation_setup_from(Some("today-setup"), tx)
-                            })
-                            .build(kit)
-                            .key("today-setup"),
+                        material::primary_action(
+                            Button::new("Open workstation setup").on_press_tx(
+                                |state: &mut State, tx| {
+                                    state.open_workstation_setup_from(Some("today-setup"), tx)
+                                },
+                            ),
+                            kit,
+                        )
+                        .key("today-setup"),
                     ),
             );
     }
@@ -214,29 +217,35 @@ pub(crate) fn view(
             "Track jobs",
             Some(crate::workspace_navigation::WorkspaceRoute::Jobs),
         )
+    } else if state.connected() && state.analysis_supported() {
+        (
+            "Explore a dataset".to_owned(),
+            "Open Studio",
+            Some(crate::workspace_navigation::WorkspaceRoute::Studio),
+        )
     } else {
         (health.to_owned(), "Health details", None)
     };
-    let primary = Button::new(action)
-        .variant(ButtonVariant::Ghost)
-        .icon(&icons::CHEVRON_RIGHT)
-        .on_press_tx(move |state: &mut State, tx| {
-            use crate::workspace_navigation::WorkspaceRoute;
-            match route {
-                Some(WorkspaceRoute::Inbox) => open_attention_inbox(state, tx),
-                Some(destination) => state.open_workspace_route(destination, tx),
-                None => {
-                    if let Some(id) = first_check {
-                        state.reveal_readiness_check(id, tx);
-                    } else {
-                        state.expand_today_health(tx);
+    let primary = material::primary_action(
+        Button::new(action).icon(&icons::CHEVRON_RIGHT).on_press_tx(
+            move |state: &mut State, tx| {
+                use crate::workspace_navigation::WorkspaceRoute;
+                match route {
+                    Some(WorkspaceRoute::Inbox) => open_attention_inbox(state, tx),
+                    Some(destination) => state.open_workspace_route(destination, tx),
+                    None => {
+                        if let Some(id) = first_check {
+                            state.reveal_readiness_check(id, tx);
+                        } else {
+                            state.expand_today_health(tx);
+                        }
                     }
                 }
-            }
-        })
-        .build(kit)
-        .key("today-next-action")
-        .fill(crate::theme::hex(crate::theme::SELECTION_SURFACE));
+            },
+        ),
+        kit,
+    )
+    .key("today-next-action");
     let highlight = route.is_some() || first_check.is_some();
     let orientation =
         material::glass_panel(
@@ -246,7 +255,7 @@ pub(crate) fn view(
                 .min_w(0.0)
                 .gap(6.0)
                 .padding(12.0)
-                .radius(12.0)
+                .radius(10.0)
                 .children(highlight.then(|| {
                     rune::row()
                         .w_full()
@@ -257,6 +266,12 @@ pub(crate) fn view(
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
+                        .children((content_width >= 840.0).then(|| {
+                            rune::icon(&icons::HORIZON, 84.0)
+                                .color(crate::theme::hex(crate::theme::MOLTEN_ACCENT))
+                                .inert()
+                                .a11y_hidden()
+                        }))
                         .child(primary)
                 }))
                 .child(
@@ -671,7 +686,7 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
     }
     if let Some(page) = &query.page {
-        let rows: Vec<_> = query.iter_rows().take(8).collect();
+        let rows: Vec<_> = query.iter_rows().take(3).collect();
         if rows.is_empty() && !page.has_more && page.matched_total.unwrap_or_default() == 0 {
             content = content.child(quiet("No active work.", kit).px(8.0).py(4.0));
         } else {

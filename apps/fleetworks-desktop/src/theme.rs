@@ -12,8 +12,8 @@ use rune_kit::StateColors;
 
 pub const BACKGROUND: &str = "#060709";
 pub const SURFACE: &str = "#0B0F14";
-pub const SURFACE_RAISED: &str = "#121820";
-pub const SURFACE_ELEVATED: &str = "#19212B";
+pub const SURFACE_RAISED: &str = "#0F172A";
+pub const SURFACE_ELEVATED: &str = "#1B2336";
 pub const SURFACE_INSET: &str = "#060709";
 /// Decorative framing; essential controls use BORDER_CONTROL.
 pub const BORDER_SUBTLE: &str = "#2B343F";
@@ -32,6 +32,13 @@ pub const ACCENT_HOVER: &str = "#68E7EB";
 pub const ACCENT_HIGHLIGHT: &str = "#72E9FF";
 pub const ACCENT_DEEP: &str = "#0F6F75";
 pub const ON_ACCENT: &str = "#060709";
+pub const ACTION: &str = "#22C55E";
+pub const ACTION_HOVER: &str = "#4ADE80";
+pub const ACTION_PRESSED: &str = "#16A34A";
+pub const ON_ACTION: &str = "#0F172A";
+pub const NAV_SELECTED: &str = "#103A32";
+pub const NAV_INK: &str = "#FFFFFF";
+pub const NAV_MARK: &str = "#86EFAC";
 pub const SELECTION_SURFACE: &str = "#10272D";
 pub const MOLTEN_SELECTION: &str = "#241D12";
 pub const MOLTEN_ACCENT: &str = "#E5B869";
@@ -163,7 +170,7 @@ fn build_kit() -> Kit {
     colors.bg_base = hex(BACKGROUND);
     colors.bg_accent = hex(ACCENT);
     colors.bg_icon_button_contrast = hex(ACCENT);
-    colors.border_focus = hex(ACCENT_HIGHLIGHT);
+    colors.border_focus = hex(ACCENT);
     colors.bg_deep = hex(SURFACE_INSET);
     colors.layer_01 = hex(SURFACE);
     colors.layer_02 = hex(SURFACE_RAISED);

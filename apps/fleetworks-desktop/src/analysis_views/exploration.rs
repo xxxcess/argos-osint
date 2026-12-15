@@ -34,6 +34,7 @@ use crate::app::State;
 use crate::evidence_inspector;
 use crate::icons;
 use crate::material::MetalFinish;
+use crate::presentation::comparison;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
 use crate::views::count_label;
@@ -1163,7 +1164,7 @@ fn finding_step(
     let view = &exploration.studio;
     let run = &snapshot.run;
     let mut content = rune::col().gap(10.0).w_full().min_w(0.0);
-    let Some(&(index, finding)) = candidates.get(step) else {
+    let Some(chapter) = crate::presentation::Chapter::at(candidates, step) else {
         let label = match run.status {
             RunStatus::Completed => "No supported finding",
             RunStatus::Failed => "Analysis failed",
@@ -1172,6 +1173,7 @@ fn finding_step(
         };
         return content.child(line(label, kit).role("status"));
     };
+    let &(index, finding) = chapter.selected;
     let (icon, tone) = super::verification_signal(finding.verification);
     let mut topline = rune::row()
         .gap(6.0)
@@ -1192,13 +1194,9 @@ fn finding_step(
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
             finding_button(
-                ActionButton::new(format!(
-                    "Findings & sources · {} of {}",
-                    step + 1,
-                    candidates.len()
-                ))
-                .key(FINDINGS_KEY)
-                .icon(&icons::CHEVRON_DOWN),
+                ActionButton::new(format!("Findings & sources · {}", chapter.progress()))
+                    .key(FINDINGS_KEY)
+                    .icon(&icons::CHEVRON_DOWN),
                 toggle_findings,
                 true,
                 preferences,
@@ -1266,10 +1264,7 @@ fn finding_step(
                     .then(|| quiet(&finding.method, kit).wrap_anywhere()),
             )
     };
-    let compact = width < 630.0;
-    if !compact {
-        content = content.child(review()).child(method());
-    }
+
     if phase == Phase::Verify {
         let receipt = run
             .receipts
@@ -1320,9 +1315,7 @@ fn finding_step(
             kit,
         ));
     }
-    if compact {
-        content = content.child(review()).child(method());
-    }
+    content = content.child(review()).child(method());
     content = content.child(
         ActionButton::new("Evidence")
             .key(EVIDENCE_KEY)
@@ -1527,9 +1520,9 @@ fn finding_visual(
             kit,
         ));
     }
-    let comparison = chart.and_then(visuals::comparison);
+    let comparison = chart.and_then(comparison::comparison);
     let counts = if view.compare_counts {
-        chart.and_then(visuals::count_chart)
+        chart.and_then(comparison::count_chart)
     } else {
         None
     };
@@ -1545,10 +1538,10 @@ fn finding_visual(
         graphic.unwrap_or_else(|| finding_table(finding, chart, index, view, width, separate, kit));
     let visual = if let Some(kind) = comparison {
         let (action, cue) = match (kind, counts.is_some()) {
-            (visuals::Comparison::Periods, false) => ("Compare record counts", "Read each pair from the earlier value to the later one. Check how many records support each pair."),
-            (visuals::Comparison::Periods, true) => ("Compare periods", "Counts include both periods. More observations do not imply a larger change."),
-            (visuals::Comparison::Rate, false) => ("Compare counts", "Each percentage uses its own eligible total. Compare counts to see how many records met the condition."),
-            (visuals::Comparison::Rate, true) => ("Compare rates", "These are matching records. A larger group can have more matches even when a smaller share qualifies."),
+            (comparison::Comparison::Periods, false) => ("Compare record counts", "Read each pair from the earlier value to the later one. Check how many records support each pair."),
+            (comparison::Comparison::Periods, true) => ("Compare periods", "Counts include both periods. More observations do not imply a larger change."),
+            (comparison::Comparison::Rate, false) => ("Compare counts", "Each percentage uses its own eligible total. Compare counts to see how many records met the condition."),
+            (comparison::Comparison::Rate, true) => ("Compare rates", "These are matching records. A larger group can have more matches even when a smaller share qualifies."),
         };
         let show_counts = counts.is_none();
         rune::col()
@@ -1580,7 +1573,7 @@ fn finding_visual(
                     ),
             )
             .child(visual)
-    } else if chart.is_some_and(|data| visuals::percentage_bars(data) && data.marks.len() > 1) {
+    } else if chart.is_some_and(|data| comparison::percentage_bars(data) && data.marks.len() > 1) {
         rune::col().gap(6.0).w_full().min_w(0.0)
             .child(quiet("Count comparison unavailable. Each percentage needs a matching count and eligible total for the same series.", kit).wrap_anywhere())
             .child(visual)

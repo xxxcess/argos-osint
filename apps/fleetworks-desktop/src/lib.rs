@@ -26,7 +26,8 @@ mod configuration_views;
 pub mod connection;
 pub mod connection_profiles;
 mod data_catalog;
-mod evidence_inspector;
+mod presentation;
+pub(crate) use presentation::{evidence_inspector, visual_primitives};
 mod github_dataset;
 pub mod icons;
 pub mod inbox;
@@ -61,7 +62,7 @@ pub mod theme;
 pub mod transfer;
 pub mod ui_components;
 mod views;
-mod visual_primitives;
+
 mod watch;
 mod workspace_lifecycle;
 mod workspace_navigation;

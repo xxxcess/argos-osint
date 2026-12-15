@@ -396,8 +396,8 @@
       "status": "blocked",
       "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
-      "evidence": "https://github.com/xxxcess/argos-osint/actions/runs/49660138212/job/152959680920",
-      "actual": "Hosted Linux formatting, lint and desktop unit tests passed. Need direct capture review across all required sizes and states for the corrected command panel."
+      "evidence": "https://github.com/xxxcess/argos-osint/actions/runs/49660138212/artifacts/16936649246",
+      "actual": "Verified 505 Linux PNG/tree pairs. Close is now visible at y=38 in all three compact Commands variants. The 1364×1024 set and full review of primary actions across states remain outstanding."
     },
     "UI-3": {
       "status": "blocked",
@@ -417,8 +417,8 @@
       "status": "blocked",
       "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
       "reviewer": "Codex (development review)",
-      "evidence": "https://github.com/xxxcess/argos-osint/actions/runs/49660138212/job/152959680920",
-      "actual": "Clickable toggle rows and Assistant dismissal now have labels. Recheck names and focus in both installed journeys with standard and enlarged text."
+      "evidence": "https://github.com/xxxcess/argos-osint/actions/runs/49660138212/artifacts/16936649246",
+      "actual": "No unnamed buttons in the 505 Linux accessibility trees. Installed journeys, focus, cross-source state and enlarged text still require manual review."
     },
     "UI-6": {
       "status": "unknown",

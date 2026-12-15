@@ -73,8 +73,9 @@ The [ledger](ledger.json) records the development assessment for the source revi
 
 The Linux fixture archives for [#141 at 76d51a64](https://github.com/xxxcess/argos-osint/actions/runs/49649084698/artifacts/16931544413) and [#142 at 8c6b0871](https://github.com/xxxcess/argos-osint/actions/runs/49649371818/artifacts/16935265542) each contained 505 PNG and accessibility tree pairs. Manifest revisions, hashes and dimensions matched. At 640×480 the Commands dialog started at y = −35 and its Close button occupied y = −21 through −1 in three variants. Each archive also contained 38 unnamed clickable toggle rows and one unnamed Assistant dismissal target.
 
-On the integrated revision, run the desktop command search and status switch tests in hosted CI. Inspect the Linux and Mac captures for visible controls, keyboard focus and named actions. Capture 1364×1024 in addition to 1280×800 and 640×480, then complete the state matrix and installed journeys at both text settings. Keep both gates blocked pending that review.
+On [#144 at 3f41c227](https://github.com/xxxcess/argos-osint/actions/runs/49660138212/artifacts/16936649246), the Linux desktop unit test step passed. The archive SHA-256 was `dc793249d54d0c0ac28a73b0250c231d2218752a0fae410fce77ff781f5ed1e4`. The 505 PNG and accessibility pairs matched the clean source revision and manifest digests. All three compact Close buttons moved to y = 38. The accessibility scan found zero unnamed buttons. The running analysis fixture still showed a verified finding before completion. Recheck that fixture after its status correction.
 
+On the integrated revision, run the desktop command search and status switch tests in hosted CI. Inspect the Linux and Mac captures for visible controls, keyboard focus and named actions. Capture 1364×1024 in addition to 1280×800 and 640×480, then complete the state matrix and installed journeys at both text settings. Keep both gates blocked pending that review.
 
 ### Reliability development evidence
 

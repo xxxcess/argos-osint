@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plan immutable, commit-versioned channel artifacts without publishing them.
 
-Stable dev/main builds share reachable release history. Nightly builds also
+Dev and production builds share reachable release history. Nightly builds also
 consume reachable nightly history. Published ancestors are excluded from the
 Conventional Commit range, so promoting dev to main does not bump it again.
 Source workspace versions and Git refs are never changed by this helper.
@@ -18,10 +18,12 @@ from fleetworks_verify import ALL_IMAGES, ALL_SCOPES, BACKEND_IMAGES, COMPONENTS
 from fleetworks_verify import component_plan, github_plan_outputs, select_plan
 
 ROOT = Path(__file__).resolve().parents[1]
-BRANCHES = {"nightly": "nightly", "dev": "stable", "main": "stable"}
+BRANCHES = {"nightly": "nightly", "dev": "dev", "main": "stable"}
 SHA = re.compile(r"[0-9a-f]{40}")
 CORE = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 CORE_VERSION = re.compile(CORE)
+PREVIEW_TAG = re.compile(rf"v{CORE}-(dev|nightly)\.([1-9][0-9]*)\.g([0-9a-f]{{40}})")
+# Older releases still establish the Conventional Commit baseline.
 RELEASE_TAG = re.compile(
     rf"fleetworks-(dev|main|nightly)-v{CORE}"
     r"(?:\+(dev|main)\.g([0-9a-f]{40})|-nightly\.([1-9][0-9]*)\.g([0-9a-f]{40}))"
@@ -106,16 +108,13 @@ def bump(version, impact):
 def artifact_identity(branch, version, head, count):
     channel = BRANCHES[branch]
     core = version_text(version)
-    artifact_version = (
-        f"{core}-nightly.{count}.g{head}" if channel == "nightly"
-        else f"{core}+{branch}.g{head}"
-    )
+    artifact_version = core if branch == "main" else f"{core}-{branch}.{count}.g{head}"
     return {
         "channel": channel,
         "version": artifact_version,
-        "tag": f"fleetworks-{branch}-v{artifact_version}",
-        "image_tag": f"{channel}-{branch}-{core}-g{head}",
-        "prerelease": channel == "nightly",
+        "tag": f"v{artifact_version}",
+        "image_tag": artifact_version,
+        "prerelease": branch != "main",
     }
 
 
@@ -125,18 +124,26 @@ def published_ancestors(root, head, channel):
     for tag in git(root, "tag", "--merged", head).splitlines():
         canonical = CORE_VERSION.fullmatch(tag.removeprefix("v")) if tag.startswith("v") else None
         artifact = RELEASE_TAG.fullmatch(tag)
-        if not canonical and not artifact:
+        preview = PREVIEW_TAG.fullmatch(tag)
+        if not canonical and not artifact and not preview:
             continue
         commit = git(root, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
         if canonical:
             published.append((core_version(tag[1:]), commit, tag, None))
+            continue
+        if preview:
+            major, minor, patch, branch, _count, source = preview.groups()
+            if source != commit:
+                raise ValueError("Artifact tag does not bind its actual source commit")
+            if channel == "nightly" or branch == "dev":
+                published.append(((int(major), int(minor), int(patch)), commit, tag, branch))
             continue
         branch, major, minor, patch, metadata_branch, stable_sha, _count, nightly_sha = artifact.groups()
         if (metadata_branch != branch if branch != "nightly" else metadata_branch is not None):
             raise ValueError("Artifact tag branch and version metadata disagree")
         if (stable_sha or nightly_sha) != commit:
             raise ValueError("Artifact tag does not bind its actual source commit")
-        if channel == "stable" and branch == "nightly":
+        if channel != "nightly" and branch == "nightly":
             continue
         published.append(((int(major), int(minor), int(patch)), commit, tag, branch))
     return published
@@ -231,7 +238,9 @@ def plan_release(root, *, event, ref, head, base, scope):
     published = published_ancestors(root, head, BRANCHES[branch])
     release_base = release_coverage(root, head, published)
     pending_scopes, pending_images, _reason = select_plan("push", release_base, head, root=root)
-    scopes = set(scope["scopes"]) | set(pending_scopes)
+    # Every trusted branch push builds all native targets. Preserve the
+    # independent change selection for backend and web images.
+    scopes = set(scope["scopes"]) | set(pending_scopes) | {"desktop"}
     images = set(scope["image_targets"]) | set(pending_images)
     if requested_components:
         scopes, images = component_plan(requested_components, scopes, images)
@@ -247,7 +256,10 @@ def plan_release(root, *, event, ref, head, base, scope):
             and (root / "tools/assistant-bert/Cargo.toml").is_file()):
         result["inbox_qa"] = True
     count = int(git(root, "rev-list", "--count", head))
-    exact = [entry for entry in published if entry[1] == head and entry[3] == branch]
+    # A canonical production tag on this SHA identifies a retry. Historical
+    # canonical tags alone still do not prove coverage of binary components.
+    exact = [entry for entry in published if entry[1] == head and
+             (entry[3] == branch or (branch == "main" and entry[3] is None))]
     if len(exact) > 1:
         raise ValueError("Multiple artifact versions already identify this branch/source")
     if exact:
@@ -292,6 +304,11 @@ def plan_release(root, *, event, ref, head, base, scope):
         if any(footer in message.splitlines()[1:] for message, _merge in messages):
             version = workspace
             impact = "explicit"
+    # Maintenance pushes also publish a native build. Never replace another
+    # commit's immutable production tag when there is no SemVer impact.
+    if branch == "main" and any(entry[0] == version and entry[3] is None for entry in published):
+        version = bump(version, "patch")
+        impact = "patch"
     identity = artifact_identity(branch, version, head, count)
     if len(identity["image_tag"]) > 128:
         raise ValueError("Calculated image tag exceeds the Docker tag limit")

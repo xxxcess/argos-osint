@@ -14,10 +14,24 @@ SPEC.loader.exec_module(release)
 
 
 class PublicationTests(unittest.TestCase):
-    def plan(self):
-        return {"publish": True, "head": "a" * 40, "version": "1.2.3", "image_tag": "stable-dev-1.2.3-g" + "a" * 40,
-                "channel": "stable", "native": False, "bert": False, "image_targets": ["runtime", "web"],
-                "tag": "fleetworks-dev-v1.2.3", "prerelease": False}
+    def plan(self, branch="main"):
+        head = "a" * 40
+        version = "1.2.3" if branch == "main" else f"1.2.3-{branch}.1.g{head}"
+        return {"publish": True, "head": head, "version": version, "image_tag": version,
+                "event": "push", "ref": f"refs/heads/{branch}",
+                "channel": "stable" if branch == "main" else branch,
+                "native": False, "bert": False, "image_targets": ["runtime", "web"],
+                "tag": "v" + version, "prerelease": branch != "main"}
+
+    def test_dev_cannot_promote_stable_or_cross_branch_assets(self):
+        for key, value in (("channel", "stable"), ("prerelease", False), ("tag", "v1.2.3"),
+                           ("image_tag", "1.2.3"), ("ref", "refs/heads/main"), ("event", "pull_request")):
+            plan = self.plan("dev")
+            plan[key] = value
+            with self.subTest(key=key), mock.patch.object(release, "validate_images") as validate:
+                with self.assertRaises(ValueError):
+                    release.publish(plan, Path("."))
+                validate.assert_not_called()
 
     def manifests(self, directory, plan):
         result = {}
@@ -324,7 +338,7 @@ class PublicationTests(unittest.TestCase):
     def test_publish_includes_three_smoke_verified_inbox_qa_pack_pairs(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            plan = self.plan()
+            plan = self.plan("nightly")
             plan.update(channel="nightly", native=True, native_linux=True, inbox_qa=True, image_targets=[],
                         event="push", ref="refs/heads/nightly")
             self.qa_pack_pairs(directory, plan)
@@ -352,7 +366,7 @@ class PublicationTests(unittest.TestCase):
         for fault in ("missing_tarball", "wrong_smoke_tarball"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
-                plan = self.plan()
+                plan = self.plan("nightly")
                 plan.update(channel="nightly", native=True, native_linux=True, inbox_qa=True,
                             image_targets=[], event="push", ref="refs/heads/nightly")
                 self.qa_pack_pairs(directory, plan)
@@ -376,7 +390,7 @@ class PublicationTests(unittest.TestCase):
                       "missing_cancel", "duplicate_cancel", "boolean_count", "missing_dialogue"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
-                plan = self.plan()
+                plan = self.plan("nightly")
                 plan.update(channel="nightly", native=True, inbox_qa=True, image_targets=[],
                             event="push", ref="refs/heads/nightly")
                 self.qa_pack_pairs(directory, plan)
@@ -415,7 +429,7 @@ class PublicationTests(unittest.TestCase):
 
                 with mock.patch.object(release, "run") as run, \
                      mock.patch.object(release, "lookup_release", return_value=None):
-                    with self.assertRaisesRegex(ValueError, "Inbox QA"):
+                    with self.assertRaisesRegex(ValueError, "Trusted exact-source" if fault == "untrusted" else "Inbox QA"):
                         release.publish(plan, directory)
                     run.assert_not_called()
 

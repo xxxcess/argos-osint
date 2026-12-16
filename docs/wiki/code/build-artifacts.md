@@ -127,19 +127,18 @@ measure model training or activation.
 
 | Event / stage | Output |
 | --- | --- |
-| PR first pass, targeting `dev`, `nightly` or `main` | Affected Linux x86_64 debug app and Rune PNG/tree evidence, plus selected AMD64 backend diagnostics |
-| Early Mac jobs on same-repository Nightly PRs | Selected Intel and Apple Silicon debug app ZIPs, checksums, manifests and Rune evidence even when the offline Assistant smoke is outside the scope |
-| Second pass for the matching head and base | Remaining backend and Web evidence and verified results for selected Mac apps. Produces Mac debug apps and Rune evidence when a successful exact-base first pass lacks matching Mac results |
-| Trusted push to `nightly` / `dev` / `main` | Selected release-profile, versioned unsigned Mac ZIPs (Intel/Apple Silicon) and Linux x86_64 `.tar.gz` archives, with manifests and checksums |
+| PR first pass | Selected AMD64 backend and policy evidence |
+| Second pass for the matching head and base | Remaining backend and Web evidence |
+| Trusted push to `nightly` / `dev` / `main` | Release-profile, versioned unsigned Mac ZIPs (Intel/Apple Silicon) and Linux x86_64 `.tar.gz` archives, with manifests and checksums |
 | Native verification | Download by immutable artifact ID, require artifact digest, then verify ZIP / `.tar.gz` checksum/source/version/target/bundle identity without installing or launching |
 | Selected Linux image verification | Native AMD64 + ARM64 build → exact-image-ID smoke → push verified digests and export `fleetworks-images-linux-{amd64,arm64}.tar.gz` + `.sha256`; `release-images-{amd64,arm64}.json` records source/version/image/archive identity. |
-| Required checks pass | GitHub Release assets for selected native ZIPs, Linux image tarballs and Atlas BERT worker bundles (`atlas-bert-linux-{amd64,arm64}.tar.gz`); selected multiarchitecture GHCR image indexes with immutable version/full-SHA tags and `nightly` or `stable` aliases |
+| Required checks pass | GitHub Release assets for selected native ZIPs, Linux image tarballs and Atlas BERT worker bundles (`atlas-bert-linux-{amd64,arm64}.tar.gz`); selected multiarchitecture GHCR image indexes with immutable version/full-SHA tags and `nightly`, `dev` or `stable` aliases |
 
 The publisher also attaches verified Assistant packs and digest receipts for Linux x86_64, Intel Mac and Apple Silicon when the Nightly release plan selects Inbox QA. [Release pack verification](../../../.github/scripts/publish_release.py)
 
-Use the verified Mac ZIP for exact-revision Quick Start and matching-hardware review. Pass two waits for early Mac jobs in the matching first-pass run and uses their successful package and archive upload records. Deleting a preview after verification leaves that evidence available in GitHub Actions. [Mac package checks](ci.md#start-mac-packages-early)
+Use the verified Mac ZIP for exact-revision Quick Start and matching-hardware review. For pre-merge evidence, request a [manual preview](ci.md#mac-packages-and-manual-previews).
 
-Source checks and selected Mac verification gate trusted image staging. Artifact checks gate publication, and final **Fleetworks required** includes its result. `nightly` publishes prereleases/nightly images; `dev` and `main` share the stable channel. Publication and its verification scopes widen from the last published ancestor, so pending changes are covered; first publication selects all components, while docs-only changes skip products after a baseline. Pure RN Web UI changes select web checks and images for the second pass. [CI](ci.md) · [Version rules](versioning.md)
+Source checks and Mac verification gate trusted image staging. Artifact checks gate publication, and final **Fleetworks required** includes its result. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. The release planner recovers unpublished changes since the last published ancestor. Even a docs-only push builds native packages. [CI](ci.md) · [Version rules](versioning.md)
 
 Published apps remain unsigned. Signing/notarization, minimum-macOS and matching-hardware GUI/Keychain evidence are separate; they are not implemented prerequisites for this automatic unsigned publication.
 

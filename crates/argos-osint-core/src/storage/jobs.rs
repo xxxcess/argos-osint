@@ -773,6 +773,15 @@ pub(crate) async fn claim_in(
 // Lease renewal (tasks.rs:1356) and the reaper (tasks.rs:1385)
 // ---------------------------------------------------------------------------
 
+/// Schedule the first renewal after one period and keep subsequent ticks
+/// independent of database latency. Never replay a backlog of missed ticks.
+/// Callers must supply a nonzero period and still check the lease fence.
+pub fn heartbeat_interval(period: std::time::Duration) -> tokio::time::Interval {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks
+}
+
 /// Extend `claimed`'s lease. False when the lease was lost (epoch, owner or
 /// state changed). Idempotent.
 pub async fn renew_lease(

@@ -120,10 +120,20 @@ impl Store {
         })))
     }
 
-    /// Executes a bounded typed operation, atomically retaining mutation receipts.
-    /// Reusing a key for a different command is an error. Retrying a command
-    /// returns its original result even when the service clock has advanced.
+    /// Execute with the supplied timestamp for deterministic simulations.
+    /// Live callers must use [`Self::execute_live`].
     pub async fn execute(&self, request: Request) -> Result<Response> {
+        let fixed_time = request.now_ms;
+        self.execute_at(request, Some(fixed_time)).await
+    }
+
+    /// Sample service time after acquiring write access. Receipt retries
+    /// return the original result without renewing the lease.
+    pub async fn execute_live(&self, request: Request) -> Result<Response> {
+        self.execute_at(request, None).await
+    }
+
+    async fn execute_at(&self, request: Request, fixed_time: Option<i64>) -> Result<Response> {
         let permit = self.0.permit.clone().acquire_owned().await?;
         let inner = self.0.clone();
         tokio::task::spawn_blocking(move || -> Result<Response> {
@@ -154,7 +164,11 @@ impl Store {
             // Replays above return an immutable receipt. A fresh mutation must
             // still own the epoch it opened or won, even after a rollback.
             ensure!(writer_epoch(&transaction)? == *bound_epoch, "stale Jobs writer epoch");
-            let (response, job_id) = operations::execute(&transaction, &request.command, request.now_ms)?;
+            let now = match fixed_time {
+                Some(time) => time,
+                None => crate::service_time_ms()?,
+            };
+            let (response, job_id) = operations::execute(&transaction, &request.command, now)?;
             transaction.execute("INSERT INTO receipts(operation_key, job_id, request, response) VALUES(?1,?2,?3,?4)",
                 rusqlite::params![request.operation_key, job_id, serialized, serde_json::to_string(&response)?])?;
             let next_epoch = if matches!(response, Response::Authority(_)) {
@@ -167,6 +181,14 @@ impl Store {
             Ok(response)
         }).await.context("execute Jobs database worker")?
     }
+}
+
+fn service_time_ms() -> Result<i64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
 }
 
 fn writer_epoch(connection: &Connection) -> Result<i64> {

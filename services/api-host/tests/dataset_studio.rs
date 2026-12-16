@@ -357,6 +357,23 @@ async fn verify_delivery_recovery(
         verify_analysis_latest(client, run).await;
     }
 
+    let supplier = runs
+        .iter()
+        .find(|run| run.lens == Lens::EntityLinkReview)
+        .unwrap();
+    let recovered_supplier = analysis_run(
+        client,
+        AnalysisRequest::Run {
+            scope: supplier.scope.clone(),
+            lens: supplier.lens,
+            mode: RunMode::Continue,
+            request_id: "studio-handoff-suppliers".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(recovered_supplier.job_id, supplier.job_id);
+    assert_eq!(recovered_supplier.findings, supplier.findings);
+
     // A previously accessible citation now resolves to the original row's unavailable status.
     let AnalysisRequest::Evidence { scope, row_id } = &expired else {
         panic!("expected an expired evidence request");
@@ -562,6 +579,11 @@ async fn dataset_studio_csv_products_survive_restart() {
         );
     }
     let restarted = start().await;
+    assert_ne!(
+        ipc.ready_snapshot().unwrap().instance_id,
+        restarted.ready_snapshot().unwrap().instance_id
+    );
+
     let base = Client::from_local_ipc(Arc::clone(&restarted));
     let client = base.with_registered_context(&registration).unwrap();
     Box::pin(verify_delivery_recovery(
@@ -648,6 +670,26 @@ async fn inspect_studio_store() {
         )
         .await
         .unwrap();
+        // Check every run, including unpublished ones, to catch a duplicate
+        // admission still in progress or a rewrite under an existing ID.
+        let all_runs: Vec<String> = repo.db().query(
+            "SELECT VALUE string::concat(record::id(id), '|', <string>saved_at, '|', <string>(published ?? false)) FROM analysis_run"
+        ).await.unwrap().check().unwrap().take(0).unwrap();
+        let inventory: BTreeSet<_> = all_runs.into_iter().collect();
+        let record = home.join("all-runs.json");
+        if std::env::var_os("STUDIO_EXPIRY_ID").is_some() {
+            assert!(!record.exists());
+            tokio::fs::write(record, serde_json::to_vec(&inventory).unwrap())
+                .await
+                .unwrap();
+        } else {
+            let prior: BTreeSet<String> =
+                serde_json::from_slice(&tokio::fs::read(record).await.unwrap()).unwrap();
+            assert_eq!(
+                prior, inventory,
+                "replay inserted or rewrote an analysis run"
+            );
+        }
         let ids: Vec<String> = repo
             .db()
             .query("SELECT VALUE record::id(id) FROM analysis_run WHERE published = true")

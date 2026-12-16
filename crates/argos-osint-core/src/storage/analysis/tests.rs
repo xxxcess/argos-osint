@@ -1,3 +1,5 @@
+mod jobs_recovery;
+
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

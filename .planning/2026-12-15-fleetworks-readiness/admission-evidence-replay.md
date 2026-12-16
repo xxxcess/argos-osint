@@ -386,3 +386,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; fin
 - `ipc.log` `3ccef3431d2059e95532574b55ba6b56f84ac43338c820aafca68b6a2ff18303`
 - `desktop.sh` `8a7b6817cd60e51eb21d1ebab163d78c071325c2b88c52705d4d15efad1711cb`
 - `backend.sh` `93ce33801fff90294604097e94fd8954b01e07bcc1f6c599e0756d0794f98f8c`
+
+## Native Vigil retained memory
+
+The native Vigil comparison can be repeated from the repository root with `python3 tools/watch-trainer/native-history/run.py`. The standalone probe uses the checkout's Rust implementation and counts live requested heap bytes plus inline history state after admission, excluding shared inputs, allocator overhead and temporary allocations. Each arm has the same 65,536-byte ceiling. Five order offsets repeat the same eight burst sizes. On the 23f3945 source, each 200-case replay measured up to 15,489 bytes for the arrival window and 10,803 for the bounded summary. Missed links were 125 and zero respectively. Future, expired and late-arrival controls did not produce summary links. This is development evidence only. The offsets are not independent panels.

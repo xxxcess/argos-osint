@@ -457,6 +457,18 @@ async fn reconcile_csv_chunk(
     Ok(())
 }
 
+#[cfg(all(test, feature = "embedded"))]
+tokio::task_local! {
+    static EXIT_BEFORE_PROFILE_COMMIT: ();
+}
+
+#[cfg(all(test, feature = "embedded"))]
+pub(super) async fn crash_before_profile_commit<T>(
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    EXIT_BEFORE_PROFILE_COMMIT.scope((), future).await
+}
+
 async fn save(
     repo: &Repository,
     lease: &DeliveryLease,
@@ -515,6 +527,10 @@ async fn save(
                     &now,
                 )
                 .await?;
+                #[cfg(all(test, feature = "embedded"))]
+                if EXIT_BEFORE_PROFILE_COMMIT.try_with(|()| ()).is_ok() {
+                    std::process::exit(86);
+                }
             }
             Ok(true)
         }

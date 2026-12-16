@@ -25,6 +25,9 @@ pub(super) use runs::read_run_in;
 #[cfg(all(test, feature = "embedded"))]
 mod tests;
 
+#[cfg(all(test, feature = "embedded"))]
+use profile::crash_before_profile_commit;
+
 pub use csv::{import_csv, import_csv_with_resources, CsvImportError};
 pub use profile::{
     execute_profile, execute_profile_with_resources, insert_profile_in, plan_exploration,

@@ -357,7 +357,7 @@ mod tests {
         let path = env::var_os("FLEETWORKS_VIGIL_REPLAY").expect("native replay JSONL path");
         let file = std::fs::File::open(path).expect("open replay JSONL");
         let report =
-            verify_model_replay(std::io::BufReader::new(file)).expect("Vigil model parity");
+            replay::verify_model_replay(std::io::BufReader::new(file)).expect("Vigil model parity");
         println!(
             "{}",
             serde_json::to_string(&report).expect("serialize replay report")

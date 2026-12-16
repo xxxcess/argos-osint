@@ -244,6 +244,15 @@ Policy/helper tests run in the lightweight scope job. The backend resolves `ARGO
 
 Only trusted integration pushes get publication writes, with packages permissions confined to image staging/promotion and contents writes confined to the publisher. All selected artifacts must verify before channel aliases move. Retries preserve existing immutable assets. [Artifact identities, channels and recovery](versioning.md#release-automation)
 
+## Timing reports
+
+The [readiness workflow](../../../.github/workflows/readiness.yml) checks the two scheduler
+comparisons and saved-source timings in the readiness kit. It recomputes each p95
+and checks sample counts, paired revisions and recorded outcomes. These three
+JSON files alone select no application builds. A mixed change still selects
+all checks for the changed code. Unrecognized inputs retain full verification.
+Checking the arithmetic gives no release credit.
+
 ## Nightly gsd order
 
 Orchestrate affected checks, tests, builds, smoke runs and captures through GitHub Actions using the [review provider settings](#switch-the-default-provider). Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture. Keep local execution for authorized host-specific evidence that hosted runners cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)

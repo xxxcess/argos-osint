@@ -396,7 +396,7 @@ async fn links(
         .unwrap()
 }
 
-async fn fail_completed_claims_publication(
+async fn claim_publication_fixture(
     repo: &argos_osint_core::storage::repo::Repository,
 ) -> (String, argos_osint_core::storage::jobs::ClaimedTask) {
     use argos_osint_core::intel_recon::{brief_pipeline::BriefInputs, brief_stages as engine};
@@ -427,6 +427,63 @@ async fn fail_completed_claims_publication(
         }
     }
     let lease = claims_lease.expect("the independent Claims root was claimable");
+    (chain.job_id, lease)
+}
+
+#[tokio::test]
+async fn stale_claims_cannot_publish_or_fail_after_cancellation_or_expiry() {
+    use argos_osint_core::storage::brief_stages;
+    let Some(server) = Server::start() else {
+        return;
+    };
+    for (db, change) in [
+        (
+            "brief_cancelled",
+            "UPDATE type::record('job', $job) SET cancel_requested = true",
+        ),
+        (
+            "brief_expired",
+            "UPDATE type::record('task', $task) SET lease_until = d'2000-01-01T00:00:00Z'",
+        ),
+    ] {
+        let repo = server.repo("argos", db).await;
+        let (job, lease) = claim_publication_fixture(&repo).await;
+        repo.db()
+            .query(change)
+            .bind(("job", job))
+            .bind(("task", lease.id.clone()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(
+            !brief_stages::commit(&repo, &lease, &claims(), 1, "")
+                .await
+                .unwrap(),
+            "{db}"
+        );
+        assert!(
+            !brief_stages::fail(&repo, &lease, &anyhow::anyhow!("late result"))
+                .await
+                .unwrap(),
+            "{db}"
+        );
+        for table in [
+            "stage_output",
+            "brief_publication_work",
+            "intel_brief_publication",
+        ] {
+            assert_eq!(count(repo.db(), table).await, 0, "{db} {table}");
+        }
+        assert!(memory_rows(&repo, "claim").await.is_empty());
+    }
+}
+
+async fn fail_completed_claims_publication(
+    repo: &argos_osint_core::storage::repo::Repository,
+) -> (String, argos_osint_core::storage::jobs::ClaimedTask) {
+    use argos_osint_core::storage::brief_stages;
+    let (job, lease) = claim_publication_fixture(repo).await;
     repo.db().query("DEFINE FIELD OVERWRITE state_json ON intel_brief_stage_receipt TYPE string ASSERT $value = ''")
         .await.unwrap().check().unwrap();
     assert!(brief_stages::commit(repo, &lease, &claims(), 1, "")
@@ -443,7 +500,7 @@ async fn fail_completed_claims_publication(
         .unwrap()
         .check()
         .unwrap();
-    (chain.job_id, lease)
+    (job, lease)
 }
 
 #[tokio::test]

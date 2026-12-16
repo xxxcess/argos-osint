@@ -1,8 +1,47 @@
 """Offline checks for the packaged Assistant smoke diagnostics."""
 
+from contextlib import nullcontext
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import fleetworks_qa_smoke as smoke
+
+
+class MissingPackTests(unittest.TestCase):
+    def run_probe(self, *, effective=None, latest=None, threads=None, workers=None):
+        unavailable = {"enabled": True, "phase": "unavailable", "availability_reason": "pack_missing",
+                       "generator": {"phase": "unavailable", "reason": "pack_missing", "effective": effective},
+                       "revision": 1}
+        settings = iter([{"enabled": False, "phase": "off", "revision": 0}, unavailable,
+                         unavailable, {}, {"enabled": False, "phase": "off"}])
+        rejected = []
+
+        def request(path, payload=None, *, expected=200):
+            if path == "settings":
+                return next(settings)
+            if path == "turns":
+                rejected.append((payload["request_id"], expected))
+                return None
+            return {"threads": threads or [], "latest": latest}[path]
+
+        registration = {"registration_id": "fixture", "registration_revision": 1, "context_revision": 2}
+        session = nullcontext((Mock(), registration, request))
+        with tempfile.TemporaryDirectory() as root, patch.object(smoke, "embedded_qa_session", return_value=session), \
+                patch.object(smoke, "embedded_tree", return_value=workers or []):
+            context = smoke.verify_missing_pack(Path(__file__), Path(root) / "state", "marker")
+        self.assertEqual(context, smoke.authorize(registration))
+        self.assertEqual(rejected, [("offline-disabled", 503), ("offline-missing", 503)])
+
+    def test_rejects_both_turns_and_returns_the_registration_for_reopen(self):
+        self.run_probe()
+
+    def test_never_accepts_a_fallback_worker_or_retained_context(self):
+        for case in ({"effective": "fallback"}, {"workers": [123]}, {"latest": {"reply": "stale"}},
+                     {"threads": ["attached"]}):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                self.run_probe(**case)
 
 
 class GeneralOverviewChecksTests(unittest.TestCase):

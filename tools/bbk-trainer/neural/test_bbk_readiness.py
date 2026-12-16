@@ -42,6 +42,21 @@ def benchmark(pairs=200):
 
 
 class ReadinessTest(unittest.TestCase):
+    def test_timing_keeps_the_99_percent_boundary_and_policy_order(self):
+        row = dict(mode="classic", decisions=[100, 100], decision_budget_us=750_000,
+                   p50_decision_us=[400, 200], p95_decision_us=[750_000, 500], over_budget=[1, 2])
+        result = readiness.decision_timing([row])["classic"]
+        self.assertTrue(result["candidate"]["at_least_99_percent"])
+        self.assertFalse(result["planner"]["at_least_99_percent"])
+        self.assertIsNone(readiness.audit_report(benchmark())["completed_decision_timing"])
+        for change in (dict(over_budget=[6, 0]), dict(over_budget=[True, 0]),
+                       dict(p95_decision_us=[750_001, 500]), dict(p50_decision_us=[0]),
+                       dict(decision_budget_us=800_000), dict(over_budget=[101, 0])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                readiness.decision_timing([dict(row, **change)])
+        with self.assertRaises(ValueError):
+            readiness.decision_timing([row, {"mode": "control"}])
+
     def test_reports_classic_outcomes_separately_and_keeps_gate_pending(self):
         audit = readiness.audit_report(benchmark())
         self.assertEqual(audit["classic_pairs"], 100)

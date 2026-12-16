@@ -435,7 +435,7 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     let scale = Scale::fit(domain_values, data.kind == ChartKind::Bars)?;
     let label_width = (width * 0.27).clamp(64.0, 164.0);
     let value_width = if data.kind == ChartKind::Paired {
-        (width * 0.27).clamp(78.0, 126.0)
+        (width * 0.27).clamp(78.0, 156.0)
     } else {
         (width * 0.18).clamp(56.0, 95.0)
     };
@@ -511,7 +511,7 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
                         .color(kit.c.text_base)
                         .align(Align::End)
                         .w(value_width)
-                        .truncate()
+                        .wrap_anywhere()
                         .a11y_hidden(),
                 ),
         );
@@ -774,6 +774,14 @@ fn ordered(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     Some(body)
 }
 
+fn collapsed_tick_range(ticks: [f64; 3]) -> Option<String> {
+    let labels = ticks.map(number);
+    labels
+        .windows(2)
+        .any(|pair| pair[0] == pair[1])
+        .then(|| format!("{:?} to {:?}", ticks[0], ticks[2]))
+}
+
 fn histogram(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     let kit = marks.kit;
     let mut bins = Vec::with_capacity(data.marks.len());
@@ -822,14 +830,22 @@ fn histogram(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     }
     let mut frame = plane.view(shape, kit);
     let ticks = x_scale.ticks();
-    for (index, value) in ticks.into_iter().enumerate() {
-        if index != 1 || plane.right - Plane::LEFT >= 152.0 {
-            frame =
-                frame.child(plane.x_label(plane.x(x_scale.fraction(value)), &number(value), kit));
+    let mut label = data.x_label.as_deref().unwrap_or(&data.unit).to_owned();
+    if let Some(range) = collapsed_tick_range(ticks) {
+        // Exact endpoints can be wider than the fixed tick slots.
+        label = format!("{label} · {range}");
+    } else {
+        for (index, value) in ticks.into_iter().enumerate() {
+            if index != 1 || plane.right - Plane::LEFT >= 152.0 {
+                frame = frame.child(plane.x_label(
+                    plane.x(x_scale.fraction(value)),
+                    &number(value),
+                    kit,
+                ));
+            }
         }
     }
     frame = frame.children(targets);
-    let label = data.x_label.as_deref().unwrap_or(&data.unit);
     Some(
         rune::col()
             .gap(5.0)
@@ -1242,4 +1258,18 @@ fn link_stroke(
         );
     }
     shape
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collapsed_tick_range;
+
+    #[test]
+    fn histogram_uses_exact_endpoints_when_rounded_ticks_collide() {
+        assert_eq!(
+            collapsed_tick_range([1.0, 1.0002, 1.0004]).as_deref(),
+            Some("1.0 to 1.0004")
+        );
+        assert_eq!(collapsed_tick_range([0.0, 2.0, 4.0]), None);
+    }
 }

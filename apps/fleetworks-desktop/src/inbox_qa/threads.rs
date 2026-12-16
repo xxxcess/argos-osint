@@ -46,6 +46,7 @@ use crate::ui_components::ActionButton;
 use crate::State;
 
 pub(super) const THREAD_TOGGLE: &str = "inbox-qa-threads-toggle";
+const THREAD_RETRY: &str = "inbox-qa-thread-retry";
 pub(super) const COLLAPSED_THREADS: &str = "inbox-qa-collapsed-threads";
 pub(super) const THREAD_TITLE: &str = "inbox-qa-thread-title";
 pub(super) const THREADS_SCROLL: &str = "inbox-qa-threads-scroll";
@@ -564,6 +565,9 @@ impl State {
         let threads = &mut self.inbox_qa.threads;
         threads.open_failed = false;
         threads.history_read = ReadState::Needed;
+        if tx.focused() == Some(THREAD_RETRY) && !self.inbox_contextual_surface() {
+            tx.focus(THREAD_TOGGLE, tx.by_keys() || tx.focus_visible());
+        }
         self.poll_inbox_threads(tx.clock(), tx);
     }
 
@@ -1438,7 +1442,7 @@ pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
             .variant(rune_kit::ButtonVariant::Ghost)
             .on_press_tx(State::retry_inbox_thread_history)
             .build(kit)
-            .key("inbox-qa-thread-retry");
+            .key(THREAD_RETRY);
         Some(
             super::execution::inline_issue(
                 "Conversation unavailable",
@@ -1691,7 +1695,6 @@ mod tests {
         const TITLE: &str = "Index Job";
         const SAVED_REPLY: &str = "The job was waiting for an indexing worker.";
         const RECOVERED_REPLY: &str = "The job is now running.";
-        const RETRY: &str = "inbox-qa-thread-retry";
         let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap();
         let scope = QaThreadScope::Source { source };
         let history = |turn_id: &str, reply: &str| {
@@ -1771,11 +1774,14 @@ mod tests {
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Could not load this conversation."));
             assert!(tree.contains(SAVED_REPLY));
-            press(&mut runtime, RETRY);
+            press(&mut runtime, THREAD_RETRY);
             assert!(runtime.state.inbox_qa.threads.history_read == ReadState::Needed);
             assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
             assert!(runtime.state.inbox_qa.pending.is_none());
-            assert!(runtime.find(RETRY).is_none());
+            assert!(runtime.find(THREAD_RETRY).is_none());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(THREAD_TOGGLE) && element.focused
+            }));
 
             receive(
                 &mut runtime,

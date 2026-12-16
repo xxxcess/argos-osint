@@ -396,9 +396,7 @@ async fn links(
         .unwrap()
 }
 
-async fn fail_completed_claims_publication(
-    repo: &argos_osint_core::storage::repo::Repository,
-) -> (String, argos_osint_core::storage::jobs::ClaimedTask) {
+async fn admit_publication_fixture(repo: &argos_osint_core::storage::repo::Repository) -> String {
     use argos_osint_core::intel_recon::{brief_pipeline::BriefInputs, brief_stages as engine};
     use argos_osint_core::storage::brief_stages;
     let article = article();
@@ -415,10 +413,18 @@ async fn fail_completed_claims_publication(
     )
     .await
     .unwrap();
-    let config = engine::ExecConfig::default();
+    chain.job_id
+}
+
+async fn claim_fixture(
+    repo: &argos_osint_core::storage::repo::Repository,
+    owner: &str,
+    config: &argos_osint_core::intel_recon::brief_stages::ExecConfig,
+) -> argos_osint_core::storage::jobs::ClaimedTask {
+    use argos_osint_core::storage::brief_stages;
     let mut claims_lease = None;
     for _ in 0..2 {
-        let (lease, stage) = brief_stages::claim(repo, "first-worker", &config)
+        let (lease, stage) = brief_stages::claim(repo, owner, config)
             .await
             .unwrap()
             .unwrap();
@@ -426,10 +432,84 @@ async fn fail_completed_claims_publication(
             claims_lease = Some(lease);
         }
     }
-    let lease = claims_lease.expect("the independent Claims root was claimable");
+    claims_lease.expect("the independent Claims root was claimable")
+}
+
+async fn claim_publication_fixture(
+    repo: &argos_osint_core::storage::repo::Repository,
+) -> (String, argos_osint_core::storage::jobs::ClaimedTask) {
+    use argos_osint_core::intel_recon::brief_stages::ExecConfig;
+    let job = admit_publication_fixture(repo).await;
+    let lease = claim_fixture(repo, "first-worker", &ExecConfig::default()).await;
+    (job, lease)
+}
+
+#[tokio::test]
+async fn stale_claims_cannot_publish_or_fail_after_cancellation_or_expiry() {
+    use argos_osint_core::storage::{brief_stages, jobs};
+    let Some(server) = Server::start() else {
+        return;
+    };
+    for db in ["brief_cancelled", "brief_expired"] {
+        let repo = server.repo("argos", db).await;
+        let (job, lease) = claim_publication_fixture(&repo).await;
+        if db == "brief_cancelled" {
+            assert!(
+                jobs::stop_job(repo.db(), &job, chrono::Utc::now(), 8, None)
+                    .await
+                    .unwrap()
+                    .done
+            );
+        } else {
+            repo.db()
+                .query(
+                    "UPDATE type::record('task', $task) SET lease_until = d'2000-01-01T00:00:00Z'",
+                )
+                .bind(("task", lease.id.clone()))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        assert!(
+            !brief_stages::commit(&repo, &lease, &claims(), 1, "")
+                .await
+                .unwrap(),
+            "{db}"
+        );
+        assert!(
+            !brief_stages::fail(&repo, &lease, &anyhow::anyhow!("late result"))
+                .await
+                .unwrap(),
+            "{db}"
+        );
+        for table in [
+            "stage_output",
+            "brief_publication_work",
+            "intel_brief_publication",
+        ] {
+            assert_eq!(count(repo.db(), table).await, 0, "{db} {table}");
+        }
+        assert!(memory_rows(&repo, "claim").await.is_empty());
+    }
+}
+
+async fn fail_completed_claims_publication(
+    repo: &argos_osint_core::storage::repo::Repository,
+) -> (String, argos_osint_core::storage::jobs::ClaimedTask) {
+    let (job, lease) = claim_publication_fixture(repo).await;
+    commit_claims_with_receipt_failure(repo, &lease).await;
+    (job, lease)
+}
+
+async fn commit_claims_with_receipt_failure(
+    repo: &argos_osint_core::storage::repo::Repository,
+    lease: &argos_osint_core::storage::jobs::ClaimedTask,
+) {
+    use argos_osint_core::storage::brief_stages;
     repo.db().query("DEFINE FIELD OVERWRITE state_json ON intel_brief_stage_receipt TYPE string ASSERT $value = ''")
         .await.unwrap().check().unwrap();
-    assert!(brief_stages::commit(repo, &lease, &claims(), 1, "")
+    assert!(brief_stages::commit(repo, lease, &claims(), 1, "")
         .await
         .unwrap());
     assert_eq!(count(repo.db(), "stage_output").await, 1);
@@ -443,7 +523,6 @@ async fn fail_completed_claims_publication(
         .unwrap()
         .check()
         .unwrap();
-    (chain.job_id, lease)
 }
 
 #[tokio::test]
@@ -502,4 +581,297 @@ async fn pending_publication_is_discarded_after_occurrence_removal() {
     assert_eq!(count(repo.db(), "brief_publication_work").await, 0);
     assert_eq!(count(repo.db(), "intel_brief_publication").await, 0);
     assert!(memory_rows(&repo, "claim").await.is_empty());
+}
+
+#[cfg(feature = "embedded")]
+async fn recover_claim_fixture(
+    repo: &argos_osint_core::storage::repo::Repository,
+    job: &str,
+    was_claimed: bool,
+    config: &argos_osint_core::intel_recon::brief_stages::ExecConfig,
+) {
+    use argos_osint_core::storage::brief_stages;
+    use argos_osint_core::storage::jobs::ClaimedTask;
+    use std::time::Duration;
+
+    let task = brief_stages::task_id(job, "intel_brief_claims");
+    let previous: Option<ClaimedTask> = repo
+        .db()
+        .query(
+            "SELECT record::id(id) AS id, record::id(job) AS job_id, record::id(root) AS root_id,
+                    operation, pool, input_hash, lease_owner, lease_epoch, attempts, state
+             FROM ONLY type::record('task', $task)",
+        )
+        .bind(("task", task.clone()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap()
+        .take(0)
+        .unwrap();
+    let previous = previous.expect("persisted Claims task");
+    assert_eq!(previous.attempts, i64::from(was_claimed));
+    assert_eq!(
+        previous.state,
+        if was_claimed { "running" } else { "queued" }
+    );
+    assert_eq!(
+        previous.lease_owner,
+        if was_claimed { "first-worker" } else { "" }
+    );
+    assert_eq!(count(repo.db(), "stage_output").await, 0);
+    assert_eq!(count(repo.db(), "brief_publication_work").await, 0);
+    assert_eq!(count(repo.db(), "intel_brief_publication").await, 0);
+
+    // Use the production claim and expiry sweep. The fixture never edits the
+    // lease deadline or advances the clock to make the old attempt reclaimable.
+    let lease = loop {
+        match brief_stages::claim(repo, "recovery-worker", config)
+            .await
+            .unwrap()
+        {
+            Some((lease, stage)) if stage.operation == "intel_brief_claims" => break lease,
+            Some((_, stage)) => assert_eq!(stage.operation, "intel_brief_body"),
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    assert_eq!(lease.id, task);
+    assert_eq!(lease.lease_owner, "recovery-worker");
+    assert_eq!(lease.attempts, previous.attempts + 1);
+    assert!(lease.lease_epoch > previous.lease_epoch);
+    if was_claimed {
+        assert!(!brief_stages::commit(repo, &previous, &claims(), 1, "")
+            .await
+            .unwrap());
+        assert!(
+            !brief_stages::fail(repo, &previous, &anyhow::anyhow!("expired worker result"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(count(repo.db(), "stage_output").await, 0);
+        assert_eq!(count(repo.db(), "brief_publication_work").await, 0);
+        assert_eq!(count(repo.db(), "intel_brief_publication").await, 0);
+    }
+
+    assert!(brief_stages::commit(repo, &lease, &claims(), 1, "")
+        .await
+        .unwrap());
+    let mut outcomes: Vec<String> = repo
+        .db()
+        .query("SELECT VALUE outcome FROM attempt WHERE task = type::record('task', $task)")
+        .bind(("task", task))
+        .await
+        .unwrap()
+        .check()
+        .unwrap()
+        .take(0)
+        .unwrap();
+    outcomes.sort_unstable();
+    let expected = if was_claimed {
+        &["completed", "lease_expired"][..]
+    } else {
+        &["completed"][..]
+    };
+    assert!(
+        outcomes
+            .iter()
+            .map(String::as_str)
+            .eq(expected.iter().copied()),
+        "Claims attempt outcomes: {outcomes:?}"
+    );
+}
+
+/// Exercise the Embedded brief drainer's SurrealDB lease and publication
+/// acknowledgement boundaries. The standalone Jobs queue does not own this pool.
+#[cfg(feature = "embedded")]
+#[tokio::test]
+#[ignore = "opt-in abrupt worker exit and RocksDB reopen across 100 independent stores"]
+async fn brief_domain_process_loss() {
+    use argos_osint_core::intel_recon::brief_stages::ExecConfig;
+    use argos_osint_core::storage::brief_stages;
+    use argos_osint_core::storage::open::Target;
+    use argos_osint_core::storage::repo::Repository;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "FLEETWORKS_TEST_BRIEF_PHASE";
+    const FIXTURE_PREFIX: &str = "fleetworks-brief-loss-";
+    const LOST: i32 = 86;
+    const TRIALS: usize = 25;
+    let config = ExecConfig {
+        lease_secs: 5,
+        heartbeat: Duration::from_secs(1),
+    };
+    if let Some(phase) = std::env::var_os(CHILD) {
+        let phase = phase.to_str().expect("brief recovery child phase is UTF-8");
+        let boundary = phase.strip_prefix("reopen-").unwrap_or(phase);
+        let reopen = boundary != phase;
+        assert!(matches!(
+            boundary,
+            "before-claim" | "after-claim" | "pending" | "published"
+        ));
+        let fixture = std::env::current_dir().unwrap();
+        assert!(
+            fixture
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(FIXTURE_PREFIX)),
+            "brief recovery child must run in a trial directory: {fixture:?}"
+        );
+        let path = fixture.join("store");
+        match (reopen, tokio::fs::symlink_metadata(&path).await) {
+            (false, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            (true, Ok(metadata)) if metadata.is_dir() => {}
+            (_, result) => panic!("unexpected store state for {phase:?} at {path:?}: {result:?}"),
+        }
+        let repo = Repository::connect(&Target::Embedded { path }, "argos", "brief_loss")
+            .await
+            .unwrap();
+        if !reopen {
+            admit_publication_fixture(&repo).await;
+            if boundary != "before-claim" {
+                let lease = claim_fixture(&repo, "first-worker", &config).await;
+                if matches!(boundary, "pending" | "published") {
+                    commit_claims_with_receipt_failure(&repo, &lease).await;
+                }
+                if boundary == "published" {
+                    assert_eq!(brief_stages::drain_publications(&repo, 8).await.unwrap(), 1);
+                    assert_eq!(count(repo.db(), "brief_publication_work").await, 0);
+                    assert_eq!(count(repo.db(), "intel_brief_publication").await, 1);
+                }
+            }
+            std::process::exit(LOST);
+        }
+        let jobs: Vec<String> = repo
+            .db()
+            .query("SELECT VALUE record::id(job) FROM brief_run WHERE article_id = 'a1'")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        let [job]: [String; 1] = jobs.try_into().expect("one persisted brief job");
+        if matches!(boundary, "before-claim" | "after-claim") {
+            recover_claim_fixture(&repo, &job, boundary == "after-claim", &config).await;
+        }
+        let pending = boundary == "pending";
+        assert_eq!(count(repo.db(), "stage_output").await, 1);
+        let outputs: Vec<String> = repo
+            .db()
+            .query("SELECT VALUE output_json FROM stage_output WHERE stage = 'intel_brief_claims'")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        let [output]: [String; 1] = outputs.try_into().expect("one persisted Claims output");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            claims()
+        );
+        assert_eq!(
+            count(repo.db(), "brief_publication_work").await,
+            i64::from(pending)
+        );
+        assert_eq!(
+            count(repo.db(), "intel_brief_publication").await,
+            i64::from(!pending)
+        );
+        assert_eq!(
+            memory_rows(&repo, "claim").await.len(),
+            usize::from(!pending)
+        );
+        assert_eq!(
+            brief_stages::drain_publications(&repo, 8).await.unwrap(),
+            usize::from(pending)
+        );
+        assert_eq!(count(repo.db(), "brief_publication_work").await, 0);
+        assert_eq!(count(repo.db(), "intel_brief_publication").await, 1);
+        let state = brief::retained_canonical_state(&repo, "a1", &job, "claim")
+            .await
+            .unwrap()
+            .expect("indexed Claims receipt");
+        assert_eq!(state.state, "indexed");
+        let memories = memory_rows(&repo, "claim").await;
+        assert_eq!(memories.len(), 1);
+        let work = index_work(&repo, &memories[0].0).await;
+        assert!(work > 0);
+        assert_eq!(brief_stages::drain_publications(&repo, 8).await.unwrap(), 0);
+        assert_eq!(memory_rows(&repo, "claim").await, memories);
+        assert_eq!(index_work(&repo, &memories[0].0).await, work);
+        return;
+    }
+
+    let lease_secs = u64::try_from(config.lease_secs).expect("positive brief lease");
+    let limit = Duration::from_secs(lease_secs) * 2;
+    let startup_limit = Duration::from_secs(60);
+    let exe = std::env::current_exe().unwrap();
+    for (boundary, reopen) in [
+        ("before-claim", "reopen-before-claim"),
+        ("after-claim", "reopen-after-claim"),
+        ("pending", "reopen-pending"),
+        ("published", "reopen-published"),
+    ] {
+        let mut peak = Duration::ZERO;
+        for trial in 0..TRIALS {
+            let dir = tokio::task::spawn_blocking(|| {
+                tempfile::Builder::new().prefix(FIXTURE_PREFIX).tempdir()
+            })
+            .await
+            .unwrap()
+            .expect("create isolated brief recovery directory");
+            let mut loss_observed_at = None;
+            for (phase, code, child_limit) in [(boundary, LOST, startup_limit), (reopen, 0, limit)]
+            {
+                let mut child = tokio::process::Command::new(&exe);
+                child
+                    .current_dir(dir.path())
+                    .kill_on_drop(true)
+                    .env(CHILD, phase)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "brief_domain_process_loss",
+                        "--nocapture",
+                    ]);
+                let result = tokio::time::timeout(child_limit, child.output())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{phase} trial {trial} timed out after {child_limit:?}")
+                    })
+                    .unwrap_or_else(|error| panic!("{phase} trial {trial} failed to run: {error}"));
+                let finished = Instant::now();
+                assert_eq!(
+                    result.status.code(),
+                    Some(code),
+                    "{phase} trial {trial}: {}\n{}",
+                    String::from_utf8_lossy(&result.stderr),
+                    String::from_utf8_lossy(&result.stdout)
+                );
+                if phase == reopen {
+                    let output = String::from_utf8_lossy(&result.stdout);
+                    assert!(
+                        output.contains("1 passed; 0 failed"),
+                        "{phase} trial {trial} did not run the recovery test: {output}"
+                    );
+                    peak = peak.max(finished.duration_since(
+                        loss_observed_at.expect("the crashing worker exited before recovery"),
+                    ));
+                } else {
+                    loss_observed_at = Some(finished);
+                }
+            }
+            tokio::task::spawn_blocking(move || dir.close())
+                .await
+                .unwrap()
+                .expect("remove brief recovery directory");
+        }
+        assert!(peak <= limit, "{boundary} recovery took {peak:?}");
+        eprintln!(
+            "JOB-3 brief boundary={boundary} trials={TRIALS} max_reopen_ms={} limit_ms={}",
+            peak.as_millis(),
+            limit.as_millis()
+        );
+    }
 }

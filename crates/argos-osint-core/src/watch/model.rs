@@ -754,6 +754,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the public chronology JSONL from tools/watch-trainer/export_retention.py"]
+    fn replay_public_retention_chronology() {
+        let path = env::var_os("FLEETWORKS_VIGIL_CHRONOLOGY").expect("chronology path");
+        let rows = std::fs::read_to_string(path).expect("read chronology");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(rows.as_bytes())),
+            "76119792221304385293009c623305ace32781244ccd623cbbaf08ad61236233"
+        );
+        assert_eq!(rows.lines().count(), 400);
+        let mut baseline_misses = 0;
+        let mut misses = 0;
+        let mut false_links = 0;
+        for (index, row) in rows.lines().enumerate() {
+            let events: Vec<Observation> = serde_json::from_str(row).expect("public observations");
+            let (focus, prior) = events.split_last().expect("focus");
+            // The public generator alternates inclusive boundary, expired,
+            // future, and recent. No labels or index enter either history arm.
+            let positive = matches!(index % 4, 0 | 3);
+            let visible = retain(prior, focus)
+                .buckets
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|event| {
+                    event.kind == Kind::File
+                        && event.host == focus.host
+                        && focus
+                            .at_ms
+                            .checked_sub(event.at_ms)
+                            .is_some_and(|age| age <= 600_000)
+                });
+            let (features, meta) = summarize("public-replay", 1, prior, focus);
+            assert_eq!(meta.cutoff_id, focus.id);
+            assert_eq!(meta.cutoff_at_ms, focus.at_ms);
+            assert_eq!(
+                meta.has_matching_host_link,
+                features.matching_file_request_pairs_10m > 0.0
+            );
+            baseline_misses += usize::from(positive && !visible);
+            misses += usize::from(positive && !meta.has_matching_host_link);
+            false_links += usize::from(!positive && meta.has_matching_host_link);
+        }
+        eprintln!("VIG-3 baseline_omitted={baseline_misses}/200 summary_omitted={misses}/200 false_links={false_links}/200");
+        assert_eq!(baseline_misses, 125);
+        assert!(misses <= 20);
+        assert_eq!(false_links, 0);
+    }
+
+    #[test]
     fn bounded_summary_eliminates_omitted_positive_links_under_stress_replay() {
         let burst_sizes = [7_usize, 8, 9, 31, 32, 33];
         let mut raw_window_omitted = 0_usize;

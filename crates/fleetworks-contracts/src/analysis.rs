@@ -460,7 +460,7 @@ pub enum VerificationReceipt {
     Failed,
 }
 
-/// The source-reading method used for a stage.
+/// The source-reading method used for a stage or finding.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -468,6 +468,7 @@ pub enum CoverageMethod {
     Window,
     FullScan,
     Mixed,
+    Sample,
 }
 
 impl CoverageMethod {
@@ -477,6 +478,7 @@ impl CoverageMethod {
             Self::Window => "Source window",
             Self::FullScan => "Full revision scan",
             Self::Mixed => "Full scan and bounded lenses",
+            Self::Sample => "Bounded source sample",
         }
     }
 }
@@ -716,11 +718,31 @@ impl RunStatus {
     }
 }
 
+/// Operator-selected interpretation pinned to each registered analysis.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioDecoding {
+    #[default]
+    Baseline,
+    Calendar,
+    Numeric,
+    CalendarNumeric,
+}
+
+impl StudioDecoding {
+    #[must_use]
+    pub fn is_baseline(&self) -> bool {
+        *self == Self::Baseline
+    }
+}
+
 /// The public snapshot of one registered workstation's durable analysis job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AnalysisRun {
+    #[serde(default, skip_serializing_if = "StudioDecoding::is_baseline")]
+    pub decoding: StudioDecoding,
     pub job_id: String,
     pub scope: AnalysisScope,
     pub lens: Lens,
@@ -738,6 +760,7 @@ impl AnalysisRun {
             scope,
             lens,
             mode,
+            decoding: StudioDecoding::Baseline,
             status: RunStatus::Queued,
             receipts: Vec::new(),
             findings: Vec::new(),

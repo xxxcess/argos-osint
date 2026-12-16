@@ -79,7 +79,26 @@ Toggle **Auto pilot** per unit during setup. The companion reports its startup c
 
 The deterministic planner is the training and evaluation baseline. The companion also uses it for legacy rulesets and as a fallback when the model cannot score a V4 decision. Auto pilot runs independently of the Inbox Assistant.
 
-The [neural comparison workflow](../../../.github/workflows/bbk-neural.yml) produces `workstation-models/models/bbk` with the hybrid `fleetworks-moe.pt`, `decision_head.py`, the worker and its manifest. It separately benchmarks the packaged checkpoint against the planner. Use the pack from the companion’s source revision and verify `workstation-models/SHA256SUMS`. Copy `models/bbk` into the Embedded state root, provide a Python virtual environment at `models/bbk/venv` with CPU PyTorch, and restart the companion. An existing pack with `imitated.pt` remains loadable.
+### Install, verify, or remove the local MoE pack
+
+The neural comparison workflow produces the `workstation-models` artifact and benchmarks its Fleetworks MoE checkpoint against the Planner. Use an extracted artifact from the companion’s full source revision and the trusted SHA-256 of that artifact’s `SHA256SUMS`. Prepare a local Python virtual environment with CPU PyTorch before starting. [Neural comparison workflow](../../../.github/workflows/bbk-neural.yml)
+
+In Fleetworks Desktop, choose **Workstation → Stop Embedded** and confirm. Set `STATE_ROOT` to the selected Embedded folder, `COMPANION_REVISION` to the companion’s source revision, `PACK_SUMS_SHA256` to the trusted digest, `WORKSTATION_MODELS` to the extracted directory, and `CPU_VENV` to the local virtual environment. From the repository root, run the operator command for the action you want.
+
+```sh
+python3 -B scripts/fleetworks_bbk_pack.py --state-root "$STATE_ROOT" install \
+  --revision "$COMPANION_REVISION" --pack-sums-sha256 "$PACK_SUMS_SHA256" \
+  --workstation-models "$WORKSTATION_MODELS" --cpu-venv "$CPU_VENV"
+
+python3 -B scripts/fleetworks_bbk_pack.py --state-root "$STATE_ROOT" verify \
+  --revision "$COMPANION_REVISION" --pack-sums-sha256 "$PACK_SUMS_SHA256"
+
+python3 -B scripts/fleetworks_bbk_pack.py --state-root "$STATE_ROOT" remove
+```
+
+Install and verify check the manifest, digests, CPU PyTorch import, and the actual BBK worker’s checkpoint handshake. Keep the virtual environment at its original path. The command checks the pack against the revision you supply. It does not discover the running companion’s source revision or download dependencies. The operator CLI needs a stopped local Embedded workspace and is separate from a desktop install or removal flow.
+
+The CLI preserves unrelated workspace files and the virtual environment. It refuses unmanaged BBK directories and managed directories with extra files. An existing manually installed `imitated.pt` pack remains loadable. Move any manually managed pack out of `models/bbk` before using the installer. To change the pack or virtual environment, remove the managed pack and install the new one. Restart Embedded after install or removal. BBK setup shows the configured pack before play. Replay shows the recorded checkpoint checksum or the Planner fallback reason.
 
 The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. The BBK route and its collection read saved turn snapshots and historical policy receipts.
 

@@ -1204,7 +1204,9 @@ impl State {
 
     fn displayed_inbox_qa_turn(&self) -> Option<&QaTurn> {
         let qa = &self.inbox_qa;
-        if let Some(turn) = self.browsed_inbox_qa_turn() {
+        if self.supports_inbox_threads() && qa.threads.awaiting_source_admission() {
+            None
+        } else if let Some(turn) = self.browsed_inbox_qa_turn() {
             Some(turn)
         } else if qa.displayed_pending().is_some() {
             None
@@ -6048,60 +6050,73 @@ mod tests {
         }
     }
 
+    const FIRST_FINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SECOND_FINDING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn leave_running_publication(
+        size: (f32, f32),
+        writing: bool,
+    ) -> (Runtime<State>, QaThreadScope) {
+        const RETURN: &str = "analysis-product-assistant-return";
+        let mut runtime = qa_drawer(size, None);
+        runtime.update(|state, _| {
+            assert!(state.seed_analysis_fixture("product-change"));
+            state.inbox.close();
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+            state.fixture_enable_guided_inbox();
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .extend([
+                    QA_TRIAGE_FEATURE.to_owned(),
+                    fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned(),
+                ]);
+            let modal = state.analysis.product_modal.as_mut().unwrap();
+            let crate::app::Load::Ready(run) = &mut modal.run else {
+                panic!("expected a published product fixture");
+            };
+            run.findings[0].id = Some(FIRST_FINDING.to_owned());
+            let mut next = run.findings[0].clone();
+            next.id = Some(SECOND_FINDING.to_owned());
+            next.title = "Distribution by carrier".to_owned();
+            run.findings.push(next);
+        });
+        runtime.frame(0.75);
+        press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
+        let first_scope = runtime.state.inbox_qa.selected_thread().unwrap().clone();
+        assert_eq!(first_scope.analysis_finding_id(), Some(FIRST_FINDING));
+        assert!(runtime.find(COMPOSER).is_some());
+        assert_eq!(
+            runtime.find("analysis-product-visual").is_some(),
+            size.0 >= 1050.0,
+        );
+        runtime.update(|state, _| {
+            let mut running = turn(QaTurnState::Running, 1);
+            running.thread = Some(first_scope.clone());
+            running.provisional_reply = writing.then(|| "First revision draft".to_owned());
+            state.inbox_qa.adopt(Some(running));
+        });
+        runtime.frame(1.5);
+        let shown = runtime.state.displayed_inbox_qa_turn().unwrap();
+        assert_eq!(shown.thread.as_ref(), Some(&first_scope));
+        assert_eq!(shown.provisional_reply.is_some(), writing);
+        press_disclosure(&mut runtime, RETURN, 1.75);
+        assert!(runtime.find("analysis-product-visual").is_some());
+        (runtime, first_scope)
+    }
+
     #[test]
     fn publication_assistant_keeps_late_replies_with_their_selected_finding() {
-        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        const RETURN: &str = "analysis-product-assistant-return";
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
-            let mut runtime = qa_drawer(size, None);
-            runtime.update(|state, _| {
-                assert!(state.seed_analysis_fixture("product-change"));
-                state.inbox.close();
-                state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
-                state.fixture_enable_guided_inbox();
-                state
-                    .connection
-                    .capabilities
-                    .as_mut()
-                    .unwrap()
-                    .features
-                    .extend([
-                        QA_TRIAGE_FEATURE.to_owned(),
-                        fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned(),
-                    ]);
-                let modal = state.analysis.product_modal.as_mut().unwrap();
-                let crate::app::Load::Ready(run) = &mut modal.run else {
-                    panic!("expected a published product fixture");
-                };
-                run.findings[0].id = Some(FIRST.to_owned());
-                let mut next = run.findings[0].clone();
-                next.id = Some(SECOND.to_owned());
-                next.title = "Distribution by carrier".to_owned();
-                run.findings.push(next);
-            });
-            runtime.frame(0.75);
-            press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
-            let first_scope = runtime.state.inbox_qa.selected_thread().unwrap().clone();
-            assert_eq!(first_scope.analysis_finding_id(), Some(FIRST));
-            assert!(runtime.find(COMPOSER).is_some());
-            assert_eq!(
-                runtime.find("analysis-product-visual").is_some(),
-                size.0 >= 1050.0,
-            );
-            runtime.update(|state, _| {
-                let mut running = turn(QaTurnState::Running, 1);
-                running.thread = Some(first_scope.clone());
-                state.inbox_qa.adopt(Some(running));
-            });
-            runtime.frame(1.5);
-            press_disclosure(&mut runtime, RETURN, 1.75);
-            assert!(runtime.find("analysis-product-visual").is_some());
+            let (mut runtime, first_scope) = leave_running_publication(size, false);
             runtime.update(|state, _| state.select_analysis_product_finding(1));
             runtime.frame(2.25);
             press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 2.5);
             let second_scope = runtime.state.inbox_qa.selected_thread().unwrap();
-            assert_eq!(second_scope.analysis_finding_id(), Some(SECOND));
+            assert_eq!(second_scope.analysis_finding_id(), Some(SECOND_FINDING));
             assert_eq!(first_scope.source(), second_scope.source());
 
             runtime.update(|state, _| {
@@ -6120,6 +6135,41 @@ mod tests {
             press_disclosure(&mut runtime, "analysis-product-assistant-evidence", 3.25);
             assert!(runtime.find(COMPOSER).is_none());
             assert!(runtime.find("analysis-finding-1-details").is_some());
+        }
+    }
+
+    #[test]
+    fn publication_assistant_isolates_the_same_finding_across_dataset_revisions() {
+        const NEXT: &str = "next-publication";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            for writing in [false, true] {
+                let (mut runtime, first_scope) = leave_running_publication(size, writing);
+                runtime.update(|state, _| state.analysis.fixture_next_publication(NEXT));
+                runtime.frame(2.25);
+                press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 2.5);
+                assert!(runtime.state.studio_assistant_matches(NEXT, FIRST_FINDING));
+                assert!(runtime.state.displayed_inbox_qa_turn().is_none());
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains("First revision"));
+                let selected = runtime.state.inbox_qa.selected_thread().unwrap().clone();
+                assert_ne!(first_scope.source(), selected.source());
+                runtime.update(|state, _| {
+                    let mut late = turn(QaTurnState::Answered, 3);
+                    late.reply = Some("First revision answer".to_owned());
+                    late.thread = Some(first_scope.clone());
+                    state.inbox_qa.adopt(Some(late));
+                });
+                runtime.frame(3.0);
+                assert_eq!(runtime.state.inbox_qa.selected_thread(), Some(&selected));
+                assert!(runtime.state.displayed_inbox_qa_turn().is_none());
+                assert!(runtime.find(COMPOSER).is_some());
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains("First revision"));
+            }
         }
     }
 
@@ -8641,6 +8691,11 @@ mod tests {
                 .unwrap()
                 .0;
             let retry = runtime.presented(RETRY_QUESTION).unwrap().0;
+            let scroll = runtime.presented(crate::inbox::SCROLL).unwrap().0;
+            assert!(
+                retry[1] >= scroll[1] && retry[1] + retry[3] <= scroll[1] + scroll[3] + 0.1,
+                "Retry must fit the visible transcript: {retry:?} in {scroll:?}"
+            );
             assert!(retry[1] >= description[1] + description[3]);
             assert!(
                 (retry[0] + retry[2] * 0.5 - description[0] - description[2] * 0.5).abs() < 0.5
@@ -9667,10 +9722,104 @@ mod tests {
         assert!(!state.inbox_qa_visible());
     }
 
-    #[test]
-    fn registration_change_retires_open_citations_and_drafts() {
+    fn replace_registration(state: &mut State, revoked: bool) {
         use fleetworks_contracts::connect::RegistrationReceipt;
 
+        let previous = state.registration.context.as_ref().unwrap();
+        let registration = if revoked {
+            Err("Workstation registration was revoked".to_owned())
+        } else {
+            let receipt = RegistrationReceipt::new(
+                previous.deployment_id.clone(),
+                "replacement-workstation".to_owned(),
+                "replacement-registration".to_owned(),
+                None,
+                1,
+            );
+            let context = RegisteredContext::new(
+                receipt.clone(),
+                1,
+                1,
+                previous.configuration_epoch.clone(),
+                previous.access_epoch.clone(),
+            )
+            .expect("replacement registered context");
+            Ok(crate::registration::Registered { receipt, context })
+        };
+        state.complete_registration(None, registration);
+    }
+
+    #[test]
+    fn product_inspector_and_assistant_retire_together_on_authority_change() {
+        use crate::app::Load;
+        use fleetworks_contracts::analysis::AnalysisRow;
+
+        const ROW: &str = "Private source row";
+        const DRAFT: &str = "Previous owner follow-up";
+        for (size, revoked) in [
+            ((640.0, 480.0), true),
+            ((640.0, 480.0), false),
+            ((1280.0, 800.0), true),
+            ((1280.0, 800.0), false),
+        ] {
+            let (mut view, scope) = leave_running_publication(size, true);
+            view.update(|state, tx| {
+                state.fixture = false;
+                state.sync_inbox_qa_binding();
+                state.fixture = true;
+                assert!(state.inbox_qa.binding.as_ref().unwrap().matches(state));
+                state.select_analysis_product_view(crate::analysis::ProductView::Evidence, tx);
+                let modal = state.analysis.product_modal.as_mut().unwrap();
+                modal.finding = Some(0);
+                modal.mark = None;
+                let Load::Ready(run) = &mut modal.run else {
+                    panic!("published run");
+                };
+                let row = "csv-7".to_owned();
+                run.findings[0].evidence = vec![row.clone()];
+                state.analysis.evidence.insert(
+                    row.clone(),
+                    Load::Ready(AnalysisRow::new(row, vec![Some(ROW.into())])),
+                );
+                state.inbox_qa.draft = TextEdit::new(DRAFT);
+                state
+                    .inbox_qa
+                    .scoped_drafts
+                    .insert(scope.clone(), TextEdit::new(DRAFT));
+            });
+            view.frame(2.0);
+            assert!(view.accessibility_json().to_string().contains(ROW));
+            assert_eq!(
+                view.state.inbox_qa.latest.as_ref().unwrap().thread.as_ref(),
+                Some(&scope)
+            );
+            view.update(|state, tx| {
+                let stale = Ticket {
+                    epoch: state.connection.epoch,
+                    origin_revision: state.origin_revision,
+                    request_revision: state.inbox_qa.request_revision,
+                };
+                let mut late = turn(QaTurnState::Answered, 3);
+                late.thread = Some(scope.clone());
+                replace_registration(state, revoked);
+                assert_ne!(state.inbox_qa.request_revision, stale.request_revision);
+                state.receive_inbox_qa(stale, Reply::Latest(Ok(Some(late))), tx);
+            });
+            view.frame(2.5);
+            assert!(view.state.analysis.product_modal.is_none());
+            assert!(view.state.analysis.evidence.is_empty());
+            let qa = &view.state.inbox_qa;
+            assert!(qa.latest.is_none() && qa.source.is_none());
+            assert!(qa.draft.text.is_empty() && qa.scoped_drafts.is_empty());
+            let visible = view.accessibility_json().to_string();
+            for private in [ROW, DRAFT, FINDING, "First revision draft", FIRST_FINDING] {
+                assert!(!visible.contains(private));
+            }
+        }
+    }
+
+    #[test]
+    fn registration_change_retires_open_citations_and_drafts() {
         const PRIVATE_DRAFT: &str = "Unsent follow-up from the previous owner";
         for revoked in [false, true] {
             let answered = turn(QaTurnState::Answered, 3);
@@ -9695,28 +9844,7 @@ mod tests {
                     origin_revision: state.origin_revision,
                     request_revision: state.inbox_qa.request_revision,
                 };
-                let previous = state.registration.context.as_ref().unwrap();
-                let registration = if revoked {
-                    Err("Workstation registration was revoked".to_owned())
-                } else {
-                    let receipt = RegistrationReceipt::new(
-                        previous.deployment_id.clone(),
-                        "replacement-workstation".to_owned(),
-                        "replacement-registration".to_owned(),
-                        None,
-                        1,
-                    );
-                    let context = RegisteredContext::new(
-                        receipt.clone(),
-                        1,
-                        1,
-                        previous.configuration_epoch.clone(),
-                        previous.access_epoch.clone(),
-                    )
-                    .expect("replacement registered context");
-                    Ok(crate::registration::Registered { receipt, context })
-                };
-                state.complete_registration(None, registration);
+                replace_registration(state, revoked);
                 state.receive_inbox_qa(old_ticket, Reply::Latest(Ok(Some(answered))), tx);
                 assert!(state.inbox_qa.latest.is_none());
                 assert!(state.inbox_qa.draft.text.is_empty());

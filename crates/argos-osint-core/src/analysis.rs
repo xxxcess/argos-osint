@@ -2,6 +2,9 @@
 
 use std::collections::BTreeSet;
 
+pub use crate::analysis_decoding::*;
+use fleetworks_contracts::analysis::StudioDecoding;
+
 use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
@@ -10,6 +13,8 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::FindingProvenance;
 use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
@@ -19,6 +24,7 @@ use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::VerificationReceipt;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
+use fleetworks_contracts::analysis::UNKNOWN_PROVENANCE;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -60,6 +66,15 @@ pub const FULL_SOURCE_RECEIPT: &str = "Scanned the complete stored revision.";
 const EVIDENCE_LIMIT: usize = 8;
 pub(crate) const TABLE_LIMIT: usize = 12;
 
+/// Maximum proposals per lens for automatic Dataset Studio ranking.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ProposalLimit {
+    #[default]
+    One,
+    Three,
+}
+
 /// The receipt and new findings for an independently computed stage.
 #[non_exhaustive]
 pub struct StageOutput {
@@ -69,14 +84,17 @@ pub struct StageOutput {
 
 /// Assign stable run-scoped identities to new, deterministic findings.
 ///
-/// The hash includes the complete finding and its run, but excludes ordering
-/// and the ID itself. Identical observations within a run share an identity.
+/// The hash includes the observation and its run. The ID, ordering, and
+/// provenance attached to the observation are excluded.
 pub fn identify_findings(job_id: &str, findings: &mut [Finding]) -> serde_json::Result<()> {
     for finding in findings {
         if finding.id.is_some() {
             continue;
         }
-        let encoded = serde_json::to_vec(&("analysis-finding-v1", job_id, &*finding))?;
+        let provenance = finding.provenance.take();
+        let encoded = serde_json::to_vec(&("analysis-finding-v1", job_id, &*finding));
+        finding.provenance = provenance;
+        let encoded = encoded?;
         finding.id = Some(format!("{:x}", Sha256::digest(encoded)));
     }
     Ok(())
@@ -260,6 +278,9 @@ pub fn run_stage(
     for finding in &mut findings {
         finding.stage = stage;
         finding.coverage = receipt.coverage;
+        if let Some(provenance) = &mut finding.provenance {
+            provenance.coverage = finding.coverage;
+        }
     }
     StageOutput { receipt, findings }
 }
@@ -541,6 +562,24 @@ pub(crate) fn scope_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
     roles
 }
 
+// The worker supplies the owner from its authorized run before saving.
+fn record_computation(
+    finding: &mut Finding,
+    scope: &AnalysisScope,
+    roles: Vec<FindingRole>,
+    producer: FindingProducer,
+) {
+    finding.provenance = Some(FindingProvenance::new(
+        UNKNOWN_PROVENANCE.to_owned(),
+        scope.revision.clone(),
+        finding.method.clone(),
+        roles,
+        finding.coverage,
+        finding.collected_evidence_ids(),
+        producer,
+    ));
+}
+
 fn reproduces_finding(
     recomputed: &Finding,
     saved: &Finding,
@@ -550,15 +589,35 @@ fn reproduces_finding(
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
         return false;
     }
-    // Storage attaches provenance after computation. Check its reproducible
-    // fields against the pinned source and the exact citations retained by the
-    // checkpoint. Owner and producer come from the authorized run context.
+    // Check the reproducible fields against the pinned source and checkpoint.
+    // Older checkpoints recorded selection provenance and the run's scope roles.
     if saved.provenance.as_ref().is_some_and(|bound| {
-        bound.revision != revision
-            || bound.roles != roles
-            || bound.method != recomputed.method
-            || bound.coverage != recomputed.coverage
-            || bound.evidence_ids != saved.collected_evidence_ids()
+        let evidence_ids = saved.collected_evidence_ids();
+        let matches_roles_and_producer = match &bound.producer {
+            FindingProducer::Unknown
+            | FindingProducer::ExplicitRun
+            | FindingProducer::DeterministicRule { .. }
+            | FindingProducer::NeuralPolicy { .. }
+            | FindingProducer::FindingsContinuation { .. } => bound.roles == roles,
+            _ => recomputed.provenance.as_ref().is_some_and(|expected| {
+                bound.roles == expected.roles && bound.producer == expected.producer
+            }),
+        };
+        let matches_provenance = bound.revision == revision
+            && matches_roles_and_producer
+            && bound.method == recomputed.method
+            && bound.coverage == recomputed.coverage
+            && bound.evidence_ids == evidence_ids;
+        // The canonical fallback records the absence of provenance on a
+        // legacy checkpoint. The original finding still has to recompute.
+        !matches_provenance
+            && (bound.revision != UNKNOWN_PROVENANCE
+                || *bound
+                    != FindingProvenance::unknown(
+                        saved.method.clone(),
+                        saved.coverage,
+                        evidence_ids,
+                    ))
     }) {
         return false;
     }
@@ -711,7 +770,41 @@ fn cell(row: &AnalysisRow, field: usize) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+fn decode_options() -> history::TypedDecodeOptions {
+    let mode = decoding();
+    history::TypedDecodeOptions {
+        typed_calendar: matches!(
+            mode,
+            StudioDecoding::Calendar | StudioDecoding::CalendarNumeric
+        ),
+        typed_numeric: matches!(
+            mode,
+            StudioDecoding::Numeric | StudioDecoding::CalendarNumeric
+        ),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn numeric(value: &str) -> Option<f64> {
+    if value.contains(',') {
+        let options = decode_options();
+        // A single comma without a decimal point can be a decimal separator.
+        // Leave units, mixed conventions and ambiguous values for explicit scope.
+        if !options.typed_numeric || (!value.contains('.') && value.matches(',').count() == 1) {
+            return None;
+        }
+        let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+        if !body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.'))
+            || body.ends_with('.')
+        {
+            return None;
+        }
+        return history::decode_numeric(value, options)
+            .ok()
+            .map(|number| number.value);
+    }
     // A finite magnitude bound leaves room to compute squared distances and sums.
     value
         .parse::<f64>()

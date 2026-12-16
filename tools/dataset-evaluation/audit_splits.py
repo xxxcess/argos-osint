@@ -210,7 +210,7 @@ def _detect_format(path: Path, data: object, requested_format: str) -> str:
     return "studio"
 
 
-def _load_input_records(path: Path) -> tuple[str, object]:
+def _load_input_records(path: Path) -> tuple[str, object, str]:
     """Load a JSON file, JSONL file, or Vigil run directory containing cases.jsonl."""
     if path.is_dir():
         cases_jsonl = path / "cases.jsonl"
@@ -218,19 +218,21 @@ def _load_input_records(path: Path) -> tuple[str, object]:
             path = cases_jsonl
         else:
             raise ValueError(f"Directory {path} does not contain cases.jsonl")
-    raw = path.read_text(encoding="utf-8")
+    payload = path.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    raw = payload.decode("utf-8")
     stripped = raw.strip()
     if not stripped:
         raise ValueError(f"Input file {path} is empty")
     parse = json.JSONDecoder(object_pairs_hook=unique).decode
     if path.suffix.lower() == ".jsonl":
         rows = [parse(line) for line in raw.splitlines() if line.strip()]
-        return str(path), rows
+        return str(path), rows, digest
     try:
-        return str(path), parse(stripped)
+        return str(path), parse(stripped), digest
     except json.JSONDecodeError:
         rows = [parse(line) for line in raw.splitlines() if line.strip()]
-        return str(path), rows
+        return str(path), rows, digest
 
 
 def _ingest_studio(
@@ -241,6 +243,8 @@ def _ingest_studio(
     buckets: dict[str, dict[str, list[dict[str, str]]]],
     integrity_errors: list[str],
     seen_sealed_cases: dict[str, str],
+    sealed_input_clusters: dict[str, str],
+    sealed_source_families: dict[str, str],
 ) -> None:
     if isinstance(data, list):
         cases = data
@@ -254,6 +258,8 @@ def _ingest_studio(
         dev_only = data.get("development_only") or {}
     else:
         raise ValueError(f"Unsupported Studio payload in {path_label}")
+    if not isinstance(cases, list):
+        raise ValueError(f"{path_label}: Studio cases must be a JSON array")
 
     # Development manifests may supplement a panel with dataset hashes alone.
     if not cases and (split_role == "sealed" or not (datasets or sources or dev_only)):
@@ -296,6 +302,8 @@ def _ingest_studio(
     qualification_panel = (
         isinstance(data, dict) and data.get("schema") == "sampled-task-qualification-v2"
     )
+    if qualification_panel and split_role == "sealed" and data.get("status") != "sealed":
+        integrity_errors.append(f"{path_label}: Studio qualification panel is not sealed")
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             integrity_errors.append(f"{path_label}: case #{idx} must be a JSON object")
@@ -325,9 +333,25 @@ def _ingest_studio(
                 source = case.get("source")
                 metadata = sources.get(source) if isinstance(sources, dict) and isinstance(source, str) else None
                 digest = metadata.get("original_sha256") if isinstance(metadata, dict) else None
+                family, cluster = case.get("family"), case.get("cluster")
+                input_hash = case.get("input_sha256")
                 if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
                     integrity_errors.append(
                         f"{path_label}: sealed case {record_id!r} missing original source hash"
+                    )
+                elif not isinstance(family, str) or not family.strip():
+                    integrity_errors.append(f"{path_label}: sealed case {record_id!r} missing source family")
+                elif sealed_source_families.setdefault(digest, family) != family:
+                    integrity_errors.append(
+                        f"{path_label}: sealed case {record_id!r} assigns identical source bytes to multiple families"
+                    )
+                if not isinstance(input_hash, str) or not SHA256_RE.fullmatch(input_hash):
+                    integrity_errors.append(f"{path_label}: sealed case {record_id!r} missing processed input hash")
+                elif not isinstance(cluster, str) or not cluster.strip():
+                    integrity_errors.append(f"{path_label}: sealed case {record_id!r} missing dependency cluster")
+                elif sealed_input_clusters.setdefault(input_hash, cluster) != cluster:
+                    integrity_errors.append(
+                        f"{path_label}: sealed case {record_id!r} assigns identical input bytes to multiple clusters"
                     )
         _audit_case(buckets, path_label, record_id, [("", case)], integrity_errors)
 
@@ -339,6 +363,9 @@ def _ingest_vigil(
     split_role: str,
     buckets: dict[str, dict[str, list[dict[str, str]]]],
     integrity_errors: list[str],
+    seen_sealed_cases: dict[str, str],
+    primary_sessions: dict[str, str],
+    template_strata: dict[str, str],
 ) -> None:
     if isinstance(data, dict):
         if "cases" in data and isinstance(data["cases"], list):
@@ -350,33 +377,48 @@ def _ingest_vigil(
     else:
         raise ValueError(f"Unsupported Vigil payload in {path_label}")
 
-    seen_case_ids: set[str] = set()
-    primary_sessions: set[str] = set()
-    template_strata: dict[str, set[str]] = defaultdict(set)
-
     if not rows:
         integrity_errors.append(f"{path_label}: empty Vigil panel")
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             integrity_errors.append(f"{path_label}: row #{idx} must be a JSON object")
             continue
-        record_id = str(row.get("case_id") or row.get("id") or f"row-{idx}")
+        case_id = row.get("case_id")
+        has_case_id = isinstance(case_id, str) and bool(case_id.strip())
+        record_id = case_id if has_case_id else str(row.get("id") or f"row-{idx}")
         if split_role == "sealed":
-            if record_id in seen_case_ids:
-                integrity_errors.append(f"{path_label}: duplicate sealed Vigil case_id {record_id!r}")
-            seen_case_ids.add(record_id)
-            if row.get("panel") == "primary":
+            if has_case_id:
+                if record_id in seen_sealed_cases:
+                    integrity_errors.append(
+                        f"{path_label}: duplicate sealed Vigil case_id {record_id!r} first seen in "
+                        f"{seen_sealed_cases[record_id]}"
+                    )
+                else:
+                    seen_sealed_cases[record_id] = path_label
+            else:
+                integrity_errors.append(f"{path_label}: record #{idx} missing sealed Vigil case_id")
+            panel = row.get("panel")
+            if panel not in ("primary", "contract"):
+                integrity_errors.append(f"{path_label}: sealed Vigil case {record_id!r} has invalid panel role")
+            if panel == "primary":
                 session_id = row.get("session_id")
-                if isinstance(session_id, str) and session_id:
-                    if session_id in primary_sessions:
-                        integrity_errors.append(
-                            f"{path_label}: Vigil session_id {session_id!r} appears in multiple primary cases"
-                        )
-                    primary_sessions.add(session_id)
+                session_hash = normalize_hash("device_session", session_id) if isinstance(session_id, str) else None
+                if session_hash is None:
+                    integrity_errors.append(f"{path_label}: primary Vigil case {record_id!r} missing session_id")
+                elif session_hash in primary_sessions:
+                    integrity_errors.append(
+                        f"{path_label}: Vigil session_id {session_id!r} appears in multiple primary cases, "
+                        f"first seen in {primary_sessions[session_hash]}"
+                    )
+                else:
+                    primary_sessions[session_hash] = path_label
                 template_id = row.get("template_id")
                 stratum = row.get("stratum")
-                if isinstance(template_id, str) and template_id and isinstance(stratum, str) and stratum:
-                    template_strata[template_id].add(stratum)
+                template_hash = normalize_hash("device_session", template_id) if isinstance(template_id, str) else None
+                if template_hash is None or not isinstance(stratum, str) or not stratum.strip():
+                    integrity_errors.append(f"{path_label}: primary Vigil case {record_id!r} missing template_id or stratum")
+                elif template_strata.setdefault(template_hash, stratum) != stratum:
+                    integrity_errors.append(f"{path_label}: Vigil template_id {template_id!r} spans multiple strata")
 
         records = [("", row)]
         focus = row.get("focus")
@@ -386,13 +428,6 @@ def _ingest_vigil(
         if isinstance(arrivals, list):
             records.extend(("arrival.", arrival) for arrival in arrivals if isinstance(arrival, dict))
         _audit_case(buckets, path_label, record_id, records, integrity_errors)
-
-    if split_role == "sealed":
-        for template_id, strata in sorted(template_strata.items()):
-            if len(strata) > 1:
-                integrity_errors.append(
-                    f"{path_label}: Vigil template_id {template_id!r} spans multiple strata: {sorted(strata)}"
-                )
 
 
 def audit_splits(
@@ -416,7 +451,13 @@ def audit_splits(
     integrity_errors: list[str] = []
     dev_loaded: list[str] = []
     sealed_loaded: list[str] = []
+    input_digests: dict[str, list[str]] = {"dev": [], "sealed": []}
     seen_sealed_studio_cases: dict[str, str] = {}
+    sealed_studio_input_clusters: dict[str, str] = {}
+    sealed_studio_source_families: dict[str, str] = {}
+    seen_sealed_vigil_cases: dict[str, str] = {}
+    sealed_vigil_primary_sessions: dict[str, str] = {}
+    sealed_vigil_template_strata: dict[str, str] = {}
 
     for split_role, paths, buckets, loaded in (
         ("dev", dev_paths, dev_buckets, dev_loaded),
@@ -424,16 +465,22 @@ def audit_splits(
     ):
         for raw_path in paths:
             path = Path(raw_path)
-            path_label, data = _load_input_records(path)
+            path_label, data, digest = _load_input_records(path)
             loaded.append(path_label)
+            input_digests[split_role].append(digest)
             fmt = _detect_format(Path(path_label), data, panel_format)
             if fmt == "studio":
                 _ingest_studio(data, path_label=path_label, split_role=split_role,
                                buckets=buckets, integrity_errors=integrity_errors,
-                               seen_sealed_cases=seen_sealed_studio_cases)
+                               seen_sealed_cases=seen_sealed_studio_cases,
+                               sealed_input_clusters=sealed_studio_input_clusters,
+                               sealed_source_families=sealed_studio_source_families)
             elif fmt == "vigil":
                 _ingest_vigil(data, path_label=path_label, split_role=split_role,
-                              buckets=buckets, integrity_errors=integrity_errors)
+                              buckets=buckets, integrity_errors=integrity_errors,
+                              seen_sealed_cases=seen_sealed_vigil_cases,
+                              primary_sessions=sealed_vigil_primary_sessions,
+                              template_strata=sealed_vigil_template_strata)
             else:
                 raise ValueError(f"Unsupported format {fmt!r} for {path_label}")
 
@@ -468,6 +515,20 @@ def audit_splits(
         "summary": summary,
         "leaks": leaks,
         "integrity_errors": integrity_errors,
+        "receipt": {
+            "schema": "fleetworks-split-audit-receipt-v1",
+            "passed": passed,
+            "format": panel_format,
+            "input_sha256": input_digests,
+            "summary": summary,
+            "leak_count": len(leaks),
+            "integrity_error_count": len(integrity_errors),
+            "sealed_unique_case_ids": {
+                "studio": len(seen_sealed_studio_cases),
+                "vigil": len(seen_sealed_vigil_cases),
+            },
+            "sealed_unique_vigil_primary_sessions": len(sealed_vigil_primary_sessions),
+        },
     }
 
 
@@ -480,13 +541,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", dest="panel_format", choices=("auto", "studio", "vigil"), default="auto",
                         help="Panel format override (default: auto-detect per file)")
     parser.add_argument("--output", type=Path, help="Optional path to write the JSON audit report")
+    parser.add_argument("--receipt-only", action="store_true",
+                        help="Emit only input digests and aggregate audit counts")
     args = parser.parse_args(argv)
     try:
         report = audit_splits(args.dev, args.sealed, panel_format=args.panel_format)
     except (OSError, ValueError, json.JSONDecodeError) as error:
-        print(f"audit-splits: {error}", file=sys.stderr)
+        message = "invalid or unreadable input" if args.receipt_only else str(error)
+        print(f"audit-splits: {message}", file=sys.stderr)
         return 2
-    rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    rendered = json.dumps(report["receipt"] if args.receipt_only else report,
+                          indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.output is not None:
         args.output.write_text(rendered, encoding="utf-8")
     print(rendered, end="", flush=True)

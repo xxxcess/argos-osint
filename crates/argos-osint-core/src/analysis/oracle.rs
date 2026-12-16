@@ -147,30 +147,6 @@ fn categorical_fit_id(
     format!("oracle-fit-v1:{:x}", hash.finalize())
 }
 
-fn regression_split_id(source: &Source<'_>, evaluation: &qualified_mlp::Evaluation) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"oracle-split-regression-v1\0");
-    hash.update(source.dataset.revision.as_bytes());
-    hash.update([0]);
-    if let Some(target) = source.scope.target_field.as_deref() {
-        hash.update(target.as_bytes());
-    }
-    hash.update([0]);
-    for field in &source.scope.fields {
-        hash.update(field.as_bytes());
-        hash.update([0]);
-    }
-    hash.update((evaluation.training_rows as u64).to_le_bytes());
-    hash.update((evaluation.validation.rows as u64).to_le_bytes());
-    hash.update((evaluation.holdout.rows as u64).to_le_bytes());
-    hash.update((evaluation.excluded_rows as u64).to_le_bytes());
-    for row_id in &evaluation.evidence {
-        hash.update(row_id.as_bytes());
-        hash.update([0]);
-    }
-    format!("oracle-split-v1:{:x}", hash.finalize())
-}
-
 struct Example<'a> {
     row_id: &'a str,
     group: &'a str,
@@ -372,7 +348,7 @@ pub(super) fn prediction(source: &Source<'_>) -> Result<Vec<Finding>, &'static s
 
 fn regression(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     let evaluation = qualified_mlp::evaluate(source)?;
-    let split_id = regression_split_id(source, &evaluation);
+    let split_id = format!("oracle-split-v2:{}", evaluation.split_sha256);
     let fit_id = format!("oracle-fit-v1:{}", evaluation.model_sha256);
     let receipt_identity = OracleReceiptIdentity::new(fit_id, split_id);
     let mut finding = source.finding("Held-out numeric evaluation", if evaluation.qualified {
@@ -662,7 +638,7 @@ mod tests {
         let primary = extract_receipt_identity(&findings[0]);
         let sensitivity = extract_receipt_identity(&findings[1]);
         assert!(primary.fit_id.starts_with("oracle-fit-v1:"));
-        assert!(primary.split_id.starts_with("oracle-split-v1:"));
+        assert!(primary.split_id.starts_with("oracle-split-v2:"));
         assert_ne!(primary.fit_id, primary.split_id);
         assert_eq!(primary, sensitivity);
     }

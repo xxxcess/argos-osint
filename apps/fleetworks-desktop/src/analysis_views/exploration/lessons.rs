@@ -130,7 +130,23 @@ fn switch(questions: bool) -> impl Fn(&mut State, &mut Tx) {
     }
 }
 
-pub(super) fn footer(questions: bool, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(super) fn result_footer(
+    evidence: El,
+    width: f32,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    if width >= 690.0 {
+        return footer(false, Some(evidence), preferences, kit);
+    }
+    rune::col()
+        .w_full()
+        .gap(if width < 540.0 { 6.0 } else { 10.0 })
+        .child(evidence)
+        .child(footer(false, None, preferences, kit))
+}
+
+fn footer(questions: bool, evidence: Option<El>, preferences: ViewPreferences, kit: &Kit) -> El {
     let action = if questions {
         ActionButton::new("Back")
             .key(RESULT)
@@ -150,6 +166,10 @@ pub(super) fn footer(questions: bool, preferences: ViewPreferences, kit: &Kit) -
             .child(progress)
             .child(rune::spacer())
             .child(rune::row().w(76.0))
+    } else if let Some(evidence) = evidence {
+        nav.child(rune::row().w(0.0).grow(1.0).child(evidence))
+            .child(progress)
+            .child(rune::row().w(0.0).grow(1.0).justify_end().child(action))
     } else {
         nav.child(rune::row().w(76.0))
             .child(rune::spacer())
@@ -243,5 +263,5 @@ pub(super) fn questions(
         .child(lesson_heading("What can you explore next?", kit))
         .child(line("Choose a question about this saved result.", kit).wrap())
         .child(branches(source, actions, width, kit))
-        .child(footer(true, preferences, kit))
+        .child(footer(true, None, preferences, kit))
 }

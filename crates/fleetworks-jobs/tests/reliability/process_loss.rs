@@ -237,6 +237,7 @@ async fn abrupt_worker_loss() -> Result<()> {
     if let Ok(boundary) = std::env::var(CHILD) {
         return worker(Path::new("jobs.sqlite3"), &boundary).await;
     }
+    let _io = super::FIXTURE_IO.write().await;
     let exe = std::env::current_exe()?;
     for boundary in [
         "before_claim",
@@ -294,7 +295,8 @@ async fn abrupt_worker_loss() -> Result<()> {
             let elapsed = start.elapsed();
             ensure!(
                 elapsed <= RECOVERY_BUDGET,
-                "{trial_id}: recovery took {elapsed:?}, exceeding {RECOVERY_BUDGET:?}"
+                "{trial_id}: recovery took {elapsed:?} through {}, exceeding {RECOVERY_BUDGET:?}",
+                progress.stage.get()
             );
             peak = peak.max(elapsed);
             tokio::task::spawn_blocking(move || dir.close())

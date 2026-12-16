@@ -46,6 +46,13 @@ enum ComputeSource {
     Mixed(Box<engine::FullSource>, SourceWindow),
 }
 
+fn spawn_analysis_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let decoding = engine::decoding();
+    tokio::task::spawn_blocking(move || engine::decode_sync(decoding, work))
+}
+
 fn interrupted() -> DurableToolOutcome {
     DurableToolOutcome::Failed {
         reason: "analysis_interrupted",
@@ -117,6 +124,7 @@ async fn read_window(
                 "analysis_source_count_changed"
             );
             window.total_rows = Some(total);
+            window.dataset.row_count = Some(total);
         }
         let cpu = CpuSlice::start(grant.map_or(1_000, |grant| grant.checkpoint_cpu()));
         for row in page.rows {
@@ -135,6 +143,7 @@ async fn read_window(
                 "analysis_source_count_changed"
             );
             window.total_rows = Some(total);
+            window.dataset.row_count = Some(total);
             break;
         };
         if window.rows.len() == engine::MAX_ANALYSIS_ROWS {
@@ -197,7 +206,7 @@ async fn read_full(
         );
         let cancel = Arc::clone(cancel);
         let millicores = grant.map_or(1_000, |grant| grant.checkpoint_cpu());
-        source = tokio::task::spawn_blocking(move || -> Result<_> {
+        source = spawn_analysis_blocking(move || -> Result<_> {
             let mut cpu = CpuSlice::start(millicores);
             source
                 .observe_page(&page.rows)
@@ -309,11 +318,26 @@ pub(super) async fn execute(
     cancel: &Arc<AtomicBool>,
     grant: Option<&Arc<Grant>>,
 ) -> Result<DurableToolOutcome> {
-    let Some((owner, mut run)) = analysis::run_for_worker(repo, &lease.task.job_id).await? else {
+    let Some((owner, run)) = analysis::run_for_worker(repo, &lease.task.job_id).await? else {
         return Ok(DurableToolOutcome::Failed {
             reason: "analysis_plan_missing",
         });
     };
+    engine::with_decoding(
+        run.decoding,
+        Box::pin(execute_plan(repo, lease, cancel, grant, owner, run)),
+    )
+    .await
+}
+
+async fn execute_plan(
+    repo: &Repository,
+    lease: &DeliveryLease,
+    cancel: &Arc<AtomicBool>,
+    grant: Option<&Arc<Grant>>,
+    owner: String,
+    mut run: AnalysisRun,
+) -> Result<DurableToolOutcome> {
     let Some(work) = planned_work(&run) else {
         return Ok(DurableToolOutcome::Failed {
             reason: "analysis_plan_invalid",
@@ -418,7 +442,7 @@ pub(super) async fn execute(
             .collect();
         let millicores = grant.map_or(1_000, |grant| grant.checkpoint_cpu());
         let phase_cancel = Arc::clone(cancel);
-        let task = tokio::task::spawn_blocking(move || {
+        let task = spawn_analysis_blocking(move || {
             let mut cpu = CpuSlice::start(millicores);
             let output = match input.as_ref() {
                 ComputeSource::Full(source) => source.run_stage(stage, lens, &upstream),
@@ -530,6 +554,9 @@ pub(super) async fn execute(
         for finding in &mut output.findings {
             if finding.coverage.is_none() {
                 finding.coverage = output.receipt.coverage;
+            }
+            if let Some(provenance) = &mut finding.provenance {
+                provenance.owner.clone_from(&owner);
             }
         }
         engine::identify_findings(&run.job_id, &mut output.findings)?;

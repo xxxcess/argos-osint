@@ -1,5 +1,10 @@
 //! Bounded, reproducible V4 episodes recorded from each acting unit's perspective.
 
+mod timing;
+mod visibility;
+
+use timing::{DecisionTimes, ModeTiming};
+
 use std::io::Write;
 use std::time::Instant;
 
@@ -9,6 +14,7 @@ use anyhow::Result;
 use clap::ValueEnum;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::DecisionSource;
+use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::GameMode;
 use fleetworks_contracts::bbk::Outcome;
 use fleetworks_contracts::bbk::RosterEntry;
@@ -178,6 +184,7 @@ struct PlayedGame {
     completed_turns: u32,
     scores: [u16; 2],
     traversable_cells: u16,
+    replay: Option<MatchReplay>,
 }
 
 #[derive(Serialize)]
@@ -209,6 +216,8 @@ struct MatchRecord {
     control_scores: Option<[u16; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     traversable_cells: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<MatchReplay>,
 }
 
 #[derive(Serialize)]
@@ -294,6 +303,36 @@ struct PairedResults {
     matches: Vec<MatchRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     evaluation: Option<Evaluation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    classic_replay: Option<ClassicReplay>,
+}
+
+#[derive(Default, Serialize)]
+struct ClassicReplay {
+    matches_checked: u64,
+    commands_replayed: u64,
+    events_compared: u64,
+    visibility_decisions: u64,
+    hidden_mutations: u64,
+    /// A divergence aborts the benchmark before it can emit a report.
+    replay_divergences: u64,
+    visibility_divergences: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct MatchReplay {
+    commands_replayed: u64,
+    events_compared: u64,
+    final_state_sha256: String,
+    visibility_decisions: u64,
+    hidden_mutations: u64,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PairedRun {
+    TrainingWithCritic,
+    BenchmarkNeural,
+    Other,
 }
 
 /// Additional evidence only for a successful neural benchmark against the
@@ -304,33 +343,6 @@ struct Evaluation {
     max_actions_per_unit_turn: usize,
     strict_choices: bool,
     modes: Vec<ModeTiming>,
-}
-
-#[derive(Serialize)]
-struct ModeTiming {
-    mode: GameMode,
-    /// Policy order is always [candidate, planner], independent of seats.
-    decisions: [usize; 2],
-    p95_decision_us: [u64; 2],
-}
-
-#[derive(Clone, Default)]
-struct DecisionTimes([Vec<u64>; 2]);
-
-impl DecisionTimes {
-    fn summarize(self, mode: GameMode) -> ModeTiming {
-        let decisions = self.0.each_ref().map(Vec::len);
-        let p95_decision_us = self.0.map(|mut times| {
-            times.sort_unstable();
-            let rank = (times.len() * 95).div_ceil(100).saturating_sub(1);
-            times.get(rank).copied().unwrap_or_default()
-        });
-        ModeTiming {
-            mode,
-            decisions,
-            p95_decision_us,
-        }
-    }
 }
 
 pub(crate) fn simulate(
@@ -351,9 +363,15 @@ pub(crate) fn simulate(
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
         let (config, state) = match_start(game, seed, split, &pairs, ModeSuite::ClassicControl);
-        let played = play(game, config, state, &mut transitions, None, |_, _, _, _| {
-            Ok(0)
-        })?;
+        let played = play(
+            game,
+            config,
+            state,
+            &mut transitions,
+            None,
+            DecisionChecks::default(),
+            |_, _, _, _| Ok(0),
+        )?;
         report.modes[game as usize % GameMode::ALL.len()].record(config, played);
     }
     Ok(report)
@@ -384,7 +402,7 @@ pub(crate) fn benchmark_policy(
         Split::HeldOut,
         None,
         None,
-        false,
+        PairedRun::Other,
         |_, _, observation, candidates, _, _| policy.choose(observation, candidates),
     )?;
     Ok(BenchmarkReport {
@@ -422,15 +440,14 @@ pub(crate) fn benchmark_neural(
     mut worker: Worker,
     mut opponent: Option<Worker>,
 ) -> Result<NeuralBenchmarkReport> {
-    let time_decisions = opponent.is_none();
     let results = paired_games(
         schedule,
         Split::HeldOut,
         None,
         opponent.as_mut(),
-        time_decisions,
+        PairedRun::BenchmarkNeural,
         |game, _, observation, candidates, forced, _| {
-            worker.choose(game, observation, candidates, forced, None)
+            worker.choose(game, observation, candidates, forced)
         },
     )?;
     let inference = worker.finish()?;
@@ -459,13 +476,17 @@ pub(crate) fn write_neural_rollout(
         Split::Train,
         Some(&mut *output),
         opponent.as_mut(),
-        false,
-        |game, state, observation, candidates, forced, output| {
-            let rollout = output.map(|output| RolloutLog {
-                output,
-                critic_state: centralized_critic.then(|| critic_state(state, observation)),
-            });
-            worker.choose(game, observation, candidates, forced, rollout)
+        if centralized_critic {
+            PairedRun::TrainingWithCritic
+        } else {
+            PairedRun::Other
+        },
+        |game, critic_state, observation, candidates, forced, output| {
+            let rollout = RolloutLog {
+                output: output.context("training rollout needs an output writer")?,
+                critic_state,
+            };
+            worker.choose_for_rollout(game, observation, candidates, forced, rollout)
         },
     )?;
     worker.finish()?;
@@ -492,6 +513,7 @@ fn planner_games(
             start,
             &mut None,
             None,
+            DecisionChecks::default(),
             |_, observation, candidates, forced| {
                 observe(game, observation, candidates, forced)?;
                 Ok(0)
@@ -506,10 +528,10 @@ fn paired_games(
     split: Split,
     mut rollout: Option<&mut dyn Write>,
     mut opponent: Option<&mut Worker>,
-    time_decisions: bool,
+    run: PairedRun,
     mut choose: impl FnMut(
         u32,
-        &GameState,
+        Option<[f32; 16]>,
         &UnitObservation,
         &[PrimitiveCandidate],
         bool,
@@ -524,9 +546,17 @@ fn paired_games(
     } = schedule;
     let modes = mode_suite.modes();
     let learned_opponent = opponent.is_some();
+    let benchmark_neural = run == PairedRun::BenchmarkNeural;
+    let centralized_critic = run == PairedRun::TrainingWithCritic;
+    ensure!(
+        !centralized_critic || (split == Split::Train && rollout.is_some()),
+        "critic features require a training rollout"
+    );
+    let time_decisions = benchmark_neural && !learned_opponent;
     let mut timings = time_decisions.then(|| vec![DecisionTimes::default(); modes.len()]);
     let mut report = PairedResults {
         evaluation: None,
+        classic_replay: benchmark_neural.then(ClassicReplay::default),
         held_out_pairs: pairs,
         by_mode: modes
             .iter()
@@ -540,7 +570,9 @@ fn paired_games(
         "the selected split has an empty roster pool"
     );
     for pair in 0..pairs {
-        let (config, start) = match_start(pair, seed, split, &pools, mode_suite);
+        let setup = match_setup(pair, seed, split, &pools, mode_suite);
+        let (start, initial_events) = setup.start();
+        let config = setup.config;
         let start_sha256 = start.canonical_hash();
         let squad_size = squads.then(|| start.order[0].len());
         for gnn_seat in Team::BOTH {
@@ -553,14 +585,19 @@ fn paired_games(
                 timings
                     .as_mut()
                     .map(|times| (&mut times[pair as usize % modes.len()], gnn_seat)),
-                |state, observation, candidates, forced| {
+                DecisionChecks {
+                    replay: (benchmark_neural && config.mode == GameMode::Classic)
+                        .then(|| ReplayTranscript::new(&setup, &start, &initial_events)),
+                    critic_for: centralized_critic.then_some(gnn_seat),
+                },
+                |critic, observation, candidates, forced| {
                     if observation.unit.team == gnn_seat {
                         let output = rollout
                             .as_mut()
                             .map(|writer| &mut **writer as &mut dyn Write);
-                        choose(game_index, state, observation, candidates, forced, output)
+                        choose(game_index, critic, observation, candidates, forced, output)
                     } else if let Some(opponent) = opponent.as_deref_mut() {
-                        opponent.choose(game_index, observation, candidates, forced, None)
+                        opponent.choose(game_index, observation, candidates, forced)
                     } else {
                         Ok(0)
                     }
@@ -587,6 +624,13 @@ fn paired_games(
                 )?;
             }
             report.by_mode[pair as usize % modes.len()].record(&result);
+            if let (Some(total), Some(replay)) = (&mut report.classic_replay, &game.replay) {
+                total.matches_checked += 1;
+                total.commands_replayed += replay.commands_replayed;
+                total.events_compared += replay.events_compared;
+                total.visibility_decisions += replay.visibility_decisions;
+                total.hidden_mutations += replay.hidden_mutations;
+            }
             report.matches.push(MatchRecord {
                 pair,
                 start_sha256: start_sha256.clone(),
@@ -602,6 +646,7 @@ fn paired_games(
                     .then_some(game.scores),
                 traversable_cells: (time_decisions && config.mode == GameMode::Discovery)
                     .then_some(game.traversable_cells),
+                replay: game.replay,
             });
         }
     }
@@ -677,6 +722,30 @@ fn match_start(
     pairs: &[Vec<Pair>; 2],
     mode_suite: ModeSuite,
 ) -> (SimulationConfig, GameState) {
+    let setup = match_setup(game, seed, split, pairs, mode_suite);
+    (setup.config, setup.start().0)
+}
+
+struct MatchSetup {
+    config: SimulationConfig,
+    seed: u64,
+    rosters: [Vec<RosterEntry>; 2],
+}
+
+impl MatchSetup {
+    fn start(&self) -> (GameState, Vec<EventRecord>) {
+        let [p1, p2] = &self.rosters;
+        GameState::new_with_simulation(p1, p2, self.seed, self.config)
+    }
+}
+
+fn match_setup(
+    game: u32,
+    seed: u64,
+    split: Split,
+    pairs: &[Vec<Pair>; 2],
+    mode_suite: ModeSuite,
+) -> MatchSetup {
     let modes = mode_suite.modes();
     let mode_index = game as usize % modes.len();
     let round = game as usize / modes.len();
@@ -699,9 +768,11 @@ fn match_start(
     let pool = &pairs[(round + sweep) % pairs.len()];
     let pair = &pool[random.index(pool.len())];
     let swap_seats = !(round / pairs.len() + sweep / 2).is_multiple_of(2);
-    let [p1, p2] = rosters(pair, swap_seats, &mut random);
-    let state = GameState::new_with_simulation(&p1, &p2, game_seed, config).0;
-    (config, state)
+    MatchSetup {
+        config,
+        seed: game_seed,
+        rosters: rosters(pair, swap_seats, &mut random),
+    }
 }
 
 fn pair_pool(suite: Suite, split: Split) -> Vec<Pair> {
@@ -729,14 +800,124 @@ fn rosters(pair: &Pair, swap_seats: bool, random: &mut matches::Random) -> [Vec<
     rosters
 }
 
+struct RecordedCommand {
+    unit: String,
+    expected_revision: u64,
+    controller_epoch: u64,
+    source: DecisionSource,
+    command: Command,
+    events: Vec<EventRecord>,
+}
+
+struct ReplayTranscript<'a> {
+    setup: &'a MatchSetup,
+    start: &'a GameState,
+    initial_events: &'a [EventRecord],
+    commands: Vec<RecordedCommand>,
+    visibility_decisions: u64,
+    hidden_mutations: u64,
+}
+
+impl<'a> ReplayTranscript<'a> {
+    fn new(setup: &'a MatchSetup, start: &'a GameState, initial_events: &'a [EventRecord]) -> Self {
+        Self {
+            setup,
+            start,
+            initial_events,
+            commands: Vec::new(),
+            visibility_decisions: 0,
+            hidden_mutations: 0,
+        }
+    }
+
+    fn record(&mut self, actor: &Actor<'_>, command: &Command, events: Vec<EventRecord>) {
+        self.commands.push(RecordedCommand {
+            unit: actor.unit.to_owned(),
+            expected_revision: actor.expected_revision,
+            controller_epoch: actor.controller_epoch,
+            source: actor.source,
+            command: command.clone(),
+            events,
+        });
+    }
+
+    fn verify(&self, game: u32, decisions: u64, final_state: &GameState) -> Result<MatchReplay> {
+        ensure!(
+            self.commands.len() as u64 == decisions,
+            "Classic replay divergence in game {game}: command count differs from decisions"
+        );
+        let (mut state, initial_events) = self.setup.start();
+        ensure!(
+            &state == self.start,
+            "Classic replay divergence in game {game}: initial state differs"
+        );
+        ensure!(
+            initial_events.as_slice() == self.initial_events,
+            "Classic replay divergence in game {game}: initial events differ"
+        );
+        let mut commands_replayed = 0;
+        let mut events_compared = initial_events.len() as u64;
+        for (index, entry) in self.commands.iter().enumerate() {
+            let actor = Actor {
+                unit: &entry.unit,
+                expected_revision: entry.expected_revision,
+                controller_epoch: entry.controller_epoch,
+                source: entry.source,
+            };
+            let step = state
+                .apply(&RULESET_V4, &actor, &entry.command)
+                .map_err(|reason| {
+                    anyhow::anyhow!(
+                    "Classic replay divergence in game {game}: command {index} was rejected ({})",
+                    reason.message(),
+                )
+                })?;
+            ensure!(
+                step.events == entry.events,
+                "Classic replay divergence in game {game}: events differ at command {index}"
+            );
+            commands_replayed += 1;
+            events_compared += step.events.len() as u64;
+            state = step.state;
+        }
+        ensure!(
+            &state == final_state,
+            "Classic replay divergence in game {game}: final state differs"
+        );
+        Ok(MatchReplay {
+            commands_replayed,
+            events_compared,
+            final_state_sha256: state.canonical_hash(),
+            visibility_decisions: self.visibility_decisions,
+            hidden_mutations: self.hidden_mutations,
+        })
+    }
+}
+
+#[derive(Default)]
+struct DecisionChecks<'a> {
+    replay: Option<ReplayTranscript<'a>>,
+    critic_for: Option<Team>,
+}
+
 fn play(
     game: u32,
     config: SimulationConfig,
     mut state: GameState,
     transitions: &mut Option<&mut dyn Write>,
     mut timing: Option<(&mut DecisionTimes, Team)>,
-    mut choose: impl FnMut(&GameState, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
+    checks: DecisionChecks<'_>,
+    mut choose: impl FnMut(
+        Option<[f32; 16]>,
+        &UnitObservation,
+        &[PrimitiveCandidate],
+        bool,
+    ) -> Result<usize>,
 ) -> Result<PlayedGame> {
+    let DecisionChecks {
+        mut replay,
+        critic_for,
+    } = checks;
     let mut actions_this_turn = 0;
     let mut completed_turns = 0;
     let mut final_scores = [0; 2];
@@ -764,15 +945,24 @@ fn play(
             0..candidates.len()
         };
         let choices = &candidates[eligible.clone()];
-        let selected = choose(&state, &observation, choices, forced)?;
+        // Only a training rollout can request privileged critic features.
+        // Benchmark actors never receive an engine state reference.
+        let critic =
+            (critic_for == Some(observation.unit.team)).then(|| critic_state(&state, &observation));
+        let selected = choose(critic, &observation, choices, forced)?;
         if let (Some(started), Some((times, candidate))) = (started, timing.as_mut()) {
             let slot = usize::from(observation.unit.team != *candidate);
-            times.0[slot].push(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+            times.record(slot, started.elapsed());
         }
         let command = &choices
             .get(selected)
             .context("invalid policy choice")?
             .command;
+        if let Some(replay) = replay.as_mut() {
+            replay.hidden_mutations +=
+                visibility::audit(game, &state, &observation, choices, forced)? as u64;
+            replay.visibility_decisions += 1;
+        }
         let selected = eligible.start + selected;
         let actor = Actor {
             unit: &unit.id,
@@ -816,6 +1006,9 @@ fn play(
             serde_json::to_writer(&mut *writer, &transition)?;
             writer.write_all(b"\n")?;
         }
+        if let Some(replay) = replay.as_mut() {
+            replay.record(&actor, command, step.events);
+        }
         decisions += 1;
         actions_this_turn = if closed_turn {
             0
@@ -830,6 +1023,9 @@ fn play(
         completed_turns,
         scores: final_scores,
         traversable_cells,
+        replay: replay
+            .map(|replay| replay.verify(game, decisions, &state))
+            .transpose()?,
     })
 }
 
@@ -924,7 +1120,7 @@ mod tests {
             Split::Train,
             Some(&mut output),
             None,
-            false,
+            PairedRun::Other,
             |game, _, observation, _, _, writer| {
                 neural_benchmark::write_message(
                     writer.expect("rollout logger receives each neural decision"),
@@ -987,8 +1183,11 @@ mod tests {
             Split::HeldOut,
             None,
             None,
-            true,
-            |_, _, _, _, _, _| Ok(0),
+            PairedRun::BenchmarkNeural,
+            |_, critic, _, _, _, _| {
+                assert!(critic.is_none());
+                Ok(0)
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1000,6 +1199,13 @@ mod tests {
             [GameMode::Classic, GameMode::Control, GameMode::Discovery],
         );
         assert_eq!(results.matches.len(), 6);
+        let classic_replay = results.classic_replay.as_ref().unwrap();
+        assert_eq!(classic_replay.matches_checked, 2);
+        assert_eq!(classic_replay.replay_divergences, 0);
+        assert_eq!(classic_replay.visibility_divergences, 0);
+        let mut classic_commands = 0;
+        let mut classic_events = 0;
+        let mut classic_hidden_mutations = 0;
         for (pair, games) in results.matches.chunks_exact(2).enumerate() {
             let mode = ModeSuite::All.modes()[pair];
             let timing = &results.evaluation.as_ref().unwrap().modes[pair];
@@ -1018,7 +1224,75 @@ mod tests {
             assert!(games.iter().all(|game| game.pair == pair as u32
                 && game.mode == mode
                 && game.objective_scores.is_some() == (mode == GameMode::Discovery)));
+            for game in games {
+                assert_eq!(game.replay.is_some(), mode == GameMode::Classic);
+                if let Some(replay) = &game.replay {
+                    assert_eq!(replay.commands_replayed, game.decisions);
+                    assert_eq!(replay.visibility_decisions, game.decisions);
+                    assert!(replay.events_compared > replay.commands_replayed);
+                    assert_eq!(replay.final_state_sha256.len(), 64);
+                    classic_commands += replay.commands_replayed;
+                    classic_events += replay.events_compared;
+                    classic_hidden_mutations += replay.hidden_mutations;
+                }
+            }
         }
+        assert_eq!(classic_replay.commands_replayed, classic_commands);
+        assert_eq!(classic_replay.events_compared, classic_events);
+        assert_eq!(classic_replay.visibility_decisions, classic_commands);
+        assert_eq!(classic_replay.hidden_mutations, classic_hidden_mutations);
+    }
+
+    #[test]
+    fn classic_replay_rejects_divergent_commands_events_and_final_state() {
+        let schedule = MatchSchedule::new(1, 42, ModeSuite::ClassicControl, false).unwrap();
+        let pools = schedule.pools(Split::HeldOut);
+        let setup = match_setup(
+            0,
+            schedule.seed,
+            Split::HeldOut,
+            &pools,
+            schedule.mode_suite,
+        );
+        let (start, initial_events) = setup.start();
+        let mut transcript = ReplayTranscript::new(&setup, &start, &initial_events);
+        let actor = Actor {
+            unit: &start.active().unwrap().id,
+            expected_revision: start.revision,
+            controller_epoch: start.controller_epoch,
+            source: DecisionSource::Fallback,
+        };
+        let command = Command::EndTurn;
+        let step = start.apply(&RULESET_V4, &actor, &command).unwrap();
+        let events_compared = (initial_events.len() + step.events.len()) as u64;
+        let final_state = step.state;
+        transcript.record(&actor, &command, step.events);
+
+        let replay = transcript.verify(0, 1, &final_state).unwrap();
+        assert_eq!(replay.commands_replayed, 1);
+        assert_eq!(replay.events_compared, events_compared);
+        assert_eq!(replay.final_state_sha256, final_state.canonical_hash());
+
+        let rejection = |transcript: &ReplayTranscript<'_>, decisions, end: &GameState| {
+            transcript
+                .verify(0, decisions, end)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(rejection(&transcript, 2, &final_state).contains("command count"));
+        assert!(rejection(&transcript, 1, &start).contains("final state differs"));
+        transcript.initial_events = &[];
+        assert!(rejection(&transcript, 1, &final_state).contains("initial events differ"));
+        transcript.initial_events = &initial_events;
+
+        transcript.commands[0].events[0].seq += 1;
+        assert!(rejection(&transcript, 1, &final_state).contains("events differ at command 0"));
+        transcript.commands[0].events[0].seq -= 1;
+
+        transcript.commands[0].command = Command::Attack {
+            target: "missing-target".to_owned(),
+        };
+        assert!(rejection(&transcript, 1, &final_state).contains("command 0 was rejected"));
     }
 
     #[test]

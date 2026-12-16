@@ -1893,72 +1893,151 @@ mod tests {
 
     #[cfg(all(feature = "embedded", unix))]
     #[tokio::test]
-    async fn configured_policy_executes_a_model_choice_and_replays_its_provenance() {
+    async fn corrupt_policy_falls_back_and_saved_replays_survive_model_restore() {
+        use super::BbkService;
+        use argos_osint_core::storage::open::Target;
+        use argos_osint_core::storage::repo::Repository;
         use fleetworks_contracts::bbk::AutopilotRequest;
+        use fleetworks_contracts::bbk::CommandReceipt;
+        use fleetworks_contracts::bbk::HistoryQuery;
         use fleetworks_contracts::bbk::SessionCreateRequest;
         use fleetworks_contracts::bbk::SimulationConfig;
+        use sha2::Digest as _;
+        use sha2::Sha256;
+
+        async fn play(
+            service: &BbkService,
+            session_request: &str,
+        ) -> (AutopilotRequest, CommandReceipt) {
+            let view = service
+                .create(
+                    "ws-a",
+                    SessionCreateRequest {
+                        request_id: session_request.into(),
+                        name: None,
+                        p1: vec![RosterEntry::new(UnitKind::Knight, true)],
+                        p2: vec![RosterEntry::new(UnitKind::Knight, true)],
+                        simulation: Some(SimulationConfig::default()),
+                    },
+                    service.availability(),
+                )
+                .await
+                .unwrap();
+            let request = AutopilotRequest {
+                session: view.session,
+                perspective: view.first_team,
+                expected_revision: view.revision,
+                request_id: "chosen-turn".into(),
+                controller_epoch: view.controller_epoch,
+            };
+            let receipt = service
+                .autopilot("ws-a", request.clone(), service.availability())
+                .await
+                .unwrap();
+            (request, receipt)
+        }
 
         let root = tempfile::tempdir().unwrap();
-        let repo = argos_osint_core::storage::repo::Repository::connect(
-            &argos_osint_core::storage::open::Target::Embedded {
-                path: root.path().join("db"),
-            },
-            "argos",
-            "bbk_neural_policy",
-        )
-        .await
-        .unwrap();
+        let target = Target::Embedded {
+            path: root.path().join("db"),
+        };
+        let repo = Repository::connect(&target, "argos", "bbk_neural_policy")
+            .await
+            .unwrap();
         // With only its own Knight in sight, END_TURN precedes all MOVE options
         // on the canonical wire even when a move ranks first in the planner.
         let paths = super::neural_worker::fake_policy_paths(root.path(), r#"{"selected":0}"#);
-        let service = super::BbkService::with_neural_policy(repo.clone(), paths);
+        let service = BbkService::with_neural_policy(repo.clone(), paths.clone());
         assert!(service.start().await);
-        let view = service
-            .create(
-                "ws-a",
-                SessionCreateRequest {
-                    request_id: "learned-simulation".into(),
-                    name: None,
-                    p1: vec![RosterEntry::new(UnitKind::Knight, true)],
-                    p2: vec![RosterEntry::new(UnitKind::Knight, true)],
-                    simulation: Some(SimulationConfig::default()),
-                },
-                service.availability(),
-            )
-            .await
-            .unwrap();
-        let request = AutopilotRequest {
-            session: view.session,
-            perspective: view.first_team,
-            expected_revision: view.revision,
-            request_id: "chosen-turn".into(),
-            controller_epoch: view.controller_epoch,
-        };
-        let receipt = service
-            .autopilot("ws-a", request.clone(), service.availability())
-            .await
-            .unwrap();
-        assert_eq!(receipt.accepted, 1);
-        assert_eq!(receipt.source, DecisionSource::Autopilot);
+        let (learned_request, learned) = play(&service, "learned-simulation").await;
+        assert_eq!(learned.accepted, 1);
+        assert_eq!(learned.source, DecisionSource::Autopilot);
         assert_eq!(
-            receipt.autopilot[0].chosen().unwrap().commands,
+            learned.autopilot[0].chosen().unwrap().commands,
             [Command::EndTurn]
         );
-        let provenance = receipt.autopilot[0].policy.as_ref().unwrap();
+        let provenance = learned.autopilot[0].policy.as_ref().unwrap();
         assert_eq!(provenance.model_version, Some(1));
-        assert_eq!(provenance.checksum.as_ref().unwrap().len(), 64);
+        let initial_checksum = format!(
+            "{:x}",
+            Sha256::digest(std::fs::read(&paths.checkpoint).unwrap())
+        );
+        assert_eq!(
+            provenance.checksum.as_deref(),
+            Some(initial_checksum.as_str())
+        );
         assert!(provenance.fallback.is_none());
+        service.stop();
+        drop(service);
 
-        let reopened = super::BbkService::new(repo);
-        assert!(reopened.start().await);
-        let replay = reopened
-            .autopilot("ws-a", request, reopened.availability())
+        // An empty checkpoint fails runtime validation before the fake worker can start.
+        std::fs::write(&paths.checkpoint, b"").unwrap();
+        let service = BbkService::with_neural_policy(repo, paths.clone());
+        assert!(service.start().await);
+        let (fallback_request, fallback) = play(&service, "corrupt-simulation").await;
+        assert!(fallback.accepted > 0);
+        assert_eq!(fallback.source, DecisionSource::Fallback);
+        assert!(!fallback.autopilot.is_empty());
+        for decision in &fallback.autopilot {
+            assert_eq!(decision.source, DecisionSource::Fallback);
+            let policy = decision.policy.as_ref().unwrap();
+            assert_eq!(policy.fallback, Some(FallbackReason::InvalidPolicy));
+            assert_eq!(policy.model_version, None);
+            assert_eq!(policy.checksum, None);
+        }
+        let history_query = HistoryQuery {
+            session: fallback_request.session.clone(),
+            perspective: fallback_request.perspective,
+            public_view: false,
+            after_turn: None,
+            limit: None,
+        };
+        let saved = service
+            .history("ws-a", history_query.clone())
             .await
             .unwrap();
-        assert!(replay.replayed);
-        assert_eq!(replay.source, DecisionSource::Autopilot);
-        assert_eq!(replay.revision, receipt.revision);
-        assert_eq!(replay.autopilot, receipt.autopilot);
+        let last = saved.turns.last().unwrap();
+        assert_eq!(last.source, DecisionSource::Fallback);
+        assert_eq!(last.autopilot, fallback.autopilot);
+        service.stop();
+        drop(service);
+
+        let repo = Repository::connect(&target, "argos", "bbk_neural_policy")
+            .await
+            .unwrap();
+        let reopened = BbkService::with_neural_policy(repo.clone(), paths.clone());
+        assert!(reopened.start().await);
+        assert_eq!(
+            reopened.history("ws-a", history_query).await.unwrap(),
+            saved
+        );
+        for (request, original) in [(learned_request, learned), (fallback_request, fallback)] {
+            let replay = reopened
+                .autopilot("ws-a", request, reopened.availability())
+                .await
+                .unwrap();
+            assert!(replay.replayed);
+            assert_eq!(replay.accepted, original.accepted);
+            assert_eq!(replay.source, original.source);
+            assert_eq!(replay.revision, original.revision);
+            assert_eq!(replay.autopilot, original.autopilot);
+        }
+        reopened.stop();
+
+        let restored_weights = b"restored local test checkpoint";
+        std::fs::write(&paths.checkpoint, restored_weights).unwrap();
+        let restored_checksum = format!("{:x}", Sha256::digest(restored_weights));
+        assert_ne!(initial_checksum, restored_checksum);
+        let service = BbkService::with_neural_policy(repo, paths);
+        assert!(service.start().await);
+        let (_, restored) = play(&service, "restored-simulation").await;
+        assert_eq!(restored.source, DecisionSource::Autopilot);
+        let provenance = restored.autopilot[0].policy.as_ref().unwrap();
+        assert_eq!(
+            provenance.checksum.as_deref(),
+            Some(restored_checksum.as_str())
+        );
+        assert!(provenance.fallback.is_none());
     }
 
     #[test]

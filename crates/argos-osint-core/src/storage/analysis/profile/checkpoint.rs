@@ -14,6 +14,11 @@ pub(super) const POLICY_VERSION: &str = "dataset-profile-v2";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Checkpoint {
+    #[serde(
+        default,
+        skip_serializing_if = "fleetworks_contracts::analysis::StudioDecoding::is_baseline"
+    )]
+    pub(super) decoding: fleetworks_contracts::analysis::StudioDecoding,
     pub(super) scope: AnalysisScope,
     pub(super) job_id: String,
     pub(super) rows_profiled: u64,
@@ -33,6 +38,7 @@ impl Checkpoint {
         Self {
             scope,
             job_id,
+            decoding: crate::analysis::decoding(),
             rows_profiled: 0,
             total_rows: dataset.row_count,
             stored_value_bytes: 0,

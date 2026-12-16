@@ -87,6 +87,7 @@ fn corroborated_pairs_survive_renaming_and_reordering_through_publication() {
                 &scope,
                 "Field evidence".into(),
                 Some(&policy),
+                crate::analysis::ProposalLimit::One,
                 None,
             )
             .unwrap()

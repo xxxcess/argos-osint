@@ -1,10 +1,11 @@
 //! Reopen SQLite after a worker exits without unwinding or closing the WAL.
 //! This exercises Jobs publication, not a transaction in another datastore.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use fleetworks_jobs::{Command, Lease, OutboxEntry, Response, Store};
 use serde_json::json;
 use tokio::time;
@@ -12,6 +13,7 @@ use tokio::time;
 use super::{claim_for_owner, exec, owned_submit};
 
 const LEASE_MS: i64 = 500;
+const RECOVERY_BUDGET: Duration = Duration::from_millis(2 * LEASE_MS as u64);
 const TRIALS: usize = 25;
 const LOST: i32 = 86;
 const CHILD: &str = "FLEETWORKS_JOBS_LOSS_BOUNDARY";
@@ -139,13 +141,21 @@ async fn worker(path: &Path, boundary: &str) -> Result<()> {
     std::process::exit(LOST)
 }
 
-async fn recover(path: &Path, boundary: &str) -> Result<()> {
+struct RecoveryProgress {
+    stage: Cell<&'static str>,
+    lease_until_ms: Cell<Option<i64>>,
+}
+
+async fn recover(path: &Path, boundary: &str, progress: &RecoveryProgress) -> Result<()> {
+    progress.stage.set("reopen SQLite store");
     let store = Store::open(path).await?;
     if boundary == "after_claim" || boundary == "cancelled" {
         // Use the persisted worker token, including its exact epoch.
+        progress.stage.set("read worker lease receipt");
         let (old, claim_started): (Lease, i64) =
             serde_json::from_slice(&tokio::fs::read(path.with_extension("lease")).await?)?;
         if boundary == "after_claim" {
+            progress.stage.set("read persisted task and lease");
             let Response::Tasks(tasks) = exec(
                 &store,
                 "",
@@ -160,31 +170,44 @@ async fn recover(path: &Path, boundary: &str) -> Result<()> {
             };
             assert_eq!(tasks[0].lease().as_ref(), Some(&old));
             let expiry = tasks[0].lease_until.unwrap();
+            progress.lease_until_ms.set(Some(expiry));
+            progress.stage.set("wait for original lease expiry");
             while now() < expiry {
                 time::sleep(Duration::from_millis((expiry - now()).max(1) as u64)).await;
             }
             // An expired token must fail even before the reaper changes state.
+            progress.stage.set("reject expired lease before reaping");
             finish(&store, "expired", old.clone(), false).await?;
+            progress.stage.set("reap expired lease");
             assert_eq!(
                 exec(&store, "reap", now(), Command::Reap).await?,
                 Response::Count(1)
             );
         } else {
+            progress
+                .stage
+                .set("verify cancellation before lease expiry");
             ensure!(
                 now() < claim_started + LEASE_MS,
                 "cannot distinguish cancellation from expiry"
             );
         }
+        progress.stage.set("reject stale lease");
         finish(&store, "stale", old, false).await?;
     }
     if matches!(boundary, "before_claim" | "after_claim") {
+        progress.stage.set("claim replacement task");
         let lease = claim(&store, "replacement").await?;
+        progress.stage.set("complete replacement task");
         finish(&store, "recovered", lease, true).await?;
     }
     if !matches!(boundary, "after_ack" | "cancelled") {
+        progress.stage.set("acknowledge pending publication");
         acknowledge(&store).await?;
     }
+    progress.stage.set("verify empty publication outbox");
     assert!(pending(&store).await?.is_empty());
+    progress.stage.set("read terminal job state");
     let Response::Job(Some(job)) = exec(
         &store,
         "",
@@ -214,6 +237,7 @@ async fn abrupt_worker_loss() -> Result<()> {
     if let Ok(boundary) = std::env::var(CHILD) {
         return worker(Path::new("jobs.sqlite3"), &boundary).await;
     }
+    let _io = super::FIXTURE_IO.write().await;
     let exe = std::env::current_exe()?;
     for boundary in [
         "before_claim",
@@ -223,34 +247,62 @@ async fn abrupt_worker_loss() -> Result<()> {
         "cancelled",
     ] {
         let mut peak = Duration::ZERO;
-        for trial in 0..TRIALS {
-            let dir = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+        for trial in 1..=TRIALS {
+            let trial_id = format!("{boundary} trial {trial}/{TRIALS}");
+            let dir = tokio::task::spawn_blocking(tempfile::tempdir)
+                .await
+                .with_context(|| format!("{trial_id}: join fixture directory creation"))?
+                .with_context(|| format!("{trial_id}: create fixture directory"))?;
+            let path = dir.path().join("jobs.sqlite3");
+            let progress = RecoveryProgress {
+                stage: Cell::new("start recovery"),
+                lease_until_ms: Cell::new(None),
+            };
             let mut child = tokio::process::Command::new(&exe);
             child
                 .current_dir(dir.path())
                 .kill_on_drop(true)
                 .env(CHILD, boundary)
                 .args(["--exact", "process_loss::abrupt_worker_loss", "--nocapture"]);
-            let result = time::timeout(Duration::from_secs(15), child.output()).await??;
+            let result = time::timeout(Duration::from_secs(15), child.output())
+                .await
+                .with_context(|| format!("{trial_id}: crash worker did not exit within 15s"))?
+                .with_context(|| format!("{trial_id}: run crash worker"))?;
             ensure!(
                 result.status.code() == Some(LOST),
-                "{boundary} trial {trial}: {:?} {}",
+                "{trial_id}: expected deliberate worker exit {LOST}, got {:?} {}",
                 result.status,
                 String::from_utf8_lossy(&result.stderr)
             );
             let start = Instant::now();
-            time::timeout(
-                Duration::from_millis(2 * LEASE_MS as u64),
-                recover(&dir.path().join("jobs.sqlite3"), boundary),
-            )
-            .await??;
+            let observed_exit_ms = now();
+            time::timeout(RECOVERY_BUDGET, recover(&path, boundary, &progress))
+                .await
+                .with_context(|| {
+                    let wall_now_ms = now();
+                    let remaining_lease_ms = progress
+                        .lease_until_ms
+                        .get()
+                        .map(|expiry| expiry - wall_now_ms);
+                    format!(
+                        "{trial_id}: recovery exceeded {RECOVERY_BUDGET:?} during {}; elapsed={:?}, wall_elapsed_ms={}, remaining_lease_ms={remaining_lease_ms:?}",
+                        progress.stage.get(),
+                        start.elapsed(),
+                        wall_now_ms - observed_exit_ms
+                    )
+                })?
+                .with_context(|| format!("{trial_id}: recovery failed during {}", progress.stage.get()))?;
             let elapsed = start.elapsed();
             ensure!(
-                elapsed <= Duration::from_millis(2 * LEASE_MS as u64),
-                "{boundary} trial {trial} recovered too late: {elapsed:?}"
+                elapsed <= RECOVERY_BUDGET,
+                "{trial_id}: recovery took {elapsed:?} through {}, exceeding {RECOVERY_BUDGET:?}",
+                progress.stage.get()
             );
             peak = peak.max(elapsed);
-            tokio::task::spawn_blocking(move || dir.close()).await??;
+            tokio::task::spawn_blocking(move || dir.close())
+                .await
+                .with_context(|| format!("{trial_id}: join fixture directory cleanup"))?
+                .with_context(|| format!("{trial_id}: remove fixture directory"))?;
         }
         eprintln!(
             "JOB-3 boundary={boundary} trials={TRIALS} lease_ms={LEASE_MS} max_recovery_us={}",

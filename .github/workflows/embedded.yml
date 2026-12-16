@@ -49,7 +49,11 @@ jobs:
       matrix:
         platform: ${{ fromJson(contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) && '[{"name":"Linux x86_64","os":"ubuntu-24.04"}]' || github.event_name == 'workflow_dispatch' && inputs.head == '' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"},{"name":"macOS arm64","os":"macos-15"},{"name":"macOS Intel","os":"macos-15-intel"}]' || inputs.arch == 'amd64' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"}]' || inputs.arch == 'arm64' && '[{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]' || '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]') }}
     runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: ${{ matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 150 || 90 }}
+    # Only scoped Linux x86 runs both the backend and the CSV smoke check.
+    # Reserve 90 + 12 minutes plus three minutes for setup and cleanup.
+    timeout-minutes: >-
+      ${{ matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 150 ||
+          matrix.platform.os == 'ubuntu-24.04' && inputs.scoped && 105 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -116,6 +120,7 @@ jobs:
           test -f "$clang_dir/libclang.dylib"
           printf 'LIBCLANG_PATH=%s\n' "$clang_dir" >> "$GITHUB_ENV"
       - name: Verify affected embedded backend
+        timeout-minutes: 90
         if: inputs.scoped
         env:
           ARGOS_SURREAL_MODE: embedded
@@ -149,7 +154,7 @@ jobs:
             --features embedded,nlp,classifier --test local_ipc_binary
           "${cargo[@]}" test --locked -p argos-osint-core --no-default-features \
             --features embedded,nlp,classifier,fixtures --no-fail-fast \
-            --test storage_contracts --test storage_bootstrap --test storage_jobs --test storage_jobs_view --test storage_brief --test storage_brief_publish \
+            --test storage_contracts --test storage_bootstrap --test storage_jobs --test storage_jobs_scheduler_bench --test storage_jobs_view --test storage_brief --test storage_brief_publish \
             --test storage_provider_pacer --test storage_provider_account --test storage_credits \
             --test storage_actor_catalog --test storage_atlas_delete --test storage_setup_jobs \
             --test storage_actor_seed_execution --test storage_actor_search_rebuild \

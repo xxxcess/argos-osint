@@ -12,6 +12,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use argos_osint_core::analysis::deep_sets::DeepSetsPolicy;
+use argos_osint_core::analysis::with_decoding;
+use argos_osint_core::analysis::ProposalLimit;
 use argos_osint_core::osint::manual::Tools;
 use argos_osint_core::storage;
 use argos_osint_core::storage::configuration_reset;
@@ -21,6 +23,7 @@ use argos_osint_core::storage::upload_ticket::UploadTicketBinding;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use chrono::Utc;
+use fleetworks_contracts::analysis::StudioDecoding;
 use fleetworks_contracts::capabilities::Capabilities;
 use fleetworks_contracts::capabilities::CONNECT_REGISTRY_FEATURE;
 use fleetworks_contracts::chat::QA_GPT2_GENERATORS_FEATURE;
@@ -194,6 +197,8 @@ pub struct LocalGateway {
     watch: Arc<Mutex<Option<watch_dispatch::Controller>>>,
     dataset_analysis: bool,
     analysis_policy: Option<Arc<DeepSetsPolicy>>,
+    analysis_proposals: ProposalLimit,
+    studio_decoding: StudioDecoding,
     #[cfg(unix)]
     resource_settings: Option<Arc<EmbeddedResourceSettings>>,
 }
@@ -237,6 +242,8 @@ impl LocalGateway {
             watch: Arc::new(Mutex::new(None)),
             dataset_analysis: false,
             analysis_policy: None,
+            analysis_proposals: ProposalLimit::One,
+            studio_decoding: StudioDecoding::Baseline,
             #[cfg(unix)]
             resource_settings: None,
         })
@@ -261,6 +268,20 @@ impl LocalGateway {
     #[must_use]
     pub fn with_analysis_policy(mut self, policy: Arc<DeepSetsPolicy>) -> Self {
         self.analysis_policy = Some(policy);
+        self
+    }
+
+    /// Set the per-lens proposal limit from trusted companion startup options.
+    #[must_use]
+    pub fn with_analysis_proposals(mut self, limit: ProposalLimit) -> Self {
+        self.analysis_proposals = limit;
+        self
+    }
+
+    /// Set Dataset Studio decoding from trusted companion startup options.
+    #[must_use]
+    pub fn with_studio_decoding(mut self, mode: StudioDecoding) -> Self {
+        self.studio_decoding = mode;
         self
     }
 
@@ -428,7 +449,11 @@ impl LocalGateway {
                 json_payload(observation)
             }
             IpcOperation::Analysis(request) => {
-                Box::pin(self.dispatch_analysis(principal, registration, request)).await
+                with_decoding(
+                    self.studio_decoding,
+                    Box::pin(self.dispatch_analysis(principal, registration, request)),
+                )
+                .await
             }
             IpcOperation::Studio(request) => {
                 let context = self

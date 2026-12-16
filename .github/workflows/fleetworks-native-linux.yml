@@ -121,7 +121,7 @@ jobs:
         with:
           key: linux-native-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml', 'rust-toolchain.toml') }}
           workspaces: . -> target/agents
-          cache-on-failure: true
+          cache-on-failure: ${{ github.event_name != 'push' || github.ref != 'refs/heads/nightly' }}
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Isolate the pilot Cargo cache
@@ -815,14 +815,14 @@ jobs:
               -p argos-api-host --features embedded --test dataset_studio -- --nocapture --test-threads=1
 
       - name: Include phase timings in Linux native evidence
-        if: always()
+        if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled())
         run: |
           if [[ -f "$RUNNER_TEMP/fleetworks-timings.jsonl" ]]; then
             cp "$RUNNER_TEMP/fleetworks-timings.jsonl" "$RUNNER_TEMP/linux-native-evidence/"
           fi
 
       - name: Upload Linux native verification evidence
-        if: always()
+        if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Fleetworks-Linux-Desktop-Verification-x86_64-${{ inputs.profile }}-${{ inputs.expected-head }}-${{ github.run_id }}.${{ github.run_attempt }}${{ inputs.pilot-cache-phase && format('-{0}', inputs.pilot-cache-phase) || '' }}

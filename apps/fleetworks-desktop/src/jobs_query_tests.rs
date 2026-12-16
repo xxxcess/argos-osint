@@ -220,6 +220,15 @@ fn registered_paging_uses_server_tokens_and_keeps_dashboard_counts_separate() {
         !announces_dashboard_bucket(&tree),
         "the current list cannot mislabel dashboard buckets as matching totals: {tree}"
     );
+    runtime.update(|state, _| {
+        state.backend.jobs_filter.search = TextEdit::new("no local match");
+    });
+    runtime.frame(1.0 / 60.0);
+    assert!(runtime.find("activity-job-fixture-job-1").is_none());
+    assert!(runtime.find("jobs-load-more").is_some());
+    let tree = runtime.accessibility_json().to_string();
+    assert!(tree.contains("3 jobs in scope"));
+    assert!(tree.contains("No loaded jobs match these filters."));
 }
 
 #[tokio::test(flavor = "current_thread")]

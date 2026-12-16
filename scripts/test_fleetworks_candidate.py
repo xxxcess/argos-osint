@@ -1,5 +1,6 @@
 """Offline contracts for the native candidate packages."""
 
+import errno
 import hashlib
 import io
 import json
@@ -350,6 +351,9 @@ class NativeAppTests(unittest.TestCase):
         app, manifest = self.verify(result)
         self.assertEqual((app / "Contents/MacOS" / NATIVE_BINARY).read_bytes(), self.binary.read_bytes())
         self.assertEqual(manifest["revision"], "1" * 40)
+        inventory = result["package_inventory"]
+        self.assertEqual(inventory["model_assets"], {})
+        self.assertIsNone(inventory["inbox_qa_pack"])
         self.assertEqual(manifest["verification"]["gui_launch"], "not_run")
         self.assertEqual([cmd[:2] for cmd in self.commands], [["otool", "-L"], ["strip", "-S"], ["otool", "-L"]])
 
@@ -364,6 +368,14 @@ class NativeAppTests(unittest.TestCase):
         result = self.pack(archive=True, dirty=False, companion_binary=self.binary,
                            inbox_pack_archive=pack, inbox_pack_digests=digests)
         app, manifest = self.verify(result)
+        inventory = result["package_inventory"]
+        self.assertEqual(inventory["manifest_sha256"], sha256(app / "Contents/Resources/fleetworks-manifest.json"))
+        self.assertEqual(inventory["manifest_sha256"], sha256(Path(result["manifest"])))
+        self.assertEqual(inventory["model_assets"], {
+            model: {"relative_path": f"Contents/Resources/{name}", "sha256": sha256(self.resources / name)}
+            for model, name in MODEL_RESOURCES.items()
+        })
+        self.assertEqual(inventory["inbox_qa_pack"], manifest["inbox_qa_pack"])
         report = _validate_single_package(
             "macos-x86_64", manifest, result["manifest"], app, REQUIRED_MODEL_ASSETS
         )
@@ -625,6 +637,40 @@ class NativePackageSetTests(unittest.TestCase):
         retained.write_bytes(retained.read_bytes() + b"\n")
         with self.assertRaisesRegex(ValueError, "Retained manifest does not match"):
             self.verify_set(fixtures)
+
+    def test_extraction_failure_keeps_review_directory_unchanged_and_allows_retry(self):
+        def disk_full(source, output, *, length):
+            output.write(source.read(1))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        for target in self.targets:
+            with self.subTest(target=target):
+                bundle = self.build_fixture(target)
+                review = self.root / target / "review"
+                options = dict(expected_digest=bundle["sha256"], version=self.version, target=target,
+                               revision=self.revision, rune_revision=self.rune_revision, profile="release",
+                               require_clean=True, verify_libraries=False)
+                with mock.patch("fleetworks_candidate.shutil.copyfileobj", side_effect=disk_full):
+                    with self.assertRaises(OSError) as failure:
+                        extract_native(bundle["archive"], review, **options)
+                    self.assertEqual(failure.exception.errno, errno.ENOSPC)
+                self.assertFalse(review.exists())
+                self.assertFalse(list(review.parent.glob(".fleetworks-extract-*")))
+
+                review.mkdir()
+                review.chmod(0o750)
+                with mock.patch("fleetworks_candidate._validate_extracted_inbox_pack",
+                                side_effect=ValueError("Late Assistant worker validation failure")):
+                    with self.assertRaisesRegex(ValueError, "Late Assistant worker"):
+                        extract_native(bundle["archive"], review, **options)
+                self.assertEqual(list(review.iterdir()), [])
+                self.assertFalse(list(review.parent.glob(".fleetworks-extract-*")))
+
+                app, manifest = extract_native(bundle["archive"], review, **options)
+                self.assertEqual(app.parent, review)
+                self.assertTrue(app.is_dir())
+                self.assertEqual(manifest, bundle["identity"])
+                self.assertEqual(review.stat().st_mode & 0o777, 0o750)
 
     def test_rejects_missing_required_model(self):
         fixtures = [(target, self.build_fixture(target)) for target in self.targets[:2]]

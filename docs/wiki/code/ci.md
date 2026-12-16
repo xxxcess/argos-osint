@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Contributing](contributing.md) · [Versioning](versioning.md)
 
-The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects checks, calls GSD Nightly Core and UI, and gates publication. Feature and fix PRs into `dev`, `nightly` or `main` run all selected non-native checks together on creation and every pushed update. Automatic PR verification excludes Linux and macOS app builds. Every push to `nightly`, `dev` or `main` builds Linux x86_64, Intel Mac and Apple Silicon packages. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Artifact identities](versioning.md#artifact-and-channel-identities)
+The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects checks, calls GSD Nightly Core and UI, and gates publication. Feature and fix PRs into `dev`, `nightly` or `main` run all selected non-native checks together on creation and every pushed update. Automatic PR verification excludes Linux and macOS app builds. Pushes to `nightly`, `dev` and `main` build Linux x86_64, Intel Mac and Apple Silicon packages. A new Nightly push cancels the older Nightly run, including its other checks. Verify only the current Nightly tip and never retry superseded runs. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Artifact identities](versioning.md#artifact-and-channel-identities)
 
 [![Events, selected checks and channel publication](../../diagrams/ci-scopes.svg)](../../diagrams/ci-scopes.html)
 
@@ -58,7 +58,9 @@ Mac debug unit tests, Rune fixtures, packaging and HTTP/IPC parity use Cargo's i
 
 The embedded matrix runs the workspace tests and the required storage pass separately. Before the storage pass it compares both locked Cargo graphs and checks whether the three workspace crates read the default feature marker. Matching graphs let Cargo reuse compiled tests. Any mismatch or failed probe keeps the original default build. Both paths require real storage and retain every selected test target.
 
-Embedded and server checks restore available Rust caches on PRs and write shared entries on integration pushes. A cache written to a PR merge ref is unavailable to sibling PRs. Limiting these writes keeps the shared cache budget available for reusable dependencies. The BBK and dataset training workflows have no push trigger, so only direct integration PRs and manual runs can save their caches. A new BBK PR revision supersedes the older run for that same PR.
+The [BBK curriculum workflow](../../../.github/workflows/bbk-curriculum.yml) builds the release trainer in each of its three parallel training jobs. The learning comparison and three architecture trials reuse the Classic control trainer in the same run. The architecture job installs PyTorch once and runs seeds 42, 43 and 44 in separate processes on one runner. It uploads each successful trial separately and computes the summary locally only after all three succeed. This removes three runner allocations and the summary download. Each consumer checks the checkout, source revision and executable checksum before restoring execute permission. A missing or mismatched artifact fails the job. The checksum detects corruption. It does not establish independent model qualification.
+
+Embedded and server checks restore available Rust caches on PRs and write shared entries on integration pushes. A cache written to a PR merge ref is unavailable to sibling PRs. Limiting these writes keeps the shared cache budget available for reusable dependencies. The BBK and dataset training workflows have no push trigger, so only direct integration PRs and manual runs can save their caches. All three curriculum jobs restore matching dependencies. Only Classic control saves the shared training key on an eligible run. A new BBK PR revision supersedes the older run for that same PR.
 
 Mac jobs restore compatible Rust caches from eligible base or default branches. Integration pushes save shared dependency caches. Manual previews restore eligible caches. [GitHub Actions cache access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
 
@@ -248,11 +250,20 @@ Policy/helper tests run in the lightweight scope job. The backend resolves `ARGO
 
 Only trusted integration pushes get publication writes, with packages permissions confined to image staging/promotion and contents writes confined to the publisher. All selected artifacts must verify before channel aliases move. Retries preserve existing immutable assets. [Artifact identities, channels and recovery](versioning.md#release-automation)
 
+## Timing reports
+
+The [readiness workflow](../../../.github/workflows/readiness.yml) checks the two scheduler
+comparisons and saved-source timings in the readiness kit. It recomputes each p95
+and checks sample counts, paired revisions and recorded outcomes. These three
+JSON files alone select no application builds. A mixed change still selects
+all checks for the changed code. Unrecognized inputs retain full verification.
+Checking the arithmetic gives no release credit.
+
 ## Nightly gsd order
 
 Orchestrate affected checks, tests, builds, smoke runs and captures through GitHub Actions using the [review provider settings](#switch-the-default-provider). Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture. Keep local execution for authorized host-specific evidence that hosted runners cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)
 
-[GSD Nightly: Core](../../../.github/workflows/gsd-nightly-core.yml) covers functional application logic across the Cargo workspace. [GSD Nightly: UI](../../../.github/workflows/gsd-nightly-ui.yml) focuses on review, polish, and refinement of Rune, Rune Kit, and React Native Web production views. The shared planner dispatches the selected work to each reusable workflow and keeps one required result per revision.
+[Fleetworks](../../../.github/workflows/fleetworks.yml) starts each selected Core and UI lane directly after scope planning. The required gate reads each job result directly, including the selected GitHub or Depot provider. This avoids a separate runner queue for each result collector. The [backend suite](../../../.github/workflows/gsd-nightly-core.yml) owns the GitHub server matrix. Linux package checks can start as soon as the selected native build succeeds, independently of web tests.
 
 | Changed scope | Core | UI |
 | --- | --- | --- |

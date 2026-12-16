@@ -32,7 +32,7 @@ impl FindingRole {
     }
 }
 
-/// Actual component that produced a finding's run or selection.
+/// Component that computed a finding or selected its analysis run.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -52,6 +52,12 @@ pub enum FindingProducer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_job_id: Option<String>,
     },
+    /// Deterministic calculation in the analysis engine.
+    DeterministicAnalysis,
+    /// Local all-MiniLM-L6-v2 embeddings scored by cosine similarity.
+    MiniLmTextEmbedding,
+    /// Directed preview traversal computed by SurrealDB.
+    SurrealDbGraph,
 }
 
 impl FindingProducer {
@@ -91,7 +97,8 @@ pub struct FindingProvenance {
     pub method: String,
     #[serde(default)]
     pub roles: Vec<FindingRole>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Null when the receipt does not establish the calculation's input coverage.
+    #[serde(default)]
     pub coverage: Option<AnalysisCoverage>,
     #[serde(default)]
     pub evidence_ids: Vec<String>,
@@ -193,5 +200,38 @@ impl EvidenceResolution {
     #[must_use]
     pub const fn is_unavailable(&self) -> bool {
         matches!(self, Self::Unavailable { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn partial_legacy_provenance_serializes_unknown_fields_explicitly() {
+        let provenance: FindingProvenance = serde_json::from_value(json!({
+            "owner": "legacy-owner",
+            "producer": { "kind": "neural_policy" },
+            "evidence_ids": ["row-1"]
+        }))
+        .unwrap();
+        assert_eq!(
+            provenance.producer,
+            FindingProducer::NeuralPolicy { model: None }
+        );
+        assert_eq!(
+            serde_json::to_value(&provenance).unwrap(),
+            json!({
+                "owner": "legacy-owner",
+                "revision": "unknown",
+                "method": "unknown",
+                "roles": [],
+                "coverage": null,
+                "evidence_ids": ["row-1"],
+                "producer": { "kind": "neural_policy" }
+            })
+        );
     }
 }

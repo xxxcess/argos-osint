@@ -246,6 +246,17 @@ class GitScopeTests(unittest.TestCase):
         )
         self.assertEqual(actual_outputs, expected_outputs)
 
+    def test_measurements_only_skip_unrelated_builds(self):
+        kit = ".planning/2026-12-15-fleetworks-readiness"
+        reports = self.commit(f"{kit}/scheduler-comparison.json", f"{kit}/queued-admission-samples.json",
+                              f"{kit}/source-open-results.json")
+        self.assert_scopes(self.plan(self.start, head=reports, event="pull_request"), set())
+        mixed = self.commit("packages/ui/src/Copy.tsx")
+        self.assert_scopes(self.plan(self.start, head=mixed, event="pull_request"),
+                           {"web", "images"}, images={"web"})
+        for other in (f"{kit}/new-samples.json", "scripts/source-open-results.json", f"{kit}/source-open-results.py"):
+            self.assertEqual(path_scopes(other), ALL_SCOPES, other)
+
     def test_release_plan_binds_exact_revision_and_component_scope(self):
         head = self.commit("packages/ui/src/Copy.tsx")
         output = self.repo / "scope.json"

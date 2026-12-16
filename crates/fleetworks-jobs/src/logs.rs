@@ -1,4 +1,4 @@
-//! Standalone operational logs, independent of scheduler ownership.
+//! Operational logs tied to the active Jobs writer epoch.
 
 use std::collections::BTreeSet;
 
@@ -46,6 +46,26 @@ pub struct LogFilter {
 }
 
 impl Store {
+    // Check ownership in the same snapshot as the log operation. An old handle
+    // must stay fenced even if rollback restores its original generation.
+    async fn log_transaction<T: Send + 'static>(
+        &self,
+        behavior: TransactionBehavior,
+        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.with_connection(move |db, epoch| {
+            let tx = db.transaction_with_behavior(behavior)?;
+            ensure!(
+                crate::writer_epoch(&tx)? == epoch,
+                "stale Jobs writer epoch"
+            );
+            let value = operation(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+        .await
+    }
+
     /// Appends an idempotent log. A late event for a purged job is acknowledged
     /// without allocating a sequence or restoring the deleted history.
     pub async fn log_append(&self, mut event: Value) -> Result<String> {
@@ -58,8 +78,7 @@ impl Store {
         );
         event["seq"] = json!(0);
         let body = serde_json::to_string(&event)?;
-        self.with_connection(move |connection| {
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.log_transaction(TransactionBehavior::Immediate, move |tx| {
             let previous: Option<String> = tx
                 .query_row("SELECT body FROM logs WHERE id=?1", [&id], |row| row.get(0))
                 .optional()?;
@@ -75,7 +94,6 @@ impl Store {
                     params![id, body, ts, job_id],
                 )?;
             }
-            tx.commit()?;
             Ok(id)
         })
         .await
@@ -83,7 +101,7 @@ impl Store {
 
     /// Lists logs in descending durable sequence order.
     pub async fn log_list(&self, filter: LogFilter) -> Result<Vec<Value>> {
-        self.with_connection(move |connection| {
+        self.log_transaction(TransactionBehavior::Deferred, move |connection| {
             let jobs = serde_json::to_string(&filter.job_ids)?;
             let mut query = connection.prepare("SELECT seq,body FROM logs WHERE
                 (?1 IS NULL OR CASE json_extract(body,'$.severity') WHEN 'debug' THEN 0 WHEN 'warn' THEN 2 WHEN 'error' THEN 3 ELSE 1 END >= ?1)
@@ -101,7 +119,7 @@ impl Store {
 
     /// Looks up one log without scanning history.
     pub async fn log_get(&self, id: String) -> Result<Option<Value>> {
-        self.with_connection(move |connection| {
+        self.log_transaction(TransactionBehavior::Deferred, move |connection| {
             let row = connection
                 .query_row("SELECT seq,body FROM logs WHERE id=?1", [id], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -119,7 +137,7 @@ impl Store {
 
     /// Counts severities and failures since the supplied timestamp.
     pub async fn log_counts(&self, since: String) -> Result<Value> {
-        self.with_connection(move |connection| {
+        self.log_transaction(TransactionBehavior::Deferred, move |connection| {
             let mut counts=json!({"error":0,"warn":0,"info":0,"debug":0,"recent_failures":0});
             let mut statement=connection.prepare("SELECT CASE json_extract(body,'$.severity') WHEN 'error' THEN 'error' WHEN 'warn' THEN 'warn' WHEN 'debug' THEN 'debug' ELSE 'info' END AS severity,count(*) FROM logs GROUP BY severity")?;
             let rows=statement.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?)))?;
@@ -131,7 +149,7 @@ impl Store {
 
     /// Returns sorted distinct nonempty apps, capped at the existing UI limit.
     pub async fn log_apps(&self) -> Result<Vec<String>> {
-        self.with_connection(|connection| {
+        self.log_transaction(TransactionBehavior::Deferred, |connection| {
             let mut query=connection.prepare("SELECT DISTINCT json_extract(body,'$.app') AS app FROM logs WHERE app IS NOT NULL AND app!='' ORDER BY app LIMIT 32")?;
             let rows = query.query_map([], |row| row.get(0))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -140,7 +158,7 @@ impl Store {
 
     /// Deletes logs older than the supplied timestamp, or all logs with None.
     pub async fn log_prune(&self, before: Option<String>) -> Result<usize> {
-        self.with_connection(move |connection| {
+        self.log_transaction(TransactionBehavior::Immediate, move |connection| {
             Ok(connection.execute("DELETE FROM logs WHERE ?1 IS NULL OR ts<?1", [before])?)
         })
         .await
@@ -151,8 +169,7 @@ impl Store {
     pub async fn purge_job_logs(&self, job_ids: &[String]) -> Result<()> {
         validate_job_log_purge(job_ids)?;
         let jobs = serde_json::to_string(job_ids)?;
-        self.with_connection(move |connection| {
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.log_transaction(TransactionBehavior::Immediate, move |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO retired_log_jobs(job_id) SELECT value FROM json_each(?1)",
                 [&jobs],
@@ -162,7 +179,6 @@ impl Store {
                  IN (SELECT value FROM json_each(?1))",
                 [&jobs],
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await

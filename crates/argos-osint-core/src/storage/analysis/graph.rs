@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::FindingProvenance;
 use fleetworks_contracts::analysis::GraphEdge;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 use fleetworks_contracts::analysis::GraphNode;
@@ -95,6 +97,7 @@ pub(super) async fn publish_in(
         .with_stage(Stage::Publish);
         finding.lens = Some(Lens::Nexus);
         finding.denominator = Some(nodes.len() as u64);
+        finding.coverage = source.coverage;
         finding.evidence.clone_from(&source.evidence);
         finding.limitations.clone_from(&source.limitations);
         finding
@@ -117,6 +120,20 @@ pub(super) async fn publish_in(
                 })
                 .collect(),
         });
+        let roles = source
+            .provenance
+            .as_ref()
+            .filter(|provenance| provenance.producer == FindingProducer::DeterministicAnalysis)
+            .map_or_else(Vec::new, |provenance| provenance.roles.clone());
+        finding.provenance = Some(FindingProvenance::new(
+            owner.to_owned(),
+            analysis.scope.revision.clone(),
+            finding.method.clone(),
+            roles,
+            finding.coverage,
+            finding.collected_evidence_ids(),
+            FindingProducer::SurrealDbGraph,
+        ));
         findings.push(finding);
     }
     Ok(findings)
@@ -204,9 +221,14 @@ async fn project_in(
 
 #[cfg(all(test, feature = "embedded"))]
 mod tests {
+    use fleetworks_contracts::analysis::AnalysisCoverage;
     use fleetworks_contracts::analysis::AnalysisScope;
+    use fleetworks_contracts::analysis::CoverageMethod;
     use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::FindingRole;
     use fleetworks_contracts::analysis::RunMode;
+    use fleetworks_contracts::analysis::StageReceipt;
+    use fleetworks_contracts::analysis::StageStatus;
 
     use super::*;
     use crate::storage::analysis::POOL;
@@ -257,6 +279,20 @@ mod tests {
         .with_stage(Stage::Organize);
         graph.lens = Some(Lens::Nexus);
         graph.evidence = vec!["1".to_owned(), "2".to_owned()];
+        graph.coverage = Some(AnalysisCoverage::new(CoverageMethod::Window, 2, Some(20)));
+        let roles = vec![FindingRole::new("attribute".to_owned(), "site".to_owned())];
+        graph.provenance = Some(FindingProvenance::new(
+            owner.to_owned(),
+            analysis.scope.revision.clone(),
+            graph.method.clone(),
+            roles.clone(),
+            graph.coverage,
+            graph.collected_evidence_ids(),
+            FindingProducer::DeterministicAnalysis,
+        ));
+        let mut publish = StageReceipt::new(Stage::Publish, StageStatus::Complete);
+        publish.coverage = Some(AnalysisCoverage::new(CoverageMethod::Mixed, 20, Some(20)));
+        analysis.receipts.push(publish);
         graph.data = Some(FindingData::Graph {
             nodes: vec![
                 GraphNode::new("row/1".to_owned(), "1".to_owned()),
@@ -290,6 +326,15 @@ mod tests {
             let finding = &published[0];
             assert_eq!(finding.denominator, Some(3));
             assert_eq!(finding.evidence, ["1", "2"]);
+            let provenance = finding.resolved_provenance();
+            assert_eq!(provenance.owner, owner);
+            assert_eq!(provenance.revision, analysis.scope.revision);
+            assert_eq!(provenance.method, finding.method);
+            assert_eq!(provenance.producer, FindingProducer::SurrealDbGraph);
+            assert_eq!(provenance.roles, roles);
+            assert_eq!(provenance.evidence_ids, ["1", "2"]);
+            assert_eq!(finding.coverage, analysis.findings[0].coverage);
+            assert_eq!(provenance.coverage, finding.coverage);
             let Some(FindingData::Table { rows, .. }) = &finding.data else {
                 panic!("expected a native graph degree table");
             };

@@ -14,6 +14,7 @@ use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionSummary;
 use fleetworks_contracts::bbk::SessionView;
 use fleetworks_contracts::bbk::Team;
+use fleetworks_contracts::bbk::TurnRecord;
 use rune::Cx;
 use rune::El;
 use rune::Key;
@@ -197,8 +198,23 @@ fn source_text(source: DecisionSource) -> &'static str {
     match source {
         DecisionSource::Manual => "Manual",
         DecisionSource::Autopilot => "Auto pilot",
-        DecisionSource::Fallback => "Auto pilot (fallback)",
+        DecisionSource::Fallback => "Planner fallback",
         DecisionSource::Engine => "Engine",
+    }
+}
+
+fn turn_source(turn: &TurnRecord) -> &'static str {
+    // The snapshot's source belongs to the closing action. Earlier actions
+    // can have used a different producer before a replan.
+    if is_autopilot(turn.source)
+        && turn.events.iter().any(|event| {
+            matches!(&event.kind, EventKind::Action { source, .. }
+                if is_autopilot(*source) && *source != turn.source)
+        })
+    {
+        "Auto pilot · Planner fallback used"
+    } else {
+        source_text(turn.source)
     }
 }
 
@@ -810,11 +826,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let label = match (&turn.unit, turn.turn) {
         (_, 0) => "Turn 0 · deployed board".to_owned(),
         (Some(unit), number) => {
-            let source = if unit_observed && turn.source == DecisionSource::Fallback {
-                "Deterministic planner"
-            } else {
-                source_text(turn.source)
-            };
+            let source = turn_source(turn);
             format!("Turn {number} · {unit} · {source}")
         }
         (None, number) => format!("Turn {number}"),
@@ -961,10 +973,8 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         );
         let origin = if record.turn == 0 {
             "Deployed"
-        } else if record.source == DecisionSource::Fallback {
-            "Planner"
         } else {
-            source_text(record.source)
+            turn_source(record)
         };
         let tick = ReplayTick {
             session: timeline.session.clone(),

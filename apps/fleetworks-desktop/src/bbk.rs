@@ -3515,6 +3515,71 @@ mod tests {
     }
 
     #[test]
+    fn replay_reports_planner_fallback_regardless_of_action_order() {
+        for (opening, closing) in [
+            (DecisionSource::Autopilot, DecisionSource::Fallback),
+            (DecisionSource::Fallback, DecisionSource::Autopilot),
+        ] {
+            let mut replay = runtime("v4-timeline", (1280.0, 800.0));
+            replay.update(move |state, _| {
+                let Load::Ready(status) = &mut state.bbk.apps else {
+                    panic!("fixture apps");
+                };
+                // Replay still uses the saved actions when the current catalog
+                // reports a different pack configuration.
+                status.apps[0]
+                    .capabilities
+                    .retain(|capability| capability != BBK_PLANNER_CAPABILITY);
+                status.apps[0].capabilities.push(BBK_MOE_CAPABILITY.into());
+                let timeline = state.bbk.timeline.as_mut().unwrap();
+                let turn = &mut timeline.turns[timeline.selected];
+                let unit = turn.unit.as_ref().unwrap();
+                let action = |seq, action, ap_cost, source| EventRecord {
+                    seq,
+                    parent: None,
+                    turn: turn.turn,
+                    revision: seq,
+                    kind: EventKind::Action {
+                        unit: unit.clone(),
+                        action,
+                        ap_cost,
+                        ap_left: 4,
+                        controller: Controller::Autopilot,
+                        source,
+                    },
+                };
+                turn.events = vec![
+                    action(1, ActionKind::Move, 1, opening),
+                    action(2, ActionKind::EndTurn, 0, closing),
+                ];
+                turn.source = closing;
+            });
+            replay.frame(0.3);
+            let expected = "Auto pilot · Planner fallback used";
+            assert!(text_of(&replay, "bbk-timeline-label")
+                .unwrap()
+                .ends_with(expected));
+            let turn = replay
+                .state
+                .bbk
+                .timeline
+                .as_ref()
+                .unwrap()
+                .current()
+                .unwrap();
+            let tick_key = format!("bbk-turn-{}", turn.turn);
+            assert!(replay.elements().iter().any(|element| {
+                element.key.as_deref() == Some(tick_key.as_str())
+                    && element
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.ends_with(expected))
+            }));
+            assert!(replay.state.bbk.fixture_sent.is_empty());
+        }
+    }
+
+    #[test]
     fn classic_sight_and_saved_control_replay_render_at_both_sizes() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut setup = runtime("v4-setup", size);

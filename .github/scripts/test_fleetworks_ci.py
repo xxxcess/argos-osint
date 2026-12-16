@@ -104,6 +104,16 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
         return body[1]
 
+    def test_scoped_x86_reserves_the_csv_smoke_window_after_backend_checks(self):
+        job = self.job("embedded.yml", "embedded")
+        budget = job.split("    steps:", 1)[0]
+        self.assertIn("matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 150 ||", budget)
+        self.assertIn("matrix.platform.os == 'ubuntu-24.04' && inputs.scoped && 105 || 90", budget)
+        self.assertIn("Verify affected embedded backend\n        timeout-minutes: 90", job)
+        smoke = job.split("- name: Verify CSV import and report timings")[1]
+        self.assertIn("inputs.scoped && runner.os == 'Linux' && runner.arch == 'X64'", smoke)
+        self.assertIn("inputs.csv-import-profile) && 85 || 12", smoke)
+
     def test_review_classification_keeps_dispatch_and_push_ancestors_successful(self):
         stack = self.job("fleetworks.yml", "scope")
         self.assertIn("(github.event.action != 'edited' || github.event.changes.base.ref.from)", stack)
@@ -189,7 +199,8 @@ class NativeBuildSchedulingTests(unittest.TestCase):
 
     def test_cache_writes_and_superseded_reviews(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
-        for name in ("embedded", "gsd-nightly-core", "bbk-neural", "dataset-scenarios"):
+        for name in ("embedded", "gsd-nightly-core", "bbk-neural", "dataset-scenarios",
+                     "bbk-curriculum", "bbk-policy", "bbk-verification"):
             text = (workflows / f"{name}.yml").read_text()
             caches = text.split("uses: Swatinem/rust-cache@")[1:]
             self.assertTrue(caches, name)
@@ -197,9 +208,14 @@ class NativeBuildSchedulingTests(unittest.TestCase):
                 settings = block.split("\n      - ", 1)[0]
                 if name in ("embedded", "gsd-nightly-core"):
                     self.assertIn("save-if: ${{ github.event_name == 'push' }}", settings)
+                elif name == "bbk-verification":
+                    self.assertIn('save-if: "false"', settings)
+                    self.assertNotIn("cache-on-failure: true", settings)
                 else:
-                    self.assertIn("github.event_name != 'pull_request' || contains(", settings)
-                    self.assertIn("github.base_ref", settings)
+                    direct = """github.event_name != 'pull_request' || contains(fromJSON('["nightly","dev","main"]'), github.base_ref)"""
+                    if name == "bbk-curriculum":
+                        direct = f"matrix.suite == 'classic-control' && ({direct})"
+                    self.assertIn("save-if: ${{ " + direct + " }}", settings)
         neural = (workflows / "bbk-neural.yml").read_text()
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", neural)
 

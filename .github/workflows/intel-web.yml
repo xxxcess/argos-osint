@@ -57,7 +57,7 @@ jobs:
       - name: Verify compiled RN Web export
         run: pnpm check:web-build
       - name: Install test browser
-        run: pnpm exec playwright install --with-deps chromium
+        run: pnpm exec playwright install --only-shell chromium
       - name: Verify live relay and runtime lifecycle
         env:
           # Generated routes in the isolated output still require app-local pnpm modules.

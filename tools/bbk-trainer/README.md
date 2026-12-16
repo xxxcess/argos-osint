@@ -197,6 +197,26 @@ Report verified findings per budgeted step, findings after advancement,
 unsupported actions, and p95 ranking latency on shared inputs. The artifact
 includes per-seed results, candidate checkpoints, and their input fingerprints.
 
+### Replay the workstation MoE fit
+
+Use CPU PyTorch and the trainer binary and SHA-256 from the same frozen source
+revision to check the BBK training portion of MOD-3.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/bbk-trainer/neural/workstation_replay.py \
+  --trainer "$trainer" --trainer-sha256 "$trainer_sha256" \
+  --source "$(git rev-parse HEAD)" > bbk-fit-replay.json
+```
+
+The check exports fresh teacher data and fits both the encoder and hybrid head
+twice for each of the five frozen seeds. It compares teacher data, checkpoint
+bytes, and fit metrics other than elapsed time. Each hybrid fit also reloads
+through the live worker and checks the frozen encoder. The default uses the
+workstation recipe of 96 games and eight epochs per fit. `--smoke` records a
+reduced run with three games and one epoch per fit. The report covers repeated
+fits on the same CPU environment. Installation, activation, and rollback need
+separate runtime evidence.
+
 ## Sampled profile training
 
 The offline Rust exporter shares the production checkpoint, bounded row sampler, field sketches, recipe validation, feature encoding and product verification paths. It streams 2,880 synthetic cases from 24 combinations of time and link patterns, including sparse weeks, mix shifts, missing values and disjoint matches. Source sizes include 257, 4,096, 4,097 and 48,000 rows. First fit on 2,160 seeds and set the abstention threshold on 240 independent seeds. Reserve 480 other seeds for scoring. The same pattern families occur in each partition. These results measure synthetic recipe selection within those families.

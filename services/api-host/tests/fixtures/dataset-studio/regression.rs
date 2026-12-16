@@ -1,3 +1,6 @@
+#[path = "evidence_audit.rs"]
+mod evidence_audit;
+
 use super::*;
 use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRow;
@@ -194,6 +197,7 @@ pub(super) async fn run(
         assert!(run.findings.iter().all(|finding| finding.id.is_some()));
         match lens {
             Lens::ChangeInvestigation => {
+                evidence_audit::delivery(csv, &run);
                 let north = run
                     .findings
                     .iter()
@@ -257,6 +261,7 @@ pub(super) async fn run(
                 }
             }
             Lens::EntityLinkReview => {
+                evidence_audit::suppliers(client, csv, &run).await;
                 let candidates: Vec<_> = run
                     .findings
                     .iter()
@@ -293,6 +298,7 @@ pub(super) async fn run(
                 );
             }
             Lens::ModelReadiness => {
+                evidence_audit::churn(csv, &run);
                 let finding = run
                     .findings
                     .iter()

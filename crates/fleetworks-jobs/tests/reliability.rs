@@ -1664,6 +1664,7 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
 
 #[tokio::test]
 async fn live_clock_rejects_completion_after_waiting_for_writer() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("clock.db");

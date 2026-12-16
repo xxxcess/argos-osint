@@ -75,7 +75,12 @@ concurrency:
         (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) ||
         (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) ||
         (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard') }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # Keep the existing branch group so the first new Nightly push also
+  # supersedes a run started under the previous policy. A retry must not
+  # interrupt a newer push. Dev and production still finish in order.
+  cancel-in-progress: >-
+    ${{ github.event_name != 'push' ||
+        (github.ref == 'refs/heads/nightly' && github.run_attempt == 1) }}
 
 env:
   FLEETWORKS_STAGE: ${{ github.event_name == 'pull_request' && 'review' || 'standard' }}
@@ -198,50 +203,19 @@ jobs:
       inbox-qa: true
       review-pr: ${{ needs.macos_preview_scope.outputs.review_pr }}
 
-  # Keep this ancestor successful on dispatch and push. A skipped job also
-  # skips descendants with implicit success(), including Core and Mac reuse.
-  stack:
-    name: Identify review target
-    if: github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read
-    outputs:
-      target: ${{ steps.parent.outputs.target }}
-    steps:
-      - name: Classify review target
-        id: parent
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
-            echo 'target=standard' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ "$SAME_REPO" != true ]]; then
-            exit 0
-          fi
-          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
-            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
-          if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
-            echo 'target=stacked' >> "$GITHUB_OUTPUT"
-          fi
-
+  # Classify before checkout on the planner runner. An unsupported stack must
+  # never execute PR code, and a failed parent lookup must fail the gate.
   scope:
     name: Select verification scopes
-    needs: stack
-    if: ${{ needs.stack.outputs.target != '' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    if: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
       pull-requests: read
     outputs:
+      target: ${{ steps.parent.outputs.target }}
       head: ${{ steps.release.outputs.head }}
       review_pr: >-
         ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
@@ -279,12 +253,44 @@ jobs:
       release_image_tag: ${{ steps.release.outputs.image_tag }}
       release_plan: ${{ steps.release.outputs.plan }}
     steps:
+      - name: Classify review target
+        id: parent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/nightly ]]; then
+            current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq '.object.sha')
+            if [[ "$current" != "$FLEETWORKS_HEAD" ]]; then
+              echo "::error::Nightly has moved. Refusing to package a superseded revision."
+              exit 1
+            fi
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
+            echo 'target=standard' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$SAME_REPO" != true ]]; then
+            echo 'target=unsupported' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
+            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
+          if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
+            echo 'target=stacked' >> "$GITHUB_OUTPUT"
+          else
+            echo 'target=unsupported' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         with:
           ref: ${{ env.FLEETWORKS_HEAD }}
           fetch-depth: 0
           persist-credentials: false
       - name: Select CI build providers
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: builders
         env:
           REPOSITORY_CI_PROVIDER: >-
@@ -346,10 +352,12 @@ jobs:
             exit 1
           fi
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         with:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Check documentation and repository policy
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         run: |
           python3 scripts/fleetworks_doc_links.py
           node scripts/release_check.mjs versions
@@ -359,6 +367,7 @@ jobs:
           node --test .opencode/tests/*.test.mjs
           python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Classify changes at the event head
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: plan
         env:
           FLEETWORKS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -460,6 +469,7 @@ jobs:
           printf 'head=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Plan source-scoped branch publication
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: release
         shell: bash
         run: |
@@ -547,6 +557,7 @@ jobs:
           PY
 
       - name: Select all affected jobs
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: verification
         env:
           INBOX_QA_ELIGIBLE: >-
@@ -609,63 +620,162 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/trusted-planner" "$RUNNER_TEMP/trusted-planner-ready"
 
-  gsd_core:
+  core_linux:
+    name: "GSD Nightly: Core / Linux app / x86_64-unknown-linux-gnu"
+    needs: scope
+    if: needs.scope.outputs.core_native_linux == 'true'
+    uses: ./.github/workflows/fleetworks-native-linux-route.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      expected-head: ${{ needs.scope.outputs.head }}
+      provider: ${{ needs.scope.outputs.review_runner }}
+      base: ${{ needs.scope.outputs.review_base }}
+      mode: ${{ needs.scope.outputs.full == 'true' && 'full' || 'pr' }}
+      profile: ${{ needs.scope.outputs.publish == 'true' && 'release' || 'debug' }}
+      capture-ui: ${{ needs.scope.outputs.publish == 'true' }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
+    secrets:
+      depot-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+
+  embedded:
+    name: "GSD Nightly: Core / Affected embedded storage"
+    needs: scope
+    if: needs.scope.outputs.storage == 'true' && needs.scope.outputs.review_runner == 'github'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/embedded.yml
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      arch: ${{ matrix.arch }}
+      # Keep the CSV smoke on AMD64 and the full Embedded matrix on ARM64.
+      scoped: ${{ github.event_name == 'pull_request' && matrix.arch == 'amd64' }}
+
+  server:
     name: "GSD Nightly: Core"
     needs: scope
-    if: >-
-      needs.scope.outputs.core_native_linux == 'true' || needs.scope.outputs.server == 'true' ||
-      needs.scope.outputs.storage == 'true' || needs.scope.outputs.bert == 'true'
+    if: needs.scope.outputs.server == 'true' && needs.scope.outputs.review_runner == 'github'
     uses: ./.github/workflows/gsd-nightly-core.yml
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: write
     with:
-      review-runner: ${{ needs.scope.outputs.review_runner }}
-      review-base: ${{ needs.scope.outputs.review_base }}
       head: ${{ needs.scope.outputs.head }}
-      review-pr: ${{ needs.scope.outputs.review_pr }}
-      full: ${{ needs.scope.outputs.full == 'true' }}
-      publish: ${{ needs.scope.outputs.publish == 'true' }}
-      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
-      linux-native: ${{ needs.scope.outputs.core_native_linux == 'true' }}
-      backend-arch: ${{ needs.scope.outputs.backend_arch }}
       backend-matrix: ${{ needs.scope.outputs.backend_matrix }}
-      server: ${{ needs.scope.outputs.server == 'true' }}
+      full: ${{ needs.scope.outputs.full == 'true' }}
       storage: ${{ needs.scope.outputs.storage == 'true' }}
       queue: ${{ needs.scope.outputs.queue == 'true' }}
-      bert: ${{ needs.scope.outputs.bert == 'true' }}
-      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
-    secrets:
-      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
 
-  gsd_ui:
-    name: "GSD Nightly: UI"
+  bert:
+    name: "GSD Nightly: Core / Atlas BERT runtime"
     needs: scope
-    if: >-
-      ${{ !cancelled() && needs.scope.result == 'success' &&
-        ((needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
-         needs.scope.outputs.web == 'true') }}
-    uses: ./.github/workflows/gsd-nightly-ui.yml
+    if: needs.scope.outputs.bert == 'true' && needs.scope.outputs.review_runner == 'github'
+    uses: ./.github/workflows/atlas-bert.yml
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      arch: ${{ needs.scope.outputs.backend_arch }}
+
+  embedded_depot:
+    name: "GSD Nightly: Core / Depot review / embedded / ${{ matrix.arch }}"
+    needs: scope
+    if: needs.scope.outputs.storage == 'true' && needs.scope.outputs.review_runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: embedded
+      arch: ${{ matrix.arch }}
+      # Keep the CSV smoke on AMD64 and the full Embedded matrix on ARM64.
+      scoped: ${{ github.event_name == 'pull_request' && matrix.arch == 'amd64' }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
+
+  server_depot:
+    name: "GSD Nightly: Core / Depot review / server / ${{ matrix.arch }}"
+    needs: scope
+    if: needs.scope.outputs.server == 'true' && needs.scope.outputs.review_runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: server
+      arch: ${{ matrix.arch }}
+      full: ${{ needs.scope.outputs.full == 'true' }}
+      storage: ${{ needs.scope.outputs.storage == 'true' }}
+      queue: ${{ needs.scope.outputs.queue == 'true' }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
+
+  bert_depot:
+    name: "GSD Nightly: Core / Depot review / bert / ${{ matrix.arch }}"
+    needs: scope
+    if: needs.scope.outputs.bert == 'true' && needs.scope.outputs.review_runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: bert
+      arch: ${{ matrix.arch }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
+
+  ui_linux:
+    name: "GSD Nightly: UI / Linux app / x86_64-unknown-linux-gnu"
+    needs: scope
+    if: needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true'
+    uses: ./.github/workflows/fleetworks-native-linux-route.yml
     permissions:
       actions: read
       contents: read
       pull-requests: write
     with:
-      review-runner: ${{ needs.scope.outputs.review_runner }}
-      review-base: ${{ needs.scope.outputs.review_base }}
-      head: ${{ needs.scope.outputs.head }}
-      review-pr: ${{ needs.scope.outputs.review_pr }}
-      full: ${{ needs.scope.outputs.full == 'true' }}
-      publish: ${{ needs.scope.outputs.publish == 'true' }}
+      expected-head: ${{ needs.scope.outputs.head }}
+      provider: ${{ needs.scope.outputs.review_runner }}
+      base: ${{ needs.scope.outputs.review_base }}
+      mode: ${{ needs.scope.outputs.full == 'true' && 'full' || 'pr' }}
+      profile: ${{ needs.scope.outputs.publish == 'true' && 'release' || 'debug' }}
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
-      linux-native: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
-      macos: false
-      web: ${{ needs.scope.outputs.web == 'true' }}
-      web-dev: ${{ needs.scope.outputs.web_dev == 'true' }}
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
     secrets:
-      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+      depot-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+
+  web:
+    name: "GSD Nightly: UI / Scoped web"
+    needs: scope
+    if: needs.scope.outputs.web == 'true' && needs.scope.outputs.review_runner == 'github'
+    uses: ./.github/workflows/intel-web.yml
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      development: ${{ needs.scope.outputs.web_dev == 'true' }}
+
+  web_depot:
+    name: "GSD Nightly: UI / Depot review / web"
+    needs: scope
+    if: needs.scope.outputs.web == 'true' && needs.scope.outputs.review_runner == 'depot'
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: web
+      development: ${{ needs.scope.outputs.web_dev == 'true' }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
@@ -691,11 +801,11 @@ jobs:
 
   inbox_qa_embedded_linux:
     name: Inbox QA Embedded / x86_64-unknown-linux-gnu
-    needs: [scope, gsd_ui]
+    needs: [scope, core_linux, ui_linux]
     if: >-
       ${{ !cancelled() && needs.scope.result == 'success' &&
         needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_linux == 'true' &&
-        needs.gsd_ui.outputs.desktop_linux_result == 'success' }}
+        (needs.ui_linux.result == 'success' || needs.core_linux.result == 'success') }}
     uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
     permissions:
       contents: read
@@ -808,10 +918,10 @@ jobs:
 
   native_embedded_image:
     name: Embedded desktop development image (${{ needs.scope.outputs.selected_image_builder }}) / Linux x86_64
-    needs: [scope, gsd_ui]
+    needs: [scope, core_linux, ui_linux]
     if: >-
       always() && needs.scope.result == 'success' && github.event_name == 'workflow_dispatch' &&
-      inputs.native_embedded_image && needs.gsd_ui.outputs.desktop_linux_result == 'success' &&
+      inputs.native_embedded_image && (needs.ui_linux.result == 'success' || needs.core_linux.result == 'success') &&
       needs.scope.outputs.publish != 'true'
     permissions:
       actions: read
@@ -909,12 +1019,24 @@ jobs:
           retention-days: 7
 
   source_checks:
-    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
-    needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
-    if: always() && needs.scope.result != 'skipped' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    # The PR gate validates every selected result directly. Metadata-only edits
+    # must never report a skipped check under the protected name.
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+        (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+        'Fleetworks required' || github.event_name == 'pull_request' && 'Fleetworks PR verification' ||
+        inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' ||
+        github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
+    needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result != 'skipped' && needs.scope.outputs.target != 'unsupported' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Require scoped checks at ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request'
+        env:
+          TARGET: ${{ needs.scope.outputs.target }}
+        run: test "$TARGET" = standard || test "$TARGET" = stacked
       - name: Require success for every selected scope
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
@@ -933,12 +1055,12 @@ jobs:
           IMAGE_TARGETS: ${{ needs.scope.outputs.image_targets }}
           QUEUE_SELECTED: ${{ needs.scope.outputs.queue }}
           STORAGE_SELECTED: ${{ needs.scope.outputs.storage }}
-          CORE_LINUX_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.desktop_linux_result }}
-          UI_LINUX_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.desktop_linux_result }}
-          SERVER_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.server_result }}
-          EMBEDDED_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.embedded_result }}
-          BERT_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.bert_result }}
-          WEB_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.web_result }}
+          CORE_LINUX_RESULT: ${{ needs.core_linux.result }}
+          UI_LINUX_RESULT: ${{ needs.ui_linux.result }}
+          SERVER_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.server_depot.result || needs.server.result }}
+          EMBEDDED_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.embedded_depot.result || needs.embedded.result }}
+          BERT_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.bert_depot.result || needs.bert.result }}
+          WEB_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.web_depot.result || needs.web.result }}
           BUILDX_IMAGES_RESULT: ${{ needs.images_buildx.result }}
           DEPOT_IMAGES_RESULT: ${{ needs.images_depot.result }}
           NATIVE_EMBEDDED_IMAGE_RESULT: ${{ needs.native_embedded_image.result }}
@@ -1000,28 +1122,10 @@ jobs:
             "${LOCAL_BACKEND_SELECTED:-missing}" "${WEB_DEV_SELECTED:-missing}" >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"
 
-  required:
-    # A skipped metadata edit must not replace the required check for the same SHA.
-    name: >-
-      ${{ github.event_name == 'pull_request' &&
-        (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
-        'Fleetworks required' || 'Fleetworks PR verification' }}
-    needs: source_checks
-    if: always() && github.event_name == 'pull_request' && needs.source_checks.result != 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      # Linked PR metadata can reflect a base that moved after the run started.
-      - name: Require scoped checks at ${{ github.event.pull_request.base.sha }}
-        env:
-          SOURCE_RESULT: ${{ needs.source_checks.result }}
-        run: test "$SOURCE_RESULT" = success
-
   macos_checks:
     name: Fleetworks Mac checks
     needs: [scope, gsd_ui_macos, inbox_qa_embedded_macos]
-    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -1058,7 +1162,7 @@ jobs:
   release_images:
     name: Verified release image staging / Linux ${{ matrix.arch }}
     needs: [scope, source_checks, macos_checks]
-    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
     permissions:
       contents: read
       packages: write
@@ -1142,7 +1246,7 @@ jobs:
   release_images_nightly:
     name: Verified nightly release image staging (${{ needs.scope.outputs.automatic_image_builder }}) / Linux ${{ matrix.arch }}
     needs: [scope, source_checks, macos_checks]
-    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
     permissions:
       contents: read
       packages: write
@@ -1164,7 +1268,7 @@ jobs:
   prepublish:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
     needs: [scope, source_checks, macos_checks, release_images, release_images_nightly]
-    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - name: Require source checks and every selected release image
@@ -1191,7 +1295,7 @@ jobs:
   publish:
     name: Publish verified version and channel
     needs: [scope, prepublish]
-    if: always() && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
     environment: ${{ github.ref == 'refs/heads/nightly' && 'fleetworks-release-images' || 'fleetworks-stable-release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1276,7 +1380,7 @@ jobs:
   verification:
     name: ${{ github.event_name == 'pull_request' && 'Fleetworks branch verification' || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
-    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - name: Require every selected check and publication

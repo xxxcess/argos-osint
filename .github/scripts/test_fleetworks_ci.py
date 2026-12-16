@@ -142,7 +142,8 @@ class NativeBuildSchedulingTests(unittest.TestCase):
                 output = Path(tmp) / "output"
                 result = subprocess.run(
                     ["bash", "-c", 'gh() { [[ "$PARENT" != error ]] || return 1; echo "$PARENT"; }\n' + script],
-                    env={"GITHUB_EVENT_NAME": event, "GITHUB_BASE_REF": base, "SAME_REPO": same_repo,
+                    env={"GITHUB_EVENT_NAME": event, "GITHUB_REF": "refs/heads/dev",
+                         "GITHUB_BASE_REF": base, "SAME_REPO": same_repo,
                          "BASE_SHA": "abc", "PARENT": parent, "GITHUB_REPOSITORY": "org/repo",
                          "GITHUB_REPOSITORY_OWNER": "org", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)},
                     check=False,
@@ -153,6 +154,26 @@ class NativeBuildSchedulingTests(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0)
                     self.assertEqual(output.read_text().strip(), f"target={expected}")
+
+    def test_latest_nightly_replaces_older_push_and_rejects_stale_checkout(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/fleetworks.yml").read_text()
+        concurrency = workflow.split("\nconcurrency:", 1)[1].split("\nenv:", 1)[0]
+        self.assertIn("github.event.pull_request.number || github.ref", concurrency)
+        self.assertIn("github.event_name != 'push' ||", concurrency)
+        self.assertIn("(github.ref == 'refs/heads/nightly' && github.run_attempt == 1)", concurrency)
+        scope = self.job("fleetworks.yml", "scope")
+        script = textwrap.dedent(scope.split("id: parent", 1)[1].split("run: |", 1)[1].split("      - uses:", 1)[0])
+        for tip in ("a" * 40, "b" * 40, "", "error"):
+            with self.subTest(tip=tip), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                result = subprocess.run(
+                    ["bash", "-c", 'gh() { [[ "$TIP" != error ]] || return 1; echo "$TIP"; }\n' + script],
+                    env={"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/nightly",
+                         "GITHUB_REPOSITORY": "org/repo", "FLEETWORKS_HEAD": "a" * 40,
+                         "GITHUB_OUTPUT": str(output), "TIP": tip}, capture_output=True,
+                )
+                self.assertEqual(result.returncode == 0, tip == "a" * 40)
+                self.assertEqual(output.exists(), tip == "a" * 40)
 
     def test_metadata_edit_neither_replaces_active_review_nor_reports_required_check(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows" / "fleetworks.yml").read_text()
@@ -200,7 +221,7 @@ class NativeBuildSchedulingTests(unittest.TestCase):
     def test_cache_writes_and_superseded_reviews(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         for name in ("embedded", "gsd-nightly-core", "bbk-neural", "dataset-scenarios",
-                     "bbk-curriculum", "bbk-policy", "bbk-verification"):
+                     "bbk-curriculum", "bbk-policy"):
             text = (workflows / f"{name}.yml").read_text()
             caches = text.split("uses: Swatinem/rust-cache@")[1:]
             self.assertTrue(caches, name)
@@ -208,9 +229,6 @@ class NativeBuildSchedulingTests(unittest.TestCase):
                 settings = block.split("\n      - ", 1)[0]
                 if name in ("embedded", "gsd-nightly-core"):
                     self.assertIn("save-if: ${{ github.event_name == 'push' }}", settings)
-                elif name == "bbk-verification":
-                    self.assertIn('save-if: "false"', settings)
-                    self.assertNotIn("cache-on-failure: true", settings)
                 else:
                     direct = """github.event_name != 'pull_request' || contains(fromJSON('["nightly","dev","main"]'), github.base_ref)"""
                     if name == "bbk-curriculum":

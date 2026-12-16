@@ -52,6 +52,7 @@ INBOX_TOOLBAR = "inbox-toggle"
 INBOX_DISMISS = "inbox-toggle-close"
 TERMINAL = {"answered", "insufficient_context", "failed", "canceled"}
 BUNDLED_ACTOR_ROWS = 94_987
+VISIBLE_CANCEL_LIMIT_MS = 2000
 
 
 def require(condition, description):
@@ -91,6 +92,27 @@ def wait_for(probe, app, description, timeout=90, *, interval=0.1, retry_stale_n
     if app.poll() is not None:
         raise RuntimeError(f"Fleetworks exited at {description} with status {app.returncode}")
     raise TimeoutError(f"Fleetworks window did not reach {description}")
+
+
+def measure_visible_cancellation(position, canceled_view, app):
+    x, y, width, height = position
+    subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2)],
+                   check=True, timeout=5)
+    started = time.monotonic_ns()
+    limit_ns = VISIBLE_CANCEL_LIMIT_MS * 1_000_000
+    try:
+        subprocess.run(["xdotool", "click", "--delay", "0", "1"], check=True,
+                       timeout=VISIBLE_CANCEL_LIMIT_MS / 1000)
+        remaining_ns = limit_ns - (time.monotonic_ns() - started)
+        wait_for(canceled_view, app, "the visible Sources panel with Stop removed",
+                 timeout=max(0, remaining_ns) / 1_000_000_000, interval=0.03, retry_stale_node=True)
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        raise AssertionError(f"Visible cancellation was not observed within {VISIBLE_CANCEL_LIMIT_MS} ms") from error
+    elapsed_ns = time.monotonic_ns() - started
+    elapsed_ms = elapsed_ns / 1_000_000
+    require(elapsed_ns <= limit_ns,
+            f"Visible cancellation took {elapsed_ms:.6f} ms, exceeding {VISIBLE_CANCEL_LIMIT_MS} ms")
+    return round(elapsed_ms, 1)
 
 
 def descendants(root):
@@ -1000,9 +1022,21 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     cancel_citation = citation_details(citation)
     require(cancel_companion == companion and pending["turn_id"] != final["turn_id"],
             "Stop used a different companion or the completed turn")
-    x, y, width, height = position
-    subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2), "click", "1"],
-                   check=True, timeout=5)
+
+    def canceled_view():
+        stop_key = "inbox-qa-stop"
+        citation_key = f"chat-citation-{pending['turn_id']}-0"
+        nodes = find_many({stop_key, SOURCES_TOGGLE, SOURCES_CONTENT, SOURCES_BACK, citation_key},
+                          {SOURCES_TOGGLE, SOURCES_BACK})
+        if stop_key in nodes:
+            return None
+        citation = sources_ready(pending["turn_id"], expanded=True, nodes=nodes)
+        if citation is not None and citation_details(citation) == cancel_citation:
+            return True
+
+    # Measure the visible change in the open Sources view. The journal audit
+    # below then verifies that this change belongs to the same canceled request.
+    visible_cancel_ms = measure_visible_cancellation(position, canceled_view, app)
 
     def canceled_frame():
         records = read_journal(journal)
@@ -1203,6 +1237,8 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],
         "stop_while_running": True, "cancelled_terminal_state": canceled["state"],
         "cancelled_terminal_events": canceled["terminal_events"],
+        "visible_cancel_ms": visible_cancel_ms, "visible_cancel_limit_ms": VISIBLE_CANCEL_LIMIT_MS,
+        "visible_cancel_observation": "stop_removed_with_sources_retained",
         "finding_count": len(final["findings"]), "duplicate_findings": 0,
         "first_finding_ms": first_ms, "gate_release_ms": released_ms, "completion_ms": completion_ms,
         "grounded_memory": memory,

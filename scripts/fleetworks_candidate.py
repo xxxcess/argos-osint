@@ -167,6 +167,12 @@ def native_manifest_name(target):
     return LINUX_MANIFEST if target in LINUX_NATIVE_TARGETS else NATIVE_MANIFEST
 
 
+def embedded_manifest_path(target):
+    if target in LINUX_NATIVE_TARGETS:
+        return "share/fleetworks/fleetworks-manifest.json"
+    return "Contents/Resources/fleetworks-manifest.json"
+
+
 def native_archive_name(version, target, revision, run_id, attempt):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", str(run_id)):
         raise ValueError("Candidate run identity must be a bounded filename-safe value")
@@ -1035,7 +1041,6 @@ def package_native(destination, binary, resources, *, version, target, revision,
             share_res = app / "share/fleetworks/resources"
             share_res.mkdir(parents=True)
             bundle_resources = share_res
-            embedded_manifest = app / "share/fleetworks/fleetworks-manifest.json"
         else:
             contents = app / "Contents"
             executable = contents / "MacOS" / NATIVE_BINARY
@@ -1060,7 +1065,6 @@ def package_native(destination, binary, resources, *, version, target, revision,
             with (contents / "Info.plist").open("wb") as output:
                 plistlib.dump(plist, output, sort_keys=True)
             bundle_resources = bundled_resources
-            embedded_manifest = bundled_resources / "fleetworks-manifest.json"
         _bundle_default_datasets(bundle_resources, dataset_pins)
         model_paths = {}
         for model, relative in MODEL_RESOURCES.items():
@@ -1096,7 +1100,7 @@ def package_native(destination, binary, resources, *, version, target, revision,
                 model: {"relative_path": name, "sha256": manifest["files"][name]}
                 for model, name in model_paths.items()
             }
-        _write_json(embedded_manifest, manifest)
+        _write_json(app / embedded_manifest_path(target), manifest)
         sizes = {path.relative_to(app).as_posix(): path.stat().st_size for path in app.rglob("*") if path.is_file()}
         unpacked_bytes = sum(sizes.values())
         _verify_native_sizes(sizes, _inbox_pack_path(target) if "inbox_qa_pack" in manifest else None)
@@ -1134,7 +1138,15 @@ def package_native(destination, binary, resources, *, version, target, revision,
     return summary
 
 
-def _validate_extracted_companion(app, manifest, target, relative_exe, *, runner=None):
+def _validate_extracted_binary(binary, target, libraries, *, component, verify_libraries, runner):
+    if verify_libraries:
+        if inspect_native_binary(binary, target, runner=runner) != libraries:
+            raise ValueError(f"{component} library dependencies do not match the manifest")
+    elif not binary_architecture_matches(binary, target):
+        raise ValueError(f"{component} has the wrong architecture for {target}")
+
+
+def _validate_extracted_companion(app, manifest, target, relative_exe, *, verify_libraries, runner):
     """Validate bundled companion binary presence/absence and metadata against manifest."""
     companion_path = app / relative_exe
     companion_info = manifest.get("companion")
@@ -1148,9 +1160,8 @@ def _validate_extracted_companion(app, manifest, target, relative_exe, *, runner
         raise ValueError("Native archive is missing its declared companion executable")
     if sha256(companion_path) != companion_info.get("sha256"):
         raise ValueError("Companion backend executable digest does not match manifest")
-    libraries = inspect_native_binary(companion_path, target, runner=runner)
-    if libraries != companion_info.get("libraries"):
-        raise ValueError("Companion backend library dependencies do not match manifest")
+    _validate_extracted_binary(companion_path, target, companion_info.get("libraries"),
+                               component="Companion backend", verify_libraries=verify_libraries, runner=runner)
 
 
 def _redact_diagnostic_text(text):
@@ -1382,9 +1393,9 @@ def open_native(app, info, target, *, diagnostic=False, startup_probe_seconds=DI
     return "Requested Launch Services opening; actual GUI readiness and authenticated operations remain unverified."
 
 
-def _extract_linux_archive(archive, destination, *, expected_digest, version, target, revision,
-                           rune_revision, profile=None, require_clean=False, runner=None):
-    embedded_name = f"{LINUX_APP}/share/fleetworks/fleetworks-manifest.json"
+def _extract_linux_archive(archive, destination, *, version, target, revision,
+                           rune_revision, profile, require_clean, verify_libraries, runner):
+    embedded_name = f"{LINUX_APP}/{embedded_manifest_path(target)}"
     exe_name = f"{LINUX_APP}/bin/{NATIVE_BINARY}"
     companion_name = f"{LINUX_APP}/bin/{COMPANION_BINARY}"
     with tarfile.open(archive, "r:gz") as tar:
@@ -1469,21 +1480,23 @@ def _extract_linux_archive(archive, destination, *, expected_digest, version, ta
     if not (app / "share/applications/fleetworks.desktop").is_file() \
             or not (app / "share/icons/hicolor/scalable/apps/fleetworks.svg").is_file():
         raise ValueError("Linux bundle is missing desktop entry or application icon")
-    libraries = inspect_native_binary(app / "bin" / NATIVE_BINARY, target, runner=runner)
-    if libraries != manifest.get("libraries"):
-        raise ValueError("Native library dependencies do not match the manifest")
-    _validate_extracted_companion(app, manifest, target, f"bin/{COMPANION_BINARY}", runner=runner)
+    _validate_extracted_binary(app / "bin" / NATIVE_BINARY, target, manifest.get("libraries"),
+                               component="Native", verify_libraries=verify_libraries, runner=runner)
+    _validate_extracted_companion(app, manifest, target, f"bin/{COMPANION_BINARY}",
+                                  verify_libraries=verify_libraries, runner=runner)
     _validate_extracted_inbox_pack(app, pack, target)
     return app, manifest
 
 
 def extract_native(archive, destination, *, expected_digest, version, target, revision,
-                   rune_revision, profile=None, require_clean=False, runner=None):
+                   rune_revision, profile=None, require_clean=False, verify_libraries=True, runner=None):
     """Validate a downloaded immutable archive before bounded private extraction.
 
     The caller obtains the expected digest/identity from its trusted packaging
     job or review record, not from the archive being verified. Extraction does
     not install or launch the app and cannot prove signing or GUI behavior.
+    Cross-platform inventory verification can skip host-specific library tools
+    while still checking the executable headers.
     """
     archive, destination = Path(archive), Path(destination)
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
@@ -1501,11 +1514,11 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
         raise ValueError("Native extraction requires an empty private directory")
     if target in LINUX_NATIVE_TARGETS:
         return _extract_linux_archive(
-            archive, destination, expected_digest=expected_digest, version=version,
+            archive, destination, version=version,
             target=target, revision=revision, rune_revision=rune_revision,
-            profile=profile, require_clean=require_clean, runner=runner,
+            profile=profile, require_clean=require_clean, verify_libraries=verify_libraries, runner=runner,
         )
-    embedded_name = f"{NATIVE_APP}/Contents/Resources/fleetworks-manifest.json"
+    embedded_name = f"{NATIVE_APP}/{embedded_manifest_path(target)}"
     with zipfile.ZipFile(archive) as zipped:
         entries = zipped.infolist()
         names = [entry.filename for entry in entries]
@@ -1595,12 +1608,87 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
                       "LSMinimumSystemVersion": manifest.get("minimum_macos")}
     if any(plist.get(key) != value for key, value in expected_plist.items()):
         raise ValueError("Native Info.plist does not match its manifest")
-    libraries = inspect_native_binary(app / "Contents/MacOS" / NATIVE_BINARY, target, runner=runner)
-    if libraries != manifest.get("libraries"):
-        raise ValueError("Native library dependencies do not match the manifest")
-    _validate_extracted_companion(app, manifest, target, f"Contents/MacOS/{COMPANION_BINARY}", runner=runner)
+    _validate_extracted_binary(app / "Contents/MacOS" / NATIVE_BINARY, target, manifest.get("libraries"),
+                               component="Native", verify_libraries=verify_libraries, runner=runner)
+    _validate_extracted_companion(app, manifest, target, f"Contents/MacOS/{COMPANION_BINARY}",
+                                  verify_libraries=verify_libraries, runner=runner)
     _validate_extracted_inbox_pack(app, pack, target)
     return app, manifest
+
+
+def verify_native_set(packages, *, version, revision, rune_revision, profile):
+    """Inspect all three targets using trusted packaging-job archive digests."""
+    targets = [target for target, _, _ in packages]
+    if len(targets) != len(NATIVE_TARGETS) or set(targets) != NATIVE_TARGETS.keys():
+        raise ValueError("Provide exactly one Linux x86_64, Intel Mac and Apple Silicon package")
+    if not re.fullmatch(r"[0-9a-f]{40}", rune_revision):
+        raise ValueError("An exact Rune revision is required")
+
+    verified = {}
+    for target, archive, digest in packages:
+        archive = Path(archive)
+        try:
+            with tempfile.TemporaryDirectory(prefix="fleetworks-native-set-") as temporary:
+                app, manifest = extract_native(
+                    archive, temporary, expected_digest=digest, version=version, target=target,
+                    revision=revision, rune_revision=rune_revision, profile=profile,
+                    require_clean=True, verify_libraries=False,
+                )
+                linux = target in LINUX_NATIVE_TARGETS
+                if manifest.get("platform") != ("linux" if linux else "macos"):
+                    raise ValueError("Native manifest platform does not match its target")
+                pack = manifest.get("inbox_qa_pack")
+                if pack is None:
+                    raise ValueError("Native package must contain Embedded and its pinned Assistant pack")
+                assets = manifest.get("model_assets", {})
+                if not isinstance(assets, dict):
+                    raise ValueError("Native model resource receipts must be an object")
+                resources = PurePosixPath(pack["relative_path"]).parent
+                model_digests = {}
+                for model, name in MODEL_RESOURCES.items():
+                    relative = (resources / name).as_posix()
+                    expected = manifest["files"].get(relative)
+                    if not expected or assets.get(model) != {"relative_path": relative, "sha256": expected} \
+                            or not (app / relative).stat().st_size:
+                        raise ValueError(f"Native package lacks a verified {model} model resource")
+                    model_digests[model] = expected
+
+                embedded = (app / embedded_manifest_path(target)).read_bytes()
+                extension = ".tar.gz" if linux else ".zip"
+                published = archive.with_name(archive.name.removesuffix(extension) + ".manifest.json")
+                retained = archive.with_name(native_manifest_name(target))
+                if published.exists() or published.is_symlink():
+                    retained = published
+                if retained.is_symlink() or not retained.is_file() or retained.stat().st_size != len(embedded) \
+                        or retained.read_bytes() != embedded:
+                    raise ValueError("Retained manifest does not match the embedded manifest bytes")
+                worker = f"{pack['relative_path']}/{qa_pack.WORKER}"
+                if not binary_architecture_matches(app / worker, target):
+                    raise ValueError("Bundled Assistant worker has the wrong executable architecture")
+                verified[target] = {
+                    "archive": archive.name,
+                    "sha256": digest,
+                    "manifest_sha256": hashlib.sha256(embedded).hexdigest(),
+                    "architecture": manifest["architecture"],
+                    "model_assets": model_digests,
+                    "assistant_archive_sha256": pack["archive_sha256"],
+                    "assistant_manifest_sha256": pack["manifest_sha256"],
+                    "assistant_worker_sha256": manifest["files"][worker],
+                    "assistant_worker_mode": f"{stat.S_IMODE((app / worker).stat().st_mode):04o}",
+                }
+        except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile, plistlib.InvalidFileException) as error:
+            raise ValueError(f"{target}: {error}") from error
+    return {
+        "revision": revision,
+        "version": version,
+        "profile": profile,
+        "rune_revision": rune_revision,
+        "assistant_model": INBOX_PACK_MODEL,
+        "assistant_model_revision": qa_pack.CHAT_MODELS[INBOX_PACK_MODEL]["revision"],
+        "packages": verified,
+        "dependency_inspection": "not_run",
+        "installed_verification": "not_run",
+    }
 
 
 def native_main(args):
@@ -1756,6 +1844,14 @@ def main():
     verify_native.add_argument("--require-clean", action="store_true")
     verify_native.add_argument("--open", action="store_true")
     verify_native.add_argument("--diagnostic", action="store_true", help="Launch foreground --diagnostic mode with early-crash capture (requires --open)")
+    verify_set = commands.add_parser("verify-native-set", help="Verify the three same-revision native package inventories without installation")
+    verify_set.add_argument("--package", action="append", nargs=3, required=True,
+                            metavar=("TARGET", "ARCHIVE", "SHA256"),
+                            help="Repeat for each native target with the archive SHA-256 from its trusted packaging job")
+    verify_set.add_argument("--revision", required=True)
+    verify_set.add_argument("--version", required=True, help="Exact calculated artifact SemVer")
+    verify_set.add_argument("--profile", choices=("debug", "release"), default="release")
+    verify_set.add_argument("--rune-revision", help="Exact Rune pin, defaulting to the checkout's Cargo.lock")
     args = parser.parse_args()
     try:
         if args.command == "verify-engine-free":
@@ -1763,6 +1859,13 @@ def main():
             return 0
         if args.command in ("build-native", "package-native"):
             return native_main(args)
+        if args.command == "verify-native-set":
+            result = verify_native_set(
+                args.package, version=artifact_version(args.version), revision=args.revision,
+                rune_revision=args.rune_revision or locked_rune_revision(), profile=args.profile,
+            )
+            print(json.dumps(result, indent=2))
+            return 0
         if args.command == "verify-native":
             version = artifact_version(args.version, root=ROOT)
             if args.diagnostic and not args.open:

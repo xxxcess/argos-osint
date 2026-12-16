@@ -1390,26 +1390,27 @@ fn finding_step(
         .children(exploration.details.then_some(source_identity))
         .child(review())
         .child(method());
-    content = content.child(
-        ActionButton::new("Evidence")
-            .key(EVIDENCE_KEY)
-            .icon(&icons::SOURCES)
-            .on_press_tx(|state: &mut State, tx| {
-                if let Some(exploration) = &mut state.analysis.exploration {
-                    exploration.studio.inspect_evidence(EVIDENCE_KEY, tx);
-                }
-            })
-            .build(kit, preferences, None),
-    );
-    if phase == Phase::Publish {
-        content = content.child(lessons::footer(false, preferences, kit));
-    }
-    content.children(
-        finding
-            .limitations
-            .iter()
-            .map(|limit| quiet(limit, kit).wrap_anywhere()),
-    )
+    let evidence = ActionButton::new("Evidence")
+        .key(EVIDENCE_KEY)
+        .icon(&icons::SOURCES)
+        .on_press_tx(|state: &mut State, tx| {
+            if let Some(exploration) = &mut state.analysis.exploration {
+                exploration.studio.inspect_evidence(EVIDENCE_KEY, tx);
+            }
+        })
+        .build(kit, preferences, None);
+    content
+        .child(if phase == Phase::Publish {
+            lessons::result_footer(evidence, width, preferences, kit)
+        } else {
+            evidence
+        })
+        .children(
+            finding
+                .limitations
+                .iter()
+                .map(|limit| quiet(limit, kit).wrap_anywhere()),
+        )
 }
 
 fn paired_group(chart: &ChartData) -> Option<&str> {

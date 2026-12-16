@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Audit the mirrored Classic matches in a BBK benchmark-neural report."""
+
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from benchmark_report import OUTCOMES
+from learning_benchmark import MATCH_SEED, MODES, paired_schedule
+
+
+CLASSIC_PAIRS = 100
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def integer(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def audit_report(report, seed=MATCH_SEED):
+    if (not integer(report["ruleset"]) or report["ruleset"] != 4
+            or not integer(report["planner_version"], 1)
+            or report.get("opponent_inference") is not None):
+        raise ValueError("expected a V4 benchmark against the Planner")
+    if not integer(report["seed"]) or report["seed"] != seed:
+        raise ValueError(f"expected benchmark seed {seed}")
+    pairs = report["held_out_pairs"]
+    matches = report["matches"]
+    if not integer(pairs, CLASSIC_PAIRS) or len(matches) != 2 * pairs:
+        raise ValueError("held-out pair count disagrees with the match records or is below 100")
+    if any(not integer(game["pair"]) for game in matches):
+        raise ValueError("invalid pair number in match records")
+    schedule = paired_schedule(report)
+    if [start[0] for start in schedule] != list(range(pairs)):
+        raise ValueError("expected a complete held-out schedule from pair zero")
+
+    classic_starts = set()
+    classic_pairs = 0
+    for pair, digest, mode, hour, _ in schedule:
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise ValueError(f"pair {pair} has no valid start SHA-256")
+        if mode not in MODES or not integer(hour) or hour not in range(0, 24, 2):
+            raise ValueError(f"pair {pair} has an invalid mode or clock phase")
+        if mode == "classic":
+            classic_pairs += 1
+            classic_starts.add(digest)
+    if classic_pairs != CLASSIC_PAIRS or len(classic_starts) != CLASSIC_PAIRS:
+        raise ValueError(f"expected {CLASSIC_PAIRS} unique mirrored Classic starts")
+
+    evaluation = report.get("evaluation", {})
+    max_turns = evaluation.get("max_unit_turns")
+    max_actions = evaluation.get("max_actions_per_unit_turn")
+    if (evaluation.get("strict_choices") is not True
+            or not integer(max_turns, 1) or not integer(max_actions, 1)):
+        raise ValueError("missing strict, shared decision limits for the benchmark")
+
+    totals = defaultdict(lambda: Counter(dict.fromkeys(OUTCOMES.values(), 0)))
+    decisions_by_mode = Counter()
+    for game in matches:
+        result = game["result"]
+        turns, decisions = game["completed_turns"], game["decisions"]
+        if result not in OUTCOMES:
+            raise ValueError(f"pair {game['pair']} has an invalid Planner matchup outcome")
+        if not integer(turns) or turns > max_turns or not integer(decisions, max(1, turns)):
+            raise ValueError(f"pair {game['pair']} has invalid turn or decision counts")
+        # A turn can end in a forced End Turn, and a terminal move can leave a partial turn.
+        if decisions > min(turns + 1, max_turns) * (max_actions + 1):
+            raise ValueError(f"pair {game['pair']} exceeded the reported decision limit")
+        if result == "truncated" and turns != max_turns:
+            raise ValueError(f"pair {game['pair']} was truncated before the turn limit")
+        totals[game["mode"]][OUTCOMES[result]] += 1
+        decisions_by_mode[game["mode"]] += decisions
+
+    declared_totals = report["by_mode"]
+    if (len(declared_totals) != len(totals)
+            or {row["mode"] for row in declared_totals} != totals.keys()):
+        raise ValueError("reported outcome modes disagree with the match records")
+    for row in declared_totals:
+        mode = row["mode"]
+        if row != {"mode": mode, **totals[mode]} or any(
+            not integer(row[key]) for key in OUTCOMES.values()
+        ):
+            raise ValueError(f"{mode} outcome totals disagree with the match records")
+
+    timing = evaluation["modes"]
+    if len(timing) != len(totals) or {row["mode"] for row in timing} != totals.keys():
+        raise ValueError("reported timing modes disagree with the match records")
+    for row in timing:
+        mode = row["mode"]
+        counts = row["decisions"]
+        if (len(counts) != 2 or not all(integer(value, 1) for value in counts)
+                or sum(counts) != decisions_by_mode[mode]):
+            raise ValueError(f"{mode} timed decisions disagree with the match records")
+
+    classic = totals["classic"]
+    return {
+        "gate": "BBK-2",
+        "status": "pending",
+        "seed": seed,
+        "ruleset": report["ruleset"],
+        "variant": report["variant"],
+        "planner_version": report["planner_version"],
+        "classic_pairs": classic_pairs,
+        "classic_matches": 2 * classic_pairs,
+        "classic_outcomes": {
+            "wins": classic["gnn_wins"], "draws": classic["draws"],
+            "losses": classic["planner_wins"], "turn_limits": classic["truncated"],
+        },
+        "max_unit_turns": max_turns,
+        "max_actions_per_unit_turn": max_actions,
+        "strict_choices": True,
+        "pending_evidence": ["hidden_state_reads", "replay_divergences"],
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", type=Path, help="JSON output from benchmark-neural against the Planner")
+    parser.add_argument("--seed", type=int, default=MATCH_SEED, help="predeclared evaluation seed")
+    args = parser.parse_args(argv)
+    try:
+        source = args.report.read_bytes()
+        audit = audit_report(json.loads(source), args.seed)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        parser.error(f"invalid BBK benchmark report: {error}")
+    audit["report_sha256"] = hashlib.sha256(source).hexdigest()
+    print(json.dumps(audit, indent=2))
+
+
+if __name__ == "__main__":
+    main()

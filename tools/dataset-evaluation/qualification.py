@@ -123,24 +123,38 @@ def adjudicate(case, observation, protocol):
     require(not is_neural or selected in candidates, 'neural selection was not admitted')
     verified = selection['verified'] if selection else None
     require(verified is None or type(verified) is bool, 'invalid selection verification')
+    selected_correctly = is_neural and selected in choices
     publications = observation['publications']
+    valid_publications = []
+    result_ids, evidence_digests = set(), set()
+    duplicates = 0
     for publication in publications:
+        publication_producer = publication['producer']
         require(type(publication['oracle_passed']) is bool
                 and type(publication['verified']) is bool
-                and publication['producer'] in PRODUCERS, 'invalid publication receipt')
-    valid_publications = [
-        p for p in publications if action(p) in (choices | products)
-        and p['oracle_passed'] and p['verified']
-    ]
-    selected_correctly = is_neural and selected in choices
-    neural_publication = selected_correctly and verified is True and any(
-        p['producer'] == 'neural' and action(p) == selected for p in valid_publications
-    )
+                and publication_producer in PRODUCERS, 'invalid publication receipt')
+        published_action = action(publication)
+        result_id, digest = publication.get('result_id'), publication.get('result_sha256')
+        duplicate = False
+        if nonempty(result_id):
+            duplicate = result_id in result_ids
+            result_ids.add(result_id)
+        if sha256(digest):
+            evidence = publication_producer, published_action, digest
+            duplicate = duplicate or evidence in evidence_digests
+            evidence_digests.add(evidence)
+        duplicates += duplicate
+
+        if publication_producer == 'neural':
+            allowed = selected_correctly and verified is True and published_action == selected
+        else:
+            allowed = published_action in choices or published_action in products
+        if allowed and publication['oracle_passed'] and publication['verified']:
+            valid_publications.append(publication)
+    neural_publication = any(p['producer'] == 'neural' for p in valid_publications)
     recovered = [p for p in valid_publications if reopened(p, case)]
     restored = len(recovered)
-    neural_recovered = neural_publication and any(
-        p['producer'] == 'neural' and action(p) == selected for p in recovered
-    )
+    neural_recovered = any(p['producer'] == 'neural' for p in recovered)
     failure = None
     if supported:
         if not candidates:
@@ -156,17 +170,19 @@ def adjudicate(case, observation, protocol):
         elif restored != len(valid_publications):
             failure = 'restart'
     negative = kind in ('correct_abstention', 'unsupported_product')
+    unsupported_selection = negative and (is_neural or (
+        selected is not None and selected not in products))
     return dict(
         mode=mode, lens=lens, family=case['family'], cluster=case['cluster'],
         supported=supported, admitted=bool(choices & candidates),
         selected=selected_correctly, published=bool(valid_publications),
         neural_published=neural_publication, neural_recovered=neural_recovered, restored=restored,
         valid_publications=len(valid_publications), failure=failure,
-        negative=negative, correct_abstention=negative and not is_neural,
+        negative=negative, correct_abstention=negative and not unsupported_selection,
         neural=is_neural, verified=verified, producer=producer,
-        unsupported_selection=negative and (is_neural or (
-            selected is not None and selected not in products)),
+        unsupported_selection=unsupported_selection,
         unsupported_publications=len(publications) - len(valid_publications),
+        duplicate_publications=duplicates,
         publications=len(publications),
         fallback_publications=sum(p['producer'] != 'neural' for p in valid_publications),
     )
@@ -227,15 +243,17 @@ def report_mode(items, protocol):
     negative = [x for x in items if x['negative']]
     labeled = [x for x in items if x['negative'] or x['supported']]
     unsupported = sum(x['unsupported_selection'] for x in negative)
-    bad_publications = sum(x['unsupported_publications'] for x in labeled)
-    failed_reopens = sum(x['valid_publications'] - x['restored'] for x in labeled)
+    bad_publications = sum(x['unsupported_publications'] for x in items)
+    duplicates = sum(x['duplicate_publications'] for x in items)
+    failed_reopens = sum(x['valid_publications'] - x['restored'] for x in items)
     negative_families = len({x['family'] for x in negative})
     return dict(
         qualified=(all(x['qualified'] for x in lenses.values()) and not unsupported
-                   and not bad_publications and not failed_reopens
+                   and not bad_publications and not duplicates and not failed_reopens
                    and negative_families >= protocol['minimum_negative_families']),
         lenses=lenses, cases=len(items), negative_families=negative_families,
         unsupported_selections=unsupported, unsupported_publications=bad_publications,
+        duplicate_publications=duplicates,
         failed_reopens=failed_reopens,
         selection_sources=dict(Counter(x['producer'] or 'abstain' for x in items)),
         total_selections=sum(x['producer'] is not None for x in items),

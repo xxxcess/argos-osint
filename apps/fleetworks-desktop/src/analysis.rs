@@ -248,6 +248,13 @@ impl AnalysisState {
                 profile.revision.clone(),
             ));
         }
+        if self.profile_pin.is_none() {
+            if let Load::Ready(datasets) = &mut self.datasets {
+                if let Some(current) = datasets.iter_mut().find(|item| item.key == profile.key) {
+                    current.clone_from(&profile);
+                }
+            }
+        }
         self.profile = Load::Ready(profile);
         self.stage();
     }
@@ -418,11 +425,10 @@ impl State {
             ui.update(move |state, _| {
                 if state.connection.epoch == epoch
                     && state.origin_revision() == origin
-                    && state
-                        .registration
-                        .context
-                        .as_ref()
-                        .is_some_and(|current| current.same_request_context(&context))
+                    && state.registration.context.as_ref().is_some_and(|current| {
+                        current.workstation_id == context.workstation_id
+                            && current.same_request_context(&context)
+                    })
                 {
                     apply(state, result);
                 }
@@ -1534,6 +1540,14 @@ impl State {
         })
     }
 
+    pub(crate) fn analysis_evidence_revision_changed(&self, run: &AnalysisRun) -> bool {
+        // A saved BBK session can still resolve its immutable turn prefix.
+        matches!(
+            run.scope.dataset,
+            DatasetKey::Actors | DatasetKey::Bbk { session_id: None }
+        ) && self.current_analysis_revision(run).is_some()
+    }
+
     pub(crate) fn open_current_analysis_revision(&mut self, dataset: DatasetKey, tx: &mut Tx) {
         self.close_analysis_output();
         self.analysis.restore_product_focus = None;
@@ -2057,6 +2071,9 @@ impl State {
         let Some(run) = self.analysis.displayed_run() else {
             return;
         };
+        if self.analysis_evidence_revision_changed(run) {
+            return;
+        }
         let job_id = run.job_id.clone();
         let scope = run.scope.clone();
         let requested_scope = scope.clone();
@@ -2065,14 +2082,18 @@ impl State {
         if let Some(request) = self.analysis_request(AnalysisRequest::Evidence { scope, row_id }, {
             let key = key.clone();
             move |state, result| {
-                if state
-                    .analysis
-                    .displayed_run()
-                    .is_none_or(|run| run.job_id != job_id || run.scope != requested_scope)
-                {
+                let Some(run) = state.analysis.displayed_run() else {
+                    return;
+                };
+                if run.job_id != job_id || run.scope != requested_scope {
                     return;
                 }
+                let revision_changed = state.analysis_evidence_revision_changed(run);
                 state.analysis.evidence_requests.remove(&key);
+                if revision_changed {
+                    state.analysis.evidence.remove(&key);
+                    return;
+                }
                 let evidence = match result {
                     Ok(AnalysisResponse::Evidence(row)) if row.id == key => Load::Ready(row),
                     Err(error) => Load::Failed(error),
@@ -3500,6 +3521,13 @@ mod tests {
             assert!(view.find("studio-profile-histogram").is_some());
             assert!(view.state.analysis.last_request.is_none());
             let mut published = runtime("exploration-publish", size);
+            // The keyboard helper scrolls before it presses. Check the initial viewport first.
+            if size.0 >= 1280.0 {
+                for key in ["analysis-studio-open-evidence", "analysis-studio-questions"] {
+                    let [x, y, w, h] = published.presented(key).unwrap().0;
+                    assert!(x >= 0.0 && x + w <= size.0 && y >= 0.0 && y + h <= size.1);
+                }
+            }
             press(&mut published, "analysis-studio-questions");
             assert!(published.find("analysis-question-fields").is_some());
             press(&mut published, "analysis-studio-result");
@@ -3615,6 +3643,69 @@ mod tests {
         press(&mut runtime, "analysis-finding-0");
         assert!(runtime.find("analysis-finding-0-evidence-0-row").is_some());
         assert!(runtime.state.analysis.last_request.is_none());
+    }
+
+    #[test]
+    fn open_product_inspector_hides_cached_rows_when_the_actor_revision_changes() {
+        const CACHED_VALUE: &str = "Fixture value from the previous actor revision";
+        const ROW_KEY: &str = "analysis-finding-0-evidence-0-row";
+        let mut view = runtime("product-evidence", (640.0, 480.0));
+        let mut row_id = String::new();
+        view.update(|state, _| {
+            let Load::Ready(datasets) = &state.analysis.datasets else {
+                panic!("fixture catalog");
+            };
+            let actors = datasets
+                .iter()
+                .find(|item| item.key == DatasetKey::Actors)
+                .unwrap();
+            let modal = state.analysis.product_modal.as_mut().expect("open product");
+            modal.mark = Some(0);
+            let Load::Ready(run) = &mut modal.run else {
+                panic!("saved fixture run");
+            };
+            run.scope = fleetworks_contracts::analysis::AnalysisScope::new(
+                actors.key.clone(),
+                actors.revision.clone(),
+            );
+            row_id = run.findings[0].evidence[0].clone();
+            state.analysis.evidence.insert(
+                row_id.clone(),
+                Load::Ready(fleetworks_contracts::analysis::AnalysisRow::new(
+                    row_id.clone(),
+                    vec![Some(CACHED_VALUE.to_owned())],
+                )),
+            );
+        });
+        view.frame(0.5);
+        assert!(view.find(ROW_KEY).is_some());
+        assert!(view.accessibility_json().to_string().contains(CACHED_VALUE));
+
+        view.update(|state, _| {
+            let Load::Ready(datasets) = &mut state.analysis.datasets else {
+                panic!("fixture catalog");
+            };
+            datasets
+                .iter_mut()
+                .find(|item| item.key == DatasetKey::Actors)
+                .unwrap()
+                .revision = "replacement-actor-revision".to_owned();
+            let cached = state
+                .analysis
+                .evidence
+                .remove(&row_id)
+                .expect("cached source row");
+            state.read_analysis_evidence(row_id.clone());
+            assert!(state.analysis.last_request.is_none());
+            state.analysis.evidence.insert(row_id.clone(), cached);
+        });
+        view.frame(0.6);
+        assert!(view.find("evidence-inspector").is_some());
+        assert!(view
+            .find("analysis-finding-0-evidence-unavailable")
+            .is_some());
+        assert!(view.find(ROW_KEY).is_none());
+        assert!(!view.accessibility_json().to_string().contains(CACHED_VALUE));
     }
 
     #[test]

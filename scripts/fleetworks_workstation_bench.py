@@ -492,8 +492,13 @@ def run_iteration(args, binary, target, profile_overrides):
                 request("turns", {"request_id": "workstation-bench-general-free-text",
                                   "context": context, "thread": qa.GENERAL_THREAD,
                                   "question": "What is 5 * 5?"}, expected=400)
+            warmup_completed = 0
             for warmup in range(args.warmup_turns):
-                read_turn(request, context, f"warmup-{warmup}", "Hi!")
+                turn, timings, admitted = read_turn(request, context, f"warmup-{warmup}", "Hi!")
+                warmup_row = result_row((f"warmup-{warmup}", "Hi!", "greeting"), turn, timings, admitted, {}, None)
+                warmup_completed += int(warmup_row["route_passed"] and warmup_row["checks_passed"]
+                                        and not warmup_row["style_issues"] and admitted
+                                        and warmup_row["effective_model"] == model)
             previous_memory = None
             previous_job_reading = None
             job = None
@@ -536,14 +541,20 @@ def run_iteration(args, binary, target, profile_overrides):
                         qa.require(case_oracle["checks"]["actor_catalog"] == "not_ready"
                                    and case_oracle["checks"]["gateway"] == "ready",
                                    "The mixed overview must run before the catalog blocker is seeded")
+                notification = source is not None and (thread is None or kind == "job_notification")
                 turn, timings, admitted_to_worker = read_turn(
                     request, context, key, source=source, thread=thread, shortcut=shortcut,
-                    job_notification=source is not None and (thread is None or kind == "job_notification"),
-                    **submission,
+                    job_notification=notification, **submission,
                 )
                 if kind in {"catalog", "overview", "blockers"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
                 row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_reading)
+                row["submission"] = {
+                    "question": submission["question"], "starter": submission.get("starter"),
+                    "source_kind": source["kind"] if source is not None else None,
+                    "thread_kind": thread["kind"] if thread is not None else None,
+                    "shortcut": shortcut, "job_notification": notification,
+                }
                 if thread is not None:
                     row["thread"] = turn.get("thread")
                     if row["thread"] != thread:
@@ -593,7 +604,8 @@ def run_iteration(args, binary, target, profile_overrides):
 
         report = {
             "transport": transport, "generator": generator, "related_activity": related_activity,
-            "operator_memory_limit_mib": memory_limit, "warmup_ms": warm_ms, "worker_rss_bytes": rss,
+            "operator_memory_limit_mib": memory_limit, "warmup_ms": warm_ms,
+            "warmup_completed": warmup_completed, "worker_rss_bytes": rss,
             "worker_peak_rss_bytes": peak_rss, "oracle": oracle, "retained_turns": len(retained),
             "cases": rows, "initial_shutdown": initial_shutdown,
         }
@@ -625,12 +637,16 @@ def run_iteration(args, binary, target, profile_overrides):
     return {**report, "paused_job_thread_survived_restart": restart_verified, "restart_shutdown": restart_shutdown}
 
 
+def p95(samples):
+    ordered = sorted(samples)
+    return ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
+
+
 def summarize(rows):
     generated = [row for row in rows if row["route"] == "generated_reply"]
     verified = [row for row in generated if row["checks_passed"] and not row["style_issues"]]
     expected_generation = [row for row in rows if row["expected_route"] == "generated_reply"]
-    first_text = sorted(row["first_answer_text_ms"] for row in generated
-                        if row["first_answer_text_ms"] is not None)
+    first_text = [row["first_answer_text_ms"] for row in generated if row["first_answer_text_ms"] is not None]
     return {
         "checks_passed": sum(row["checks_passed"] for row in rows), "cases": len(rows),
         "expected_route_passed": sum(row["route_passed"] for row in rows),
@@ -650,8 +666,9 @@ def summarize(rows):
             for row in generated
         ),
         "median_first_answer_text_ms": statistics.median(first_text) if first_text else None,
-        "p95_first_answer_text_ms": first_text[math.ceil(0.95 * len(first_text)) - 1] if first_text else None,
+        "p95_first_answer_text_ms": p95(first_text),
         "median_generated_ms": statistics.median(row["terminal_ms"] for row in generated) if generated else None,
+        "p95_generated_ms": p95(row["terminal_ms"] for row in generated),
     }
 
 
@@ -659,7 +676,7 @@ def benchmark(args):
     app = args.app.expanduser().resolve()
     binary, manifest, digest = verify_companion(app)
     overrides = json.loads(args.inference_profile.read_text()) if args.inference_profile else {}
-    qa.checked_inference_profile(overrides)
+    profile = qa.checked_inference_profile(overrides)
     runs = []
     for iteration in range(1, args.iterations + 1):
         run = run_iteration(args, binary, manifest["target"], overrides)
@@ -675,6 +692,7 @@ def benchmark(args):
             "host": {"system": platform.system(), "release": platform.release(), "arch": platform.machine()},
             "pack_manifest_sha256": args.manifest_sha256, "warmup_turns": args.warmup_turns,
             "inference_profile_override": overrides or None,
+            "inference_profile": profile, "writing_output_max_tokens": qa.WRITING_OUTPUT_TOKENS,
             **evidence, "summary": summarize(rows), "cases": rows}
 
 

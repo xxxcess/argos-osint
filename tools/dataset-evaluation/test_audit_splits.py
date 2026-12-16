@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_splits
 
 EVAL_DIR = Path(__file__).resolve().parent
-SCRIPT = EVAL_DIR / "audit_splits.py"
+AUDIT_COMMAND = [sys.executable, "-B", str(EVAL_DIR / "audit_splits.py")]
 
 
 class StudioSplitAuditTests(unittest.TestCase):
@@ -95,7 +95,7 @@ class StudioSplitAuditTests(unittest.TestCase):
         dev = self._write_json("dev.json", {"cases": [{"id": "dev-1", "partition": "development"}]})
         sealed = self._write_json("sealed.json", {"cases": [{"id": "eval-1", "partition": "sealed_test"}]})
         run = subprocess.run(
-            [sys.executable, str(SCRIPT), "--format", "studio", "--dev", str(dev), "--sealed", str(sealed)],
+            [*AUDIT_COMMAND, "--format", "studio", "--dev", str(dev), "--sealed", str(sealed)],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
@@ -147,6 +147,42 @@ class StudioSplitAuditTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertTrue(any("non-sealed partition" in e for e in report["integrity_errors"]))
         self.assertTrue(any("duplicate sealed case id" in e for e in report["integrity_errors"]))
+
+    def test_studio_sealed_case_ids_are_unique_across_files(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        first = self._write_json("first.json", self._studio_sealed_panel())
+        second = self._write_json("second.json", self._studio_sealed_panel(input_sha256="5" * 64))
+        report = audit_splits.audit_splits([dev], [first, second])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["leak_count"], 0)
+        self.assertTrue(any("first.json" in e and "second.json" in e and "duplicate sealed case id" in e
+                            for e in report["integrity_errors"]))
+
+    def test_studio_qualification_panel_requires_declared_identity(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        for override, message in (
+            ({"partition": None}, "non-sealed partition"),
+            ({"id": None}, "missing sealed case id"),
+            ({"source": "unknown-source"}, "missing original source hash"),
+        ):
+            with self.subTest(override=override):
+                sealed = self._write_json("sealed.json", self._studio_sealed_panel(**override))
+                report = audit_splits.audit_splits([dev], [sealed])
+                self.assertFalse(report["passed"])
+                self.assertTrue(any(message in e for e in report["integrity_errors"]))
+
+    def test_duplicate_json_keys_cannot_hide_a_leaking_case(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        panel = self._studio_sealed_panel()
+        leaking_case = dict(panel["cases"][0], cluster="entity-cluster-dev-1")
+        sealed = self.root / "sealed.json"
+        sealed.write_text('{"cases":' + json.dumps([leaking_case]) + ',' + json.dumps(panel)[1:])
+        run = subprocess.run(
+            [*AUDIT_COMMAND, "--dev", str(dev), "--sealed", str(sealed)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run.returncode, 2, run.stderr + run.stdout)
+        self.assertIn("duplicate key: cases", run.stderr)
 
 
 class VigilSplitAuditTests(unittest.TestCase):
@@ -206,7 +242,7 @@ class VigilSplitAuditTests(unittest.TestCase):
         ])
         out_path = self.root / "report.json"
         run = subprocess.run(
-            [sys.executable, str(SCRIPT), "--dev", str(dev), "--sealed", str(sealed_dir), "--output", str(out_path)],
+            [*AUDIT_COMMAND, "--dev", str(dev), "--sealed", str(sealed_dir), "--output", str(out_path)],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
@@ -257,7 +293,7 @@ class VigilSplitAuditTests(unittest.TestCase):
                 params.update(overrides)
                 sealed = self._write_jsonl(f"sealed-{expected_dim}.jsonl", [self._vigil_row(**params)])
                 run = subprocess.run(
-                    [sys.executable, str(SCRIPT), "--dev", str(dev), "--sealed", str(sealed)],
+                    [*AUDIT_COMMAND, "--dev", str(dev), "--sealed", str(sealed)],
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
@@ -288,7 +324,7 @@ class VigilSplitAuditTests(unittest.TestCase):
         bad = self.root / "empty.jsonl"
         bad.write_text("", encoding="utf-8")
         run = subprocess.run(
-            [sys.executable, str(SCRIPT), "--dev", str(bad), "--sealed", str(bad)],
+            [*AUDIT_COMMAND, "--dev", str(bad), "--sealed", str(bad)],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(run.returncode, 2)

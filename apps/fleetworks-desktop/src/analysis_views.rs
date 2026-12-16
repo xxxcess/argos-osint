@@ -2734,6 +2734,16 @@ fn finding_row(
             kit,
         ));
     }
+    if state.analysis_evidence_revision_changed(run) {
+        return item.child(
+            details.child(
+                quiet("Source evidence is unavailable for this revision.", kit)
+                    .key(format!("{id}-evidence-unavailable"))
+                    .role("status")
+                    .wrap(),
+            ),
+        );
+    }
     let selected = state.analysis.product_modal.as_ref().and_then(|modal| {
         if modal.view == ProductView::Evidence
             && modal.finding == Some(index)

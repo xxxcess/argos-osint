@@ -262,7 +262,6 @@ pub async fn submit_interactive(
 /// dataset pins before committing; no acceptance is returned before that commit.
 pub async fn submit_in(tx: &Tx, job: &NewJob<'_>, task: &NewTask<'_>) -> Result<bool, TxError> {
     validate_submission(job, task)?;
-    let job_key = jobs::rid("job", job.id);
     let mut reply = jobs::run(
         tx,
         tx.query(
@@ -276,7 +275,7 @@ pub async fn submit_in(tx: &Tx, job: &NewJob<'_>, task: &NewTask<'_>) -> Result<
                 AND $queued.input_hash=$input AND $queued.priority=$priority AND $queued.deps=$deps;
              RETURN record::exists($retired);",
         )
-        .bind(("job", job_key.clone()))
+        .bind(("job", jobs::rid("job", job.id)))
         .bind(("task", jobs::rid("task", task.id)))
         .bind(("pool", jobs::rid("job_dispatch_pool", task.pool)))
         .bind(("job_op", job.operation.to_owned()))
@@ -309,25 +308,8 @@ pub async fn submit_in(tx: &Tx, job: &NewJob<'_>, task: &NewTask<'_>) -> Result<
     if jobs::take::<Option<bool>>(&mut reply, 5)? == Some(true) {
         return Err(invalid("dispatch_submission_retired"));
     }
-    jobs::create_job_in(tx, job).await?;
+    jobs::create_queued_job_in(tx, job).await?;
     jobs::create_task_in(tx, task).await?;
-    jobs::run(
-        tx,
-        tx.query("UPDATE $job SET state='queued', phase='Queued', cancellable=true RETURN NONE")
-            .bind(("job", job_key)),
-    )
-    .await?;
-    // Reuse the original event key from create_job_in to publish the
-    // queued state without retaining a premature started event.
-    jobs::log_transition_in(
-        tx,
-        job.id,
-        &format!("{}:started", job.id),
-        "job.queued",
-        &format!("Queued: {}", jobs::job_title(job.operation)),
-        &jobs::ts(job.created_at),
-    )
-    .await?;
     Ok(true)
 }
 

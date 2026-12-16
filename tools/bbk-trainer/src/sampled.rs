@@ -45,6 +45,9 @@ use checkpoint::Checkpoint;
 use checkpoint::POLICY_VERSION;
 use digest::hash;
 
+// The standalone diagnostics command records the same candidates in its sidecar.
+fn trace_candidate_selection(_: &Checkpoint, _: &recommendation::SelectionDiagnostics) {}
+
 #[derive(serde::Deserialize, Serialize)]
 struct Example {
     input: Observation,
@@ -432,6 +435,7 @@ mod tests {
                 &scope,
                 "Delivery".to_owned(),
                 Some(&policy),
+                crate::analysis::ProposalLimit::One,
                 None,
             )
             .unwrap()

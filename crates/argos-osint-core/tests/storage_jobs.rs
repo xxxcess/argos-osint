@@ -371,6 +371,122 @@ async fn claim(
         .value
 }
 
+#[tokio::test]
+async fn dispatch_admission_preserves_initial_state_event_and_delivery_on_replay() {
+    use argos_osint_core::events::EventFilter;
+    use argos_osint_core::storage::bootstrap;
+    use argos_osint_core::storage::event_log;
+    use argos_osint_core::storage::job_dispatch;
+    use argos_osint_core::storage::job_dispatch::DeliveryClaim;
+    use argos_osint_core::storage::jobs_view;
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.root("argos", "dispatch_initial_state").await;
+    bootstrap::ensure_network_identity(&db).await.unwrap();
+    let pool = "admission_fixture";
+    job_dispatch::enable_pool(&db, pool).await.unwrap();
+
+    let now = Utc::now();
+    let queued_job = job("dispatch-job", None, now);
+    let queued_task = task("dispatch-task", queued_job.id, pool, 0, now);
+    assert!(job_dispatch::submit(&db, &queued_job, &queued_task)
+        .await
+        .unwrap());
+    let queued = jobs_view::get_job(&db, queued_job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.state, "queued");
+    assert_eq!(queued.phase, "Queued");
+    assert!(queued.cancellable);
+
+    let replay_at = now + Duration::seconds(1);
+    let replay_job = NewJob {
+        created_at: replay_at,
+        ..queued_job.clone()
+    };
+    let replay_task = NewTask {
+        created_at: replay_at,
+        ..queued_task.clone()
+    };
+    assert!(!job_dispatch::submit(&db, &replay_job, &replay_task)
+        .await
+        .unwrap());
+    assert_eq!(
+        jobs_view::get_job(&db, queued_job.id).await.unwrap(),
+        Some(queued)
+    );
+
+    let running_job = job("direct-job", None, now);
+    jobs::create_job(&db, &running_job, &[]).await.unwrap();
+    let running = jobs_view::get_job(&db, running_job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(running.state, "running");
+    assert!(running.phase.is_empty());
+    assert!(!running.cancellable);
+
+    for (job, event_type, message) in [
+        (&queued_job, "job.queued", "Queued: Test"),
+        (&running_job, "job.started", "Started: Test"),
+    ] {
+        let events = event_log::list_events(
+            &db,
+            &EventFilter {
+                job_id: job.id.into(),
+                ..EventFilter::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        let [event] = events.as_slice() else {
+            panic!(
+                "expected one lifecycle event for {}, got {events:?}",
+                job.id
+            );
+        };
+        assert_eq!(event.id, format!("job-event:{}:started", job.id));
+        assert_eq!(event.event_type, event_type);
+        assert_eq!(event.message, message);
+        assert_eq!(DateTime::parse_from_rfc3339(&event.ts).unwrap(), now);
+    }
+
+    let delivery = job_dispatch::claim_ready(&db, pool, "relay", replay_at)
+        .await
+        .unwrap()
+        .expect("the task creation trigger wrote an outbox entry");
+    assert_eq!(delivery.envelope.job_id, queued_job.id);
+    assert_eq!(delivery.envelope.task_id, queued_task.id);
+    assert_eq!(delivery.envelope.revision, 0);
+    assert!(job_dispatch::mark_published(&db, &delivery, replay_at)
+        .await
+        .unwrap());
+    assert!(job_dispatch::claim_ready(&db, pool, "relay", replay_at)
+        .await
+        .unwrap()
+        .is_none());
+
+    let claim = job_dispatch::claim_delivery(
+        &db,
+        &delivery.envelope,
+        "worker",
+        LEASE,
+        replay_at,
+        "initial-state-claim",
+    )
+    .await
+    .unwrap();
+    let DeliveryClaim::Claimed(lease) = claim else {
+        panic!("expected the queued task to be claimable, got {claim:?}");
+    };
+    assert_eq!(lease.task.id, queued_task.id);
+    assert_eq!(lease.task.state, "running");
+}
+
 // --- index check (replaces EXPLAIN QUERY PLAN in tasks.rs) -----------------
 
 #[tokio::test]

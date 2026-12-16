@@ -2,13 +2,17 @@
 
 use std::collections::BTreeSet;
 
+use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
@@ -16,6 +20,7 @@ use fleetworks_contracts::analysis::Verification;
 use super::cell;
 use super::number;
 use super::preview;
+use super::record_computation;
 use super::table;
 use super::validate_scope;
 use super::EVIDENCE_LIMIT;
@@ -34,7 +39,7 @@ struct Snippet<'a> {
 }
 
 /// Compare distinct snippets from one selected prose field in the authorized
-/// window. The optional embedder supplies normalized vectors, in snippet order.
+/// window. The optional MiniLM embedder supplies normalized vectors in snippet order.
 /// Call after Publish succeeds so the review has no role in source verification.
 #[must_use]
 pub fn suggest(
@@ -63,14 +68,20 @@ pub fn suggest(
                 vector.len() == vectors[0].len() && vector.iter().all(|value| value.is_finite())
             })
     });
-    let (threshold, method, scale) = if vectors.is_some() {
+    let (threshold, method, scale, producer) = if vectors.is_some() {
         (
             MIN_COSINE,
             "MiniLM cosine similarity v1",
             "Cosine similarity",
+            FindingProducer::MiniLmTextEmbedding,
         )
     } else {
-        (MIN_WORD_OVERLAP, "Text token Jaccard v1", "Word overlap")
+        (
+            MIN_WORD_OVERLAP,
+            "Text token Jaccard v1",
+            "Word overlap",
+            FindingProducer::DeterministicAnalysis,
+        )
     };
     let mut pairs = Vec::new();
     for (first, snippet) in snippets.iter().enumerate() {
@@ -105,6 +116,11 @@ pub fn suggest(
     )
     .with_stage(Stage::Publish);
     finding.lens = Some(Lens::EntityLinkReview);
+    finding.coverage = Some(AnalysisCoverage::new(
+        CoverageMethod::Sample,
+        rows.len().min(MAX_SNIPPETS) as u64,
+        dataset.row_count,
+    ));
     finding.limitations.push(format!(
         "Text review samples up to {MAX_SNIPPETS} rows and clips snippets at {MAX_SNIPPET_BYTES} bytes."
     ));
@@ -129,6 +145,12 @@ pub fn suggest(
     finding.evidence = evidence.into_iter().collect();
     finding.data = table(&["First row", "Second row", scale], data);
     finding.chart = Some(ChartData::new(ChartKind::Dots, scale, marks));
+    record_computation(
+        &mut finding,
+        scope,
+        vec![FindingRole::new("text".to_owned(), field.clone())],
+        producer,
+    );
     Some(finding)
 }
 
@@ -213,6 +235,21 @@ mod tests {
         assert_eq!(finding.stage, Stage::Publish);
         assert_eq!(finding.evidence, ["csv/0", "csv/1"]);
         assert_eq!(finding.method, "Text token Jaccard v1");
+        let fallback = suggest(&scope, &dataset, &rows, |_| Some(vec![vec![1.0]]));
+        assert_eq!(fallback.as_ref(), Some(&finding));
+        let origin = finding.resolved_provenance();
+        assert_eq!(origin.producer, FindingProducer::DeterministicAnalysis);
+        assert_eq!(
+            origin.roles,
+            [FindingRole::new("text".into(), "description".into())]
+        );
+        assert_eq!(origin.revision, dataset.revision);
+        assert_eq!(origin.method, finding.method);
+        assert_eq!(origin.evidence_ids, finding.evidence);
+        assert_eq!(
+            origin.coverage,
+            Some(AnalysisCoverage::new(CoverageMethod::Sample, 3, None))
+        );
         assert!(!serde_json::to_string(&finding)
             .unwrap()
             .contains("shipment"));
@@ -222,20 +259,28 @@ mod tests {
 
     #[test]
     fn local_model_can_surface_a_paraphrase_with_no_word_overlap() {
-        let (dataset, scope, rows) = fixture(&[
-            "Package reached harbor warehouse",
-            "Freight delivered dockside depot",
-            "Quarterly equipment maintenance scheduled",
-        ]);
+        let mut texts = vec!["Quarterly equipment maintenance scheduled"; 121];
+        texts[0] = "Package reached harbor warehouse";
+        texts[120] = "Freight delivered dockside depot";
+        let (mut dataset, scope, rows) = fixture(&texts);
+        dataset.row_count = Some(300);
         assert!(suggest(&scope, &dataset, &rows, |_| None).is_none());
         let finding = suggest(&scope, &dataset, &rows, |texts| {
             assert_eq!(texts.len(), 3);
-            Some(vec![vec![1.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0]])
+            Some(vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 0.0]])
         })
         .expect("bounded semantic text review");
         assert_eq!(finding.method, "MiniLM cosine similarity v1");
         assert_eq!(finding.verification, Verification::Inferred);
-        assert_eq!(finding.evidence, ["csv/0", "csv/1"]);
+        assert_eq!(finding.evidence, ["csv/0", "csv/120"]);
+        let provenance = finding.resolved_provenance();
+        assert_eq!(provenance.producer, FindingProducer::MiniLmTextEmbedding);
+        assert_eq!(provenance.evidence_ids, finding.evidence);
+        assert_eq!(
+            provenance.coverage,
+            Some(AnalysisCoverage::new(CoverageMethod::Sample, 12, Some(300)))
+        );
+        assert_eq!(provenance.coverage, finding.coverage);
     }
 
     #[test]

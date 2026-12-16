@@ -164,3 +164,39 @@ omitted the matching file for nine competing-host positives. Under the separate
 retention and chronology stress, the same bounds omitted 125 of 200 positive
 links. Each refit scored 275/400 in that stratum. Test a bounded causal summary
 against an equal-cost control before considering a runtime change.
+
+### Matched history replay
+
+`python3 tools/watch-trainer/history_comparison.py` compares cue retention on
+the 400 open chronology cases. It runs the current arrival-and-age window and
+gives the bounded summary and a larger arrival-order buffer the same 64 KiB
+ceiling. The receipt reports peak retained Python object bytes for each arm.
+Packaged runtime memory and policy selection require separate measurements.
+
+`test_history_comparison.py` exercises the owner and collection epoch boundary,
+arrival and timestamp cutoffs, known job attribution, missing coverage, and
+eviction under the shared budget. The replay measures visibility of prior
+observations. The bundled policy and deterministic warnings are unchanged.
+
+### Public retention comparison
+
+Run `python3 -B tools/watch-trainer/history_comparison.py --five-seeds` to compare
+the current 32-arrival window, a byte-limited FIFO and the scoped summary under
+the same 64 KiB retained-object ceiling. The first seed is the original public
+panel. Each seed contributes 200 positive links, 100 expired examples and 100
+future examples. Report the actual peak bytes per arm. These are Python object
+sizes and do not measure native process RSS or policy accuracy.
+
+To check native visibility at the original cutoff, export just the public
+observations. The Rust test pins their SHA-256 and checks the trained window,
+the advisory summary and both negative controls. It leaves the shipped GRU
+and its action mask unchanged.
+
+```sh
+python3 -B tools/watch-trainer/export_retention.py > chronology.jsonl
+FLEETWORKS_VIGIL_CHRONOLOGY="$PWD/chronology.jsonl" python3 scripts/agent_cargo.py test --locked -p argos-osint-core --no-default-features --features embedded --lib replay_public_retention_chronology -- --ignored --nocapture
+```
+
+Use the separate `storage_bootstrap` tests with required Embedded storage to
+verify restart, owner isolation and saved decisions. Keep public stress results
+separate from the independent Vigil assessment.

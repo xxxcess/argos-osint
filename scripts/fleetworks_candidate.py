@@ -1105,6 +1105,7 @@ def package_native(destination, binary, resources, *, version, target, revision,
         unpacked_bytes = sum(sizes.values())
         _verify_native_sizes(sizes, _inbox_pack_path(target) if "inbox_qa_pack" in manifest else None)
         _write_json(stage / manifest_name, manifest)
+        manifest_digest = sha256(stage / manifest_name)
         outputs = [bundle_name, manifest_name]
         digest = None
         archive_bytes = None
@@ -1125,6 +1126,16 @@ def package_native(destination, binary, resources, *, version, target, revision,
         "manifest": str(destination / manifest_name),
         "archive": str(destination / archive_file) if archive else None,
         "sha256": digest,
+        "package_inventory": {
+            "version": version,
+            "revision": revision,
+            "target": target,
+            "profile": profile,
+            "rune_revision": rune_revision,
+            "manifest_sha256": manifest_digest,
+            "model_assets": manifest.get("model_assets", {}),
+            "inbox_qa_pack": manifest.get("inbox_qa_pack"),
+        },
         "unpacked_bytes": unpacked_bytes,
         "archive_bytes": archive_bytes,
         "executable_bytes": executable_bytes,
@@ -1490,7 +1501,7 @@ def _extract_linux_archive(archive, destination, *, version, target, revision,
 
 def extract_native(archive, destination, *, expected_digest, version, target, revision,
                    rune_revision, profile=None, require_clean=False, verify_libraries=True, runner=None):
-    """Validate a downloaded immutable archive before bounded private extraction.
+    """Validate a downloaded immutable archive and publish the verified extraction.
 
     The caller obtains the expected digest/identity from its trusted packaging
     job or review record, not from the archive being verified. Extraction does
@@ -1512,12 +1523,25 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
         raise ValueError("Native archive checksum sidecar does not match the packaging job")
     if destination.is_symlink() or (destination.exists() and (not destination.is_dir() or any(destination.iterdir()))):
         raise ValueError("Native extraction requires an empty private directory")
-    if target in LINUX_NATIVE_TARGETS:
-        return _extract_linux_archive(
-            archive, destination, version=version,
+    extract = _extract_linux_archive if target in LINUX_NATIVE_TARGETS else _extract_macos_archive
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".fleetworks-extract-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "verified"
+        app, manifest = extract(
+            archive, staged, version=version,
             target=target, revision=revision, rune_revision=rune_revision,
             profile=profile, require_clean=require_clean, verify_libraries=verify_libraries, runner=runner,
         )
+        if destination.is_dir():
+            staged.chmod(stat.S_IMODE(destination.stat().st_mode))
+        else:
+            staged.chmod(0o700)
+        os.replace(staged, destination)
+    return destination / app.name, manifest
+
+
+def _extract_macos_archive(archive, destination, *, version, target, revision,
+                           rune_revision, profile, require_clean, verify_libraries, runner):
     embedded_name = f"{NATIVE_APP}/{embedded_manifest_path(target)}"
     with zipfile.ZipFile(archive) as zipped:
         entries = zipped.infolist()

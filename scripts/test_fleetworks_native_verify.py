@@ -15,6 +15,7 @@ import zlib
 
 import fleetworks_native_verify as native
 from fleetworks_candidate import cargo_executable
+from fleetworks_guided_actions import GUIDED_ACTIONS, SCRIPT_DIR
 from fleetworks_platform import PlatformInfo
 
 
@@ -72,6 +73,79 @@ class NativeSelectionTests(unittest.TestCase):
         values = options(*[item for index in range(129) for item in ("--scene", f"scene-{index}")], "--size", "64x64", "--scale", "1")
         with self.assertRaisesRegex(ValueError, "128"):
             native.selections(values, Path.cwd())
+
+
+class GuidedActionEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name)
+
+    def capture(self, scene, script, presses, final_buttons, size, fault=None):
+        width, height = map(int, size.split("x"))
+        viewport = [0, 0, width, height]
+        scroll = [8, 72, width - 16, height - 80]
+        children = [
+            {"key": key, "role": "button", "name": key, "actions": ["click"],
+             "bounds": [20, height - 40, 80, 32]}
+            for key in final_buttons
+        ]
+        if fault == "final-clip":
+            # Inside the window but clipped by the scroll pane with its centre still visible.
+            children[0]["bounds"][1] += 2
+        if fault == "disabled":
+            children[0]["states"] = ["disabled"]
+        if fault == "missing":
+            children.pop(0)
+        children.append({
+            "key": "unrelated-scrollable-button", "role": "button", "name": "More",
+            "actions": ["click", "scroll-into-view"], "bounds": [20, height + 50, 80, 32],
+        })
+        tree = {
+            "viewport": viewport[2:], "scale": 1, "elements": [{"key": "fixture-marker"}],
+            "accessibility": {
+                "bounds": viewport,
+                "children": [{"states": ["clips"], "bounds": scroll, "children": children}],
+            },
+        }
+        frames = [{"type": "header", "clock": "virtual", "width": width, "height": height, "scale": 1}]
+        for index, key in enumerate(presses, 1):
+            path = f"app/lesson-{index}/{key}"
+            frames.append({
+                "m": [{"id": index, "nm": path}],
+                "e": [[index, 20, height + 50, 80, 32, 1, 0, 8, 20, height + 50, 80, 0]],
+            })
+            frames.append({"ev": ["wheel -120"], "e": [[index, 20, height - 40, 80, 32, 1, 0, 0]]})
+            if fault == "press-clip":
+                frames[-1]["e"] = [[index, 20, height - 38, 80, 32, 1, 0, 8, 20, height - 38, 80, 30]]
+            if fault != "missing-press":
+                frames.append({"ev": [f"press {path}"], "g": [index]})
+        (self.output / "capture.png").write_bytes(png(width, height))
+        (self.output / "capture.json").write_text(json.dumps(tree))
+        (self.output / "trace.jsonl").write_text("\n".join(map(json.dumps, frames)))
+        return native.validate_case(self.output, {
+            "scene": scene, "size": size, "scale": 1, "script": f"{SCRIPT_DIR}/{script}",
+            "png": "capture.png", "tree": "capture.json", "trace": "trace.jsonl",
+        })
+
+    def test_guided_captures_pass_at_review_sizes_with_scroll_before_press(self):
+        for (scene, script), (presses, final_buttons) in GUIDED_ACTIONS.items():
+            for size in ("1364x1024", "1280x800", "640x480"):
+                with self.subTest(script=script, size=size):
+                    self.capture(scene, script, presses, final_buttons, size)
+
+    def test_presence_and_a_successful_press_do_not_excuse_clipped_primary_actions(self):
+        scene, script = "analysis-exploration-numeric", "guided-histogram.json"
+        for fault, reason in (
+            ("final-clip", "studio-lesson-back is clipped in the final capture"),
+            ("disabled", "studio-lesson-back is not a unique, named and enabled button"),
+            ("missing", "studio-lesson-back is missing"),
+            ("press-clip", "studio-lesson-next is clipped before press"),
+            ("missing-press", r"recorded \(\)"),
+        ):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, reason):
+                self.capture(scene, script, ("studio-lesson-next",),
+                             ("studio-lesson-back", "studio-lesson-next"), "640x480", fault)
 
 
 class NativeEvidenceTests(unittest.TestCase):

@@ -28,6 +28,7 @@ mod storage_fixture;
 
 pub mod actor_catalog;
 pub mod analysis;
+mod analysis_decoding;
 pub mod async_bridge;
 pub mod atlas;
 pub mod atlas_actor_index;

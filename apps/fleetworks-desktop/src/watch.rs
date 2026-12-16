@@ -368,7 +368,12 @@ impl State {
         }
         self.watch.workspace = true;
         self.watch.screen = Some(Screen::Warnings);
-        self.select_vigil_observation(id, "toolbar-inspector", tx);
+        let inspector_opener = if opener.starts_with("inbox-item-") {
+            opener
+        } else {
+            "toolbar-inspector"
+        };
+        self.select_vigil_observation(id, inspector_opener, tx);
         true
     }
 
@@ -394,7 +399,7 @@ impl State {
             return;
         }
         if self.vigil_inspector_open() {
-            self.close_vigil_inspector(tx);
+            self.return_from_vigil_inspector(tx);
         } else if let Some(id) = self.watch.selected {
             self.select_vigil_observation(id, "toolbar-inspector", tx);
         }
@@ -406,6 +411,28 @@ impl State {
         self.close_vigil_assistant(tx);
         if let Some(key) = self.watch.inspector_opener.take() {
             tx.focus(key, tx.focus_visible());
+        }
+    }
+
+    fn vigil_inspector_returns_to_inbox(&self) -> bool {
+        self.watch
+            .inspector_opener
+            .as_ref()
+            .is_some_and(|opener| opener.starts_with("inbox-item-"))
+    }
+
+    fn return_from_vigil_inspector(&mut self, tx: &mut Tx) {
+        let return_to_inbox = self.vigil_inspector_returns_to_inbox();
+        let return_route = self
+            .workspace_return
+            .as_ref()
+            .is_some_and(|point| self.watch.inspector_opener.as_ref() == Some(&point.focus));
+        self.close_vigil_inspector(tx);
+        if return_to_inbox {
+            if return_route {
+                self.return_to_workspace_route(tx);
+            }
+            self.restore_suspended_inbox(tx);
         }
     }
 
@@ -654,11 +681,19 @@ impl State {
             return;
         }
         if self.watch.inspector.is_some() {
-            self.close_vigil_inspector(tx);
+            self.return_from_vigil_inspector(tx);
             return;
         }
-        if self.watch.workspace && self.workspace_return.is_some() {
+        if let Some(point) = self
+            .workspace_return
+            .as_ref()
+            .filter(|_| self.watch.workspace)
+        {
+            let return_to_inbox = point.focus.starts_with("inbox-item-");
             self.return_to_workspace_route(tx);
+            if return_to_inbox {
+                self.restore_suspended_inbox(tx);
+            }
             return;
         }
         if let Some(index) = self.watch.finding_return() {

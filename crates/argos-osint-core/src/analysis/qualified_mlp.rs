@@ -43,6 +43,7 @@ pub(super) struct Evaluation {
     pub(super) validation: TestMetrics,
     pub(super) holdout: TestMetrics,
     pub(super) model_sha256: String,
+    pub(super) split_sha256: String,
     pub(super) parameters: usize,
     pub(super) evidence: Vec<String>,
     pub(super) feature_sensitivity: Vec<(usize, f64)>,
@@ -120,6 +121,12 @@ pub(super) fn evaluate(source: &Source<'_>) -> Result<Evaluation, &'static str> 
     }
     let validation_rows = &rows[train_end..validation_end];
     let holdout_rows = &rows[validation_end..];
+    let split_sha256 = split_fingerprint(
+        &source.dataset.revision,
+        target,
+        &fields,
+        [&rows[..train_end], validation_rows, holdout_rows],
+    );
     let validation = metrics(validation_rows, &network, &linear, target_scale);
     let holdout = metrics(holdout_rows, &network, &linear, target_scale);
     let qualified = validation.improved() && holdout.improved();
@@ -146,6 +153,7 @@ pub(super) fn evaluate(source: &Source<'_>) -> Result<Evaluation, &'static str> 
         validation,
         holdout,
         model_sha256,
+        split_sha256,
         parameters: network.weights.len(),
         evidence: holdout_rows
             .iter()
@@ -242,6 +250,32 @@ fn split_key(id: &str) -> [u8; 32] {
     digest.update(SEED.to_le_bytes());
     digest.update(id.as_bytes());
     digest.finalize().into()
+}
+
+fn split_fingerprint(
+    revision: &str,
+    target: usize,
+    fields: &[usize],
+    partitions: [&[Row<'_>]; 3],
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"oracle-split-regression-v2\0");
+    digest.update(SEED.to_le_bytes());
+    digest.update((revision.len() as u64).to_le_bytes());
+    digest.update(revision.as_bytes());
+    digest.update((target as u64).to_le_bytes());
+    digest.update((fields.len() as u64).to_le_bytes());
+    for &field in fields {
+        digest.update((field as u64).to_le_bytes());
+    }
+    for partition in partitions {
+        digest.update((partition.len() as u64).to_le_bytes());
+        for row in partition {
+            digest.update((row.id.len() as u64).to_le_bytes());
+            digest.update(row.id.as_bytes());
+        }
+    }
+    format!("{:x}", digest.finalize())
 }
 
 fn standardize(row: &mut Row<'_>, scales: &[Scale], target: Scale) -> Result<(), &'static str> {
@@ -549,11 +583,39 @@ mod tests {
             .iter()
             .all(|&(_, delta)| delta > 0.0));
         assert_eq!(result.model_sha256.len(), 64);
+        assert_eq!(result.split_sha256.len(), 64);
 
         rows.reverse();
         let repeated = evaluate(&source(&dataset, &scope, &rows)).unwrap();
         assert_eq!(result.model_sha256, repeated.model_sha256);
+        assert_eq!(result.split_sha256, repeated.split_sha256);
         assert_eq!(result.evidence, repeated.evidence);
+    }
+
+    #[test]
+    fn split_identity_changes_with_validation_membership_outside_reported_evidence() {
+        let (dataset, scope, mut rows) = fixture(|x, y| 3.0 * x * x + x * y - y * y);
+        let original = evaluate(&source(&dataset, &scope, &rows)).unwrap();
+        rows.sort_by_cached_key(|row| split_key(&row.id));
+        let train_end = rows.len() * 3 / 5;
+        let validation_end = rows.len() * 4 / 5;
+        let lower_key = split_key(&rows[train_end].id);
+        let upper_key = split_key(&rows[validation_end - 1].id);
+        rows[train_end + 1].id = (0..1000)
+            .map(|index| format!("replacement-{index}"))
+            .find(|id| {
+                let key = split_key(id);
+                lower_key < key && key < upper_key
+            })
+            .expect("replacement with a key inside the validation partition");
+
+        let changed = evaluate(&source(&dataset, &scope, &rows)).unwrap();
+        assert_eq!(original.training_rows, changed.training_rows);
+        assert_eq!(original.validation.rows, changed.validation.rows);
+        assert_eq!(original.holdout.rows, changed.holdout.rows);
+        assert_eq!(original.evidence, changed.evidence);
+        assert_eq!(original.model_sha256, changed.model_sha256);
+        assert_ne!(original.split_sha256, changed.split_sha256);
     }
 
     #[test]
@@ -569,6 +631,7 @@ mod tests {
         }
         let changed = evaluate(&source(&dataset, &scope, &rows)).unwrap();
         assert_eq!(original.model_sha256, changed.model_sha256);
+        assert_eq!(original.split_sha256, changed.split_sha256);
         assert_eq!(original.validation.mlp_rmse, changed.validation.mlp_rmse);
         assert_eq!(original.evidence, changed.evidence);
         assert!(changed.holdout.mlp_rmse > original.holdout.mlp_rmse);

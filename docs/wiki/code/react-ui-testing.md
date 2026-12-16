@@ -40,6 +40,13 @@ and [CI requirements](ci.md); reuse passing evidence whose relevant inputs are u
 components with React Compiler, so browser verification is needed after component
 or state changes.
 
+The web checks and visual review use Playwright’s default headless Chromium.
+Run `pnpm exec playwright install --only-shell chromium` on an Ubuntu runner
+with Chromium system libraries and fonts provisioned. This skips the full
+browser download and avoids updating unrelated APT repositories. If a runner
+lacks libraries or fonts, fix its image. Keep the live, export, development and
+screenshot checks enabled.
+
 `ARGOS_WEB_PROFILE=dev pnpm test:e2e` starts an isolated development server using
 the repository Playwright configuration. Development verification sets
 `ARGOS_WEB_TEST_DEV=1`, giving Next its own output and lock directory under

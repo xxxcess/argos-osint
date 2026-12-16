@@ -6,7 +6,7 @@ import platform
 import sys
 from collections import Counter, deque
 
-from challenge import SEED, panel
+from challenge import SEED, case as public_case
 from scenarios import retained_rows
 from summary import BoundedPastSummary, LINK_WINDOW_MS, RETENTION_WINDOW_MS, _KeyBucket
 
@@ -113,8 +113,8 @@ def compare(scoped_events, budget_bytes=HISTORY_BYTES):
     }
 
 
-def report():
-    rows = [row for row in panel() if row["group"] == "retention_chronology"]
+def report(seed=SEED):
+    rows = [public_case("retention_chronology", i, seed=seed) for i in range(400)]
     digest = hashlib.sha256()
     counts = {name: Counter() for name in ("current_window", "matched_fifo", "summary")}
     peaks = Counter()
@@ -131,12 +131,14 @@ def report():
                 counts[name][f"{cue}_omitted"] += expected[cue] and not arm[cue]
                 counts[name][f"{cue}_unexpected"] += arm[cue] and not expected[cue]
             counts[name]["gaps_omitted"] += expected["gaps"] - arm["gaps"]
+    if max(peaks.values()) > HISTORY_BYTES:
+        raise ValueError("history arm exceeded the common retained byte budget")
     return {
         "gate": "VIG-1",
         "intent": "open_development_only",
         "scope": "synthetic retention chronology",
         "cases": len(rows),
-        "seed": SEED,
+        "seed": seed,
         "panel_sha256": digest.hexdigest(),
         "python": platform.python_implementation() + " " + platform.python_version(),
         "matched_budget_bytes": HISTORY_BYTES,
@@ -147,4 +149,11 @@ def report():
 
 
 if __name__ == "__main__":
-    print(json.dumps(report(), indent=2, sort_keys=True, allow_nan=False))
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--five-seeds", action="store_true",
+                        help="compare five public chronology panels, starting with the frozen seed")
+    args = parser.parse_args()
+    result = [report(SEED + offset) for offset in range(5)] if args.five_seeds else report()
+    print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))

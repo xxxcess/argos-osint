@@ -277,6 +277,23 @@ pub(crate) async fn log_transition_in(
 }
 
 pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxError> {
+    create_job_in_state(tx, job, InitialJobState::Running).await
+}
+
+pub(super) async fn create_queued_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxError> {
+    create_job_in_state(tx, job, InitialJobState::Queued).await
+}
+
+enum InitialJobState {
+    Running,
+    Queued,
+}
+
+async fn create_job_in_state(
+    tx: &Tx,
+    job: &NewJob<'_>,
+    initial_state: InitialJobState,
+) -> Result<(), TxError> {
     if job.kind != "service" {
         super::configuration_reset::fence_new_work_in(tx).await?;
     }
@@ -297,6 +314,13 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
             (rid("job", &lineage.root_id), ancestors)
         }
     };
+    let (state, phase, cancellable, event, verb) = match initial_state {
+        InitialJobState::Running => ("running", "", false, "job.started", "Started"),
+        InitialJobState::Queued => ("queued", "Queued", true, "job.queued", "Queued"),
+    };
+    let title = job_title(job.operation);
+    let message = format!("{verb}: {title}");
+    let created_at = ts(job.created_at);
     run(
         tx,
         tx.query(
@@ -305,7 +329,8 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
                  THROW 'job_retired';
              };
              CREATE $id SET kind = $kind, operation = $op, parent = $parent, root = $root, \
-             ancestors = $ancestors, state = 'running', app = $app, title = $title, \
+             ancestors = $ancestors, state = $initial_state, phase = $initial_phase, \
+             cancellable = $initial_cancellable, app = $app, title = $title, \
              created_at = <datetime>$at, \
              updated_at = <datetime>$at RETURN NONE;
              FOR $a IN $ancestors {
@@ -318,23 +343,27 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
         .bind(("kind", job.kind.to_string()))
         .bind(("op", job.operation.to_string()))
         .bind(("app", job_app(job.operation).to_string()))
-        .bind(("title", job_title(job.operation)))
+        .bind(("title", title))
+        .bind(("initial_state", state))
+        .bind(("initial_phase", phase))
+        .bind(("initial_cancellable", cancellable))
         .bind(("parent", job.parent.map(|p| rid("job", p))))
         .bind(("root", root))
         .bind(("ancestors", ancestors))
-        .bind(("at", ts(job.created_at))),
+        .bind(("at", created_at.clone())),
     )
     .await?;
     if let Some(parent) = job.parent {
         super::job_context::record_child_in(tx, parent, job.id).await?;
     }
+    // Keep the established first lifecycle event ID for both entry points.
     log_transition_in(
         tx,
         job.id,
         &format!("{}:started", job.id),
-        "job.started",
-        &format!("Started: {}", job_title(job.operation)),
-        &ts(job.created_at),
+        event,
+        &message,
+        &created_at,
     )
     .await?;
     Ok(())
@@ -772,6 +801,15 @@ pub(crate) async fn claim_in(
 // ---------------------------------------------------------------------------
 // Lease renewal (tasks.rs:1356) and the reaper (tasks.rs:1385)
 // ---------------------------------------------------------------------------
+
+/// Schedule the first renewal after one period and keep subsequent ticks
+/// independent of database latency. Never replay a backlog of missed ticks.
+/// Callers must supply a nonzero period and still check the lease fence.
+pub fn heartbeat_interval(period: std::time::Duration) -> tokio::time::Interval {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks
+}
 
 /// Extend `claimed`'s lease. False when the lease was lost (epoch, owner or
 /// state changed). Idempotent.

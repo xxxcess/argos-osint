@@ -435,6 +435,7 @@ mod tests {
                 &scope,
                 "Delivery".to_owned(),
                 Some(&policy),
+                crate::analysis::ProposalLimit::One,
                 None,
             )
             .unwrap()

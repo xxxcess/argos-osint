@@ -432,7 +432,7 @@ impl Inbox {
             .iter()
             .any(|item| item.id == id && &item.topic == topic)
         {
-            self.mark_read(id);
+            self.mark_preview_read(id);
             self.selected = None;
         }
     }
@@ -440,13 +440,23 @@ impl Inbox {
     fn select(&mut self, id: u64) {
         let previous = self.selected.take();
         if let Some(previous) = previous {
-            self.mark_read(previous);
+            self.mark_preview_read(previous);
         }
         self.selected = (previous != Some(id)).then_some(id);
     }
 
     fn mark_read(&mut self, id: u64) {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            self.history.mark_read(item);
+        }
+    }
+
+    fn mark_preview_read(&mut self, id: u64) {
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.id == id && !matches!(&item.topic, Topic::Watch(_)))
+        {
             self.history.mark_read(item);
         }
     }
@@ -1020,6 +1030,9 @@ impl State {
                         .is_some_and(|(id, _)| id == *revision),
                     (Topic::Job(job), "review") => self.can_review_inbox_analysis_job(job),
                     (Topic::Job(job), "ask") => self.can_ask_inbox_analysis_job(job),
+                    (Topic::Watch(id), "investigate") => self
+                        .unreviewed_watch_warnings()
+                        .any(|warning| warning.id == *id),
                     _ => false,
                 };
                 Some(if available {
@@ -1029,6 +1042,7 @@ impl State {
                 })
             })
             .unwrap_or_else(|| CLOSE_TOGGLE.into());
+        tx.scroll_into_view(control.clone());
         tx.focus(control, tx.by_keys() || tx.focus_visible());
         true
     }
@@ -1415,6 +1429,17 @@ impl State {
     }
 
     fn observe_watch_notices(&mut self, now: f64) -> bool {
+        let reviewed: BTreeSet<_> = self
+            .reviewed_watch_warnings()
+            .map(|record| record.id)
+            .collect();
+        let mut changed = false;
+        for item in &mut self.inbox.items {
+            if !item.read && matches!(&item.topic, Topic::Watch(id) if reviewed.contains(id)) {
+                item.read = true;
+                changed = true;
+            }
+        }
         let since = self.inbox.last_watch_warning;
         let mut warnings: Vec<_> = self
             .unreviewed_watch_warnings()
@@ -1423,7 +1448,7 @@ impl State {
             .map(|warning| (warning.id, warning.at_ms))
             .collect();
         if warnings.is_empty() {
-            return false;
+            return changed;
         }
         warnings.sort_unstable_by_key(|&(id, _)| id);
         self.inbox.last_watch_warning = warnings.last().map(|&(id, _)| id);
@@ -2507,7 +2532,7 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         .center_y()
         .pr(6.0)
         .child(trigger)
-        .child(mark);
+        .children((!matches!(&group.topic, Topic::Watch(_))).then_some(mark));
     let border = theme::hex(if preferences.matte() {
         theme::BORDER_CONTROL
     } else {
@@ -2675,22 +2700,23 @@ fn contextual_actions(item: &Item, state: &State, kit: &Kit) -> Option<El> {
                 .unreviewed_watch_warnings()
                 .any(|item| item.id == *warning) =>
         {
-            let id = item.id;
             let warning = *warning;
             actions = actions.child(contextual_action(
                 item,
                 "investigate",
                 "Investigate",
                 kit,
-                move |state, _, tx| {
-                    if state
-                        .unreviewed_watch_warnings()
-                        .any(|item| item.id == warning)
+                move |state, opener, tx| {
+                    if state.registration.context.is_none()
+                        || !state
+                            .unreviewed_watch_warnings()
+                            .any(|item| item.id == warning)
                     {
-                        state.inbox.mark_read(id);
-                        let opener = state.inbox_focus_return();
-                        state.close_inbox(tx);
-                        state.investigate_watch_warning(warning, opener, tx);
+                        return;
+                    }
+                    state.suspend_inbox_for_destination(opener.to_owned());
+                    if !state.open_retained_watch_observation(warning, opener, tx) {
+                        state.restore_suspended_inbox(tx);
                     }
                 },
             ));
@@ -3371,6 +3397,88 @@ mod tests {
         runtime.elements().into_iter().any(|element| {
             element.key.as_deref() == Some(key) && element.focused && !element.exiting
         })
+    }
+
+    #[test]
+    fn keyboard_vigil_review_restores_the_inbox_without_acknowledging_an_interruption() {
+        fn press(runtime: &mut rune::Runtime<State>, key: Key, now: &mut f64) {
+            runtime.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            *now += 0.1;
+            runtime.frame(*now);
+        }
+
+        fn tab_to(runtime: &mut rune::Runtime<State>, target: &str, now: &mut f64) {
+            for _ in 0..40 {
+                if focused(runtime, target) {
+                    return;
+                }
+                press(runtime, Key::Tab, now);
+            }
+            assert!(focused(runtime, target), "Tab never reached {target}");
+        }
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.seed_watch_fixture("app");
+            state.navigate(crate::app::Page::Workstation);
+            assert!(state.observe_watch_notices(0.0));
+            let id = state
+                .inbox
+                .items
+                .iter()
+                .find(|item| item.topic == Topic::Watch(21))
+                .expect("notification for the synthetic warning")
+                .id;
+            let row = format!("inbox-item-{id}-row");
+            let investigate = format!("inbox-item-{id}-investigate");
+            let unread = format!("inbox-item-{id}-unread");
+            let mut runtime = runtime(state, size);
+            runtime.on_key = crate::app::spec().on_key;
+            runtime.set_system_reduced_motion(true);
+            let mut now = 1.0;
+            runtime.frame(now);
+
+            tab_to(&mut runtime, "inbox-toggle", &mut now);
+            press(&mut runtime, Key::Text(" ".into()), &mut now);
+            assert!(runtime.state.inbox.open);
+            tab_to(&mut runtime, &row, &mut now);
+            press(&mut runtime, Key::Text(" ".into()), &mut now);
+            press(&mut runtime, Key::Text(" ".into()), &mut now);
+            assert!(runtime.find(&unread).is_some());
+            tab_to(&mut runtime, &investigate, &mut now);
+            press(&mut runtime, Key::Enter, &mut now);
+            assert!(!runtime.state.inbox.open);
+            assert!(focused(&runtime, crate::evidence_inspector::RETURN_KEY));
+            assert!(runtime
+                .state
+                .unreviewed_watch_warnings()
+                .any(|warning| warning.id == 21));
+
+            press(&mut runtime, Key::Text(" ".into()), &mut now);
+            assert_eq!(runtime.state.page, crate::app::Page::Workstation);
+            assert!(runtime.state.inbox.open);
+            assert!(focused(&runtime, &investigate));
+            assert!(runtime.find(&unread).is_some());
+
+            press(&mut runtime, Key::Enter, &mut now);
+            tab_to(&mut runtime, "watch-inspector-review", &mut now);
+            press(&mut runtime, Key::Text(" ".into()), &mut now);
+            runtime.update(|state, _| {
+                assert!(state.observe_watch_notices(state.clock));
+            });
+            press(&mut runtime, Key::Escape, &mut now);
+            assert!(runtime.state.inbox.open);
+            assert!(focused(&runtime, &row));
+            assert!(runtime.find(&investigate).is_none());
+            assert!(runtime.find(&unread).is_none());
+
+            press(&mut runtime, Key::Escape, &mut now);
+            assert!(!runtime.state.inbox.open);
+            assert!(focused(&runtime, "inbox-toggle"));
+        }
     }
 
     #[test]

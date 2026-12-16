@@ -97,8 +97,9 @@ async fn stress_test_heartbeat_renewal_prevents_fence_expiration() {
         let beats_count = beats_count.clone();
         let every = Duration::from_millis(250);
         tokio::spawn(async move {
+            let mut heartbeat = jobs::heartbeat_interval(every);
             while !stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(every).await;
+                heartbeat.tick().await;
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -271,8 +272,9 @@ async fn stress_test_heartbeat_flags_lost_on_lease_invalidation() {
         let (lost, stop) = (lost.clone(), stop.clone());
         let every = Duration::from_millis(100);
         tokio::spawn(async move {
+            let mut heartbeat = jobs::heartbeat_interval(every);
             while !stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(every).await;
+                heartbeat.tick().await;
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }

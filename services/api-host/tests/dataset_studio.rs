@@ -1,5 +1,7 @@
 #![cfg(feature = "embedded")]
 
+#[path = "fixtures/dataset-studio/evidence_benchmark.rs"]
+mod evidence_benchmark;
 #[path = "fixtures/dataset-studio/regression.rs"]
 mod studio_regression;
 
@@ -11,11 +13,12 @@ use std::time::Duration;
 use argos_osint_core::storage::open::Target;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::server;
+use fleetworks_contracts::analysis::StudioDecoding;
 use fleetworks_contracts::analysis::{
     AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetKey,
-    DatasetProfile, EvidenceUnavailableReason, FindingData, FindingProducer, FindingRole, Lens,
-    RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus, Verification,
-    VerificationReceipt,
+    DatasetProfile, EvidenceUnavailableReason, ExplorationContext, FindingData, FindingProducer,
+    FindingRole, Lens, ProductBuildPlan, RunMode, RunStatus, SelectionProducer, SelectionStage,
+    Stage, StageStatus, Verification, VerificationReceipt,
 };
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;
@@ -176,6 +179,268 @@ async fn await_dataset_profile(client: &Client, scope: &AnalysisScope) -> Datase
     .expect("dataset profile to complete")
 }
 
+#[tokio::test]
+async fn registered_studio_proposal_mode_switch_uses_a_fresh_profile() {
+    use std::fmt::Write;
+
+    async fn recommend(client: &Client, scope: &AnalysisScope) -> Box<ProductBuildPlan> {
+        let AnalysisResponse::Recommendation(Some(plan)) = client
+            .analysis(AnalysisRequest::Recommend {
+                scope: scope.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a recommendation for the completed profile");
+        };
+        plan
+    }
+
+    fn configuration_count(plan: &ProductBuildPlan) -> usize {
+        plan.selection_receipt
+            .as_ref()
+            .unwrap()
+            .model_funnel
+            .as_ref()
+            .unwrap()
+            .counts
+            .configurations
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let state_dir = home.path().join("state");
+    let start = |proposals: Option<&str>| {
+        let mut command = spawn_local_ipc_command(&state_dir);
+        if let Some(limit) = proposals {
+            command.args(["--studio-proposals", limit]);
+        }
+        async move {
+            Arc::new(
+                LocalIpcClient::spawn_command(command, "studio-proposals", "1.0.0")
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    let ipc = start(None).await;
+    let base = Client::from_local_ipc(Arc::clone(&ipc));
+    let registration = register_analysis_workstation(
+        &base,
+        "studio-proposal-mode-registration",
+        "studio-proposal-mode-installation",
+    )
+    .await;
+    let client = base.with_registered_context(&registration).unwrap();
+    let mut csv = String::from("date,site,amount,cost,price,volume\n");
+    for row in 0..400 {
+        let date = if row < 200 {
+            "2026-10-19"
+        } else {
+            "2026-10-26"
+        };
+        writeln!(
+            csv,
+            "{date},site-{},{},{},{},{}",
+            row % 3,
+            row % 31,
+            row % 23,
+            row % 17,
+            row % 19
+        )
+        .unwrap();
+    }
+    let path = home.path().join("proposals.csv");
+    tokio::fs::write(&path, csv).await.unwrap();
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&path).await.unwrap(),
+            "Proposal mode fixture".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .unwrap();
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let original_profile = await_dataset_profile(&client, &scope).await;
+    let original_plan = recommend(&client, &scope).await;
+    assert_eq!(configuration_count(&original_plan), 1);
+    assert_eq!(original_plan.config.profile_job_id, original_profile.job_id);
+
+    let submission = AnalysisRequest::ExplorationStart {
+        scope: scope.clone(),
+        request_id: "studio-proposals-original".to_owned(),
+        registration_id: registration.registration_id.clone(),
+    };
+    let AnalysisResponse::Exploration(Some(attempt)) =
+        client.analysis(submission.clone()).await.unwrap()
+    else {
+        panic!("expected a committed exploration");
+    };
+    await_analysis_with_timeout(&client, &attempt.run.job_id, Duration::from_secs(180)).await;
+    let saved = client
+        .analysis(AnalysisRequest::ExplorationJob {
+            job_id: attempt.run.job_id,
+        })
+        .await
+        .unwrap();
+    drop(client);
+    drop(base);
+    assert!(
+        ipc.shutdown("switch-studio-proposals")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+
+    let expanded = start(Some("3")).await;
+    let base = Client::from_local_ipc(Arc::clone(&expanded));
+    let client = base.with_registered_context(&registration).unwrap();
+    assert_eq!(client.analysis(submission).await.unwrap(), saved);
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Recommend {
+                scope: scope.clone()
+            })
+            .await
+            .unwrap(),
+        AnalysisResponse::Recommendation(None)
+    );
+    let expanded_profile = await_dataset_profile(&client, &scope).await;
+    assert_ne!(expanded_profile.job_id, original_profile.job_id);
+    let expanded_plan = recommend(&client, &scope).await;
+    assert_eq!(expanded_plan.config.profile_job_id, expanded_profile.job_id);
+    assert_eq!(configuration_count(&expanded_plan), 3);
+    assert!(matches!(
+        client
+            .analysis(AnalysisRequest::ValidateBuild {
+                config: original_plan.config
+            })
+            .await
+            .unwrap(),
+        AnalysisResponse::BuildInvalid(_)
+    ));
+    drop(client);
+    drop(base);
+    assert!(
+        expanded
+            .shutdown("studio-proposal-mode-verified")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+}
+
+#[tokio::test]
+async fn registered_studio_decoding_switch_reprofiles_the_same_source_revision() {
+    fn counts(profile: &DatasetProfile, field: &str) -> (u64, u64, u64) {
+        let column = profile
+            .columns
+            .iter()
+            .find(|column| column.name == field)
+            .unwrap_or_else(|| panic!("missing profiled field {field}"));
+        (column.numeric, column.temporal, column.missing)
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let state_dir = home.path().join("state");
+    let start = |mode: &str| {
+        let mut command = spawn_local_ipc_command(&state_dir);
+        command.args(["--studio-decoding", mode]);
+        async move {
+            Arc::new(
+                LocalIpcClient::spawn_command(command, "studio-decoding", "1.0.0")
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    let baseline = start("baseline").await;
+    let base = Client::from_local_ipc(Arc::clone(&baseline));
+    let registration = register_analysis_workstation(
+        &base,
+        "studio-decoding-registration",
+        "studio-decoding-installation",
+    )
+    .await;
+    let client = base.with_registered_context(&registration).unwrap();
+    let csv = home.path().join("typed.csv");
+    tokio::fs::write(
+        &csv,
+        concat!(
+            "amount,recorded_at,ambiguous_date\n",
+            "12.50,2026-10-19,03/04/2026\n",
+            "\"1,234.50\",2026-10-20 08:15:00,04/05/2026\n",
+        ),
+    )
+    .await
+    .unwrap();
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&csv).await.unwrap(),
+            "Studio decoding fixture".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .unwrap();
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let original_profile = await_dataset_profile(&client, &scope).await;
+    assert_eq!(original_profile.total_rows, Some(2));
+    assert_eq!(original_profile.rows_profiled, 2);
+    assert_eq!(counts(&original_profile, "amount"), (1, 0, 0));
+    assert_eq!(counts(&original_profile, "recorded_at"), (0, 1, 0));
+    assert_eq!(counts(&original_profile, "ambiguous_date"), (0, 0, 0));
+
+    let extract = |request_id: &str| AnalysisRequest::Run {
+        scope: scope.clone(),
+        lens: Lens::Spectrum,
+        mode: RunMode::Stage(Stage::Extract),
+        request_id: request_id.to_owned(),
+    };
+    let original_request = extract("studio-decoding-baseline");
+    let run = analysis_run(&client, original_request.clone()).await;
+    let original_run =
+        await_analysis_with_timeout(&client, &run.job_id, Duration::from_secs(180)).await;
+    assert_eq!(original_run.decoding, StudioDecoding::Baseline);
+
+    drop(client);
+    drop(base);
+    assert!(
+        baseline
+            .shutdown("switch-studio-decoding")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+
+    let extended = start("calendar-numeric").await;
+    let base = Client::from_local_ipc(Arc::clone(&extended));
+    let client = base.with_registered_context(&registration).unwrap();
+    assert_eq!(analysis_run(&client, original_request).await, original_run);
+    let extended_profile = await_dataset_profile(&client, &scope).await;
+    assert_ne!(extended_profile.job_id, original_profile.job_id);
+    assert_eq!(extended_profile.total_rows, Some(2));
+    assert_eq!(extended_profile.rows_profiled, 2);
+    assert_eq!(counts(&extended_profile, "amount"), (2, 0, 0));
+    assert_eq!(counts(&extended_profile, "recorded_at"), (0, 2, 0));
+    assert_eq!(counts(&extended_profile, "ambiguous_date"), (0, 0, 0));
+
+    let run = analysis_run(&client, extract("studio-decoding-calendar-numeric")).await;
+    let extended_run =
+        await_analysis_with_timeout(&client, &run.job_id, Duration::from_secs(180)).await;
+    assert_ne!(extended_run.job_id, original_run.job_id);
+    assert_eq!(extended_run.scope, original_run.scope);
+    assert_eq!(extended_run.decoding, StudioDecoding::CalendarNumeric);
+
+    drop(client);
+    drop(base);
+    assert!(
+        extended
+            .shutdown("studio-decoding-verified")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+}
+
 fn expected_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
     let mut roles = Vec::new();
     if let Some(order) = &scope.order_field {
@@ -193,7 +458,17 @@ fn expected_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
     roles
 }
 
-fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool) {
+fn recorded_selector(context: &ExplorationContext) -> FindingProducer {
+    let receipt = context.selection_receipt.as_ref().expect("saved selector");
+    assert_eq!(receipt.producer, SelectionProducer::NeuralPolicy);
+    let model = receipt.used_model.as_ref().expect("used model");
+    assert!(!model.trim().is_empty());
+    FindingProducer::NeuralPolicy {
+        model: Some(model.clone()),
+    }
+}
+
+fn assert_finding_provenance(run: &AnalysisRun, owner: &str, selector: &FindingProducer) {
     let roles = expected_roles(&run.scope);
     assert!(
         !run.findings.is_empty(),
@@ -208,7 +483,21 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
         assert_eq!(provenance.owner, owner);
         assert_eq!(provenance.revision, run.scope.revision);
         assert_eq!(provenance.method, finding.method);
-        assert_eq!(provenance.evidence_ids, finding.collected_evidence_ids());
+        // Derive the ordered union independently of the production collector.
+        let mut ids = Vec::new();
+        for id in finding.evidence.iter().chain(
+            finding
+                .chart
+                .iter()
+                .flat_map(|chart| &chart.marks)
+                .flat_map(|mark| &mark.evidence),
+        ) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        assert_eq!(provenance.evidence_ids, ids);
+        assert!(!provenance.method.trim().is_empty());
         assert_eq!(provenance.coverage, finding.coverage);
         // A model may have selected this run while a different engine
         // calculated a specific finding. These fixtures bind the inputs
@@ -262,13 +551,7 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
             }
             _ => assert_eq!(provenance.roles, roles),
         }
-        if expect_neural {
-            assert!(
-                matches!(provenance.producer, FindingProducer::NeuralPolicy { .. }),
-                "expected neural producer, got {:?}",
-                provenance.producer
-            );
-        }
+        assert_eq!(&provenance.producer, selector, "{}", finding.method);
     }
 }
 
@@ -287,10 +570,28 @@ async fn verify_delivery_recovery(
         published,
         evidence,
     } = snapshot;
-    assert_finding_provenance(&published.run, &registration.workstation_id, true);
+    assert_finding_provenance(
+        &published.run,
+        &registration.workstation_id,
+        &recorded_selector(&published.context),
+    );
     for run in &runs {
-        let expect_neural = run.lens == Lens::EntityLinkReview && run.scope.fields == ["d", "e"];
-        assert_finding_provenance(run, &registration.workstation_id, expect_neural);
+        let selector = if run.lens == Lens::EntityLinkReview && run.scope.fields == ["d", "e"] {
+            let AnalysisResponse::Exploration(Some(saved)) = client
+                .analysis(AnalysisRequest::ExplorationJob {
+                    job_id: run.job_id.clone(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing saved link review")
+            };
+            assert_eq!(saved.run, *run);
+            recorded_selector(&saved.context)
+        } else {
+            FindingProducer::ExplicitRun
+        };
+        assert_finding_provenance(run, &registration.workstation_id, &selector);
     }
 
     let job = AnalysisRequest::ExplorationJob {

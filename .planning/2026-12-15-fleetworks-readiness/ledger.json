@@ -1,5 +1,5 @@
 {
-  "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+  "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
   "blockers": [
     "Development assessment only. Freeze an integrated candidate and its binary and model digests after CI and review.",
     "Independent panel receipts, two-reviewer labels and uncoached study outcomes are missing.",
@@ -58,14 +58,14 @@
     },
     "JOB-2": {
       "status": "pass",
-      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "10 workers and 3,000 submissions. 1,000 unique terminal requests, 1,000 publications, zero duplicates and zero accepted stale or repeated leases."
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "125 SQLite and 50 Embedded brief process losses recovered within two leases. The cross-store production sequence remains open."
@@ -93,24 +93,24 @@
     },
     "ING-1": {
       "status": "pass",
-      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "Owner isolation and idempotency passed. The 2,560-row replay rejected changed input and an altered byte cursor. Each successful retry matched the original digest and published once."
     },
     "ING-2": {
       "status": "pass",
-      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "Python and Embedded matched 14532 rows at 100 MiB and 148801 at 1 GiB, including stored cell digests. One malformed final record in each negative input, zero rows published for either file."
     },
     "ING-3": {
-      "status": "blocked",
-      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+      "status": "pass",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
-      "actual": "Interrupt and cancellation fixtures passed. A real Linux per-file limit interrupted the WAL append. Reopen and retry matched clean import. Physical volume exhaustion still outstanding."
+      "actual": "Interrupted at 10%, 50% and 95%, cancelled while indexing and injected ENOSPC on the Embedded WAL. Every retry matched the clean digest and row count."
     },
     "ING-4": {
       "status": "blocked",
@@ -191,10 +191,10 @@
     },
     "EVD-3": {
       "status": "pass",
-      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
-      "actual": "Replayed committed Studio requests after restarting the companion. Evidence IDs and complete run inventory matched, five publications remained five. Removed source returned typed unavailable for the same row and revision. Tested within eight recent matching publications."
+      "actual": "Replayed committed Studio requests after restarting the companion. Evidence IDs and complete run inventory matched, five publications remained five. Removed source returned typed unavailable for the same row and revision. A separate paging regression passed with nine matching payloads."
     },
     "EVD-4": {
       "status": "blocked",
@@ -386,11 +386,11 @@
       "actual": ""
     },
     "UI-1": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "6f2fbb6b26afeefb2411af9d819701de7a11e267",
       "reviewer": "Codex (development review)",
-      "evidence": "apps/fleetworks-desktop/src/backend_views.rs",
-      "actual": "Jobs explicitly labels loaded-page search. Shared evidence navigation, Today and compact Inbox still require integrated review."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
+      "actual": "Today, compact Inbox and explicit loaded-page Jobs filters passed. Studio, Vigil, Assistant and BBK use the same bounded Chapter navigation. 631 desktop tests passed."
     },
     "UI-2": {
       "status": "blocked",

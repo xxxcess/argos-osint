@@ -92,6 +92,12 @@ pub(crate) struct RolloutLog<'a> {
     pub(crate) critic_state: Option<[f32; 16]>,
 }
 
+struct WorkerChoice<'a> {
+    request: NeuralRequest<'a>,
+    reply: NeuralReply,
+    selected: usize,
+}
+
 #[derive(Serialize)]
 pub(crate) struct InferenceStats {
     decisions: usize,
@@ -158,42 +164,64 @@ impl Worker {
         observation: &UnitObservation,
         candidates: &[PrimitiveCandidate],
         forced: bool,
-        rollout: Option<RolloutLog<'_>>,
     ) -> Result<usize> {
+        self.decide(
+            game,
+            observation,
+            candidates,
+            forced,
+            NeuralReply::greedy_index,
+        )
+        .map(|choice| choice.selected)
+    }
+
+    pub(crate) fn choose_for_rollout(
+        &mut self,
+        game: u32,
+        observation: &UnitObservation,
+        candidates: &[PrimitiveCandidate],
+        forced: bool,
+        rollout: RolloutLog<'_>,
+    ) -> Result<usize> {
+        let choice = self.decide(
+            game,
+            observation,
+            candidates,
+            forced,
+            NeuralReply::original_index,
+        )?;
+        write_message(
+            rollout.output,
+            &RolloutDecision {
+                request: choice.request,
+                selected: choice.reply.selected(),
+                log_probability: choice.reply.sampled_log_probability()?,
+                critic_state: rollout.critic_state,
+            },
+        )?;
+        Ok(choice.selected)
+    }
+
+    fn decide<'a>(
+        &mut self,
+        game: u32,
+        observation: &'a UnitObservation,
+        candidates: &'a [PrimitiveCandidate],
+        forced: bool,
+        validate: fn(&NeuralReply, &[usize]) -> Result<usize>,
+    ) -> Result<WorkerChoice<'a>> {
         let start = Instant::now();
         let (request, order) = neural_input::request(game, observation, candidates, forced)?;
         let input = self.input.as_mut().context("worker input has closed")?;
-        write_message(input, &request)?;
-        input.flush()?;
-
-        let mut buffer = Vec::new();
-        self.output
-            .by_ref()
-            .take(MAX_REPLY_BYTES)
-            .read_until(b'\n', &mut buffer)?;
-        ensure!(buffer.ends_with(b"\n"), "worker reply absent or too long");
-        let reply: NeuralReply =
-            serde_json::from_slice(&buffer).context("invalid BBK worker reply")?;
-        let selected = if rollout.is_some() {
-            reply.original_index(&order)?
-        } else {
-            reply.greedy_index(&order)?
-        };
+        let reply = exchange(input, &mut self.output, &request)?;
+        let selected = validate(&reply, &order)?;
         self.elapsed_us
             .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
-        if let Some(rollout) = rollout {
-            let log_probability = reply.sampled_log_probability()?;
-            write_message(
-                rollout.output,
-                &RolloutDecision {
-                    request,
-                    selected: reply.selected(),
-                    log_probability,
-                    critic_state: rollout.critic_state,
-                },
-            )?;
-        }
-        Ok(selected)
+        Ok(WorkerChoice {
+            request,
+            reply,
+            selected,
+        })
     }
 
     pub(crate) fn finish(mut self) -> Result<InferenceStats> {
@@ -214,9 +242,107 @@ impl Worker {
     }
 }
 
+fn exchange(
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+    request: &NeuralRequest<'_>,
+) -> Result<NeuralReply> {
+    write_message(input, request)?;
+    input.flush()?;
+    let mut buffer = Vec::new();
+    output
+        .take(MAX_REPLY_BYTES)
+        .read_until(b'\n', &mut buffer)?;
+    ensure!(buffer.ends_with(b"\n"), "worker reply absent or too long");
+    serde_json::from_slice(&buffer).context("invalid BBK worker reply")
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    use fleetworks_contracts::bbk::Command;
+    use fleetworks_contracts::bbk::GameMode;
+    use fleetworks_contracts::bbk::RosterEntry;
+    use fleetworks_contracts::bbk::SimulationConfig;
+    use fleetworks_contracts::bbk::UnitKind;
+
+    use super::*;
+    use crate::bbk::observed_policy;
+    use crate::bbk::perspective;
+    use crate::bbk::GameState;
+
+    #[test]
+    fn worker_exchange_contains_only_the_unit_observation_and_eligible_actions() {
+        let roster = [RosterEntry::new(UnitKind::Knight, true)];
+        let (state, _) = GameState::new_with_simulation(
+            &roster,
+            &roster,
+            42,
+            SimulationConfig {
+                mode: GameMode::Classic,
+                initial_hour: 0,
+            },
+        );
+        let actor = state.active().unwrap();
+        let observation = perspective::observe(&state, &actor.id).unwrap();
+        let candidates = observed_policy::candidates(&observation);
+        let end_turn = candidates
+            .iter()
+            .find(|candidate| candidate.command == Command::EndTurn)
+            .unwrap();
+        let (request, order) =
+            neural_input::request(12, &observation, std::slice::from_ref(end_turn), true).unwrap();
+        let mut worker_stdin = Vec::new();
+        let mut worker_stdout = Cursor::new(b"{\"selected\":0}\n");
+        let reply = exchange(&mut worker_stdin, &mut worker_stdout, &request).unwrap();
+        assert_eq!(reply.greedy_index(&order).unwrap(), 0);
+        assert!(worker_stdin.ends_with(b"\n"));
+
+        let wire: serde_json::Value = serde_json::from_slice(&worker_stdin).unwrap();
+        let keys: BTreeSet<_> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "actions",
+                "actor_route_steps",
+                "event",
+                "forced",
+                "game",
+                "observation"
+            ])
+        );
+        assert_eq!(wire["event"], "decision");
+        assert_eq!(wire["game"], 12);
+        assert_eq!(wire["forced"], true);
+        assert_eq!(
+            wire["observation"],
+            serde_json::to_value(&observation).unwrap()
+        );
+        let actions = wire["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["kind"], "end_turn");
+
+        let training_log = serde_json::to_value(RolloutDecision {
+            request,
+            selected: 0,
+            log_probability: 0.0,
+            critic_state: Some([0.5; 16]),
+        })
+        .unwrap();
+        assert_eq!(training_log["critic_state"].as_array().unwrap().len(), 16);
     }
 }

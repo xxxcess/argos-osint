@@ -46,6 +46,7 @@ use crate::ui_components::ActionButton;
 use crate::State;
 
 pub(super) const THREAD_TOGGLE: &str = "inbox-qa-threads-toggle";
+const THREAD_RETRY: &str = "inbox-qa-thread-retry";
 pub(super) const COLLAPSED_THREADS: &str = "inbox-qa-collapsed-threads";
 pub(super) const THREAD_TITLE: &str = "inbox-qa-thread-title";
 pub(super) const THREADS_SCROLL: &str = "inbox-qa-threads-scroll";
@@ -564,6 +565,9 @@ impl State {
         let threads = &mut self.inbox_qa.threads;
         threads.open_failed = false;
         threads.history_read = ReadState::Needed;
+        if tx.focused() == Some(THREAD_RETRY) && !self.inbox_contextual_surface() {
+            tx.focus(THREAD_TOGGLE, tx.by_keys() || tx.focus_visible());
+        }
         self.poll_inbox_threads(tx.clock(), tx);
     }
 
@@ -927,6 +931,9 @@ impl State {
             .threads
             .entries
             .retain(|entry| &entry.scope != scope);
+        // The thread and generation requests have independent tickets. Losing
+        // permission must also invalidate a late answer from the generation slot.
+        self.inbox_qa.revoke_thread_turn(scope);
         self.select_general_inbox_thread(tx);
         self.inbox_qa.scoped_drafts.remove(scope);
         if keep_list {
@@ -946,6 +953,47 @@ fn unavailable(error: ClientError) -> bool {
 }
 
 impl super::InboxQa {
+    fn revoke_thread_turn(&mut self, scope: &QaThreadScope) {
+        let revoked = |thread: Option<&QaThreadScope>| thread == Some(scope);
+        let active = self
+            .latest
+            .as_ref()
+            .is_some_and(|turn| revoked(turn.thread.as_ref()));
+        let pending = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| revoked(p.request.thread.as_ref()));
+        if active {
+            self.adopt(None);
+        }
+        if pending {
+            self.pending = None;
+        }
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| revoked(r.request.thread.as_ref()))
+        {
+            self.recovery = None;
+        }
+        // A global latest read can return the revoked turn even before admission.
+        // Keep settings mutations and work on other threads intact.
+        let fence = self
+            .request
+            .as_ref()
+            .map_or(active || pending, |request| match request.kind {
+                Kind::Latest => true,
+                Kind::Events | Kind::Cancel => active,
+                Kind::Submit => pending,
+                Kind::Settings | Kind::Update | Kind::History => false,
+            });
+        if fence {
+            self.request = None;
+            self.request_revision = self.request_revision.wrapping_add(1);
+            self.request_resume();
+        }
+    }
+
     fn apply_thread_history(&mut self, scope: &QaThreadScope, turns: Vec<QaTurn>, now: f64) {
         let turns = turns
             .into_iter()
@@ -1438,7 +1486,7 @@ pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
             .variant(rune_kit::ButtonVariant::Ghost)
             .on_press_tx(State::retry_inbox_thread_history)
             .build(kit)
-            .key("inbox-qa-thread-retry");
+            .key(THREAD_RETRY);
         Some(
             super::execution::inline_issue(
                 "Conversation unavailable",
@@ -1685,13 +1733,43 @@ mod tests {
         assert!(!tree.contains(JOB_TITLE) && !tree.contains(JOB_ID) && !tree.contains(REPLY));
     }
 
+    #[tokio::test]
+    async fn revocation_aborts_only_the_matching_generation_stream() {
+        let source = |id: &str| QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Job, id.into()).unwrap(),
+        };
+        let mut qa = super::super::InboxQa::default();
+        let mut turn = QaTurn::queued("turn".into(), "request".into(), "Job status?".into());
+        turn.thread = Some(source("active-job"));
+        turn.state = QaTurnState::Running;
+        qa.adopt(Some(turn));
+        let stream = tokio::spawn(std::future::pending::<()>());
+        qa.request = Some(super::super::InFlight {
+            kind: Kind::Events,
+            _task: RequestTask(stream.abort_handle()),
+        });
+        let revision = qa.request_revision;
+        qa.revoke_thread_turn(&source("other-job"));
+        assert!(qa.latest.is_some() && qa.request.is_some());
+        assert_eq!(qa.request_revision, revision);
+        qa.revoke_thread_turn(&source("active-job"));
+        assert!(qa.latest.is_none() && qa.request.is_none());
+        assert_ne!(qa.request_revision, revision);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream)
+                .await
+                .expect("revoked stream did not stop")
+                .unwrap_err()
+                .is_cancelled()
+        );
+    }
+
     #[test]
     fn thread_history_retry_recovers_and_revoked_source_disappears() {
         const JOB_ID: &str = "fixture-thread-job";
         const TITLE: &str = "Index Job";
         const SAVED_REPLY: &str = "The job was waiting for an indexing worker.";
         const RECOVERED_REPLY: &str = "The job is now running.";
-        const RETRY: &str = "inbox-qa-thread-retry";
         let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap();
         let scope = QaThreadScope::Source { source };
         let history = |turn_id: &str, reply: &str| {
@@ -1771,11 +1849,14 @@ mod tests {
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Could not load this conversation."));
             assert!(tree.contains(SAVED_REPLY));
-            press(&mut runtime, RETRY);
+            press(&mut runtime, THREAD_RETRY);
             assert!(runtime.state.inbox_qa.threads.history_read == ReadState::Needed);
             assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
             assert!(runtime.state.inbox_qa.pending.is_none());
-            assert!(runtime.find(RETRY).is_none());
+            assert!(runtime.find(THREAD_RETRY).is_none());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(THREAD_TOGGLE) && element.focused
+            }));
 
             receive(
                 &mut runtime,
@@ -1790,10 +1871,27 @@ mod tests {
                 .contains(RECOVERED_REPLY));
             assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
 
+            let mut active = history("fixture-live-turn", "Late answer");
+            active.state = QaTurnState::Running;
+            active.reply = None;
+            active.provisional_reply = Some("Private draft".into());
+            runtime.update(move |state, _| state.inbox_qa.adopt(Some(active)));
+            let stale = Ticket {
+                epoch: runtime.state.connection.epoch,
+                origin_revision: runtime.state.origin_revision,
+                request_revision: runtime.state.inbox_qa.request_revision,
+            };
             receive(
                 &mut runtime,
                 Reply::History(scope.clone(), Err(ClientError::Status(403))),
             );
+            assert!(runtime.state.inbox_qa.latest.is_none());
+            let late = history("fixture-live-turn", "Late answer");
+            runtime.update(move |state, tx| {
+                state.receive_inbox_qa(stale, super::super::Reply::Latest(Ok(Some(late))), tx);
+            });
+            runtime.frame(0.25);
+            assert!(runtime.state.inbox_qa.latest.is_none());
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("This chat thread is no longer available."));
             assert!(!tree.contains(TITLE));

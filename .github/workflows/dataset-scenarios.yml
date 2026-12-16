@@ -85,6 +85,7 @@ jobs:
         with:
           key: sampled-policy
           workspaces: . -> target/agents
+          save-if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["nightly","dev","main"]'), github.base_ref) }}
       - name: Verify offline training and operator controls
         run: |
           set -euo pipefail

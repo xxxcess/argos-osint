@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,12 +105,44 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         return body[1]
 
     def test_review_classification_keeps_dispatch_and_push_ancestors_successful(self):
-        stack = self.job("fleetworks.yml", "stack")
-        self.assertRegex(stack, r"(?m)^    if: github\.event\.action != 'edited' \|\| github\.event\.changes\.base\.ref\.from$")
+        stack = self.job("fleetworks.yml", "scope")
+        self.assertIn("(github.event.action != 'edited' || github.event.changes.base.ref.from)", stack)
+        self.assertNotIn("needs: stack", stack)
         self.assertIn('"$GITHUB_EVENT_NAME" != pull_request', stack)
         self.assertIn("echo 'target=standard'", stack)
         self.assertIn("echo 'target=stacked'", stack)
-        self.assertIn("needs.stack.outputs.target != ''", self.job("fleetworks.yml", "scope"))
+        self.assertLess(stack.index("id: parent"), stack.index("uses: actions/checkout"))
+        for step in stack.split("      - ")[2:]:
+            if "uses: actions/" in step or "id: plan" in step or "id: verification" in step:
+                self.assertIn("if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'", step)
+
+    def test_review_target_shell_handles_parent_lookup_and_errors(self):
+        scope = self.job("fleetworks.yml", "scope")
+        script = textwrap.dedent(scope.split("id: parent", 1)[1].split("run: |", 1)[1].split("      - uses:", 1)[0])
+        for event, base, same_repo, parent, expected in (
+            ("push", "", "false", "error", "standard"),
+            ("workflow_dispatch", "", "false", "error", "standard"),
+            ("pull_request", "nightly", "false", "error", "standard"),
+            ("pull_request", "feature", "true", "abc", "stacked"),
+            ("pull_request", "feature", "true", "abc123", "unsupported"),
+            ("pull_request", "feature", "false", "error", "unsupported"),
+            ("pull_request", "feature", "true", "error", None),
+        ):
+            with self.subTest(event=event, base=base, parent=parent), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                result = subprocess.run(
+                    ["bash", "-c", 'gh() { [[ "$PARENT" != error ]] || return 1; echo "$PARENT"; }\n' + script],
+                    env={"GITHUB_EVENT_NAME": event, "GITHUB_BASE_REF": base, "SAME_REPO": same_repo,
+                         "BASE_SHA": "abc", "PARENT": parent, "GITHUB_REPOSITORY": "org/repo",
+                         "GITHUB_REPOSITORY_OWNER": "org", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)},
+                    check=False,
+                )
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(output.read_text().strip(), f"target={expected}")
 
     def test_metadata_edit_neither_replaces_active_review_nor_reports_required_check(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows" / "fleetworks.yml").read_text()
@@ -119,15 +152,53 @@ class NativeBuildSchedulingTests(unittest.TestCase):
             r"github\.event\.action == 'edited' && !github\.event\.changes\.base\.ref\.from &&\s+"
             r"format\('fleetworks-metadata-edit-\{0\}', github\.run_id\)",
         )
-        required = self.job("fleetworks.yml", "required")
+        required = self.job("fleetworks.yml", "source_checks")
         self.assertRegex(
             required,
             r"\(github\.event\.action != 'edited' \|\| github\.event\.changes\.base\.ref\.from\) &&\s+"
             r"'Fleetworks required'",
         )
 
+    def test_required_gate_executes_result_validation_without_another_runner(self):
+        job = self.job("fleetworks.yml", "source_checks")
+        script = textwrap.dedent(job.split("Require success for every selected scope", 1)[1].split("run: |", 1)[1])
+        env = {key: "false" for key in re.findall(r"^          (\w+_SELECTED):", job, re.M)}
+        env.update({key: "skipped" for key in re.findall(r"^          (\w+_RESULT):", job, re.M)})
+        env.update(FLEETWORKS_HEAD="abc", SCOPE_RESULT="success", REVIEW_IMAGES_AFFECTED="false",
+                   REVIEW_IMAGE_SKIP_REASON="", SERVER_SELECTED="true", SERVER_RESULT="success",
+                   STORAGE_SELECTED="true", EMBEDDED_RESULT="success", WEB_SELECTED="true", WEB_RESULT="success")
+        with tempfile.TemporaryDirectory() as tmp:
+            env["GITHUB_STEP_SUMMARY"] = str(Path(tmp) / "summary")
+            def run(**changes):
+                return subprocess.run(["bash", "-c", script], env={**env, **changes},
+                                      capture_output=True, text=True, check=False)
+            good = run()
+            self.assertEqual(good.returncode, 0, good.stderr + good.stdout)
+            for lane in ("SCOPE_RESULT", "SERVER_RESULT", "EMBEDDED_RESULT", "WEB_RESULT"):
+                for bad in ("failure", "cancelled", "skipped", ""):
+                    with self.subTest(lane=lane, bad=bad):
+                        self.assertNotEqual(run(**{lane: bad}).returncode, 0)
+            self.assertNotEqual(run(SERVER_SELECTED="false", SERVER_RESULT="skipped").returncode, 0)
+            self.assertNotEqual(run(REVIEW_IMAGES_AFFECTED="true").returncode, 0)
+
+    def test_cache_writes_and_superseded_reviews(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        for name in ("embedded", "gsd-nightly-core", "bbk-neural", "dataset-scenarios"):
+            text = (workflows / f"{name}.yml").read_text()
+            caches = text.split("uses: Swatinem/rust-cache@")[1:]
+            self.assertTrue(caches, name)
+            for block in caches:
+                settings = block.split("\n      - ", 1)[0]
+                if name in ("embedded", "gsd-nightly-core"):
+                    self.assertIn("save-if: ${{ github.event_name == 'push' }}", settings)
+                else:
+                    self.assertIn("github.event_name != 'pull_request' || contains(", settings)
+                    self.assertIn("github.base_ref", settings)
+        neural = (workflows / "bbk-neural.yml").read_text()
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", neural)
+
     def test_stacked_pr_checks_parent_without_dispatch(self):
-        stack = self.job("fleetworks.yml", "stack")
+        stack = self.job("fleetworks.yml", "scope")
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", stack)
         self.assertIn('-f state=all', stack)
         self.assertIn('grep -Fxq "$BASE_SHA"', stack)
@@ -192,9 +263,13 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         source = self.job("fleetworks.yml", "source_checks")
         self.assertIn("inbox_qa_embedded_linux", source)
         self.assertNotRegex(source, r"\b(reuse_macos|gsd_ui_macos|inbox_qa_embedded_macos)\b")
-        required = self.job("fleetworks.yml", "required")
+        required = self.job("fleetworks.yml", "source_checks")
         self.assertIn("'Fleetworks required'", required)
-        self.assertRegex(required, r"(?m)^    needs: source_checks$")
+        self.assertIn("needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]", required)
+        self.assertIn("needs.scope.outputs.target != 'unsupported'", required)
+        self.assertIn('if [[ "$SCOPE_RESULT" != success ]]', required)
+        self.assertIn("true:success|false:skipped", required)
+        self.assertIn('exit "$failed"', required)
         self.assertIn("name: Require scoped checks at ${{ github.event.pull_request.base.sha }}", required)
         mac_checks = self.job("fleetworks.yml", "macos_checks")
         self.assertIn("needs: [scope, gsd_ui_macos, inbox_qa_embedded_macos]", mac_checks)

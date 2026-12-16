@@ -198,50 +198,19 @@ jobs:
       inbox-qa: true
       review-pr: ${{ needs.macos_preview_scope.outputs.review_pr }}
 
-  # Keep this ancestor successful on dispatch and push. A skipped job also
-  # skips descendants with implicit success(), including Core and Mac reuse.
-  stack:
-    name: Identify review target
-    if: github.event.action != 'edited' || github.event.changes.base.ref.from
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read
-    outputs:
-      target: ${{ steps.parent.outputs.target }}
-    steps:
-      - name: Classify review target
-        id: parent
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
-            echo 'target=standard' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ "$SAME_REPO" != true ]]; then
-            exit 0
-          fi
-          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
-            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
-          if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
-            echo 'target=stacked' >> "$GITHUB_OUTPUT"
-          fi
-
+  # Classify before checkout on the planner runner. An unsupported stack must
+  # never execute PR code, and a failed parent lookup must fail the gate.
   scope:
     name: Select verification scopes
-    needs: stack
-    if: ${{ needs.stack.outputs.target != '' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    if: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
       pull-requests: read
     outputs:
+      target: ${{ steps.parent.outputs.target }}
       head: ${{ steps.release.outputs.head }}
       review_pr: >-
         ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
@@ -279,12 +248,37 @@ jobs:
       release_image_tag: ${{ steps.release.outputs.image_tag }}
       release_plan: ${{ steps.release.outputs.plan }}
     steps:
+      - name: Classify review target
+        id: parent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
+            echo 'target=standard' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$SAME_REPO" != true ]]; then
+            echo 'target=unsupported' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all \
+            -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_BASE_REF" --jq '.[] | select(.state == "open" or .merged_at != null) | .head.sha' > "$RUNNER_TEMP/parents"
+          if grep -Fxq "$BASE_SHA" "$RUNNER_TEMP/parents"; then
+            echo 'target=stacked' >> "$GITHUB_OUTPUT"
+          else
+            echo 'target=unsupported' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         with:
           ref: ${{ env.FLEETWORKS_HEAD }}
           fetch-depth: 0
           persist-credentials: false
       - name: Select CI build providers
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: builders
         env:
           REPOSITORY_CI_PROVIDER: >-
@@ -346,10 +340,12 @@ jobs:
             exit 1
           fi
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         with:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Check documentation and repository policy
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         run: |
           python3 scripts/fleetworks_doc_links.py
           node scripts/release_check.mjs versions
@@ -359,6 +355,7 @@ jobs:
           node --test .opencode/tests/*.test.mjs
           python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Classify changes at the event head
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: plan
         env:
           FLEETWORKS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -460,6 +457,7 @@ jobs:
           printf 'head=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Plan source-scoped branch publication
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: release
         shell: bash
         run: |
@@ -547,6 +545,7 @@ jobs:
           PY
 
       - name: Select all affected jobs
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         id: verification
         env:
           INBOX_QA_ELIGIBLE: >-
@@ -909,12 +908,24 @@ jobs:
           retention-days: 7
 
   source_checks:
-    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
+    # The PR gate validates every selected result directly. Metadata-only edits
+    # must never report a skipped check under the protected name.
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+        (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+        'Fleetworks required' || github.event_name == 'pull_request' && 'Fleetworks PR verification' ||
+        inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' ||
+        github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
-    if: always() && needs.scope.result != 'skipped' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && needs.scope.result != 'skipped' && needs.scope.outputs.target != 'unsupported' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Require scoped checks at ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request'
+        env:
+          TARGET: ${{ needs.scope.outputs.target }}
+        run: test "$TARGET" = standard || test "$TARGET" = stacked
       - name: Require success for every selected scope
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
@@ -999,24 +1010,6 @@ jobs:
             "${QUEUE_SELECTED:-missing}" "${STORAGE_SELECTED:-missing}" \
             "${LOCAL_BACKEND_SELECTED:-missing}" "${WEB_DEV_SELECTED:-missing}" >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"
-
-  required:
-    # A skipped metadata edit must not replace the required check for the same SHA.
-    name: >-
-      ${{ github.event_name == 'pull_request' &&
-        (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
-        'Fleetworks required' || 'Fleetworks PR verification' }}
-    needs: source_checks
-    if: always() && github.event_name == 'pull_request' && needs.source_checks.result != 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      # Linked PR metadata can reflect a base that moved after the run started.
-      - name: Require scoped checks at ${{ github.event.pull_request.base.sha }}
-        env:
-          SOURCE_RESULT: ${{ needs.source_checks.result }}
-        run: test "$SOURCE_RESULT" = success
 
   macos_checks:
     name: Fleetworks Mac checks

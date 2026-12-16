@@ -219,6 +219,55 @@ def smoke(binary, expected_version, max_attempts=3):
     print(f"test-surreal: {version.strip()} started on loopback with RocksDB (sync every commit) and stopped", flush=True)
 
 
+# Only the embedded matrix has already compiled this exact workspace.
+EMBEDDED_FLAGS = ["--no-default-features", "--features", "embedded,nlp,classifier"]
+MARKER_CRATES = {
+    "argos-api-host": "services/api-host",
+    "argos-osint-api": "crates/argos-osint-api",
+    "argos-osint-core": "crates/argos-osint-core",
+}
+
+
+def embedded_graph(flags):
+    result = subprocess.run(
+        ["cargo", "tree", "--locked", "--workspace", "--prefix", "depth",
+         "--format", "{p}|{f}", *flags],
+        cwd=ROOT, text=True, stdout=subprocess.PIPE, check=True, timeout=30,
+    )
+    graph = []
+    for line in result.stdout.splitlines():
+        if not line:
+            continue
+        package, features = line.split("|")
+        name = package.lstrip("0123456789").split(" ", 1)[0]
+        if name in MARKER_CRATES and f"({ROOT / MARKER_CRATES[name]})" in package:
+            names, _, suffix = features.partition(" ")
+            features = ",".join(f for f in names.split(",") if f != "default")
+            if suffix:
+                features += " " + suffix
+        graph.append((package, features))
+    return graph
+
+
+def reusable_embedded_flags():
+    """Fall back to Cargo defaults on feature drift or an inconclusive probe."""
+    try:
+        for directory in MARKER_CRATES.values():
+            root = ROOT / directory
+            if not (root / "Cargo.toml").is_file():
+                return []
+            for source in root.rglob("*.rs"):
+                if re.search(r'feature\s*=\s*(?:r#*)?"default"|CARGO_FEATURE_DEFAULT',
+                             source.read_text(encoding="utf-8")):
+                    return []
+        defaults = embedded_graph([])
+        if defaults and defaults == embedded_graph(EMBEDDED_FLAGS):
+            return EMBEDDED_FLAGS
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"test-surreal: feature probe failed ({error}), using defaults", flush=True)
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "argos-surreal")
@@ -226,6 +275,8 @@ def main():
     parser.add_argument("--fetch-only", action="store_true")
     parser.add_argument("--mode", choices=("server", "embedded", "both"), default="both")
     parser.add_argument("--cargo", default="agent", help="'agent' (scripts/agent_cargo.py) or a cargo executable")
+    parser.add_argument("--reuse-embedded-features", action="store_true",
+                        help="reuse the matrix workspace build when the feature graphs agree")
     args, extra = parser.parse_known_args()
     cargo = [sys.executable, str(ROOT / "scripts" / "agent_cargo.py")] if args.cargo == "agent" else [args.cargo]
     modes = ("server", "embedded") if args.mode == "both" else (args.mode,)
@@ -246,6 +297,8 @@ def main():
         # The server lane remains storage-only with its explicit feature set.
         unit_targets = ["--lib", "--bins"] if mode == "embedded" else []
         features = [] if mode == "embedded" else ["--no-default-features", "--features", "server,nlp,classifier"]
+        if mode == "embedded" and args.reuse_embedded_features and args.cargo == "agent":
+            features = reusable_embedded_flags()
         cutover_targets = [argument for name in CUTOVER_CONTRACTS for argument in ("--test", name)]
         command = [*cargo, "test", "--workspace", "--locked", *features, *unit_targets, "--test", "storage_contracts", "--test", "storage_jobs", "--test", "storage_memory", "--test", "storage_insights", "--test", "storage_atlas", "--test", "storage_article_discovery", "--test", "storage_classifier_admission",
             "--test", "storage_atlas_derivatives", "--test", "storage_classifier_single_domain", "--test", "storage_admission_maintenance", "--test", "storage_classifier_calibration", "--test", "storage_intel", "--test", "storage_lifecycle", "--test", "storage_atlas_delete", "--test", "storage_atlas_metadata", "--test", "storage_provenance", "--test", "storage_refresh", "--test", "storage_bootstrap", "--test", "storage_open", "--test", "storage_home", "--test", "storage_server", "--test", "storage_commands", "--test", "storage_install", "--test", "storage_runtime", "--test", "storage_memories", "--test", "storage_insight_views", "--test", "storage_vectors", "--test", "storage_browse", "--test", "storage_recon", "--test", "storage_browse_assoc", "--test", "storage_derivations", "--test", "storage_pipeline_inputs", "--test", "storage_refresh_exec", "--test", "storage_topology", "--test", "storage_topology_gaps", "--test", "storage_perf", "--test", "storage_entities", "--test", "storage_live_evidence", "--test", "storage_credits", "--test", "storage_provider_pacer", "--test", "storage_provider_account", "--test", "storage_jobs_view", "--test", "storage_recon_runs", "--test", "storage_profile_view", "--test", "storage_recon_exec", "--test", "storage_recon_delete", "--test", "storage_recon_extract", "--test", "storage_insight_owner", "--test", "storage_recon_dispatch", "--test", "storage_telemetry", "--test", "storage_recon_jobs", "--test", "storage_summaries", "--test", "storage_brief", "--test", "storage_recall_turn", "--test", "storage_recon_delete_insights", "--test", "storage_pipeline_exec", "--test", "storage_investigation", "--test", "storage_atlas_store", "--test", "storage_logs", "--test", "storage_atlas_memory", "--test", "storage_actor_index", "--test", "storage_actor_catalog", "--test", "storage_intel_articles", "--test", "storage_app_jobs", "--test", "storage_insight_retry", "--test", "storage_index_drain", "--test", "storage_actor_dedup", "--test", "storage_brain_backfill", "--test", "storage_summary_flush", "--test", "storage_brain_scope", "--test", "storage_store_bridge", "--test", "storage_processes", "--test", "storage_brief_publish", "--test", "storage_curated_links", "--test", "storage_intelligence_contracts", "--test", "storage_indexed_links", *cutover_targets, *extra, "--", "--nocapture"]

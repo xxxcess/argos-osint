@@ -1,12 +1,14 @@
-//! Read-only lesson navigation over a single pinned exploration.
+//! Guided lessons and continuation over a single pinned exploration.
 use fleetworks_contracts::analysis::{
-    AnalysisExploration, ChartKind, Finding, FindingData, Stage, StageStatus,
+    AnalysisExploration, ChartKind, Finding, FindingData, Lens, Stage, StageStatus,
 };
 use rune::{El, LineCap, Shape, Tx};
 use rune_kit::Kit;
+use std::collections::BTreeSet;
 
 use super::{
-    focus_control, stage_findings, title_label, ActionButton, Phase, State, ViewPreferences,
+    focus_control, stage_findings, title_label, ActionButton, Exploration, MetalFinish, Phase,
+    State, StudioLesson, ViewPreferences,
 };
 use crate::icons;
 use crate::presentation::{dots, lesson_heading};
@@ -15,6 +17,9 @@ use crate::views::{count_label, line, quiet};
 
 const QUESTIONS: &str = "analysis-studio-questions";
 const RESULT: &str = "analysis-studio-result";
+const NEXT_LENS: &str = "analysis-studio-next-lens";
+const LENS_BACK: &str = "analysis-studio-lens-back";
+const START: &str = "analysis-exploration-start";
 
 // The branch is decorative. The source and all destinations remain readable
 // in order when the narrow layout stacks them or assistive technology is used.
@@ -121,62 +126,218 @@ pub(super) fn verification(
         .child(quiet(&finding.title, kit).wrap_anywhere())
 }
 
-fn switch(questions: bool) -> impl Fn(&mut State, &mut Tx) {
+fn switch(page: StudioLesson, focus: impl Into<String>) -> impl Fn(&mut State, &mut Tx) {
+    let focus = focus.into();
     move |state, tx| {
         if let Some(exploration) = &mut state.analysis.exploration {
-            exploration.studio.show_questions = questions;
-            focus_control(tx, if questions { RESULT } else { QUESTIONS });
+            exploration.studio.lesson = page;
+            focus_control(tx, &focus);
         }
     }
+}
+
+pub(super) fn open_lenses(focus: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+    ActionButton::new("Next lens")
+        .key(NEXT_LENS)
+        .icon(&icons::CHEVRON_RIGHT)
+        .on_press_tx(switch(StudioLesson::NextLens, focus.to_owned()))
+        .build(kit, preferences, None)
 }
 
 pub(super) fn result_footer(
     evidence: El,
     width: f32,
+    has_next_lens: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    let progress = dots(0, 2 + usize::from(has_next_lens), kit);
+    let next = ActionButton::new("Next")
+        .key(QUESTIONS)
+        .icon(&icons::CHEVRON_RIGHT)
+        .on_press_tx(switch(StudioLesson::Questions, RESULT))
+        .build(kit, preferences, None);
+    let nav = rune::row().center_y().w_full().py(6.0);
     if width >= 690.0 {
-        return footer(false, Some(evidence), preferences, kit);
+        return nav
+            .child(rune::row().w(0.0).grow(1.0).child(evidence))
+            .child(progress)
+            .child(rune::row().w(0.0).grow(1.0).justify_end().child(next));
     }
     rune::col()
         .w_full()
         .gap(if width < 540.0 { 6.0 } else { 10.0 })
         .child(evidence)
-        .child(footer(false, None, preferences, kit))
+        .child(
+            nav.child(rune::row().w(76.0))
+                .child(rune::spacer())
+                .child(progress)
+                .child(rune::spacer())
+                .child(next),
+        )
 }
 
-fn footer(questions: bool, evidence: Option<El>, preferences: ViewPreferences, kit: &Kit) -> El {
-    let action = if questions {
-        ActionButton::new("Back")
-            .key(RESULT)
-            .icon(&icons::CHEVRON_LEFT)
-    } else {
-        ActionButton::new("Next")
-            .key(QUESTIONS)
-            .icon(&icons::CHEVRON_RIGHT)
+fn lens_key(lens: Lens) -> String {
+    format!("analysis-studio-lens-{}", lens.id())
+}
+
+fn follow_up_lenses(snapshot: &AnalysisExploration) -> impl Iterator<Item = Lens> + '_ {
+    let mut seen = BTreeSet::new();
+    snapshot
+        .context
+        .eligible_lenses
+        .iter()
+        .copied()
+        .filter(move |&lens| lens != snapshot.run.lens && seen.insert(lens))
+}
+
+pub(super) fn lens_focus(
+    state: &State,
+    exploration: &Exploration,
+    snapshot: &AnalysisExploration,
+) -> String {
+    if state.analysis_exploration_lens_choice_supported()
+        && !exploration.reading()
+        && !exploration.changing()
+        && !exploration.retrying_start()
+    {
+        if let Some(lens) = follow_up_lenses(snapshot).next() {
+            return lens_key(lens);
+        }
     }
-    .on_press_tx(switch(!questions))
-    .build(kit, preferences, None);
-    let nav = rune::row().center_y().w_full().py(6.0);
-    let progress = dots(usize::from(questions), 2, kit);
-    if questions {
-        nav.child(action)
-            .child(rune::spacer())
-            .child(progress)
-            .child(rune::spacer())
-            .child(rune::row().w(76.0))
-    } else if let Some(evidence) = evidence {
-        nav.child(rune::row().w(0.0).grow(1.0).child(evidence))
-            .child(progress)
-            .child(rune::row().w(0.0).grow(1.0).justify_end().child(action))
+    if exploration.reading() || exploration.changing() {
+        LENS_BACK.to_owned()
     } else {
-        nav.child(rune::row().w(76.0))
-            .child(rune::spacer())
-            .child(progress)
-            .child(rune::spacer())
-            .child(action)
+        START.to_owned()
     }
+}
+
+fn lens_choice(lens: Lens, previous_job_id: &str, disabled: bool, kit: &Kit) -> El {
+    let (icon, purpose, scope) = super::super::identity(lens);
+    let subtitle = format!("{purpose} · {scope}");
+    let mut choice = rune::row()
+        .key(lens_key(lens))
+        .role("button")
+        .label(format!("Explore {}", lens.label()))
+        .description(subtitle.clone())
+        .w_full()
+        .min_w(0.0)
+        .min_h(48.0)
+        .gap(8.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(kit.c.text_muted.alpha(0.08))
+        .hover(kit.c.hover)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .center_y()
+        .child(rune::icon(icon, 18.0).color(kit.c.icon_muted).a11y_hidden())
+        .child(
+            rune::col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(3.0)
+                .child(line(lens.label(), kit).wrap().a11y_hidden())
+                .child(quiet(subtitle, kit).wrap().a11y_hidden()),
+        )
+        .child(rune::icon(&icons::CHEVRON_RIGHT, 14.0).a11y_hidden());
+    if !disabled {
+        let previous_job_id = previous_job_id.to_owned();
+        let press = move |state: &mut State, tx: &mut Tx| {
+            state.start_analysis_exploration_lens(&previous_job_id, lens, tx);
+        };
+        let keyboard = press.clone();
+        choice = choice
+            .on_press_tx(press)
+            .on_key(move |state: &mut State, event, tx| {
+                if event.key != rune::Key::Enter || event.mods != rune::Mods::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    keyboard(state, tx);
+                }
+                true
+            });
+    }
+    choice
+}
+
+pub(super) fn next_lens(
+    state: &State,
+    snapshot: &AnalysisExploration,
+    exploration: &Exploration,
+    has_questions: bool,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let choices = if state.analysis_exploration_lens_choice_supported() {
+        rune::col()
+            .role("group")
+            .label("Eligible lenses")
+            .gap(6.0)
+            .children(follow_up_lenses(snapshot).map(|lens| {
+                lens_choice(
+                    lens,
+                    &snapshot.run.job_id,
+                    exploration.reading() || exploration.changing() || exploration.retrying_start(),
+                    kit,
+                )
+            }))
+    } else {
+        rune::col()
+    };
+    let start_label = if exploration.starting() {
+        "Starting exploration…"
+    } else if exploration.retrying_start() {
+        "Retry exploration"
+    } else {
+        "Use recommended lens"
+    };
+    rune::col()
+        .key("analysis-studio-lens-lesson")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(lesson_heading("What should you explore next?", kit))
+        .child(
+            quiet(
+                format!(
+                    "Choose a lens to start analysis on revision {}",
+                    snapshot.run.scope.revision
+                ),
+                kit,
+            )
+            .wrap_anywhere(),
+        )
+        .child(choices)
+        .child(
+            rune::row()
+                .flex_wrap()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    ActionButton::new("Back")
+                        .key(LENS_BACK)
+                        .icon(&icons::CHEVRON_LEFT)
+                        .on_press_tx(if has_questions {
+                            switch(StudioLesson::Questions, NEXT_LENS)
+                        } else {
+                            switch(StudioLesson::Result, NEXT_LENS)
+                        })
+                        .build(kit, preferences, None),
+                )
+                .children(has_questions.then(|| dots(2, 3, kit)))
+                .child(
+                    ActionButton::new(start_label)
+                        .key(START)
+                        .finish(MetalFinish::Fractured)
+                        .busy(exploration.starting())
+                        .disabled(exploration.reading() || exploration.changing())
+                        .on_press_tx(State::start_analysis_exploration)
+                        .build(kit, preferences, None),
+                ),
+        )
 }
 
 pub(super) fn questions(
@@ -184,6 +345,7 @@ pub(super) fn questions(
     index: usize,
     finding: &Finding,
     width: f32,
+    lens_focus: Option<&str>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -231,7 +393,7 @@ pub(super) fn questions(
                 .icon(&icons::STUDIO)
                 .on_press_tx(|state: &mut State, tx| {
                     if let Some(exploration) = &mut state.analysis.exploration {
-                        exploration.studio.show_questions = false;
+                        exploration.studio.lesson = StudioLesson::Result;
                         exploration.studio.table = true;
                         focus_control(tx, "analysis-studio-table");
                     }
@@ -263,5 +425,24 @@ pub(super) fn questions(
         .child(lesson_heading("What can you explore next?", kit))
         .child(line("Choose a question about this saved result.", kit).wrap())
         .child(branches(source, actions, width, kit))
-        .child(footer(true, None, preferences, kit))
+        .child(
+            rune::row()
+                .center_y()
+                .w_full()
+                .py(6.0)
+                .child(
+                    ActionButton::new("Back")
+                        .key(RESULT)
+                        .icon(&icons::CHEVRON_LEFT)
+                        .on_press_tx(switch(StudioLesson::Result, QUESTIONS))
+                        .build(kit, preferences, None),
+                )
+                .child(rune::spacer())
+                .child(dots(1, 2 + usize::from(lens_focus.is_some()), kit))
+                .child(rune::spacer())
+                .child(lens_focus.map_or_else(
+                    || rune::row().w(76.0),
+                    |focus| open_lenses(focus, preferences, kit),
+                )),
+        )
 }

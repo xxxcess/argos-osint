@@ -8,7 +8,7 @@ use rune_kit::Kit;
 use super::{
     counts, heading, line, quiet, visuals, ActionButton, MetalFinish, State, ViewPreferences,
 };
-use crate::presentation::{dots, lesson_heading, Chapter};
+use crate::presentation::{lesson_heading, Chapter};
 
 fn question(lens: Lens) -> &'static str {
     match lens {
@@ -212,16 +212,13 @@ pub(super) fn navigation(
             .center_y()
             .flex_wrap()
             .child(button(
-                "Back",
+                "Previous finding",
                 "analysis-brief-back",
                 chapter.previous(),
                 MetalFinish::Gunmetal,
             ))
-            .child(rune::el().grow(1.0))
-            .child(dots(chapter.index, chapter.count, kit))
-            .child(rune::el().grow(1.0))
             .child(button(
-                "Next",
+                "Next finding",
                 "analysis-brief-next",
                 chapter.next(),
                 MetalFinish::GoldCta,

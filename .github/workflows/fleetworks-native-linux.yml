@@ -636,7 +636,9 @@ jobs:
             --script "analysis-exploration-publish=$scripts/guided-inspector.json" \
             --script-expect-key analysis-exploration-publish=evidence-inspector
           capture_guided_views sources "${sizes[@]}" \
-            --scene analysis-exploration-numeric \
+            --scene analysis-exploration-numeric --scene analysis-exploration-publish \
+            --script "analysis-exploration-publish=$scripts/guided-lenses.json" \
+            --script-expect-key analysis-exploration-publish=analysis-studio-lens-spectrum \
             --script "analysis-exploration-numeric=$scripts/guided-source-map.json" \
             --script-expect-key analysis-exploration-numeric=source-graph-0-node-3
 

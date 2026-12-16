@@ -10,8 +10,8 @@ use rune::{El, Tx};
 use rune_kit::Kit;
 
 use super::{
-    line, quiet, section_name, title_label, visuals, ActionButton, MetalFinish, Phase, State,
-    StudioView, ViewPreferences,
+    line, next_stage_action, quiet, section_name, title_label, visuals, ActionButton, MetalFinish,
+    Phase, State, StudioView, ViewPreferences,
 };
 use crate::theme::hex;
 use crate::visual_primitives::{self, Segment, CYAN, GOLD};
@@ -92,6 +92,7 @@ pub(super) fn view(
     snapshot: &AnalysisExploration,
     phase: Phase,
     view: &StudioView,
+    next_phase: Option<Phase>,
     width: f32,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -238,7 +239,14 @@ pub(super) fn view(
             kit,
         ));
     }
-    detail = detail.child(navigation(slide, map + 1, selected, preferences, kit));
+    detail = detail.child(navigation(
+        slide,
+        map + 1,
+        selected,
+        next_phase,
+        preferences,
+        kit,
+    ));
     options = options.child(
         ActionButton::new("Source map")
             .key("studio-profile-map")
@@ -370,14 +378,35 @@ fn navigation(
     slide: usize,
     count: usize,
     selected: usize,
+    next_phase: Option<Phase>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
     const BACK: &str = "studio-lesson-back";
     const NEXT: &str = "studio-lesson-next";
+    let last = slide + 1 == count;
+    let next = if let Some(phase) = next_phase.filter(|_| last) {
+        next_stage_action(phase, preferences, kit)
+    } else {
+        ActionButton::new("Next")
+            .key(NEXT)
+            .disabled(last)
+            .finish(MetalFinish::GoldCta)
+            .on_press_tx(go_to(
+                selected,
+                slide + 1,
+                if slide + 2 >= count {
+                    next_phase.map_or(BACK, |_| "analysis-studio-next-stage")
+                } else {
+                    NEXT
+                },
+            ))
+            .build(kit, preferences, None)
+    };
     rune::row()
         .w_full()
         .center_y()
+        .flex_wrap()
         .gap(6.0)
         .child(
             ActionButton::new("Back")
@@ -393,16 +422,5 @@ fn navigation(
         .child(rune::spacer())
         .child(dots(slide, count, kit))
         .child(rune::spacer())
-        .child(
-            ActionButton::new("Next")
-                .key(NEXT)
-                .disabled(slide + 1 == count)
-                .finish(MetalFinish::GoldCta)
-                .on_press_tx(go_to(
-                    selected,
-                    slide + 1,
-                    if slide + 2 >= count { BACK } else { NEXT },
-                ))
-                .build(kit, preferences, None),
-        )
+        .child(next)
 }

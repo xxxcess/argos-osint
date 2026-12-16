@@ -18,7 +18,6 @@ use crate::accessibility::ViewPreferences;
 use crate::app::State;
 use crate::data_catalog::VIGIL_COLLECTION;
 use crate::evidence_inspector;
-use crate::evidence_inspector::Tab;
 use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
@@ -567,12 +566,12 @@ impl View<'_> {
             Screen::Settings => self.settings(),
         })
     }
-    fn inspector(&self, cx: &Cx<State>) -> Option<El> {
+    fn inspector(&self) -> Option<El> {
         if !self.state.vigil_inspector_open() {
             return None;
         }
         let target = self.state.watch.inspector.as_ref()?;
-        let (source, evidence, assistant) = match target {
+        let (source, evidence) = match target {
             InspectorTarget::Observation(id) => {
                 let record = self.state.watch.record(*id);
                 let source = record.map_or_else(
@@ -590,17 +589,7 @@ impl View<'_> {
                         self.kit,
                     )),
                 };
-                let assistant =
-                    (record.is_some() && self.state.vigil_assistant_matches(*id)).then(|| {
-                        crate::inbox_qa::assistant_tab_panel(
-                            self.state,
-                            cx,
-                            self.kit,
-                            self.preferences,
-                            false,
-                        )
-                    });
-                (source, evidence, assistant)
+                (source, evidence)
             }
             InspectorTarget::Interval {
                 start_ms,
@@ -615,13 +604,8 @@ impl View<'_> {
                     || quiet("The selected measured interval is unavailable.", self.kit),
                     |hour| self.interval_detail(hour),
                 );
-                (format!("{interface} · {}", time(*start_ms)), evidence, None)
+                (format!("{interface} · {}", time(*start_ms)), evidence)
             }
-        };
-        let tab = if assistant.is_some() && self.state.watch.inspector_assistant {
-            Tab::Assistant
-        } else {
-            Tab::Evidence
         };
         let source = quiet(source, self.kit).wrap_anywhere();
         Some(evidence_inspector::view(
@@ -632,10 +616,7 @@ impl View<'_> {
             },
             source,
             evidence,
-            assistant,
-            tab,
             State::return_from_vigil_inspector,
-            State::show_vigil_evidence,
             self.preferences,
             self.kit,
         ))
@@ -706,7 +687,7 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             .for_view(state.fixture, cx.is_reduced_motion()),
         width: (width - 40.0).max(200.0),
     };
-    let inspector = view.inspector(cx);
+    let inspector = view.inspector();
     let inspector = if panes == WorkspacePanes::FocusedInspector {
         match inspector {
             Some(inspector) => return inspector.grow(1.0).h_full(),

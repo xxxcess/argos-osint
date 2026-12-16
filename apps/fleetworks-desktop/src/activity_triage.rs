@@ -17,6 +17,7 @@ use crate::inbox_qa::ExplainOrigin;
 use crate::logs::ActivityTab;
 use crate::material::MetalFinish;
 use crate::ui_components::ActionButton;
+use crate::workspace_navigation::WorkspaceRoute;
 use crate::State;
 
 pub(crate) const JOB_EXPLAIN: &str = "triage-explain";
@@ -84,8 +85,13 @@ impl State {
 
 pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) -> Option<El> {
     let (source, _) = state.explain_notice_source(notice_id)?;
+    let label = match source.kind {
+        ChatSourceKind::Job => "Ask about this job",
+        ChatSourceKind::Readiness => "Ask about this readiness check",
+        _ => return None,
+    };
     Some(
-        explain_icon(state)
+        explain_icon(state, label)
             .on_press_tx(move |state: &mut State, tx| {
                 let Some((current, title)) = state
                     .explain_notice_source(notice_id)
@@ -94,7 +100,15 @@ pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) ->
                     return;
                 };
                 let title = title.to_owned();
-                state.explain_inbox_source(&current, &title, ExplainOrigin::Notification, tx);
+                let previous = state.workspace_route();
+                if state.open_activity_assistant_route(
+                    &current,
+                    &title,
+                    ExplainOrigin::Notification,
+                    tx,
+                ) {
+                    state.set_workspace_return(previous, "inbox-toggle".into());
+                }
             })
             .build(kit)
             .key(format!("inbox-item-{notice_id}-explain")),
@@ -109,34 +123,35 @@ pub(crate) fn explain_job_button(
     let source = state.triage_job_source()?;
     let guided = state.guided_inbox();
     let available = state.can_start_inbox_explanation();
-    let button = ActionButton::new(if guided {
-        "Ask Assistant"
-    } else {
-        "Go to thread"
-    })
-    .icon(&icons::ASSISTANT_EXPLAIN)
-    .key(JOB_EXPLAIN)
-    .finish(MetalFinish::Fractured)
-    .disabled(!available)
-    .on_press_tx(move |state: &mut State, tx| {
-        let Load::Ready(detail) = &state.backend.detail else {
-            return;
-        };
-        if state.triage_job_source().as_ref() == Some(&source) {
-            let title = detail.job.display_name();
-            state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
-        }
-    })
-    .build(
-        kit,
-        preferences,
-        (!preferences.matte()).then_some(&state.pointer_offset),
-    )
-    .help(if guided {
-        "Start a new conversation about this job"
-    } else {
-        THREAD_TOOLTIP
-    });
+    let button = ActionButton::new("Ask about this job")
+        .icon(&icons::ASSISTANT_EXPLAIN)
+        .key(JOB_EXPLAIN)
+        .finish(MetalFinish::Fractured)
+        .disabled(!available)
+        .on_press_tx(move |state: &mut State, tx| {
+            let Load::Ready(detail) = &state.backend.detail else {
+                return;
+            };
+            if state.triage_job_source().as_ref() == Some(&source) {
+                let title = detail.job.display_name();
+                if state.open_activity_assistant_route(&source, &title, ExplainOrigin::Job, tx) {
+                    state.set_workspace_return(
+                        WorkspaceRoute::Jobs,
+                        format!("activity-job-{}", source.id),
+                    );
+                }
+            }
+        })
+        .build(
+            kit,
+            preferences,
+            (!preferences.matte()).then_some(&state.pointer_offset),
+        )
+        .help(if guided {
+            "Start a new conversation about this job"
+        } else {
+            THREAD_TOOLTIP
+        });
     // Restore focus to the action's position even while an in-flight request disables it.
     Some(if available {
         button
@@ -152,11 +167,11 @@ pub(crate) fn explain_job_button(
     })
 }
 
-fn explain_icon(state: &State) -> IconButton {
+fn explain_icon(state: &State, label: &'static str) -> IconButton {
     IconButton::new(&icons::ASSISTANT_EXPLAIN)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Large)
-        .label("Ask Assistant")
+        .label(label)
         .help(if state.guided_inbox() {
             "Start a new conversation about this source"
         } else {
@@ -284,6 +299,9 @@ mod tests {
         }));
         press(&mut runtime, EXPLAIN, 1.0);
         assert_shortcut_response(&runtime, QUESTION);
+        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Assistant);
+        assert!(runtime.find("assistant-start").is_some());
+        assert!(runtime.find("inbox-layer").is_none());
         assert!(runtime.find("inbox-item-1-detail").is_none());
         assert_eq!(runtime.state.inbox.unread(), unread);
     }
@@ -327,14 +345,16 @@ mod tests {
     }
 
     #[test]
-    fn private_job_shortcut_submits_a_progress_question_and_restores_focus() {
+    fn private_job_shortcut_opens_assistant_and_returns_to_jobs() {
         let mut initial = private_job_state();
         initial.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
         let mut runtime = runtime(initial);
         let buttons: Vec<_> = runtime
             .elements()
             .into_iter()
-            .filter(|element| !element.exiting && element.label.as_deref() == Some("Go to thread"))
+            .filter(|element| {
+                !element.exiting && element.label.as_deref() == Some("Ask about this job")
+            })
             .collect();
         assert_eq!(buttons.len(), 1);
         let button = &buttons[0];
@@ -347,15 +367,11 @@ mod tests {
         press(&mut runtime, JOB_EXPLAIN, 0.5);
         assert_shortcut_response(&runtime, "How far along is it?");
 
-        runtime.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        runtime.frame(0.9);
+        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Assistant);
+        assert!(runtime.find("inbox-layer").is_none());
+        press(&mut runtime, "workspace-route-return", 0.9);
         assert!(!runtime.state.inbox.open);
-        assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some(JOB_EXPLAIN) && element.focused && !element.exiting
-        }));
+        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Jobs);
     }
 
     #[test]
@@ -367,7 +383,7 @@ mod tests {
         let mut runtime = runtime(initial);
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some(JOB_EXPLAIN)
-                && element.label.as_deref() == Some("Ask Assistant")
+                && element.label.as_deref() == Some("Ask about this job")
                 && element.help.as_deref() == Some("Start a new conversation about this job")
         }));
 

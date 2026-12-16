@@ -8,6 +8,8 @@ use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::OPERATOR_SELECTED_EXPLORATION_POLICY;
 use fleetworks_contracts::context::Permission;
 use sha2::Digest;
 use sha2::Sha256;
@@ -25,7 +27,10 @@ use crate::request_context::ContextFailure;
 #[derive(Clone, Copy)]
 pub(super) enum ExplorationOrigin<'a> {
     Initial(&'a AnalysisScope),
-    Next(&'a str),
+    Next {
+        previous_job_id: &'a str,
+        lens: Option<Lens>,
+    },
 }
 
 impl LocalGateway {
@@ -77,9 +82,12 @@ impl LocalGateway {
         let repo = &self.state.repo;
         let registered = context.registered()?;
         let owner = &registered.workstation_id;
-        let (scope, previous) = match origin {
-            ExplorationOrigin::Initial(scope) => (scope.clone(), None),
-            ExplorationOrigin::Next(previous_job_id) => {
+        let (scope, previous, selected_lens) = match origin {
+            ExplorationOrigin::Initial(scope) => (scope.clone(), None, None),
+            ExplorationOrigin::Next {
+                previous_job_id,
+                lens,
+            } => {
                 let prior = self
                     .read_exploration_job(context, previous_job_id)
                     .await?
@@ -94,7 +102,7 @@ impl LocalGateway {
                     prior.run.scope.dataset.clone(),
                     prior.run.scope.revision.clone(),
                 );
-                (scope, Some(prior))
+                (scope, Some(prior), lens)
             }
         };
         let key = self.analysis_profile_key(context, &scope)?;
@@ -104,8 +112,8 @@ impl LocalGateway {
                 repo,
                 owner,
                 &key,
-                &scope,
                 previous,
+                selected_lens,
                 policy,
                 self.analysis_proposals,
             )
@@ -132,7 +140,10 @@ impl LocalGateway {
                 ExplorationOrigin::Initial(_) => {
                     "The current dataset profile has no recommended lens for exploration."
                 }
-                ExplorationOrigin::Next(_) => {
+                ExplorationOrigin::Next { lens: Some(_), .. } => {
+                    "The selected lens is unavailable on the current profile."
+                }
+                ExplorationOrigin::Next { lens: None, .. } => {
                     "The previous exploration has no eligible follow-up on the current profile."
                 }
             };
@@ -152,9 +163,12 @@ impl LocalGateway {
         );
         run.decoding = decoding();
         plan_stages(&mut run, None)?;
-        // A predecessor identifies a single successor even across registrations.
-        // Once committed, another request must associate with that exact job.
-        let input_hash = if previous.is_some() {
+        // A predecessor still owns one successor across registrations. Match an
+        // explicit choice as part of the transaction's existing work fingerprint.
+        let explicit_input = selected_lens.map(|lens| format!("{job_id}:{}", lens.id()));
+        let input_hash = if let Some(input) = explicit_input.as_deref() {
+            input
+        } else if previous.is_some() {
             job_id
         } else {
             &plan.plan_id
@@ -263,7 +277,9 @@ fn exploration_id(
     let registered = context.registered()?;
     let (kind, registration, key) = match origin {
         ExplorationOrigin::Initial(_) => ("dataset-exploration-v1", registration_id, request_id),
-        ExplorationOrigin::Next(previous) => ("dataset-exploration-next-v1", "", previous),
+        ExplorationOrigin::Next {
+            previous_job_id, ..
+        } => ("dataset-exploration-next-v1", "", previous_job_id),
     };
     let identity = serde_json::to_vec(&(
         kind,
@@ -282,10 +298,20 @@ fn replay(
     origin: ExplorationOrigin<'_>,
     expected_id: &str,
 ) -> Result<AnalysisResponse, DispatchError> {
-    if saved.run.job_id != expected_id
-        || matches!(origin, ExplorationOrigin::Initial(scope)
-            if saved.run.scope.dataset != scope.dataset || saved.run.scope.revision != scope.revision)
-    {
+    let matches_origin = match origin {
+        ExplorationOrigin::Initial(scope) => {
+            saved.run.scope.dataset == scope.dataset && saved.run.scope.revision == scope.revision
+        }
+        ExplorationOrigin::Next {
+            previous_job_id,
+            lens,
+        } => {
+            let saved_lens = (saved.context.policy_version == OPERATOR_SELECTED_EXPLORATION_POLICY)
+                .then_some(saved.run.lens);
+            saved.context.previous_job_id.as_deref() == Some(previous_job_id) && saved_lens == lens
+        }
+    };
+    if saved.run.job_id != expected_id || !matches_origin {
         return Err(request_conflict());
     }
     Ok(AnalysisResponse::Exploration(Some(Box::new(saved))))

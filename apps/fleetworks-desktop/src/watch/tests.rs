@@ -249,7 +249,7 @@ fn direct_vigil_timeline_opens_evidence_without_starting_a_conversation() {
         .expect("source review action");
     assert!(app.contains("evidence-inspector-scroll", x, y));
     assert!(app.contains("watch-inspector-review", x, y));
-    assert!(!app.state.vigil_inspector_assistant_active());
+    assert!(app.find("inbox-assistant-tab").is_none());
     assert!(app.state.watch.pending.is_none());
     press(&mut app, crate::evidence_inspector::RETURN_KEY);
     assert!(app.find("evidence-inspector").is_none());
@@ -377,7 +377,14 @@ fn expired_vigil_context_disables_submission_and_retires_the_attachment() {
         state.select_vigil_observation(21, "watch-timeline-21", tx);
         state.activate_vigil_assistant(21, tx);
         assert!(state.vigil_assistant_matches(21));
+        assert_eq!(state.workspace_route(), WorkspaceRoute::Assistant);
+        assert!(!state.vigil_inspector_open());
         assert!(state.can_send_inbox_qa());
+    });
+    app.frame(0.3);
+    assert!(app.find("assistant-start").is_some());
+    assert!(app.find("evidence-inspector").is_none());
+    app.update(|state, tx| {
         state.watch.received_at = Some(state.clock - STALE_SECONDS);
         assert!(!state.can_send_inbox_qa());
         state.watch.received_at = Some(state.clock);
@@ -391,10 +398,10 @@ fn expired_vigil_context_disables_submission_and_retires_the_attachment() {
         assert!(!state.can_send_inbox_qa());
         state.read_exact_vigil_observation(21, tx);
         assert!(!state.vigil_assistant_matches(21));
-        assert!(!state.vigil_inspector_assistant_active());
+        state.open_workspace_route(WorkspaceRoute::Vigil, tx);
         state.select_vigil_observation(22, "watch-timeline-22", tx);
         assert_eq!(state.watch.selected, Some(22));
-        assert!(!state.vigil_inspector_assistant_active());
+        assert!(!state.general_assistant_inline());
     });
 }
 

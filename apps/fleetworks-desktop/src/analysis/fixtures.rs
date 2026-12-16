@@ -30,6 +30,7 @@ use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
@@ -783,6 +784,7 @@ impl State {
             .get_or_insert_with(Default::default);
         for feature in [
             ANALYSIS_EXPLORATION_FEATURE,
+            ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE,
             ANALYSIS_EXPLORATION_NEXT_FEATURE,
         ] {
             if !capabilities.features.iter().any(|known| known == feature) {
@@ -1389,7 +1391,6 @@ impl State {
                         table: false,
                         compare_finding: None,
                         from_inbox: false,
-                        ask_on_load: false,
                         require_publication: true,
                     });
                 }

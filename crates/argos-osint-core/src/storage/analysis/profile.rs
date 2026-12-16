@@ -10,6 +10,7 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildConfig;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::RunStatus;
@@ -47,6 +48,7 @@ mod recommendation;
 use checkpoint::Checkpoint;
 use checkpoint::POLICY_VERSION;
 use continuation::rank_product;
+use continuation::select_explicit_lens;
 use continuation::select_exploration;
 use eligibility::ColumnFacts;
 
@@ -305,17 +307,24 @@ pub async fn plan_next_exploration(
     repo: &Repository,
     owner: &str,
     key: &str,
-    scope: &AnalysisScope,
     previous: &AnalysisExploration,
+    lens: Option<Lens>,
     policy: Option<&DeepSetsPolicy>,
     proposals: ProposalLimit,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
-    let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
+    let scope = AnalysisScope::new(
+        previous.run.scope.dataset.clone(),
+        previous.run.scope.revision.clone(),
+    );
+    let Some(profile) = completed_checkpoint(repo, owner, key, &scope).await? else {
         return Ok(None);
     };
+    if let Some(lens) = lens {
+        return select_explicit_lens(profile, &scope, previous, proposals, lens);
+    }
     select_exploration(
         profile,
-        scope,
+        &scope,
         previous.context.source_title.clone(),
         policy,
         proposals,

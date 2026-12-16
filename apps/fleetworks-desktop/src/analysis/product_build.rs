@@ -391,7 +391,6 @@ impl State {
                             table: false,
                             compare_finding: None,
                             from_inbox: false,
-                            ask_on_load: false,
                             require_publication: true,
                             job_id,
                             scope: Some(config.scope),

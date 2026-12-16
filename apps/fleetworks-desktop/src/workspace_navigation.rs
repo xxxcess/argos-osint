@@ -270,7 +270,7 @@ impl State {
             return;
         };
         if point.authority == self.origin_revision() {
-            self.open_workspace_route(point.route, tx);
+            self.preserve_suspended_inbox(|state| state.open_workspace_route(point.route, tx));
             tx.scroll_into_view(point.focus.as_str());
             tx.focus(point.focus, tx.focus_visible());
         }

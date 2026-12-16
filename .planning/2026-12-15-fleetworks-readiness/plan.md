@@ -117,3 +117,15 @@ python3 -B scripts/fleetworks_assistant_performance.py \
 ```
 
 The Linux report records fresh worker activation after bundle verification, warm IPC latency, separate companion and worker RSS, paired request overlap across two companions constrained to the same CPUs, and the cost of rejecting turns when the pack is missing. On macOS, omit `--cpu-set` to measure sequential activation, latency and sampled RSS. Shared-budget concurrency and the missing-pack measurement remain pending on macOS. Use the AST-4 paired workstation benchmark for the Assistant latency comparison. MOD-4 still needs component-budget checks and performance receipts for the other models on each target.
+
+### Neural reliability development replay
+
+At `3fbc668e86ebb50389bcfe1f6f1a9f2fd6f6c053` the Linux x86_64 debug BBK trainer
+(`1edbe8ad41efcaadf7c3288604d883ff083fc8fa25f12057ba964985a9a0b66b`)
+completed the [workstation replay](../../tools/bbk-trainer/README.md#replay-the-workstation-moe-fit)
+with `--smoke`. Two runs of each frozen seed matched teacher data, encoder and head
+checkpoint bytes, and fit metrics excluding wall time. The aggregate report SHA-256
+was `73d0c3db601a703a0dcd982ed246dfe2d81f19a85d33175ec673031968023054`.
+This development run used three games and one epoch per fit. MOD-3 still requires
+the full recipe on the candidate plus failed activation, interrupted installation
+and restart recovery evidence. No score was assigned.

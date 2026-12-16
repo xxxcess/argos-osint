@@ -178,12 +178,16 @@ impl LocalGateway {
             }
             AnalysisRequest::ExplorationNext {
                 previous_job_id,
+                lens,
                 request_id,
                 registration_id,
             } => {
                 Box::pin(self.start_exploration(
                     &context,
-                    exploration::ExplorationOrigin::Next(&previous_job_id),
+                    exploration::ExplorationOrigin::Next {
+                        previous_job_id: &previous_job_id,
+                        lens,
+                    },
                     &request_id,
                     &registration_id,
                 ))

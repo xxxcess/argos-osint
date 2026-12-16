@@ -26,6 +26,7 @@ use crate::app::Page;
 use crate::app::State;
 use crate::connection::RequestTask;
 use crate::data_catalog::VIGIL_COLLECTION;
+use crate::workspace_navigation::WorkspaceRoute;
 
 pub(crate) use presentation::collection;
 pub(crate) use presentation::tools_entry;
@@ -110,7 +111,6 @@ pub(crate) struct WatchState {
     inspector: Option<InspectorTarget>,
     graph_origin: Option<u64>,
     graph_field: Option<&'static str>,
-    inspector_assistant: bool,
     inspector_opener: Option<String>,
     exact_observation: Option<Observation>,
     exact_request: Option<RequestTask>,
@@ -154,7 +154,6 @@ impl WatchState {
         self.inspector = None;
         self.graph_origin = None;
         self.graph_field = None;
-        self.inspector_assistant = false;
         self.reset_exact();
         self.offset = 0;
         self.scroll.set(0.0);
@@ -389,11 +388,6 @@ impl State {
         self.vigil_inspector_available() && self.watch.inspector.is_some()
     }
 
-    pub(crate) fn vigil_inspector_assistant_active(&self) -> bool {
-        self.vigil_inspector_open()
-            && matches!(self.watch.inspector, Some(InspectorTarget::Observation(id)) if self.vigil_assistant_matches(id))
-    }
-
     pub(crate) fn toggle_vigil_inspector(&mut self, tx: &mut Tx) {
         if !self.vigil_inspector_available() {
             return;
@@ -407,7 +401,6 @@ impl State {
 
     fn close_vigil_inspector(&mut self, tx: &mut Tx) {
         self.watch.inspector = None;
-        self.watch.inspector_assistant = false;
         self.close_vigil_assistant(tx);
         if let Some(key) = self.watch.inspector_opener.take() {
             tx.focus(key, tx.focus_visible());
@@ -436,10 +429,6 @@ impl State {
         }
     }
 
-    fn show_vigil_evidence(&mut self, _: &mut Tx) {
-        self.watch.inspector_assistant = false;
-    }
-
     fn focus_vigil_record(&mut self, id: u64, tx: &mut Tx) -> bool {
         if !self.watch_supported() || !self.watch_scope_matches() || self.watch.confirming() {
             return false;
@@ -459,7 +448,6 @@ impl State {
             return;
         }
         self.watch.inspector = Some(InspectorTarget::Observation(id));
-        self.watch.inspector_assistant = false;
         self.watch.inspector_opener = Some(key.to_owned());
         if !self
             .watch_snapshot()
@@ -483,7 +471,6 @@ impl State {
         self.watch.selected = None;
         self.watch.reset_exact();
         self.watch.result = None;
-        self.watch.inspector_assistant = false;
         self.watch.inspector = Some(InspectorTarget::Interval {
             start_ms,
             interface: interface.to_owned(),
@@ -495,7 +482,6 @@ impl State {
     fn invalidate_vigil_observation(&mut self, tx: &mut Tx) {
         self.watch.reset_exact();
         self.watch.exact_unavailable = true;
-        self.watch.inspector_assistant = false;
         self.close_vigil_assistant(tx);
     }
 
@@ -565,13 +551,34 @@ impl State {
     pub(crate) fn activate_vigil_assistant(&mut self, id: u64, tx: &mut Tx) {
         if self.watch.inspector != Some(InspectorTarget::Observation(id))
             || !self.vigil_source_ready(id)
+            || !self.supports_vigil_assistant()
             || !self.can_start_inbox_explanation()
+            || self.has_active_confirmation()
         {
             return;
         }
-        if self.vigil_assistant_matches(id) || self.ask_vigil_assistant(id, tx) {
-            self.watch.inspector_assistant = true;
-        }
+        let opener = self
+            .watch
+            .inspector_opener
+            .as_deref()
+            .filter(|key| key.starts_with("watch-"))
+            .unwrap_or("watch-current-view")
+            .to_owned();
+        // The exact read may be outside the bounded Vigil snapshot. Retain just
+        // that authorized record while opening its Assistant conversation.
+        let exact = self
+            .watch
+            .exact_observation
+            .take()
+            .filter(|record| record.id == id);
+        self.preserve_suspended_inbox(|state| {
+            state.open_workspace_route(WorkspaceRoute::Assistant, tx);
+            state.watch.exact_observation = exact;
+            if state.ask_vigil_assistant(id, tx) {
+                state.set_workspace_return(WorkspaceRoute::Vigil, opener);
+                state.focus_assistant_handoff(tx);
+            }
+        });
     }
 
     pub(crate) fn investigate_watch_warning(&mut self, id: u64, opener: &str, tx: &mut Tx) -> bool {

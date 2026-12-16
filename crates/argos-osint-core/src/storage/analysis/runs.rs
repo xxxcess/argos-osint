@@ -15,6 +15,7 @@ use fleetworks_contracts::analysis::PublishedProduct;
 use fleetworks_contracts::analysis::SelectionProducer;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::OPERATOR_SELECTED_EXPLORATION_POLICY;
 use fleetworks_contracts::analysis::UNKNOWN_PROVENANCE;
 use fleetworks_contracts::analysis::{AnalysisRun, AnalysisScope, Lens, RunStatus, StageStatus};
 use fleetworks_contracts::context::ActivityScope;
@@ -747,6 +748,9 @@ fn producer_for_run(exploration: Option<&str>) -> FindingProducer {
     let Ok(context) = serde_json::from_str::<ExplorationContext>(raw) else {
         return FindingProducer::Unknown;
     };
+    if context.policy_version == OPERATOR_SELECTED_EXPLORATION_POLICY {
+        return FindingProducer::ExplicitRun;
+    }
     let Some(receipt) = context
         .selection_receipt
         .filter(|receipt| receipt.schema_version == 1)

@@ -12,11 +12,13 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdgeKind;
+use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::context::Permission;
 use fleetworks_workstation::native::canonical_target_origin;
@@ -134,13 +136,21 @@ enum Operation {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StudioLesson {
+    #[default]
+    Result,
+    Questions,
+    NextLens,
+}
+
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
     pub(crate) profile_field: usize,
     pub(crate) profile_slide: Option<usize>,
     pub(crate) profile_bin: Option<usize>,
-    pub(crate) show_questions: bool,
+    pub(crate) lesson: StudioLesson,
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) compare_counts: bool,
@@ -159,7 +169,7 @@ pub(crate) struct StudioView {
 
 impl StudioView {
     fn reset_finding(&mut self) {
-        self.show_questions = false;
+        self.lesson = StudioLesson::Result;
         self.profile_slide = None;
         self.profile_bin = None;
         self.compare_counts = false;
@@ -370,6 +380,20 @@ impl State {
                     .iter()
                     .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE)
             })
+    }
+
+    pub(crate) fn analysis_exploration_lens_choice_supported(&self) -> bool {
+        self.analysis_exploration_next_supported()
+            && self
+                .connection
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| {
+                    capabilities
+                        .features
+                        .iter()
+                        .any(|feature| feature == ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE)
+                })
     }
 
     pub(crate) fn open_analysis_exploration(&mut self, tx: &mut Tx) {
@@ -664,9 +688,6 @@ impl State {
     }
 
     pub(crate) fn close_studio_inspector(&mut self, tx: &mut Tx) {
-        if self.studio_assistant_open() {
-            self.close_inbox(tx);
-        }
         self.restore_studio_scroll(tx);
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.studio.leave_evidence(tx);
@@ -680,7 +701,7 @@ impl State {
         let Some(id) = finding.id.as_deref().filter(|id| run.finding(id).is_some()) else {
             return;
         };
-        let Some(source) = self.analysis_assistant_source(run) else {
+        let Some(source) = self.analysis_finding_assistant_source(run, finding) else {
             return;
         };
         let title = self
@@ -713,7 +734,7 @@ impl State {
             .map(|(_, finding)| (&snapshot.run, *finding))
     }
 
-    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize, tx: &mut Tx) {
+    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize, _tx: &mut Tx) {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
         };
@@ -734,9 +755,6 @@ impl State {
         }
         exploration.studio.show_findings = false;
         exploration.entry_offset = (0.0, if step >= previous { 14.0 } else { -14.0 });
-        if (previous != step || previous_phase != phase) && self.studio_assistant_open() {
-            self.close_inbox(tx);
-        }
         self.refresh_active_studio_review();
     }
 
@@ -835,9 +853,6 @@ impl State {
             exploration.studio.reset_finding();
             let direction = if phase > previous { 1.0 } else { -1.0 };
             exploration.entry_offset = (18.0 * direction, 0.0);
-            if self.studio_assistant_open() {
-                self.close_inbox(tx);
-            }
         }
         self.refresh_active_studio_review();
         tx.focus(phase.key(), tx.focus_visible());
@@ -852,9 +867,6 @@ impl State {
 
     pub(crate) fn close_analysis_exploration(&mut self, tx: &mut Tx) {
         self.hide_analysis_exploration();
-        if self.studio_assistant_open() {
-            self.close_inbox(tx);
-        }
         if self
             .workspace_return
             .as_ref()
@@ -917,6 +929,21 @@ impl State {
     }
 
     pub(crate) fn start_analysis_exploration(&mut self, tx: &mut Tx) {
+        self.start_analysis_exploration_with_lens(None, tx);
+    }
+
+    pub(crate) fn start_analysis_exploration_lens(
+        &mut self,
+        previous_job_id: &str,
+        lens: Lens,
+        tx: &mut Tx,
+    ) {
+        if self.analysis_exploration_lens_choice_supported() {
+            self.start_analysis_exploration_with_lens(Some((previous_job_id, lens)), tx);
+        }
+    }
+
+    fn start_analysis_exploration_with_lens(&mut self, choice: Option<(&str, Lens)>, tx: &mut Tx) {
         if !self.analysis_exploration_available() || !self.analysis_can_run() {
             return;
         }
@@ -937,6 +964,16 @@ impl State {
         {
             return;
         }
+        if let Some((previous_job_id, lens)) = choice {
+            if exploration.start_request.is_some()
+                || exploration.next_job() != Some(previous_job_id)
+                || !exploration.snapshot.as_ref().is_some_and(|snapshot| {
+                    lens != snapshot.run.lens && snapshot.context.eligible_lenses.contains(&lens)
+                })
+            {
+                return;
+            }
+        }
         let request = if let Some(request) = &exploration.start_request {
             request.clone()
         } else {
@@ -951,6 +988,7 @@ impl State {
             if let Some(previous_job_id) = exploration.next_job().filter(|_| can_advance) {
                 AnalysisRequest::ExplorationNext {
                     previous_job_id: previous_job_id.to_owned(),
+                    lens: choice.map(|(_, lens)| lens),
                     request_id,
                     registration_id,
                 }
@@ -1067,7 +1105,9 @@ impl State {
                     .as_ref()
                     .is_some_and(|snapshot| !super::active(&snapshot.run))
             {
-                if exploration.review_phase.is_some() {
+                if exploration.review_phase.is_some()
+                    || exploration.studio.lesson == StudioLesson::NextLens
+                {
                     return false;
                 }
                 if can_continue

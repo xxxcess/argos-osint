@@ -27,6 +27,7 @@ use crate::accessibility::ViewPreferences;
 use crate::analysis::exploration::stage_findings;
 use crate::analysis::exploration::Exploration;
 use crate::analysis::exploration::Phase;
+use crate::analysis::exploration::StudioLesson;
 use crate::analysis::exploration::StudioView;
 use crate::analysis::exploration::BACK_KEY;
 use crate::analysis::exploration::ENTRY_KEY;
@@ -185,7 +186,7 @@ pub(super) fn page(
             .unwrap_or_else(|| Phase::current(&snapshot.run));
         let candidates = stage_findings(snapshot, phase);
         let &(index, finding) = candidates.get(exploration.review_step)?;
-        let evidence = evidence_content(
+        let (evidence, saved) = evidence_content(
             snapshot,
             index,
             finding,
@@ -217,11 +218,19 @@ pub(super) fn page(
                         .h((height - 244.0).clamp(100.0, 480.0)),
                 )
                 .child(
-                    ActionButton::new("Back to analysis")
-                        .key(evidence_inspector::RETURN_KEY)
-                        .icon(&icons::CHEVRON_LEFT)
-                        .on_press_tx(State::close_studio_inspector)
-                        .build(kit, preferences, None),
+                    rune::row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(
+                            ActionButton::new("Back to analysis")
+                                .key(evidence_inspector::RETURN_KEY)
+                                .icon(&icons::CHEVRON_LEFT)
+                                .on_press_tx(State::close_studio_inspector)
+                                .build(kit, preferences, None),
+                        )
+                        .children(saved),
                 ),
         )
     });
@@ -286,8 +295,6 @@ fn start_action(
         "Starting exploration…"
     } else if exploration.retrying_start() {
         "Retry exploration"
-    } else if state.analysis_exploration_next_supported() && exploration.next_job().is_some() {
-        "Explore next lens"
     } else if exploration.snapshot.is_some() {
         "Start new run"
     } else {
@@ -337,6 +344,26 @@ fn automatic_action(
     )
 }
 
+fn next_stage_action(phase: Phase, preferences: ViewPreferences, kit: &Kit) -> El {
+    let label = match phase {
+        Phase::Publish => "View product",
+        Phase::Verify => "Verify the evidence",
+        Phase::Explore => "Explore patterns",
+        next => next.title(),
+    };
+    ActionButton::new(label)
+        .key("analysis-studio-next-stage")
+        .icon(&icons::CHEVRON_RIGHT)
+        .finish(MetalFinish::Fractured)
+        .on_press_tx(move |state: &mut State, tx| {
+            state.select_analysis_stage(phase, tx);
+            // Compact finding views hide the stage rail. The live-return control
+            // stays available in every reviewing layout.
+            focus_control(tx, "analysis-exploration-live");
+        })
+        .build(kit, preferences, None)
+}
+
 fn progress(
     state: &State,
     exploration: &Exploration,
@@ -382,20 +409,14 @@ fn progress(
     let next_phase = Phase::ALL
         .into_iter()
         .find(|phase| *phase > selected && *phase <= live);
-    let primary = if let Some(phase) = next_phase {
-        let label = match phase {
-            Phase::Publish => "View product",
-            next => next.label(),
-        };
-        Some(
-            ActionButton::new(label)
-                .key("analysis-studio-next-stage")
-                .icon(&icons::CHEVRON_RIGHT)
-                .finish(MetalFinish::Fractured)
-                .on_press_tx(move |state: &mut State, tx| state.select_analysis_stage(phase, tx))
-                .build(kit, preferences, None),
-        )
-    } else if !crate::analysis::active(run) && exploration.bookmark_live.is_none() {
+    let has_next_lens = state.analysis_can_run()
+        && state.analysis_exploration_next_supported()
+        && exploration.checked
+        && exploration.bookmark_live.is_none()
+        && exploration.next_job().is_some();
+    let can_restart =
+        !has_next_lens && !crate::analysis::active(run) && exploration.bookmark_live.is_none();
+    let primary = if next_phase.is_none() && can_restart {
         start_action(state, exploration, preferences, kit)
     } else {
         None
@@ -431,28 +452,45 @@ fn progress(
     let sidebar = sidebar && !candidates.is_empty();
     let navigator_space = if sidebar { NAVIGATOR_WIDTH + 8.0 } else { 0.0 };
     let visual_width = (width - navigator_space - 12.0).clamp(220.0, 1024.0);
-    let visual = match selected {
-        Phase::Ingest => ingest(snapshot, kit),
-        Phase::Initialize | Phase::Explore if candidates.is_empty() => profile::view(
-            snapshot,
-            selected,
-            &exploration.studio,
-            visual_width,
-            preferences,
-            kit,
-        ),
-        Phase::Initialize | Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
+    let profile_view =
+        matches!(selected, Phase::Initialize | Phase::Explore) && candidates.is_empty();
+    let lens_focus = (selected == Phase::Publish && has_next_lens)
+        .then(|| lessons::lens_focus(state, exploration, snapshot));
+    let visual = if lens_focus.is_some() && exploration.studio.lesson == StudioLesson::NextLens {
+        lessons::next_lens(
             state,
             snapshot,
-            selected,
-            &candidates,
-            step,
-            visual_width,
-            sidebar,
             exploration,
+            chosen.is_some(),
             preferences,
             kit,
-        ),
+        )
+    } else {
+        match selected {
+            Phase::Ingest => ingest(snapshot, kit),
+            _ if profile_view => profile::view(
+                snapshot,
+                selected,
+                &exploration.studio,
+                next_phase,
+                visual_width,
+                preferences,
+                kit,
+            ),
+            _ => finding_step(
+                state,
+                snapshot,
+                selected,
+                &candidates,
+                step,
+                visual_width,
+                sidebar,
+                exploration,
+                lens_focus.as_deref(),
+                preferences,
+                kit,
+            ),
+        }
     };
     let terminal_reason = if run.status == RunStatus::Failed {
         run.receipts
@@ -515,6 +553,17 @@ fn progress(
             )
             .child(visual)
             .children(
+                next_phase
+                    .filter(|_| !profile_view || snapshot.context.observed_fields.is_empty())
+                    .map(|phase| {
+                        rune::row().w_full().justify_end().child(next_stage_action(
+                            phase,
+                            preferences,
+                            kit,
+                        ))
+                    }),
+            )
+            .children(
                 (published && !sidebar)
                     .then(|| evidence_path(exploration, snapshot, preferences, kit)),
             )
@@ -568,14 +617,11 @@ fn progress(
         );
     let ask = chosen
         .filter(|(_, finding)| {
-            finding
-                .id
-                .as_deref()
-                .and_then(|id| run.finding(id))
-                .is_some()
-        })
-        .filter(|_| {
-            state.supports_finding_assistant() && state.analysis_assistant_source(run).is_some()
+            selected == Phase::Publish
+                && exploration.studio.lesson == StudioLesson::Result
+                && state
+                    .analysis_finding_assistant_source(run, finding)
+                    .is_some()
         })
         .map(|_| {
             ActionButton::new("Ask Assistant")
@@ -624,11 +670,9 @@ fn progress(
                 .children(compact_result.then_some(ask).flatten())
                 .children(compact_result.then_some(investigations.clone()).flatten())
                 .children(
-                    (next_phase.is_some()
-                        && !crate::analysis::active(run)
-                        && exploration.bookmark_live.is_none())
-                    .then(|| start_action(state, exploration, preferences, kit))
-                    .flatten(),
+                    (next_phase.is_some() && can_restart)
+                        .then(|| start_action(state, exploration, preferences, kit))
+                        .flatten(),
                 )
                 .child(bookmark_controls(
                     state,
@@ -726,7 +770,9 @@ fn progress(
         )
         .children((exploration.automatic_remaining > 0).then(|| {
             quiet(
-                if reviewing.is_some() && !crate::analysis::active(run) {
+                if exploration.studio.lesson == StudioLesson::NextLens && has_next_lens {
+                    "Automatic exploration is paused while you choose.".to_owned()
+                } else if reviewing.is_some() && !crate::analysis::active(run) {
                     "Automatic exploration will continue when you return to the live stage."
                         .to_owned()
                 } else {
@@ -1258,6 +1304,7 @@ fn finding_step(
     width: f32,
     sidebar: bool,
     exploration: &Exploration,
+    lens_focus: Option<&str>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -1274,7 +1321,9 @@ fn finding_step(
             RunStatus::Cancelled => "Run cancelled",
             _ => "Waiting for saved findings…",
         };
-        return content.child(line(label, kit).role("status"));
+        return content
+            .child(line(label, kit).role("status"))
+            .children(lens_focus.map(|focus| lessons::open_lenses(focus, preferences, kit)));
     };
     let &(index, finding) = chapter.selected;
     let (icon, tone) = super::verification_signal(finding.verification);
@@ -1321,12 +1370,13 @@ fn finding_step(
             kit,
         ));
     }
-    if phase == Phase::Publish && view.show_questions {
+    if phase == Phase::Publish && view.lesson == StudioLesson::Questions {
         return content.child(lessons::questions(
             snapshot,
             index,
             finding,
             width,
+            lens_focus,
             preferences,
             kit,
         ));
@@ -1398,7 +1448,7 @@ fn finding_step(
         .build(kit, preferences, None);
     content
         .child(if phase == Phase::Publish {
-            lessons::result_footer(evidence, width, preferences, kit)
+            lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)
         } else {
             evidence
         })
@@ -1974,7 +2024,7 @@ fn evidence_content(
     view: &StudioView,
     preferences: ViewPreferences,
     kit: &Kit,
-) -> El {
+) -> (El, Option<El>) {
     let mut content = rune::col()
         .key("analysis-studio-evidence-inspector")
         .min_w(0.0)
@@ -2069,18 +2119,16 @@ fn evidence_content(
                 .iter()
                 .map(|limit| quiet(limit, kit).wrap_anywhere()),
         );
-    if snapshot.publication.is_some() {
-        content = content.child(
-            ActionButton::new("Open saved evidence")
-                .key(SOURCE_EXAMPLES_KEY)
-                .icon(&icons::SOURCES)
-                .on_press_tx(move |state: &mut State, tx| {
-                    state.open_studio_source_examples(index, source_mark, tx)
-                })
-                .build(kit, preferences, None),
-        );
-    }
-    content
+    let saved = snapshot.publication.is_some().then(|| {
+        ActionButton::new("Open saved evidence")
+            .key(SOURCE_EXAMPLES_KEY)
+            .icon(&icons::SOURCES)
+            .on_press_tx(move |state: &mut State, tx| {
+                state.open_studio_source_examples(index, source_mark, tx)
+            })
+            .build(kit, preferences, None)
+    });
+    (content, saved)
 }
 
 fn evidence_path(

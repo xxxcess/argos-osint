@@ -51,7 +51,7 @@ pub fn enabled() -> bool {
     }
     #[cfg(not(feature = "classifier"))]
     {
-        return false;
+        false
     }
     #[cfg(feature = "classifier")]
     flag_enabled(std::env::var("ARGOS_EMBED").ok().as_deref())

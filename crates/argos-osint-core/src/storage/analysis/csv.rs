@@ -473,6 +473,8 @@ struct Batch {
     last: u64,
     committed_offset: u64,
     previous_offset: Option<u64>,
+    #[cfg(test)]
+    cancel_before_commit: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,6 +530,8 @@ fn stream_batches(
                             last,
                             committed_offset: last_offset,
                             previous_offset: batch_prev_offset,
+                            #[cfg(test)]
+                            cancel_before_commit: false,
                         })
                         .map_err(|_| CsvImportError::Cancelled)?;
                     batch_prev_offset = Some(last_offset);
@@ -555,6 +559,8 @@ fn stream_batches(
                 last,
                 committed_offset: last_offset,
                 previous_offset: batch_prev_offset,
+                #[cfg(test)]
+                cancel_before_commit: false,
             })
             .map_err(|_| CsvImportError::Cancelled)?;
     }
@@ -637,6 +643,15 @@ async fn save_batch(
                     .bind(("rows", batch.rows.clone())),
                 )
                 .await?;
+                // A row batch can take long enough for cancellation to arrive
+                // after admission. Roll back the rows and cursor together.
+                #[cfg(test)]
+                if batch.cancel_before_commit {
+                    cancel.store(true, Ordering::Release);
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err(TxError::Abort(CANCELLED.into()));
+                }
             }
             Ok(())
         }
@@ -653,8 +668,12 @@ pub(super) struct CsvImportFaults {
     pub interrupt_after_rows: Option<u64>,
     /// Simulate disk-full (`CsvImportError::Capacity`) after committing at least this many rows.
     pub disk_full_after_rows: Option<u64>,
+    /// Set the cancellation token after writing a batch but before commit.
+    pub cancel_during_batch_at_row: Option<u64>,
     /// Cancel right before atomic `ready=true` publish.
     pub cancel_before_publish: bool,
+    /// Cancel after the owner/ready index changes inside the publication transaction.
+    pub cancel_during_publish: bool,
 }
 
 #[cfg(test)]
@@ -802,6 +821,13 @@ async fn import_csv_inner(
                     break;
                 }
             }
+            #[cfg(test)]
+            let batch = Batch {
+                cancel_before_commit: faults
+                    .and_then(|f| f.cancel_during_batch_at_row)
+                    .is_some_and(|row| batch.last >= row),
+                ..batch
+            };
             let batch_last = batch.last;
             if let Err(error) =
                 save_batch(repo, owner, &id, &source_hash, &revision, batch, &cancel).await
@@ -878,9 +904,17 @@ async fn import_csv_inner(
                 .bind(("revision", revision)),
             )
             .await?;
-            csv_dataset_in(&tx, owner, id)
+            let dataset = csv_dataset_in(&tx, owner, id)
                 .await?
-                .ok_or_else(|| TxError::Abort("analysis_csv_publish_incomplete".into()))
+                .ok_or_else(|| TxError::Abort("analysis_csv_publish_incomplete".into()))?;
+            #[cfg(test)]
+            if faults.is_some_and(|f| f.cancel_during_publish) {
+                cancel.store(true, Ordering::Release);
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(TxError::Abort(CANCELLED.into()));
+            }
+            Ok(dataset)
         }
     })
     .await

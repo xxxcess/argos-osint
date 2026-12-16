@@ -1,5 +1,6 @@
 //! Negotiated profile-based builds and read-only exact-request recovery.
 
+use argos_osint_core::analysis::decoding;
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_context;
 use axum::http::StatusCode;
@@ -205,6 +206,7 @@ impl LocalGateway {
         .map_err(crate::internal)?;
         let job_id = format!("analysis-{:x}", Sha256::digest(origin));
         let mut run = AnalysisRun::new(job_id, config.scope.clone(), config.lens, config.mode);
+        run.decoding = decoding();
         plan_stages(&mut run, None)?;
         if let Err(error) = self
             .enqueue_analysis(

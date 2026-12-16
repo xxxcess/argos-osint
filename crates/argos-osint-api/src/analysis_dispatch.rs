@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use argos_osint_core::analysis::decoding;
 use argos_osint_core::analysis::validate_scope;
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_actions::Action;
@@ -34,6 +35,7 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::StudioDecoding;
 use fleetworks_contracts::context::CredentialPurpose;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
@@ -451,9 +453,11 @@ impl LocalGateway {
             .map_err(analysis_error)?
             .ok_or_else(crate::missing)?;
         validate_scope(&scope, &dataset).map_err(DispatchError::bad_request)?;
+        let decode_mode = decoding();
         let mut prior = analysis::reusable_run(repo, owner, &scope, lens)
             .await
-            .map_err(analysis_error)?;
+            .map_err(analysis_error)?
+            .filter(|candidate| candidate.decoding == decode_mode);
         if let Some(candidate) = prior.as_ref() {
             if let Err(error) = self
                 .authorize_dataset_job(context, &candidate.job_id, analysis::POOL)
@@ -465,9 +469,15 @@ impl LocalGateway {
                 prior = None;
             }
         }
-        let input = serde_json::to_vec(&(&scope, lens, mode)).map_err(crate::internal)?;
+        let input = if decode_mode == StudioDecoding::Baseline {
+            serde_json::to_vec(&(&scope, lens, mode))
+        } else {
+            serde_json::to_vec(&(&scope, lens, mode, decode_mode))
+        }
+        .map_err(crate::internal)?;
         let input_hash = format!("{:x}", Sha256::digest(input));
         let mut run = AnalysisRun::new(job_id.clone(), scope, lens, mode);
+        run.decoding = decode_mode;
         plan_stages(&mut run, prior.as_ref())?;
         self.enqueue_analysis(
             context,
@@ -727,6 +737,7 @@ impl LocalGateway {
 }
 
 fn plan_stages(run: &mut AnalysisRun, prior: Option<&AnalysisRun>) -> Result<(), DispatchError> {
+    let prior = prior.filter(|prior| prior.decoding == run.decoding);
     let target = match run.mode {
         RunMode::Stage(stage) => stage,
         RunMode::Continue | RunMode::Full => Stage::Publish,
@@ -855,5 +866,36 @@ mod tests {
         assert!(continued.receipts[2..]
             .iter()
             .all(|receipt| receipt.status == StageStatus::Pending));
+    }
+
+    #[test]
+    fn analysis_stages_require_the_same_decoding_mode_for_reuse() {
+        let scope = AnalysisScope::new(DatasetKey::Actors, "rev-1".to_owned());
+        let make = |id: &str| {
+            AnalysisRun::new(
+                id.to_owned(),
+                scope.clone(),
+                Lens::Spectrum,
+                RunMode::Continue,
+            )
+        };
+        let mut prior = make("prior");
+        prior.decoding = StudioDecoding::Numeric;
+        prior
+            .receipts
+            .push(StageReceipt::new(Stage::Ingest, StageStatus::Complete));
+        let mut continued = make("matching");
+        continued.decoding = StudioDecoding::Numeric;
+        plan_stages(&mut continued, Some(&prior)).unwrap();
+        assert_eq!(continued.receipts[0].status, StageStatus::Complete);
+
+        let mut switched = make("different");
+        switched.decoding = StudioDecoding::CalendarNumeric;
+        plan_stages(&mut switched, Some(&prior)).unwrap();
+        assert!(switched
+            .receipts
+            .iter()
+            .all(|receipt| receipt.status == StageStatus::Pending));
+        assert!(switched.findings.is_empty());
     }
 }

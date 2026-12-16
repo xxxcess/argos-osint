@@ -129,10 +129,17 @@ pub fn profile_key_with_proposals(
 ) -> Result<String> {
     let scope = serde_json::to_string(scope)?;
     let baseline = [POLICY_VERSION, authority_scope, deployment, owner, &scope];
-    Ok(match proposals {
-        ProposalLimit::One => hash(&baseline),
-        ProposalLimit::Three => hash(&[baseline.as_slice(), &["three-proposals"]].concat()),
-    })
+    let mut parts = baseline.to_vec();
+    if proposals == ProposalLimit::Three {
+        parts.push("three-proposals");
+    }
+    let decoding = crate::analysis::decoding();
+    let tag;
+    if !decoding.is_baseline() {
+        tag = serde_json::to_string(&decoding)?;
+        parts.extend(["studio-decoding-v1", &tag]);
+    }
+    Ok(hash(&parts))
 }
 
 #[derive(SurrealValue)]
@@ -534,7 +541,7 @@ pub async fn execute_profile_with_resources(
     grant: Option<&Grant>,
 ) -> Result<DurableToolOutcome> {
     let job_id = &lease.task.job_id;
-    let Some((owner, mut checkpoint)) = for_delivery(repo, job_id).await? else {
+    let Some((owner, checkpoint)) = for_delivery(repo, job_id).await? else {
         return Ok(DurableToolOutcome::Failed {
             reason: "dataset_profile_missing",
         });
@@ -544,6 +551,22 @@ pub async fn execute_profile_with_resources(
             reason: "dataset_profile_invalid",
         });
     }
+    crate::analysis::with_decoding(
+        checkpoint.decoding,
+        resume_profile(repo, lease, cancel, grant, owner, checkpoint),
+    )
+    .await
+}
+
+async fn resume_profile(
+    repo: &Repository,
+    lease: &DeliveryLease,
+    cancel: &AtomicBool,
+    grant: Option<&Grant>,
+    owner: String,
+    mut checkpoint: Checkpoint,
+) -> Result<DurableToolOutcome> {
+    let job_id = &lease.task.job_id;
     if checkpoint
         .distributions
         .as_ref()

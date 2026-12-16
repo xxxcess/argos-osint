@@ -2,6 +2,9 @@
 
 use std::collections::BTreeSet;
 
+pub use crate::analysis_decoding::*;
+use fleetworks_contracts::analysis::StudioDecoding;
+
 use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
@@ -767,7 +770,41 @@ fn cell(row: &AnalysisRow, field: usize) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+fn decode_options() -> history::TypedDecodeOptions {
+    let mode = decoding();
+    history::TypedDecodeOptions {
+        typed_calendar: matches!(
+            mode,
+            StudioDecoding::Calendar | StudioDecoding::CalendarNumeric
+        ),
+        typed_numeric: matches!(
+            mode,
+            StudioDecoding::Numeric | StudioDecoding::CalendarNumeric
+        ),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn numeric(value: &str) -> Option<f64> {
+    if value.contains(',') {
+        let options = decode_options();
+        // A single comma without a decimal point can be a decimal separator.
+        // Leave units, mixed conventions and ambiguous values for explicit scope.
+        if !options.typed_numeric || (!value.contains('.') && value.matches(',').count() == 1) {
+            return None;
+        }
+        let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+        if !body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.'))
+            || body.ends_with('.')
+        {
+            return None;
+        }
+        return history::decode_numeric(value, options)
+            .ok()
+            .map(|number| number.value);
+    }
     // A finite magnitude bound leaves room to compute squared distances and sums.
     value
         .parse::<f64>()

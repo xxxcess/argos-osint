@@ -27,6 +27,7 @@ use anyhow::{ensure, Result};
 use argos_osint_core::analysis::ProposalLimit;
 use argos_osint_core::storage::{self, home::Layout};
 use clap::{Parser, ValueEnum};
+use fleetworks_contracts::analysis::StudioDecoding;
 use std::{
     future::IntoFuture,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -87,6 +88,9 @@ struct Args {
     /// Maximum automatic Dataset Studio proposals per lens (Embedded only, default 1).
     #[arg(long, value_enum)]
     studio_proposals: Option<StudioProposals>,
+    /// Dataset Studio decoding mode (Embedded only, default baseline).
+    #[arg(long, value_enum)]
+    studio_decoding: Option<StudioDecodingArg>,
     /// Operator-chosen label for this backend, shown to operators. Bootstrap only. Leaving it out
     /// keeps any stored label. Up to 64 printable characters; never derived from the host.
     #[arg(long)]
@@ -99,6 +103,14 @@ enum StudioProposals {
     One,
     #[value(name = "3")]
     Three,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StudioDecodingArg {
+    Baseline,
+    Calendar,
+    Numeric,
+    CalendarNumeric,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -199,8 +211,9 @@ fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
     let proposals = studio_proposal_limit(&args)?;
+    let decoding = studio_decoding(&args)?;
     #[cfg(not(unix))]
-    let _ = proposals;
+    let _ = (proposals, decoding);
     if args.role == Role::LocalIpc {
         configure_embedded_allocator();
     }
@@ -268,6 +281,7 @@ fn main() -> Result<()> {
                 args.nlp_cmd,
                 args.classifier_cmd,
                 proposals,
+                decoding,
                 shutdown_signal(),
             ));
             // Resource owners drop before runtime teardown. Bound any remaining
@@ -300,6 +314,19 @@ fn studio_proposal_limit(args: &Args) -> Result<ProposalLimit> {
     })
 }
 
+fn studio_decoding(args: &Args) -> Result<StudioDecoding> {
+    ensure!(
+        args.role == Role::LocalIpc || args.studio_decoding.is_none(),
+        "--studio-decoding requires --role local-ipc"
+    );
+    Ok(match args.studio_decoding {
+        None | Some(StudioDecodingArg::Baseline) => StudioDecoding::Baseline,
+        Some(StudioDecodingArg::Calendar) => StudioDecoding::Calendar,
+        Some(StudioDecodingArg::Numeric) => StudioDecoding::Numeric,
+        Some(StudioDecodingArg::CalendarNumeric) => StudioDecoding::CalendarNumeric,
+    })
+}
+
 async fn run_non_ipc(args: Args) -> Result<()> {
     let Args {
         role,
@@ -319,6 +346,7 @@ async fn run_non_ipc(args: Args) -> Result<()> {
         nlp_cmd,
         classifier_cmd,
         studio_proposals: _,
+        studio_decoding: _,
         platform_display_name,
     } = args;
     ensure!(
@@ -977,6 +1005,51 @@ mod tests {
         let other_role =
             Args::try_parse_from(["argos-api-host", "--studio-proposals", "3"]).unwrap();
         assert!(studio_proposal_limit(&other_role).is_err());
+    }
+
+    #[test]
+    fn studio_decoding_startup_is_independent_of_proposal_limit() {
+        let command = [
+            "argos-api-host",
+            "--role",
+            "local-ipc",
+            "--state-dir",
+            "/tmp/studio",
+            "--ipc-fd",
+            "3",
+        ];
+        let default = Args::try_parse_from(command).unwrap();
+        assert_eq!(studio_decoding(&default).unwrap(), StudioDecoding::Baseline);
+        for (value, mode) in [
+            ("baseline", StudioDecoding::Baseline),
+            ("calendar", StudioDecoding::Calendar),
+            ("numeric", StudioDecoding::Numeric),
+            ("calendar-numeric", StudioDecoding::CalendarNumeric),
+        ] {
+            let args =
+                Args::try_parse_from(command.into_iter().chain(["--studio-decoding", value]))
+                    .unwrap();
+            assert_eq!(studio_decoding(&args).unwrap(), mode);
+            assert_eq!(studio_proposal_limit(&args).unwrap(), ProposalLimit::One);
+            let expanded = Args::try_parse_from(command.into_iter().chain([
+                "--studio-decoding",
+                value,
+                "--studio-proposals",
+                "3",
+            ]))
+            .unwrap();
+            assert_eq!(studio_decoding(&expanded).unwrap(), mode);
+            assert_eq!(
+                studio_proposal_limit(&expanded).unwrap(),
+                ProposalLimit::Three
+            );
+        }
+        assert!(
+            Args::try_parse_from(command.into_iter().chain(["--studio-decoding", "all"])).is_err()
+        );
+        let other_role =
+            Args::try_parse_from(["argos-api-host", "--studio-decoding", "numeric"]).unwrap();
+        assert!(studio_decoding(&other_role).is_err());
     }
 
     #[test]

@@ -3,6 +3,13 @@
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/argos-osint-core/src/analysis.rs"]
 mod analysis;
+
+// Offline scoring retains the baseline interpretation without a Tokio runtime.
+mod analysis_decoding {
+    pub fn decoding() -> fleetworks_contracts::analysis::StudioDecoding {
+        fleetworks_contracts::analysis::StudioDecoding::Baseline
+    }
+}
 // The backend crate also builds RocksDB and workstation services. Compile only
 // the engine modules for this offline binary, with the workspace lockfile.
 #[allow(dead_code, unused_imports)]

@@ -1,5 +1,6 @@
 //! Admission and recovery for one bounded dataset journey.
 
+use argos_osint_core::analysis::decoding;
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_context;
 use axum::http::StatusCode;
@@ -83,6 +84,12 @@ impl LocalGateway {
                     .read_exploration_job(context, previous_job_id)
                     .await?
                     .ok_or_else(crate::missing)?;
+                if prior.run.decoding != decoding() {
+                    return Err(DispatchError::new(
+                        StatusCode::CONFLICT,
+                        "Dataset decoding changed. Start a new exploration.",
+                    ));
+                }
                 let scope = AnalysisScope::new(
                     prior.run.scope.dataset.clone(),
                     prior.run.scope.revision.clone(),
@@ -143,6 +150,7 @@ impl LocalGateway {
             plan.config.lens,
             plan.config.mode,
         );
+        run.decoding = decoding();
         plan_stages(&mut run, None)?;
         // A predecessor identifies a single successor even across registrations.
         // Once committed, another request must associate with that exact job.

@@ -11,6 +11,7 @@ use std::time::Duration;
 use argos_osint_core::storage::open::Target;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::server;
+use fleetworks_contracts::analysis::StudioDecoding;
 use fleetworks_contracts::analysis::{
     AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetKey,
     DatasetProfile, EvidenceUnavailableReason, FindingData, FindingProducer, FindingRole, Lens,
@@ -320,6 +321,118 @@ async fn registered_studio_proposal_mode_switch_uses_a_fresh_profile() {
     assert!(
         expanded
             .shutdown("studio-proposal-mode-verified")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+}
+
+#[tokio::test]
+async fn registered_studio_decoding_switch_reprofiles_the_same_source_revision() {
+    fn counts(profile: &DatasetProfile, field: &str) -> (u64, u64, u64) {
+        let column = profile
+            .columns
+            .iter()
+            .find(|column| column.name == field)
+            .unwrap_or_else(|| panic!("missing profiled field {field}"));
+        (column.numeric, column.temporal, column.missing)
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let state_dir = home.path().join("state");
+    let start = |mode: &str| {
+        let mut command = spawn_local_ipc_command(&state_dir);
+        command.args(["--studio-decoding", mode]);
+        async move {
+            Arc::new(
+                LocalIpcClient::spawn_command(command, "studio-decoding", "1.0.0")
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    let baseline = start("baseline").await;
+    let base = Client::from_local_ipc(Arc::clone(&baseline));
+    let registration = register_analysis_workstation(
+        &base,
+        "studio-decoding-registration",
+        "studio-decoding-installation",
+    )
+    .await;
+    let client = base.with_registered_context(&registration).unwrap();
+    let csv = home.path().join("typed.csv");
+    tokio::fs::write(
+        &csv,
+        concat!(
+            "amount,recorded_at,ambiguous_date\n",
+            "12.50,2026-10-19,03/04/2026\n",
+            "\"1,234.50\",2026-10-20 08:15:00,04/05/2026\n",
+        ),
+    )
+    .await
+    .unwrap();
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&csv).await.unwrap(),
+            "Studio decoding fixture".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .unwrap();
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let original_profile = await_dataset_profile(&client, &scope).await;
+    assert_eq!(original_profile.total_rows, Some(2));
+    assert_eq!(original_profile.rows_profiled, 2);
+    assert_eq!(counts(&original_profile, "amount"), (1, 0, 0));
+    assert_eq!(counts(&original_profile, "recorded_at"), (0, 1, 0));
+    assert_eq!(counts(&original_profile, "ambiguous_date"), (0, 0, 0));
+
+    let extract = |request_id: &str| AnalysisRequest::Run {
+        scope: scope.clone(),
+        lens: Lens::Spectrum,
+        mode: RunMode::Stage(Stage::Extract),
+        request_id: request_id.to_owned(),
+    };
+    let original_request = extract("studio-decoding-baseline");
+    let run = analysis_run(&client, original_request.clone()).await;
+    let original_run =
+        await_analysis_with_timeout(&client, &run.job_id, Duration::from_secs(180)).await;
+    assert_eq!(original_run.decoding, StudioDecoding::Baseline);
+
+    drop(client);
+    drop(base);
+    assert!(
+        baseline
+            .shutdown("switch-studio-decoding")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+
+    let extended = start("calendar-numeric").await;
+    let base = Client::from_local_ipc(Arc::clone(&extended));
+    let client = base.with_registered_context(&registration).unwrap();
+    assert_eq!(analysis_run(&client, original_request).await, original_run);
+    let extended_profile = await_dataset_profile(&client, &scope).await;
+    assert_ne!(extended_profile.job_id, original_profile.job_id);
+    assert_eq!(extended_profile.total_rows, Some(2));
+    assert_eq!(extended_profile.rows_profiled, 2);
+    assert_eq!(counts(&extended_profile, "amount"), (2, 0, 0));
+    assert_eq!(counts(&extended_profile, "recorded_at"), (0, 2, 0));
+    assert_eq!(counts(&extended_profile, "ambiguous_date"), (0, 0, 0));
+
+    let run = analysis_run(&client, extract("studio-decoding-calendar-numeric")).await;
+    let extended_run =
+        await_analysis_with_timeout(&client, &run.job_id, Duration::from_secs(180)).await;
+    assert_ne!(extended_run.job_id, original_run.job_id);
+    assert_eq!(extended_run.scope, original_run.scope);
+    assert_eq!(extended_run.decoding, StudioDecoding::CalendarNumeric);
+
+    drop(client);
+    drop(base);
+    assert!(
+        extended
+            .shutdown("studio-decoding-verified")
             .await
             .unwrap()
             .checkpointed

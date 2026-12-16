@@ -779,6 +779,178 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn csv_resumes_after_embedded_file_limit() {
+    use std::fmt::Write;
+    use std::time::Duration;
+
+    use rustix::process::{self, Resource, Rlimit};
+
+    const TEST: &str = "storage::analysis::tests::csv_resumes_after_embedded_file_limit";
+    const CHILD: &str = "FLEETWORKS_TEST_CSV_FILE_LIMIT";
+    const FIXTURE_PREFIX: &str = "fleetworks-csv-file-limit-";
+    const OWNER: &str = "capacity-fixture";
+    const CHECKPOINT_ROWS: u64 = 128;
+    const TOTAL_ROWS: u64 = CHECKPOINT_ROWS * 2;
+
+    let mut data = String::from("item,value\n");
+    for row in 1..=TOTAL_ROWS {
+        writeln!(data, "item-{row:03},{row:03}").unwrap();
+    }
+    let upload = request(data.as_bytes(), CsvDelimiter::Comma);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    if let Some(phase) = std::env::var_os(CHILD) {
+        assert_eq!(phase, "1");
+        let fixture = std::env::current_dir().unwrap();
+        assert!(
+            fixture
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(FIXTURE_PREFIX)),
+            "capacity child must run in a private trial directory: {fixture:?}"
+        );
+        let path = fixture.join("upload.csv");
+        let store = fixture.join("db");
+        let error = tokio::fs::symlink_metadata(&store).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let repo = repo(&fixture).await;
+        let interrupted = csv::import_csv_with_faults(
+            &repo,
+            OWNER,
+            &upload,
+            &path,
+            cancel.clone(),
+            None,
+            None,
+            csv::CsvImportFaults {
+                interrupt_after_rows: Some(CHECKPOINT_ROWS),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            interrupted.downcast_ref::<CsvImportError>(),
+            Some(&CsvImportError::Cancelled)
+        );
+
+        // The isolated child may still read existing files. The kernel returns
+        // EFBIG on the next WAL write when SIGXFSZ is ignored.
+        let inherited = process::getrlimit(Resource::Fsize);
+        // SAFETY: SIG_IGN is a valid disposition for SIGXFSZ in this child.
+        let disposition = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        assert_ne!(disposition, libc::SIG_ERR);
+        process::setrlimit(
+            Resource::Fsize,
+            Rlimit {
+                current: Some(0),
+                ..inherited
+            },
+        )
+        .expect("apply file growth limit to the capacity child");
+        let result = import_csv(&repo, OWNER, &upload, &path, cancel, None).await;
+        process::setrlimit(Resource::Fsize, inherited)
+            .expect("restore inherited file growth limit");
+        // SAFETY: the earlier signal call returned this valid disposition.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGXFSZ, disposition) },
+            libc::SIG_ERR
+        );
+        let error = result.expect_err("the limited RocksDB write must fail");
+        // The embedded driver may surface the database error directly or
+        // through a transaction wrapper. Require the actual WAL append fault.
+        let report = format!("{error:#}");
+        assert!(
+            report.contains("IO error: While appending to file:")
+                && report.contains(".log: File too large")
+                && report.contains(FIXTURE_PREFIX),
+            "expected a storage transaction error from EFBIG: {error:#}"
+        );
+        return;
+    }
+
+    let fixture =
+        tokio::task::spawn_blocking(|| tempfile::Builder::new().prefix(FIXTURE_PREFIX).tempdir())
+            .await
+            .unwrap()
+            .unwrap();
+    let path = fixture.path().join("upload.csv");
+    tokio::fs::write(&path, &data).await.unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .current_dir(fixture.path())
+        .kill_on_drop(true)
+        .env(CHILD, "1")
+        .env("LC_ALL", "C")
+        .args(["--exact", TEST, "--nocapture"]);
+    let result = tokio::time::timeout(Duration::from_secs(60), child.output())
+        .await
+        .expect("capacity child timed out")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed; 0 failed"),
+        "capacity child failed ({}):\n{}\n{stdout}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let repo = repo(fixture.path()).await;
+    let revision = hash(&[
+        "csv-v1",
+        &upload.sha256,
+        &upload.delimiter.byte().unwrap().to_string(),
+    ]);
+    let id = hash(&["workstation-csv-v1", OWNER, &revision]);
+    let key = DatasetKey::Csv { id: id.clone() };
+    assert!(dataset(&repo, OWNER, &key).await.unwrap().is_none());
+    let mut checkpoint = repo
+        .db()
+        .query(
+            "SELECT VALUE committed_offset FROM $dataset WHERE !ready AND rows_written=$rows;
+             SELECT VALUE record::id(id) FROM analysis_csv_row;",
+        )
+        .bind(("dataset", rid("analysis_dataset", &id)))
+        .bind(("rows", i64::try_from(CHECKPOINT_ROWS).unwrap()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let offsets: Vec<i64> = checkpoint.take(0).unwrap();
+    let expected_offset: usize = data
+        .split_inclusive('\n')
+        .take(usize::try_from(CHECKPOINT_ROWS + 1).unwrap())
+        .map(str::len)
+        .sum();
+    assert_eq!(offsets, [i64::try_from(expected_offset).unwrap()]);
+    let staged: Vec<String> = checkpoint.take(1).unwrap();
+    let expected: BTreeSet<_> = (1..=CHECKPOINT_ROWS)
+        .map(|number| csv_row_key(&id, number))
+        .collect();
+    assert_eq!(staged.len(), expected.len());
+    assert_eq!(staged.into_iter().collect::<BTreeSet<_>>(), expected);
+
+    let recovered = import_csv(&repo, OWNER, &upload, &path, cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(recovered.key, key);
+    assert_eq!(recovered.revision, revision);
+    assert_eq!(recovered.row_count, Some(TOTAL_ROWS));
+    let clean = import_csv(&repo, "capacity-clean", &upload, &path, cancel, None)
+        .await
+        .unwrap();
+    let recovered = AnalysisScope::new(recovered.key, recovered.revision);
+    let clean = AnalysisScope::new(clean.key, clean.revision);
+    let recovered_rows = digest_all_rows(&repo, OWNER, &recovered).await;
+    assert_eq!(recovered_rows.0, TOTAL_ROWS);
+    assert_eq!(
+        recovered_rows,
+        digest_all_rows(&repo, "capacity-clean", &clean).await
+    );
+}
+
 #[tokio::test]
 async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
     let root = tempfile::tempdir().unwrap();

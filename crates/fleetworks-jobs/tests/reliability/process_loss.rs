@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use fleetworks_jobs::{Command, Lease, OutboxEntry, Response, Store};
 use serde_json::json;
 use tokio::time;
@@ -139,9 +139,11 @@ async fn worker(path: &Path, boundary: &str) -> Result<()> {
     std::process::exit(LOST)
 }
 
-async fn recover(path: &Path, boundary: &str) -> Result<()> {
+async fn recover(path: &Path, boundary: &str, phase: &mut &'static str) -> Result<()> {
+    *phase = "open";
     let store = Store::open(path).await?;
     if boundary == "after_claim" || boundary == "cancelled" {
+        *phase = "read original lease";
         // Use the persisted worker token, including its exact epoch.
         let (old, claim_started): (Lease, i64) =
             serde_json::from_slice(&tokio::fs::read(path.with_extension("lease")).await?)?;
@@ -160,9 +162,11 @@ async fn recover(path: &Path, boundary: &str) -> Result<()> {
             };
             assert_eq!(tasks[0].lease().as_ref(), Some(&old));
             let expiry = tasks[0].lease_until.unwrap();
+            *phase = "wait for lease expiry";
             while now() < expiry {
                 time::sleep(Duration::from_millis((expiry - now()).max(1) as u64)).await;
             }
+            *phase = "reject expired token and reap";
             // An expired token must fail even before the reaper changes state.
             finish(&store, "expired", old.clone(), false).await?;
             assert_eq!(
@@ -175,15 +179,20 @@ async fn recover(path: &Path, boundary: &str) -> Result<()> {
                 "cannot distinguish cancellation from expiry"
             );
         }
+        *phase = "reject stale token";
         finish(&store, "stale", old, false).await?;
     }
     if matches!(boundary, "before_claim" | "after_claim") {
+        *phase = "claim replacement";
         let lease = claim(&store, "replacement").await?;
+        *phase = "complete replacement";
         finish(&store, "recovered", lease, true).await?;
     }
     if !matches!(boundary, "after_ack" | "cancelled") {
+        *phase = "acknowledge publication";
         acknowledge(&store).await?;
     }
+    *phase = "verify durable state";
     assert!(pending(&store).await?.is_empty());
     let Response::Job(Some(job)) = exec(
         &store,
@@ -214,6 +223,7 @@ async fn abrupt_worker_loss() -> Result<()> {
     if let Ok(boundary) = std::env::var(CHILD) {
         return worker(Path::new("jobs.sqlite3"), &boundary).await;
     }
+    let _io = super::FIXTURE_IO.write().await;
     let exe = std::env::current_exe()?;
     for boundary in [
         "before_claim",
@@ -238,16 +248,23 @@ async fn abrupt_worker_loss() -> Result<()> {
                 result.status,
                 String::from_utf8_lossy(&result.stderr)
             );
+            let mut phase = "start";
             let start = Instant::now();
             time::timeout(
                 Duration::from_millis(2 * LEASE_MS as u64),
-                recover(&dir.path().join("jobs.sqlite3"), boundary),
+                recover(&dir.path().join("jobs.sqlite3"), boundary, &mut phase),
             )
-            .await??;
+            .await
+            .with_context(|| {
+                format!(
+                    "{boundary} trial {trial} timed out during {phase} after {:?}",
+                    start.elapsed()
+                )
+            })??;
             let elapsed = start.elapsed();
             ensure!(
                 elapsed <= Duration::from_millis(2 * LEASE_MS as u64),
-                "{boundary} trial {trial} recovered too late: {elapsed:?}"
+                "{boundary} trial {trial} recovered too late after {phase}: {elapsed:?}"
             );
             peak = peak.max(elapsed);
             tokio::task::spawn_blocking(move || dir.close()).await??;

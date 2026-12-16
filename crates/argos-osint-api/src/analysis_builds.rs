@@ -1,5 +1,6 @@
 //! Negotiated profile-based builds and read-only exact-request recovery.
 
+use argos_osint_core::analysis::decoding;
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_context;
 use axum::http::StatusCode;
@@ -31,13 +32,14 @@ impl LocalGateway {
         scope: &AnalysisScope,
     ) -> Result<AnalysisResponse, DispatchError> {
         let owner = &context.registered()?.workstation_id;
-        let key = profile_key(context, scope)?;
+        let key = self.analysis_profile_key(context, scope)?;
         let plan = analysis::recommend_product_with_policy(
             &self.state.repo,
             owner,
             &key,
             scope,
             self.analysis_policy.as_deref(),
+            self.analysis_proposals,
         )
         .await
         .map_err(analysis_error)?;
@@ -57,7 +59,7 @@ impl LocalGateway {
         context: &ResolvedRequest,
         config: ProductBuildConfig,
     ) -> Result<AnalysisResponse, DispatchError> {
-        let key = profile_key(context, &config.scope)?;
+        let key = self.analysis_profile_key(context, &config.scope)?;
         let validated = self.checked_analysis_plan(context, config, &key).await;
         match validated {
             Ok(Ok(plan)) => Ok(AnalysisResponse::BuildPlan(Box::new(plan))),
@@ -163,7 +165,7 @@ impl LocalGateway {
                 "The build's original registration changed. Check the original request status.",
             ));
         }
-        let key = profile_key(context, &config.scope)?;
+        let key = self.analysis_profile_key(context, &config.scope)?;
         let validated = self
             .checked_analysis_plan(context, config.clone(), &key)
             .await;
@@ -204,6 +206,7 @@ impl LocalGateway {
         .map_err(crate::internal)?;
         let job_id = format!("analysis-{:x}", Sha256::digest(origin));
         let mut run = AnalysisRun::new(job_id, config.scope.clone(), config.lens, config.mode);
+        run.decoding = decoding();
         plan_stages(&mut run, None)?;
         if let Err(error) = self
             .enqueue_analysis(
@@ -239,19 +242,23 @@ impl LocalGateway {
     }
 }
 
-pub(super) fn profile_key(
-    context: &ResolvedRequest,
-    scope: &AnalysisScope,
-) -> Result<String, DispatchError> {
-    let registered = context.registered()?;
-    let profile_scope = AnalysisScope::new(scope.dataset.clone(), scope.revision.clone());
-    analysis::profile_key(
-        context.scope_id(),
-        &registered.deployment_id,
-        &registered.workstation_id,
-        &profile_scope,
-    )
-    .map_err(|error| crate::internal(error).into())
+impl LocalGateway {
+    pub(super) fn analysis_profile_key(
+        &self,
+        context: &ResolvedRequest,
+        scope: &AnalysisScope,
+    ) -> Result<String, DispatchError> {
+        let registered = context.registered()?;
+        let profile_scope = AnalysisScope::new(scope.dataset.clone(), scope.revision.clone());
+        analysis::profile_key_with_proposals(
+            context.scope_id(),
+            &registered.deployment_id,
+            &registered.workstation_id,
+            &profile_scope,
+            self.analysis_proposals,
+        )
+        .map_err(|error| crate::internal(error).into())
+    }
 }
 
 fn replay(

@@ -2233,11 +2233,49 @@ def verify_profile_override(binary, state, *, worker_path=None):
                 "writing_output_tokens": reply["writing_output_tokens"]}
 
 
+def verify_missing_pack(binary, state, marker):
+    """Exercise the Linux companion without its bundle before offline provisioning."""
+    with tempfile.TemporaryDirectory(dir=state.parent, prefix="unprovisioned-") as temporary:
+        root = Path(temporary)
+        # Keep the verified app intact. A standalone copy cannot discover its bundled pack.
+        standalone = root / "companion"
+        shutil.copyfile(binary, standalone)
+        standalone.chmod(0o700)
+        require(pack.sha256(standalone) == pack.sha256(binary), "Standalone companion digest changed")
+        with embedded_qa_session(standalone, state, isolated_root=root, installation_marker=marker) as (
+                session, registration, request):
+            context = authorize(registration)
+            before = request("settings")
+            require(not before["enabled"] and before["phase"] == "off", "Unprovisioned Assistant was enabled")
+            turn = {"request_id": "offline-disabled", "context": context, "question": SUMMARY_QUESTION}
+            request("turns", turn, expected=503)
+            request("settings", {"context": context, "expected_revision": before["revision"], "enabled": True})
+            current = until(lambda: request("settings"), lambda value: value["phase"] != "starting",
+                            "Missing Assistant pack did not settle", timeout=40)
+            generator = current["generator"]
+            require(current["enabled"] and current["phase"] == "unavailable"
+                    and current.get("availability_reason") == "pack_missing" and generator["phase"] == "unavailable"
+                    and generator["reason"] == "pack_missing" and generator["effective"] is None,
+                    "Missing Assistant pack did not report an unavailable generator")
+            request("turns", {**turn, "request_id": "offline-missing"}, expected=503)
+            require(request("latest") is None and request("threads") == [],
+                    "An unavailable Assistant retained a turn or attached a source")
+
+            def model():
+                return embedded_tree(session.proc.pid)
+
+            require(not model(), "A worker launched without an Assistant pack")
+            stop_model(request, registration, model, current)
+            return context
+
+
 def named_default_startup(args, binary, digests):
     with tempfile.TemporaryDirectory(prefix="fleetworks-embedded-qa-named-") as temporary:
         root = Path(temporary)
         state = root / "state"
         state.mkdir(mode=0o700)
+        marker = secrets.token_hex(32)
+        prior_context = verify_missing_pack(binary, state, marker)
         pack.install(argparse.Namespace(archive=args.archive, output=root / "pack", state_dir=state,
                                         target=digests["target"], archive_sha256=digests["archive_sha256"],
                                         manifest_sha256=digests["manifest_sha256"], chat_model="gpt2-small"))
@@ -2245,10 +2283,12 @@ def named_default_startup(args, binary, digests):
                 and not (state / "qa-pack.json").exists()
                 and not (state / "qa-model-assets").exists(),
                 "Named GPT startup requires only the named pack and an empty model cache")
-        marker = secrets.token_hex(32)
         with embedded_qa_session(binary, state, qa_memory_mib=None, installation_marker=marker) as (
                 session, registration, request):
             context = authorize(registration)
+            require(context == prior_context, "Provisioning changed the Assistant registration")
+            require(request("latest") is None and request("threads") == [],
+                    "Provisioning restored a rejected question or attached a source")
             enabled = select_generator(request, context, "automatic", enable=True)
             ready = ready_model(request, "gpt2-small", updated=enabled)
             answer = settled_turn(request, context, "named-default-automatic", SUMMARY_QUESTION)
@@ -2323,7 +2363,8 @@ def named_default_startup(args, binary, digests):
             request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})
             require(request("threads") == [] and request("thread_history", thread_evidence[0]) == [],
                     "Turning Brain off retained saved conversations")
-        return {"selected_model": "gpt2-small", "grounded_answer": True, "explicit_gpt_worker": True,
+        return {"missing_pack_recovered": True, "selected_model": "gpt2-small",
+                "grounded_answer": True, "explicit_gpt_worker": True,
                 "legacy_settings_kept_generator": True, "typed_next_routes": True,
                 "contextual_status_used_generator": True, "threads_survived_restart": True,
                 "bound_source_shortcut_and_next": True, "explicit_general_scope": True,

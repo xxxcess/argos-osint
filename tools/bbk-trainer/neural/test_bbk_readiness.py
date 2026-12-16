@@ -42,6 +42,21 @@ def benchmark(pairs=200):
 
 
 class ReadinessTest(unittest.TestCase):
+    def test_timing_keeps_the_99_percent_boundary_and_policy_order(self):
+        row = dict(mode="classic", decisions=[100, 100], decision_budget_us=750_000,
+                   p50_decision_us=[400, 200], p95_decision_us=[750_000, 500], over_budget=[1, 2])
+        result = readiness.decision_timing([row])["classic"]
+        self.assertTrue(result["candidate"]["at_least_99_percent"])
+        self.assertFalse(result["planner"]["at_least_99_percent"])
+        self.assertIsNone(readiness.audit_report(benchmark())["completed_decision_timing"])
+        for change in (dict(over_budget=[6, 0]), dict(over_budget=[True, 0]),
+                       dict(p95_decision_us=[750_001, 500]), dict(p50_decision_us=[0]),
+                       dict(decision_budget_us=800_000), dict(over_budget=[101, 0])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                readiness.decision_timing([dict(row, **change)])
+        with self.assertRaises(ValueError):
+            readiness.decision_timing([row, {"mode": "control"}])
+
     def test_reports_classic_outcomes_separately_and_keeps_gate_pending(self):
         audit = readiness.audit_report(benchmark())
         self.assertEqual(audit["classic_pairs"], 100)
@@ -49,6 +64,39 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(audit["classic_outcomes"], {"wins": 99, "draws": 1, "losses": 99, "turn_limits": 1})
         self.assertEqual(audit["status"], "pending")
         self.assertEqual(audit["pending_evidence"], ["hidden_state_reads", "replay_divergences"])
+
+    def test_classic_replay_must_account_for_both_seats_and_each_command(self):
+        report = benchmark()
+        games = [game for game in report["matches"] if game["mode"] == "classic"]
+        for game in games:
+            game["replay"] = dict(commands_replayed=game["decisions"],
+                                  visibility_decisions=game["decisions"],
+                                  events_compared=2 * game["decisions"], hidden_mutations=7,
+                                  final_state_sha256="a" * 64)
+        totals = report["classic_replay"] = dict(matches_checked=len(games), replay_divergences=0,
+                                                  visibility_divergences=0)
+        for field in ("commands_replayed", "visibility_decisions", "events_compared", "hidden_mutations"):
+            totals[field] = sum(game["replay"][field] for game in games)
+        audit = readiness.audit_report(report)
+        self.assertEqual(audit["classic_replay"], totals)
+        self.assertEqual(audit["pending_evidence"], ["hidden_state_reads"])
+        self.assertEqual(audit["status"], "pending")
+        for target, field, bad in (
+            (games[1]["replay"], "final_state_sha256", "unknown"),
+            (games[1]["replay"], "commands_replayed", 0),
+            (games[0]["replay"], "visibility_decisions", False),
+            (games[1]["replay"], "hidden_mutations", 0),
+            (totals, "matches_checked", 199),
+            (totals, "visibility_divergences", 1),
+            (totals, "replay_divergences", False),
+            (totals, "events_compared", 1),
+            (games[-1], "replay", None),
+        ):
+            with self.subTest(field=field):
+                old, target[field] = target[field], bad
+                with self.assertRaisesRegex(ValueError, "Classic replay"):
+                    readiness.audit_report(report)
+                target[field] = old
 
     def test_rejects_total_pairs_that_include_too_few_classic_starts(self):
         with self.assertRaisesRegex(ValueError, "100 unique mirrored Classic starts"):

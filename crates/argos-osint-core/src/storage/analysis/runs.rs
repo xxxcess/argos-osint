@@ -278,6 +278,7 @@ struct VisibleRun {
 impl VisibleRun {
     fn decode(self) -> Result<AnalysisRun> {
         let mut run: AnalysisRun = serde_json::from_str(&self.payload)?;
+        preserve_legacy_provenance(&mut run);
         run.status = match self.state.as_str() {
             "running" | "reconciling" => RunStatus::Running,
             "completed" => RunStatus::Completed,
@@ -736,12 +737,6 @@ fn stage_coverage(run: &AnalysisRun, stage: Stage) -> Option<AnalysisCoverage> {
     run.receipts
         .iter()
         .find(|receipt| receipt.stage == stage && receipt.coverage.is_some())
-        .or_else(|| {
-            run.receipts
-                .iter()
-                .rev()
-                .find(|receipt| receipt.coverage.is_some())
-        })
         .and_then(|receipt| receipt.coverage)
 }
 
@@ -752,16 +747,22 @@ fn producer_for_run(exploration: Option<&str>) -> FindingProducer {
     let Ok(context) = serde_json::from_str::<ExplorationContext>(raw) else {
         return FindingProducer::Unknown;
     };
-    let Some(receipt) = context.selection_receipt else {
+    let Some(receipt) = context
+        .selection_receipt
+        .filter(|receipt| receipt.schema_version == 1)
+    else {
         return FindingProducer::Unknown;
     };
-    let policy_version = (!context.policy_version.is_empty()).then_some(context.policy_version);
-    let model_or_policy = if receipt.producer == SelectionProducer::DeterministicRule {
-        policy_version
-    } else {
-        receipt.used_model.or(policy_version)
+    let model_or_policy = match receipt.producer {
+        SelectionProducer::DeterministicRule => Some(context.policy_version),
+        SelectionProducer::NeuralPolicy => receipt.used_model,
+        _ => None,
     };
-    FindingProducer::from_selection(receipt.producer, model_or_policy, context.previous_job_id)
+    FindingProducer::from_selection(
+        receipt.producer,
+        model_or_policy.filter(|identity| !identity.trim().is_empty()),
+        context.previous_job_id.filter(|id| !id.trim().is_empty()),
+    )
 }
 
 fn bind_finding_provenance(run: &mut AnalysisRun, owner: &str, producer: &FindingProducer) {
@@ -985,8 +986,13 @@ pub async fn save_run_for_worker(
 
 #[cfg(test)]
 mod tests {
+    use fleetworks_contracts::analysis::CoverageMethod;
+    use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::Finding;
+    use fleetworks_contracts::analysis::RunMode;
     use fleetworks_contracts::analysis::SelectionReceipt;
     use fleetworks_contracts::analysis::SelectionStage;
+    use fleetworks_contracts::analysis::StageReceipt;
 
     use super::*;
 
@@ -1220,5 +1226,66 @@ mod tests {
         let saved = serde_json::to_string(&context).unwrap();
         assert_eq!(producer_for_run(Some(&saved)), FindingProducer::Unknown);
         assert_eq!(producer_for_run(None), FindingProducer::ExplicitRun);
+    }
+
+    #[test]
+    fn finding_provenance_preserves_unknown_model_identity_on_incomplete_receipts() {
+        let mut context = ExplorationContext::new(
+            "Fixture source".to_owned(),
+            "fixture-profile".to_owned(),
+            vec![],
+            24,
+            vec![Lens::Spectrum],
+            "Fixture policy".to_owned(),
+        );
+        let mut receipt = SelectionReceipt::new(SelectionProducer::NeuralPolicy);
+        receipt.model_stage = Some(SelectionStage::Selected);
+        context.selection_receipt = Some(receipt.clone());
+        let saved = serde_json::to_string(&context).unwrap();
+        assert_eq!(
+            producer_for_run(Some(&saved)),
+            FindingProducer::NeuralPolicy { model: None }
+        );
+
+        receipt.schema_version = u8::MAX;
+        receipt.used_model = Some("unrecognized-model".to_owned());
+        context.selection_receipt = Some(receipt);
+        let saved = serde_json::to_string(&context).unwrap();
+        assert_eq!(producer_for_run(Some(&saved)), FindingProducer::Unknown);
+    }
+
+    #[test]
+    fn finding_provenance_never_borrows_coverage_from_another_stage() {
+        let scope = AnalysisScope::new(DatasetKey::Actors, "fixture-revision".to_owned());
+        let mut run = AnalysisRun::new(
+            "fixture-job".to_owned(),
+            scope,
+            Lens::Spectrum,
+            RunMode::Continue,
+        );
+        let stage_coverage = AnalysisCoverage::new(CoverageMethod::FullScan, 60, Some(60));
+        let mut extract = StageReceipt::new(Stage::Extract, StageStatus::Complete);
+        extract.coverage = Some(stage_coverage);
+        run.receipts = vec![
+            extract,
+            StageReceipt::new(Stage::Analyze, StageStatus::Complete),
+        ];
+        for stage in [Stage::Extract, Stage::Analyze] {
+            run.findings.push(
+                Finding::new(
+                    "Fixture finding".to_owned(),
+                    String::new(),
+                    "Fixture method v1".to_owned(),
+                    Verification::Observed,
+                )
+                .with_stage(stage),
+            );
+        }
+        bind_finding_provenance(&mut run, "fixture-owner", &FindingProducer::ExplicitRun);
+        assert_eq!(
+            run.findings[0].resolved_provenance().coverage,
+            Some(stage_coverage)
+        );
+        assert_eq!(run.findings[1].resolved_provenance().coverage, None);
     }
 }

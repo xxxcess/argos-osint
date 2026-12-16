@@ -625,12 +625,16 @@ impl View<'_> {
         };
         let source = quiet(source, self.kit).wrap_anywhere();
         Some(evidence_inspector::view(
-            "Back to Vigil",
+            if self.state.vigil_inspector_returns_to_inbox() {
+                "Back to Inbox"
+            } else {
+                "Back to Vigil"
+            },
             source,
             evidence,
             assistant,
             tab,
-            State::close_vigil_inspector,
+            State::return_from_vigil_inspector,
             State::show_vigil_evidence,
             self.preferences,
             self.kit,

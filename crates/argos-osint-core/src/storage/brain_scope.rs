@@ -432,8 +432,9 @@ pub async fn drain(repo: &Repository, owner: &str, stop: &AtomicBool) -> Result<
             let (lost, beat_stop) = (lost.clone(), beat_stop.clone());
             let every = Duration::from_millis((lease_secs.max(1) as u64 * 1000 / 3).max(50));
             tokio::spawn(async move {
+                let mut heartbeat = jobs::heartbeat_interval(every);
                 while !beat_stop.load(Ordering::SeqCst) {
-                    tokio::time::sleep(every).await;
+                    heartbeat.tick().await;
                     if beat_stop.load(Ordering::SeqCst) {
                         break;
                     }

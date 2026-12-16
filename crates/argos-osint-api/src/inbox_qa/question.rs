@@ -126,6 +126,14 @@ pub(super) enum ProductTopic {
     Breakdown,
     Links,
     Leakage,
+    Selection,
+    Alternatives,
+}
+
+impl ProductTopic {
+    pub(super) fn is_selection(self) -> bool {
+        matches!(self, Self::Selection | Self::Alternatives)
+    }
 }
 
 pub(super) fn product_topic(question: &str) -> Option<ProductTopic> {
@@ -162,6 +170,25 @@ pub(super) fn product_topic(question: &str) -> Option<ProductTopic> {
         "is there target leakage"
         | "what was available after the cutoff"
         | "why was model evaluation blocked" => Some(ProductTopic::Leakage),
+        "why was this lens selected"
+        | "why was this lens chosen"
+        | "why was this product selected"
+        | "why was this product chosen"
+        | "why did studio choose this lens"
+        | "why did studio pick this lens"
+        | "why this lens"
+        | "how was this lens selected"
+        | "how was this product selected"
+        | "explain this studio selection" => Some(ProductTopic::Selection),
+        "which alternatives were available"
+        | "what alternatives were available"
+        | "what alternatives were rejected"
+        | "which alternatives were rejected"
+        | "which candidates were rejected"
+        | "why were the alternatives rejected"
+        | "why was this lens chosen and what alternatives were rejected"
+        | "what other lenses were considered"
+        | "what other products were considered" => Some(ProductTopic::Alternatives),
         _ => None,
     }
 }
@@ -255,6 +282,11 @@ pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Q
 /// Recognize supported reads using an explicit or selected subject. Unrecognized
 /// subjects and qualifiers stay outside the operational grammar.
 pub(super) fn classify_with_source(question: &str, source: Option<ChatSourceKind>) -> Question {
+    if source == Some(ChatSourceKind::Job)
+        && product_topic(question).is_some_and(ProductTopic::is_selection)
+    {
+        return Question::ExplainSelected;
+    }
     let normalized = normalized_question(question);
     let normalized = trim_sentence_end(&normalized);
     let normalized = normalized
@@ -1733,6 +1765,46 @@ mod tests {
 
     fn classify(prompt: &str) -> Question {
         super::classify(prompt)
+    }
+
+    #[test]
+    fn studio_selection_questions_require_an_attached_job() {
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "studio-job".into()).unwrap();
+        for (prompt, topic) in [
+            (
+                "Why was this lens selected?",
+                super::ProductTopic::Selection,
+            ),
+            (
+                "Why did Studio pick this lens?",
+                super::ProductTopic::Selection,
+            ),
+            (
+                "Which candidates were rejected?",
+                super::ProductTopic::Alternatives,
+            ),
+            (
+                "What other lenses were considered?",
+                super::ProductTopic::Alternatives,
+            ),
+        ] {
+            assert_eq!(super::product_topic(prompt), Some(topic), "{prompt}");
+            assert_eq!(
+                super::classify_source(prompt, &job),
+                Question::ExplainSelected,
+                "{prompt}"
+            );
+            assert_eq!(
+                super::classify_general(prompt),
+                Question::Unsupported,
+                "{prompt}"
+            );
+            assert_ne!(
+                super::classify_with_source(prompt, Some(ChatSourceKind::Cycle)),
+                Question::ExplainSelected,
+                "{prompt}"
+            );
+        }
     }
 
     #[test]

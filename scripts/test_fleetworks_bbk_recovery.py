@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 import fleetworks_bbk_recovery as recovery
+from fleetworks_bbk_pack import PACK_FILES
 
 
 REVISION = "1" * 40
@@ -52,7 +53,7 @@ class BbkRecoveryTests(unittest.TestCase):
         self.native_manifest.parent.mkdir(parents=True)
         self.native_pin = self.write_native_manifest()
         self.pack.mkdir(parents=True)
-        for name in recovery.PACK_FILES:
+        for name in PACK_FILES:
             (self.pack / name).write_bytes(WEIGHTS if name == recovery.CHECKPOINT else b"fixture")
         self.pack_pin = self.write_pack_manifest()
 
@@ -67,7 +68,7 @@ class BbkRecoveryTests(unittest.TestCase):
         value = {"source": REVISION, "model": "Fleetworks MoE", "checkpoint": recovery.CHECKPOINT,
                  "checkpoint_sha256": CHECKSUM, "checkpoint_version": 1, **overrides}
         (self.pack / "manifest.json").write_text(json.dumps(value), encoding="utf-8")
-        lines = (f"{recovery.sha256(self.pack / name)}  models/bbk/{name}\n" for name in recovery.PACK_FILES)
+        lines = (f"{recovery.sha256(self.pack / name)}  models/bbk/{name}\n" for name in PACK_FILES)
         sums = self.models / "SHA256SUMS"
         sums.write_text("".join(lines), encoding="utf-8")
         return recovery.sha256(sums)

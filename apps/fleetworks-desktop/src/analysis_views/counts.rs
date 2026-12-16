@@ -3,9 +3,25 @@
 
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::SelectionReceipt;
 use fleetworks_contracts::analysis::Stage;
 
 use crate::views::count_label;
+
+/// Selection samples and profile size are distinct from execution coverage.
+pub(super) fn selection_coverage(profiled: u64, receipt: Option<&SelectionReceipt>) -> String {
+    let profile = count_label(profiled, "row");
+    let sample = receipt
+        .filter(|receipt| receipt.schema_version == 1)
+        .and_then(|receipt| receipt.model_funnel.as_ref());
+    match sample {
+        Some(funnel) => format!(
+            "{profile} profiled · Selection sample of {}",
+            count_label(funnel.sample_count as u64, "row")
+        ),
+        None => format!("{profile} profiled · Selection sample not recorded"),
+    }
+}
 
 // Accept only complete, canonical counts from the versioned templates. Never
 // search and replace inside a field name, source value or free-form explanation.
@@ -85,6 +101,39 @@ mod tests {
     use super::detail;
     use super::reason;
     use crate::views::count_with_total;
+
+    #[test]
+    fn selection_coverage_distinguishes_unknown_from_zero() {
+        use fleetworks_contracts::analysis::{
+            SelectionFunnel, SelectionProducer, SelectionReceipt,
+        };
+
+        let mut receipt = SelectionReceipt::new(SelectionProducer::DeterministicRule);
+        fn label(receipt: Option<&SelectionReceipt>) -> String {
+            super::selection_coverage(48_000, receipt)
+        }
+        assert_eq!(
+            label(None),
+            "48000 rows profiled · Selection sample not recorded"
+        );
+        assert_eq!(label(Some(&receipt)), label(None));
+        for (sample, expected) in [(0, "0 rows"), (1, "1 row"), (256, "256 rows")] {
+            receipt.model_funnel = Some(SelectionFunnel::new(
+                Default::default(),
+                sample,
+                "fixture".into(),
+            ));
+            assert_eq!(
+                super::selection_coverage(48_000, Some(&receipt)),
+                format!("48000 rows profiled · Selection sample of {expected}")
+            );
+        }
+        receipt.schema_version = 99;
+        assert_eq!(
+            super::selection_coverage(48_000, Some(&receipt)),
+            label(None)
+        );
+    }
 
     #[test]
     fn totals_and_independent_counts_use_the_right_noun() {

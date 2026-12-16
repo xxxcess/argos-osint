@@ -2171,6 +2171,17 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
     if exploration.details {
         let context = &snapshot.context;
         view = view
+            .child(
+                quiet(
+                    counts::selection_coverage(
+                        context.rows_profiled,
+                        context.selection_receipt.as_ref(),
+                    ),
+                    kit,
+                )
+                .key("analysis-exploration-selection-coverage")
+                .wrap_anywhere(),
+            )
             .child(quiet(format!("Policy {}", context.policy_version), kit).wrap_anywhere())
             .children((!context.selection_reason.trim().is_empty()).then(|| {
                 line(counts::reason(&context.selection_reason), kit)

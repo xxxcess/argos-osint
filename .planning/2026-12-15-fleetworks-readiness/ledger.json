@@ -352,10 +352,10 @@
     },
     "BBK-2": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "be54c254ac1d4093f3e35ba37a11f3b7df0ee712",
       "reviewer": "Codex (development review)",
-      "evidence": "tools/bbk-trainer/src/matches.rs",
-      "actual": "No equal-budget 100 mirrored pairs report with legality, visibility and replay checks."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/bbk-decision-timing.md",
+      "actual": "Two local runs each replayed 20,149 Classic commands across 200 matches with zero divergences and 66,933 private-state mutations. Each recorded 101 wins, 5 draws and 94 losses. Silent hidden reads remain unverified."
     },
     "BBK-3": {
       "status": "pass",
@@ -366,10 +366,10 @@
     },
     "BBK-4": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "be54c254ac1d4093f3e35ba37a11f3b7df0ee712",
       "reviewer": "Codex (development review)",
-      "evidence": "tools/bbk-trainer/src/neural_benchmark.rs",
-      "actual": "No target-specific latency, RSS and timeout distributions for Planner and learned actions."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/bbk-decision-timing.md",
+      "actual": "Linux x86_64 development runs recorded Classic candidate p95 of 4.883 and 4.888 ms, Planner 0.166 ms both times. Each had one candidate overrun. Packaged timeout and RSS checks on all targets remain open."
     },
     "BBK-5": {
       "status": "blocked",

@@ -24,6 +24,7 @@ mod setup_jobs;
 mod workstation_context;
 
 use anyhow::{ensure, Result};
+use argos_osint_core::analysis::ProposalLimit;
 use argos_osint_core::storage::{self, home::Layout};
 use clap::{Parser, ValueEnum};
 use std::{
@@ -83,10 +84,21 @@ struct Args {
     /// Optional canonical absolute path to a supervised classifier helper command.
     #[arg(long)]
     classifier_cmd: Option<std::path::PathBuf>,
+    /// Maximum automatic Dataset Studio proposals per lens (Embedded only, default 1).
+    #[arg(long, value_enum)]
+    studio_proposals: Option<StudioProposals>,
     /// Operator-chosen label for this backend, shown to operators. Bootstrap only. Leaving it out
     /// keeps any stored label. Up to 64 printable characters; never derived from the host.
     #[arg(long)]
     platform_display_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StudioProposals {
+    #[value(name = "1")]
+    One,
+    #[value(name = "3")]
+    Three,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -186,6 +198,9 @@ fn configure_embedded_allocator() {
 fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
+    let proposals = studio_proposal_limit(&args)?;
+    #[cfg(not(unix))]
+    let _ = proposals;
     if args.role == Role::LocalIpc {
         configure_embedded_allocator();
     }
@@ -252,6 +267,7 @@ fn main() -> Result<()> {
                 args.state_dir.expect("required for local-ipc"),
                 args.nlp_cmd,
                 args.classifier_cmd,
+                proposals,
                 shutdown_signal(),
             ));
             // Resource owners drop before runtime teardown. Bound any remaining
@@ -273,6 +289,17 @@ fn main() -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(run_non_ipc(args))
 }
 
+fn studio_proposal_limit(args: &Args) -> Result<ProposalLimit> {
+    ensure!(
+        args.role == Role::LocalIpc || args.studio_proposals.is_none(),
+        "--studio-proposals requires --role local-ipc"
+    );
+    Ok(match args.studio_proposals {
+        None | Some(StudioProposals::One) => ProposalLimit::One,
+        Some(StudioProposals::Three) => ProposalLimit::Three,
+    })
+}
+
 async fn run_non_ipc(args: Args) -> Result<()> {
     let Args {
         role,
@@ -291,6 +318,7 @@ async fn run_non_ipc(args: Args) -> Result<()> {
         local_ipc_fd: _,
         nlp_cmd,
         classifier_cmd,
+        studio_proposals: _,
         platform_display_name,
     } = args;
     ensure!(
@@ -923,6 +951,32 @@ mod tests {
             "/tmp/fleetworks-state",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn studio_proposal_limit_accepts_only_embedded_one_or_three() {
+        let mut command = vec![
+            "argos-api-host",
+            "--role",
+            "local-ipc",
+            "--state-dir",
+            "/tmp/studio",
+            "--ipc-fd",
+            "3",
+        ];
+        let default = Args::try_parse_from(command.iter().copied()).unwrap();
+        assert_eq!(studio_proposal_limit(&default).unwrap(), ProposalLimit::One);
+        command.push("--studio-proposals");
+        for (value, limit) in [("1", ProposalLimit::One), ("3", ProposalLimit::Three)] {
+            let args = Args::try_parse_from(command.iter().copied().chain([value])).unwrap();
+            assert_eq!(studio_proposal_limit(&args).unwrap(), limit);
+        }
+        for value in ["0", "2", "4", "all"] {
+            assert!(Args::try_parse_from(command.iter().copied().chain([value])).is_err());
+        }
+        let other_role =
+            Args::try_parse_from(["argos-api-host", "--studio-proposals", "3"]).unwrap();
+        assert!(studio_proposal_limit(&other_role).is_err());
     }
 
     #[test]

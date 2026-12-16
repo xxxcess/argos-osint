@@ -63,6 +63,15 @@ pub const FULL_SOURCE_RECEIPT: &str = "Scanned the complete stored revision.";
 const EVIDENCE_LIMIT: usize = 8;
 pub(crate) const TABLE_LIMIT: usize = 12;
 
+/// Maximum proposals per lens for automatic Dataset Studio ranking.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ProposalLimit {
+    #[default]
+    One,
+    Three,
+}
+
 /// The receipt and new findings for an independently computed stage.
 #[non_exhaustive]
 pub struct StageOutput {

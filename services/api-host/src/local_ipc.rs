@@ -14,6 +14,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
+use argos_osint_core::analysis::ProposalLimit;
 
 /// Claim the child endpoint before initializing the runtime or spawning helpers.
 #[cfg(unix)]
@@ -93,18 +95,34 @@ pub(crate) async fn run(
     state_dir: PathBuf,
     nlp_cmd: Option<PathBuf>,
     classifier_cmd: Option<PathBuf>,
+    proposals: ProposalLimit,
     signal: impl Future<Output = ()>,
 ) -> Result<()> {
     #[cfg(not(feature = "embedded"))]
     {
-        let _ = (socket, state_dir, nlp_cmd, classifier_cmd, signal);
+        let _ = (
+            socket,
+            state_dir,
+            nlp_cmd,
+            classifier_cmd,
+            proposals,
+            signal,
+        );
         anyhow::bail!("--role local-ipc requires the embedded feature");
     }
 
     #[cfg(feature = "embedded")]
     {
         let socket = tokio::net::UnixStream::from_std(socket)?;
-        embedded::run_embedded(socket, state_dir, nlp_cmd, classifier_cmd, signal).await
+        embedded::run_embedded(
+            socket,
+            state_dir,
+            nlp_cmd,
+            classifier_cmd,
+            proposals,
+            signal,
+        )
+        .await
     }
 }
 
@@ -152,6 +170,7 @@ mod embedded {
     use argos_osint_api::SearchClient;
     use argos_osint_core::analysis::deep_sets::DeepSetsPolicy;
     use argos_osint_core::analysis::deep_sets::MAX_ARTIFACT_BYTES;
+    use argos_osint_core::analysis::ProposalLimit;
     use argos_osint_core::hardware;
     use argos_osint_core::storage::bootstrap;
     use argos_osint_core::storage::connect_registry;
@@ -378,9 +397,11 @@ mod embedded {
         state_dir: PathBuf,
         nlp_cmd: Option<PathBuf>,
         classifier_cmd: Option<PathBuf>,
+        proposals: ProposalLimit,
         signal: impl Future<Output = ()>,
     ) -> Result<()> {
-        let context = LocalBackendContext::open(state_dir, nlp_cmd, classifier_cmd, true).await?;
+        let context =
+            LocalBackendContext::open(state_dir, nlp_cmd, classifier_cmd, true, proposals).await?;
         let (reader, writer) = socket.into_split();
         let result = context.serve(reader, writer, signal).await;
         report_shutdown_phase("context_released");
@@ -417,6 +438,7 @@ mod embedded {
             nlp_cmd: Option<PathBuf>,
             classifier_cmd: Option<PathBuf>,
             install_process_globals: bool,
+            proposals: ProposalLimit,
         ) -> Result<Self> {
             let (layout, lock, validated_nlp, validated_classifier) =
                 tokio::task::spawn_blocking(move || {
@@ -567,6 +589,7 @@ mod embedded {
             let mut gateway = LocalGateway::new(state, services, capability_config)?
                 .with_bbk(bbk.service())
                 .with_dataset_analysis()
+                .with_analysis_proposals(proposals)
                 .with_resource_settings(Arc::clone(&resource_settings));
             let policy_root = layout.root.clone();
             let loaded = tokio::task::spawn_blocking(move || {
@@ -1539,9 +1562,10 @@ mod embedded {
             let state_dir = dir.path().canonicalize().expect("canonical").join("state");
 
             // Incompatible protocol range receives HelloAck { compatible: false }.
-            let context1 = LocalBackendContext::open(state_dir.clone(), None, None, false)
-                .await
-                .expect("open context");
+            let context1 =
+                LocalBackendContext::open(state_dir.clone(), None, None, false, ProposalLimit::One)
+                    .await
+                    .expect("open context");
             let (server_io, client_io) =
                 tokio::net::UnixStream::pair().expect("private socket pair");
             let (server_read, server_write) = tokio::io::split(server_io);
@@ -1571,9 +1595,10 @@ mod embedded {
             server_task.await.expect("join").expect("clean reject");
 
             // Compatible handshake advertises warmed NLP and omits the retired classifier capability.
-            let context2 = LocalBackendContext::open(state_dir, None, None, false)
-                .await
-                .expect("reopen context");
+            let context2 =
+                LocalBackendContext::open(state_dir, None, None, false, ProposalLimit::One)
+                    .await
+                    .expect("reopen context");
             let (server_io, client_io) =
                 tokio::net::UnixStream::pair().expect("private socket pair");
             let (server_read, server_write) = tokio::io::split(server_io);
@@ -1629,9 +1654,10 @@ mod embedded {
 
             let dir = tempfile::tempdir().expect("tempdir");
             let state_dir = dir.path().canonicalize().expect("canonical").join("state");
-            let context = LocalBackendContext::open(state_dir, None, None, false)
-                .await
-                .expect("open context");
+            let context =
+                LocalBackendContext::open(state_dir, None, None, false, ProposalLimit::One)
+                    .await
+                    .expect("open context");
             let (server_io, client_io) =
                 tokio::net::UnixStream::pair().expect("private socket pair");
             let (server_read, server_write) = tokio::io::split(server_io);
@@ -1803,9 +1829,10 @@ mod embedded {
             let state_dir = dir.path().canonicalize().expect("canonical").join("state");
 
             // Session 1: register workstation, inspect readiness, upload CSV, trigger SeedActors, then shut down.
-            let context1 = LocalBackendContext::open(state_dir.clone(), None, None, false)
-                .await
-                .expect("open session 1");
+            let context1 =
+                LocalBackendContext::open(state_dir.clone(), None, None, false, ProposalLimit::One)
+                    .await
+                    .expect("open session 1");
             let (server_io, client_io) =
                 tokio::net::UnixStream::pair().expect("private socket pair");
             let (server_read, server_write) = tokio::io::split(server_io);
@@ -1889,9 +1916,10 @@ mod embedded {
 
             // Session 2: restart against the exact same --state-dir, verify the persisted seed job
             // finishes without duplicate jobs, then complete ReindexActors and verify actor search.
-            let context2 = LocalBackendContext::open(state_dir, None, None, false)
-                .await
-                .expect("open session 2");
+            let context2 =
+                LocalBackendContext::open(state_dir, None, None, false, ProposalLimit::One)
+                    .await
+                    .expect("open session 2");
             let (server2_io, client2_io) =
                 tokio::net::UnixStream::pair().expect("private socket pair");
             let (server2_read, server2_write) = tokio::io::split(server2_io);

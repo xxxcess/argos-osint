@@ -295,13 +295,7 @@ impl LocalGateway {
         let repo = &self.state.repo;
         let registration = context.registered()?;
         let owner = &registration.workstation_id;
-        let key = analysis::profile_key(
-            context.scope_id(),
-            &registration.deployment_id,
-            owner,
-            scope,
-        )
-        .map_err(crate::internal)?;
+        let key = self.analysis_profile_key(context, scope)?;
         if let Some(profile) = analysis::read_profile(repo, owner, &key, scope)
             .await
             .map_err(analysis_error)?

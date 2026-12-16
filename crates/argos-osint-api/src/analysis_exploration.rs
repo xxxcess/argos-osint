@@ -12,7 +12,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::analysis_error;
-use super::builds::profile_key;
 use super::plan_stages;
 use super::request_conflict;
 use super::AnalysisAdmission;
@@ -91,17 +90,34 @@ impl LocalGateway {
                 (scope, Some(prior))
             }
         };
-        let key = profile_key(context, &scope)?;
+        let key = self.analysis_profile_key(context, &scope)?;
         let policy = self.analysis_policy.as_deref();
         let (plan, selection) = if let Some(previous) = &previous {
-            analysis::plan_next_exploration(repo, owner, &key, &scope, previous, policy).await
+            analysis::plan_next_exploration(
+                repo,
+                owner,
+                &key,
+                &scope,
+                previous,
+                policy,
+                self.analysis_proposals,
+            )
+            .await
         } else {
             let dataset = analysis::dataset_for_scope(repo, owner, &scope)
                 .await
                 .map_err(analysis_error)?
                 .ok_or_else(crate::missing)?;
-            analysis::plan_exploration_with_policy(repo, owner, &key, &scope, dataset.title, policy)
-                .await
+            analysis::plan_exploration_with_policy(
+                repo,
+                owner,
+                &key,
+                &scope,
+                dataset.title,
+                policy,
+                self.analysis_proposals,
+            )
+            .await
         }
         .map_err(analysis_error)?
         .ok_or_else(|| {

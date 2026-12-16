@@ -17,6 +17,7 @@ use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
 
 use crate::analysis::deep_sets::DeepSetsPolicy;
+use crate::analysis::ProposalLimit;
 use crate::osint::manual::DurableToolOutcome;
 
 use super::super::job_dispatch;
@@ -109,14 +110,29 @@ pub fn profile_key(
     owner: &str,
     scope: &AnalysisScope,
 ) -> Result<String> {
-    let scope = serde_json::to_string(scope)?;
-    Ok(hash(&[
-        POLICY_VERSION,
+    profile_key_with_proposals(
         authority_scope,
         deployment,
         owner,
-        &scope,
-    ]))
+        scope,
+        ProposalLimit::One,
+    )
+}
+
+/// Key a profile to the proposal mode under which it can feed new selections.
+pub fn profile_key_with_proposals(
+    authority_scope: &str,
+    deployment: &str,
+    owner: &str,
+    scope: &AnalysisScope,
+    proposals: ProposalLimit,
+) -> Result<String> {
+    let scope = serde_json::to_string(scope)?;
+    let baseline = [POLICY_VERSION, authority_scope, deployment, owner, &scope];
+    Ok(match proposals {
+        ProposalLimit::One => hash(&baseline),
+        ProposalLimit::Three => hash(&[baseline.as_slice(), &["three-proposals"]].concat()),
+    })
 }
 
 #[derive(SurrealValue)]
@@ -214,7 +230,7 @@ pub async fn recommend_product(
     key: &str,
     scope: &AnalysisScope,
 ) -> Result<Option<ProductBuildPlan>> {
-    recommend_product_with_policy(repo, owner, key, scope, None).await
+    recommend_product_with_policy(repo, owner, key, scope, None, ProposalLimit::One).await
 }
 
 /// Prefer a supported policy decision and retain the same build validation.
@@ -224,11 +240,12 @@ pub async fn recommend_product_with_policy(
     key: &str,
     scope: &AnalysisScope,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
 ) -> Result<Option<ProductBuildPlan>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    let (ranked, receipt) = rank_product(&profile, policy, |_| true)?;
+    let (ranked, receipt) = rank_product(&profile, policy, proposals, |_| true)?;
     let plan = match ranked {
         Some((plan, _)) => Some(plan),
         None => recommendation::suggest(&profile)?,
@@ -248,7 +265,16 @@ pub async fn plan_exploration(
     scope: &AnalysisScope,
     source_title: String,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
-    plan_exploration_with_policy(repo, owner, key, scope, source_title, None).await
+    plan_exploration_with_policy(
+        repo,
+        owner,
+        key,
+        scope,
+        source_title,
+        None,
+        ProposalLimit::One,
+    )
+    .await
 }
 
 /// Choose one validated lens with an optional portable ranking checkpoint.
@@ -259,11 +285,12 @@ pub async fn plan_exploration_with_policy(
     scope: &AnalysisScope,
     source_title: String,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    select_exploration(profile, scope, source_title, policy, None)
+    select_exploration(profile, scope, source_title, policy, proposals, None)
 }
 
 /// Choose only from distinct lenses in the previous run's pinned exploration.
@@ -274,6 +301,7 @@ pub async fn plan_next_exploration(
     scope: &AnalysisScope,
     previous: &AnalysisExploration,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
@@ -283,6 +311,7 @@ pub async fn plan_next_exploration(
         scope,
         previous.context.source_title.clone(),
         policy,
+        proposals,
         Some(previous),
     )
 }

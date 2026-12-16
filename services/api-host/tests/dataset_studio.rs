@@ -14,8 +14,8 @@ use argos_osint_core::storage::server;
 use fleetworks_contracts::analysis::{
     AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetKey,
     DatasetProfile, EvidenceUnavailableReason, FindingData, FindingProducer, FindingRole, Lens,
-    RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus, Verification,
-    VerificationReceipt,
+    ProductBuildPlan, RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus,
+    Verification, VerificationReceipt,
 };
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;
@@ -174,6 +174,156 @@ async fn await_dataset_profile(client: &Client, scope: &AnalysisScope) -> Datase
     })
     .await
     .expect("dataset profile to complete")
+}
+
+#[tokio::test]
+async fn registered_studio_proposal_mode_switch_uses_a_fresh_profile() {
+    use std::fmt::Write;
+
+    async fn recommend(client: &Client, scope: &AnalysisScope) -> Box<ProductBuildPlan> {
+        let AnalysisResponse::Recommendation(Some(plan)) = client
+            .analysis(AnalysisRequest::Recommend {
+                scope: scope.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a recommendation for the completed profile");
+        };
+        plan
+    }
+
+    fn configuration_count(plan: &ProductBuildPlan) -> usize {
+        plan.selection_receipt
+            .as_ref()
+            .unwrap()
+            .model_funnel
+            .as_ref()
+            .unwrap()
+            .counts
+            .configurations
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let state_dir = home.path().join("state");
+    let start = |proposals: Option<&str>| {
+        let mut command = spawn_local_ipc_command(&state_dir);
+        if let Some(limit) = proposals {
+            command.args(["--studio-proposals", limit]);
+        }
+        async move {
+            Arc::new(
+                LocalIpcClient::spawn_command(command, "studio-proposals", "1.0.0")
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    let ipc = start(None).await;
+    let base = Client::from_local_ipc(Arc::clone(&ipc));
+    let registration = register_analysis_workstation(
+        &base,
+        "studio-proposal-mode-registration",
+        "studio-proposal-mode-installation",
+    )
+    .await;
+    let client = base.with_registered_context(&registration).unwrap();
+    let mut csv = String::from("date,site,amount,cost,price,volume\n");
+    for row in 0..400 {
+        let date = if row < 200 {
+            "2026-10-19"
+        } else {
+            "2026-10-26"
+        };
+        writeln!(
+            csv,
+            "{date},site-{},{},{},{},{}",
+            row % 3,
+            row % 31,
+            row % 23,
+            row % 17,
+            row % 19
+        )
+        .unwrap();
+    }
+    let path = home.path().join("proposals.csv");
+    tokio::fs::write(&path, csv).await.unwrap();
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&path).await.unwrap(),
+            "Proposal mode fixture".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .unwrap();
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let original_profile = await_dataset_profile(&client, &scope).await;
+    let original_plan = recommend(&client, &scope).await;
+    assert_eq!(configuration_count(&original_plan), 1);
+    assert_eq!(original_plan.config.profile_job_id, original_profile.job_id);
+
+    let submission = AnalysisRequest::ExplorationStart {
+        scope: scope.clone(),
+        request_id: "studio-proposals-original".to_owned(),
+        registration_id: registration.registration_id.clone(),
+    };
+    let AnalysisResponse::Exploration(Some(attempt)) =
+        client.analysis(submission.clone()).await.unwrap()
+    else {
+        panic!("expected a committed exploration");
+    };
+    await_analysis_with_timeout(&client, &attempt.run.job_id, Duration::from_secs(180)).await;
+    let saved = client
+        .analysis(AnalysisRequest::ExplorationJob {
+            job_id: attempt.run.job_id,
+        })
+        .await
+        .unwrap();
+    drop(client);
+    drop(base);
+    assert!(
+        ipc.shutdown("switch-studio-proposals")
+            .await
+            .unwrap()
+            .checkpointed
+    );
+
+    let expanded = start(Some("3")).await;
+    let base = Client::from_local_ipc(Arc::clone(&expanded));
+    let client = base.with_registered_context(&registration).unwrap();
+    assert_eq!(client.analysis(submission).await.unwrap(), saved);
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Recommend {
+                scope: scope.clone()
+            })
+            .await
+            .unwrap(),
+        AnalysisResponse::Recommendation(None)
+    );
+    let expanded_profile = await_dataset_profile(&client, &scope).await;
+    assert_ne!(expanded_profile.job_id, original_profile.job_id);
+    let expanded_plan = recommend(&client, &scope).await;
+    assert_eq!(expanded_plan.config.profile_job_id, expanded_profile.job_id);
+    assert_eq!(configuration_count(&expanded_plan), 3);
+    assert!(matches!(
+        client
+            .analysis(AnalysisRequest::ValidateBuild {
+                config: original_plan.config
+            })
+            .await
+            .unwrap(),
+        AnalysisResponse::BuildInvalid(_)
+    ));
+    drop(client);
+    drop(base);
+    assert!(
+        expanded
+            .shutdown("studio-proposal-mode-verified")
+            .await
+            .unwrap()
+            .checkpointed
+    );
 }
 
 fn expected_roles(scope: &AnalysisScope) -> Vec<FindingRole> {

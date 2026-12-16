@@ -12,6 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use argos_osint_core::analysis::deep_sets::DeepSetsPolicy;
+use argos_osint_core::analysis::ProposalLimit;
 use argos_osint_core::osint::manual::Tools;
 use argos_osint_core::storage;
 use argos_osint_core::storage::configuration_reset;
@@ -194,6 +195,7 @@ pub struct LocalGateway {
     watch: Arc<Mutex<Option<watch_dispatch::Controller>>>,
     dataset_analysis: bool,
     analysis_policy: Option<Arc<DeepSetsPolicy>>,
+    analysis_proposals: ProposalLimit,
     #[cfg(unix)]
     resource_settings: Option<Arc<EmbeddedResourceSettings>>,
 }
@@ -237,6 +239,7 @@ impl LocalGateway {
             watch: Arc::new(Mutex::new(None)),
             dataset_analysis: false,
             analysis_policy: None,
+            analysis_proposals: ProposalLimit::One,
             #[cfg(unix)]
             resource_settings: None,
         })
@@ -261,6 +264,13 @@ impl LocalGateway {
     #[must_use]
     pub fn with_analysis_policy(mut self, policy: Arc<DeepSetsPolicy>) -> Self {
         self.analysis_policy = Some(policy);
+        self
+    }
+
+    /// Set the per-lens proposal limit from trusted companion startup options.
+    #[must_use]
+    pub fn with_analysis_proposals(mut self, limit: ProposalLimit) -> Self {
+        self.analysis_proposals = limit;
         self
     }
 

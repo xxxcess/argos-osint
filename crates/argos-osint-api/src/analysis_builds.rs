@@ -31,13 +31,14 @@ impl LocalGateway {
         scope: &AnalysisScope,
     ) -> Result<AnalysisResponse, DispatchError> {
         let owner = &context.registered()?.workstation_id;
-        let key = profile_key(context, scope)?;
+        let key = self.analysis_profile_key(context, scope)?;
         let plan = analysis::recommend_product_with_policy(
             &self.state.repo,
             owner,
             &key,
             scope,
             self.analysis_policy.as_deref(),
+            self.analysis_proposals,
         )
         .await
         .map_err(analysis_error)?;
@@ -57,7 +58,7 @@ impl LocalGateway {
         context: &ResolvedRequest,
         config: ProductBuildConfig,
     ) -> Result<AnalysisResponse, DispatchError> {
-        let key = profile_key(context, &config.scope)?;
+        let key = self.analysis_profile_key(context, &config.scope)?;
         let validated = self.checked_analysis_plan(context, config, &key).await;
         match validated {
             Ok(Ok(plan)) => Ok(AnalysisResponse::BuildPlan(Box::new(plan))),
@@ -163,7 +164,7 @@ impl LocalGateway {
                 "The build's original registration changed. Check the original request status.",
             ));
         }
-        let key = profile_key(context, &config.scope)?;
+        let key = self.analysis_profile_key(context, &config.scope)?;
         let validated = self
             .checked_analysis_plan(context, config.clone(), &key)
             .await;
@@ -239,19 +240,23 @@ impl LocalGateway {
     }
 }
 
-pub(super) fn profile_key(
-    context: &ResolvedRequest,
-    scope: &AnalysisScope,
-) -> Result<String, DispatchError> {
-    let registered = context.registered()?;
-    let profile_scope = AnalysisScope::new(scope.dataset.clone(), scope.revision.clone());
-    analysis::profile_key(
-        context.scope_id(),
-        &registered.deployment_id,
-        &registered.workstation_id,
-        &profile_scope,
-    )
-    .map_err(|error| crate::internal(error).into())
+impl LocalGateway {
+    pub(super) fn analysis_profile_key(
+        &self,
+        context: &ResolvedRequest,
+        scope: &AnalysisScope,
+    ) -> Result<String, DispatchError> {
+        let registered = context.registered()?;
+        let profile_scope = AnalysisScope::new(scope.dataset.clone(), scope.revision.clone());
+        analysis::profile_key_with_proposals(
+            context.scope_id(),
+            &registered.deployment_id,
+            &registered.workstation_id,
+            &profile_scope,
+            self.analysis_proposals,
+        )
+        .map_err(|error| crate::internal(error).into())
+    }
 }
 
 fn replay(

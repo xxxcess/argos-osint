@@ -471,7 +471,7 @@ pub(crate) fn benchmark_neural(
         opponent.as_mut(),
         PairedRun::BenchmarkNeural,
         |game, _, observation, candidates, forced, _| {
-            worker.choose(game, observation, candidates, forced, None)
+            worker.choose(game, observation, candidates, forced)
         },
     )?;
     let inference = worker.finish()?;
@@ -506,11 +506,11 @@ pub(crate) fn write_neural_rollout(
             PairedRun::Other
         },
         |game, critic_state, observation, candidates, forced, output| {
-            let rollout = output.map(|output| RolloutLog {
-                output,
+            let rollout = RolloutLog {
+                output: output.context("training rollout needs an output writer")?,
                 critic_state,
-            });
-            worker.choose(game, observation, candidates, forced, rollout)
+            };
+            worker.choose_for_rollout(game, observation, candidates, forced, rollout)
         },
     )?;
     worker.finish()?;
@@ -621,7 +621,7 @@ fn paired_games(
                             .map(|writer| &mut **writer as &mut dyn Write);
                         choose(game_index, critic, observation, candidates, forced, output)
                     } else if let Some(opponent) = opponent.as_deref_mut() {
-                        opponent.choose(game_index, observation, candidates, forced, None)
+                        opponent.choose(game_index, observation, candidates, forced)
                     } else {
                         Ok(0)
                     }

@@ -209,6 +209,7 @@ pub(super) fn page(
         Some(
             rune::col()
                 .key("evidence-inspector")
+                .padding(14.0)
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)

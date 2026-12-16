@@ -128,6 +128,26 @@ fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Ki
     body
 }
 
+pub(super) fn lens_scope(lens: Lens) -> &'static str {
+    match lens {
+        Lens::Spectrum => "Count common values and see how they vary across fields.",
+        Lens::Sentinel => "Check selected fields for gaps, repeated values and outliers.",
+        Lens::Resolve => "Find records that share values in the selected fields.",
+        Lens::Nexus => "Trace direct links and paths between connected records.",
+        Lens::Ensemble => "Compare a measure across values of a grouping field.",
+        Lens::Pulse => "Track how a measure changes across ordered records.",
+        Lens::Oracle => "Test predictions against known values of the target field.",
+        Lens::ChangeInvestigation => {
+            "Compare two periods and see how each group contributed to the change."
+        }
+        Lens::EntityLinkReview => "Inspect the shared attributes behind each proposed record link.",
+        Lens::ModelReadiness => {
+            "Check the target, training split and baseline before fitting a model."
+        }
+        _ => "Review the evidence available for the selected fields.",
+    }
+}
+
 fn question(lens: Lens) -> &'static str {
     match lens {
         Lens::Spectrum => "Which values are common in each field?",

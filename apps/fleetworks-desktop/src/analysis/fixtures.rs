@@ -904,7 +904,11 @@ impl State {
                 profile.job_id,
                 profile.columns,
                 profile.rows_profiled,
-                vec![lens, Lens::Spectrum],
+                if scene == "publish" {
+                    vec![lens, Lens::Spectrum, Lens::Sentinel, Lens::Ensemble]
+                } else {
+                    vec![lens, Lens::Spectrum]
+                },
                 reason.to_owned(),
             );
             if scene == "numeric" {

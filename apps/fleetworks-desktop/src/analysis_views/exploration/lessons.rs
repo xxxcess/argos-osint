@@ -213,13 +213,13 @@ pub(super) fn lens_focus(
 }
 
 fn lens_choice(lens: Lens, previous_job_id: &str, disabled: bool, kit: &Kit) -> El {
-    let (icon, purpose, scope) = super::super::identity(lens);
-    let subtitle = format!("{purpose} · {scope}");
+    let icon = super::super::identity(lens).0;
+    let subtitle = super::super::guide::lens_scope(lens);
     let mut choice = rune::row()
         .key(lens_key(lens))
         .role("button")
         .label(format!("Explore {}", lens.label()))
-        .description(subtitle.clone())
+        .description(subtitle)
         .w_full()
         .min_w(0.0)
         .min_h(48.0)

@@ -205,8 +205,60 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
         assert_eq!(provenance.owner, owner);
         assert_eq!(provenance.revision, run.scope.revision);
         assert_eq!(provenance.method, finding.method);
-        assert_eq!(provenance.roles, roles);
         assert_eq!(provenance.evidence_ids, finding.collected_evidence_ids());
+        assert_eq!(provenance.coverage, finding.coverage);
+        // A model may have selected this run while a different engine
+        // calculated a specific finding. These fixtures bind the inputs
+        // in source-column order, independent of the requested order.
+        match finding.method.as_str() {
+            "Field-value Jaccard over blocked candidate pairs v1"
+            | "Ranked Jaccard candidates v1"
+            | "Bipartite attribute membership v1"
+            | "SurrealDB one-hop directed graph degree" => {
+                let fields: &[&str] = if run.scope.fields == ["d", "e"] {
+                    &["d", "e"]
+                } else {
+                    assert_eq!(run.scope.fields, ["address", "contact_domain", "tax_id"]);
+                    // Only the two shared attributes seed the top-pair neighborhood.
+                    if matches!(
+                        finding.method.as_str(),
+                        "Bipartite attribute membership v1"
+                            | "SurrealDB one-hop directed graph degree"
+                    ) {
+                        &["address", "contact_domain"]
+                    } else {
+                        &["address", "tax_id", "contact_domain"]
+                    }
+                };
+                let attributes: Vec<_> = fields
+                    .iter()
+                    .map(|name| FindingRole::new("attribute".into(), (*name).into()))
+                    .collect();
+                assert_eq!(provenance.roles, attributes);
+                let expected = if finding.method == "SurrealDB one-hop directed graph degree" {
+                    FindingProducer::SurrealDbGraph
+                } else {
+                    FindingProducer::DeterministicAnalysis
+                };
+                assert_eq!(provenance.producer, expected);
+                continue;
+            }
+            "MiniLM cosine similarity v1" | "Text token Jaccard v1" => {
+                let [role] = provenance.roles.as_slice() else {
+                    panic!("one text input required")
+                };
+                assert_eq!(role.role, "text");
+                assert!(run.scope.fields.contains(&role.field));
+                let expected = if finding.method == "MiniLM cosine similarity v1" {
+                    FindingProducer::MiniLmTextEmbedding
+                } else {
+                    FindingProducer::DeterministicAnalysis
+                };
+                assert_eq!(provenance.producer, expected);
+                continue;
+            }
+            _ => assert_eq!(provenance.roles, roles),
+        }
         if expect_neural {
             assert!(
                 matches!(provenance.producer, FindingProducer::NeuralPolicy { .. }),

@@ -213,12 +213,22 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
         match finding.method.as_str() {
             "Field-value Jaccard over blocked candidate pairs v1"
             | "Ranked Jaccard candidates v1"
+            | "Bipartite attribute membership v1"
             | "SurrealDB one-hop directed graph degree" => {
                 let fields: &[&str] = if run.scope.fields == ["d", "e"] {
                     &["d", "e"]
                 } else {
                     assert_eq!(run.scope.fields, ["address", "contact_domain", "tax_id"]);
-                    &["address", "tax_id", "contact_domain"]
+                    // Only the two shared attributes seed the top-pair neighborhood.
+                    if matches!(
+                        finding.method.as_str(),
+                        "Bipartite attribute membership v1"
+                            | "SurrealDB one-hop directed graph degree"
+                    ) {
+                        &["address", "contact_domain"]
+                    } else {
+                        &["address", "tax_id", "contact_domain"]
+                    }
                 };
                 let attributes: Vec<_> = fields
                     .iter()

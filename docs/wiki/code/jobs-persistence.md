@@ -26,6 +26,8 @@ Only Jobs opens either operational database. Other containers must not mount its
 3. A worker claims a delivery with a visibility lease. The Jobs service supplies time, owner and epoch. Renew long-running deliveries; reclaim expired ones after a crash. Queue receipt alone grants no domain publication authority.
 4. Acknowledge after durable execution settlement. Requeue transient failures with delay and bounded retries; retain terminal delivery failures for inspection. Delivery is at least once, so execution effects must be idempotent.
 
+Live SQLite commands and RocksDB deliveries use `execute_live`. Jobs samples the clock after acquiring write access, so a request waiting behind a busy writer can lose its lease. A retry with the same operation key and command returns the original receipt without extending the lease. Use `execute` with a fixed timestamp only for controlled replay or simulation.
+
 SQLite uses WAL with FULL synchronization. RocksDB keeps its WAL enabled and syncs acknowledged mutations. Blocking engine calls stay off Tokio runtime threads; bound request concurrency, page sizes, caches and retention. The queue reuses the compatible RocksDB binding already selected by SurrealDB to avoid competing native `rocksdb` link dependencies.
 
 ## Domain publication and cancellation

@@ -1,6 +1,9 @@
 //! Bounded, reproducible V4 episodes recorded from each acting unit's perspective.
 
+mod timing;
 mod visibility;
+
+use timing::{DecisionTimes, ModeTiming};
 
 use std::io::Write;
 use std::time::Instant;
@@ -340,33 +343,6 @@ struct Evaluation {
     max_actions_per_unit_turn: usize,
     strict_choices: bool,
     modes: Vec<ModeTiming>,
-}
-
-#[derive(Serialize)]
-struct ModeTiming {
-    mode: GameMode,
-    /// Policy order is always [candidate, planner], independent of seats.
-    decisions: [usize; 2],
-    p95_decision_us: [u64; 2],
-}
-
-#[derive(Clone, Default)]
-struct DecisionTimes([Vec<u64>; 2]);
-
-impl DecisionTimes {
-    fn summarize(self, mode: GameMode) -> ModeTiming {
-        let decisions = self.0.each_ref().map(Vec::len);
-        let p95_decision_us = self.0.map(|mut times| {
-            times.sort_unstable();
-            let rank = (times.len() * 95).div_ceil(100).saturating_sub(1);
-            times.get(rank).copied().unwrap_or_default()
-        });
-        ModeTiming {
-            mode,
-            decisions,
-            p95_decision_us,
-        }
-    }
 }
 
 pub(crate) fn simulate(
@@ -976,7 +952,7 @@ fn play(
         let selected = choose(critic, &observation, choices, forced)?;
         if let (Some(started), Some((times, candidate))) = (started, timing.as_mut()) {
             let slot = usize::from(observation.unit.team != *candidate);
-            times.0[slot].push(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+            times.record(slot, started.elapsed());
         }
         let command = &choices
             .get(selected)

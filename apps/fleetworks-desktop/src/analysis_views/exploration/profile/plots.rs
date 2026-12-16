@@ -142,7 +142,14 @@ pub(super) fn scatter(source: &ExplorationContext, pair: &PairGrid, width: f32, 
     let x_name = &source.observed_fields[pair.x].name;
     let y_name = &source.observed_fields[pair.y].name;
     let dx = (width - 68.0) / BINS as f32;
-    let dy = if width < 440.0 { 18.0 } else { 26.0 };
+    // Leave room for the title and navigation in a 640 × 480 window.
+    let dy = if width < 440.0 {
+        18.0
+    } else if width < 600.0 {
+        24.0
+    } else {
+        26.0
+    };
     let bottom = BINS as f32 * dy + 8.0;
     let left = 56.0;
     let mut shape = Shape::new();

@@ -3539,7 +3539,14 @@ mod tests {
             press(&mut view, "studio-lesson-next");
             assert!(view.find("studio-profile-histogram").is_some());
             press(&mut view, "studio-lesson-next");
-            assert!(view.find("studio-profile-scatter").is_some());
+            // Users should be able to read the whole pair plot and navigate
+            // without having to scroll between the heading and the buttons.
+            let [_, _, _, available] = view.presented("analysis-exploration-scroll").unwrap().0;
+            let [_, top, _, _] = view.presented("studio-profile-scatter").unwrap().0;
+            for key in ["studio-lesson-back", "studio-lesson-next"] {
+                let [_, y, _, height] = view.presented(key).unwrap().0;
+                assert!(y + height - top <= available, "{key} at {size:?}");
+            }
             press(&mut view, "studio-lesson-back");
             assert!(view.find("studio-profile-histogram").is_some());
             assert!(view.state.analysis.last_request.is_none());

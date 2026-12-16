@@ -494,7 +494,7 @@ pub(crate) fn date_time_with_options(value: &str, options: TypedDecodeOptions) -
 }
 
 pub(crate) fn date_time(value: &str) -> Option<i64> {
-    date_time_with_options(value, TypedDecodeOptions::default())
+    date_time_with_options(value, super::decode_options())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]

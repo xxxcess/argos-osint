@@ -1082,19 +1082,6 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
             &store,
             "",
             1_002,
-            Command::AttemptsForOwner {
-                owner: "bob".into(),
-                job_id: "alice-job".into(),
-            },
-        )
-        .await?,
-        Response::Attempts(Vec::new())
-    );
-    assert_eq!(
-        exec(
-            &store,
-            "",
-            1_002,
             Command::EventsForOwner {
                 owner: "bob".into(),
                 job_id: Some("alice-job".into()),
@@ -1153,10 +1140,10 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
         "cross-owner parent attachment must be rejected"
     );
 
-    // 3. Upgrade generation fencing: claim Alice's task in gen 1, then fence to gen 2.
-    let gen1_task = claim_for_owner(
+    // Materialize an attempt and a retryable failure before checking owner isolation.
+    let first_task = claim_for_owner(
         &store,
-        "alice-claim-gen1",
+        "alice-first-claim",
         1_010,
         ("alice", "iso"),
         "alice-worker-gen1",
@@ -1164,7 +1151,67 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
         Some("alice-task".into()),
     )
     .await?
-    .expect("alice claims her task in gen 1");
+    .expect("alice claims her first attempt");
+    assert_eq!(
+        exec(
+            &store,
+            "alice-fail-first-attempt",
+            1_011,
+            Command::Fail {
+                lease: first_task.lease().expect("first attempt lease"),
+                error: "fixture failure".into(),
+                retry_at: None,
+            },
+        )
+        .await?,
+        Response::Changed(true)
+    );
+    let attempts_for = |owner: &str| Command::AttemptsForOwner {
+        owner: owner.into(),
+        job_id: "alice-job".into(),
+    };
+    let Response::Attempts(attempts) = exec(&store, "", 1_012, attempts_for("alice")).await? else {
+        anyhow::bail!("expected alice to see her job's attempts");
+    };
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].task_id, first_task.id);
+    assert_eq!(attempts[0].epoch, first_task.epoch);
+    assert_eq!(attempts[0].state, "failed");
+    assert_eq!(
+        exec(&store, "", 1_012, attempts_for("bob")).await?,
+        Response::Attempts(Vec::new()),
+        "bob must not see alice's stored attempt"
+    );
+    for (owner, expected_count) in [("bob", 0), ("alice", 1)] {
+        assert_eq!(
+            exec(
+                &store,
+                &format!("{owner}-retry-alice"),
+                1_013,
+                Command::RetryForOwner {
+                    owner: owner.into(),
+                    job_id: "alice-job".into(),
+                },
+            )
+            .await?,
+            Response::Count(expected_count),
+            "{owner}'s retry of alice's failed task"
+        );
+    }
+
+    // 3. Upgrade generation fencing: claim Alice's retry in gen 1, then fence to gen 2.
+    let gen1_task = claim_for_owner(
+        &store,
+        "alice-claim-gen1",
+        1_015,
+        ("alice", "iso"),
+        "alice-worker-gen1",
+        5_000,
+        Some("alice-task".into()),
+    )
+    .await?
+    .expect("alice claims her retried task in gen 1");
+    assert!(gen1_task.epoch > first_task.epoch);
     let gen1_lease = gen1_task.lease().expect("gen 1 lease");
 
     // Wrong expected generation must fail.
@@ -1431,6 +1478,53 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
     Ok(())
 }
 
+async fn check_dashboard_epoch(store: &Store, active: bool) -> Result<()> {
+    let owner = || "alice".to_string();
+    let job = || "job".to_string();
+    for read in [
+        Command::GetForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::ListPage {
+            owner: Some(owner()),
+            state: None,
+            cursor: None,
+            limit: 10,
+        },
+        Command::TasksForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::AttemptsForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::EventsForOwner {
+            owner: owner(),
+            job_id: Some(job()),
+            after: 0,
+            limit: 10,
+        },
+        Command::OutboxForOwner {
+            owner: owner(),
+            kind: None,
+            limit: 10,
+        },
+    ] {
+        let result = exec(store, "", 0, read).await;
+        if active {
+            result?;
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("stale Jobs writer epoch"));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<()> {
     let _io = FIXTURE_IO.read().await;
@@ -1487,6 +1581,8 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         .to_string()
         .contains("stale Jobs writer epoch"));
     assert_eq!(exec(&original, "initial", 4, submit).await?, receipt);
+    check_dashboard_epoch(&original, false).await?;
+    check_dashboard_epoch(&writer, true).await?;
     assert!(original.log_append(event.clone()).await.is_err());
     assert!(original.log_get("before".into()).await.is_err());
     assert!(original.scoped_log_page(page()?).await.is_err());
@@ -1523,6 +1619,7 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     )
     .await?;
     for stale in [&original, &peer] {
+        check_dashboard_epoch(stale, false).await?;
         assert!(stale.scoped_log_page(page()?).await.is_err());
         assert!(stale.log_get("before".into()).await.is_err());
         assert!(stale.log_append(event.clone()).await.is_err());
@@ -1541,6 +1638,7 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         .log_append(serde_json::json!({"id":"after","job_id":"job","ts":"2026-01-02","severity":"info","app":"test","message":"after switch"}))
         .await?;
     assert!(active.log_get("after".into()).await?.is_some());
+    check_dashboard_epoch(&active, true).await?;
     assert_eq!(active.scoped_log_page(page()?).await?.counts.total, 2);
     let third = claim_for_owner(&active, "third", 9, ("alice", "pool"), "worker", 500, None)
         .await?
@@ -1561,5 +1659,50 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         Response::Changed(true)
     );
     exec(&active, "stale", 11, stale_submit).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_clock_rejects_completion_after_waiting_for_writer() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clock.db");
+    let store = Store::open(&path).await?;
+    let writer = rusqlite::Connection::open(&path)?;
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    exec(
+        &store,
+        "new",
+        now(),
+        owned_submit("job", "a", "req", "pool", "task"),
+    )
+    .await?;
+    let task = claim_for_owner(&store, "claim", now(), ("a", "pool"), "worker", 300, None)
+        .await?
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let received = now();
+    let expiry = task.lease_until.unwrap();
+    assert!(received < expiry);
+    let command = Command::Complete {
+        lease: task.lease().unwrap(),
+        output: json!(1),
+    };
+    let completion = store.execute_live(Request::new("complete", received, command));
+    tokio::pin!(completion);
+    let wait = Duration::from_millis((expiry - received) as u64 + 10);
+    assert!(tokio::time::timeout(wait, &mut completion).await.is_err());
+    writer.execute_batch("COMMIT")?;
+    assert_eq!(completion.await?, Response::Changed(false));
+    assert_eq!(
+        exec(&store, "reap", now(), Command::Reap).await?,
+        Response::Count(1)
+    );
     Ok(())
 }

@@ -20,6 +20,74 @@ def integer(value, minimum=0):
     return type(value) is int and value >= minimum
 
 
+def decision_timing(rows):
+    """Summarize completed decisions only. Older reports contain p95 alone."""
+    fields = {"decision_budget_us", "over_budget", "p50_decision_us"}
+    if not any(fields.intersection(row) for row in rows):
+        return None
+    result = {}
+    for row in rows:
+        mode = row["mode"]
+        if (not integer(row.get("decision_budget_us")) or row["decision_budget_us"] != 750_000
+                or any(not isinstance(row.get(key), list) or len(row[key]) != 2
+                       or not all(integer(x) for x in row[key])
+                       for key in ("p50_decision_us", "p95_decision_us", "over_budget"))):
+            raise ValueError(f"{mode} incomplete or invalid decision timing")
+        result[mode] = {}
+        for slot, policy in enumerate(("candidate", "planner")):
+            count = row["decisions"][slot]
+            late = row["over_budget"][slot]
+            median = row["p50_decision_us"][slot]
+            p95 = row["p95_decision_us"][slot]
+            on_time = count - late
+            if (late > count or median > p95 or any(
+                    (value <= row["decision_budget_us"]) != (on_time * 100 >= count * percentile)
+                    for value, percentile in ((median, 50), (p95, 95)))):
+                raise ValueError(f"{mode} inconsistent {policy} decision timing")
+            result[mode][policy] = dict(
+                decisions=count, p50_us=median, p95_us=p95, budget_us=row["decision_budget_us"],
+                over_budget=late, within_budget=on_time, at_least_99_percent=on_time * 100 >= count * 99,
+            )
+    return result
+
+
+def audit_classic_replay(report):
+    """Reconcile per-seat engine replay and observation perturbation counts."""
+    matches = report["matches"]
+    if "classic_replay" not in report:
+        if any("replay" in game for game in matches):
+            raise ValueError("Classic replay records lack totals")
+        return None
+    declared = report["classic_replay"]
+    totals = dict(matches_checked=0, commands_replayed=0, events_compared=0,
+                  visibility_decisions=0, hidden_mutations=0,
+                  replay_divergences=0, visibility_divergences=0)
+    for game in matches:
+        if game["mode"] != "classic":
+            if "replay" in game:
+                raise ValueError("Classic replay attached to a different mode")
+            continue
+        row = game.get("replay")
+        if not isinstance(row, dict):
+            raise ValueError("missing Classic replay for a seat")
+        digest = row.get("final_state_sha256")
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise ValueError("invalid Classic replay state digest")
+        for key in ("commands_replayed", "visibility_decisions"):
+            if not integer(row.get(key)) or row[key] != game["decisions"]:
+                raise ValueError(f"Classic replay {key} must cover every decision")
+        if not integer(row.get("events_compared"), 1) or not integer(row.get("hidden_mutations"), 1):
+            raise ValueError("Classic replay lacks events or hidden-state perturbations")
+        totals["matches_checked"] += 1
+        for key in ("commands_replayed", "events_compared", "visibility_decisions", "hidden_mutations"):
+            totals[key] += row[key]
+    if not isinstance(declared, dict) or any(
+        not integer(declared.get(key)) or declared[key] != value for key, value in totals.items()
+    ):
+        raise ValueError("Classic replay totals disagree or contain divergences")
+    return totals
+
+
 def audit_report(report, seed=MATCH_SEED):
     if (not integer(report["ruleset"]) or report["ruleset"] != 4
             or not integer(report["planner_version"], 1)
@@ -96,6 +164,7 @@ def audit_report(report, seed=MATCH_SEED):
             raise ValueError(f"{mode} timed decisions disagree with the match records")
 
     classic = totals["classic"]
+    replay = audit_classic_replay(report)
     return {
         "gate": "BBK-2",
         "status": "pending",
@@ -105,6 +174,7 @@ def audit_report(report, seed=MATCH_SEED):
         "planner_version": report["planner_version"],
         "classic_pairs": classic_pairs,
         "classic_matches": 2 * classic_pairs,
+        "completed_decision_timing": decision_timing(timing),
         "classic_outcomes": {
             "wins": classic["gnn_wins"], "draws": classic["draws"],
             "losses": classic["planner_wins"], "turn_limits": classic["truncated"],
@@ -112,7 +182,11 @@ def audit_report(report, seed=MATCH_SEED):
         "max_unit_turns": max_turns,
         "max_actions_per_unit_turn": max_actions,
         "strict_choices": True,
-        "pending_evidence": ["hidden_state_reads", "replay_divergences"],
+        "classic_replay": replay,
+        # Matching counterfactuals detect disclosure. They cannot rule out
+        # reads whose results never affect a policy input.
+        "pending_evidence": (["hidden_state_reads"] if replay else
+                             ["hidden_state_reads", "replay_divergences"]),
     }
 
 

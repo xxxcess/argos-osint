@@ -184,7 +184,17 @@ def path_images(path):
     return set()
 
 
+# readiness.yml independently recomputes these exact samples in test_measurements.py.
+# Keep new filenames on the full fallback until they have a dedicated check.
+MEASUREMENT_RECORDS = {
+    f".planning/2026-12-15-fleetworks-readiness/{name}"
+    for name in ("scheduler-comparison.json", "queued-admission-samples.json", "source-open-results.json")
+}
+
+
 def raw_path_scopes(path):
+    if path in MEASUREMENT_RECORDS:
+        return set()
     if not path or path.endswith(".md") or path == "scripts/fleetworks_doc_links.py":
         return set()
     if path.startswith(("docs/", ".planning/")) and path.endswith((".svg", ".html")):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -164,12 +165,53 @@ class StudioSplitAuditTests(unittest.TestCase):
             ({"partition": None}, "non-sealed partition"),
             ({"id": None}, "missing sealed case id"),
             ({"source": "unknown-source"}, "missing original source hash"),
+            ({"input_sha256": "unknown-input"}, "missing processed input hash"),
+            ({"family": None}, "missing source family"),
+            ({"cluster": None, "entity": "sealed-entity"}, "missing dependency cluster"),
         ):
             with self.subTest(override=override):
                 sealed = self._write_json("sealed.json", self._studio_sealed_panel(**override))
                 report = audit_splits.audit_splits([dev], [sealed])
                 self.assertFalse(report["passed"])
                 self.assertTrue(any(message in e for e in report["integrity_errors"]))
+
+    def test_studio_sealed_bytes_cannot_claim_independent_groups_across_files(self):
+        dev = self._write_json("dev.json", self._studio_dev_panel())
+        first = self._write_json("first.json", self._studio_sealed_panel())
+        second = self._write_json("second.json", self._studio_sealed_panel(id="sealed-2"))
+        self.assertTrue(audit_splits.audit_splits([dev], [first, second])["passed"])
+
+        for overrides, message in (
+            ({"cluster": "ENTITY-CLUSTER-SEALED-1"}, "identical input bytes to multiple clusters"),
+            ({"family": "SEALED_ENERGY", "input_sha256": "8" * 64}, "identical source bytes to multiple families"),
+        ):
+            with self.subTest(overrides=overrides):
+                panel = self._studio_sealed_panel(id="sealed-2", **overrides)
+                panel["sources"]["different-source-id"] = panel["sources"].pop("sealed-src-1")
+                panel["cases"][0]["source"] = "different-source-id"
+                second = self._write_json("second.json", panel)
+                report = audit_splits.audit_splits([dev], [first, second])
+                self.assertFalse(report["passed"])
+                self.assertTrue(any(message in error for error in report["integrity_errors"]))
+
+    def test_receipt_only_binds_exact_files_and_omits_record_details(self):
+        dev = self._write_json("private-development.json", self._studio_dev_panel())
+        sealed = self._write_json("private-panel.json", self._studio_sealed_panel(family="dev_transport"))
+        run = subprocess.run(
+            [*AUDIT_COMMAND, "--dev", str(dev), "--sealed", str(sealed), "--receipt-only"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run.returncode, 1, run.stderr)
+        receipt = json.loads(run.stdout)
+        self.assertFalse(receipt["passed"])
+        self.assertEqual(receipt["leak_count"], 1)
+        self.assertEqual(receipt["sealed_unique_case_ids"]["studio"], 1)
+        self.assertEqual(receipt["input_sha256"], {
+            "dev": [hashlib.sha256(dev.read_bytes()).hexdigest()],
+            "sealed": [hashlib.sha256(sealed.read_bytes()).hexdigest()],
+        })
+        for detail in (str(dev), str(sealed), "sealed-1", "dev_transport", "cluster_hash"):
+            self.assertNotIn(detail, run.stdout)
 
     def test_duplicate_json_keys_cannot_hide_a_leaking_case(self):
         dev = self._write_json("dev.json", self._studio_dev_panel())
@@ -317,6 +359,29 @@ class VigilSplitAuditTests(unittest.TestCase):
         ])
         report = audit_splits.audit_splits([dev], [sealed])
         self.assertFalse(report["passed"])
+        self.assertTrue(any("multiple primary cases" in e for e in report["integrity_errors"]))
+        self.assertTrue(any("spans multiple strata" in e for e in report["integrity_errors"]))
+
+    def test_vigil_checks_case_session_and_template_identity_across_sealed_files(self):
+        dev = self._write_jsonl("dev.jsonl", [
+            self._vigil_row(case_id="dev-v1", session_id="sess-dev", template_id="tmpl-dev")
+        ])
+        first = self._vigil_row(
+            case_id="same-case", session_id="same-session", template_id="same-template",
+            stratum="rapid_requests", host="h1", source_id="src1", time_period="2026-W41", device_id="d1",
+        )
+        second = self._vigil_row(
+            case_id="same-case", session_id=" SAME-SESSION ", template_id="SAME-TEMPLATE",
+            stratum="competing_hosts", host="h2", source_id="src2", time_period="2026-W42", device_id="d2",
+        )
+        report = audit_splits.audit_splits([dev], [
+            self._write_jsonl("first.jsonl", [first]), self._write_jsonl("second.jsonl", [second]),
+        ])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["leak_count"], 0)
+        self.assertEqual(report["receipt"]["sealed_unique_case_ids"]["vigil"], 1)
+        self.assertEqual(report["receipt"]["sealed_unique_vigil_primary_sessions"], 1)
+        self.assertTrue(any("duplicate sealed Vigil case_id" in e for e in report["integrity_errors"]))
         self.assertTrue(any("multiple primary cases" in e for e in report["integrity_errors"]))
         self.assertTrue(any("spans multiple strata" in e for e in report["integrity_errors"]))
 

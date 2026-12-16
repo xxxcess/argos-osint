@@ -25,6 +25,7 @@ use super::eligibility::ColumnFacts;
 use super::recommendation;
 use super::Checkpoint;
 use crate::analysis::deep_sets::DeepSetsPolicy;
+use crate::analysis::ProposalLimit;
 
 const MAX_EXPLORATION_LENSES: usize = 3;
 
@@ -33,6 +34,7 @@ pub(super) fn select_exploration(
     scope: &AnalysisScope,
     source_title: String,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
     previous: Option<&AnalysisExploration>,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
     if let Some(prior) = previous {
@@ -56,7 +58,7 @@ pub(super) fn select_exploration(
         let receipt = selection_receipt(&profile, policy, SelectionProducer::FindingsContinuation);
         (Some((rules.remove(index), Vec::new())), receipt)
     } else {
-        rank_product(&profile, policy, eligible)?
+        rank_product(&profile, policy, proposals, eligible)?
     };
     let mut rules = rules.into_iter();
     let (selected, ranked_lenses) = if let Some(ranked) = ranked {
@@ -114,6 +116,7 @@ type RankedProduct = Option<(ProductBuildPlan, Vec<Lens>)>;
 pub(super) fn rank_product(
     profile: &Checkpoint,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
     eligible: impl Fn(Lens) -> bool,
 ) -> Result<(RankedProduct, SelectionReceipt)> {
     let mut receipt = selection_receipt(profile, policy, SelectionProducer::DeterministicRule);
@@ -122,8 +125,19 @@ pub(super) fn rank_product(
         return Ok((None, receipt));
     };
     let mut diagnostics = recommendation::SelectionDiagnostics::default();
-    let ranked =
-        recommendation::model_ranked_diagnosed(profile, policy, eligible, Some(&mut diagnostics))?;
+    let options = match proposals {
+        ProposalLimit::One => recommendation::EnumerationOptions::BASELINE_K1,
+        ProposalLimit::Three => recommendation::EnumerationOptions::BOUNDED_K3,
+    };
+    let ranked = recommendation::model_ranked_with_options(
+        profile,
+        policy,
+        options,
+        eligible,
+        Some(&mut diagnostics),
+    );
+    super::trace_candidate_selection(profile, &diagnostics);
+    let ranked = ranked?;
     if ranked.is_some() {
         receipt.producer = SelectionProducer::NeuralPolicy;
     }
@@ -375,7 +389,15 @@ mod tests {
         prior: &AnalysisExploration,
     ) -> Option<(ProductBuildPlan, ExplorationContext)> {
         let scope = profile.scope.clone();
-        select_exploration(profile, &scope, "Deliveries".to_owned(), None, Some(prior)).unwrap()
+        select_exploration(
+            profile,
+            &scope,
+            "Deliveries".to_owned(),
+            None,
+            ProposalLimit::One,
+            Some(prior),
+        )
+        .unwrap()
     }
 
     #[test]

@@ -3,6 +3,7 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::FindingProducer;
 use fleetworks_contracts::analysis::FindingProvenance;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 
 use super::pca;
@@ -70,6 +71,41 @@ fn window_replay_checks_bound_provenance_and_recomputed_values() {
         .evidence_ids
         .push("foreign".to_owned());
     assert_eq!(verify(&changed), StageStatus::Failed);
+    findings[0].detail.push_str(" altered");
+    assert_eq!(verify(&findings), StageStatus::Failed);
+}
+
+#[test]
+fn finding_provenance_verifies_canonical_legacy_fallback() {
+    let (dataset, scope, rows) = fixture();
+    let run = |stage, findings: &[Finding]| {
+        run_stage(
+            stage,
+            Lens::Spectrum,
+            &scope,
+            &dataset,
+            &rows,
+            Some(rows.len() as u64),
+            findings,
+        )
+    };
+    let mut findings = run(Stage::Extract, &[]).findings;
+    for finding in &mut findings {
+        finding.coverage = None;
+        finding.provenance = Some(finding.resolved_provenance());
+    }
+    let verify = |items: &[Finding]| run(Stage::Verify, items).receipt.status;
+    assert_eq!(verify(&findings), StageStatus::Complete);
+
+    let mut bad_provenance = findings.clone();
+    bad_provenance[0]
+        .provenance
+        .as_mut()
+        .expect("legacy provenance")
+        .evidence_ids
+        .push("foreign".to_owned());
+    assert_eq!(verify(&bad_provenance), StageStatus::Failed);
+
     findings[0].detail.push_str(" altered");
     assert_eq!(verify(&findings), StageStatus::Failed);
 }
@@ -552,7 +588,9 @@ fn bbk_activity_edges_use_canonical_rows_and_do_not_merge_with_derived_edges() {
         "revision".to_owned(),
         ["unit", "turn", "controller"].map(str::to_owned).into(),
     );
-    let scope = AnalysisScope::new(key, dataset.revision.clone());
+    let mut scope = AnalysisScope::new(key, dataset.revision.clone());
+    scope.fields = ["controller", "turn", "unit"].map(str::to_owned).into();
+    scope.group_field = Some("controller".to_owned());
     let rows = [
         AnalysisRow::new(
             "turn-1-knight".to_owned(),
@@ -567,15 +605,18 @@ fn bbk_activity_edges_use_canonical_rows_and_do_not_merge_with_derived_edges() {
                 .into(),
         ),
     ];
-    let output = run_stage(
-        Stage::Organize,
-        Lens::Nexus,
-        &scope,
-        &dataset,
-        &rows,
-        Some(2),
-        &[],
-    );
+    let run = |stage, upstream: &[Finding]| {
+        run_stage(
+            stage,
+            Lens::Nexus,
+            &scope,
+            &dataset,
+            &rows,
+            Some(2),
+            upstream,
+        )
+    };
+    let output = run(Stage::Organize, &[]);
     let edge_kinds: Vec<Vec<GraphEdgeKind>> = output
         .findings
         .iter()
@@ -591,6 +632,58 @@ fn bbk_activity_edges_use_canonical_rows_and_do_not_merge_with_derived_edges() {
     assert!(edge_kinds[1]
         .iter()
         .all(|kind| *kind == GraphEdgeKind::SharedAttribute));
+
+    let mut findings = output.findings;
+    for finding in &mut findings {
+        let provenance = finding.provenance.as_mut().unwrap();
+        provenance.owner = "fixture-owner".to_owned();
+        assert_eq!(provenance.producer, FindingProducer::DeterministicAnalysis);
+        assert_eq!(provenance.coverage, finding.coverage);
+    }
+    assert_eq!(
+        findings[0].resolved_provenance().roles,
+        ["unit", "turn"].map(|role| FindingRole::new(role.into(), role.into()))
+    );
+    assert_eq!(
+        findings[1].resolved_provenance().roles,
+        ["unit", "turn", "controller"]
+            .map(|field| FindingRole::new("attribute".into(), field.into()))
+    );
+    assert_eq!(
+        run(Stage::Verify, &findings).receipt.status,
+        StageStatus::Complete
+    );
+
+    let mut legacy = findings.clone();
+    for finding in &mut legacy {
+        bind_checkpoint(finding, &scope);
+    }
+    assert_eq!(
+        run(Stage::Verify, &legacy).receipt.status,
+        StageStatus::Complete
+    );
+
+    let mut altered = findings.clone();
+    altered[0].provenance.as_mut().unwrap().roles.reverse();
+    assert_eq!(
+        run(Stage::Verify, &altered).receipt.status,
+        StageStatus::Failed
+    );
+    altered[0].provenance = findings[0].provenance.clone();
+    altered[0].provenance.as_mut().unwrap().producer = FindingProducer::MiniLmTextEmbedding;
+    assert_eq!(
+        run(Stage::Verify, &altered).receipt.status,
+        StageStatus::Failed
+    );
+
+    let mut without_provenance = findings.clone();
+    for finding in &mut without_provenance {
+        finding.provenance = None;
+    }
+    super::identify_findings("nexus-job", &mut findings).unwrap();
+    super::identify_findings("nexus-job", &mut without_provenance).unwrap();
+    assert_eq!(findings[0].id, without_provenance[0].id);
+    assert!(findings[0].provenance.is_some());
 }
 
 #[test]
@@ -692,5 +785,65 @@ fn mixed_batch_matches_pulse_beyond_row_and_byte_limits() {
         assert_eq!(input.method, CoverageMethod::Window);
         assert_eq!(input.rows_examined, window.len() as u64);
         assert_eq!(input.total_rows, Some(count));
+    }
+}
+
+#[test]
+fn distribution_labels_reproduce_exact_ranges_and_counts() {
+    for base in [1.0, 100_000.0, -100_000.0, 0.000_001] {
+        let values = [
+            base,
+            base + 0.0001,
+            base + 0.0002,
+            base + 0.0003,
+            base + 0.0004,
+        ];
+        let chart =
+            super::profile::histogram("amount", values.iter().map(|&x| (x, 1, "example")), 5)
+                .unwrap();
+        let mut total = 0;
+        for (i, mark) in chart.marks.iter().enumerate() {
+            let (lower, upper) = mark.label[1..mark.label.len() - 1]
+                .split_once(", ")
+                .unwrap();
+            let low: f64 = lower.parse().unwrap();
+            let high: f64 = upper.parse().unwrap();
+            let bounds = mark.bounds.as_ref().unwrap();
+            assert_eq!(
+                [Some(low), Some(high)],
+                [bounds[0].as_f64(), bounds[1].as_f64()],
+                "{}",
+                mark.label
+            );
+            assert!(low < high);
+            let closed = i + 1 == chart.marks.len();
+            assert!(mark.label.ends_with(if closed { ']' } else { ')' }));
+            let expected = values
+                .iter()
+                .filter(|&&x| x >= low && (x < high || (closed && x == high)))
+                .count() as u64;
+            assert_eq!(mark.count, Some(expected));
+            assert_eq!(mark.value.as_u64(), Some(expected));
+            assert_eq!(mark.denominator, Some(5));
+            total += expected;
+        }
+        assert_eq!(total, 5);
+    }
+}
+
+#[test]
+fn distribution_labels_distinguish_colliding_category_previews() {
+    let common = "é".repeat(80);
+    let a = format!("{common}a");
+    let b = format!("{common}b");
+    for (left, right) in [(a.as_str(), b.as_str()), ("A B", "A\tB")] {
+        let chart =
+            super::profile::category_chart([(left, 2, Some("a")), (right, 3, Some("b"))], 5, 2)
+                .unwrap();
+        assert_ne!(chart.marks[0].label, chart.marks[1].label);
+        assert_eq!(chart.marks[0].evidence, ["b"]);
+        assert_eq!(chart.marks[1].evidence, ["a"]);
+        assert_eq!(chart.marks[0].count, Some(3));
+        assert_eq!(chart.marks[1].count, Some(2));
     }
 }

@@ -42,6 +42,71 @@ hardware or deployed scheduler baseline.
 | Studio restart test active | 20316 → 19867 | 647772 → 658128 | `2377715333e66b003eec38dfe82333a55a0cf9f128501a92f70a08dc3e1eed45` |
 | No concurrent local builds or tests | 11030 → 10340 | 457579 → 436512 | `bc652311be0b2145b85866923e54d2f14edf519ccf862890ae5d222588673f3f` |
 
+### Embedded SurrealDB scheduler benchmark
+
+The [opt-in scheduler fixture](../../crates/argos-osint-core/tests/storage_jobs_scheduler_bench.rs)
+drives the current embedded scheduler. It admits 200 jobs under one real
+registered workstation, starts one outbox relay and eight consumer workers,
+publishes through the durable Jobs RocksDB queue, and settles each delivery
+through the SurrealDB execution lease before acknowledging the queue. All jobs
+share a creation timestamp, so the production Jobs pager must disambiguate them
+by ID. A second process reopens both disk stores and checks the exact 200
+terminal IDs and result references over nine pages, plus an empty delivery
+queue. Every sample has a successful execution lease and an acknowledged
+completion.
+
+`dispatch_us` is the monotonic time from the authoritative `claim_delivery`
+call to its successful response. `queue_wait_us` starts when the durable
+admission call returns and ends at that same claim response. Admission runs
+serially to create a fixed backlog before the relay and workers start. Queue
+wait therefore includes the remaining backlog fill, relay and queue delivery
+for each job. Workers pause 10 ms after an empty queue poll. Receipt fields
+report all 200 observations, the nearest-rank p95 in microseconds, and separate
+admission and drain wall times. The restart receipt is separate from the timed
+path. Count a run only if the top-level test exits successfully and both
+`JOB-4-SCHEDULER` and `JOB-4-SCHEDULER-REOPEN` receipts are present.
+
+Pin exact Nightly and candidate source SHAs. For Nightly `0dab13d1c287e17603458f71511b24ad9533bbaf`,
+copy only the benchmark fixture source into `crates/argos-osint-core/tests/`
+in an isolated checkout. Use the identical fixture on the candidate and record
+its SHA-256. Label the Nightly result an **instrumented source replay**. Its
+timings come from a newly built test executable linked against that Nightly's
+unchanged product code. They are fresh measurements. Record the original source
+SHA, benchmark source hash and resulting executable hash for each revision.
+
+Build both test executables before timing. From each pinned checkout, capture
+the test executable reported by Cargo for `storage_jobs_scheduler_bench`.
+
+```sh
+python3 scripts/agent_cargo.py test --locked -p argos-osint-core \
+  --no-default-features --features embedded --test storage_jobs_scheduler_bench \
+  --no-run --message-format=json
+```
+
+Keep separately built, hashed executables for both revisions. Use the same
+toolchain, feature set, build profile, CPU limit and disk path. Run the binaries
+directly so compilation stays outside the timing session.
+
+```sh
+TMPDIR="$JOB4_SCRATCH" "$JOB4_TEST_BINARY" \
+  --ignored --exact job_4_surrealdb_scheduler --nocapture
+```
+
+Use one warmup per revision, then five alternating measured runs per revision
+on the same idle host. Keep all reports and capture wall and CPU time, peak RSS,
+filesystem bytes and failures with the same host accounting. Compare the
+median of the five per-run p95 values for each metric. The candidate must be at
+most 110% of baseline on both metrics. The fixture keeps the 5 s dispatch and
+30 s queue-wait absolute limits.
+
+This fixture uses the real Embedded stores and production scheduling functions
+with a synthetic completion. Qualification of the remote Jobs HTTP transport,
+installed builds, Atlas polling cadence and domain side effects needs separate
+evidence. Timing the same harness against this candidate and Nightly compares
+SurrealDB scheduling on both revisions. A future SQLite scheduling cutover
+requires the same workload through its new authority and the same measurement
+boundaries.
+
 ## Brief publication at `38deb4b6debb3e1c2f59b2a5ccb05b697ed8dcd5`
 
 Six embedded integration tests passed, including rejection of both late

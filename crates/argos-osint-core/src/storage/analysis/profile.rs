@@ -17,6 +17,7 @@ use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
 
 use crate::analysis::deep_sets::DeepSetsPolicy;
+use crate::analysis::ProposalLimit;
 use crate::osint::manual::DurableToolOutcome;
 
 use super::super::job_dispatch;
@@ -109,14 +110,36 @@ pub fn profile_key(
     owner: &str,
     scope: &AnalysisScope,
 ) -> Result<String> {
-    let scope = serde_json::to_string(scope)?;
-    Ok(hash(&[
-        POLICY_VERSION,
+    profile_key_with_proposals(
         authority_scope,
         deployment,
         owner,
-        &scope,
-    ]))
+        scope,
+        ProposalLimit::One,
+    )
+}
+
+/// Key a profile to the proposal mode under which it can feed new selections.
+pub fn profile_key_with_proposals(
+    authority_scope: &str,
+    deployment: &str,
+    owner: &str,
+    scope: &AnalysisScope,
+    proposals: ProposalLimit,
+) -> Result<String> {
+    let scope = serde_json::to_string(scope)?;
+    let baseline = [POLICY_VERSION, authority_scope, deployment, owner, &scope];
+    let mut parts = baseline.to_vec();
+    if proposals == ProposalLimit::Three {
+        parts.push("three-proposals");
+    }
+    let decoding = crate::analysis::decoding();
+    let tag;
+    if !decoding.is_baseline() {
+        tag = serde_json::to_string(&decoding)?;
+        parts.extend(["studio-decoding-v1", &tag]);
+    }
+    Ok(hash(&parts))
 }
 
 #[derive(SurrealValue)]
@@ -190,6 +213,23 @@ async fn completed_checkpoint(
         .transpose()
 }
 
+fn trace_candidate_selection(
+    profile: &Checkpoint,
+    diagnostics: &recommendation::SelectionDiagnostics,
+) {
+    for candidate in &diagnostics.candidates {
+        tracing::debug!(
+            target: "fleetworks::studio",
+            profile_job_id = %profile.job_id,
+            candidate_id = %candidate.candidate_id,
+            lens = candidate.lens.id(),
+            rejection_stage = ?candidate.rejection_stage,
+            selected = diagnostics.selected_candidate_id.as_deref() == Some(candidate.candidate_id.as_str()),
+            "Dataset Studio proposal evaluated"
+        );
+    }
+}
+
 /// Select a configuration from the current authorized profile, if usable.
 pub async fn recommend_product(
     repo: &Repository,
@@ -197,7 +237,7 @@ pub async fn recommend_product(
     key: &str,
     scope: &AnalysisScope,
 ) -> Result<Option<ProductBuildPlan>> {
-    recommend_product_with_policy(repo, owner, key, scope, None).await
+    recommend_product_with_policy(repo, owner, key, scope, None, ProposalLimit::One).await
 }
 
 /// Prefer a supported policy decision and retain the same build validation.
@@ -207,11 +247,12 @@ pub async fn recommend_product_with_policy(
     key: &str,
     scope: &AnalysisScope,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
 ) -> Result<Option<ProductBuildPlan>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    let (ranked, receipt) = rank_product(&profile, policy, |_| true)?;
+    let (ranked, receipt) = rank_product(&profile, policy, proposals, |_| true)?;
     let plan = match ranked {
         Some((plan, _)) => Some(plan),
         None => recommendation::suggest(&profile)?,
@@ -231,7 +272,16 @@ pub async fn plan_exploration(
     scope: &AnalysisScope,
     source_title: String,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
-    plan_exploration_with_policy(repo, owner, key, scope, source_title, None).await
+    plan_exploration_with_policy(
+        repo,
+        owner,
+        key,
+        scope,
+        source_title,
+        None,
+        ProposalLimit::One,
+    )
+    .await
 }
 
 /// Choose one validated lens with an optional portable ranking checkpoint.
@@ -242,11 +292,12 @@ pub async fn plan_exploration_with_policy(
     scope: &AnalysisScope,
     source_title: String,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    select_exploration(profile, scope, source_title, policy, None)
+    select_exploration(profile, scope, source_title, policy, proposals, None)
 }
 
 /// Choose only from distinct lenses in the previous run's pinned exploration.
@@ -257,6 +308,7 @@ pub async fn plan_next_exploration(
     scope: &AnalysisScope,
     previous: &AnalysisExploration,
     policy: Option<&DeepSetsPolicy>,
+    proposals: ProposalLimit,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
@@ -266,6 +318,7 @@ pub async fn plan_next_exploration(
         scope,
         previous.context.source_title.clone(),
         policy,
+        proposals,
         Some(previous),
     )
 }
@@ -488,7 +541,7 @@ pub async fn execute_profile_with_resources(
     grant: Option<&Grant>,
 ) -> Result<DurableToolOutcome> {
     let job_id = &lease.task.job_id;
-    let Some((owner, mut checkpoint)) = for_delivery(repo, job_id).await? else {
+    let Some((owner, checkpoint)) = for_delivery(repo, job_id).await? else {
         return Ok(DurableToolOutcome::Failed {
             reason: "dataset_profile_missing",
         });
@@ -498,6 +551,22 @@ pub async fn execute_profile_with_resources(
             reason: "dataset_profile_invalid",
         });
     }
+    crate::analysis::with_decoding(
+        checkpoint.decoding,
+        resume_profile(repo, lease, cancel, grant, owner, checkpoint),
+    )
+    .await
+}
+
+async fn resume_profile(
+    repo: &Repository,
+    lease: &DeliveryLease,
+    cancel: &AtomicBool,
+    grant: Option<&Grant>,
+    owner: String,
+    mut checkpoint: Checkpoint,
+) -> Result<DurableToolOutcome> {
+    let job_id = &lease.task.job_id;
     if checkpoint
         .distributions
         .as_ref()

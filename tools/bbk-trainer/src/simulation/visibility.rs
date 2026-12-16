@@ -6,6 +6,9 @@ use anyhow::Result;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::Ruleset;
+use fleetworks_contracts::bbk::Team;
+use serde_json::Map;
+use serde_json::Value;
 
 use crate::bbk::neural_input;
 use crate::bbk::observed_policy;
@@ -82,14 +85,27 @@ pub(super) fn audit(
     let mut probes = 1;
 
     let other_health = |health| if health > 1 { health - 1 } else { 2 };
-    if let Some(index) = state
-        .units
-        .iter()
-        .position(|unit| unit.alive && unit.team != actor.team && !visible(unit.cell))
-    {
-        let mut unseen_enemy = state.clone();
-        unseen_enemy.units[index].health = other_health(unseen_enemy.units[index].health);
-        check_hidden(&unseen_enemy, "enemy health")?;
+    for team in Team::BOTH {
+        if let Some(index) = state.units.iter().position(|unit| {
+            unit.id != actor.id && unit.alive && unit.team == team && !visible(unit.cell)
+        }) {
+            let foreign = &state.units[index];
+            let mut shadow = state.clone();
+            shadow.units[index].health = other_health(foreign.health);
+            let private_view =
+                perspective::observe(&shadow, &foreign.id).context("missing foreign view")?;
+            ensure!(
+                private_view.unit.health == shadow.units[index].health
+                    && private_view.unit.health != foreign.health,
+                "visibility audit did not change the foreign unit's own observation"
+            );
+            check_hidden(&shadow, "foreign current observation")?;
+            probes += 1;
+        }
+    }
+
+    if let Some(shadow) = without_foreign_memory(state, &actor.id)? {
+        check_hidden(&shadow, "foreign unit memory")?;
         probes += 1;
     }
 
@@ -127,6 +143,26 @@ pub(super) fn audit(
     Ok(probes)
 }
 
+fn memory_map(snapshot: &mut Value) -> Result<&mut Map<String, Value>> {
+    snapshot
+        .pointer_mut("/environment/memories")
+        .and_then(Value::as_object_mut)
+        .context("visibility audit cannot read V4 snapshot memories")
+}
+
+fn without_foreign_memory(state: &GameState, actor: &str) -> Result<Option<GameState>> {
+    // Environment owns the private map. Edit only its saved representation in
+    // the shadow snapshot, leaving the real engine and the acting unit intact.
+    let mut snapshot = serde_json::to_value(state)?;
+    let memories = memory_map(&mut snapshot)?;
+    let before = memories.len();
+    memories.retain(|unit, _| unit == actor);
+    if memories.len() == before {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(snapshot)?))
+}
+
 fn eligible_choices(observation: &UnitObservation, forced: bool) -> Vec<PrimitiveCandidate> {
     let mut choices = observed_policy::candidates(observation);
     if forced {
@@ -151,9 +187,13 @@ fn worker_input(
 mod tests {
     use super::*;
     use crate::bbk::rules::Bomb;
+    use crate::bbk::rules::Unit;
+    use fleetworks_contracts::bbk::RememberedBomb;
+    use fleetworks_contracts::bbk::RememberedContact;
     use fleetworks_contracts::bbk::RosterEntry;
     use fleetworks_contracts::bbk::SimulationConfig;
     use fleetworks_contracts::bbk::UnitKind;
+    use fleetworks_contracts::bbk::RULESET_V4;
 
     fn hidden_contact_match() -> GameState {
         let roster = [RosterEntry::new(UnitKind::Bomber, true)];
@@ -187,8 +227,112 @@ mod tests {
         let observation = perspective::observe(&state, &unit.id).unwrap();
         for forced in [false, true] {
             let choices = eligible_choices(&observation, forced);
-            assert_eq!(audit(0, &state, &observation, &choices, forced).unwrap(), 3);
+            assert_eq!(audit(0, &state, &observation, &choices, forced).unwrap(), 4);
         }
+    }
+
+    fn memory_for(contact: &Unit, cell: Cell, turn: u32) -> Value {
+        let mut known = [0_u16; RULESET_V4.board_size as usize];
+        known[usize::from(cell.y)] = 1 << cell.x;
+        let sighting = RememberedContact {
+            unit: contact.id.clone(),
+            team: contact.team,
+            kind: contact.kind,
+            cell,
+            turn,
+        };
+        let bomb = RememberedBomb {
+            cell,
+            team: contact.team,
+            turn,
+            fuse_ends_turn: turn + u32::from(RULESET_V4.bomb_fuse_turns),
+        };
+        serde_json::json!({
+            "known": known,
+            "contacts": { (&contact.id): sighting },
+            "bombs": [bomb],
+        })
+    }
+
+    #[test]
+    fn foreign_memories_and_private_views_do_not_change_actor_inputs() {
+        let roster = [RosterEntry::new(UnitKind::Bomber, true); 2];
+        let mut state =
+            GameState::new_with_simulation(&roster, &roster, 42, SimulationConfig::default()).0;
+        let actor = state.active().unwrap().id.clone();
+        for (index, unit) in state.units.iter_mut().enumerate() {
+            unit.cell = if unit.id == actor {
+                Cell::new(0, 0)
+            } else {
+                Cell::new(13, 13 - index as u8)
+            };
+        }
+
+        let board = perspective::observe(&state, &actor).unwrap().board;
+        let witness_cells: Vec<_> = (0..RULESET_V4.board_size)
+            .flat_map(|y| (0..RULESET_V4.board_size).map(move |x| Cell::new(x, y)))
+            .filter(|&cell| {
+                !board.is_structure(cell)
+                    && state
+                        .units
+                        .iter()
+                        .all(|unit| unit.cell.distance(cell) > board.sight_radius)
+            })
+            .take(2)
+            .collect();
+        let [own_cell, foreign_cell] = witness_cells.as_slice() else {
+            panic!("the fixture requires two cells outside every current view");
+        };
+
+        // Inject prior sightings into the persisted memory shape. Both teams
+        // have contacts and bombs that their present view cannot reveal.
+        let mut snapshot = serde_json::to_value(&state).unwrap();
+        let memories = memory_map(&mut snapshot).unwrap();
+        let active = state.active().unwrap();
+        let enemy = state
+            .units
+            .iter()
+            .find(|unit| unit.team != active.team)
+            .unwrap();
+        memories.insert(actor.clone(), memory_for(enemy, *own_cell, state.turn));
+        for unit in state.units.iter().filter(|unit| unit.id != actor) {
+            memories.insert(
+                unit.id.clone(),
+                memory_for(active, *foreign_cell, state.turn),
+            );
+        }
+        let state: GameState = serde_json::from_value(snapshot).unwrap();
+        let shadow = without_foreign_memory(&state, &actor).unwrap().unwrap();
+        let before = perspective::observe(&state, &actor).unwrap();
+        assert!(before.board.known_cells.contains(own_cell));
+        assert_eq!(before.board.last_seen[0].cell, *own_cell);
+        assert_eq!(before.board.last_seen_bombs[0].cell, *own_cell);
+        assert_eq!(perspective::observe(&shadow, &actor).unwrap(), before);
+        assert!(without_foreign_memory(&shadow, &actor).unwrap().is_none());
+
+        for unit in state.units.iter().filter(|unit| unit.id != actor) {
+            let private = perspective::observe(&state, &unit.id).unwrap().board;
+            let cleared = perspective::observe(&shadow, &unit.id).unwrap().board;
+            assert!(private.known_cells.contains(foreign_cell));
+            assert_eq!(private.last_seen[0].cell, *foreign_cell);
+            assert_eq!(private.last_seen_bombs[0].cell, *foreign_cell);
+            assert!(!cleared.known_cells.contains(foreign_cell));
+            assert!(cleared.last_seen.is_empty() && cleared.last_seen_bombs.is_empty());
+        }
+        let choices = eligible_choices(&before, false);
+        assert_eq!(audit(0, &state, &before, &choices, false).unwrap(), 4);
+
+        // Removing the acting unit's own memory must change the worker frame.
+        let control = without_foreign_memory(&state, &enemy.id).unwrap().unwrap();
+        let control_view = perspective::observe(&control, &actor).unwrap();
+        let control_choices = eligible_choices(&control_view, false);
+        assert!(control_view.board.last_seen.is_empty());
+        assert_ne!(
+            worker_input(0, &before, &choices, false).unwrap().0,
+            worker_input(0, &control_view, &control_choices, false)
+                .unwrap()
+                .0,
+        );
     }
 
     #[test]

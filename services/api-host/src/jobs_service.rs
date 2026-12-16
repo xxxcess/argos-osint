@@ -73,7 +73,7 @@ async fn queue_command(
     State(jobs): State<Jobs>,
     payload: Result<Json<QueueRequest>, JsonRejection>,
 ) -> Response {
-    let mut request = match payload {
+    let request = match payload {
         Ok(Json(request)) => request,
         Err(reason) => return rejected(reason),
     };
@@ -94,8 +94,7 @@ async fn queue_command(
     let Ok(_slot) = jobs.slots.try_acquire() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "jobs_busy");
     };
-    request.now_ms = chrono::Utc::now().timestamp_millis();
-    match tokio::time::timeout(REQUEST_TIMEOUT, jobs.queue.execute(request)).await {
+    match tokio::time::timeout(REQUEST_TIMEOUT, jobs.queue.execute_live(request)).await {
         Ok(Ok(response)) => Json(response).into_response(),
         Ok(Err(reason)) => {
             tracing::warn!(error = %reason, "Jobs RocksDB queue command failed");
@@ -109,7 +108,7 @@ async fn command(
     State(jobs): State<Jobs>,
     payload: Result<Json<Request>, JsonRejection>,
 ) -> Response {
-    let mut request = match payload {
+    let request = match payload {
         Ok(Json(request)) => request,
         Err(reason) => return rejected(reason),
     };
@@ -117,8 +116,7 @@ async fn command(
         return error(StatusCode::TOO_MANY_REQUESTS, "jobs_busy");
     };
     // Lease authority comes from the owning service clock, never its clients.
-    request.now_ms = chrono::Utc::now().timestamp_millis();
-    match tokio::time::timeout(REQUEST_TIMEOUT, jobs.store.execute(request)).await {
+    match tokio::time::timeout(REQUEST_TIMEOUT, jobs.store.execute_live(request)).await {
         Ok(Ok(response)) => Json(response).into_response(),
         Ok(Err(reason)) => {
             tracing::warn!(error = %reason, "Jobs SQLite command failed");

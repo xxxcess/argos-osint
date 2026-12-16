@@ -69,6 +69,7 @@ use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingProducer;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductStatus;
@@ -1782,11 +1783,28 @@ async fn verify_confirmed_analysis_builds(
     (status, *first)
 }
 
+fn assert_saved_producer(
+    exploration: &AnalysisExploration,
+    owner: &str,
+    expected: FindingProducer,
+) {
+    let run = &exploration.run;
+    assert!(!run.findings.is_empty());
+    for finding in &run.findings {
+        let saved = finding.provenance.as_ref().expect("stored provenance");
+        assert_eq!(saved.owner, owner);
+        assert_eq!(saved.revision, run.scope.revision);
+        assert_eq!(saved.method, finding.method);
+        assert_eq!(saved.producer, expected);
+    }
+}
+
 async fn verify_analysis_exploration(
     base: &Client,
     client: &Client,
     scope: &AnalysisScope,
     registration_id: &str,
+    owner: &str,
 ) -> (AnalysisRequest, Box<AnalysisExploration>) {
     let capabilities: Capabilities = client.get(CAPABILITIES_PATH).await.unwrap();
     assert!(capabilities
@@ -1879,6 +1897,13 @@ async fn verify_analysis_exploration(
     assert_eq!(publication.job_id, completed.run.job_id);
     assert_eq!(publication.lens, completed.run.lens);
     assert_eq!(completed.context, started.context);
+    assert_saved_producer(
+        &completed,
+        owner,
+        FindingProducer::DeterministicRule {
+            policy_version: Some("rule-based-v1".to_owned()),
+        },
+    );
     assert!(completed.run.receipts.iter().any(|receipt| {
         receipt.stage == Stage::Verify
             && matches!(
@@ -1949,6 +1974,80 @@ async fn verify_analysis_exploration(
     (next_status, continued)
 }
 
+async fn verify_stored_follow_up(
+    client: &Client,
+    registration: &RegisteredContext,
+    dir: &std::path::Path,
+) -> Box<AnalysisExploration> {
+    // The same values trade groups in week two, changing both weekly means.
+    let csv = dir.join("weekly.csv");
+    let mut rows = String::from("date,region,minutes\n");
+    for _ in 0..5 {
+        rows.push_str("2026-08-17,North,50\n2026-08-17,South,100\n");
+    }
+    for _ in 0..5 {
+        rows.push_str("2026-08-24,North,100\n2026-08-24,South,50\n");
+    }
+    tokio::fs::write(&csv, rows).await.unwrap();
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&csv).await.unwrap(),
+            "Weekly values".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .unwrap();
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    await_dataset_profile(client, &scope).await;
+    let mut request = AnalysisRequest::ExplorationStart {
+        scope,
+        request_id: "weekly-start".to_owned(),
+        registration_id: registration.registration_id.clone(),
+    };
+    for lens in [Lens::Pulse, Lens::ChangeInvestigation] {
+        let AnalysisResponse::Exploration(Some(queued)) =
+            client.analysis(request.clone()).await.unwrap()
+        else {
+            panic!("missing exploration")
+        };
+        assert_eq!(queued.run.lens, lens);
+        await_analysis_completion(client, &queued.run.job_id).await;
+        let AnalysisResponse::Exploration(Some(saved)) = client
+            .analysis(AnalysisRequest::ExplorationJob {
+                job_id: queued.run.job_id,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("missing saved exploration")
+        };
+        assert!(saved.publication.is_some());
+        if let AnalysisRequest::ExplorationNext {
+            previous_job_id, ..
+        } = request
+        {
+            assert_eq!(
+                saved.context.selection_receipt.as_ref().unwrap().producer,
+                SelectionProducer::FindingsContinuation
+            );
+            assert_saved_producer(
+                &saved,
+                &registration.workstation_id,
+                FindingProducer::FindingsContinuation {
+                    previous_job_id: Some(previous_job_id),
+                },
+            );
+            return saved;
+        }
+        request = AnalysisRequest::ExplorationNext {
+            previous_job_id: saved.run.job_id,
+            request_id: "weekly-next".to_owned(),
+            registration_id: registration.registration_id.clone(),
+        };
+    }
+    unreachable!()
+}
+
 #[tokio::test]
 async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     let home = tempfile::tempdir().expect("analysis companion home");
@@ -2000,6 +2099,13 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
         &registered,
         &published.scope,
         &registration.registration_id,
+        &registration.workstation_id,
+    ))
+    .await;
+    let follow_up = Box::pin(verify_stored_follow_up(
+        &registered,
+        &registration,
+        fixtures.path(),
     ))
     .await;
     drop(registered);
@@ -2020,6 +2126,14 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     assert_eq!(
         client.analysis(confirmed_status).await,
         Ok(AnalysisResponse::BuildAttempt(Some(Box::new(confirmed))))
+    );
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::ExplorationJob {
+                job_id: follow_up.run.job_id.clone()
+            })
+            .await,
+        Ok(AnalysisResponse::Exploration(Some(follow_up)))
     );
     assert_eq!(
         client.analysis(exploration_status).await,

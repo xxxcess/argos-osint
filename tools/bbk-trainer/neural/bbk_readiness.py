@@ -20,6 +20,37 @@ def integer(value, minimum=0):
     return type(value) is int and value >= minimum
 
 
+def decision_timing(rows):
+    """Summarize completed decisions only. Older reports contain p95 alone."""
+    fields = {"decision_budget_us", "over_budget", "p50_decision_us"}
+    if not any(fields.intersection(row) for row in rows):
+        return None
+    result = {}
+    for row in rows:
+        mode = row["mode"]
+        if (not integer(row.get("decision_budget_us")) or row["decision_budget_us"] != 750_000
+                or any(not isinstance(row.get(key), list) or len(row[key]) != 2
+                       or not all(integer(x) for x in row[key])
+                       for key in ("p50_decision_us", "p95_decision_us", "over_budget"))):
+            raise ValueError(f"{mode} incomplete or invalid decision timing")
+        result[mode] = {}
+        for slot, policy in enumerate(("candidate", "planner")):
+            count = row["decisions"][slot]
+            late = row["over_budget"][slot]
+            median = row["p50_decision_us"][slot]
+            p95 = row["p95_decision_us"][slot]
+            on_time = count - late
+            if (late > count or median > p95 or any(
+                    (value <= row["decision_budget_us"]) != (on_time * 100 >= count * percentile)
+                    for value, percentile in ((median, 50), (p95, 95)))):
+                raise ValueError(f"{mode} inconsistent {policy} decision timing")
+            result[mode][policy] = dict(
+                decisions=count, p50_us=median, p95_us=p95, budget_us=row["decision_budget_us"],
+                over_budget=late, within_budget=on_time, at_least_99_percent=on_time * 100 >= count * 99,
+            )
+    return result
+
+
 def audit_classic_replay(report):
     """Reconcile per-seat engine replay and observation perturbation counts."""
     matches = report["matches"]
@@ -143,6 +174,7 @@ def audit_report(report, seed=MATCH_SEED):
         "planner_version": report["planner_version"],
         "classic_pairs": classic_pairs,
         "classic_matches": 2 * classic_pairs,
+        "completed_decision_timing": decision_timing(timing),
         "classic_outcomes": {
             "wins": classic["gnn_wins"], "draws": classic["draws"],
             "losses": classic["planner_wins"], "turn_limits": classic["truncated"],

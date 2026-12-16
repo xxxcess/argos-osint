@@ -787,3 +787,63 @@ fn mixed_batch_matches_pulse_beyond_row_and_byte_limits() {
         assert_eq!(input.total_rows, Some(count));
     }
 }
+
+#[test]
+fn distribution_labels_reproduce_exact_ranges_and_counts() {
+    for base in [1.0, 100_000.0, -100_000.0, 0.000_001] {
+        let values = [
+            base,
+            base + 0.0001,
+            base + 0.0002,
+            base + 0.0003,
+            base + 0.0004,
+        ];
+        let chart =
+            super::profile::histogram("amount", values.iter().map(|&x| (x, 1, "example")), 5)
+                .unwrap();
+        let mut total = 0;
+        for (i, mark) in chart.marks.iter().enumerate() {
+            let (lower, upper) = mark.label[1..mark.label.len() - 1]
+                .split_once(", ")
+                .unwrap();
+            let low: f64 = lower.parse().unwrap();
+            let high: f64 = upper.parse().unwrap();
+            let bounds = mark.bounds.as_ref().unwrap();
+            assert_eq!(
+                [Some(low), Some(high)],
+                [bounds[0].as_f64(), bounds[1].as_f64()],
+                "{}",
+                mark.label
+            );
+            assert!(low < high);
+            let closed = i + 1 == chart.marks.len();
+            assert!(mark.label.ends_with(if closed { ']' } else { ')' }));
+            let expected = values
+                .iter()
+                .filter(|&&x| x >= low && (x < high || (closed && x == high)))
+                .count() as u64;
+            assert_eq!(mark.count, Some(expected));
+            assert_eq!(mark.value.as_u64(), Some(expected));
+            assert_eq!(mark.denominator, Some(5));
+            total += expected;
+        }
+        assert_eq!(total, 5);
+    }
+}
+
+#[test]
+fn distribution_labels_distinguish_colliding_category_previews() {
+    let common = "é".repeat(80);
+    let a = format!("{common}a");
+    let b = format!("{common}b");
+    for (left, right) in [(a.as_str(), b.as_str()), ("A B", "A\tB")] {
+        let chart =
+            super::profile::category_chart([(left, 2, Some("a")), (right, 3, Some("b"))], 5, 2)
+                .unwrap();
+        assert_ne!(chart.marks[0].label, chart.marks[1].label);
+        assert_eq!(chart.marks[0].evidence, ["b"]);
+        assert_eq!(chart.marks[1].evidence, ["a"]);
+        assert_eq!(chart.marks[0].count, Some(3));
+        assert_eq!(chart.marks[1].count, Some(2));
+    }
+}

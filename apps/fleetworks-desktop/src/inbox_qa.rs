@@ -8691,6 +8691,11 @@ mod tests {
                 .unwrap()
                 .0;
             let retry = runtime.presented(RETRY_QUESTION).unwrap().0;
+            let scroll = runtime.presented(crate::inbox::SCROLL).unwrap().0;
+            assert!(
+                retry[1] >= scroll[1] && retry[1] + retry[3] <= scroll[1] + scroll[3] + 0.1,
+                "Retry must fit the visible transcript: {retry:?} in {scroll:?}"
+            );
             assert!(retry[1] >= description[1] + description[3]);
             assert!(
                 (retry[0] + retry[2] * 0.5 - description[0] - description[2] * 0.5).abs() < 0.5

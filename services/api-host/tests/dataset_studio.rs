@@ -1,5 +1,7 @@
 #![cfg(feature = "embedded")]
 
+#[path = "fixtures/dataset-studio/evidence_benchmark.rs"]
+mod evidence_benchmark;
 #[path = "fixtures/dataset-studio/regression.rs"]
 mod studio_regression;
 

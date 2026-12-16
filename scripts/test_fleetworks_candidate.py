@@ -353,6 +353,23 @@ class NativeAppTests(unittest.TestCase):
         self.assertEqual(manifest["verification"]["gui_launch"], "not_run")
         self.assertEqual([cmd[:2] for cmd in self.commands], [["otool", "-L"], ["strip", "-S"], ["otool", "-L"]])
 
+    def test_release_validator_accepts_extracted_candidate_with_staged_models(self):
+        from fleetworks_verify import REQUIRED_MODEL_ASSETS, _validate_single_package
+
+        for name in ("dense/analysis-deep-sets.json", "vigil/v1.json", "bbk/fleetworks-moe.pt"):
+            source = self.resources / "models" / name
+            source.parent.mkdir(parents=True)
+            source.write_bytes(name.encode())
+        pack, digests, _ = fixture_inbox_pack(self, "x86_64-apple-darwin")
+        result = self.pack(archive=True, dirty=False, companion_binary=self.binary,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        app, manifest = self.verify(result)
+        report = _validate_single_package(
+            "macos-x86_64", manifest, result["manifest"], app, REQUIRED_MODEL_ASSETS
+        )
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(set(report["models"]), {"dense", "vigil", "bbk", "assistant"})
+
     def test_downloaded_zip_verifies_bundled_inbox_pack_and_exact_worker_mode(self):
         target = "x86_64-apple-darwin"
         pack, digests, receipt = fixture_inbox_pack(self, target, run_attempt=3)

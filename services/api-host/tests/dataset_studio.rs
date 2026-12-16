@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleetworks_contracts::analysis::{
-    AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetProfile,
-    FindingData, Lens, RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus,
+    AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetKey,
+    DatasetProfile, EvidenceResolution, EvidenceUnavailableReason, FindingData, FindingProducer,
+    FindingRole, Lens, RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus,
     Verification, VerificationReceipt,
 };
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
@@ -24,6 +25,7 @@ use serde_json::json;
 use tokio::process::Command;
 
 const REGISTRATION_CONTEXT_PATH: &str = "/api/v1/connect/registrations/context";
+const REGISTRATION_RETIRE_PATH: &str = "/api/v1/connect/registrations/retire";
 
 #[derive(serde::Deserialize)]
 struct RegistrationContextBody {
@@ -171,6 +173,76 @@ async fn await_dataset_profile(client: &Client, scope: &AnalysisScope) -> Datase
     .expect("dataset profile to complete")
 }
 
+fn expected_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
+    let mut roles = Vec::new();
+    if let Some(order) = &scope.order_field {
+        roles.push(FindingRole::new("order".to_owned(), order.clone()));
+    }
+    if let Some(group) = &scope.group_field {
+        roles.push(FindingRole::new("group".to_owned(), group.clone()));
+    }
+    if let Some(target) = &scope.target_field {
+        roles.push(FindingRole::new("target".to_owned(), target.clone()));
+    }
+    for field in &scope.fields {
+        roles.push(FindingRole::new("field".to_owned(), field.clone()));
+    }
+    roles
+}
+
+fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool) {
+    let roles = expected_roles(&run.scope);
+    assert!(
+        !run.findings.is_empty(),
+        "expected findings for {}",
+        run.job_id
+    );
+    for finding in &run.findings {
+        let provenance = finding
+            .provenance
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing provenance on finding {}", finding.title));
+        assert_eq!(provenance.owner, owner);
+        assert_eq!(provenance.revision, run.scope.revision);
+        assert_eq!(provenance.method, finding.method);
+        assert_eq!(provenance.roles, roles);
+        assert_eq!(provenance.evidence_ids, finding.collected_evidence_ids());
+        if expect_neural {
+            assert!(
+                matches!(provenance.producer, FindingProducer::NeuralPolicy { .. }),
+                "expected neural producer, got {:?}",
+                provenance.producer
+            );
+        }
+    }
+}
+
+fn classify_evidence_result(
+    result: Result<AnalysisResponse, ClientError>,
+    row_id: &str,
+    revision: &str,
+) -> EvidenceResolution {
+    match result {
+        Ok(AnalysisResponse::Evidence(row)) => EvidenceResolution::available(row),
+        Ok(AnalysisResponse::EvidenceUnavailable {
+            reason,
+            row_id,
+            revision,
+        }) => EvidenceResolution::unavailable(reason, row_id, revision),
+        Err(ClientError::Status(409)) => EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::RevisionChanged,
+            row_id.to_owned(),
+            revision.to_owned(),
+        ),
+        Err(ClientError::Status(401 | 403 | 404)) => EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::SourceExpiredOrRemoved,
+            row_id.to_owned(),
+            revision.to_owned(),
+        ),
+        other => panic!("unexpected evidence response: {other:?}"),
+    }
+}
+
 async fn verify_delivery_recovery(
     base: &Client,
     client: &Client,
@@ -185,6 +257,12 @@ async fn verify_delivery_recovery(
         published,
         evidence,
     } = snapshot;
+    assert_finding_provenance(&published.run, &registration.workstation_id, true);
+    for run in &runs {
+        let expect_neural = run.lens == Lens::EntityLinkReview && run.scope.fields == ["d", "e"];
+        assert_finding_provenance(run, &registration.workstation_id, expect_neural);
+    }
+
     let job = AnalysisRequest::ExplorationJob {
         job_id: published.run.job_id.clone(),
     };
@@ -194,14 +272,88 @@ async fn verify_delivery_recovery(
     };
     scope.revision = "other-revision".to_owned();
     assert_eq!(client.analysis(stale).await, Err(ClientError::Status(409)));
-    let expected = AnalysisResponse::Exploration(Some(published));
-    for request in [submission, job.clone()] {
-        assert_eq!(client.analysis(request).await.unwrap(), expected);
+
+    // EVD-3: Restart replay of committed submissions returns identical job,
+    // finding IDs, and evidence IDs with zero duplicate publications.
+    let expected_ids: Vec<_> = published
+        .run
+        .findings
+        .iter()
+        .map(|finding| (finding.id.clone(), finding.collected_evidence_ids()))
+        .collect();
+    let expected = AnalysisResponse::Exploration(Some(published.clone()));
+    for request in [submission.clone(), job.clone()] {
+        let replayed = client.analysis(request).await.unwrap();
+        assert_eq!(replayed, expected);
+        let AnalysisResponse::Exploration(Some(replayed)) = replayed else {
+            panic!("expected replayed exploration");
+        };
+        let replayed_ids: Vec<_> = replayed
+            .run
+            .findings
+            .iter()
+            .map(|finding| (finding.id.clone(), finding.collected_evidence_ids()))
+            .collect();
+        assert_eq!(replayed_ids, expected_ids);
     }
+    let latest_exploration = client
+        .analysis(AnalysisRequest::LatestExploration {
+            scope: AnalysisScope::new(
+                published.run.scope.dataset.clone(),
+                published.run.scope.revision.clone(),
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(latest_exploration, expected);
+
+    // Replay an explicit run request with the same request_id after restart:
+    // must return the exact same job and evidence IDs without duplicating.
+    let delivery_run = &runs[0];
+    let replayed_run = analysis_run(
+        client,
+        AnalysisRequest::Run {
+            scope: delivery_run.scope.clone(),
+            lens: delivery_run.lens,
+            mode: RunMode::Continue,
+            request_id: "studio-handoff-delivery_events".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(replayed_run.job_id, delivery_run.job_id);
+    assert_eq!(replayed_run.findings, delivery_run.findings);
+
     for run in &runs {
         verify_analysis_latest(client, run).await;
     }
 
+    // EVD-3: Expired/removed evidence source reports explicit Unavailable with no substitution.
+    let expired_scope = AnalysisScope::new(
+        DatasetKey::Csv {
+            id: "expired-removed-dataset".to_owned(),
+        },
+        "expired-revision".to_owned(),
+    );
+    let expired_resolution = classify_evidence_result(
+        client
+            .analysis(AnalysisRequest::Evidence {
+                scope: expired_scope,
+                row_id: "1".to_owned(),
+            })
+            .await,
+        "1",
+        "expired-revision",
+    );
+    assert_eq!(
+        expired_resolution,
+        EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::SourceExpiredOrRemoved,
+            "1".to_owned(),
+            "expired-revision".to_owned(),
+        )
+    );
+
+    // EVD-5: Owner switch leaks zero citations, runs, or publications.
     let context = register_analysis_workstation(
         base,
         "dataset-studio-other-registration",
@@ -210,18 +362,93 @@ async fn verify_delivery_recovery(
     .await;
     assert_ne!(context.workstation_id, registration.workstation_id);
     let other = base.with_registered_context(&context).unwrap();
-    assert_eq!(other.analysis(job).await, Err(ClientError::Status(404)));
+    assert_eq!(
+        other.analysis(job.clone()).await,
+        Err(ClientError::Status(404))
+    );
+    assert_eq!(
+        other
+            .analysis(AnalysisRequest::Status {
+                job_id: delivery_run.job_id.clone(),
+            })
+            .await,
+        Err(ClientError::Status(404))
+    );
+    assert_eq!(
+        other
+            .analysis(AnalysisRequest::Latest {
+                scope: delivery_run.scope.clone(),
+                lens: delivery_run.lens,
+            })
+            .await
+            .unwrap(),
+        AnalysisResponse::Latest(None)
+    );
+
     assert_eq!(evidence.len(), 2);
-    for (request, row) in evidence {
+    for (request, row) in &evidence {
+        // Owner switch: zero leaked citations.
         assert_eq!(
             other.analysis(request.clone()).await,
             Err(ClientError::Status(404))
         );
+        // Revision change: explicit Unavailable (409), zero stale substitution.
+        let mut changed_rev = request.clone();
+        let AnalysisRequest::Evidence { scope, row_id } = &mut changed_rev else {
+            panic!("expected evidence request");
+        };
+        scope.revision = "changed-revision-v2".to_owned();
+        let row_id = row_id.clone();
+        let changed_resolution = classify_evidence_result(
+            client.analysis(changed_rev).await,
+            &row_id,
+            "changed-revision-v2",
+        );
         assert_eq!(
-            client.analysis(request).await.unwrap(),
-            AnalysisResponse::Evidence(row)
+            changed_resolution,
+            EvidenceResolution::unavailable(
+                EvidenceUnavailableReason::RevisionChanged,
+                row_id,
+                "changed-revision-v2".to_owned(),
+            )
+        );
+        // Authorized owner on pinned revision still resolves exact row.
+        assert_eq!(
+            client.analysis(request.clone()).await.unwrap(),
+            AnalysisResponse::Evidence(row.clone())
         );
     }
+
+    // EVD-5: Revoking the registration blocks subsequent evidence and run reads
+    // with zero leaked citations.
+    let _: serde_json::Value = base
+        .post(
+            REGISTRATION_RETIRE_PATH,
+            &json!({
+                "registration_id": registration.registration_id,
+                "expected_revision": registration.registration_revision,
+            }),
+        )
+        .await
+        .expect("retire original registration");
+    for (request, _) in &evidence {
+        let error = client
+            .analysis(request.clone())
+            .await
+            .expect_err("revoked registration must not read evidence");
+        assert!(
+            matches!(error, ClientError::Status(401 | 403 | 404)),
+            "unexpected status after revocation: {error:?}"
+        );
+    }
+    let revoked_job = client
+        .analysis(job)
+        .await
+        .expect_err("revoked registration must not read exploration job");
+    assert!(
+        matches!(revoked_job, ClientError::Status(401 | 403 | 404)),
+        "unexpected exploration status after revocation: {revoked_job:?}"
+    );
 }
 
 #[tokio::test]

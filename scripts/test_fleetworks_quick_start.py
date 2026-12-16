@@ -1550,5 +1550,180 @@ class AutomaticInboxTest(unittest.TestCase):
         install.assert_called_once_with(42, self.target, self.profile, self.state, replace_existing=False)
 
 
+class Pkg3FaultRecoveryTest(unittest.TestCase):
+    """PKG-3: interrupted download, corrupted cache, low disk, backup, restore, and rollback."""
+
+    target = CachedBundleLaunchTest.target
+    revision = CachedBundleLaunchTest.revision
+    rune_revision = CachedBundleLaunchTest.rune_revision
+
+    def setUp(self):
+        CachedBundleLaunchTest.setUp(self)
+        CachedBundleLaunchTest.write_cached_bundle(self)
+        self.profile.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.state.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.jobs_ledger = self.state / "jobs.json"
+        self.evidence_file = self.state / "evidence-brief-1.json"
+        self.qa_pointer = self.state / "qa-pack.json"
+        self.jobs_payload = json.dumps({"jobs": [{"id": "job-1", "status": "completed"}]})
+        self.evidence_payload = json.dumps({"brief_id": "brief-1", "sha256": "f" * 64})
+        self.qa_payload = json.dumps({"root": str(self.profile / "qa-pack-7"), "manifest_sha256": "e" * 64})
+        self.jobs_ledger.write_text(self.jobs_payload, encoding="utf-8")
+        self.evidence_file.write_text(self.evidence_payload, encoding="utf-8")
+        self.qa_pointer.write_text(self.qa_payload, encoding="utf-8")
+        self.qa_pointer.chmod(0o600)
+
+    def write_receipts(self, receipt):
+        CachedBundleLaunchTest.write_receipts(self, receipt)
+
+    def assert_profile_state_intact(self):
+        self.assertEqual(self.jobs_ledger.read_text(encoding="utf-8"), self.jobs_payload)
+        self.assertEqual(self.evidence_file.read_text(encoding="utf-8"), self.evidence_payload)
+        self.assertEqual(self.qa_pointer.read_text(encoding="utf-8"), self.qa_payload)
+
+    def _stage_upgrade_bundle(self, directory, new_revision, companion_text="upgraded companion"):
+        shutil.copytree(self.output, directory)
+        companion = directory / launcher.native.NATIVE_APP / launcher.COMPANION
+        companion.write_text(companion_text, encoding="utf-8")
+        companion.chmod(0o700)
+        updated = launcher.read_receipt(directory / launcher.native.NATIVE_MANIFEST)
+        updated["revision"] = new_revision
+        updated["files"][launcher.COMPANION] = launcher.native.sha256(companion)
+        updated["companion"]["sha256"] = updated["files"][launcher.COMPANION]
+        for rel in (self.outer_receipt.relative_to(self.output), self.embedded_receipt.relative_to(self.output)):
+            (directory / rel).write_text(json.dumps(updated), encoding="utf-8")
+        return updated
+
+    def test_interrupted_download_cleans_partial_archive_and_preserves_install_and_data(self):
+        destination = self.output.parent / "dl-tmp"
+        destination.mkdir()
+        artifact = {
+            "id": 99,
+            "size_in_bytes": 128,
+            "digest": "sha256:" + "1" * 64,
+        }
+
+        def partial_then_fail(_cmd, *, stdout, **_kwargs):
+            stdout.write(b"partial-zip-bytes")
+            stdout.flush()
+            raise subprocess.CalledProcessError(1, "gh api")
+
+        with patch.object(launcher, "reserve_space"), \
+                patch.object(launcher.subprocess, "run", side_effect=partial_then_fail):
+            with self.assertRaises(subprocess.CalledProcessError):
+                with launcher.download_artifact(artifact, destination, 1024):
+                    pass
+
+        self.assertFalse((destination / "actions.zip").exists())
+        launcher.validate_installed_output(self.output, self.app, self.receipt, self.target)
+        self.assert_profile_state_intact()
+
+        def wrong_digest_download(_cmd, *, stdout, **_kwargs):
+            stdout.write(b"x" * 128)
+            stdout.flush()
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(launcher, "reserve_space"), \
+                patch.object(launcher.subprocess, "run", side_effect=wrong_digest_download):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                with launcher.download_artifact(artifact, destination, 1024):
+                    pass
+
+        self.assertFalse((destination / "actions.zip").exists())
+        launcher.validate_installed_output(self.output, self.app, self.receipt, self.target)
+        self.assert_profile_state_intact()
+
+    def test_corrupted_cache_is_rejected_without_touching_profile_data(self):
+        # Corrupted embedded receipt.
+        self.embedded_receipt.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            launcher.check_bundle(self.app, self.receipt, self.target)
+        self.assert_profile_state_intact()
+
+        # Corrupted outer receipt JSON.
+        self.outer_receipt.write_text("{truncated", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            launcher.existing_app(self.output)
+        self.assert_profile_state_intact()
+
+    def test_low_disk_blocks_download_copy_and_backup_without_leaving_partial_files(self):
+        destination = self.output.parent / "low-disk"
+        destination.mkdir()
+        artifact = {"id": 100, "size_in_bytes": 1024, "digest": "sha256:" + "2" * 64}
+        low_free = SimpleNamespace(free=128 * 1024**2)
+
+        with patch.object(launcher.shutil, "disk_usage", return_value=low_free):
+            with self.assertRaisesRegex(ValueError, "insufficient free space"):
+                with launcher.download_artifact(artifact, destination, 4096):
+                    pass
+            with self.assertRaisesRegex(ValueError, "insufficient free space"):
+                launcher.backup_bundle(self.output, self.output.parent / "backup", self.target)
+
+        self.assertFalse((destination / "actions.zip").exists())
+        self.assertFalse((self.output.parent / "backup").exists())
+        launcher.validate_installed_output(self.output, self.app, self.receipt, self.target)
+        self.assert_profile_state_intact()
+
+        # Mid-copy ENOSPC cleans up partial target file.
+        archive_bytes = BytesIO()
+        with ZipFile(archive_bytes, "w") as zipped:
+            zipped.writestr("payload.bin", b"payload-data")
+        archive_bytes.seek(0)
+        partial_dest = destination / "payload.bin"
+        with ZipFile(archive_bytes, "r") as zipped, \
+                patch.object(launcher, "reserve_space"), \
+                patch.object(launcher.shutil, "copyfileobj", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                launcher.copy_member(zipped, "payload.bin", partial_dest, 4096)
+        self.assertFalse(partial_dest.exists())
+        launcher.validate_installed_output(self.output, self.app, self.receipt, self.target)
+        self.assert_profile_state_intact()
+
+    def test_upgrade_backup_rollback_and_restore_preserve_previous_install_and_data(self):
+        backup_dir = self.output.parent / "backup"
+        backed_up = launcher.backup_bundle(self.output, backup_dir, self.target)
+        self.assertEqual(backed_up, self.receipt)
+        launcher.validate_installed_output(backup_dir, backup_dir / launcher.native.NATIVE_APP, backed_up, self.target)
+        self.assert_profile_state_intact()
+
+        # Failed post-publish check automatically rolls back to the exact previous usable installation.
+        staged_bad = self.output.parent / "staged-bad"
+        self._stage_upgrade_bundle(staged_bad, "c" * 40, companion_text="failing-upgrade")
+        run = Mock(spec=launcher.QuickStartRun)
+
+        def fail_smoke(_app):
+            raise ValueError("post-upgrade health check failed")
+
+        with self.assertRaisesRegex(ValueError, "post-upgrade health check failed"):
+            launcher.publish_app(
+                staged_bad, self.output, self.app, self.receipt, self.target, run,
+                profile="debug", revision="c" * 40, post_publish_check=fail_smoke,
+            )
+        self.assertEqual(launcher.read_receipt(self.outer_receipt), self.receipt)
+        self.assertEqual((self.app / launcher.COMPANION).read_text(encoding="utf-8"), launcher.COMPANION)
+        launcher.validate_installed_output(self.output, self.app, self.receipt, self.target)
+        self.assert_profile_state_intact()
+
+        # Successful upgrade followed by explicit restore from backup returns to previous revision.
+        staged_good = self.output.parent / "staged-good"
+        upgraded = self._stage_upgrade_bundle(staged_good, "d" * 40, companion_text="good-upgrade")
+        launcher.publish_app(
+            staged_good, self.output, self.app, self.receipt, self.target, Mock(spec=launcher.QuickStartRun),
+            profile="debug", revision="d" * 40,
+        )
+        self.assertEqual(launcher.read_receipt(self.outer_receipt), upgraded)
+        self.assert_profile_state_intact()
+
+        launcher.restore_bundle(
+            backup_dir, self.output, self.target, Mock(spec=launcher.QuickStartRun), profile="debug",
+        )
+        self.assertEqual(launcher.read_receipt(self.outer_receipt), self.receipt)
+        self.assertEqual((self.app / launcher.COMPANION).read_text(encoding="utf-8"), launcher.COMPANION)
+        launcher.validate_installed_output(self.output, self.app, self.receipt, self.target)
+        # Backup itself remains intact after restore.
+        launcher.validate_installed_output(backup_dir, backup_dir / launcher.native.NATIVE_APP, backed_up, self.target)
+        self.assert_profile_state_intact()
+
+
 if __name__ == "__main__":
     unittest.main()

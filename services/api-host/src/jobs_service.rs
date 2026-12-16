@@ -414,4 +414,109 @@ mod tests {
             .unwrap()
             .is_some());
     }
+
+    #[tokio::test]
+    async fn sqlite_store_enforces_owner_isolation_pagination_and_generation_fencing() {
+        const TOKEN: &str = "01234567890123456789012345678901";
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("jobs.sqlite3"))
+            .await
+            .unwrap();
+        let queue = Queue::open(directory.path().join("queue")).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let policy = argos_osint_api::NetworkPolicy::new(&[address.to_string()], TOKEN).unwrap();
+        let app = argos_osint_api::guard_network(
+            router(store, queue),
+            policy,
+            Arc::new(Vec::new()),
+            address.port(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/internal/jobs/store");
+
+        let submit = |op_key: &str, id: &str, owner: &str, request_id: &str| {
+            json!({
+                "operation_key": op_key,
+                "now_ms": 0,
+                "command": {
+                    "type": "submit",
+                    "job": {
+                        "id": id,
+                        "parent_id": null,
+                        "operation": "fixture",
+                        "owner": owner,
+                        "request_id": request_id,
+                    },
+                    "tasks": [{
+                        "id": format!("{id}-task"),
+                        "operation": "fixture",
+                        "pool": "fixture",
+                    }],
+                },
+            })
+        };
+
+        let first: StoreResponse = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .json(&submit("op-alice-1", "job-alice-1", "alice", "req-1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let duplicate: StoreResponse = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .json(&submit("op-alice-1-dup", "job-alice-dup", "alice", "req-1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            first, duplicate,
+            "duplicate (owner, request_id) must resolve to the canonical job"
+        );
+
+        let cross_owner: StoreResponse = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .json(&Request::new(
+                "",
+                0,
+                Command::GetForOwner {
+                    owner: "bob".into(),
+                    job_id: "job-alice-1".into(),
+                },
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cross_owner, StoreResponse::Job(None));
+
+        let authority: StoreResponse = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .json(&Request::new("", 0, Command::Authority))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            matches!(authority, StoreResponse::Authority(ref state) if state.generation == 1 && state.submissions_enabled)
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
 }

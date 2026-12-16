@@ -6,7 +6,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::read;
-use crate::{Command, Lease, NewJob, NewTask, Response};
+use crate::{Command, Job, Lease, NewJob, NewTask, Response};
 
 pub(crate) fn execute(
     connection: &Connection,
@@ -15,10 +15,10 @@ pub(crate) fn execute(
 ) -> Result<(Response, Option<String>)> {
     let (response, job_id) = match command {
         Command::Submit { job, tasks } => {
-            submit(connection, job, tasks, now)?;
+            let canonical_id = submit(connection, job, tasks, now)?;
             (
-                Response::Job(read::get_job(connection, &job.id)?),
-                Some(job.id.clone()),
+                Response::Job(read::get_job(connection, &canonical_id)?),
+                Some(canonical_id),
             )
         }
         Command::Claim {
@@ -26,45 +26,35 @@ pub(crate) fn execute(
             owner,
             lease_ms,
             task_id,
+        } => claim_task(
+            connection,
+            None,
+            pool,
+            owner,
+            *lease_ms,
+            task_id.as_deref(),
+            now,
+        )?,
+        Command::ClaimForOwner {
+            tenant_owner,
+            pool,
+            worker,
+            lease_ms,
+            task_id,
         } => {
             ensure!(
-                !pool.is_empty() && !owner.is_empty(),
-                "claim requires pool and owner"
+                !tenant_owner.trim().is_empty(),
+                "owner-scoped claim requires tenant_owner"
             );
-            let until = lease_until(now, *lease_ms)?;
-            let id: Option<String> = connection.query_row(
-                "SELECT t.id FROM tasks t JOIN jobs j ON j.id=t.job_id
-                 WHERE t.pool=?1 AND t.state='queued' AND t.next_eligible_at<=?2
-                 AND t.attempts_used<t.attempt_cap AND j.cancel_requested=0
-                 AND j.state IN ('queued','running') AND (?3 IS NULL OR t.id=?3)
-                 AND NOT EXISTS(SELECT 1 FROM dependencies d JOIN tasks dep ON dep.id=d.dependency_id
-                                WHERE d.task_id=t.id AND dep.state!='completed')
-                 ORDER BY t.priority,t.created_at,t.id LIMIT 1",
-                rusqlite::params![pool, now, task_id], |row| row.get(0),
-            ).optional()?;
-            if let Some(id) = id {
-                connection.execute("UPDATE tasks SET state='running',owner=?2,epoch=epoch+1,lease_until=?3,attempts_used=attempts_used+1,updated_at=?4,error='' WHERE id=?1",
-                    rusqlite::params![id, owner, until, now])?;
-                connection.execute("INSERT INTO attempts(task_id,epoch,owner,state,started_at) SELECT id,epoch,owner,'running',?2 FROM tasks WHERE id=?1", rusqlite::params![id,now])?;
-                let task =
-                    read::get_task(connection, &id)?.expect("claimed task exists in transaction");
-                connection.execute(
-                    "UPDATE jobs SET state='running',updated_at=?2 WHERE id=?1",
-                    rusqlite::params![task.job_id, now],
-                )?;
-                event(
-                    connection,
-                    Some(&task.job_id),
-                    Some(&id),
-                    "claimed",
-                    &serde_json::json!({"owner":owner,"epoch":task.epoch}),
-                    now,
-                )?;
-                let job_id = task.job_id.clone();
-                (Response::Task(Some(task)), Some(job_id))
-            } else {
-                (Response::Task(None), None)
-            }
+            claim_task(
+                connection,
+                Some(tenant_owner),
+                pool,
+                worker,
+                *lease_ms,
+                task_id.as_deref(),
+                now,
+            )?
         }
         Command::Renew { lease, lease_ms } => {
             let until = lease_until(now, *lease_ms)?;
@@ -140,25 +130,21 @@ pub(crate) fn execute(
             }
             (Response::Changed(exists), exists.then(|| job_id.clone()))
         }
+        Command::CancelForOwner { owner, job_id } => {
+            let exists = read::get_job_for_owner(connection, owner, job_id)?.is_some();
+            if exists {
+                cancel(connection, job_id, now)?;
+            }
+            (Response::Changed(exists), exists.then(|| job_id.clone()))
+        }
         Command::Retry { job_id } => {
             let job = read::get_job(connection, job_id)?;
-            let count = if job.as_ref().is_some_and(|job| !job.cancel_requested) {
-                let mut statement = connection
-                    .prepare("SELECT id FROM tasks WHERE job_id=?1 AND state='failed'")?;
-                let ids = statement
-                    .query_map([job_id], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for id in &ids {
-                    connection.execute("UPDATE tasks SET state='queued',attempt_cap=attempt_cap+1,next_eligible_at=?2,error='',updated_at=?2 WHERE id=?1", rusqlite::params![id,now])?;
-                    dispatch(connection, job_id, id, now)?;
-                }
-                if !ids.is_empty() {
-                    connection.execute("UPDATE jobs SET state='queued',finished_at=NULL,error='',updated_at=?2 WHERE id=?1", rusqlite::params![job_id,now])?;
-                }
-                ids.len()
-            } else {
-                0
-            };
+            let count = retry_job(connection, job.as_ref(), job_id, now)?;
+            (Response::Count(count), job.map(|job| job.id))
+        }
+        Command::RetryForOwner { owner, job_id } => {
+            let job = read::get_job_for_owner(connection, owner, job_id)?;
+            let count = retry_job(connection, job.as_ref(), job_id, now)?;
             (Response::Count(count), job.map(|job| job.id))
         }
         Command::Reap => (Response::Count(reap(connection, now)?), None),
@@ -251,6 +237,144 @@ pub(crate) fn execute(
                 AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.job_id=jobs.id AND o.acknowledged_at IS NULL)", [before])?;
             (Response::Count(removed), None)
         }
+        Command::SetSubmissionsEnabled {
+            expected_generation,
+            writer_id,
+            enabled,
+        } => {
+            ensure!(!writer_id.trim().is_empty(), "writer_id is required");
+            let current = read::get_authority(connection)?;
+            ensure!(
+                current.generation == *expected_generation,
+                "stale authority generation: expected {}, active {}",
+                expected_generation,
+                current.generation
+            );
+            ensure!(
+                current.writer_id.is_empty() || current.writer_id == *writer_id,
+                "single-writer conflict: active writer is {}",
+                current.writer_id
+            );
+            connection.execute(
+                "UPDATE authority_state SET writer_epoch=writer_epoch+(writer_id<>?1), writer_id=?1, submissions_enabled=?2, updated_at=?3 WHERE id=1",
+                rusqlite::params![writer_id, i64::from(*enabled), now],
+            )?;
+            event(
+                connection,
+                None,
+                None,
+                "submissions_toggled",
+                &serde_json::json!({
+                    "generation": current.generation,
+                    "writer_id": writer_id,
+                    "submissions_enabled": enabled
+                }),
+                now,
+            )?;
+            (Response::Authority(read::get_authority(connection)?), None)
+        }
+        Command::FenceGeneration {
+            expected_generation,
+            next_generation,
+            writer_id,
+            submissions_enabled,
+        } => {
+            ensure!(!writer_id.trim().is_empty(), "writer_id is required");
+            let current = read::get_authority(connection)?;
+            ensure!(
+                current.generation == *expected_generation,
+                "stale authority generation: expected {}, active {}",
+                expected_generation,
+                current.generation
+            );
+            ensure!(
+                *next_generation > current.generation,
+                "next_generation must advance past current generation {}",
+                current.generation
+            );
+            fence_running_tasks(connection, now, "generation fenced")?;
+            connection.execute(
+                "UPDATE authority_state SET writer_epoch=writer_epoch+1, generation=?1, writer_id=?2, submissions_enabled=?3, updated_at=?4 WHERE id=1",
+                rusqlite::params![next_generation, writer_id, i64::from(*submissions_enabled), now],
+            )?;
+            event(
+                connection,
+                None,
+                None,
+                "generation_fenced",
+                &serde_json::json!({
+                    "from": current.generation,
+                    "to": next_generation,
+                    "writer_id": writer_id,
+                    "submissions_enabled": submissions_enabled
+                }),
+                now,
+            )?;
+            (Response::Authority(read::get_authority(connection)?), None)
+        }
+        Command::RollbackGeneration {
+            expected_generation,
+            target_generation,
+            writer_id,
+        } => {
+            ensure!(!writer_id.trim().is_empty(), "writer_id is required");
+            let current = read::get_authority(connection)?;
+            ensure!(
+                current.generation == *expected_generation,
+                "stale authority generation: expected {}, active {}",
+                expected_generation,
+                current.generation
+            );
+            ensure!(
+                *target_generation > 0 && *target_generation < current.generation,
+                "target_generation must be strictly below current generation {}",
+                current.generation
+            );
+            ensure!(
+                !current.submissions_enabled,
+                "disable new submissions before rolling back authority generation"
+            );
+            ensure!(
+                current.writer_id.is_empty() || current.writer_id == *writer_id,
+                "single-writer rollback requires active writer {}",
+                current.writer_id
+            );
+            let pending_publications: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM outbox o
+                 JOIN jobs j ON j.id=o.job_id
+                 WHERE o.acknowledged_at IS NULL AND o.kind='publish' AND j.generation>?1",
+                [target_generation],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                pending_publications == 0,
+                "reconcile committed publications before rollback"
+            );
+            let unfinished: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE generation>?1 AND state IN ('queued','running'))",
+                [target_generation],
+                |row| row.get(0),
+            )?;
+            ensure!(!unfinished, "drain newer jobs before rollback");
+            fence_running_tasks(connection, now, "generation rollback")?;
+            connection.execute(
+                "UPDATE authority_state SET writer_epoch=writer_epoch+1, generation=?1, writer_id=?2, submissions_enabled=1, updated_at=?3 WHERE id=1",
+                rusqlite::params![target_generation, writer_id, now],
+            )?;
+            event(
+                connection,
+                None,
+                None,
+                "generation_rollback",
+                &serde_json::json!({
+                    "from": current.generation,
+                    "to": target_generation,
+                    "writer_id": writer_id
+                }),
+                now,
+            )?;
+            (Response::Authority(read::get_authority(connection)?), None)
+        }
         _ => bail!("not a Jobs mutation operation"),
     };
     Ok((response, job_id))
@@ -266,8 +390,127 @@ fn lease_until(now: i64, duration: i64) -> Result<i64> {
 }
 
 fn valid_lease(connection: &Connection, lease: &Lease, now: i64) -> Result<Option<String>> {
-    Ok(connection.query_row("SELECT t.job_id FROM tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=?1 AND t.state='running' AND t.owner=?2 AND t.epoch=?3 AND t.lease_until>?4 AND j.cancel_requested=0",
-        rusqlite::params![lease.task_id,lease.owner,lease.epoch,now],|row|row.get(0)).optional()?)
+    Ok(connection
+        .query_row(
+            "SELECT t.job_id FROM tasks t
+             JOIN jobs j ON j.id=t.job_id
+             JOIN authority_state a ON a.id=1
+             WHERE t.id=?1 AND t.state='running' AND t.owner=?2 AND t.epoch=?3
+               AND t.lease_until>?4 AND j.cancel_requested=0 AND j.generation<=a.generation",
+            rusqlite::params![lease.task_id, lease.owner, lease.epoch, now],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn claim_task(
+    connection: &Connection,
+    tenant_owner: Option<&str>,
+    pool: &str,
+    worker: &str,
+    lease_ms: i64,
+    task_id: Option<&str>,
+    now: i64,
+) -> Result<(Response, Option<String>)> {
+    ensure!(
+        !pool.is_empty() && !worker.is_empty(),
+        "claim requires pool and owner"
+    );
+    let until = lease_until(now, lease_ms)?;
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT t.id FROM tasks t
+             JOIN jobs j ON j.id=t.job_id
+             JOIN authority_state a ON a.id=1
+             WHERE t.pool=?1 AND t.state='queued' AND t.next_eligible_at<=?2
+               AND t.attempts_used<t.attempt_cap AND j.cancel_requested=0
+               AND j.state IN ('queued','running') AND j.generation<=a.generation
+               AND (?3 IS NULL OR t.id=?3)
+               AND (?4 IS NULL OR j.owner=?4)
+               AND NOT EXISTS(SELECT 1 FROM dependencies d JOIN tasks dep ON dep.id=d.dependency_id
+                              WHERE d.task_id=t.id AND dep.state!='completed')
+             ORDER BY t.priority,t.created_at,t.id LIMIT 1",
+            rusqlite::params![pool, now, task_id, tenant_owner],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = id {
+        connection.execute(
+            "UPDATE tasks SET state='running',owner=?2,epoch=epoch+1,lease_until=?3,attempts_used=attempts_used+1,updated_at=?4,error='' WHERE id=?1",
+            rusqlite::params![id, worker, until, now],
+        )?;
+        connection.execute(
+            "INSERT INTO attempts(task_id,epoch,owner,state,started_at) SELECT id,epoch,owner,'running',?2 FROM tasks WHERE id=?1",
+            rusqlite::params![id, now],
+        )?;
+        let task = read::get_task(connection, &id)?.expect("claimed task exists in transaction");
+        connection.execute(
+            "UPDATE jobs SET state='running',updated_at=?2 WHERE id=?1",
+            rusqlite::params![task.job_id, now],
+        )?;
+        event(
+            connection,
+            Some(&task.job_id),
+            Some(&id),
+            "claimed",
+            &serde_json::json!({"owner": worker, "epoch": task.epoch}),
+            now,
+        )?;
+        let job_id = task.job_id.clone();
+        Ok((Response::Task(Some(task)), Some(job_id)))
+    } else {
+        Ok((Response::Task(None), None))
+    }
+}
+
+fn retry_job(connection: &Connection, job: Option<&Job>, job_id: &str, now: i64) -> Result<usize> {
+    let count = if job.is_some_and(|job| !job.cancel_requested) {
+        let mut statement =
+            connection.prepare("SELECT id FROM tasks WHERE job_id=?1 AND state='failed'")?;
+        let ids = statement
+            .query_map([job_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in &ids {
+            connection.execute(
+                "UPDATE tasks SET state='queued',attempt_cap=attempt_cap+1,next_eligible_at=?2,error='',updated_at=?2 WHERE id=?1",
+                rusqlite::params![id, now],
+            )?;
+            dispatch(connection, job_id, id, now)?;
+        }
+        if !ids.is_empty() {
+            connection.execute(
+                "UPDATE jobs SET state='queued',finished_at=NULL,error='',updated_at=?2 WHERE id=?1",
+                rusqlite::params![job_id, now],
+            )?;
+        }
+        ids.len()
+    } else {
+        0
+    };
+    Ok(count)
+}
+
+fn fence_running_tasks(connection: &Connection, now: i64, reason: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE attempts SET state='fenced',finished_at=?1,error=?2 WHERE finished_at IS NULL",
+        rusqlite::params![now, reason],
+    )?;
+    // Fencing is an authority change, not a worker failure. Preserve the
+    // attempt history and give each interrupted task a replacement dispatch.
+    let mut statement = connection.prepare(
+        "UPDATE tasks SET state='queued',epoch=epoch+1,owner=NULL,lease_until=NULL,
+         attempt_cap=attempt_cap+1,next_eligible_at=?1,updated_at=?1,error=?2
+         WHERE state='running' RETURNING job_id,id",
+    )?;
+    let interrupted = statement
+        .query_map(rusqlite::params![now, reason], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (job, task) in interrupted {
+        dispatch(connection, &job, &task, now)?;
+    }
+    Ok(())
 }
 
 fn finish_attempt(
@@ -281,12 +524,26 @@ fn finish_attempt(
     Ok(())
 }
 
-fn submit(connection: &Connection, job: &NewJob, tasks: &[NewTask], now: i64) -> Result<()> {
+fn submit(connection: &Connection, job: &NewJob, tasks: &[NewTask], now: i64) -> Result<String> {
+    let authority = read::get_authority(connection)?;
+    ensure!(
+        authority.submissions_enabled,
+        "submissions are disabled during authority cutover"
+    );
     ensure!(
         !job.id.is_empty() && !job.operation.is_empty(),
         "job id and operation are required"
     );
     ensure!(tasks.len() <= 10000, "job exceeds 10000 tasks");
+    if let Some(request_id) = &job.request_id {
+        ensure!(
+            !request_id.trim().is_empty(),
+            "request_id must not be empty when provided"
+        );
+        if let Some(existing) = read::get_job_by_request(connection, &job.owner, request_id)? {
+            return Ok(existing.id);
+        }
+    }
     ensure!(
         read::get_job(connection, &job.id)?.is_none(),
         "job already exists; retry with its original operation key"
@@ -294,6 +551,10 @@ fn submit(connection: &Connection, job: &NewJob, tasks: &[NewTask], now: i64) ->
     if let Some(parent) = &job.parent_id {
         let parent = read::get_job(connection, parent)?
             .ok_or_else(|| anyhow::anyhow!("parent job does not exist"))?;
+        ensure!(
+            parent.owner == job.owner,
+            "parent job belongs to a different owner"
+        );
         ensure!(
             !parent.cancel_requested && parent.finished_at.is_none(),
             "parent job is no longer active"
@@ -329,8 +590,19 @@ fn submit(connection: &Connection, job: &NewJob, tasks: &[NewTask], now: i64) ->
         }
         ensure!(admitted.len() > before, "task dependency cycle");
     }
-    connection.execute("INSERT INTO jobs(id,parent_id,operation,metadata,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
-        rusqlite::params![job.id,job.parent_id,job.operation,serde_json::to_string(&job.metadata)?,now])?;
+    connection.execute(
+        "INSERT INTO jobs(id,parent_id,operation,metadata,created_at,updated_at,owner,generation,request_id) VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8)",
+        rusqlite::params![
+            job.id,
+            job.parent_id,
+            job.operation,
+            serde_json::to_string(&job.metadata)?,
+            now,
+            job.owner,
+            authority.generation,
+            job.request_id
+        ],
+    )?;
     for task in tasks {
         connection.execute("INSERT INTO tasks(id,job_id,operation,pool,input,priority,next_eligible_at,attempt_cap,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
             rusqlite::params![task.id,job.id,task.operation,task.pool,serde_json::to_string(&task.input)?,task.priority,task.next_eligible_at,task.attempt_cap,now])?;
@@ -349,10 +621,10 @@ fn submit(connection: &Connection, job: &NewJob, tasks: &[NewTask], now: i64) ->
         Some(&job.id),
         None,
         "submitted",
-        &serde_json::json!({"tasks":tasks.len()}),
+        &serde_json::json!({"tasks":tasks.len(),"owner":job.owner,"generation":authority.generation}),
         now,
     )?;
-    Ok(())
+    Ok(job.id.clone())
 }
 
 fn event(

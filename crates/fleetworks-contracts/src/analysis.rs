@@ -7,6 +7,7 @@ use std::fmt;
 mod charts;
 mod exploration;
 mod products;
+mod provenance;
 mod selection;
 
 pub use charts::ChartData;
@@ -26,6 +27,12 @@ pub use products::ProductBuildPublication;
 pub use products::ProductStatus;
 pub use products::ProfileColumn;
 pub use products::PublishedProduct;
+pub use provenance::EvidenceResolution;
+pub use provenance::EvidenceUnavailableReason;
+pub use provenance::FindingProducer;
+pub use provenance::FindingProvenance;
+pub use provenance::FindingRole;
+pub use provenance::UNKNOWN_PROVENANCE;
 pub use selection::ModelActivation;
 pub use selection::ModelActivationStatus;
 pub use selection::ModelRejection;
@@ -550,6 +557,9 @@ pub struct Finding {
     pub data: Option<FindingData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chart: Option<ChartData>,
+    /// Durable provenance bound when saved. Absent on legacy receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<FindingProvenance>,
 }
 
 impl Finding {
@@ -569,6 +579,7 @@ impl Finding {
             limitations: Vec::new(),
             data: None,
             chart: None,
+            provenance: None,
         }
     }
 
@@ -576,6 +587,47 @@ impl Finding {
     pub fn with_stage(mut self, stage: Stage) -> Self {
         self.stage = stage;
         self
+    }
+
+    #[must_use]
+    pub fn with_provenance(mut self, provenance: FindingProvenance) -> Self {
+        self.provenance = Some(provenance);
+        self
+    }
+
+    /// Collect all cited row IDs from this finding and its chart marks in
+    /// deterministic first-seen order.
+    #[must_use]
+    pub fn collected_evidence_ids(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut ids = Vec::new();
+        for id in &self.evidence {
+            if seen.insert(id.as_str()) {
+                ids.push(id.clone());
+            }
+        }
+        if let Some(chart) = &self.chart {
+            for mark in &chart.marks {
+                for id in &mark.evidence {
+                    if seen.insert(id.as_str()) {
+                        ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Return bound provenance or an explicit `unknown` fallback for legacy receipts.
+    #[must_use]
+    pub fn resolved_provenance(&self) -> FindingProvenance {
+        self.provenance.clone().unwrap_or_else(|| {
+            FindingProvenance::unknown(
+                self.method.clone(),
+                self.coverage,
+                self.collected_evidence_ids(),
+            )
+        })
     }
 }
 
@@ -947,7 +999,14 @@ pub enum AnalysisResponse {
     Run(AnalysisRun),
     Latest(Option<AnalysisRun>),
     Evidence(AnalysisRow),
-    UploadTicket { upload_id: String },
+    EvidenceUnavailable {
+        reason: EvidenceUnavailableReason,
+        row_id: String,
+        revision: String,
+    },
+    UploadTicket {
+        upload_id: String,
+    },
 }
 
 fn validate_profile_scope(scope: &AnalysisScope) -> Result<(), AnalysisContractError> {
@@ -1013,14 +1072,22 @@ fn validate_request_id(value: &str) -> Result<(), AnalysisContractError> {
 
 #[cfg(test)]
 mod tests {
+    use super::AnalysisCoverage;
     use super::AnalysisRequest;
     use super::AnalysisResponse;
     use super::AnalysisRun;
     use super::AnalysisScope;
+    use super::CoverageMethod;
     use super::CsvDelimiter;
     use super::CsvUploadRequest;
     use super::DatasetKey;
+    use super::EvidenceResolution;
+    use super::EvidenceUnavailableReason;
     use super::ExplorationContext;
+    use super::Finding;
+    use super::FindingProducer;
+    use super::FindingProvenance;
+    use super::FindingRole;
     use super::Lens;
     use super::ProductBuildAttempt;
     use super::ProductBuildConfig;
@@ -1031,6 +1098,7 @@ mod tests {
     use super::SelectionReceipt;
     use super::StageReceipt;
     use super::MAX_ANALYSIS_CSV_BYTES;
+    use super::UNKNOWN_PROVENANCE;
 
     #[test]
     fn product_build_response_variants_keep_the_wire_value_shape() {
@@ -1172,5 +1240,88 @@ mod tests {
             CsvDelimiter::Auto,
         )
         .is_err());
+    }
+
+    #[test]
+    fn legacy_findings_preserve_explicit_unknown_provenance_and_bound_provenance_round_trips() {
+        let legacy = serde_json::json!({
+            "stage": "analyze",
+            "title": "Legacy finding",
+            "detail": "Computed before provenance binding.",
+            "method": "Legacy reducer v1",
+            "verification": "verified",
+            "evidence": ["row-1", "row-2"]
+        });
+        let decoded: Finding = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(decoded.provenance.is_none());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+
+        let fallback = decoded.resolved_provenance();
+        assert_eq!(fallback.owner, UNKNOWN_PROVENANCE);
+        assert_eq!(fallback.revision, UNKNOWN_PROVENANCE);
+        assert_eq!(fallback.method, "Legacy reducer v1");
+        assert!(fallback.roles.is_empty());
+        assert_eq!(fallback.evidence_ids, ["row-1", "row-2"]);
+        assert_eq!(fallback.producer, FindingProducer::Unknown);
+
+        let partial: FindingProvenance = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(partial.owner, UNKNOWN_PROVENANCE);
+        assert_eq!(partial.revision, UNKNOWN_PROVENANCE);
+        assert_eq!(partial.method, UNKNOWN_PROVENANCE);
+        assert_eq!(partial.producer, FindingProducer::Unknown);
+
+        let bound = FindingProvenance::new(
+            "ws-owner-1".to_owned(),
+            "rev-immutable-1".to_owned(),
+            "Weekly change v1".to_owned(),
+            vec![
+                FindingRole::new("order".to_owned(), "event_time".to_owned()),
+                FindingRole::new("group".to_owned(), "region".to_owned()),
+                FindingRole::new("target".to_owned(), "delivery_minutes".to_owned()),
+            ],
+            Some(AnalysisCoverage::new(
+                CoverageMethod::FullScan,
+                48_000,
+                Some(48_000),
+            )),
+            vec!["row-1".to_owned(), "row-2".to_owned()],
+            FindingProducer::NeuralPolicy {
+                model: Some("deep-sets-sample-v1:test".to_owned()),
+            },
+        );
+        let with_bound = decoded.with_provenance(bound.clone());
+        let encoded = serde_json::to_value(&with_bound).unwrap();
+        let reparsed: Finding = serde_json::from_value(encoded).unwrap();
+        assert_eq!(reparsed.provenance.as_ref(), Some(&bound));
+        assert_eq!(reparsed.resolved_provenance(), bound);
+    }
+
+    #[test]
+    fn evidence_unavailable_status_round_trips_without_substitution() {
+        let resolution = EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::SourceExpiredOrRemoved,
+            "42".to_owned(),
+            "rev-expired".to_owned(),
+        );
+        assert!(resolution.is_unavailable());
+        let wire = serde_json::to_value(&resolution).unwrap();
+        assert_eq!(wire["status"], "unavailable");
+        assert_eq!(wire["reason"], "source_expired_or_removed");
+        assert_eq!(
+            serde_json::from_value::<EvidenceResolution>(wire).unwrap(),
+            resolution
+        );
+
+        let response = AnalysisResponse::EvidenceUnavailable {
+            reason: EvidenceUnavailableReason::RevisionChanged,
+            row_id: "42".to_owned(),
+            revision: "rev-old".to_owned(),
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["response"], "evidence_unavailable");
+        assert_eq!(
+            serde_json::from_value::<AnalysisResponse>(wire).unwrap(),
+            response
+        );
     }
 }

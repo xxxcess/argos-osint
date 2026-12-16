@@ -18,6 +18,7 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
@@ -260,6 +261,7 @@ fn recent_bucket<Key: Copy + Ord>(
 /// Accumulates bounded statistics from the authorized pages of a single revision.
 /// The caller reconciles the final row count at EOF before producing a result.
 pub struct FullSource {
+    roles: Vec<FindingRole>,
     dataset: DatasetRef,
     columns: Vec<(usize, ColumnSummary)>,
     groups: BTreeMap<String, GroupSummary>,
@@ -320,6 +322,7 @@ impl FullSource {
             pca::Projection::new(scope, &dataset, columns.iter().map(|&(index, _)| index))
         });
         Ok(Self {
+            roles: super::scope_roles(scope),
             dataset,
             columns,
             groups: BTreeMap::new(),
@@ -1135,9 +1138,9 @@ impl FullSource {
             .collect();
         if candidates.is_empty()
             || candidates.iter().any(|candidate| {
-                !expected
-                    .iter()
-                    .any(|finding| reproduces_finding(finding, candidate))
+                !expected.iter().any(|finding| {
+                    reproduces_finding(finding, candidate, &self.dataset.revision, &self.roles)
+                })
             })
         {
             return Err(

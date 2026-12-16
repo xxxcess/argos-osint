@@ -1,0 +1,65 @@
+# Fleetworks Component Readiness (>85% / ≥90 Evidence Points)
+
+- **Spec date:** 2026-12-15
+- **PR base branch:** `codex/analytical-presentation` (stacked on `#140` → `#141` → `#142`; `origin/nightly` at `aeb2333c04acaa6b95b8d1f58bd1dfa5548591e5`, `#142` head at `155ba3d0d5297589fdfb75849a0bc2be66fcf418`)
+- **Verification mode:** GitHub CI first (exact-head hosted runs and artifacts for Linux x86_64, Intel Mac, Apple Silicon, and Web; scoped local unit/contract tests for iteration; physical-host checks only when authorized)
+- **Evidence kit:** `gates.json`, `ledger.json`, `readiness.py`, `test_readiness.py` in this directory
+
+## Outcome, non-goals, and exit contract
+
+- **Requested outcome:** Demonstrate at least **90 of 100** evidence points in each of all **11 components** (`VAL`, `JOB`, `ING`, `STU`, `EVD`, `VIG`, `MOD`, `AST`, `BBK`, `UI`, `PKG`) on one integrated release candidate, with **zero** open critical or high-severity defects and **zero** missing mandatory evidence. The lowest component score determines the product result.
+- **Scoring rubric:** Five mandatory gates per component (`25`, `20`, `20`, `15`, `10` = `90` points) plus one extension gate (`10` points). All-or-nothing per gate; no partial credit, rounding up, or scope reduction. A failed mandatory gate blocks release even if extension points bring the total to 90.
+- **Non-goals:** Changing required CI checks to make a score pass; tuning on sealed evaluation panels; discarding existing workstation state to simplify cutover; modifying `.github/` outside Code Architect ownership; editing the user's dirty root checkout.
+
+## What PRs #140–#142 already landed (delta over `origin/nightly` `aeb2333c`)
+
+| PR | Branch / Head | Landed behavior | Remaining gaps for readiness |
+| --- | --- | --- | --- |
+| **#140** | `codex/fleetworks-beta-qualification` (`ecf1a0e8`) | Offline `compare-sampled-fields` alternatives & abstention-stage distinction (`recommendation.rs`, `sampled_stream.rs`); Vigil development challenge (`tools/watch-trainer/challenge.py`, baseline 125/200 omitted positive links); 48k-row `verify_delivery_recovery` test covering lost-ack replay, stale-revision `409`, and cross-workstation `404` isolation (`dataset_studio.rs`); cached/staged app Assistant pack verification in `fleetworks_quick_start.py`. | Apple Silicon Assistant pack CI job cancelled at review; production STU selection & Vigil policies unchanged; JOB/ING/EVD/PKG Slice 01–02 fault & baseline harnesses still needed. |
+| **#141** | `codex/guided-analysis` (`132e25eb`) | Guided source exploration (`analysis_views/{brief,guide}.rs`), `inbox_qa/guide.rs`, Vigil replay (`watch/replay.rs`), `EvidenceGuide.tsx` in Intel Web, and native fixture additions (`native_fixture.rs`). | Intel Mac and final integrated fixtures pending; AST-1..5 grounding/fault/120-prompt evals still needed. |
+| **#142** | `codex/analytical-presentation` (`155ba3d0`) | Shared presentation modules (`presentation/{comparison,evidence_inspector,visual_primitives}.rs`), chapter navigation for Vigil & BBK (`bbk_timeline.rs`, `watch/replay.rs`), routine-work views (`backend_views.rs`, `data_catalog.rs`, `workstation_status.rs`), paired counts & original citations in published briefs. | Shared evidence navigation still needs full BBK/Assistant parity; `1364×1024` capture matrix, enlarged-text accessibility, and 50-switch latency benchmark still needed. |
+
+## Delivery slices
+
+### Slice 01 — Baseline and reservation (`in_progress`)
+- **Can start when:** Immediately.
+- **Scope:** Pin inputs and baseline timings across `VAL`, `JOB`, `ING`, `EVD`, `STU`, `VIG`, `MOD`, `AST`, `BBK`, `UI`, `PKG`; land this readiness plan and `readiness.py` evidence kit; add split/cluster overlap auditor (`VAL-1`/`VAL-2`) and 3-target manifest/asset/arch validator (`PKG-1`); establish SurrealDB job dispatch baseline (`JOB-4`), 100-ref evidence open baseline (`EVD-4`), and 1 GiB ingest baseline (`ING-4`); wire Journey A & B smoke checkpoints; close cancelled #140 Apple Silicon Assistant CI coverage.
+- **Merge evidence & rollback:** Instrumentation on/off yields identical outputs; additive harnesses/tools are independently reversible.
+
+### Slice 02 — Reliability (`pending`)
+- **Can start when:** Slice 01 baseline is pinned.
+- **Scope:**
+  - **JOB (`JOB-1..5`):** Tenant `owner`, `generation`, logical `request_id`, and keyset pagination in `crates/fleetworks-jobs`; read-only shadow comparisons; 1,000-job/10-worker duplicate+stale-lease replay; 25-trial/boundary crash injection; single-writer fresh-init/upgrade-fence/rollback proofs.
+  - **ING (`ING-1..5`):** Resumable batches keyed by `(owner, digest, revision, committed_offset)` rejecting changed inputs on resume; 100 MiB & 1 GiB differential parser checks; 10%/50%/95% interrupt + disk-full + cancel-during-indexing fault tests; ≥15% 1 GiB throughput improvement within RSS/p95 budgets.
+  - **EVD (`EVD-1..5`):** Bind `owner`, `revision`, ordered `roles`, `producer`, explicit `unavailable` status, and legacy-receipt `unknown` compatibility in `fleetworks-contracts`; 30-brief independent recomputation; restart replay idempotency; owner-switch/revocation/revision-change isolation.
+  - **PKG (`PKG-1..5`):** Interrupted download, bad cache, low disk, upgrade/backup/restore/rollback fault tests across macOS and Linux packages.
+- **Merge evidence & rollback:** Keep one active writer; disable new submissions during cutover; roll back only after fencing workers and reconciling committed outputs.
+
+### Slice 03 — Analytical coverage (`pending`)
+- **Can start when:** EVD role IDs and ING revision fences are ready.
+- **Scope:** Switchable typed calendar/numeric decoding, high-cardinality group recounts, conflict disclosure (e.g. Gapminder `KOR/410`), and shared bounded `K≤3` proposal enumerator with candidate IDs and rejection stages (`STU-1..5`); boundary suite (`255`, `256`, `257`, `4,096`, `4,097`, `48,000` rows + `16 MiB`); `K=1` baseline equivalence.
+- **Merge evidence & rollback:** Restore old decoder, `K=1`, and bundled checkpoint independently.
+
+### Slice 04 — Device and model quality (`pending`)
+- **Can start when:** Sealed evaluation splits (`VAL-1`) are frozen.
+- **Scope:**
+  - **VIG (`VIG-1..5`):** Bounded past-only summary by scoped job & host at equal memory; 5-seed matched-cost comparison; reduce omitted positive links from `125/200` to `≤20/200` without future leakage; stress-replay, stop-ack, and 8-hour soak harnesses.
+  - **MOD (`MOD-1..5`):** Unified `bundled`/`staged`/`loaded`/`fallback` identity & decision receipts across Complete Dense, Sampled Dense, Vigil, BBK, and Assistant plus Oracle fit/split receipts; rollback to `previous` on failed activation/interrupted install; 5-seed stochastic recipes; independent qualification receipt gate and revocation tests.
+- **Merge evidence & rollback:** Restore known-good weights and bounded state on failure.
+
+### Slice 05 — Consumer integration (`pending`)
+- **Can start when:** EVD and MOD receipt schemas are stable.
+- **Scope:**
+  - **AST (`AST-1..5`):** Ground explanations in selected/rejected candidates, uncertainty/abstention reasons, and Vigil gaps; keep General guided and gate typing on admitted context; 120-prompt unseen eval, 30-case fault suite, and ≤2s visible cancellation.
+  - **BBK (`BBK-1..5`):** Shell-free local MoE pack install/remove with manifest/SHA-256 checks; 100 mirrored Classic pairs (200 matches); corrupt/remove restart fallback and digest restore.
+  - **UI (`UI-1..5`):** Shared evidence navigation across Studio, Vigil, Assistant, and BBK; explicit Jobs loaded-page filtering or server-side search; `1364×1024`, `1280×800`, `640×480` Rune captures + a11y trees; 50-warm-route-switch latency benchmark (`p95 < 250 ms`); enlarged-text support.
+- **Merge evidence & rollback:** Retain guided General, offline operation, and explicit fallback; revert individual view or pack changes independently.
+
+### Slice 06 — Qualification (`pending`)
+- **Can start when:** Integrated candidate SHA, binaries, and model hashes are frozen.
+- **Scope:** Run sealed `VAL` graders (`qualification.py`, `holdout_v2.py`), 10-participant/OS uncoached Journey A & B studies, and clean-machine `PKG` installs across Linux x86_64, Intel Mac, and Apple Silicon. Populate a fresh `ledger.json` for the frozen SHA, triage all critical/high blockers, and run `python3 readiness.py ledger.json` (must exit `0`, minimum score `≥90`).
+- **Merge evidence & rollback:** Reopen all affected checks after any fix. A failed sealed panel becomes development evidence; reserve a new panel before any new superiority claim.
+
+## Next step
+
+Complete Slice 01–02 implementation branches (`swarm/plan-kit`, `swarm/jobs-author`, `swarm/ing-evd-author`, `swarm/pkg-val-author`), verify via `@verifier`, and integrate onto `codex/analytical-presentation` for hosted GitHub CI verification.

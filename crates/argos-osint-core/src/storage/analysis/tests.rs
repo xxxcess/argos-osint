@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use fleetworks_contracts::analysis::{
-    AnalysisRequest, AnalysisRun, CsvDelimiter, CsvUploadRequest, Lens, RunMode, RunStatus, Stage,
-    StageReceipt, StageStatus,
+    AnalysisCoverage, AnalysisRequest, AnalysisRun, CoverageMethod, CsvDelimiter, CsvUploadRequest,
+    EvidenceResolution, EvidenceUnavailableReason, Finding, FindingProducer, FindingRole, Lens,
+    RunMode, RunStatus, Stage, StageReceipt, StageStatus, Verification, UNKNOWN_PROVENANCE,
 };
 use fleetworks_contracts::bbk::{Command, DecisionSource, RosterEntry, Ruleset, UnitKind};
 use sha2::{Digest, Sha256};
@@ -465,5 +467,452 @@ async fn csv_import_resource_measurement() {
         "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={}",
         elapsed.as_millis(),
         peak.load(Ordering::Relaxed)
+    );
+}
+
+async fn digest_all_rows(repo: &Repository, owner: &str, scope: &AnalysisScope) -> (u64, String) {
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut hasher = Sha256::new();
+    loop {
+        let page = rows(
+            repo,
+            owner,
+            scope,
+            cursor.as_deref(),
+            MAX_ANALYSIS_PAGE_ROWS,
+        )
+        .await
+        .unwrap();
+        for row in page.rows {
+            assert!(
+                seen.insert(row.id.clone()),
+                "duplicate row id {} for owner {owner}",
+                row.id
+            );
+            hasher.update(row.id.as_bytes());
+            hasher.update(b":");
+            for cell in &row.values {
+                if let Some(value) = cell {
+                    hasher.update(value.as_bytes());
+                }
+                hasher.update(b"\x1f");
+            }
+            hasher.update(b"\n");
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    (seen.len() as u64, format!("{:x}", hasher.finalize()))
+}
+
+#[tokio::test]
+async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs() {
+    use std::fmt::Write;
+
+    #[derive(SurrealValue)]
+    struct StoredCheckpoint {
+        ready: bool,
+        rows_written: i64,
+        committed_offset: Option<i64>,
+        source_hash: String,
+        revision: String,
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("resumable.csv");
+    let repo = repo(root.path()).await;
+    let total_rows: u64 = 2_000;
+    let mut data = String::from("item,group,value,note\n");
+    for number in 1..=total_rows {
+        writeln!(
+            data,
+            "item-{number:04},grp-{},{},\"quoted,{number}\"",
+            number % 7,
+            number * 3,
+        )
+        .unwrap();
+    }
+    std::fs::write(&path, &data).unwrap();
+    let upload = request(data.as_bytes(), CsvDelimiter::Comma);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let clean = import_csv(&repo, "owner-clean", &upload, &path, cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(clean.row_count, Some(total_rows));
+    let clean_scope = AnalysisScope::new(clean.key.clone(), clean.revision.clone());
+    let (clean_count, clean_digest) = digest_all_rows(&repo, "owner-clean", &clean_scope).await;
+    assert_eq!(clean_count, total_rows);
+
+    let scenarios = [
+        (
+            "owner-fault-10",
+            csv::CsvImportFaults {
+                interrupt_after_rows: Some(total_rows / 10),
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            false,
+        ),
+        (
+            "owner-fault-50",
+            csv::CsvImportFaults {
+                interrupt_after_rows: Some(total_rows / 2),
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            true,
+        ),
+        (
+            "owner-fault-95",
+            csv::CsvImportFaults {
+                interrupt_after_rows: Some((total_rows * 95) / 100),
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            false,
+        ),
+        (
+            "owner-fault-disk-full",
+            csv::CsvImportFaults {
+                disk_full_after_rows: Some(total_rows / 4),
+                ..Default::default()
+            },
+            CsvImportError::Capacity,
+            false,
+        ),
+        (
+            "owner-fault-cancel-publish",
+            csv::CsvImportFaults {
+                cancel_before_publish: true,
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            false,
+        ),
+    ];
+
+    for (owner, faults, expected_error, test_changed_input) in scenarios {
+        let error = csv::import_csv_with_faults(
+            &repo,
+            owner,
+            &upload,
+            &path,
+            cancel.clone(),
+            None,
+            None,
+            faults,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CsvImportError>(),
+            Some(&expected_error),
+            "scenario {owner}"
+        );
+
+        let dataset_id = hash(&["workstation-csv-v1", owner, &clean.revision]);
+        let key = DatasetKey::Csv {
+            id: dataset_id.clone(),
+        };
+        assert!(
+            dataset(&repo, owner, &key).await.unwrap().is_none(),
+            "incomplete revision must stay unpublished for {owner}"
+        );
+
+        let mut checkpoint_out = repo
+            .db()
+            .query(
+                "SELECT ready, rows_written, committed_offset, source_hash, revision
+                 FROM ONLY $row WHERE owner=$owner",
+            )
+            .bind(("row", rid("analysis_dataset", &dataset_id)))
+            .bind(("owner", owner.to_owned()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let checkpoint: StoredCheckpoint = checkpoint_out
+            .take::<Option<StoredCheckpoint>>(0)
+            .unwrap()
+            .expect("persisted checkpoint row");
+        assert!(!checkpoint.ready);
+        assert!(checkpoint.rows_written > 0);
+        assert!(
+            checkpoint.committed_offset.is_some_and(|offset| offset > 0),
+            "committed_offset must be persisted for {owner}"
+        );
+        assert_eq!(checkpoint.source_hash, upload.sha256);
+        assert_eq!(checkpoint.revision, clean.revision);
+
+        if test_changed_input {
+            // Mutate staged bytes without changing file size: resume must reject.
+            let mut mutated = data.as_bytes().to_vec();
+            let last_idx = mutated.len() - 3;
+            mutated[last_idx] = if mutated[last_idx] == b'0' {
+                b'9'
+            } else {
+                b'0'
+            };
+            std::fs::write(&path, &mutated).unwrap();
+            let err = import_csv(&repo, owner, &upload, &path, cancel.clone(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<CsvImportError>(),
+                Some(&CsvImportError::Integrity)
+            );
+            assert!(dataset(&repo, owner, &key).await.unwrap().is_none());
+
+            // Restore exact bytes, then tamper committed_offset: resume must reject.
+            std::fs::write(&path, &data).unwrap();
+            repo.db()
+                .query("UPDATE $row SET committed_offset=$bad WHERE !ready RETURN NONE")
+                .bind(("row", rid("analysis_dataset", &dataset_id)))
+                .bind(("bad", checkpoint.committed_offset.unwrap() - 1))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let err = import_csv(&repo, owner, &upload, &path, cancel.clone(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<CsvImportError>(),
+                Some(&CsvImportError::Integrity)
+            );
+            assert!(dataset(&repo, owner, &key).await.unwrap().is_none());
+        }
+
+        let recovered = import_csv(&repo, owner, &upload, &path, cancel.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(recovered.revision, clean.revision);
+        assert_eq!(recovered.row_count, Some(total_rows));
+        let recovered_scope = AnalysisScope::new(recovered.key, recovered.revision);
+        let (count, digest) = digest_all_rows(&repo, owner, &recovered_scope).await;
+        assert_eq!(count, total_rows, "missing/duplicate rows for {owner}");
+        assert_eq!(digest, clean_digest, "digest mismatch for {owner}");
+    }
+}
+
+#[tokio::test]
+async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo(root.path()).await;
+    let db = repo.db();
+    bootstrap::ensure_network_identity(db).await.unwrap();
+    job_dispatch::enable_pool(db, POOL).await.unwrap();
+
+    let current = dataset(&repo, "owner-evd", &DatasetKey::Actors)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut scope = AnalysisScope::new(current.key, current.revision.clone());
+    scope.order_field = Some("source_id".to_owned());
+    scope.group_field = Some("country_of_origin".to_owned());
+    scope.fields = vec!["name".to_owned(), "actor_type".to_owned()];
+
+    let mut plan = AnalysisRun::new(
+        "analysis-provenance-job".to_owned(),
+        scope.clone(),
+        Lens::Spectrum,
+        RunMode::Stage(Stage::Extract),
+    );
+    let mut extract = StageReceipt::new(Stage::Extract, StageStatus::Complete);
+    extract.coverage = Some(AnalysisCoverage::new(
+        CoverageMethod::FullScan,
+        12,
+        Some(12),
+    ));
+    plan.receipts.push(extract);
+    let mut finding = Finding::new(
+        "Actor summary".to_owned(),
+        "12 actors observed.".to_owned(),
+        "Spectrum profile v1".to_owned(),
+        Verification::Observed,
+    );
+    finding.stage = Stage::Extract;
+    finding.evidence = vec!["actor-1".to_owned(), "actor-2".to_owned()];
+    plan.findings.push(finding);
+
+    let now = chrono::Utc::now();
+    let job = jobs::NewJob {
+        id: &plan.job_id,
+        kind: "analysis",
+        operation: POOL,
+        parent: None,
+        created_at: now,
+    };
+    let task = jobs::NewTask {
+        id: "analysis-provenance-task",
+        job: &plan.job_id,
+        pool: POOL,
+        operation: POOL,
+        priority: 50,
+        deps: Vec::new(),
+        input_hash: "fixture-provenance",
+        created_at: now,
+    };
+    run_tx(db, RetryPolicy::default(), |tx| {
+        let (job, task, plan) = (&job, &task, &plan);
+        async move {
+            assert!(job_dispatch::submit_in(&tx, job, task).await?);
+            insert_run_in(&tx, "owner-evd", plan).await
+        }
+    })
+    .await
+    .unwrap();
+
+    let delivery = job_dispatch::claim_ready(db, POOL, "relay", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let job_dispatch::DeliveryClaim::Claimed(lease) = job_dispatch::claim_delivery(
+        db,
+        &delivery.envelope,
+        "worker",
+        60,
+        now,
+        "claim-provenance",
+    )
+    .await
+    .unwrap() else {
+        panic!("expected delivery claim");
+    };
+    assert!(save_run_for_worker(&repo, &lease, &plan, true)
+        .await
+        .unwrap());
+
+    let saved = read_run(&repo, "owner-evd", &plan.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let provenance = saved.findings[0]
+        .provenance
+        .as_ref()
+        .expect("bound finding provenance");
+    assert_eq!(provenance.owner, "owner-evd");
+    assert_eq!(provenance.revision, current.revision);
+    assert_eq!(provenance.method, "Spectrum profile v1");
+    assert_eq!(
+        provenance.roles,
+        vec![
+            FindingRole::new("order".to_owned(), "source_id".to_owned()),
+            FindingRole::new("group".to_owned(), "country_of_origin".to_owned()),
+            FindingRole::new("field".to_owned(), "name".to_owned()),
+            FindingRole::new("field".to_owned(), "actor_type".to_owned()),
+        ]
+    );
+    assert_eq!(
+        provenance.coverage,
+        Some(AnalysisCoverage::new(
+            CoverageMethod::FullScan,
+            12,
+            Some(12),
+        ))
+    );
+    assert_eq!(provenance.evidence_ids, ["actor-1", "actor-2"]);
+    assert_eq!(provenance.producer, FindingProducer::ExplicitRun);
+
+    // Strip provenance from stored JSON to verify legacy receipt compatibility.
+    let mut legacy_run = saved.clone();
+    legacy_run.findings[0].provenance = None;
+    let legacy_json = serde_json::to_string(&legacy_run).unwrap();
+    assert!(!legacy_json.contains("\"provenance\""));
+    db.query("UPDATE $row SET payload=$payload RETURN NONE")
+        .bind(("row", rid("analysis_run", &plan.job_id)))
+        .bind(("payload", legacy_json))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let legacy = read_run(&repo, "owner-evd", &plan.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(legacy.findings[0].provenance.is_none());
+    let resolved = legacy.findings[0].resolved_provenance();
+    assert_eq!(resolved.owner, UNKNOWN_PROVENANCE);
+    assert_eq!(resolved.revision, UNKNOWN_PROVENANCE);
+    assert_eq!(resolved.producer, FindingProducer::Unknown);
+}
+
+#[tokio::test]
+async fn resolve_evidence_returns_explicit_unavailable_for_expired_changed_or_other_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("evidence.csv");
+    let repo = repo(root.path()).await;
+    let csv = b"id,region,value\n1,North,42\n2,South,17\n";
+    std::fs::write(&path, csv).unwrap();
+    let upload = request(csv, CsvDelimiter::Comma);
+    let dataset_ref = import_csv(
+        &repo,
+        "owner-a",
+        &upload,
+        &path,
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
+    .unwrap();
+    let scope = AnalysisScope::new(dataset_ref.key.clone(), dataset_ref.revision.clone());
+
+    let available = runs::resolve_evidence(&repo, "owner-a", &scope, "1")
+        .await
+        .unwrap();
+    assert!(matches!(available, EvidenceResolution::Available { .. }));
+
+    // Different owner: explicit Unavailable, zero cross-owner substitution.
+    let other_owner = runs::resolve_evidence(&repo, "owner-b", &scope, "1")
+        .await
+        .unwrap();
+    assert_eq!(
+        other_owner,
+        EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::SourceExpiredOrRemoved,
+            "1".to_owned(),
+            dataset_ref.revision.clone(),
+        )
+    );
+
+    // Changed revision: explicit RevisionChanged, no substitution.
+    let stale_scope = AnalysisScope::new(dataset_ref.key.clone(), "stale-revision".to_owned());
+    let changed = runs::resolve_evidence(&repo, "owner-a", &stale_scope, "1")
+        .await
+        .unwrap();
+    assert_eq!(
+        changed,
+        EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::RevisionChanged,
+            "1".to_owned(),
+            "stale-revision".to_owned(),
+        )
+    );
+
+    // Expired/removed source: delete dataset row and verify explicit Unavailable.
+    let DatasetKey::Csv { id } = &dataset_ref.key else {
+        panic!("expected CSV dataset key");
+    };
+    repo.db()
+        .query("DELETE $row RETURN NONE")
+        .bind(("row", rid("analysis_dataset", id)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let expired = runs::resolve_evidence(&repo, "owner-a", &scope, "1")
+        .await
+        .unwrap();
+    assert_eq!(
+        expired,
+        EvidenceResolution::unavailable(
+            EvidenceUnavailableReason::SourceExpiredOrRemoved,
+            "1".to_owned(),
+            dataset_ref.revision,
+        )
     );
 }

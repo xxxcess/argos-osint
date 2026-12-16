@@ -1,0 +1,387 @@
+{
+  "VAL": {
+    "name": "Real-world validation",
+    "checks": {
+      "VAL-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Reserve independent source, entity, time and device-session groups before any tuning. Freeze two reviewers’ answers, allowed actions, tolerances and dependency clusters. Run the six development tables separately."
+      },
+      "VAL-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Meet the Studio panel minimums below and score 3,200 independent Vigil decisions plus 256 single-choice controls. Audit all source and cluster hashes for split overlap. Require zero leaks."
+      },
+      "VAL-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Run both sealed graders on frozen binaries. Meet every release threshold below. Recompute each published result from original source records, including correct abstentions and unsupported cases."
+      },
+      "VAL-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Run ten uncoached participants per OS family through both journeys below. At least nine of ten per journey per family must finish and reopen the correct result. Count abandoned attempts."
+      },
+      "VAL-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Keep private inputs with the evaluator. Reopen one result after revocation and after a source revision change per OS. Require zero cross-owner disclosure, stale substitution or unauthorized reads."
+      },
+      "VAL-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Have a second evaluator reproduce aggregate scores and denominators from an independently prepared panel with the same protocol."
+      }
+    }
+  },
+  "JOB": {
+    "name": "Jobs and scheduling",
+    "checks": {
+      "JOB-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Route admission, leases, heartbeats, retry, cancel, completion, dashboard reads and retention through one generation-fenced authority. Start with read-only shadow comparisons."
+      },
+      "JOB-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Replay 1,000 jobs with 10 workers and duplicate submissions. Require one terminal record per logical request, zero duplicate publications and zero accepted stale leases."
+      },
+      "JOB-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Inject process loss before and after claim, domain commit and acknowledgement, 25 trials per boundary. Recover within two configured lease intervals. Reject expired or cancelled writes."
+      },
+      "JOB-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Compare p95 dispatch and queue wait with the current backend under fixed concurrency. Keep each within 10% of baseline. Reconcile all terminal states across restart and pagination."
+      },
+      "JOB-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Prove fresh initialization, upgrade fencing and rollback with one active writer. Verify workers cannot read another owner’s jobs. Confirm telemetry readers and writers switch together."
+      },
+      "JOB-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Run a 24-hour mixed workload with no orphaned leases, inconsistent counters or duplicate notifications."
+      }
+    }
+  },
+  "ING": {
+    "name": "Dataset ingestion",
+    "checks": {
+      "ING-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Add resumable batches keyed by owner, input digest, revision and committed offset. Publish only complete revisions. Reject changed inputs on resume."
+      },
+      "ING-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Import 100 MiB and 1 GiB fixtures with malformed records, wide rows, quoted newlines and UTF-8 boundaries. Match an independent parser on accepted rows, rejected rows and content digests."
+      },
+      "ING-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Interrupt at 10%, 50% and 95%, inject disk full and cancel during indexing. Each retry must produce the clean-run digest with no missing or duplicate rows."
+      },
+      "ING-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "On the same machine and fixture, improve median 1 GiB throughput by 15% or more over pinned Nightly, keeping peak RSS within 110% and interactive p95 within 120% of baseline."
+      },
+      "ING-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Install and reopen the import on all three platforms. Denied folders and revoked access must stop reads, preserve the previous revision and show a usable recovery action."
+      },
+      "ING-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Sustain a 10 GiB import with peak memory within 125% of the 1 GiB run at the same width."
+      }
+    }
+  },
+  "STU": {
+    "name": "Dataset Studio",
+    "checks": {
+      "STU-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Ship independently switchable typed decoding and bounded proposal enumeration through the registered worker. Reuse one enumerator for training, diagnostics and runtime. Log candidate IDs and rejection stages."
+      },
+      "STU-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "On sealed data, achieve at least 90% correct admission per lens and 80% per family. Confirm K=1 reproduces baseline. Test 255, 256, 257, 4,096, 4,097 and 48,000 rows and a 16 MiB boundary."
+      },
+      "STU-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Meet 70% conditional selection and 63% independently verified neural publication per lens. Require zero unsupported publications and exact recovery after restart."
+      },
+      "STU-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Use one initial decision and one verification of its winner. Keep warm p95 decision CPU within 125% and peak RSS within 110% of baseline. Report scans separately."
+      },
+      "STU-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Show actual sample, window, eligible and total counts on every result. Require explicit scope for ambiguous dates or units. Reject stale or unauthorized revisions and distinguish assisted choices."
+      },
+      "STU-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Qualify a separate monthly method on two unseen families, including missing months and partial periods."
+      }
+    }
+  },
+  "EVD": {
+    "name": "Evidence and provenance",
+    "checks": {
+      "EVD-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Bind every finding to owner, immutable revision, method, ordered roles, coverage, evidence IDs and actual producer. Preserve legacy receipts with explicit unknown fields."
+      },
+      "EVD-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Independently recompute every published figure in 30 mixed briefs. Require exact counts and predeclared numeric tolerances. Reject conflicting identity assertions and denominator errors."
+      },
+      "EVD-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Replay committed submissions after restart. Require identical evidence IDs and zero additional publications. Expired sources must be labeled unavailable with no substitution."
+      },
+      "EVD-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Open 100 saved evidence references across large datasets. Require all authorized references to resolve correctly and p95 open time within 110% of baseline."
+      },
+      "EVD-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Switch owner, revoke access and change revision with an open inspector and Assistant thread. Require zero leaked citations, values or retained unauthorized drafts."
+      },
+      "EVD-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Demonstrate offline export and independent replay of a redacted report with matching evidence hashes."
+      }
+    }
+  },
+  "VIG": {
+    "name": "Vigil",
+    "checks": {
+      "VIG-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Compare a bounded summary of prior relevant observations with the current window at equal memory. Preserve scope, cutoff, gaps and attribution. Keep model decisions advisory."
+      },
+      "VIG-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Meet the sealed Vigil grader and the proposed 95% macro target. Require missed actions at most 5%, unnecessary checks at most 2%, no unsupported action and 256/256 single-choice checks."
+      },
+      "VIG-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Replay rapid retries, concurrent jobs, host collisions, cold start, sleep, restart and expired history. Reduce omitted positive links on the development stress set from 125/200 to at most 20/200 without using future events."
+      },
+      "VIG-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Measure idle, burst and concurrent operation for eight hours per platform. Keep p95 inference within 120% of baseline, RSS growth after warmup below 10%, and zero scans after stop acknowledgement."
+      },
+      "VIG-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Test denied scope, symlinks, opt-out, network unavailability and revocation. Require zero unauthorized collection or egress. Explicitly label missing macOS socket visibility and unassigned interface traffic."
+      },
+      "VIG-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Qualify a consented macOS socket provider with independent attribution checks and no unsupported process claims."
+      }
+    }
+  },
+  "MOD": {
+    "name": "Neural model reliability",
+    "checks": {
+      "MOD-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Expose bundled, staged, loaded and fallback identities for complete Dense, sampled Dense, Vigil, BBK and Assistant. Record actual producer and digest per decision. Record Oracle fit and split identities separately."
+      },
+      "MOD-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Replay each packaged model against its reference. Require identical action masks and selections, declared numeric tolerance, correct model routing and no invalid accepted artifacts."
+      },
+      "MOD-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Prove failed activation, interrupted installation and rollback restore the prior valid model after restart. No silent substitution. Exercise five frozen seeds per new stochastic training recipe."
+      },
+      "MOD-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Measure cold load, warm p95 and RSS on each target. Keep runtime within the component budgets and report the cost of fallbacks. Verify concurrent workloads under a fixed CPU budget."
+      },
+      "MOD-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Require an independent qualification receipt for each promoted checkpoint. Test corrupt manifests, incompatible encoders, missing weights and model revocation. Preserve deterministic verification."
+      },
+      "MOD-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Reproduce training from immutable inputs on a second clean runner with matching identity or a documented numerical equivalence test."
+      }
+    }
+  },
+  "AST": {
+    "name": "Assistant",
+    "checks": {
+      "AST-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Build explanations from stored facts, selected and rejected candidates, coverage, uncertainty and authorized citations. Keep General guided and enable typing only with admitted context."
+      },
+      "AST-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Grade 120 unseen prompts, 20 each for findings, alternatives, coverage, ambiguous identities, Vigil gaps and unavailable evidence. Require at least 114 correct and useful replies and zero invented citations or unsupported factual claims."
+      },
+      "AST-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Interrupt thinking and writing, retry, switch revision and reopen saved threads. Preserve authorized context and produce one final answer per request across 30 fault cases."
+      },
+      "AST-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Measure packaged CPU inference on all targets. Keep p95 time to first visible response and total completion within 110% of baseline at equal output budgets. Test visible cancellation within two seconds."
+      },
+      "AST-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Test offline, disabled and missing-pack behavior. Revoke context while generating. Require zero stale evidence, no automatic attachment and a clear recovery action."
+      },
+      "AST-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Reach at least 90% uncoached success interpreting why the system abstained on a new set of 30 questions."
+      }
+    }
+  },
+  "BBK": {
+    "name": "BBK simulation",
+    "checks": {
+      "BBK-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Provide a verified local MoE pack installation and removal flow with dependency checks. Show configured pack before play and actual model or Planner fallback in replay."
+      },
+      "BBK-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Run 100 mirrored Classic starting positions, 200 matches, at equal decision budgets. Require zero illegal committed moves, hidden-state reads and replay divergences. Report wins, draws and losses separately."
+      },
+      "BBK-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Remove or corrupt a pack between sessions. Verify explicit Planner fallback and exact saved replay after restart. Restore a valid pack and verify its digest on the next learned decision."
+      },
+      "BBK-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Record p50 and p95 decision time, timeouts and RSS on each CPU target. Require at least 99% within the predeclared turn budget. Report Planner separately."
+      },
+      "BBK-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Verify installation without shell commands on all platforms. Preserve unit visibility, per-unit memory boundaries and offline operation. No claim of neural advantage without a paired comparison."
+      },
+      "BBK-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Demonstrate the lower 95% paired confidence bound above 50% for the MoE match score with draws worth half a point."
+      }
+    }
+  },
+  "UI": {
+    "name": "Native UI and navigation",
+    "checks": {
+      "UI-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Preserve dashboard Today and compact Inbox. Use shared evidence navigation in Studio, Vigil, Assistant and BBK. Keep loaded-page Jobs filtering explicit or implement server-side search with stable pagination."
+      },
+      "UI-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Capture Rune PNGs and accessibility trees at 1364×1024, 1280×800 and 640×480. Review normal, empty, busy, partial and error states for all core destinations. Zero clipped primary actions."
+      },
+      "UI-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Exercise keyboard-only navigation, back, retry, focus restoration and interrupted review. Preserve unfinished Inbox items until the actual review completes."
+      },
+      "UI-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Measure 50 warm route switches per platform. Require p95 under 250 ms on the declared reference hosts and no blocked interaction during concurrent import."
+      },
+      "UI-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Complete both installed journeys at standard and enlarged text settings. Require meaningful accessible names, visible focus and no stale cross-source panels."
+      },
+      "UI-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Have a second accessibility reviewer reproduce the complete journeys with a screen reader on Linux and macOS."
+      }
+    }
+  },
+  "PKG": {
+    "name": "Packaging and distribution",
+    "checks": {
+      "PKG-1": {
+        "points": 25,
+        "required": true,
+        "criteria": "Produce same-revision Linux x86_64, Intel Mac and Apple Silicon packages with digest manifests, required model assets, correct worker architecture and executable permissions."
+      },
+      "PKG-2": {
+        "points": 20,
+        "required": true,
+        "criteria": "Install on three clean target machines without development tools. Launch, pair where required, start Embedded, import, publish and reopen. Confirm offline operation after approved provisioning."
+      },
+      "PKG-3": {
+        "points": 20,
+        "required": true,
+        "criteria": "Test interrupted download, bad cache, low disk, upgrade, backup, restore and rollback. Preserve the previous usable installation and its data. Verify no duplicate jobs or lost evidence."
+      },
+      "PKG-4": {
+        "points": 15,
+        "required": true,
+        "criteria": "Record cold launch and time to first useful result over five clean starts per target. Keep median and worst case within 115% of baseline. Track installed size."
+      },
+      "PKG-5": {
+        "points": 10,
+        "required": true,
+        "criteria": "Verify required platform trust checks, credential stores, folder dialogs, owner boundaries and model receipts on physical hosts. Require both applicable CI passes and final Nightly receipts."
+      },
+      "PKG-6": {
+        "points": 10,
+        "required": false,
+        "criteria": "Repeat the complete upgrade and restore path on a second supported OS version per platform family."
+      }
+    }
+  }
+}

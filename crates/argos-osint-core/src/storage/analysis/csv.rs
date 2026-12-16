@@ -474,7 +474,7 @@ struct Batch {
     committed_offset: u64,
     previous_offset: Option<u64>,
     #[cfg(test)]
-    cancel_before_commit: bool,
+    fault_before_commit: Option<CsvImportError>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,7 +531,7 @@ fn stream_batches(
                             committed_offset: last_offset,
                             previous_offset: batch_prev_offset,
                             #[cfg(test)]
-                            cancel_before_commit: false,
+                            fault_before_commit: None,
                         })
                         .map_err(|_| CsvImportError::Cancelled)?;
                     batch_prev_offset = Some(last_offset);
@@ -560,7 +560,7 @@ fn stream_batches(
                 committed_offset: last_offset,
                 previous_offset: batch_prev_offset,
                 #[cfg(test)]
-                cancel_before_commit: false,
+                fault_before_commit: None,
             })
             .map_err(|_| CsvImportError::Cancelled)?;
     }
@@ -646,8 +646,11 @@ async fn save_batch(
                 // A row batch can take long enough for cancellation to arrive
                 // after admission. Roll back the rows and cursor together.
                 #[cfg(test)]
-                if batch.cancel_before_commit {
-                    cancel.store(true, Ordering::Release);
+                match batch.fault_before_commit {
+                    Some(CsvImportError::Cancelled) => cancel.store(true, Ordering::Release),
+                    Some(CsvImportError::Capacity) => return Err(TxError::Abort(CAPACITY.into())),
+                    Some(_) => unreachable!("unexpected batch fault"),
+                    None => {}
                 }
                 if cancel.load(Ordering::Acquire) {
                     return Err(TxError::Abort(CANCELLED.into()));
@@ -668,6 +671,8 @@ pub(super) struct CsvImportFaults {
     pub interrupt_after_rows: Option<u64>,
     /// Simulate disk-full (`CsvImportError::Capacity`) after committing at least this many rows.
     pub disk_full_after_rows: Option<u64>,
+    /// Fail after staging both the rows and byte offset in an open transaction.
+    pub disk_full_during_batch_at_row: Option<u64>,
     /// Set the cancellation token after writing a batch but before commit.
     pub cancel_during_batch_at_row: Option<u64>,
     /// Cancel right before atomic `ready=true` publish.
@@ -823,9 +828,20 @@ async fn import_csv_inner(
             }
             #[cfg(test)]
             let batch = Batch {
-                cancel_before_commit: faults
-                    .and_then(|f| f.cancel_during_batch_at_row)
-                    .is_some_and(|row| batch.last >= row),
+                fault_before_commit: faults.and_then(|f| {
+                    if f.disk_full_during_batch_at_row
+                        .is_some_and(|row| batch.last >= row)
+                    {
+                        Some(CsvImportError::Capacity)
+                    } else if f
+                        .cancel_during_batch_at_row
+                        .is_some_and(|row| batch.last >= row)
+                    {
+                        Some(CsvImportError::Cancelled)
+                    } else {
+                        None
+                    }
+                }),
                 ..batch
             };
             let batch_last = batch.last;

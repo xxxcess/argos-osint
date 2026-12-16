@@ -577,6 +577,15 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
             false,
         ),
         (
+            "owner-fault-capacity-in-transaction",
+            csv::CsvImportFaults {
+                disk_full_during_batch_at_row: Some(total_rows / 4),
+                ..Default::default()
+            },
+            CsvImportError::Capacity,
+            false,
+        ),
+        (
             "owner-fault-disk-full",
             csv::CsvImportFaults {
                 disk_full_after_rows: Some(total_rows / 4),
@@ -680,8 +689,14 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
         if let Some(row) = faults.interrupt_after_rows {
             assert_eq!(checkpoint.rows_written as u64, row, "{owner}");
         }
-        if let Some(row) = faults.cancel_during_batch_at_row {
-            assert!(attempt_cancel.load(std::sync::atomic::Ordering::Acquire));
+        if let Some(row) = faults
+            .cancel_during_batch_at_row
+            .or(faults.disk_full_during_batch_at_row)
+        {
+            assert_eq!(
+                attempt_cancel.load(std::sync::atomic::Ordering::Acquire),
+                faults.cancel_during_batch_at_row.is_some()
+            );
             assert_eq!(checkpoint.rows_written as u64, row - 128);
             // This fixture has one physical line per row plus its header.
             let expected_end = data
@@ -980,4 +995,96 @@ async fn resolve_evidence_returns_explicit_unavailable_for_expired_changed_or_ot
             dataset_ref.revision,
         )
     );
+}
+
+/// Keep multi-GiB scratch space and Python out of ordinary Embedded test runs.
+#[tokio::test]
+#[ignore = "opt-in independent CSV parser and persisted row comparison"]
+async fn csv_independent_parser_comparison() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Oracle {
+        size_bytes: u64,
+        sha256: String,
+        valid_rows: u64,
+        accepted_rows: u64,
+        rejected_rows: u64,
+        rows_sha256: Option<String>,
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/fleetworks_csv_oracle.py");
+    for size in [100 * 1024 * 1024_u64, 1024 * 1024 * 1024] {
+        for malformed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("independent.csv");
+            let mut command = std::process::Command::new("python3");
+            command
+                .arg("-B")
+                .arg(&script)
+                .arg("--output")
+                .arg(&path)
+                .arg("--bytes")
+                .arg(size.to_string());
+            if malformed {
+                command.arg("--malformed");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected: Oracle = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(expected.size_bytes, size);
+            assert!(expected.valid_rows > 0);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+            let upload = CsvUploadRequest::new(
+                "Parser comparison".into(),
+                expected.sha256.clone(),
+                size,
+                CsvDelimiter::Comma,
+            )
+            .unwrap();
+            let repo = repo(root.path()).await;
+            let owner = "oracle";
+            let result = import_csv(
+                &repo,
+                owner,
+                &upload,
+                &path,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .await;
+            if malformed {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<CsvImportError>(),
+                    Some(CsvImportError::Malformed { .. })
+                ));
+                assert_eq!((expected.accepted_rows, expected.rejected_rows), (0, 1));
+                assert!(expected.rows_sha256.is_none());
+                assert!(datasets(&repo, owner)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|entry| !matches!(entry.key, DatasetKey::Csv { .. })));
+            } else {
+                let published = result.unwrap();
+                assert_eq!(expected.accepted_rows, expected.valid_rows);
+                assert_eq!(expected.rejected_rows, 0);
+                assert_eq!(published.row_count, Some(expected.accepted_rows));
+                let scope = AnalysisScope::new(published.key, published.revision);
+                let (count, actual) = digest_all_rows(&repo, owner, &scope).await;
+                assert_eq!(count, expected.accepted_rows);
+                assert_eq!(Some(&actual), expected.rows_sha256.as_ref());
+            }
+            eprintln!(
+                "ING-2 bytes={size} input={} accepted={} rejected={} rows_digest={}",
+                expected.sha256,
+                expected.accepted_rows,
+                expected.rejected_rows,
+                expected.rows_sha256.as_deref().unwrap_or("unpublished")
+            );
+        }
+    }
 }

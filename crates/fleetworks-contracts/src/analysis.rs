@@ -37,6 +37,7 @@ pub use provenance::FindingRole;
 pub use provenance::UNKNOWN_PROVENANCE;
 pub use selection::ModelActivation;
 pub use selection::ModelActivationStatus;
+pub use selection::ModelArtifactSource;
 pub use selection::ModelRejection;
 pub use selection::SelectionCounts;
 pub use selection::SelectionFunnel;

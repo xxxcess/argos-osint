@@ -6,6 +6,7 @@ use anyhow::{ensure, Result};
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ModelActivation;
 use fleetworks_contracts::analysis::ModelActivationStatus;
+use fleetworks_contracts::analysis::ModelArtifactSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -135,18 +136,123 @@ struct Artifact {
     parity_cases: Vec<ParityCase>,
 }
 
-/// A verified portable checkpoint. It cannot generate product plans or findings.
+/// Independently activated complete and sampled checkpoints.
 #[derive(Debug)]
 pub struct DeepSetsPolicy {
+    complete: Option<CompleteModel>,
+    complete_activation: ModelActivation,
     sampled: Option<sampled_policy::Model>,
     sampled_activation: ModelActivation,
-    artifact: Artifact,
-    identity: String,
 }
 
 impl DeepSetsPolicy {
-    /// Load the fixed feature schema and confirm inference against the exported cases.
+    /// Validate a complete-profile checkpoint against its exported parity cases.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        let mut policy = Self::unavailable();
+        let complete = CompleteModel::from_json(bytes)?;
+        let mut activation = ModelActivation::new(ModelActivationStatus::Loaded);
+        activation.requested = Some(complete.identity.clone());
+        policy.complete = Some(complete);
+        policy.record_complete_activation(activation);
+        Ok(policy)
+    }
+
+    /// Build a policy slot without installed checkpoints.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        let mut activation = ModelActivation::new(ModelActivationStatus::Unavailable);
+        activation.artifact_source = Some(ModelArtifactSource::Unavailable);
+        Self {
+            complete: None,
+            complete_activation: activation.clone(),
+            sampled: None,
+            sampled_activation: activation,
+        }
+    }
+
+    /// Exact complete artifact identity, when a checkpoint passed validation.
+    #[must_use]
+    pub fn identity(&self) -> Option<&str> {
+        self.complete_activation.loaded.as_deref()
+    }
+
+    /// Return the index of the highest-scoring validated complete-profile candidate.
+    #[must_use]
+    pub fn choose(&self, candidates: &[CandidateSet]) -> Option<usize> {
+        self.complete.as_ref()?.choose(candidates)
+    }
+
+    /// Bind complete-profile activation to the model that passed validation.
+    pub fn record_complete_activation(&mut self, mut activation: ModelActivation) {
+        activation.loaded = self.complete.as_ref().map(|model| model.identity.clone());
+        activation.loaded_digest = self.complete.as_ref().map(|model| model.digest.clone());
+        self.complete_activation = activation;
+    }
+
+    /// Report the requested and loaded complete-profile artifacts.
+    #[must_use]
+    pub fn complete_activation(&self) -> &ModelActivation {
+        &self.complete_activation
+    }
+
+    /// Install the independently qualified sampled-profile head. Rejecting a
+    /// replacement leaves the currently loaded model intact.
+    pub fn install_sampled(&mut self, bytes: &[u8]) -> Result<()> {
+        let model = sampled_policy::Model::load(bytes)?;
+        let mut activation = ModelActivation::new(ModelActivationStatus::Loaded);
+        activation.requested = Some(model.artifact_digest().to_owned());
+        self.sampled = Some(model);
+        self.record_sampled_activation(activation);
+        Ok(())
+    }
+
+    /// Bind sampled-profile activation to the model that passed validation.
+    pub fn record_sampled_activation(&mut self, mut activation: ModelActivation) {
+        if activation.status == ModelActivationStatus::Unavailable {
+            self.sampled = None;
+        }
+        activation.loaded = self
+            .sampled()
+            .map(|model| model.artifact_identity().to_owned());
+        activation.loaded_digest = self
+            .sampled()
+            .map(|model| model.artifact_digest().to_owned());
+        self.sampled_activation = activation;
+    }
+
+    /// Report the requested and actually loaded sampled artifacts.
+    #[must_use]
+    pub fn sampled_activation(&self) -> &ModelActivation {
+        &self.sampled_activation
+    }
+
+    pub(crate) fn profile_activation(&self, rows: u64) -> &ModelActivation {
+        if rows > sampled_policy::SAMPLE_ROWS as u64 {
+            self.sampled_activation()
+        } else {
+            self.complete_activation()
+        }
+    }
+
+    pub(crate) fn sampled(&self) -> Option<&sampled_policy::Model> {
+        self.sampled.as_ref()
+    }
+
+    pub(crate) fn complete(&self) -> Option<&CompleteModel> {
+        self.complete.as_ref()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CompleteModel {
+    artifact: Artifact,
+    identity: String,
+    digest: String,
+}
+
+impl CompleteModel {
+    /// Load the fixed feature schema and confirm inference against the exported cases.
+    fn from_json(bytes: &[u8]) -> Result<Self> {
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_ARTIFACT_BYTES,
             "analysis policy artifact exceeds its byte limit"
@@ -186,10 +292,10 @@ impl DeepSetsPolicy {
             (1..=16).contains(&artifact.parity_cases.len()),
             "analysis policy requires bounded inference parity cases"
         );
+        let digest = format!("{:x}", Sha256::digest(bytes));
         let policy = Self {
-            sampled: None,
-            sampled_activation: ModelActivation::new(ModelActivationStatus::Unavailable),
-            identity: format!("deep-sets-v1:{:x}", Sha256::digest(bytes)),
+            identity: format!("deep-sets-v1:{digest}"),
+            digest,
             artifact,
         };
         for case in &policy.artifact.parity_cases {
@@ -201,53 +307,7 @@ impl DeepSetsPolicy {
         Ok(policy)
     }
 
-    /// Exact artifact identity for a persisted selection receipt.
-    #[must_use]
-    pub fn identity(&self) -> &str {
-        &self.identity
-    }
-
-    /// Install the independently qualified sampled-profile head. Rejecting a
-    /// replacement leaves the original complete-profile policy intact.
-    pub fn install_sampled(&mut self, bytes: &[u8]) -> Result<()> {
-        let model = sampled_policy::Model::load(bytes)?;
-        let mut activation = ModelActivation::new(ModelActivationStatus::Loaded);
-        activation.requested = Some(format!("{:x}", Sha256::digest(bytes)));
-        self.sampled = Some(model);
-        self.record_sampled_activation(activation);
-        Ok(())
-    }
-
-    /// Save the operator request and recovery status, binding the loaded identity
-    /// to the model actually installed by validated activation.
-    pub fn record_sampled_activation(&mut self, mut activation: ModelActivation) {
-        activation.loaded = self.sampled().map(|model| model.identity.clone());
-        self.sampled_activation = activation;
-    }
-
-    /// Report the requested and actually loaded sampled artifacts.
-    #[must_use]
-    pub fn sampled_activation(&self) -> &ModelActivation {
-        &self.sampled_activation
-    }
-
-    pub(crate) fn profile_activation(&self, rows: u64) -> ModelActivation {
-        if rows > sampled_policy::SAMPLE_ROWS as u64 {
-            return self.sampled_activation.clone();
-        }
-        let mut activation = ModelActivation::new(ModelActivationStatus::Loaded);
-        activation.requested = Some(self.identity().to_owned());
-        activation.loaded = Some(self.identity().to_owned());
-        activation
-    }
-
-    pub(crate) fn sampled(&self) -> Option<&sampled_policy::Model> {
-        self.sampled.as_ref()
-    }
-
-    /// Return the index of the highest-scoring validated candidate above abstention.
-    #[must_use]
-    pub fn choose(&self, candidates: &[CandidateSet]) -> Option<usize> {
+    fn choose(&self, candidates: &[CandidateSet]) -> Option<usize> {
         let mut best = None;
         let mut best_score = self.artifact.abstain_logit;
         for (index, candidate) in candidates.iter().enumerate() {
@@ -259,6 +319,10 @@ impl DeepSetsPolicy {
             }
         }
         best
+    }
+
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
     }
 
     pub(crate) fn abstain_logit(&self) -> f32 {

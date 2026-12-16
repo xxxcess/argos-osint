@@ -1314,18 +1314,24 @@ pub(super) fn model_ranked_with_options(
             (plan, lenses)
         })
     } else {
+        let Some(model) = policy.complete() else {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.model_unavailable();
+            }
+            return Ok(None);
+        };
         let mut best = None;
-        let cutoff = policy.abstain_logit();
+        let cutoff = model.abstain_logit();
         let mut highest = cutoff;
         let mut lenses = Vec::new();
         for plan in plans {
             let candidate = candidate_features(profile, &plan.config);
             let lens = candidate.lens;
-            let logit = policy.score(&candidate);
+            let logit = model.score(&candidate);
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                 let id = candidate_id(profile, &plan.config);
                 diagnostics.record_observation(&id, ObservationStatus::Ready);
-                diagnostics.record_score(&id, logit, cutoff, candidate.eligible, policy.identity());
+                diagnostics.record_score(&id, logit, cutoff, candidate.eligible, model.identity());
             }
             if let Some(logit) = logit.filter(|&value| candidate.eligible && value > cutoff) {
                 lenses.push(lens);

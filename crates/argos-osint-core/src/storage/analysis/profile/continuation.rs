@@ -107,7 +107,7 @@ fn selection_receipt(
     producer: SelectionProducer,
 ) -> SelectionReceipt {
     let mut receipt = SelectionReceipt::new(producer);
-    receipt.model = policy.map(|policy| policy.profile_activation(profile.rows_profiled));
+    receipt.model = policy.map(|policy| policy.profile_activation(profile.rows_profiled).clone());
     receipt
 }
 
@@ -120,7 +120,12 @@ pub(super) fn rank_product(
     eligible: impl Fn(Lens) -> bool,
 ) -> Result<(RankedProduct, SelectionReceipt)> {
     let mut receipt = selection_receipt(profile, policy, SelectionProducer::DeterministicRule);
-    let Some(policy) = policy else {
+    let Some(policy) = policy.filter(|policy| {
+        policy
+            .profile_activation(profile.rows_profiled)
+            .loaded
+            .is_some()
+    }) else {
         receipt.model_stage = Some(SelectionStage::ModelUnavailable);
         return Ok((None, receipt));
     };
@@ -143,6 +148,13 @@ pub(super) fn rank_product(
     }
     receipt.model_stage = Some(diagnostics.stage);
     receipt.used_model = diagnostics.used_model;
+    if let (Some(used), Some(activation)) = (&receipt.used_model, &receipt.model) {
+        if activation.loaded.as_ref() == Some(used) {
+            receipt
+                .used_model_digest
+                .clone_from(&activation.loaded_digest);
+        }
+    }
     receipt.model_funnel = Some(SelectionFunnel::new(
         SelectionCounts {
             configurations: diagnostics.configurations,
@@ -398,6 +410,75 @@ mod tests {
             Some(prior),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn selection_receipt_binds_only_the_model_that_scored() {
+        use sha2::Digest;
+        use sha2::Sha256;
+
+        let complete =
+            include_bytes!("../../../../../../services/api-host/models/analysis-deep-sets.json");
+        let sampled =
+            include_bytes!("../../../../../../services/api-host/models/analysis-sampled.json");
+        let mut policy = DeepSetsPolicy::from_json(complete).unwrap();
+        policy.install_sampled(sampled).unwrap();
+        for (row_count, bytes) in [(256, complete.as_slice()), (384, sampled.as_slice())] {
+            let key = DatasetKey::Csv { id: "pairs".into() };
+            let scope = AnalysisScope::new(key.clone(), "revision".into());
+            let dataset = DatasetRef::new(
+                key,
+                "Pairs".into(),
+                scope.revision.clone(),
+                vec!["a".into(), "b".into()],
+            );
+            let mut profile = Checkpoint::new(scope, &dataset, "profile".into());
+            for i in 0..row_count {
+                let row = AnalysisRow::new(
+                    format!("row-{i}"),
+                    vec![Some(format!("E{}", i / 3)), Some(format!("C{}", i / 3))],
+                );
+                profile.joint_sample.observe(&mut profile.columns, &row);
+            }
+            profile.rows_profiled = row_count;
+            profile.total_rows = Some(row_count);
+
+            let expected_digest = format!("{:x}", Sha256::digest(bytes));
+            let (ranked, receipt) =
+                rank_product(&profile, Some(&policy), ProposalLimit::One, |_| true).unwrap();
+            assert_eq!(
+                receipt.producer,
+                if ranked.is_some() {
+                    SelectionProducer::NeuralPolicy
+                } else {
+                    SelectionProducer::DeterministicRule
+                }
+            );
+            assert_eq!(
+                receipt.used_model_digest.as_deref(),
+                Some(expected_digest.as_str())
+            );
+            assert_eq!(
+                receipt.used_model.as_deref(),
+                receipt.model.as_ref().unwrap().loaded.as_deref()
+            );
+            let serialized = serde_json::to_string(&receipt).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SelectionReceipt>(&serialized).unwrap(),
+                receipt
+            );
+
+            let (ranked, receipt) =
+                rank_product(&profile, Some(&policy), ProposalLimit::One, |_| false).unwrap();
+            assert!(ranked.is_none());
+            assert_eq!(receipt.producer, SelectionProducer::DeterministicRule);
+            assert_eq!(
+                receipt.model.unwrap().loaded_digest.as_deref(),
+                Some(expected_digest.as_str())
+            );
+            assert!(receipt.used_model.is_none());
+            assert!(receipt.used_model_digest.is_none());
+        }
     }
 
     #[test]

@@ -60,12 +60,17 @@ struct Weights {
 #[derive(Debug)]
 pub(crate) struct Model {
     weights: Weights,
-    pub(super) identity: String,
+    identity: String,
+    digest: String,
 }
 
 impl Model {
     pub(crate) fn artifact_identity(&self) -> &str {
         &self.identity
+    }
+
+    pub(crate) fn artifact_digest(&self) -> &str {
+        &self.digest
     }
 
     pub(crate) fn load(bytes: &[u8]) -> Result<Self> {
@@ -116,12 +121,10 @@ impl Model {
                 && (2..=16).contains(&weights.probes.len()),
             "incompatible or unqualified sampled policy"
         );
+        let digest = format!("{:x}", Sha256::digest(bytes));
         let model = Self {
-            identity: format!(
-                "deep-sets-sample-v{}:{:x}",
-                if v2 { 2 } else { 1 },
-                Sha256::digest(bytes)
-            ),
+            identity: format!("deep-sets-sample-v{}:{digest}", if v2 { 2 } else { 1 }),
+            digest,
             weights,
         };
         for probe in &model.weights.probes {

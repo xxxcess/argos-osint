@@ -942,7 +942,7 @@ pub(crate) fn published_dialog(
     let Some(modal) = &state.analysis.product_modal else {
         return;
     };
-    layers.extend(ui_components::glass_dialog(
+    layers.extend(ui_components::dialog_layers(
         "analysis-product",
         &modal.title,
         width,
@@ -951,6 +951,7 @@ pub(crate) fn published_dialog(
         State::dismiss_analysis_output,
         preferences,
         kit,
+        ui_components::DialogStyle::Lesson,
     ));
     layers.extend(pickers);
 }

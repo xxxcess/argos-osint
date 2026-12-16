@@ -1,0 +1,5 @@
+{
+  "events": [
+    {"t": 0.4, "type": "click", "key": "inbox-qa-guide-toggle"}
+  ]
+}

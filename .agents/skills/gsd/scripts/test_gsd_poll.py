@@ -147,20 +147,21 @@ class PollSignalTests(unittest.TestCase):
         self.assertEqual(tracks["ui"]["status"], "green")
         self.assertEqual(tracks["ui"]["counts"], {"pass": 1, "fail": 0, "pending": 0, "skip": 0})
 
-    def test_second_pass_dispatch_needed_requires_green_first_pass_and_no_second_pass(self):
-        green_first = [{"name": "Fleetworks required", "status": "COMPLETED", "conclusion": "SUCCESS"}]
-        self.assertTrue(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(green_first)))
-
-        with_second_pending = green_first + [
-            {"name": "Fleetworks second pass", "status": "IN_PROGRESS", "conclusion": ""},
-        ]
-        self.assertFalse(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(with_second_pending)))
-
-        failing_first = [{"name": "Fleetworks required", "status": "COMPLETED", "conclusion": "FAILURE"}]
-        self.assertFalse(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(failing_first)))
-
-        no_checks = []
-        self.assertFalse(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(no_checks)))
+    def test_required_gate_tracks_only_scoped_review(self):
+        for status, conclusion, key in [
+            ("COMPLETED", "SUCCESS", "pass"),
+            ("COMPLETED", "FAILURE", "fail"),
+            ("IN_PROGRESS", "", "pending"),
+        ]:
+            with self.subTest(status=status, conclusion=conclusion):
+                checks = [
+                    {"name": "Fleetworks required", "status": status, "conclusion": conclusion},
+                    {"name": "Other", "status": "IN_PROGRESS", "conclusion": ""},
+                ]
+                counts = gsd_poll.required_gate(checks)["counts"]
+                self.assertEqual(counts[key], 1)
+                self.assertEqual(sum(counts.values()), 1)
+        self.assertEqual(sum(gsd_poll.required_gate([])["counts"].values()), 0)
 
     def test_fetch_review_discussion_detects_sentinel_markers_without_prose(self):
         comments = [
@@ -268,7 +269,7 @@ class PollSignalTests(unittest.TestCase):
         self.assertEqual(entry["review_discussion"], ui_discussion)
         self.assertEqual(entry["cursor_security_findings"], [])
         self.assertIsNone(entry["unaddressed_cursor_count"])
-        self.assertTrue(entry["needs_second_pass_dispatch"])
+        self.assertEqual(entry["required_gate"]["counts"]["pass"], 1)
 
 
 if __name__ == "__main__":

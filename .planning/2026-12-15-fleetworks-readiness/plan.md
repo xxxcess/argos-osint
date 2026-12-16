@@ -11,6 +11,12 @@
 - **Scoring rubric:** Five mandatory gates per component (`25`, `20`, `20`, `15`, `10` = `90` points) plus one extension gate (`10` points). All-or-nothing per gate; no partial credit, rounding up, or scope reduction. A failed mandatory gate blocks release even if extension points bring the total to 90.
 - **Non-goals:** Changing required CI checks to make a score pass; tuning on sealed evaluation panels; discarding existing workstation state to simplify cutover; modifying `.github/` outside Code Architect ownership; editing the user's dirty root checkout.
 
+## Integrated verification after #147
+
+The next PR targets `nightly` from `0dab13d`. Run affected non-native jobs together on the PR. Check the policy tests, development ledger and Vigil fixtures separately from release qualification. Verify the new scripted Rune paths at 1364×1024, 1280×800 and 640×480 on the merged Linux build, alongside packaging and platform checks. Keep the previous development ledger scoped to its recorded revision until a new candidate has its own evidence.
+
+The [#146 Nightly run](https://github.com/xxxcess/argos-osint/actions/runs/49690537458) produced three packages. Its ARM64 Embedded cancellation timing failure prevented publication. Neither those binaries nor the [#147 review fixtures](https://github.com/xxxcess/argos-osint/actions/runs/49705237652/artifacts/16958722513) qualify a later candidate. Preserve the frozen gate definitions and require independent results, physical installs and uncoached studies before closing the corresponding gates.
+
 ## What PRs #140–#142 already landed (delta over `origin/nightly` `aeb2333c`)
 
 | PR | Branch / Head | Landed behavior | Remaining gaps for readiness |

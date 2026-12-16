@@ -2,39 +2,38 @@
 
 [Code route](index.md) · [Contributing](contributing.md) · [Versioning](versioning.md)
 
-The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects checks, calls GSD Nightly Core and UI, and gates publication. Feature and fix PRs into `dev`, `nightly` or `main` run a scoped first pass on creation and every pushed update. Neither PR pass builds Linux or macOS apps. Every push to `nightly`, `dev` or `main` builds Linux x86_64, Intel Mac and Apple Silicon packages. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Artifact identities](versioning.md#artifact-and-channel-identities)
+The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects checks, calls GSD Nightly Core and UI, and gates publication. Feature and fix PRs into `dev`, `nightly` or `main` run all selected non-native checks together on creation and every pushed update. Automatic PR verification excludes Linux and macOS app builds. Every push to `nightly`, `dev` or `main` builds Linux x86_64, Intel Mac and Apple Silicon packages. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Artifact identities](versioning.md#artifact-and-channel-identities)
 
 [![Events, selected checks and channel publication](../../diagrams/ci-scopes.svg)](../../diagrams/ci-scopes.html)
 
 | Event | Checks | Output |
 | --- | --- | --- |
-| PR opened, synchronized, marked ready or reopened into `dev`, `nightly`, `main` or a stacked parent branch | Policy and selected AMD64 backend checks | Scoped test and image evidence |
-| When first-pass **Fleetworks required** succeeds | Dispatch second pass for the same PR head and base | Remaining backend and Web checks |
+| PR opened, synchronized, marked ready or reopened into `dev`, `nightly`, `main` or a stacked parent branch | Policy and selected backend, Embedded, classifier, Web and image checks | Scoped test and image evidence |
 | Push to `nightly` or `dev` | All native apps plus selected component and artifact checks | Versioned prerelease on the matching branch channel |
 | Push to `main` | All native apps plus selected component and artifact checks | Version-only production release on `stable` |
 | Manual Fleetworks dispatch | Full or exact-base scoped checks | Evidence only; no channel publication |
 | Direct embedded / mutation dispatch | Explicit compatibility / diagnostic matrix | Diagnostic evidence only |
 
-For a same-repository stacked PR, the base branch must be the exact head of an open or merged parent PR. Opening, reopening, marking ready or pushing to the child runs the first pass. After **Fleetworks required** succeeds on a non-draft child, an isolated job rechecks the head and base and dispatches the second pass automatically. Publication and Nightly-only image permissions stay unchanged. If the parent advances, sync it into the child and push to refresh the gate.
+For a same-repository stacked PR, the base branch must be the exact head of an open or merged parent PR. Opening, reopening, marking ready or pushing to the child starts the same scoped review. Same-repository PRs targeting other bases use GitHub Buildx for selected images without Depot credentials. Publication stays restricted to integration pushes. If the parent advances, sync it into the child and push to refresh the gate.
 
-PR synchronization covers each feature or fix push. The second pass is a dispatch of the same workflow. Commit-policy title/body edits and path-scoped dataset integrity retain their own triggers. No independent scheduled full rebuild, retired terminal build, duplicate candidate workflow or automatic Release Please PR remains.
+PR synchronization covers each feature or fix push. Commit-policy title/body edits and path-scoped dataset integrity retain their own triggers. No independent scheduled full rebuild, retired terminal build, duplicate candidate workflow or automatic Release Please PR remains.
 
 ## `fleetworks.yml` — scoped branch checks
 
-The [shared planner](../../../scripts/fleetworks_verify.py) compares PR merge bases or push revisions; pull requests run the planner from the trusted base revision (or fall back directly to the full matrix when the base lacks the planner). Pure web UI changes select web checks and its image for the second pass. The PR passes exclude native apps even when a full comparison is needed. Core storage paths and the actor-catalog parser (`crates/argos-osint-core/src/actor_catalog*`) also select storage, because the embedded storage lane is the one that runs every `argos-osint-core` unit test. The API crate (`crates/argos-osint-api/`), the service-host integration tests (`services/api-host/tests/`) and the service-host modules built only with `embedded` (`inbox_qa_service.rs`, `local_ipc.rs`, `qa_model_assets.rs`, `qa_worker.rs`, `workstation_context.rs`) select storage for the same reason: their tests run only in that lane. Shared Rust contracts select backend checks in PRs and native checks on branch pushes. Known workflow and planner paths select their owning checks for the current stage. Unknown inputs or unavailable comparisons widen the applicable pass. Documentation alone selects repository policy checks (`scripts/fleetworks_doc_links.py`, `scripts/release_check.mjs`, `.opencode/tests/*.test.mjs`, `.github/scripts/test_*.py` and `scripts/test_fleetworks_*.py`). Standard manual dispatch accepts `mode` (`full` or `pr`), `base`, `head` and `components` (`auto`, `native`, `macos`, `backend`, `intel-web`, `all`). Scoped `pr` dispatches require an exact `base` SHA. Explicit component dispatches require an exact `head` SHA.
+The [shared planner](../../../scripts/fleetworks_verify.py) compares PR merge bases or push revisions; pull requests run the planner from the trusted base revision (or fall back directly to the full matrix when the base lacks the planner). Pure web UI changes select web checks and its image immediately. PR checks exclude native apps even when a full comparison is needed. Core storage paths and the actor-catalog parser (`crates/argos-osint-core/src/actor_catalog*`) also select storage, because the embedded storage lane is the one that runs every `argos-osint-core` unit test. The API crate (`crates/argos-osint-api/`), the service-host integration tests (`services/api-host/tests/`) and the service-host modules built only with `embedded` (`inbox_qa_service.rs`, `local_ipc.rs`, `qa_model_assets.rs`, `qa_worker.rs`, `workstation_context.rs`) select storage for the same reason: their tests run only in that lane. Shared Rust contracts select backend checks in PRs and native checks on branch pushes. Known workflow and planner paths select their owning checks for the current stage. Unknown inputs or unavailable comparisons widen the selection. Documentation alone selects repository policy checks (`scripts/fleetworks_doc_links.py`, `scripts/release_check.mjs`, `.opencode/tests/*.test.mjs`, `.github/scripts/test_*.py` and `scripts/test_fleetworks_*.py`). Standard manual dispatch accepts `mode` (`full` or `pr`), `base`, `head` and `components` (`auto`, `native`, `macos`, `backend`, `intel-web`, `all`). Scoped `pr` dispatches require an exact `base` SHA. Explicit component dispatches require an exact `head` SHA.
 
 For trusted publication, the [release planner](../../../scripts/fleetworks_release.py) widens the same check/build plan to include changes since the last reachable published artifact. The first publication covers every production target. This prevents a replaced pending run or earlier failure from losing an unpublished component. Checks and publication consume this one authoritative plan.
 
 | Selected scope | Required evidence |
 | --- | --- |
 | Rune native | On integration pushes or explicit manual previews, run scoped units, real-view Runtime PNG/tree/input fixtures, packaging and verification. |
-| Backend | Native AMD64 first, ARM64 second. Service build/units, isolated pinned datastore, bootstrap/network roles and selected storage and queue recovery contracts |
-| Embedded storage | Native AMD64 first, ARM64 second. Applies to selected storage and compatibility changes |
-| Images / Compose | Selected AMD64 backend images and packaged Compose first. Affected ARM64 images and Web image coverage follow in second. Tests use exact loaded image IDs and an isolated deployment |
-| React Native Web | Second pass. Locked dependencies, types, Hooks/compiler lint, units, Next build guard, live relay and Chromium contracts, with the development profile when selected |
-| Rust-BERT | Native AMD64 first, ARM64 second. Debian bookworm build, pinned real checkpoint inference and extracted bundle checks |
+| Backend | Native AMD64 and ARM64. Service build/units, isolated pinned datastore, bootstrap/network roles and selected storage and queue recovery contracts |
+| Embedded storage | Native AMD64 and ARM64. Applies to selected storage and compatibility changes |
+| Images / Compose | Selected backend and Web images on AMD64 and ARM64 with applicable Compose checks. Tests use exact loaded image IDs and an isolated deployment |
+| React Native Web | Locked dependencies, types, Hooks/compiler lint, units, Next build guard, live relay and Chromium contracts, with the development profile when selected |
+| Rust-BERT | Native AMD64 and ARM64. Debian bookworm build, pinned real checkpoint inference and extracted bundle checks |
 
-`Fleetworks source checks` (`source_checks`) rejects failed planning, missing/failed/cancelled selected Linux and Web jobs and unexpected skips. The event and pass determine which lanes are selected. First-pass **Fleetworks required** covers shared policy and selected Linux work. The second pass covers the remaining selected backend and Web checks. Integration pushes independently verify all three native packages. Trusted image staging (`release_images` or `release_images_nightly` in [fleetworks.yml](../../../.github/workflows/fleetworks.yml) via [release_images.py](../../../.github/scripts/release_images.py)) then builds, smokes, pushes exact digests and exports `fleetworks-images-linux-{amd64,arm64}.tar.gz` archives once. `prepublish` gates trusted publication (`publish` via [publish_release.py](../../../.github/scripts/publish_release.py)), which attaches selected macOS app ZIPs, Linux image archives, Atlas BERT Linux worker bundles and `release.json`, and final **Fleetworks required** requires every selected check and publication step to succeed. An unselected lane must skip intentionally.
+`Fleetworks source checks` (`source_checks`) rejects failed planning, missing/failed/cancelled selected Linux and Web jobs and unexpected skips. **Fleetworks required** covers policy and every selected PR check in one run. Integration pushes independently verify all three native packages. Trusted image staging (`release_images` or `release_images_nightly` in [fleetworks.yml](../../../.github/workflows/fleetworks.yml) via [release_images.py](../../../.github/scripts/release_images.py)) then builds, smokes, pushes exact digests and exports `fleetworks-images-linux-{amd64,arm64}.tar.gz` archives once. `prepublish` gates trusted publication (`publish` via [publish_release.py](../../../.github/scripts/publish_release.py)), which attaches selected macOS app ZIPs, Linux image archives, Atlas BERT Linux worker bundles and `release.json`, and final **Fleetworks required** requires every selected check and publication step to succeed. An unselected lane must skip intentionally.
 
 ```sh
 base="$(git rev-parse HEAD^)"
@@ -53,13 +52,13 @@ python3 scripts/fleetworks_verify.py dispatch full --ref <branch>
 
 Every integration push builds both Mac architectures alongside Linux. Each Mac package uses its own verified Assistant pack. The jobs run scoped units, production-view fixtures, package verification and HTTP/IPC parity. Selected Inbox Assistant changes also run the packaged offline smoke.
 
-The review second pass validates the first-pass **Fleetworks required** check against the open PR’s head and recorded base SHA. It does not wait for a manual preview or reuse its packages. Verify the actual merged revision before promotion.
+A manual preview is independent of PR verification. Verify the actual merged revision before promotion.
 
 Mac debug unit tests, Rune fixtures, packaging and HTTP/IPC parity use Cargo's implicit host target after the runner architecture is verified. They share the compatible debug graph in `target/agents`. Both architectures allow up to 180 minutes for debug and release app jobs. The packaging command also lets each Cargo invocation run for up to 180 minutes within the overall job deadline. Preview packages use the shared debug graph with debug info disabled. Trusted releases use Cargo's release profile.
 
 Mac jobs restore compatible Rust caches from eligible base or default branches. Integration pushes save shared dependency caches. Manual previews restore eligible caches. [GitHub Actions cache access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
 
-Use a standard dispatch with `components=macos` as a scoped fallback when you need a fresh exact-head Mac preview. This dispatch runs both architectures and their normal app checks and production-view fixtures. Nightly still requires its validated second pass.
+Use a standard dispatch with `components=macos` as a scoped fallback when you need a fresh exact-head Mac preview. This dispatch runs both architectures and their normal app checks and production-view fixtures.
 
 Dispatch the candidate branch with its exact head, or dispatch a branch that contains the preview workflow and identify the open, same-repository Nightly PR with `pr`. For cross-branch previews, choose a workflow branch that uses the candidate's Mac packaging contract. A source revision that requires a verified Assistant pack needs a workflow branch whose Mac package job prepares and verifies that pack.
 
@@ -72,7 +71,7 @@ For a cross-branch preview, the Actions run belongs to the workflow branch. Use 
 
 ## GitHub Actions and Depot build routing
 
-Both review passes for same-repository PRs into `nightly` default to Depot CI for selected Linux backend and Intel Web checks and to Depot Container Builds for selected images. Image smoke tests run on the matching GitHub-hosted Linux architecture against the exact loaded image IDs. The GitHub Actions scope and required checks bind both passes to the same PR head and base.
+Scoped checks for same-repository PRs into `nightly` default to Depot CI for selected Linux backend and Intel Web checks and to Depot Container Builds for selected images. Image smoke tests run on the matching GitHub-hosted Linux architecture against the exact loaded image IDs. The GitHub Actions scope and required checks bind the results to the same PR head and base.
 
 Selected Embedded Assistant verification exercises the packaged apps after the branch push. The offline smoke checks the GPT-2 Small default, measured Thinking and Writing inputs against their independent 512-token targets and 928 Thinking / 896 Writing input ceilings on current 1,024-position checkpoints, worker reuse, cancellation and unload. The Linux pack job also runs an isolated streaming workload for FLAN-T5 Base.
 
@@ -82,19 +81,19 @@ The [image helper](../../../.github/scripts/release_images.py) builds and loads 
 
 ### Switch the default provider
 
-The Nightly review passes use independent Actions repository variables to select the Linux compute provider and image builder. Both passes default to Depot. Base the duration estimate on the affected targets, build profile, cache state and comparable runs.
+Nightly PRs use independent Actions repository variables to select the Linux compute provider and image builder. Review builds default to Depot. Base the duration estimate on the affected targets, build profile, cache state and comparable runs.
 
 | Variable | Default | Choices |
 | --- | --- | --- |
-| `FLEETWORKS_FIRST_PASS_PROVIDER` | `depot` | `github`, `depot` |
-| `FLEETWORKS_SECOND_PASS_PROVIDER` | `depot` | `github`, `depot` |
-| `FLEETWORKS_FIRST_PASS_IMAGE_BUILDER` | Matches the first-pass provider | `buildx`, `depot` |
-| `FLEETWORKS_SECOND_PASS_IMAGE_BUILDER` | Matches the second-pass provider | `buildx`, `depot` |
+| `FLEETWORKS_REVIEW_PROVIDER` | `depot` | `github`, `depot` |
+| `FLEETWORKS_REVIEW_IMAGE_BUILDER` | Matches the review provider | `buildx`, `depot` |
 
-Changing one variable takes effect in the next run of that pass. Buildx keeps image builds on the GitHub runner. Depot runs the image build remotely and loads the result onto the GitHub runner for smoke tests. For example, keep the second-pass Linux checks on Depot and build its Docker images on GitHub.
+For existing installations, unset review variables inherit the previous `FLEETWORKS_FIRST_PASS_PROVIDER` and `FLEETWORKS_FIRST_PASS_IMAGE_BUILDER` settings before falling back to the defaults above. These settings select compute only.
+
+Changing one variable takes effect in the next run of the review. Buildx keeps image builds on the GitHub runner. Depot runs the image build remotely and loads the result onto the GitHub runner for smoke tests. For example, keep the Linux checks on Depot and build its Docker images on GitHub.
 
 ```sh
-gh variable set FLEETWORKS_SECOND_PASS_IMAGE_BUILDER --repo xxxcess/argos-osint --body buildx
+gh variable set FLEETWORKS_REVIEW_IMAGE_BUILDER --repo xxxcess/argos-osint --body buildx
 ```
 
 Depot CI uses Ubuntu 24.04 x86_64 and Arm64 sandboxes for the canonical Linux jobs. GitHub Actions checks out the verified base to run the credential-bearing API broker and imports evidence for the exact candidate SHA. Link the review organization through the Depot Code Access app. Set its ID as the repository variable `DEPOT_REVIEW_CI_ORG_ID` and its organization token as the Actions secret `DEPOT_REVIEW_CI_TOKEN`. Depot gives trusted jobs registry and package access across the organization. A dedicated review organization isolates that access from releases. Keep publication secrets out of review jobs. Missing access or evidence fails a selected lane. [Depot sandboxes](https://depot.dev/docs/ci/overview#depot-ci-sandboxes) · [Depot CI API](https://depot.dev/docs/api/ci/reference) · [Depot job tokens](https://depot.dev/docs/packages/authentication#use-depot-ci-and-runners)
@@ -123,7 +122,7 @@ gh variable set FLEETWORKS_CI_PROVIDER --repo xxxcess/argos-osint --body github
 
 With `depot` selected, the Linux native job builds the verified Assistant pack on Depot before building the native package. The release package uses the release profile. Actions validates and publishes the resulting archives and evidence for the exact revision and attempt. GitHub-hosted macOS jobs verify the Intel and Apple Silicon packages. A selected Depot route fails its gate if its credentials, build or load fail. Standard manual dispatches can override the image builder with `image_builder=depot` or `image_builder=buildx`.
 
-- **Review.** Set `DEPOT_REVIEW_PROJECT_ID` to a dedicated project with GitHub OIDC trust for this repository. Keep public fork PR access disabled. The project serves same-repository reviews targeting `nightly`, validated second passes, standard Nightly dispatches, exact-head Intel Web dispatches and explicit Depot dispatches. Fork PRs skip the protected image lanes. [Depot GitHub OIDC](https://depot.dev/docs/container-builds/integrations/github-actions#authentication)
+- **Review.** Set `DEPOT_REVIEW_PROJECT_ID` to a dedicated project with GitHub OIDC trust for this repository. Keep public fork PR access disabled. The project serves same-repository reviews targeting `nightly`, standard Nightly dispatches, exact-head Intel Web dispatches and explicit Depot dispatches. Fork PRs skip the protected image lanes. [Depot GitHub OIDC](https://depot.dev/docs/container-builds/integrations/github-actions#authentication)
 - **Stable releases.** Pushes to `dev` and `main` use GitHub-hosted runners and Docker Buildx for release images. Image staging and publication use `fleetworks-stable-release`, which requires owner approval and allows deployments from `dev` and `main`. [GitHub deployment branch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
 - **Nightly releases.** Nightly image staging and publication use `fleetworks-release-images`. When Nightly uses Depot, set `DEPOT_RELEASE_PROJECT_ID` to a project distinct from the review project and store the project-scoped `DEPOT_RELEASE_TOKEN` in that environment. [Depot project tokens](https://depot.dev/docs/cli/authentication#project-tokens)
 
@@ -247,40 +246,33 @@ Only trusted integration pushes get publication writes, with packages permission
 
 ## Nightly gsd order
 
-Orchestrate affected checks, tests, builds, smoke runs and captures through GitHub Actions using the [per-pass provider settings](#switch-the-default-provider). Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture. Keep local execution for authorized host-specific evidence that hosted runners cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)
+Orchestrate affected checks, tests, builds, smoke runs and captures through GitHub Actions using the [review provider settings](#switch-the-default-provider). Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture. Keep local execution for authorized host-specific evidence that hosted runners cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)
 
-[GSD Nightly: Core](../../../.github/workflows/gsd-nightly-core.yml) covers functional application logic across the Cargo workspace. [GSD Nightly: UI](../../../.github/workflows/gsd-nightly-ui.yml) focuses on review, polish, and refinement of Rune, Rune Kit, and React Native Web production views. The shared planner dispatches the selected work to each reusable workflow and keeps one required result per pass.
+[GSD Nightly: Core](../../../.github/workflows/gsd-nightly-core.yml) covers functional application logic across the Cargo workspace. [GSD Nightly: UI](../../../.github/workflows/gsd-nightly-ui.yml) focuses on review, polish, and refinement of Rune, Rune Kit, and React Native Web production views. The shared planner dispatches the selected work to each reusable workflow and keeps one required result per revision.
 
 | Changed scope | Core | UI |
 | --- | --- | --- |
 | Backend, storage, queue, or classifier implementation | Affected backend checks and post-merge companion parity | |
 | Rune views, theme, or accessibility | | Inspect Linux and both Mac apps on the merged revision |
-| React Native Web presentation | | Web build, browser checks and visual review in pass two |
+| React Native Web presentation | | Web build, browser checks and visual review during PR review |
 | Shared Rust API contracts or mixed logic and UI | Affected backend checks | Affected native or Web checks |
 | Documentation only | | |
 
-The trusted push verifies the Linux native package, smoke, parity and UI captures. Image and Compose checks use one shared matrix so both workflows can rely on the same verified images. The [GSD poll report](../../../.agents/skills/gsd/scripts/gsd_poll.py) tracks Core and UI outcomes alongside the two required passes. Record performance, scalability, and security evidence by track and exact revision. Use comparable measurements or focused contract evidence and label unmeasured gains. [KPI evidence](../../../.agents/skills/gsd/SKILL.md#kpi-evidence)
+The trusted push verifies the Linux native package, smoke, parity and UI captures. Image and Compose checks use one shared matrix so both workflows can rely on the same verified images. The [GSD poll report](../../../.agents/skills/gsd/scripts/gsd_poll.py) tracks Core and UI outcomes alongside the required gate. Record performance, scalability, and security evidence by track and exact revision. Use comparable measurements or focused contract evidence and label unmeasured gains. [KPI evidence](../../../.agents/skills/gsd/SKILL.md#kpi-evidence)
 
 The GSD agent tracks operate on open PRs targeting `nightly`. UI reviews the generated views and posts or updates a consolidated feedback comment. Core reviews unresolved threads from all authors and replies within the operator’s authorization. It independently verifies fixes and rechecks the authorized PR head before pushing. GitHub repository permissions establish who can give task direction within the authorized scope. Fork pushes require operator authorization for the exact ref and independently verified push access. [Review authority](../../../.agents/skills/gsd/SKILL.md#review-authority) The reusable CI workflows produce the artifacts and checks for those reviews. [Track responsibilities](../../../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical)
 
 UI review requires tool-generated images of the actual affected UI states. Use Rune Runtime PNGs and accessibility trees for native views and Playwright screenshots of the built React Native Web app. Select the affected scene, interaction, and viewport. Open the images and record the exact SHA, platform or viewport, state, and artifact link. Use the normal exact-head CI artifacts when they cover the affected states. Generate targeted captures with the same tools when coverage is missing. A visual verdict stays pending until the images are available and inspected. Live app checks supply separate evidence. [Capture tools and artifacts](native-verification.md#dispatchable-ui-visual-review)
 
-1. Push a focused change. The automatic first pass uses the PR merge-base diff to select AMD64 backend and policy checks.
+1. Push a focused change. The planner uses the PR merge-base diff to start all selected non-native checks together, including affected AMD64, ARM64, Web and image jobs.
 2. Review the change and resolve blocking findings. Request a manual preview only when pre-merge visual evidence is needed.
-3. While the PR is open, dispatch the second pass after **Fleetworks required** is green for the exact head and base. This runs affected Web and ARM64 backend checks.
-
-```sh
-gh workflow run fleetworks.yml --ref "<pr-head-branch>" \
-  -f stage=second -f pr="<pr-number>" -f head="<full-head-sha>"
-```
-
-If the first pass selects no backend work, its policy gate still records the exact head. Track per-head first-pass, review and second-pass results in the [GSD workflow](../../../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical).
+3. Confirm **Fleetworks required** is green for the current head and base. Track results in the [GSD workflow](../../../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical).
 
 ## Nightly merge and dev promotion
 
-1. **Merge to `nightly`.** With authorization, merge proactively after selected non-native first-pass checks, required checks and reviews pass. Confirm the **Fleetworks required** base SHA, current head, dependency order and absence of blocking findings or holds. Pin the merge to the verified head. Never bypass a pending required gate, including one from an older workflow.
-2. **Verify the revision going to `dev`.** Record the Nightly merge SHA and follow its trusted push run. Confirm that successful jobs cover all selected native and second-pass checks for the changes being promoted, including any earlier Nightly merges in the promotion. Use an exact-revision scoped dispatch against the current `dev` base for missing coverage. The review-only `stage=second` dispatch requires an open PR, so follow the merged SHA once the Nightly PR closes. Record run links, intentional scope skips and review of [native packages and Rune evidence](#native-app-review-evidence) on all three platforms and applicable Web review. A failed or pending native or second-pass check keeps promotion pending.
-3. **Promote by PR to `dev`.** Pin the promotion to the verified Nightly SHA. If changes on `dev` alter the resulting tree, verify the combined candidate. Before merging, confirm all applicable second-pass checks and required PR checks have passed for the candidate and current base, and that required review and owner holds are resolved. Recheck the head and base and use an expected-head merge. The resulting `dev` push verifies publication independently.
+1. **Merge to `nightly`.** With authorization, merge proactively after selected non-native checks, required checks and reviews pass. Confirm the **Fleetworks required** base SHA, current head, dependency order and absence of blocking findings or holds. Pin the merge to the verified head. Never bypass a pending required gate, including one from an older workflow.
+2. **Verify the revision going to `dev`.** Record the Nightly merge SHA and follow its trusted push run. Confirm that successful jobs cover all selected native and non-native checks for the changes being promoted, including any earlier Nightly merges in the promotion. Use an exact-revision scoped dispatch against the current `dev` base for missing coverage. Record run links, intentional scope skips and review of [native packages and Rune evidence](#native-app-review-evidence) on all three platforms and applicable Web review. A failed or pending check keeps promotion pending.
+3. **Promote by PR to `dev`.** Pin the promotion to the verified Nightly SHA. If changes on `dev` alter the resulting tree, verify the combined candidate. Before merging, confirm all applicable scoped checks and required PR checks have passed for the candidate and current base, and that required review and owner holds are resolved. Recheck the head and base and use an expected-head merge. The resulting `dev` push verifies publication independently.
 
 For missing coverage, use a scoped standard dispatch on the pinned candidate branch. Set the image builder explicitly so affected image checks run from that branch.
 

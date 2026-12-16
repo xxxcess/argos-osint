@@ -1,0 +1,8 @@
+{
+  "events": [
+    {"t": 0.05, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -900, "dur": 0.13},
+    {"t": 0.4, "type": "click", "key": "studio-lesson-next"},
+    {"t": 0.55, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -900, "dur": 0.13},
+    {"t": 0.76, "type": "click", "key": "studio-lesson-next"}
+  ]
+}

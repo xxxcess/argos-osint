@@ -127,8 +127,7 @@ measure model training or activation.
 
 | Event / stage | Output |
 | --- | --- |
-| PR first pass | Selected AMD64 backend and policy evidence |
-| Second pass for the matching head and base | Remaining backend and Web evidence |
+| PR opened or updated | All selected non-native checks and images for the current head and base |
 | Trusted push to `nightly` / `dev` / `main` | Release-profile, versioned unsigned Mac ZIPs (Intel/Apple Silicon) and Linux x86_64 `.tar.gz` archives, with manifests and checksums |
 | Native verification | Download by immutable artifact ID, require artifact digest, then verify ZIP / `.tar.gz` checksum/source/version/target/bundle identity without installing or launching |
 | Selected Linux image verification | Native AMD64 + ARM64 build → exact-image-ID smoke → push verified digests and export `fleetworks-images-linux-{amd64,arm64}.tar.gz` + `.sha256`; `release-images-{amd64,arm64}.json` records source/version/image/archive identity. |

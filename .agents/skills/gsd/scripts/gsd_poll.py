@@ -276,18 +276,11 @@ def summarize_checks(rollup: list[dict] | None) -> dict:
     return {"counts": counts, "failed": failed, "pending": pending}
 
 
-def verification_passes(rollup: list[dict] | None) -> dict:
-    checks = rollup or []
-    return {
-        stage: summarize_checks([
-            check for check in checks
-            if (check.get("name") or check.get("context")) == name
-        ])
-        for stage, name in (
-            ("first", "Fleetworks required"),
-            ("second", "Fleetworks second pass"),
-        )
-    }
+def required_gate(rollup: list[dict] | None) -> dict:
+    return summarize_checks([
+        check for check in rollup or []
+        if (check.get("name") or check.get("context")) == "Fleetworks required"
+    ])
 
 
 def verification_tracks(rollup: list[dict] | None) -> dict:
@@ -315,17 +308,6 @@ def verification_tracks(rollup: list[dict] | None) -> dict:
             status = "unavailable"
         tracks[track] = {"status": status, **summary}
     return tracks
-
-
-def second_pass_dispatch_needed(passes: dict) -> bool:
-    first = passes["first"]["counts"]
-    second = passes["second"]["counts"]
-    return (
-        first["pass"] >= 1
-        and first["fail"] == 0
-        and first["pending"] == 0
-        and sum(second.values()) == 0
-    )
 
 
 def load_state(path: Path, hours: float, reset: bool) -> dict:
@@ -393,7 +375,7 @@ def main() -> int:
         spec_match = SPEC_TITLE_RE.match(title.strip())
         rollup = pr.get("statusCheckRollup")
         checks = summarize_checks(rollup)
-        passes = verification_passes(rollup)
+        gate = required_gate(rollup)
         tracks = verification_tracks(rollup)
         prev = state["prs"].get(num, {})
         kpis = {
@@ -445,9 +427,8 @@ def main() -> int:
             "push_scope": "operator_authorization_required" if cross_repository else "same_repository",
             "url": pr["url"],
             "checks": checks["counts"],
-            "verification_passes": passes,
+            "required_gate": gate,
             "verification_tracks": tracks,
-            "needs_second_pass_dispatch": second_pass_dispatch_needed(passes),
             "nightly_kpis": kpis,
             "failed_checks": checks["failed"],
             "pending_checks": len(checks["pending"]),
@@ -469,7 +450,7 @@ def main() -> int:
             "head_sha": head_sha,
             "kind": "spec_impl" if spec_match and author_can_direct else "babysit",
             "last_checks": checks["counts"],
-            "verification_passes": passes,
+            "required_gate": gate,
             "verification_tracks": tracks,
             "last_unaddressed_cursor_count": unaddressed_cursor_count,
         }

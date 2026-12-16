@@ -15,7 +15,7 @@ on:
         type: string
         default: both
       scoped:
-        description: Run only first-pass embedded backend checks
+        description: Run scoped embedded backend checks including CSV import
         type: boolean
         default: false
   workflow_dispatch:
@@ -27,7 +27,7 @@ on:
         options: [none, smoke, benchmark-1gib]
 
 concurrency:
-  group: embedded-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.sha }}
+  group: embedded-${{ inputs.arch || 'both' }}-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:

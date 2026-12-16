@@ -1,5 +1,5 @@
 {
-  "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+  "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
   "blockers": [
     "Development assessment only. Freeze an integrated candidate and its binary and model digests after CI and review.",
     "Independent panel receipts, two-reviewer labels and uncoached study outcomes are missing.",
@@ -58,17 +58,17 @@
     },
     "JOB-2": {
       "status": "pass",
-      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "10 workers and 3,000 submissions. 1,000 unique terminal requests, 1,000 publications, zero duplicates and zero accepted stale or repeated leases."
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "38deb4b6debb3e1c2f59b2a5ccb05b697ed8dcd5",
+      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
-      "actual": "Embedded brief publication rejects cancelled and expired success and failure writes. Complete same-revision combined recovery is pending."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
+      "actual": "125 SQLite exits recovered within two leases. Complete combined recovery is unverified. The cross-store production sequence remains open."
     },
     "JOB-4": {
       "status": "blocked",
@@ -93,23 +93,23 @@
     },
     "ING-1": {
       "status": "pass",
-      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "Owner isolation and idempotency passed. The 2,560-row replay rejected changed input and an altered byte cursor. Each successful retry matched the original digest and published once."
     },
     "ING-2": {
       "status": "pass",
-      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "Python and Embedded matched 14532 rows at 100 MiB and 148801 at 1 GiB, including stored cell digests. One malformed final record in each negative input, zero rows published for either file."
     },
     "ING-3": {
       "status": "blocked",
-      "revision": "a733bc395b2238a7b5aef6444853813031554d32",
+      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
       "actual": "Interrupt and cancellation fixtures passed. A real Linux per-file limit interrupted the WAL append. Reopen and retry matched clean import. Physical volume exhaustion still outstanding."
     },
     "ING-4": {
@@ -190,11 +190,11 @@
       "actual": "Independent recomputation and denominator review for 30 mixed briefs are missing."
     },
     "EVD-3": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
-      "evidence": "services/api-host/tests/dataset_studio.rs",
-      "actual": "Restart test exists. Verify stable evidence IDs, publication counts and unavailable-source behavior on the candidate."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
+      "actual": "Replayed committed Studio requests after restarting the companion. Evidence IDs and complete run inventory matched, five publications remained five. Removed source returned typed unavailable for the same row and revision. Tested within eight recent matching publications."
     },
     "EVD-4": {
       "status": "blocked",

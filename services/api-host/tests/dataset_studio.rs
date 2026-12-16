@@ -1,5 +1,7 @@
 #![cfg(feature = "embedded")]
 
+#[path = "fixtures/dataset-studio/evidence_benchmark.rs"]
+mod evidence_benchmark;
 #[path = "fixtures/dataset-studio/regression.rs"]
 mod studio_regression;
 
@@ -14,9 +16,9 @@ use argos_osint_core::storage::server;
 use fleetworks_contracts::analysis::StudioDecoding;
 use fleetworks_contracts::analysis::{
     AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetKey,
-    DatasetProfile, EvidenceUnavailableReason, FindingData, FindingProducer, FindingRole, Lens,
-    ProductBuildPlan, RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus,
-    Verification, VerificationReceipt,
+    DatasetProfile, EvidenceUnavailableReason, ExplorationContext, FindingData, FindingProducer,
+    FindingRole, Lens, ProductBuildPlan, RunMode, RunStatus, SelectionProducer, SelectionStage,
+    Stage, StageStatus, Verification, VerificationReceipt,
 };
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;
@@ -456,7 +458,17 @@ fn expected_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
     roles
 }
 
-fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool) {
+fn recorded_selector(context: &ExplorationContext) -> FindingProducer {
+    let receipt = context.selection_receipt.as_ref().expect("saved selector");
+    assert_eq!(receipt.producer, SelectionProducer::NeuralPolicy);
+    let model = receipt.used_model.as_ref().expect("used model");
+    assert!(!model.trim().is_empty());
+    FindingProducer::NeuralPolicy {
+        model: Some(model.clone()),
+    }
+}
+
+fn assert_finding_provenance(run: &AnalysisRun, owner: &str, selector: &FindingProducer) {
     let roles = expected_roles(&run.scope);
     assert!(
         !run.findings.is_empty(),
@@ -471,7 +483,21 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
         assert_eq!(provenance.owner, owner);
         assert_eq!(provenance.revision, run.scope.revision);
         assert_eq!(provenance.method, finding.method);
-        assert_eq!(provenance.evidence_ids, finding.collected_evidence_ids());
+        // Derive the ordered union independently of the production collector.
+        let mut ids = Vec::new();
+        for id in finding.evidence.iter().chain(
+            finding
+                .chart
+                .iter()
+                .flat_map(|chart| &chart.marks)
+                .flat_map(|mark| &mark.evidence),
+        ) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        assert_eq!(provenance.evidence_ids, ids);
+        assert!(!provenance.method.trim().is_empty());
         assert_eq!(provenance.coverage, finding.coverage);
         // A model may have selected this run while a different engine
         // calculated a specific finding. These fixtures bind the inputs
@@ -525,13 +551,7 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
             }
             _ => assert_eq!(provenance.roles, roles),
         }
-        if expect_neural {
-            assert!(
-                matches!(provenance.producer, FindingProducer::NeuralPolicy { .. }),
-                "expected neural producer, got {:?}",
-                provenance.producer
-            );
-        }
+        assert_eq!(&provenance.producer, selector, "{}", finding.method);
     }
 }
 
@@ -550,10 +570,28 @@ async fn verify_delivery_recovery(
         published,
         evidence,
     } = snapshot;
-    assert_finding_provenance(&published.run, &registration.workstation_id, true);
+    assert_finding_provenance(
+        &published.run,
+        &registration.workstation_id,
+        &recorded_selector(&published.context),
+    );
     for run in &runs {
-        let expect_neural = run.lens == Lens::EntityLinkReview && run.scope.fields == ["d", "e"];
-        assert_finding_provenance(run, &registration.workstation_id, expect_neural);
+        let selector = if run.lens == Lens::EntityLinkReview && run.scope.fields == ["d", "e"] {
+            let AnalysisResponse::Exploration(Some(saved)) = client
+                .analysis(AnalysisRequest::ExplorationJob {
+                    job_id: run.job_id.clone(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing saved link review")
+            };
+            assert_eq!(saved.run, *run);
+            recorded_selector(&saved.context)
+        } else {
+            FindingProducer::ExplicitRun
+        };
+        assert_finding_provenance(run, &registration.workstation_id, &selector);
     }
 
     let job = AnalysisRequest::ExplorationJob {

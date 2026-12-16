@@ -8691,6 +8691,11 @@ mod tests {
                 .unwrap()
                 .0;
             let retry = runtime.presented(RETRY_QUESTION).unwrap().0;
+            let scroll = runtime.presented(crate::inbox::SCROLL).unwrap().0;
+            assert!(
+                retry[1] >= scroll[1] && retry[1] + retry[3] <= scroll[1] + scroll[3] + 0.1,
+                "Retry must fit the visible transcript: {retry:?} in {scroll:?}"
+            );
             assert!(retry[1] >= description[1] + description[3]);
             assert!(
                 (retry[0] + retry[2] * 0.5 - description[0] - description[2] * 0.5).abs() < 0.5
@@ -9717,10 +9722,104 @@ mod tests {
         assert!(!state.inbox_qa_visible());
     }
 
-    #[test]
-    fn registration_change_retires_open_citations_and_drafts() {
+    fn replace_registration(state: &mut State, revoked: bool) {
         use fleetworks_contracts::connect::RegistrationReceipt;
 
+        let previous = state.registration.context.as_ref().unwrap();
+        let registration = if revoked {
+            Err("Workstation registration was revoked".to_owned())
+        } else {
+            let receipt = RegistrationReceipt::new(
+                previous.deployment_id.clone(),
+                "replacement-workstation".to_owned(),
+                "replacement-registration".to_owned(),
+                None,
+                1,
+            );
+            let context = RegisteredContext::new(
+                receipt.clone(),
+                1,
+                1,
+                previous.configuration_epoch.clone(),
+                previous.access_epoch.clone(),
+            )
+            .expect("replacement registered context");
+            Ok(crate::registration::Registered { receipt, context })
+        };
+        state.complete_registration(None, registration);
+    }
+
+    #[test]
+    fn product_inspector_and_assistant_retire_together_on_authority_change() {
+        use crate::app::Load;
+        use fleetworks_contracts::analysis::AnalysisRow;
+
+        const ROW: &str = "Private source row";
+        const DRAFT: &str = "Previous owner follow-up";
+        for (size, revoked) in [
+            ((640.0, 480.0), true),
+            ((640.0, 480.0), false),
+            ((1280.0, 800.0), true),
+            ((1280.0, 800.0), false),
+        ] {
+            let (mut view, scope) = leave_running_publication(size, true);
+            view.update(|state, tx| {
+                state.fixture = false;
+                state.sync_inbox_qa_binding();
+                state.fixture = true;
+                assert!(state.inbox_qa.binding.as_ref().unwrap().matches(state));
+                state.select_analysis_product_view(crate::analysis::ProductView::Evidence, tx);
+                let modal = state.analysis.product_modal.as_mut().unwrap();
+                modal.finding = Some(0);
+                modal.mark = None;
+                let Load::Ready(run) = &mut modal.run else {
+                    panic!("published run");
+                };
+                let row = "csv-7".to_owned();
+                run.findings[0].evidence = vec![row.clone()];
+                state.analysis.evidence.insert(
+                    row.clone(),
+                    Load::Ready(AnalysisRow::new(row, vec![Some(ROW.into())])),
+                );
+                state.inbox_qa.draft = TextEdit::new(DRAFT);
+                state
+                    .inbox_qa
+                    .scoped_drafts
+                    .insert(scope.clone(), TextEdit::new(DRAFT));
+            });
+            view.frame(2.0);
+            assert!(view.accessibility_json().to_string().contains(ROW));
+            assert_eq!(
+                view.state.inbox_qa.latest.as_ref().unwrap().thread.as_ref(),
+                Some(&scope)
+            );
+            view.update(|state, tx| {
+                let stale = Ticket {
+                    epoch: state.connection.epoch,
+                    origin_revision: state.origin_revision,
+                    request_revision: state.inbox_qa.request_revision,
+                };
+                let mut late = turn(QaTurnState::Answered, 3);
+                late.thread = Some(scope.clone());
+                replace_registration(state, revoked);
+                assert_ne!(state.inbox_qa.request_revision, stale.request_revision);
+                state.receive_inbox_qa(stale, Reply::Latest(Ok(Some(late))), tx);
+            });
+            view.frame(2.5);
+            assert!(view.state.analysis.product_modal.is_none());
+            assert!(view.state.analysis.evidence.is_empty());
+            let qa = &view.state.inbox_qa;
+            assert!(qa.latest.is_none() && qa.source.is_none());
+            assert!(qa.draft.text.is_empty() && qa.scoped_drafts.is_empty());
+            let visible = view.accessibility_json().to_string();
+            for private in [ROW, DRAFT, FINDING, "First revision draft", FIRST_FINDING] {
+                assert!(!visible.contains(private));
+            }
+        }
+    }
+
+    #[test]
+    fn registration_change_retires_open_citations_and_drafts() {
         const PRIVATE_DRAFT: &str = "Unsent follow-up from the previous owner";
         for revoked in [false, true] {
             let answered = turn(QaTurnState::Answered, 3);
@@ -9745,28 +9844,7 @@ mod tests {
                     origin_revision: state.origin_revision,
                     request_revision: state.inbox_qa.request_revision,
                 };
-                let previous = state.registration.context.as_ref().unwrap();
-                let registration = if revoked {
-                    Err("Workstation registration was revoked".to_owned())
-                } else {
-                    let receipt = RegistrationReceipt::new(
-                        previous.deployment_id.clone(),
-                        "replacement-workstation".to_owned(),
-                        "replacement-registration".to_owned(),
-                        None,
-                        1,
-                    );
-                    let context = RegisteredContext::new(
-                        receipt.clone(),
-                        1,
-                        1,
-                        previous.configuration_epoch.clone(),
-                        previous.access_epoch.clone(),
-                    )
-                    .expect("replacement registered context");
-                    Ok(crate::registration::Registered { receipt, context })
-                };
-                state.complete_registration(None, registration);
+                replace_registration(state, revoked);
                 state.receive_inbox_qa(old_ticket, Reply::Latest(Ok(Some(answered))), tx);
                 assert!(state.inbox_qa.latest.is_none());
                 assert!(state.inbox_qa.draft.text.is_empty());

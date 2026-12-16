@@ -113,7 +113,14 @@ pub async fn insert_exploration_in(
     if let Some(previous) = previous {
         confirm_exploration_predecessor(tx, owner, run, context, previous).await?;
     }
-    let encoded = serde_json::to_string(context).map_err(|_| invalid("analysis_plan_invalid"))?;
+    let mut encoded =
+        serde_json::to_string(context).map_err(|_| invalid("analysis_plan_invalid"))?;
+    if encoded.len() > MAX_BUILD_PLAN_BYTES && !context.histograms.is_empty() {
+        let mut compact = context.clone();
+        compact.histograms.clear();
+        compact.scatter.clear();
+        encoded = serde_json::to_string(&compact).map_err(|_| invalid("analysis_plan_invalid"))?;
+    }
     if encoded.len() > MAX_BUILD_PLAN_BYTES {
         return Err(invalid("analysis_plan_limit"));
     }

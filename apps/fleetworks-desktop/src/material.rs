@@ -154,6 +154,21 @@ pub(crate) fn glass_panel(el: El, preferences: ViewPreferences) -> El {
     }
 }
 
+/// Analytical panels share the workspace background. Keep the tint off the text
+/// and chart marks, and preserve the normal opaque accessibility treatment.
+pub(crate) fn lesson_panel(el: El, preferences: ViewPreferences) -> El {
+    if preferences.matte() {
+        return glass_panel(el, preferences);
+    }
+    glass_panel(el, preferences)
+        .fill(theme::hex(theme::WORK_SURFACE).alpha(0.35))
+        .border_gradient(
+            1.0,
+            rim_color(0.20),
+            theme::hex(theme::BORDER_CONTROL).alpha(0.5),
+        )
+}
+
 /// The Inbox dock shares the window canvas. Floating panes frost the workspace below them.
 pub(crate) fn inbox_surface(el: El, docked: bool, preferences: ViewPreferences) -> El {
     let matte = preferences.matte();

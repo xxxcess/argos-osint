@@ -1,0 +1,247 @@
+//! Read-only lesson navigation over a single pinned exploration.
+use fleetworks_contracts::analysis::{
+    AnalysisExploration, ChartKind, Finding, FindingData, Stage, StageStatus,
+};
+use rune::{El, LineCap, Shape, Tx};
+use rune_kit::Kit;
+
+use super::{
+    focus_control, stage_findings, title_label, ActionButton, Phase, State, ViewPreferences,
+};
+use crate::icons;
+use crate::presentation::{dots, lesson_heading};
+use crate::theme::{self, hex};
+use crate::views::{count_label, line, quiet};
+
+const QUESTIONS: &str = "analysis-studio-questions";
+const RESULT: &str = "analysis-studio-result";
+
+// The branch is decorative. The source and all destinations remain readable
+// in order when the narrow layout stacks them or assistive technology is used.
+fn branches(source: El, items: Vec<El>, width: f32, kit: &Kit) -> El {
+    let compact = width < 520.0;
+    let count = items.len();
+    let mut choices = rune::col().min_w(0.0).gap(16.0);
+    for item in items {
+        choices = choices.child(item.w_full().min_w(0.0).min_h(48.0));
+    }
+    if compact {
+        return rune::col()
+            .w_full()
+            .gap(8.0)
+            .child(source)
+            .child(choices.w_full());
+    }
+    let length = (width * 0.16).min(128.0);
+    let height = count.saturating_sub(1) as f32 * 64.0 + 4.0;
+    let mid = height / 2.0;
+    let mut shape = Shape::new();
+    for index in 0..count {
+        let end = 2.0 + index as f32 * 64.0;
+        let mut from = [1.0, mid];
+        for step in 1..=24 {
+            let t = step as f32 / 24.0;
+            let to = [
+                1.0 + (length - 2.0) * t,
+                mid + (end - mid) * t * t * (3.0 - 2.0 * t),
+            ];
+            shape = shape.line(from, to, 1.5, LineCap::Round, kit.c.text_muted);
+            from = to;
+        }
+    }
+    rune::row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .py(20.0)
+        .child(source.w(width * 0.29))
+        .child(rune::canvas(shape).size(length, height).a11y_hidden())
+        .child(choices.grow(1.0))
+}
+
+fn node(value: String, accent: &str, icon: &'static rune::Icon, kit: &Kit) -> El {
+    let ink = hex(accent);
+    rune::row()
+        .center_y()
+        .min_w(0.0)
+        .gap(10.0)
+        .padding(12.0)
+        .radius(22.0)
+        .border(1.0, ink)
+        .child(rune::icon(icon, 20.0).color(ink).a11y_hidden())
+        .child(title_label(value, kit).min_w(0.0).shrink())
+}
+
+pub(super) fn verification(
+    snapshot: &AnalysisExploration,
+    finding: &Finding,
+    width: f32,
+    kit: &Kit,
+) -> El {
+    // A verification scan and the calculation's denominator are independent.
+    // In particular an unread row is not necessarily excluded from a result.
+    let receipt = snapshot
+        .run
+        .receipts
+        .iter()
+        .find(|r| r.stage == Stage::Verify);
+    let read = receipt.filter(|r| matches!(r.status, StageStatus::Running | StageStatus::Complete));
+    let total = read.and_then(|r| r.rows_total.filter(|&n| n >= r.rows_read));
+    let source = total.map_or_else(|| "Verification".into(), |n| count_label(n, "row"));
+    let progress = read.map_or_else(
+        || receipt.map_or("Pending", |r| r.status.label()).to_owned(),
+        |r| format!("{} read", count_label(r.rows_read, "row")),
+    );
+    let (other, hint) = match (read, total) {
+        (Some(r), Some(n)) => (
+            format!("{} unread", count_label(n - r.rows_read, "row")),
+            "Rows read for verification may differ from rows used in the calculation.",
+        ),
+        _ => (
+            finding.verification.label().to_owned(),
+            "The verification receipt does not report a usable total.",
+        ),
+    };
+    rune::col()
+        .w_full()
+        .gap(12.0)
+        .min_w(0.0)
+        .key("analysis-studio-verification-path")
+        .child(lesson_heading("How many rows were checked?", kit))
+        .child(branches(
+            node(source, theme::TEXT_MUTED, &icons::DATA, kit),
+            vec![
+                node(progress, theme::ACCENT, &icons::OBSERVE, kit),
+                node(other, theme::MOLTEN_ACCENT, &icons::SOURCES, kit),
+            ],
+            width,
+            kit,
+        ))
+        .child(line(hint, kit).wrap())
+        .child(quiet(&finding.title, kit).wrap_anywhere())
+}
+
+fn switch(questions: bool) -> impl Fn(&mut State, &mut Tx) {
+    move |state, tx| {
+        if let Some(exploration) = &mut state.analysis.exploration {
+            exploration.studio.show_questions = questions;
+            focus_control(tx, if questions { RESULT } else { QUESTIONS });
+        }
+    }
+}
+
+pub(super) fn footer(questions: bool, preferences: ViewPreferences, kit: &Kit) -> El {
+    let action = if questions {
+        ActionButton::new("Back")
+            .key(RESULT)
+            .icon(&icons::CHEVRON_LEFT)
+    } else {
+        ActionButton::new("Next")
+            .key(QUESTIONS)
+            .icon(&icons::CHEVRON_RIGHT)
+    }
+    .on_press_tx(switch(!questions))
+    .build(kit, preferences, None);
+    let nav = rune::row().center_y().w_full().py(6.0);
+    let progress = dots(usize::from(questions), 2, kit);
+    if questions {
+        nav.child(action)
+            .child(rune::spacer())
+            .child(progress)
+            .child(rune::spacer())
+            .child(rune::row().w(76.0))
+    } else {
+        nav.child(rune::row().w(76.0))
+            .child(rune::spacer())
+            .child(progress)
+            .child(rune::spacer())
+            .child(action)
+    }
+}
+
+pub(super) fn questions(
+    snapshot: &AnalysisExploration,
+    index: usize,
+    finding: &Finding,
+    width: f32,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let mut actions = Vec::new();
+    let fields = &snapshot.context.observed_fields;
+    if !fields.is_empty() {
+        let field = snapshot
+            .run
+            .scope
+            .target_field
+            .as_deref()
+            .and_then(|target| fields.iter().position(|f| f.name == target))
+            .unwrap_or(0);
+        actions.push(
+            ActionButton::new("How complete is the field?")
+                .key("analysis-question-fields")
+                .icon(&icons::DATA)
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_analysis_stage(Phase::Initialize, tx);
+                    if let Some(exploration) = &mut state.analysis.exploration {
+                        exploration.studio.profile_field = field;
+                        exploration.studio.profile_slide = Some(0);
+                    }
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    let table = finding
+        .chart
+        .as_ref()
+        .map(|chart| match chart.kind {
+            ChartKind::Line => "How do values change?",
+            ChartKind::Paired => "Which pairs differ?",
+            ChartKind::Histogram => "Which ranges are most common?",
+            _ => "How do the values compare?",
+        })
+        .or_else(|| {
+            matches!(finding.data, Some(FindingData::Graph { .. }))
+                .then_some("Which values are linked?")
+        });
+    if let Some(label) = table {
+        actions.push(
+            ActionButton::new(label)
+                .key("analysis-question-table")
+                .icon(&icons::STUDIO)
+                .on_press_tx(|state: &mut State, tx| {
+                    if let Some(exploration) = &mut state.analysis.exploration {
+                        exploration.studio.show_questions = false;
+                        exploration.studio.table = true;
+                        focus_control(tx, "analysis-studio-table");
+                    }
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    if let Some(step) = stage_findings(snapshot, Phase::Verify)
+        .iter()
+        .position(|(i, _)| *i == index)
+    {
+        actions.push(
+            ActionButton::new("How many rows were checked?")
+                .key("analysis-question-verify")
+                .icon(&icons::SHIELD_CHECK)
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_studio_finding(Phase::Verify, step, tx);
+                    tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+                    tx.focus(Phase::Verify.key(), tx.focus_visible());
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    let source = node("Saved result".into(), theme::ACCENT, &icons::ROUTE, kit);
+    rune::col()
+        .gap(14.0)
+        .min_w(0.0)
+        .w_full()
+        .child(lesson_heading("What can you explore next?", kit))
+        .child(line("Choose a question about this saved result.", kit).wrap())
+        .child(branches(source, actions, width, kit))
+        .child(footer(true, preferences, kit))
+}

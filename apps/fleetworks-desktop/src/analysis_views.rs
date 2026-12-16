@@ -91,7 +91,7 @@ fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
 }
 
 fn panel(body: El, preferences: ViewPreferences) -> El {
-    material::glass_panel(
+    material::lesson_panel(
         body.w_full().min_w(0.0).padding(10.0).radius(8.0),
         preferences,
     )
@@ -874,7 +874,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 kit,
             ));
             if profile.status == RunStatus::Completed {
-                body = body.child(guide::view(state, dataset, profile, preferences, kit));
+                body = body.child(guide::view(state, profile, preferences, kit));
             }
             body = body.child(profile_columns(state, profile, preferences, kit));
             if state.analysis_exploration_available() {
@@ -942,7 +942,7 @@ pub(crate) fn published_dialog(
     let Some(modal) = &state.analysis.product_modal else {
         return;
     };
-    layers.extend(ui_components::glass_dialog(
+    layers.extend(ui_components::dialog_layers(
         "analysis-product",
         &modal.title,
         width,
@@ -951,6 +951,7 @@ pub(crate) fn published_dialog(
         State::dismiss_analysis_output,
         preferences,
         kit,
+        ui_components::DialogStyle::Lesson,
     ));
     layers.extend(pickers);
 }
@@ -1418,6 +1419,7 @@ fn product_overview(
         .gap(8.0)
         .w_full()
         .min_w(0.0);
+    let navigation = brief::navigation(&options, index, preferences, kit);
     if options.len() > 1 {
         let labels: Vec<String> = options
             .iter()
@@ -1629,7 +1631,7 @@ fn product_overview(
         preferences,
         kit,
     ));
-    summary
+    summary.children(navigation)
 }
 
 fn text_clue(lens: Lens, finding: &Finding) -> bool {

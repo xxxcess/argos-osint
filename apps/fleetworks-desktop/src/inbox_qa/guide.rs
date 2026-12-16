@@ -80,12 +80,20 @@ fn measure(finding: &QaFinding) -> Option<(String, Option<u64>)> {
     }
 }
 
-fn visual(finding: &QaFinding, kit: &Kit) -> Option<El> {
+fn visual(finding: &QaFinding, expanded: bool, kit: &Kit) -> Option<El> {
     let (label, percentage) = measure(finding)?;
     let mut content = rune::col().w_full().min_w(0.0).gap(5.0).child(
         rune::text(label)
-            .font(kit.ty.small_medium)
-            .color(kit.c.std_text)
+            .font(if expanded {
+                kit.ty.body_medium
+            } else {
+                kit.ty.small_medium
+            })
+            .color(if expanded {
+                StatusTone::Cyan.fg()
+            } else {
+                kit.c.std_text
+            })
             .wrap_anywhere(),
     );
     if let Some(value) = percentage {
@@ -93,7 +101,7 @@ fn visual(finding: &QaFinding, kit: &Kit) -> Option<El> {
         let mut bar = rune::row()
             .key("inbox-qa-guide-bar")
             .w_full()
-            .h(8.0)
+            .h(if expanded { 18.0 } else { 8.0 })
             .radius(4.0)
             .fill(kit.c.layer_02)
             .a11y_hidden();
@@ -141,7 +149,13 @@ pub(super) fn view(qa: &InboxQa, turn: &QaTurn, kit: &Kit) -> Option<El> {
         crate::presentation::Chapter::at(&turn.findings[..count], index.unwrap_or_default())?;
     let finding = chapter.selected;
     let mut pane = rune::col().w_full().min_w(0.0).gap(5.0);
-    if let Some(chart) = visual(finding, kit) {
+    if index.is_some() {
+        pane = pane.gap(8.0).child(crate::presentation::lesson_heading(
+            "What does this evidence show?",
+            kit,
+        ));
+    }
+    if let Some(chart) = visual(finding, index.is_some(), kit) {
         pane = pane.child(chart);
     }
     let mut controls = rune::row().w_full().min_w(0.0).gap(4.0).flex_wrap();
@@ -152,12 +166,7 @@ pub(super) fn view(qa: &InboxQa, turn: &QaTurn, kit: &Kit) -> Option<El> {
             Some(QaEvidenceProvenance::Historical { .. }) => "Historical reading",
             _ => "Observed",
         };
-        let heading = format!(
-            "{} · {} · {age} {}",
-            chapter.progress(),
-            finding.label,
-            finding.observed_at
-        );
+        let heading = format!("{} · {age} {}", finding.label, finding.observed_at);
         pane = pane
             .child(
                 rune::text(heading)
@@ -188,6 +197,9 @@ pub(super) fn view(qa: &InboxQa, turn: &QaTurn, kit: &Kit) -> Option<El> {
                 Some(previous),
                 kit,
             ));
+        }
+        if chapter.count > 1 {
+            controls = controls.child(crate::presentation::dots(chapter.index, chapter.count, kit));
         }
         if let Some(next) = chapter.next() {
             controls = controls.child(action(turn, "Next", "inbox-qa-guide-next", Some(next), kit));

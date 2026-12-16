@@ -763,7 +763,7 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
 impl State {
     fn seed_exploration_fixture(&mut self, scene: &str) -> bool {
         let through = match scene {
-            "entry" | "ready" | "initialize" => Stage::Ingest,
+            "entry" | "ready" | "initialize" | "numeric" => Stage::Ingest,
             "explore" | "reconnecting" => Stage::Analyze,
             "verify" => Stage::Verify,
             "publish"
@@ -799,11 +799,30 @@ impl State {
         }
 
         let studio = studio_case(scene);
-        let source = studio
-            .as_ref()
-            .map_or_else(delivery_fixture, |case| case.0.clone());
+        let source = if scene == "numeric" {
+            dataset(
+                DatasetKey::Csv {
+                    id: "numeric-fixture".to_owned(),
+                },
+                "sample_01.csv",
+                "sample-01",
+                &["Field A", "Field B", "Field C", "Field D"],
+                1000,
+            )
+        } else {
+            studio
+                .as_ref()
+                .map_or_else(delivery_fixture, |case| case.0.clone())
+        };
         let lens = studio.as_ref().map_or(Lens::Pulse, |case| case.1);
-        let profile = profile_fixture(&source, false);
+        let mut profile = profile_fixture(&source, false);
+        if scene == "numeric" {
+            profile.columns[0].numeric = 1000;
+            profile.columns[1].missing = 200;
+            profile.columns[1].numeric = 800;
+            profile.columns[2].distinct_at_least = 4;
+            profile.columns[3].temporal = 1000;
+        }
         let scope = AnalysisScope::new(source.key.clone(), source.revision.clone());
         self.page = Page::Brain;
         self.analysis.data = Some(DataPage::Profile);
@@ -857,6 +876,10 @@ impl State {
                         ));
                     }
                 }
+                if scene == "verify" && stage == Stage::Verify {
+                    receipt.rows_read = profile.rows_profiled / 2;
+                    receipt.rows_total = Some(profile.rows_profiled);
+                }
                 run.receipts.push(receipt);
             }
             let reason = if let Some((_, _, findings, reason)) = studio {
@@ -874,7 +897,7 @@ impl State {
                 }
                 "Dated delivery events support a comparison across weeks."
             };
-            let context = ExplorationContext::new(
+            let mut context = ExplorationContext::new(
                 source.title,
                 profile.job_id,
                 profile.columns,
@@ -882,6 +905,33 @@ impl State {
                 vec![lens, Lens::Spectrum],
                 reason.to_owned(),
             );
+            if scene == "numeric" {
+                use fleetworks_contracts::analysis::{FieldHistogram, PairGrid};
+                exploration.studio.profile_field = 1;
+                context.selection_reason =
+                    "Two numeric fields and an ordered field were recorded.".to_owned();
+                let edges: Vec<_> = (0..=8).map(|i| (i * 10).to_string()).collect();
+                let counts = vec![
+                    12, 6, 2, 0, 0, 0, 0, 0, 20, 22, 12, 6, 0, 0, 0, 0, 18, 36, 44, 18, 4, 0, 0, 0,
+                    0, 20, 46, 64, 42, 10, 2, 0, 0, 0, 18, 36, 56, 36, 12, 2, 0, 0, 0, 12, 28, 52,
+                    36, 12, 0, 0, 0, 0, 4, 16, 40, 20, 0, 0, 0, 0, 0, 4, 12, 20,
+                ];
+                context.histograms = vec![
+                    FieldHistogram {
+                        field: 0,
+                        edges: edges.clone(),
+                        counts: (0..8)
+                            .map(|x| 25 + counts.iter().skip(x).step_by(8).sum::<u64>())
+                            .collect(),
+                    },
+                    FieldHistogram {
+                        field: 1,
+                        edges,
+                        counts: counts.chunks_exact(8).map(|row| row.iter().sum()).collect(),
+                    },
+                ];
+                context.scatter = vec![PairGrid { x: 0, y: 1, counts }];
+            }
             let mut snapshot = AnalysisExploration::new(run, context);
             if scene == "publish" || scene.starts_with("studio-") {
                 snapshot.publication =

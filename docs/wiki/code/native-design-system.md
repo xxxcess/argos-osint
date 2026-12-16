@@ -49,6 +49,10 @@ The native [presentation module](../../../apps/fleetworks-desktop/src/presentati
 
 In Guided Analysis, show the saved revision and profile totals before asking the analyst to choose a field. Keep field buttons and source map selections in sync. Show populated and missing counts together and omit the percentage when the denominator is unavailable. Keep verification progress separate from completed evidence.
 
+Use one question per lesson. Describe the recorded fields, values and relationships without inferring the dataset topic. Use the translucent lesson panel over the shared background and honor the opaque setting. Keep selection, Back and Next in the same view. On narrow screens, stack the choices in reading order.
+
+New profiles can carry eight-bin histograms for up to four numeric fields and paired counts in an eight-by-eight grid. A dot represents a pair of ranges and its size reflects the row count. Show these lessons only for consistent saved counts. Legacy profiles retain coverage and the source map. Verify shows unread rows separately from calculation exclusions. Products links to the field profile, table and verification when available.
+
 Eligible paired periods or percentages in Studio and product briefs can switch to counts. The derived view preserves original mark order and source references. Period counts cover both periods. An incomplete or inconsistent denominator disables the rate comparison. Chart and table selections resolve evidence through the original finding. No chapter opens an external service or starts analysis.
 
 ## Complete native control allowlist

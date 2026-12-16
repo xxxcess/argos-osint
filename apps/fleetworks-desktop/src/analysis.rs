@@ -2221,6 +2221,7 @@ mod tests {
             assert_eq!(view.state.analysis.guide_field, 1);
             press(&mut view, "analysis-guide-next");
             assert!(view.find("analysis-guide-next").is_none());
+            assert!(view.find("analysis-guide-review-pulse").is_some());
             press(&mut view, "analysis-guide-back");
             assert_eq!(view.state.analysis.guide_field, 1);
             assert!(view.state.analysis.last_request.is_none());
@@ -3487,6 +3488,26 @@ mod tests {
     }
 
     #[test]
+    fn saved_lessons_navigate_without_launching_analysis() {
+        for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
+            let mut view = runtime("exploration-numeric", size);
+            assert!(view.find("studio-profile-coverage").is_some());
+            press(&mut view, "studio-lesson-next");
+            assert!(view.find("studio-profile-histogram").is_some());
+            press(&mut view, "studio-lesson-next");
+            assert!(view.find("studio-profile-scatter").is_some());
+            press(&mut view, "studio-lesson-back");
+            assert!(view.find("studio-profile-histogram").is_some());
+            assert!(view.state.analysis.last_request.is_none());
+            let mut published = runtime("exploration-publish", size);
+            press(&mut published, "analysis-studio-questions");
+            assert!(published.find("analysis-question-fields").is_some());
+            press(&mut published, "analysis-studio-result");
+            assert!(published.state.analysis.last_request.is_none());
+        }
+    }
+
+    #[test]
     fn guided_fields_follow_the_saved_profile_at_all_review_sizes() {
         for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
             let mut view = runtime("exploration-explore", size);
@@ -3501,6 +3522,7 @@ mod tests {
             assert_eq!(field(&view), "event_time");
             press(&mut view, "studio-profile-field-1");
             assert_eq!(field(&view), "carrier");
+            press(&mut view, "studio-profile-map");
             press(&mut view, "source-graph-0-node-3");
             assert_eq!(field(&view), "region");
             assert!(view.find("studio-profile-coverage").is_some());

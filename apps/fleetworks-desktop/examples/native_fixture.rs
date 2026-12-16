@@ -1484,6 +1484,9 @@ mod native {
                 ("analysis-exploration-entry", |state| {
                     analysis_scene(state, "exploration-entry")
                 }),
+                ("analysis-exploration-numeric", |state| {
+                    analysis_scene(state, "exploration-numeric")
+                }),
                 ("analysis-exploration-initialize", |state| {
                     analysis_scene(state, "exploration-initialize")
                 }),

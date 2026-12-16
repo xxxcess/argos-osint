@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 
 use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::InferenceReason;
-use fleetworks_contracts::watch::Observation;
+use fleetworks_contracts::watch::{Kind, Observation};
 use rune::El;
 use rune::TextEdit;
 use rune::Tx;
@@ -88,15 +88,41 @@ impl State {
     }
 }
 
-fn check_purpose(action: Action) -> &'static str {
+fn check_question(action: Action, record: &Observation) -> &'static str {
     match action {
-        Action::FileHistory => "Look for earlier observations of this file.",
-        Action::LinkHost => "Look for a shared host in file and request records. A match alone cannot identify which file initiated a request.",
-        Action::Baseline => "Compare traffic with earlier intervals on this interface.",
-        Action::Applications => "Check which applications appear in the recorded activity.",
-        Action::Destination => "Look for past observations of this destination.",
-        Action::ReviewJob => "Check the request history for this job.",
-        Action::Wait => "Defer further checks until more evidence is available.",
+        Action::FileHistory => "Has Vigil seen this file digest before?",
+        Action::LinkHost if record.kind == Kind::Request => {
+            "Which earlier files mention the requested host?"
+        }
+        Action::LinkHost => "Which earlier requests mention this file’s host?",
+        Action::Baseline => "How does traffic compare with earlier samples on this interface?",
+        Action::Applications => "Which applications appear in the recorded activity?",
+        Action::Destination => "Has Vigil seen this destination before?",
+        Action::ReviewJob => "Which earlier requests belong to this job?",
+        Action::Wait => "Why did Vigil defer the next check?",
+    }
+}
+
+fn check_detail(action: Action, record: &Observation) -> String {
+    match action {
+        Action::Baseline if record.duration_ms > 0 => format!(
+            "{} sent · {} received over {} ms",
+            super::panels::size(record.sent),
+            super::panels::size(record.received),
+            record.duration_ms
+        ),
+        Action::LinkHost | Action::Destination => record
+            .host
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .or(record.ip.as_deref())
+            .unwrap_or(&record.detail)
+            .to_owned(),
+        Action::ReviewJob => record
+            .job_id
+            .clone()
+            .unwrap_or_else(|| record.detail.clone()),
+        _ => record.detail.clone(),
     }
 }
 
@@ -146,12 +172,17 @@ impl View<'_> {
         };
         row()
             .child(title)
-            .child(
-                quiet(format!("{} · newest first", chapter.progress()), self.kit)
-                    .key("watch-replay-position")
-                    .role("status"),
-            )
             .child(step("watch-replay-older", "Earlier", chapter.next()))
+            // Records arrive newest first. The timeline and its pager run oldest to newest.
+            .child(
+                crate::presentation::dots(
+                    chapter.count - 1 - chapter.index,
+                    chapter.count,
+                    self.kit,
+                )
+                .key("watch-replay-position")
+                .role("status"),
+            )
             .child(step("watch-replay-newer", "Later", chapter.previous()))
     }
 
@@ -241,7 +272,7 @@ impl View<'_> {
         }
         let feed = stack()
             .key("watch-replay-feed")
-            .child(heading("Saved decisions", kit))
+            .child(heading("Saved decisions · newest first", kit))
             .child(filters);
         body.child(self.feed_rows(feed, &records))
     }
@@ -263,7 +294,7 @@ impl View<'_> {
                             .then(|| quiet("Outside this filter", kit).key("watch-replay-outside")),
                     ),
             )
-            .child(heading(format!("01  ·  {}", record.subject), kit).wrap_anywhere())
+            .child(heading(&record.subject, kit).wrap_anywhere())
             .children(
                 record
                     .warning
@@ -287,27 +318,64 @@ impl View<'_> {
         let card = |title: &str, text: &str| {
             stack()
                 .gap(4.0)
-                .child(quiet(title, kit))
+                .child(quiet(title, kit).color(StatusTone::Cyan.fg()))
                 .child(line(text, kit).wrap_anywhere())
         };
-        let check = card("02  ·  Selected check", d.selected.label())
-            .child(quiet(check_purpose(d.selected), kit).wrap_anywhere());
-        let outcome = card(
-            "03  ·  Saved result",
+        let check = card("Selected check", d.selected.label())
+            .child(quiet(check_detail(d.selected, record), kit).wrap_anywhere());
+        let mut outcome = card(
+            "Saved result",
             if d.result.trim().is_empty() {
                 "No result recorded."
             } else {
                 &d.result
             },
         );
+        if d.selected == Action::LinkHost {
+            let counterpart = if record.kind == Kind::Request {
+                Kind::File
+            } else {
+                Kind::Request
+            };
+            if let Some(host) = record.host.as_deref().filter(|h| !h.trim().is_empty()) {
+                for related in self
+                    .related(record)
+                    .into_iter()
+                    .filter(|r| r.kind == counterpart && r.host.as_deref() == Some(host))
+                    .take(3)
+                {
+                    outcome = outcome.child(
+                        quiet(format!("#{} · {}", related.id, related.subject), kit)
+                            .wrap_anywhere(),
+                    );
+                }
+            }
+            outcome = outcome.child(
+                quiet(
+                    "A shared host alone cannot identify which file initiated a request.",
+                    kit,
+                )
+                .wrap_anywhere(),
+            );
+        }
+        body = body.child(crate::presentation::lesson_heading(
+            check_question(d.selected, record),
+            kit,
+        ));
+        let connector = |arrow: &str| {
+            heading(arrow, kit)
+                .color(StatusTone::Cyan.fg())
+                .a11y_hidden()
+        };
         body = body.child(if self.width >= 820.0 {
             rune::row()
                 .w_full()
-                .gap(20.0)
+                .gap(14.0)
                 .child(rune::col().w(310.0).child(check))
+                .child(connector("→"))
                 .child(rune::col().min_w(0.0).grow(1.0).child(outcome))
         } else {
-            stack().child(check).child(outcome)
+            stack().child(check).child(connector("↓")).child(outcome)
         });
         let expanded = self.state.watch.replay.expanded;
         body = body.child(

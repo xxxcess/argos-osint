@@ -373,7 +373,7 @@ pub(crate) fn today_horizon(width: f32) -> El {
 const NEBULA_WIDTH: u32 = 160;
 const NEBULA_HEIGHT: u32 = 100;
 
-fn build_nebula_rgba() -> Vec<u8> {
+fn build_nebula_rgba(analysis: bool) -> Vec<u8> {
     let mut rgba = Vec::with_capacity((NEBULA_WIDTH * NEBULA_HEIGHT * 4) as usize);
     let aspect = NEBULA_WIDTH as f32 / NEBULA_HEIGHT as f32;
     for y in 0..NEBULA_HEIGHT {
@@ -388,6 +388,20 @@ fn build_nebula_rgba() -> Vec<u8> {
             let t_c = (1.0 - d_c / 0.60).clamp(0.0, 1.0);
             let a_c = 0.050 * t_c * t_c * (3.0 - 2.0 * t_c);
 
+            // One continuous, low-contrast ribbon behind the lesson and its inspector.
+            // Compute once in texture space, never per frame or per panel.
+            let (a_c, a_m) = if analysis {
+                let axis = v - (0.91 - 0.64 * u + 0.035 * (u * 6.0).sin());
+                let haze = |d: f32| (-d * d).exp();
+                (
+                    a_c + 0.126 * haze(axis / 0.32)
+                        + 0.115 * haze(axis / 0.05)
+                        + 0.052 * haze((axis - 0.13) / 0.048),
+                    0.165 * haze(((u - 0.86) * aspect).hypot(v - 0.12) / 0.26),
+                )
+            } else {
+                (a_c, a_m)
+            };
             let a_out = a_m + a_c * (1.0 - a_m);
             if a_out <= 0.0 {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);
@@ -418,11 +432,14 @@ fn build_nebula_rgba() -> Vec<u8> {
 }
 
 thread_local! {
-    static NEBULA_PIXELS: rune::Pixels = {
-        let pixels = rune::Pixels::new();
-        pixels.set(NEBULA_WIDTH, NEBULA_HEIGHT, build_nebula_rgba());
-        pixels
-    };
+    static NEBULA_PIXELS: rune::Pixels = nebula_pixels(false);
+    static LESSON_PIXELS: rune::Pixels = nebula_pixels(true);
+}
+
+fn nebula_pixels(analysis: bool) -> rune::Pixels {
+    let pixels = rune::Pixels::new();
+    pixels.set(NEBULA_WIDTH, NEBULA_HEIGHT, build_nebula_rgba(analysis));
+    pixels
 }
 
 const COMET_HALF_SIZE: f32 = 16.0;
@@ -578,13 +595,21 @@ fn comet(index: usize, path: &Comet, width: f32, height: f32, animated: bool) ->
 
 /// The fixed nebula and sparse comets share one retained, paint-only backdrop.
 pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
+    workspace_backdrop(animated, width, height, false)
+}
+
+pub(crate) fn workspace_backdrop(animated: bool, width: f32, height: f32, analysis: bool) -> El {
     let w = width.max(1.0);
     let h = height.max(1.0);
     rune::memo(
         "space-backdrop",
-        (w.to_bits(), h.to_bits(), animated),
+        (w.to_bits(), h.to_bits(), animated, analysis),
         move || {
-            let nebula = NEBULA_PIXELS.with(rune::Pixels::clone);
+            let nebula = if analysis {
+                LESSON_PIXELS.with(rune::Pixels::clone)
+            } else {
+                NEBULA_PIXELS.with(rune::Pixels::clone)
+            };
             let comets = COMETS
                 .iter()
                 .enumerate()

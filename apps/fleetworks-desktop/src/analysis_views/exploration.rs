@@ -1,5 +1,6 @@
 //! Visual stages and evidence for a pinned dataset revision.
 
+mod lessons;
 mod profile;
 
 use std::collections::BTreeSet;
@@ -435,25 +436,15 @@ fn progress(
     let visual_width = (width - navigator_space - 12.0).clamp(220.0, 1024.0);
     let visual = match selected {
         Phase::Ingest => ingest(snapshot, kit),
-        Phase::Initialize => profile::view(
+        Phase::Initialize | Phase::Explore if candidates.is_empty() => profile::view(
             snapshot,
+            selected,
             &exploration.studio,
             visual_width,
             preferences,
             kit,
         ),
-        Phase::Explore if candidates.is_empty() => rune::col()
-            .gap(8.0)
-            .w_full()
-            .child(line(counts::reason(&snapshot.context.selection_reason), kit).wrap_anywhere())
-            .child(profile::view(
-                snapshot,
-                &exploration.studio,
-                visual_width,
-                preferences,
-                kit,
-            )),
-        Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
+        Phase::Initialize | Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
             state,
             snapshot,
             selected,
@@ -491,36 +482,40 @@ fn progress(
             .min_w(0.0)
             .gap(10.0)
             .padding(4.0)
-            .children(chosen.is_none().then(|| {
-                let position = Phase::ALL
-                    .iter()
-                    .position(|phase| *phase == selected)
-                    .unwrap_or_default()
-                    + 1;
-                rune::col()
-                    .gap(5.0)
-                    .min_w(0.0)
-                    .child(
-                        section_name(
-                            format!(
-                                "{position:02} / {:02}     {}",
-                                Phase::ALL.len(),
-                                selected.label().to_uppercase()
-                            ),
-                            kit,
-                        )
-                        .color(crate::theme::hex(crate::theme::ACCENT)),
-                    )
-                    .child(
-                        title_label(selected.title(), kit)
-                            .font(rune::TextStyle {
-                                size: if width >= 690.0 { 26.0 } else { 20.0 },
-                                line_height: 31.0,
-                                ..kit.ty.body_medium
-                            })
-                            .key("analysis-exploration-heading"),
-                    )
-            }))
+            .children(
+                (chosen.is_none() && !matches!(selected, Phase::Initialize | Phase::Explore)).then(
+                    || {
+                        let position = Phase::ALL
+                            .iter()
+                            .position(|phase| *phase == selected)
+                            .unwrap_or_default()
+                            + 1;
+                        rune::col()
+                            .gap(5.0)
+                            .min_w(0.0)
+                            .child(
+                                section_name(
+                                    format!(
+                                        "{position:02} / {:02}     {}",
+                                        Phase::ALL.len(),
+                                        selected.label().to_uppercase()
+                                    ),
+                                    kit,
+                                )
+                                .color(crate::theme::hex(crate::theme::ACCENT)),
+                            )
+                            .child(
+                                title_label(selected.title(), kit)
+                                    .font(rune::TextStyle {
+                                        size: if width >= 690.0 { 26.0 } else { 20.0 },
+                                        line_height: 31.0,
+                                        ..kit.ty.body_medium
+                                    })
+                                    .key("analysis-exploration-heading"),
+                            )
+                    },
+                ),
+            )
             .child(visual)
             .children(
                 (published && !sidebar)
@@ -528,7 +523,10 @@ fn progress(
             )
             .children(
                 (selected != Phase::Ingest
-                    && (chosen.is_none() || selected == Phase::Verify || exploration.details))
+                    && (selected == Phase::Verify
+                        || exploration.details
+                        || (chosen.is_none()
+                            && (selected == Phase::Publish || exploration.studio.show_menu))))
                     .then(|| stage_receipts(snapshot, selected, kit)),
             ),
         preferences,
@@ -561,7 +559,12 @@ fn progress(
         .child(title_label(&exploration.source_title, kit))
         .child(
             quiet(
-                format!("{} · Revision {}", run.lens.label(), run.scope.revision),
+                format!(
+                    "{} · {} · Revision {}",
+                    count_label(snapshot.context.rows_profiled, "row"),
+                    count_label(snapshot.context.observed_fields.len() as u64, "field"),
+                    run.scope.revision
+                ),
                 kit,
             )
             .wrap_anywhere(),
@@ -1158,11 +1161,7 @@ fn evidence_block(label: &str, value: String, note: String, accent: bool, kit: &
         .padding(10.0)
         .gap(5.0)
         .radius(8.0)
-        .fill(theme::hex(if accent {
-            theme::MOLTEN_SELECTION
-        } else {
-            theme::SURFACE_RAISED
-        }))
+        .border(1.0, if accent { color } else { kit.c.border_base })
         .child(
             rune::text(label.to_owned())
                 .font(kit.ty.small_medium)
@@ -1325,29 +1324,21 @@ fn finding_step(
             kit,
         ));
     }
-    content = content
-        .child(
-            title_label(
-                if phase == Phase::Verify {
-                    "Evidence path"
-                } else {
-                    &finding.title
-                },
-                kit,
-            )
-            .key("analysis-exploration-heading"),
-        )
-        .child(
-            line(
-                if phase == Phase::Verify {
-                    finding.title.clone()
-                } else {
-                    counts::detail(finding, run.lens)
-                },
-                kit,
-            )
-            .wrap_anywhere(),
-        );
+    if phase == Phase::Publish && view.show_questions {
+        return content.child(lessons::questions(
+            snapshot,
+            index,
+            finding,
+            width,
+            preferences,
+            kit,
+        ));
+    }
+    if phase != Phase::Verify {
+        content = content
+            .child(title_label(&finding.title, kit).key("analysis-exploration-heading"))
+            .child(line(counts::detail(finding, run.lens), kit).wrap_anywhere());
+    }
     let source_identity = quiet(
         format!(
             "{} · Revision {} · Run {}",
@@ -1371,43 +1362,7 @@ fn finding_step(
     };
 
     if phase == Phase::Verify {
-        let receipt = run
-            .receipts
-            .iter()
-            .find(|receipt| receipt.stage == Stage::Verify);
-        let coverage = receipt
-            .filter(|entry| entry.status != StageStatus::Pending)
-            .map(|entry| {
-                format!(
-                    "{} examined",
-                    count_with_total(entry.rows_read, entry.rows_total, "row")
-                )
-            })
-            .unwrap_or_else(|| "Awaiting verification receipt".to_owned());
-        let result = receipt.map_or("Pending", |entry| entry.status.label());
-        content = content.child(
-            evidence_sequence(
-                width,
-                [
-                    evidence_block(
-                        "01   SOURCE",
-                        snapshot.context.source_title.clone(),
-                        format!("Revision {}", run.scope.revision),
-                        false,
-                        kit,
-                    ),
-                    evidence_block("02   COVERAGE", result.to_owned(), coverage, false, kit),
-                    evidence_block(
-                        "03   METHOD",
-                        finding.verification.label().to_owned(),
-                        finding.method.clone(),
-                        true,
-                        kit,
-                    ),
-                ],
-            )
-            .key("analysis-studio-verification-path"),
-        );
+        content = content.child(lessons::verification(snapshot, finding, width, kit));
     } else {
         if width >= 540.0 && view.filter.is_none() && !view.compare_counts && !view.table {
             content = content.children(
@@ -1432,7 +1387,7 @@ fn finding_step(
         ));
     }
     content = content
-        .child(source_identity)
+        .children(exploration.details.then_some(source_identity))
         .child(review())
         .child(method());
     content = content.child(
@@ -1446,6 +1401,9 @@ fn finding_step(
             })
             .build(kit, preferences, None),
     );
+    if phase == Phase::Publish {
+        content = content.child(lessons::footer(false, preferences, kit));
+    }
     content.children(
         finding
             .limitations
@@ -2091,6 +2049,16 @@ fn evidence_content(
         }
     }
     content = content
+        .children(finding.coverage.map(|coverage| {
+            quiet(
+                format!(
+                    "{} examined",
+                    count_with_total(coverage.rows_examined, coverage.total_rows, "row")
+                ),
+                kit,
+            )
+            .wrap()
+        }))
         .child(evidence_block(
             "Calculation",
             finding.method.clone(),

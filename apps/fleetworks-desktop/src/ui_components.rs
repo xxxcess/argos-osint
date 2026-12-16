@@ -349,12 +349,44 @@ pub(crate) fn glass_dialog<S: 'static>(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> [El; 2] {
+    dialog_layers(
+        key,
+        title,
+        width,
+        body,
+        dismiss_outside,
+        close,
+        preferences,
+        kit,
+        DialogStyle::Standard,
+    )
+}
+
+pub(crate) enum DialogStyle {
+    Standard,
+    Lesson,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dialog_layers<S: 'static>(
+    key: &str,
+    title: &str,
+    width: f32,
+    body: El,
+    dismiss_outside: bool,
+    close: impl Fn(&mut S, &mut Tx) + Clone + 'static,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    style: DialogStyle,
+) -> [El; 2] {
+    let lesson = matches!(style, DialogStyle::Lesson) && !preferences.matte();
+    let dim = if lesson { 0.34 } else { 0.86 };
     let scrim = el()
         .key(format!("{key}-scrim"))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(theme::hex(theme::BACKGROUND).alpha(0.86))
+        .fill(theme::hex(theme::BACKGROUND).alpha(dim))
         .a11y_hidden();
     let dismiss = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
@@ -390,7 +422,12 @@ pub(crate) fn glass_dialog<S: 'static>(
         )
         .child(col().key("body").w_full().child(body))
         .modal_tx(dismiss_outside, close);
-    let panel = material::glass(panel, material::GlassSurface::Overlay, preferences);
+    let panel = if lesson {
+        // Blur only the workspace under the brief so text behind it stays unreadable.
+        material::lesson_panel(panel, preferences).backdrop_blur(24.0)
+    } else {
+        material::glass(panel, material::GlassSurface::Overlay, preferences)
+    };
     let (scrim, panel) = if preferences.reduced_motion {
         (scrim, panel)
     } else {

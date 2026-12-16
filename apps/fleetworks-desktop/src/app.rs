@@ -1677,7 +1677,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::material::configure_kit(&mut kit, preferences);
     if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
-        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences);
+        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
     }
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
     let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH;
@@ -1941,10 +1941,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let shell = rune_kit::root(base, layers).on_layout_tx(|state: &mut State, rect, tx| {
         state.track_inbox_popout_room(rect, tx);
     });
-    native_canvas(shell, cx, preferences)
+    let analysis = matches!(
+        route,
+        WorkspaceRoute::Studio
+            | WorkspaceRoute::Datasets
+            | WorkspaceRoute::Vigil
+            | WorkspaceRoute::Bbk
+            | WorkspaceRoute::Assistant
+    );
+    native_canvas(shell, cx, preferences, analysis)
 }
 
-fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences) -> El {
+fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences, analysis: bool) -> El {
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
     rune::el()
         .key("native-canvas")
@@ -1952,10 +1960,11 @@ fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences) -> E
         .h_full()
         .fill(theme::hex(theme::BACKGROUND))
         .transition(Transition::none())
-        .child(crate::orbit::space_backdrop(
+        .child(crate::orbit::workspace_backdrop(
             !preferences.reduced_motion,
             width,
             height,
+            analysis && !preferences.matte(),
         ))
         .child(content)
         .on_window_focus(State::log_window_focus)

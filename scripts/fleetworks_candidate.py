@@ -1105,6 +1105,7 @@ def package_native(destination, binary, resources, *, version, target, revision,
         unpacked_bytes = sum(sizes.values())
         _verify_native_sizes(sizes, _inbox_pack_path(target) if "inbox_qa_pack" in manifest else None)
         _write_json(stage / manifest_name, manifest)
+        manifest_digest = sha256(stage / manifest_name)
         outputs = [bundle_name, manifest_name]
         digest = None
         archive_bytes = None
@@ -1125,6 +1126,16 @@ def package_native(destination, binary, resources, *, version, target, revision,
         "manifest": str(destination / manifest_name),
         "archive": str(destination / archive_file) if archive else None,
         "sha256": digest,
+        "package_inventory": {
+            "version": version,
+            "revision": revision,
+            "target": target,
+            "profile": profile,
+            "rune_revision": rune_revision,
+            "manifest_sha256": manifest_digest,
+            "model_assets": manifest.get("model_assets", {}),
+            "inbox_qa_pack": manifest.get("inbox_qa_pack"),
+        },
         "unpacked_bytes": unpacked_bytes,
         "archive_bytes": archive_bytes,
         "executable_bytes": executable_bytes,

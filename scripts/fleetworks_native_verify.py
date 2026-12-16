@@ -18,6 +18,7 @@ import zlib
 
 from fleetworks_candidate import binary_architecture_matches, cargo_executable, locked_rune_revision
 from fleetworks_candidate import native_output, repository_identity, sha256, validate_toolchain
+from fleetworks_guided_actions import guided_actions, validate_final_actions, validate_presses
 from fleetworks_platform import NATIVE_TARGETS, detect, resolve_native_target
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -240,6 +241,7 @@ def validate_case(output, case):
     keys = tree_keys(value)
     if "fixture-marker" not in keys or (case.get("expected_key") and case["expected_key"] not in keys):
         raise ValueError("Fixture tree is missing the production-view marker or expected script key")
+    records = []
     if case.get("trace"):
         lines = bounded_bytes(output / case["trace"], MAX_TRACE).splitlines()
         if not 2 <= len(lines) <= 50000:
@@ -248,6 +250,15 @@ def validate_case(output, case):
         header = records[0]
         if not isinstance(header, dict) or header.get("type") != "header" or header.get("clock") != "virtual" or [header.get("width"), header.get("height")] != viewport or header.get("scale") != case["scale"]:
             raise ValueError("Script trace does not match the virtual capture profile")
+    guided = guided_actions(case)
+    if guided:
+        presses, final_buttons = guided
+        bounds = [0, 0, *viewport]
+        try:
+            validate_presses(records[1:], bounds, presses)
+            validate_final_actions(value["accessibility"], bounds, final_buttons)
+        except ValueError as error:
+            raise ValueError(f"{case['script']} at {case['size']}: {error}") from error
     return {name: {"file": case[name], "sha256": sha256(output / case[name]), "bytes": (output / case[name]).stat().st_size}
             for name in ("png", "tree", "trace") if case.get(name)}
 

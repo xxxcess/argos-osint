@@ -350,6 +350,9 @@ class NativeAppTests(unittest.TestCase):
         app, manifest = self.verify(result)
         self.assertEqual((app / "Contents/MacOS" / NATIVE_BINARY).read_bytes(), self.binary.read_bytes())
         self.assertEqual(manifest["revision"], "1" * 40)
+        inventory = result["package_inventory"]
+        self.assertEqual(inventory["model_assets"], {})
+        self.assertIsNone(inventory["inbox_qa_pack"])
         self.assertEqual(manifest["verification"]["gui_launch"], "not_run")
         self.assertEqual([cmd[:2] for cmd in self.commands], [["otool", "-L"], ["strip", "-S"], ["otool", "-L"]])
 
@@ -364,6 +367,14 @@ class NativeAppTests(unittest.TestCase):
         result = self.pack(archive=True, dirty=False, companion_binary=self.binary,
                            inbox_pack_archive=pack, inbox_pack_digests=digests)
         app, manifest = self.verify(result)
+        inventory = result["package_inventory"]
+        self.assertEqual(inventory["manifest_sha256"], sha256(app / "Contents/Resources/fleetworks-manifest.json"))
+        self.assertEqual(inventory["manifest_sha256"], sha256(Path(result["manifest"])))
+        self.assertEqual(inventory["model_assets"], {
+            model: {"relative_path": f"Contents/Resources/{name}", "sha256": sha256(self.resources / name)}
+            for model, name in MODEL_RESOURCES.items()
+        })
+        self.assertEqual(inventory["inbox_qa_pack"], manifest["inbox_qa_pack"])
         report = _validate_single_package(
             "macos-x86_64", manifest, result["manifest"], app, REQUIRED_MODEL_ASSETS
         )

@@ -104,6 +104,16 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
         return body[1]
 
+    def test_scoped_x86_reserves_the_csv_smoke_window_after_backend_checks(self):
+        job = self.job("embedded.yml", "embedded")
+        budget = job.split("    steps:", 1)[0]
+        self.assertIn("matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 150 ||", budget)
+        self.assertIn("matrix.platform.os == 'ubuntu-24.04' && inputs.scoped && 105 || 90", budget)
+        self.assertIn("Verify affected embedded backend\n        timeout-minutes: 90", job)
+        smoke = job.split("- name: Verify CSV import and report timings")[1]
+        self.assertIn("inputs.scoped && runner.os == 'Linux' && runner.arch == 'X64'", smoke)
+        self.assertIn("inputs.csv-import-profile) && 85 || 12", smoke)
+
     def test_review_classification_keeps_dispatch_and_push_ancestors_successful(self):
         stack = self.job("fleetworks.yml", "scope")
         self.assertIn("(github.event.action != 'edited' || github.event.changes.base.ref.from)", stack)

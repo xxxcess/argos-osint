@@ -549,16 +549,18 @@ async fn dataset_studio_csv_products_survive_restart() {
     };
     // RocksDB background tasks can retain the exclusive lock after the
     // repository drops. Complete expiry in a separate process before restart.
-    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .current_dir(home.path())
-        .env("STUDIO_EXPIRY_ID", id)
-        .env("STUDIO_EXPIRY_OWNER", &registration.workstation_id)
-        .args(["--ignored", "--exact", "expire_test_source", "--nocapture"])
-        .kill_on_drop(true)
-        .status()
-        .await
-        .unwrap();
-    assert!(status.success());
+    let before = inspect_publications(home.path(), Some((id, &registration.workstation_id))).await;
+    for run in snapshot
+        .runs
+        .iter()
+        .chain(std::iter::once(&snapshot.published.run))
+    {
+        assert!(
+            before.contains(&run.job_id),
+            "missing published run {}",
+            run.job_id
+        );
+    }
     let restarted = start().await;
     let base = Client::from_local_ipc(Arc::clone(&restarted));
     let client = base.with_registered_context(&registration).unwrap();
@@ -579,11 +581,51 @@ async fn dataset_studio_csv_products_survive_restart() {
             .unwrap()
             .checkpointed
     );
+    let after = inspect_publications(home.path(), None).await;
+    assert_eq!(
+        before, after,
+        "replay changed the full set of published runs"
+    );
+    eprintln!(
+        "EVD-3 published_before={} published_after={} new_publications=0",
+        before.len(),
+        after.len()
+    );
+}
+
+async fn inspect_publications(home: &Path, expiry: Option<(&str, &str)>) -> BTreeSet<String> {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .current_dir(home)
+        .env_remove("STUDIO_EXPIRY_ID")
+        .env_remove("STUDIO_EXPIRY_OWNER");
+    if let Some((id, owner)) = expiry {
+        command
+            .env("STUDIO_EXPIRY_ID", id)
+            .env("STUDIO_EXPIRY_OWNER", owner);
+    }
+    let receipt = home.join("publication-ids.json");
+    assert!(!receipt.exists());
+    let status = command
+        .args([
+            "--ignored",
+            "--exact",
+            "inspect_studio_store",
+            "--nocapture",
+        ])
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let ids = tokio::fs::read(&receipt).await.unwrap();
+    tokio::fs::remove_file(receipt).await.unwrap();
+    serde_json::from_slice(&ids).unwrap()
 }
 
 #[tokio::test]
-#[ignore = "private source-expiry step run by dataset_studio_csv_products_survive_restart"]
-async fn expire_test_source() {
+#[ignore = "private inventory and expiry step run by dataset_studio_csv_products_survive_restart"]
+async fn inspect_studio_store() {
     let home = std::env::current_dir().unwrap();
     assert!(home
         .file_name()
@@ -595,8 +637,7 @@ async fn expire_test_source() {
     for dir in [&state_dir, &state_dir.join("surreal")] {
         assert!(tokio::fs::symlink_metadata(dir).await.unwrap().is_dir());
     }
-    let id = std::env::var("STUDIO_EXPIRY_ID").unwrap();
-    let owner = std::env::var("STUDIO_EXPIRY_OWNER").unwrap();
+
     {
         let repo = Repository::connect(
             &Target::Embedded {
@@ -607,13 +648,34 @@ async fn expire_test_source() {
         )
         .await
         .unwrap();
-        repo.db()
-            .query("DELETE type::record('analysis_dataset', $dataset) WHERE owner=$owner")
-            .bind(("dataset", id))
-            .bind(("owner", owner))
+        let ids: Vec<String> = repo
+            .db()
+            .query("SELECT VALUE record::id(id) FROM analysis_run WHERE published = true")
             .await
             .unwrap()
             .check()
+            .unwrap()
+            .take(0)
             .unwrap();
+        let unique: BTreeSet<_> = ids.iter().collect();
+        assert!(!unique.is_empty());
+        assert_eq!(unique.len(), ids.len());
+        tokio::fs::write(
+            home.join("publication-ids.json"),
+            serde_json::to_vec(&unique).unwrap(),
+        )
+        .await
+        .unwrap();
+        if let Ok(id) = std::env::var("STUDIO_EXPIRY_ID") {
+            let owner = std::env::var("STUDIO_EXPIRY_OWNER").unwrap();
+            repo.db()
+                .query("DELETE type::record('analysis_dataset', $dataset) WHERE owner=$owner")
+                .bind(("dataset", id))
+                .bind(("owner", owner))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+        }
     }
 }

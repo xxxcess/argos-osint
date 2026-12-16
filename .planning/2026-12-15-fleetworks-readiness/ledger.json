@@ -303,10 +303,10 @@
     },
     "AST-1": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/argos-osint-api/src/inbox_qa/context.rs",
-      "actual": "No verified grounding and guided-versus-admitted input matrix for all explanation types."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/assistant-revision-review.md",
+      "actual": "83 Assistant API tests passed. Saved selection and rejection totals are covered. Individual rejection reasons are unavailable."
     },
     "AST-2": {
       "status": "blocked",
@@ -317,10 +317,10 @@
     },
     "AST-3": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "d0e3d3999590ccd7cd64812b62776b011dfb8093",
       "reviewer": "Codex (development review)",
-      "evidence": "scripts/fleetworks_qa_smoke.py",
-      "actual": "Need 30 interruption and context-switch cases with exactly one final response each."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/assistant-revision-review.md",
+      "actual": "Native revision switches isolated late drafts and replies in both window sizes. Repeat alongside the 30 leased interruption cases on one integrated candidate."
     },
     "AST-4": {
       "status": "blocked",
@@ -331,10 +331,10 @@
     },
     "AST-5": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "d0e3d3999590ccd7cd64812b62776b011dfb8093",
       "reviewer": "Codex (development review)",
-      "evidence": "scripts/fleetworks_qa_smoke.py",
-      "actual": "Need offline, disabled, missing-pack and mid-generation revocation results with recovery actions."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/assistant-revision-review.md",
+      "actual": "Native fixtures covered source denial, disabled generation and missing-pack messaging. Offline and mid-generation revocation still need integrated verification."
     },
     "AST-6": {
       "status": "unknown",

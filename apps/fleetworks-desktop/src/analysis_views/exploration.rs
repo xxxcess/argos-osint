@@ -1,5 +1,7 @@
 //! Visual stages and evidence for a pinned dataset revision.
 
+mod profile;
+
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -428,16 +430,29 @@ fn progress(
         .min(candidates.len().saturating_sub(1));
     let chosen = candidates.get(step).copied();
     let compact_result = width < 690.0 && chosen.is_some();
+    let sidebar = sidebar && !candidates.is_empty();
     let navigator_space = if sidebar { NAVIGATOR_WIDTH + 8.0 } else { 0.0 };
     let visual_width = (width - navigator_space - 12.0).clamp(220.0, 1024.0);
     let visual = match selected {
         Phase::Ingest => ingest(snapshot, kit),
-        Phase::Initialize => schema(snapshot, visual_width, kit),
+        Phase::Initialize => profile::view(
+            snapshot,
+            &exploration.studio,
+            visual_width,
+            preferences,
+            kit,
+        ),
         Phase::Explore if candidates.is_empty() => rune::col()
             .gap(8.0)
             .w_full()
             .child(line(counts::reason(&snapshot.context.selection_reason), kit).wrap_anywhere())
-            .child(schema(snapshot, visual_width, kit)),
+            .child(profile::view(
+                snapshot,
+                &exploration.studio,
+                visual_width,
+                preferences,
+                kit,
+            )),
         Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
             state,
             snapshot,
@@ -477,9 +492,34 @@ fn progress(
             .gap(10.0)
             .padding(4.0)
             .children(chosen.is_none().then(|| {
-                heading(selected.title(), kit)
-                    .key("analysis-exploration-heading")
-                    .role("heading")
+                let position = Phase::ALL
+                    .iter()
+                    .position(|phase| *phase == selected)
+                    .unwrap_or_default()
+                    + 1;
+                rune::col()
+                    .gap(5.0)
+                    .min_w(0.0)
+                    .child(
+                        section_name(
+                            format!(
+                                "{position:02} / {:02}     {}",
+                                Phase::ALL.len(),
+                                selected.label().to_uppercase()
+                            ),
+                            kit,
+                        )
+                        .color(crate::theme::hex(crate::theme::ACCENT)),
+                    )
+                    .child(
+                        title_label(selected.title(), kit)
+                            .font(rune::TextStyle {
+                                size: if width >= 690.0 { 26.0 } else { 20.0 },
+                                line_height: 31.0,
+                                ..kit.ty.body_medium
+                            })
+                            .key("analysis-exploration-heading"),
+                    )
             }))
             .child(visual)
             .children(
@@ -603,7 +643,20 @@ fn progress(
                         .then(|| details(exploration, snapshot, kit)),
                 )
         } else {
-            let mut live_actions = rune::row().gap(6.0).flex_wrap().center_y();
+            let mut live_actions = rune::row()
+                .w_full()
+                .gap(9.0)
+                .flex_wrap()
+                .center_y()
+                .child(super::run_status(run.status, kit))
+                .child(quiet(live.label(), kit))
+                .child(
+                    rune::el()
+                        .h(1.0)
+                        .grow(1.0)
+                        .fill(crate::theme::hex(crate::theme::ACCENT_DEEP))
+                        .a11y_hidden(),
+                );
             if reviewing.is_some() {
                 live_actions =
                     live_actions.child(return_action(exploration, run, preferences, kit));
@@ -613,7 +666,11 @@ fn progress(
             }
             live_actions.children(automatic_action(state, exploration, preferences, kit))
         };
-        super::panel(menu, preferences)
+        if exploration.studio.show_menu {
+            super::panel(menu, preferences)
+        } else {
+            menu
+        }
     });
     let show_run_navigation =
         !compact_result || exploration.studio.show_menu || exploration.retrying_start();
@@ -824,59 +881,11 @@ fn stage_receipts(snapshot: &AnalysisExploration, phase: Phase, kit: &Kit) -> El
     view
 }
 
-fn schema(snapshot: &AnalysisExploration, width: f32, kit: &Kit) -> El {
-    let source = &snapshot.context;
-    let preview_fields = source.observed_fields.iter().take(5).collect::<Vec<_>>();
-    let root = "source".to_owned();
-    let mut nodes = vec![GraphNode::new(root.clone(), source.source_title.clone())];
-    let mut edges = Vec::new();
-    for (index, column) in preview_fields.iter().enumerate() {
-        let id = format!("field-{index}");
-        nodes.push(GraphNode::new(id.clone(), column.name.clone()));
-        edges.push(GraphEdge::new(root.clone(), id, GraphEdgeKind::Recorded));
-    }
-    let notes = format!(
-        "{} profiled · {} of {} shown",
-        count_label(source.rows_profiled, "row"),
-        preview_fields.len(),
-        count_label(source.observed_fields.len() as u64, "profiled field")
-    );
-    let fields = preview_fields
-        .iter()
-        .map(|column| {
-            ChartMark::new(
-                column.name.clone(),
-                source.rows_profiled.saturating_sub(column.missing).into(),
-            )
-        })
-        .collect();
-    let completeness = (source.rows_profiled > 0)
-        .then(|| ChartData::new(ChartKind::Bars, "populated rows", fields));
-    let preview = visuals::relationship_graph(&nodes, &edges, 0, width, None, false, kit)
-        .unwrap_or_else(|| {
-            let labels = preview_fields
-                .iter()
-                .map(|column| column.name.as_str())
-                .collect::<Vec<_>>();
-            line(labels.join(" · "), kit).wrap_anywhere()
-        });
-    rune::col()
-        .gap(6.0)
-        .min_w(0.0)
-        .w_full()
-        .child(quiet(notes, kit))
-        .children(
-            completeness
-                .as_ref()
-                .and_then(|chart| visuals::chart(chart, 0, width, None, false, kit)),
-        )
-        .child(preview)
-}
-
 fn ingest(snapshot: &AnalysisExploration, kit: &Kit) -> El {
     rune::col()
         .gap(6.0)
         .w_full()
+        .child(profile::metrics(snapshot, kit))
         .child(line("Source saved for analysis", kit))
         .child(
             quiet(
@@ -887,17 +896,6 @@ fn ingest(snapshot: &AnalysisExploration, kit: &Kit) -> El {
                 kit,
             )
             .wrap_anywhere(),
-        )
-        .child(
-            quiet(
-                format!(
-                    "{} profiled · {} observed",
-                    count_label(snapshot.context.rows_profiled, "row"),
-                    count_label(snapshot.context.observed_fields.len() as u64, "field")
-                ),
-                kit,
-            )
-            .wrap(),
         )
 }
 
@@ -1148,6 +1146,112 @@ fn step_rail(
     super::panel(rail, preferences)
 }
 
+fn evidence_block(label: &str, value: String, note: String, accent: bool, kit: &Kit) -> El {
+    use crate::theme;
+    let color = theme::hex(if accent {
+        theme::MOLTEN_ACCENT
+    } else {
+        theme::ACCENT
+    });
+    rune::col()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(5.0)
+        .radius(8.0)
+        .fill(theme::hex(if accent {
+            theme::MOLTEN_SELECTION
+        } else {
+            theme::SURFACE_RAISED
+        }))
+        .child(
+            rune::text(label.to_owned())
+                .font(kit.ty.small_medium)
+                .color(color)
+                .wrap_anywhere(),
+        )
+        .child(
+            rune::text(value)
+                .font(rune::TextStyle {
+                    size: 18.0,
+                    line_height: 23.0,
+                    ..kit.ty.body_medium
+                })
+                .color(kit.c.text_base)
+                .wrap_anywhere(),
+        )
+        .children((!note.is_empty()).then(|| quiet(note, kit).wrap_anywhere()))
+}
+
+fn evidence_sequence(width: f32, items: [El; 3]) -> El {
+    let wide = width >= 540.0;
+    let layout = if wide { rune::row() } else { rune::col() };
+    layout
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .children(items.into_iter().map(|item| {
+            if wide {
+                item.w(120.0).grow(1.0)
+            } else {
+                item.w_full()
+            }
+        }))
+}
+
+// A line may span missing buckets or distinct series. Never present those
+// gaps as a single period change, or subtract values with unknown units.
+fn period_summary(chart: &ChartData, width: f32, kit: &Kit) -> Option<El> {
+    let [first, last] = chart.marks.as_slice() else {
+        return None;
+    };
+    if chart.kind != ChartKind::Line
+        || first.section != last.section
+        || first.position?.checked_add(1)? != last.position?
+        || chart.unit.trim().is_empty()
+        || first.label == last.label
+        || first.denominator.is_some()
+        || last.denominator.is_some()
+        || chart.unit.contains('%')
+        || chart.unit.to_ascii_lowercase().contains("percent")
+    {
+        return None;
+    }
+    let delta = last.value.as_f64()? - first.value.as_f64()?;
+    if !delta.is_finite() || (delta != 0.0 && delta.abs() < 0.01) {
+        return None;
+    }
+    let signed = format!("{delta:+.2}");
+    let display = signed.trim_end_matches('0').trim_end_matches('.');
+    let period = |mark: &ChartMark| {
+        evidence_block(
+            &mark.label,
+            format!("{} {}", mark.value, chart.unit),
+            mark.count
+                .map(|n| count_label(n, "record"))
+                .unwrap_or_default(),
+            false,
+            kit,
+        )
+    };
+    Some(
+        evidence_sequence(
+            width,
+            [
+                period(first),
+                period(last),
+                evidence_block(
+                    "Change",
+                    format!("{display} {}", chart.unit),
+                    "Later minus earlier".to_owned(),
+                    true,
+                    kit,
+                ),
+            ],
+        )
+        .key("analysis-studio-period-summary"),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finding_step(
     state: &State,
@@ -1163,7 +1267,10 @@ fn finding_step(
 ) -> El {
     let view = &exploration.studio;
     let run = &snapshot.run;
-    let mut content = rune::col().gap(10.0).w_full().min_w(0.0);
+    let mut content = rune::col()
+        .gap(if width < 540.0 { 6.0 } else { 10.0 })
+        .w_full()
+        .min_w(0.0);
     let Some(chapter) = crate::presentation::Chapter::at(candidates, step) else {
         let label = match run.status {
             RunStatus::Completed => "No supported finding",
@@ -1241,16 +1348,14 @@ fn finding_step(
             )
             .wrap_anywhere(),
         );
-    content = content.child(
-        quiet(
-            format!(
-                "{} · Revision {} · Run {}",
-                snapshot.context.source_title, run.scope.revision, run.job_id
-            ),
-            kit,
-        )
-        .wrap_anywhere(),
-    );
+    let source_identity = quiet(
+        format!(
+            "{} · Revision {} · Run {}",
+            snapshot.context.source_title, run.scope.revision, run.job_id
+        ),
+        kit,
+    )
+    .wrap_anywhere();
     let review = || crate::studio_workspace::review_action(state, run, finding, preferences, kit);
     let method = || {
         rune::col()
@@ -1280,27 +1385,38 @@ fn finding_step(
             })
             .unwrap_or_else(|| "Awaiting verification receipt".to_owned());
         let result = receipt.map_or("Pending", |entry| entry.status.label());
-        let rows = vec![
-            vec![
-                "Source".into(),
-                snapshot.context.source_title.clone(),
-                run.scope.revision.clone(),
-            ],
-            vec!["Coverage".into(), coverage, result.into()],
-            vec![
-                "Method".into(),
-                finding.method.clone(),
-                finding.verification.label().into(),
-            ],
-        ];
-        content = content.child(super::value_table(
-            &["Check".into(), "Evidence".into(), "Result".into()],
-            &rows,
-            width < 530.0,
-            None,
-            kit,
-        ));
+        content = content.child(
+            evidence_sequence(
+                width,
+                [
+                    evidence_block(
+                        "01   SOURCE",
+                        snapshot.context.source_title.clone(),
+                        format!("Revision {}", run.scope.revision),
+                        false,
+                        kit,
+                    ),
+                    evidence_block("02   COVERAGE", result.to_owned(), coverage, false, kit),
+                    evidence_block(
+                        "03   METHOD",
+                        finding.verification.label().to_owned(),
+                        finding.method.clone(),
+                        true,
+                        kit,
+                    ),
+                ],
+            )
+            .key("analysis-studio-verification-path"),
+        );
     } else {
+        if width >= 540.0 && view.filter.is_none() && !view.compare_counts && !view.table {
+            content = content.children(
+                finding
+                    .chart
+                    .as_ref()
+                    .and_then(|chart| period_summary(chart, width, kit)),
+            );
+        }
         content = content.child(finding_visual(
             snapshot,
             phase,
@@ -1315,7 +1431,10 @@ fn finding_step(
             kit,
         ));
     }
-    content = content.child(review()).child(method());
+    content = content
+        .child(source_identity)
+        .child(review())
+        .child(method());
     content = content.child(
         ActionButton::new("Evidence")
             .key(EVIDENCE_KEY)
@@ -1904,7 +2023,8 @@ fn evidence_content(
         .key("analysis-studio-evidence-inspector")
         .min_w(0.0)
         .gap(8.0)
-        .child(section_name("Evidence", kit));
+        .child(section_name("Evidence", kit))
+        .child(title_label(&finding.title, kit));
     let selected = view.selected_mark;
     let mut source_mark = None;
     if let Some(chart) = &finding.chart {
@@ -1971,8 +2091,13 @@ fn evidence_content(
         }
     }
     content = content
-        .child(heading("Calculation", kit))
-        .child(quiet(&finding.method, kit).wrap_anywhere())
+        .child(evidence_block(
+            "Calculation",
+            finding.method.clone(),
+            finding.verification.label().to_owned(),
+            false,
+            kit,
+        ))
         .children(
             finding
                 .limitations

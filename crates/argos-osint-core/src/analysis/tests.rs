@@ -75,6 +75,41 @@ fn window_replay_checks_bound_provenance_and_recomputed_values() {
 }
 
 #[test]
+fn finding_provenance_verifies_canonical_legacy_fallback() {
+    let (dataset, scope, rows) = fixture();
+    let run = |stage, findings: &[Finding]| {
+        run_stage(
+            stage,
+            Lens::Spectrum,
+            &scope,
+            &dataset,
+            &rows,
+            Some(rows.len() as u64),
+            findings,
+        )
+    };
+    let mut findings = run(Stage::Extract, &[]).findings;
+    for finding in &mut findings {
+        finding.coverage = None;
+        finding.provenance = Some(finding.resolved_provenance());
+    }
+    let verify = |items: &[Finding]| run(Stage::Verify, items).receipt.status;
+    assert_eq!(verify(&findings), StageStatus::Complete);
+
+    let mut bad_provenance = findings.clone();
+    bad_provenance[0]
+        .provenance
+        .as_mut()
+        .expect("legacy provenance")
+        .evidence_ids
+        .push("foreign".to_owned());
+    assert_eq!(verify(&bad_provenance), StageStatus::Failed);
+
+    findings[0].detail.push_str(" altered");
+    assert_eq!(verify(&findings), StageStatus::Failed);
+}
+
+#[test]
 fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
     let (dataset, scope, _) = fixture();
     let scan = |page_size| {

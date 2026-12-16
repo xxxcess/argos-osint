@@ -737,7 +737,12 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
     );
     finding.stage = Stage::Extract;
     finding.evidence = vec!["actor-1".to_owned(), "actor-2".to_owned()];
-    plan.findings.push(finding);
+    let mut inherited = finding.clone();
+    inherited.id = Some("legacy-finding".to_owned());
+    inherited.title = "Inherited actor summary".to_owned();
+    let unknown = inherited.resolved_provenance();
+    let inherited_id = inherited.id.clone();
+    plan.findings.push(inherited);
 
     let now = chrono::Utc::now();
     let job = jobs::NewJob {
@@ -766,6 +771,11 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
     })
     .await
     .unwrap();
+    let queued = read_run(&repo, "owner-evd", &plan.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.findings[0].provenance.as_ref(), Some(&unknown));
 
     let delivery = job_dispatch::claim_ready(db, POOL, "relay", now)
         .await
@@ -783,7 +793,10 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
     .unwrap() else {
         panic!("expected delivery claim");
     };
-    assert!(save_run_for_worker(&repo, &lease, &plan, true)
+    let (owner, mut checkpoint) = run_for_worker(&repo, &plan.job_id).await.unwrap().unwrap();
+    assert_eq!(owner, "owner-evd");
+    checkpoint.findings.push(finding);
+    assert!(save_run_for_worker(&repo, &lease, &checkpoint, true)
         .await
         .unwrap());
 
@@ -791,7 +804,9 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
         .await
         .unwrap()
         .unwrap();
-    let provenance = saved.findings[0]
+    assert_eq!(saved.findings[0].id, inherited_id);
+    assert_eq!(saved.findings[0].provenance.as_ref(), Some(&unknown));
+    let provenance = saved.findings[1]
         .provenance
         .as_ref()
         .expect("bound finding provenance");
@@ -820,6 +835,7 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
 
     // Strip provenance from stored JSON to verify legacy receipt compatibility.
     let mut legacy_run = saved.clone();
+    legacy_run.findings.truncate(1);
     legacy_run.findings[0].provenance = None;
     let legacy_json = serde_json::to_string(&legacy_run).unwrap();
     assert!(!legacy_json.contains("\"provenance\""));
@@ -839,6 +855,9 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
     assert_eq!(resolved.owner, UNKNOWN_PROVENANCE);
     assert_eq!(resolved.revision, UNKNOWN_PROVENANCE);
     assert_eq!(resolved.producer, FindingProducer::Unknown);
+    let (_, resumed) = run_for_worker(&repo, &plan.job_id).await.unwrap().unwrap();
+    assert_eq!(resumed.findings[0].id, inherited_id);
+    assert_eq!(resumed.findings[0].provenance.as_ref(), Some(&unknown));
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::ProductBuildPublication;
 use fleetworks_contracts::analysis::PublishedProduct;
+use fleetworks_contracts::analysis::SelectionProducer;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::UNKNOWN_PROVENANCE;
@@ -65,6 +66,16 @@ fn encode(run: &AnalysisRun) -> Result<String, TxError> {
         return Err(invalid("analysis_artifact_limit"));
     }
     Ok(encoded)
+}
+
+// Findings already present in an admitted or recovered checkpoint were
+// computed earlier. Do not assign them this worker's producer metadata.
+fn preserve_legacy_provenance(run: &mut AnalysisRun) {
+    for finding in &mut run.findings {
+        if finding.provenance.is_none() {
+            finding.provenance = Some(finding.resolved_provenance());
+        }
+    }
 }
 
 fn covered_stages(run: &AnalysisRun) -> i64 {
@@ -198,6 +209,17 @@ async fn insert_run_with_plan(
         None
     };
     check_admission_in(tx, owner).await?;
+    let payload = if run
+        .findings
+        .iter()
+        .any(|finding| finding.provenance.is_none())
+    {
+        let mut checkpoint = run.clone();
+        preserve_legacy_provenance(&mut checkpoint);
+        encode(&checkpoint)?
+    } else {
+        encode(run)?
+    };
     query(
         tx,
         tx.query(
@@ -212,7 +234,7 @@ async fn insert_run_with_plan(
         .bind(("source", source_key(&run.scope)?))
         .bind(("lens", run.lens.id()))
         .bind(("covered", covered_stages(run)))
-        .bind(("payload", encode(run)?))
+        .bind(("payload", payload))
         .bind(("build_plan", build_plan))
         .bind(("exploration", exploration)),
     )
@@ -611,8 +633,12 @@ pub async fn run_for_worker(
         .await?
         .check()?;
     let row: Option<StoredRun> = output.take(0)?;
-    row.map(|row| Ok((row.owner, serde_json::from_str(&row.payload)?)))
-        .transpose()
+    row.map(|row| {
+        let mut run = serde_json::from_str(&row.payload)?;
+        preserve_legacy_provenance(&mut run);
+        Ok((row.owner, run))
+    })
+    .transpose()
 }
 
 fn phase(run: &AnalysisRun) -> &'static str {
@@ -648,16 +674,16 @@ fn producer_for_run(exploration: Option<&str>) -> FindingProducer {
     let Ok(context) = serde_json::from_str::<ExplorationContext>(raw) else {
         return FindingProducer::Unknown;
     };
-    if let Some(receipt) = context.selection_receipt {
-        let model_or_policy = receipt
-            .used_model
-            .or_else(|| (!context.policy_version.is_empty()).then_some(context.policy_version));
-        FindingProducer::from_selection(receipt.producer, model_or_policy, context.previous_job_id)
+    let Some(receipt) = context.selection_receipt else {
+        return FindingProducer::Unknown;
+    };
+    let policy_version = (!context.policy_version.is_empty()).then_some(context.policy_version);
+    let model_or_policy = if receipt.producer == SelectionProducer::DeterministicRule {
+        policy_version
     } else {
-        FindingProducer::DeterministicRule {
-            policy_version: (!context.policy_version.is_empty()).then_some(context.policy_version),
-        }
-    }
+        receipt.used_model.or(policy_version)
+    };
+    FindingProducer::from_selection(receipt.producer, model_or_policy, context.previous_job_id)
 }
 
 fn bind_finding_provenance(run: &mut AnalysisRun, owner: &str, producer: &FindingProducer) {
@@ -877,4 +903,52 @@ pub async fn save_run_for_worker(
     })
     .await
     .map(|committed| committed.value)
+}
+
+#[cfg(test)]
+mod tests {
+    use fleetworks_contracts::analysis::SelectionReceipt;
+    use fleetworks_contracts::analysis::SelectionStage;
+
+    use super::*;
+
+    #[test]
+    fn finding_provenance_uses_the_rule_policy_when_a_scoring_model_abstains() {
+        let mut context = ExplorationContext::new(
+            "Fixture source".to_owned(),
+            "fixture-profile".to_owned(),
+            vec![],
+            24,
+            vec![Lens::Spectrum],
+            "Fixture policy".to_owned(),
+        );
+        let mut receipt = SelectionReceipt::new(SelectionProducer::DeterministicRule);
+        receipt.used_model = Some("attempted-neural-model".to_owned());
+        receipt.model_stage = Some(SelectionStage::AllScoresBelowThreshold);
+        context.selection_receipt = Some(receipt);
+
+        let saved = serde_json::to_string(&context).unwrap();
+        assert_eq!(
+            producer_for_run(Some(&saved)),
+            FindingProducer::DeterministicRule {
+                policy_version: Some(context.policy_version.clone()),
+            }
+        );
+
+        let mut receipt = SelectionReceipt::new(SelectionProducer::NeuralPolicy);
+        receipt.used_model = Some("selected-neural-model".to_owned());
+        context.selection_receipt = Some(receipt);
+        let saved = serde_json::to_string(&context).unwrap();
+        assert_eq!(
+            producer_for_run(Some(&saved)),
+            FindingProducer::NeuralPolicy {
+                model: Some("selected-neural-model".to_owned()),
+            }
+        );
+
+        context.selection_receipt = None;
+        let saved = serde_json::to_string(&context).unwrap();
+        assert_eq!(producer_for_run(Some(&saved)), FindingProducer::Unknown);
+        assert_eq!(producer_for_run(None), FindingProducer::ExplicitRun);
+    }
 }

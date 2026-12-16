@@ -10,6 +10,7 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingProvenance;
 use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
@@ -19,6 +20,7 @@ use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::VerificationReceipt;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
+use fleetworks_contracts::analysis::UNKNOWN_PROVENANCE;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -554,11 +556,22 @@ fn reproduces_finding(
     // fields against the pinned source and the exact citations retained by the
     // checkpoint. Owner and producer come from the authorized run context.
     if saved.provenance.as_ref().is_some_and(|bound| {
-        bound.revision != revision
-            || bound.roles != roles
-            || bound.method != recomputed.method
-            || bound.coverage != recomputed.coverage
-            || bound.evidence_ids != saved.collected_evidence_ids()
+        let evidence_ids = saved.collected_evidence_ids();
+        let matches_provenance = bound.revision == revision
+            && bound.roles == roles
+            && bound.method == recomputed.method
+            && bound.coverage == recomputed.coverage
+            && bound.evidence_ids == evidence_ids;
+        // The canonical fallback records the absence of provenance on a
+        // legacy checkpoint. The original finding still has to recompute.
+        !matches_provenance
+            && (bound.revision != UNKNOWN_PROVENANCE
+                || *bound
+                    != FindingProvenance::unknown(
+                        saved.method.clone(),
+                        saved.coverage,
+                        evidence_ids,
+                    ))
     }) {
         return false;
     }

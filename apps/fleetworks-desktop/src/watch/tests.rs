@@ -470,3 +470,46 @@ fn replay_does_not_substitute_a_different_record_after_expiry() {
     assert!(app.find("watch-replay-browse").is_some());
     assert!(app.find("watch-replay-details").is_none());
 }
+
+#[test]
+fn traffic_views_explain_platform_coverage_and_attribution() {
+    for scene in ["network", "studio", "files"] {
+        let app = runtime(scene, (1280.0, 800.0));
+        let shows = |text: &str| {
+            app.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(text)))
+        };
+        if scene != "files" {
+            assert!(shows("cannot be assigned to an app"), "{scene}");
+        }
+        if scene != "studio" {
+            let scope = if cfg!(target_os = "macos") {
+                "Socket coverage unavailable on macOS"
+            } else if cfg!(target_os = "linux") {
+                "visible established TCP connections for this user"
+            } else {
+                "Socket coverage unavailable on this platform"
+            };
+            assert!(shows(scope), "{scene}");
+        }
+    }
+}
+
+#[test]
+fn hourly_traffic_pairs_follow_the_sent_then_received_legend() {
+    let app = runtime("studio", (1280.0, 800.0));
+    for label in [
+        "○ Sent",
+        "● Received",
+        "187200000 → 32760000",
+        "10104000 → 1456000",
+    ] {
+        assert!(
+            app.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(label)),
+            "{label}"
+        );
+    }
+}

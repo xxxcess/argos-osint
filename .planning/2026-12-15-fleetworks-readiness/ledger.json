@@ -177,10 +177,10 @@
     },
     "EVD-1": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "a21b4697fd2c848ff3f3bb9250a11a1760c8e3aa",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-contracts/src/analysis/provenance.rs",
-      "actual": "Provenance and legacy fields exist. No full producer and ordered-role audit across stored findings."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/evidence-isolation.md",
+      "actual": "Five saved publications and three legacy contract tests passed. Rule fallback and continuation still need full stored-finding coverage."
     },
     "EVD-2": {
       "status": "blocked",
@@ -205,10 +205,10 @@
     },
     "EVD-5": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "a21b4697fd2c848ff3f3bb9250a11a1760c8e3aa",
       "reviewer": "Codex (development review)",
-      "evidence": "services/api-host/tests/dataset_studio.rs",
-      "actual": "Need cross-owner, revision and revocation evidence with the inspector and Assistant thread open."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/evidence-isolation.md",
+      "actual": "Seven isolation checks passed on the newer revision, including both owner changes and revocation at two window sizes. Pending integrated assessment on that revision."
     },
     "EVD-6": {
       "status": "unknown",

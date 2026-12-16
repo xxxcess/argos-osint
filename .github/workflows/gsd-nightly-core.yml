@@ -135,7 +135,7 @@ jobs:
         with:
           key: distributed-backend-${{ matrix.arch }}
           workspaces: . -> target/agents
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Resolve pinned isolated datastore before API tests
         id: surreal
         shell: bash

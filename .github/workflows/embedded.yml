@@ -69,6 +69,7 @@ jobs:
         with:
           key: embedded
           workspaces: . -> target/agents
+          save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
       - name: Restrict SQLite to Jobs persistence and forbid LanceDB
         if: ${{ !contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) }}

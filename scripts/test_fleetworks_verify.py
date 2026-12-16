@@ -34,14 +34,20 @@ class PathScopesTests(unittest.TestCase):
             "docs/wiki/code/ci.md": set(),
             "docs/diagrams/stack.svg": set(),
             ".planning/example/task_plan.md": set(),
+            ".planning/2026-12-15-fleetworks-readiness/development-results.json": set(),
+            ".planning/2026-12-15-fleetworks-readiness/gates.json": set(),
+            ".planning/2026-12-15-fleetworks-readiness/ledger.json": set(),
+            ".planning/2026-12-15-fleetworks-readiness/test_study.py": set(),
+            ".planning/2026-12-15-fleetworks-readiness/study.py": set(ALL_SCOPES),
+            ".planning/example/build-input.json": set(ALL_SCOPES),
             "apps/fleetworks-desktop/src/views/brain.rs": {"desktop", "local_backend"},
             "apps/fleetworks-desktop/resources/Info.plist": {"desktop", "local_backend"},
             "scripts/fleetworks_native_verify.py": {"desktop"},
-            "scripts/test_fleetworks_native_verify.py": {"desktop"},
+            "scripts/test_fleetworks_native_verify.py": set(),
             "scripts/fleetworks_candidate.py": {"desktop", "local_backend"},
-            "scripts/test_fleetworks_candidate.py": {"desktop", "local_backend"},
+            "scripts/test_fleetworks_candidate.py": set(),
             "scripts/fleetworks_local_backend_smoke.py": {"local_backend"},
-            "scripts/test_fleetworks_local_backend_smoke.py": {"local_backend"},
+            "scripts/test_fleetworks_local_backend_smoke.py": set(),
             ".github/workflows/fleetworks-native.yml": {"desktop", "local_backend"},
             ".github/workflows/fleetworks-native-linux.yml": {"desktop", "local_backend"},
             "apps/web-desktop/server.mjs": {"web", "web_dev", "compose", "images"},
@@ -50,6 +56,9 @@ class PathScopesTests(unittest.TestCase):
             "tests/web/intel.spec.ts": {"web"},
             "apps/web-desktop/__tests__/live-transport.test.tsx": {"web"},
             "packages/ui/__tests__/Label.test.tsx": {"web"},
+            "playwright.config.ts": {"web", "web_dev"},
+            "vitest.config.ts": {"web"},
+            "vitest.test-support.tsx": {"web"},
             "deploy/Dockerfile": {"server", "compose", "images"},
             "deploy/docker-bake.hcl": {"server", "compose", "images"},
             "deploy/Dockerfile.dockerignore": {"server", "compose", "images"},
@@ -68,8 +77,12 @@ class PathScopesTests(unittest.TestCase):
             "services/search-index/src/query.rs": {"server", "local_backend", "images"},
             "services/search-index/tests/index_contract.rs": {"server", "local_backend", "images"},
             "crates/argos-osint-api/src/lib.rs": {"server", "storage", "queue", "local_backend", "images"},
-            "crates/argos-osint-api/tests/api_contract.rs": {"server", "storage", "queue", "local_backend", "images"},
-            "services/api-host/tests/local_ipc_binary.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "crates/argos-osint-api/tests/api_contract.rs": {"server", "storage", "queue", "local_backend"},
+            "crates/argos-osint-core/tests/storage_provider_account.rs": {"server", "storage", "queue", "local_backend"},
+            "crates/argos-osint-core/tests/storage_classifier_activation.rs": {"server", "storage", "queue", "local_backend", "bert"},
+            "crates/fleetworks-jobs/tests/reliability/process_loss.rs": {"server", "storage", "queue", "local_backend"},
+            "services/api-host/tests/local_ipc_binary.rs": {"server", "storage", "queue", "local_backend"},
+            "services/api-host/tests/fixtures/dataset-studio/delivery_events.csv.gz": {"server", "storage", "queue", "local_backend", "images"},
             "services/api-host/src/inbox_qa_service.rs": {"server", "storage", "queue", "local_backend", "images"},
             "services/api-host/src/qa_worker.rs": {"server", "storage", "queue", "local_backend", "images"},
             "services/api-host/src/qa_model_assets.rs": {"server", "storage", "queue", "local_backend", "images"},
@@ -93,11 +106,18 @@ class PathScopesTests(unittest.TestCase):
             ".github/workflows/fleetworks.yml": set(ALL_SCOPES),
             ".github/workflows/embedded.yml": set(ALL_SCOPES),
             "scripts/fleetworks_verify.py": set(ALL_SCOPES),
-            "scripts/test_fleetworks_verify.py": set(ALL_SCOPES),
+            "scripts/test_fleetworks_verify.py": set(),
             "scripts/fleetworks_release.py": set(ALL_SCOPES),
-            "scripts/test_fleetworks_release.py": set(ALL_SCOPES),
+            "scripts/test_fleetworks_release.py": set(),
             "scripts/fleetworks_config_reset.py": set(),
             "scripts/test_fleetworks_config_reset.py": set(),
+            ".github/scripts/test_release_images.py": set(),
+            "tools/bbk-trainer/neural/test_bbk_readiness.py": set(),
+            "tools/dataset-evaluation/test_audit_splits.py": set(),
+            "tools/dataset-scenarios/test_generate.py": set(),
+            "tools/watch-trainer/test_train_watch.py": set(),
+            "deploy/test_native_review.py": {"server", "compose"},
+            "scripts/test_unrecognized_runner.py": set(ALL_SCOPES),
             "new/unknown/build input": set(ALL_SCOPES),
         }
         for path, expected in cases.items():
@@ -249,6 +269,16 @@ class GitScopeTests(unittest.TestCase):
             {"server", "queue", "local_backend", "compose", "images"},
             images={"runtime"},
         )
+
+    def test_test_only_diff_keeps_backend_lanes_without_production_images(self):
+        head = self.commit("services/api-host/tests/local_ipc_binary.rs",
+                           ".planning/2026-12-15-fleetworks-readiness/ledger.json",
+                           "scripts/test_fleetworks_qa_smoke.py")
+        scopes = {"server", "storage", "queue", "local_backend"}
+        self.assert_scopes(self.plan(self.start, head=head, event="pull_request"), scopes)
+        mixed = self.commit("services/api-host/src/local_ipc.rs")
+        self.assert_scopes(self.plan(self.start, head=mixed, event="pull_request"),
+                           scopes | {"images"}, images={"runtime"})
 
     def test_pr_uses_merge_base_and_push_compares_both_revisions(self):
         base = self.commit("services/api-host/src/old.rs")

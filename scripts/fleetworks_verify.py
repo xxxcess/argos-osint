@@ -44,10 +44,11 @@ SHARED_PRIMARY_PREFIXES = (
 WORKSTATION_PREFIXES = ("crates/fleetworks-workstation/", "crates/fleetworks-workspace/")
 WEB_BUILD_PATHS = {
     ".github/workflows/intel-web.yml", ".node-version", ".nvmrc", "package.json", "pnpm-lock.yaml",
-    "pnpm-workspace.yaml", "tsconfig.json", "playwright.config.ts", "scripts/check_web_build.mjs",
+    "pnpm-workspace.yaml", "tsconfig.json", "scripts/check_web_build.mjs",
     "scripts/serve_web.mjs",
     "apps/web-desktop/server.mjs",
 }
+WEB_UNIT_TEST_PATHS = {"vitest.config.ts", "vitest.mocks.tsx", "vitest.setup.tsx", "vitest.test-support.tsx"}
 SERVER_PREFIXES = (
     "services/api-host/",
     "crates/argos-api-host/",
@@ -55,6 +56,18 @@ SERVER_PREFIXES = (
     "crates/argos-osint-core/",
     "services/",
 )
+RUNTIME_INTEGRATION_TEST_PREFIXES = (
+    "crates/argos-osint-api/tests/",
+    "crates/argos-osint-core/tests/storage_",
+    "crates/fleetworks-jobs/tests/",
+    "services/api-host/tests/",
+)
+READINESS_DIR = ".planning/2026-12-15-fleetworks-readiness"
+READINESS_RECORDS = {f"{READINESS_DIR}/{name}" for name in ("development-results.json", "gates.json", "ledger.json")}
+HOSTED_PYTHON_TEST_DIRS = {
+    ".github/scripts", READINESS_DIR, "tools/bbk-trainer/neural", "tools/dataset-evaluation",
+    "tools/dataset-scenarios", "tools/watch-trainer",
+}
 SERVER_STORAGE_PATHS = {
     "services/api-host/Cargo.toml",
     "services/api-host/src/main.rs",
@@ -142,7 +155,11 @@ def path_images(path):
         return set()
     if path.startswith("tests/web/") or (
         path.startswith(("apps/web-desktop/", "packages/")) and "/__tests__/" in path
-    ):
+    ) or path == "playwright.config.ts" or path in WEB_UNIT_TEST_PATHS:
+        return set()
+    # The runtime Dockerfile builds the server binary; the selected backend
+    # suites own these integration targets. Search tests still need their image lane.
+    if path.endswith(".rs") and path.startswith(RUNTIME_INTEGRATION_TEST_PREFIXES):
         return set()
     if path in SHARED_PRIMARY_PATHS or path.startswith(SHARED_PRIMARY_PREFIXES):
         return set(RUST_IMAGES)
@@ -172,6 +189,14 @@ def raw_path_scopes(path):
         return set()
     if path.startswith(("docs/", ".planning/")) and path.endswith((".svg", ".html")):
         return set()
+    # These inputs have their own path-filtered checks or run in the Fleetworks
+    # scope job before it selects any build or image lanes.
+    directory, _, filename = path.rpartition("/")
+    if path in READINESS_RECORDS or filename.endswith(".py") and (
+        directory == "scripts" and filename.startswith("test_fleetworks_")
+        or directory in HOSTED_PYTHON_TEST_DIRS and filename.startswith("test_")
+    ):
+        return set()
     if path.startswith("tools/atlas-bert/") or path in BERT_ONLY_PATHS:
         return {"bert"}
     if path in SHARED_PRIMARY_PATHS or path.startswith(SHARED_PRIMARY_PREFIXES):
@@ -184,14 +209,16 @@ def raw_path_scopes(path):
         return {"server", "storage", "queue"}
     if path == "scripts/fixtures/atlas_bert":
         return {"bert", "server", "queue", "web", "web_dev"}
-    if path in {"scripts/fleetworks_network_smoke.py", "scripts/test_fleetworks_network_smoke.py"}:
+    if path == "scripts/fleetworks_network_smoke.py":
         return {"server"}
-    if path in {"scripts/fleetworks_local_backend_smoke.py", "scripts/test_fleetworks_local_backend_smoke.py"}:
+    if path == "scripts/fleetworks_local_backend_smoke.py":
         return {"local_backend"}
     if path in {"deploy/compose.yml", "deploy/compose.dev.yml", "deploy/check-web.mjs"}:
         return {"web", "web_dev", "compose"}
     if path in WEB_BUILD_PATHS or path.startswith("patches/"):
         return {"web", "web_dev", "compose"}
+    if path == "playwright.config.ts":
+        return {"web", "web_dev"}
     if path.startswith(("tests/web/", "vitest")) or path == "eslint.config.mjs":
         return {"web"}
 
@@ -200,16 +227,12 @@ def raw_path_scopes(path):
         return {"desktop", "local_backend"}
     if path.startswith("apps/web-desktop/__tests__/"):
         return {"web"}
-    if path in {
-        "scripts/fleetworks_native_verify.py",
-        "scripts/test_fleetworks_native_verify.py",
-    }:
+    if path == "scripts/fleetworks_native_verify.py":
         return {"desktop"}
     if path in {
         ".github/workflows/fleetworks-native.yml",
         ".github/workflows/fleetworks-native-linux.yml",
         "scripts/fleetworks_candidate.py",
-        "scripts/test_fleetworks_candidate.py",
     }:
         return {"desktop", "local_backend"}
     if path.startswith("services/search-index/"):
@@ -248,21 +271,17 @@ def raw_path_scopes(path):
         ".opencode/",
         ".agents/",
         "scripts/fleetworks_candidate",
-        "scripts/test_fleetworks_candidate",
     )) or path in {
         ".github/workflows/mutation.yml",
         ".github/workflows/datasets.yml",
         ".github/workflows/commit-policy.yml",
         ".github/workflows/ui-visual-review.yml",
         ".github/scripts/ui_visual_review.py",
-        ".github/scripts/test_ui_visual_review.py",
         ".gitignore",
         "release-please-config.json",
         ".release-please-manifest.json",
         "scripts/fleetworks_config_reset.py",
-        "scripts/test_fleetworks_config_reset.py",
         "scripts/fleetworks_reset_local_data.py",
-        "scripts/test_fleetworks_reset_local_data.py",
         "scripts/release_check.mjs",
     }:
         return set()

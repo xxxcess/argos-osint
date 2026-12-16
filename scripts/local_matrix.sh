@@ -43,7 +43,7 @@ case "$storage" in
     # Collect independent runtime failures after the compile/lint preflight.
     step "${cargo[@]}" test --workspace --locked --no-fail-fast \
       --no-default-features --features embedded,nlp,classifier
-    step python3 scripts/test_surreal.py --mode embedded --no-fail-fast
+    step python3 scripts/test_surreal.py --mode embedded --no-fail-fast --reuse-embedded-features
     ;;
   server)
     if [ -z "$surreal_bin" ]; then

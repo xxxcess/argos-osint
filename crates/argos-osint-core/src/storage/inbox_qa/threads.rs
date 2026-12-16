@@ -686,6 +686,7 @@ impl ArchivedTurn {
 }
 
 /// Read only archival terminal transcript views. These never seed model memory.
+/// A successful source read also confirms that its thread is available now.
 pub async fn history(
     repo: &Repository,
     actor: &Actor,
@@ -698,10 +699,17 @@ pub async fn history(
             actor.validate_in(&tx).await?;
             let state = settings_in(&tx).await?;
             if !state.enabled {
-                return Ok(Vec::new());
+                return if scope.source().is_some() {
+                    Err(abort("off"))
+                } else {
+                    Ok(Vec::new())
+                };
             }
             authorize_anchor_in(&tx, actor, scope).await?;
             let thread = record_id(owner, state.history_generation, scope)?;
+            if scope.source().is_some() && thread_in(&tx, &thread).await?.is_none() {
+                return Err(abort("missing"));
+            }
             let mut rows = jobs::run(
                 &tx,
                 tx.query(
@@ -799,4 +807,102 @@ pub(super) async fn archive_in(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "embedded"))]
+mod tests {
+    use fleetworks_contracts::connect::RegistrationEnsureRequest;
+
+    use crate::storage::bootstrap::ensure_network_identity;
+    use crate::storage::connect_registry;
+    use crate::storage::connect_registry::RegistryAuthority;
+    use crate::storage::inbox_qa::set;
+    use crate::storage::inbox_qa::setting;
+    use crate::storage::open::Target;
+
+    use super::history;
+    use super::open_scope;
+    use super::Actor;
+    use super::ChatSourceKind;
+    use super::ChatSourceReference;
+    use super::QaThreadScope;
+    use super::ReadinessCheckId;
+    use super::Repository;
+    use super::TxError;
+
+    #[tokio::test]
+    async fn source_history_requires_current_enablement_and_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: directory.path().join("db"),
+            },
+            "fixture",
+            "inbox_qa_disabled_history",
+        )
+        .await
+        .unwrap();
+        ensure_network_identity(repo.db()).await.unwrap();
+        connect_registry::initialize_control(repo.db())
+            .await
+            .unwrap();
+        let authority =
+            RegistryAuthority::new("fixture-scope", "fixture-native", "fixture-access").unwrap();
+        let receipt = connect_registry::ensure(
+            &repo,
+            &authority,
+            &RegistrationEnsureRequest::new(
+                "history-registration".to_owned(),
+                None,
+                "history-installation".to_owned(),
+            ),
+        )
+        .await
+        .unwrap()
+        .receipt;
+        let context = connect_registry::registration_context(
+            &repo,
+            &authority,
+            &receipt.registration_id,
+            receipt.revision,
+        )
+        .await
+        .unwrap();
+        let actor = Actor::new(
+            "fixture-scope".to_owned(),
+            "fixture-native".to_owned(),
+            "fixture-access".to_owned(),
+            context,
+        );
+        let scope = QaThreadScope::Source {
+            source: ChatSourceReference::new(
+                ChatSourceKind::Readiness,
+                ReadinessCheckId::Gateway.as_str().to_owned(),
+            )
+            .unwrap(),
+        };
+
+        let initial = setting(&repo).await.unwrap();
+        let enabled = set(&repo, &actor, initial.revision, true).await.unwrap();
+        open_scope(&repo, &actor, &scope).await.unwrap();
+        assert!(history(&repo, &actor, &scope).await.unwrap().is_empty());
+
+        let disabled = set(&repo, &actor, enabled.revision, false).await.unwrap();
+        assert!(matches!(
+            history(&repo, &actor, &scope).await,
+            Err(TxError::Abort(reason)) if reason == "inbox_qa:off"
+        ));
+        assert!(history(&repo, &actor, &QaThreadScope::General)
+            .await
+            .unwrap()
+            .is_empty());
+
+        set(&repo, &actor, disabled.revision, true).await.unwrap();
+        assert!(matches!(
+            history(&repo, &actor, &scope).await,
+            Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+        ));
+        open_scope(&repo, &actor, &scope).await.unwrap();
+        assert!(history(&repo, &actor, &scope).await.unwrap().is_empty());
+    }
 }

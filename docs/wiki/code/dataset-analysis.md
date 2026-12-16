@@ -22,6 +22,10 @@ For CSV profiles with more than 256 rows, Embedded uses a separate [sampled Deep
 
 Completed CSV profiles use the observed values to propose fields before ranking. Numeric measures with variation are preferred over binary flags and unique integer counters. When more than one date field qualifies, comparison dates with stronger support in the less populated week rank first. Dates do not double as categorical groups. Field names still help break ties and protect explicit outcome choices.
 
+The Embedded companion's startup option `--studio-proposals 3` lets the learned ranker consider up to three validated field configurations per eligible lens. The default is `--studio-proposals 1`. After switching modes, new recommendations use a profile keyed to the active mode. Review any open build draft again. Committed submissions recover their original result under either mode. Enable `RUST_LOG=warn,fleetworks::studio=debug` in the companion launch environment to capture candidate IDs and rejection stages.
+
+Set `--studio-decoding` at Embedded startup to `baseline` (the default), `calendar`, `numeric`, or `calendar-numeric`. The decoding and proposal options can be set independently. `calendar` recognizes additional unambiguous calendar formats and leaves ambiguous dates such as `03/04/2026` undecoded. `numeric` recognizes safely grouped unitless numbers such as `1,234.50`. Currency, percentage, and magnitude suffixes remain source text. The combined mode enables both. New profiles and runs use the active decoding mode, and accepted requests still recover their original results after a mode change.
+
 Automatic Entity Link Review considers field pairs across the full schema. It checks joint coverage, distinct co-occurring blocks of 2–24 records, consistency and how often values repeat together relative to independent assignments. At least one field must be textual. Copies, low-cardinality flags, long attributes, durations and nested batches can be poor identifiers. The 256-row sample may miss rare corroboration. Automatic discovery skips version tokens such as `v1.2` and fields explicitly labeled batch, lot, release or version. Unlabeled batches can still mimic entities. No proposed pair proves identity. Older profiles that lack complete link-value classification skip automatic pair ranking. Manual field selection and verification against the stored source remain available.
 
 The native Embedded companion bundles [complete-profile weights](../../../services/api-host/models/analysis-deep-sets.json) and sampled weights at build time. Startup checks for a complete-profile override at `<state>/models/analysis-deep-sets.json` first. A missing file uses bundled weights. An invalid override disables learned ranking for that session. The sampled policy defaults to the compiled weights. An operator can [install, inspect, roll back or reset a sampled policy](../../../tools/dataset-scenarios/sampled-policy.md). Embedded checks the selected digest, qualification and inference probes at startup. A broken sampled installation falls back to the bundled sampled model. Offline training and CI artifacts do not update installed apps. After profiling, choose **Start exploration** or **Explore up to 3 lenses**. Open **Run details** and read **Policy** to distinguish a model decision from a rule or follow-up.
@@ -126,6 +130,24 @@ FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \
   --lib storage::analysis::tests::csv_import_resource_measurement \
   -- --exact --ignored --nocapture
 ```
+
+The resource test reports the fixture SHA-256, elapsed import time, sampled peak RSS and concurrent dataset-list latency. The first list request is due at import start. Each later request is due 200 ms after the previous one completes. The nearest-rank p95 includes scheduling delay and the repository read. It excludes UI rendering. Very small fixtures can finish before the first probe and report `unavailable`.
+
+For an ING-4 comparison, run the same instrumented test on pinned Nightly and the candidate with identical compiler settings, storage and hardware. Check the fixture hashes and row counts. Alternate the order across three 1 GiB pairs. Keep every log and require at least 20 probes per run to resolve the upper 5% tail. Compare median throughput, maximum sampled RSS and the worst per-run p95 for each build. The respective limits are at least 115%, at most 110% and at most 120% of Nightly. Smaller fixtures and unpaired CI timings are diagnostic only.
+
+### Saved evidence open benchmark
+
+The opt-in EVD-4 test publishes a Spectrum report for each of two synthetic 48,000-row CSVs. After a clean Embedded restart it opens 50 distinct saved references per dataset over registered IPC. The test checks exact row IDs and complete source values and reports 100 monotonic elapsed times and their nearest-rank p95 in nanoseconds. Import, publication, restart, and row validation sit outside the timed calls. The measurement covers the Embedded request and response path.
+
+Run the same test source and module declaration against Nightly `1ad266162ed77597ac8ef3e1fa0a1ba170afb47c` and the candidate. Use the same idle host, storage, toolchain and build settings. Use each checkout's Cargo-built companion, or record the matching companion artifact if using the parity harness override. Set `FLEETWORKS_EVD4_REVISION` to the full measured commit and run:
+
+```sh
+python3 scripts/agent_cargo.py test --locked -p argos-api-host --features embedded \
+  --test dataset_studio evidence_benchmark::saved_evidence_open_benchmark \
+  -- --exact --ignored --nocapture
+```
+
+Save the populated JSON object printed after `EVD-4 ` from the successful Nightly run. Leave `FLEETWORKS_EVD4_BASELINE_JSON` unset during that run. Set it to the saved Nightly JSON path for the candidate. The candidate test requires the same ordered references and rejects a p95 greater than 110% of the Nightly p95.
 
 ## Offline datasets for training and evaluation
 

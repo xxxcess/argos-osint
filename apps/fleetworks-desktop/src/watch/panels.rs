@@ -64,6 +64,15 @@ pub(super) fn kind_label(kind: Kind) -> &'static str {
     }
 }
 
+const TRAFFIC_SCOPE: &str = "Interface totals cannot be assigned to an app.";
+const SOCKET_SCOPE: &str = if cfg!(target_os = "macos") {
+    "Socket coverage unavailable on macOS."
+} else if cfg!(target_os = "linux") {
+    "Only visible established TCP connections for this user are sampled. Some may be missed."
+} else {
+    "Socket coverage unavailable on this platform."
+};
+
 fn display_detail(record: &Observation) -> String {
     match record.kind {
         Kind::Interface => format!(
@@ -390,10 +399,15 @@ impl View<'_> {
                         kit,
                     ));
             }
-            right=right.child(heading("Device coverage",kit))
-                .child(line("Interface counters include other apps. Socket samples and Fleetworks requests are separate observations.",kit))
-                .child(quiet("No packet contents. Attribution varies by platform and permissions.",kit))
-                .child(self.link("watch-history","Hourly patterns",Screen::Studio,None));
+            right = right
+                .child(heading("Device coverage", kit))
+                .child(line(TRAFFIC_SCOPE, kit))
+                .child(quiet(SOCKET_SCOPE, kit))
+                .child(quiet(
+                    "Fleetworks requests are recorded separately. No packet contents.",
+                    kit,
+                ))
+                .child(self.link("watch-history", "Hourly patterns", Screen::Studio, None));
         } else {
             let open = self.state.unreviewed_watch_warnings().count();
             let files = all.iter().filter(|r| r.kind == Kind::File).count();
@@ -451,13 +465,7 @@ impl View<'_> {
             .child(line("Network interface counters", kit))
             .child(quiet("Device totals can include other apps. Interfaces can overlap. Counters provide no attribution.", kit))
             .child(line("TCP connections", kit))
-            .child(quiet(
-                if cfg!(target_os = "macos") {
-                    "Socket coverage unavailable on macOS."
-                } else {
-                    "Bounded snapshots of visible established connections for the current user. Attribution can be incomplete."
-                }, kit,
-            ))
+            .child(quiet(SOCKET_SCOPE, kit))
             .child(line("Registered tool sends", kit))
             .child(quiet("Records track scoped send attempts. Delivery outcomes are unknown.", kit));
         if let Some(gap) = self
@@ -933,10 +941,10 @@ impl View<'_> {
             .interface
             .as_deref()
             .or_else(|| hours.last().map(|h| h.subject.as_str()));
-        let mut left = stack().child(heading("Traffic by hour", kit)).child(quiet(
-            "UTC · sampled hours for one network interface. Gaps are unobserved time.",
-            kit,
-        ));
+        let mut left = stack()
+            .child(heading("Traffic by hour", kit))
+            .child(quiet("UTC · Gaps indicate unobserved time.", kit));
+        left = left.child(quiet(TRAFFIC_SCOPE, kit));
         if let Some(subject) = focus {
             let mut subjects = Vec::new();
             for hour in hours.iter().rev() {
@@ -982,8 +990,9 @@ impl View<'_> {
                             || "Unknown time".into(),
                             |date| date.format("%b %d %H:%M").to_string(),
                         );
-                    let mut mark = ChartMark::new(label, hour.sent.into());
-                    mark.comparison = Some(hour.received.into());
+                    // Paired charts draw the comparison first (open circle).
+                    let mut mark = ChartMark::new(label, hour.received.into());
+                    mark.comparison = Some(hour.sent.into());
                     mark
                 })
                 .collect();
@@ -1080,9 +1089,12 @@ impl View<'_> {
             ))
             .child(line(
                 format!(
-                    "{} recurring hosts · {} repeated file digests",
-                    frequent.len(),
-                    digests.values().filter(|&&count| count > 1).count()
+                    "{} · {}",
+                    count_label(frequent.len() as u64, "recurring host"),
+                    count_label(
+                        digests.values().filter(|&&count| count > 1).count() as u64,
+                        "repeated file digest"
+                    )
                 ),
                 kit,
             ));

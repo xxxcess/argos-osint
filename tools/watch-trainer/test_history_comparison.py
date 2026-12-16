@@ -69,9 +69,12 @@ class HistoryComparisonTests(unittest.TestCase):
 
     def test_report_compares_the_frozen_panel_at_the_same_retained_byte_ceiling(self):
         receipt = report()
+        self.assertEqual(receipt["panel_sha256"],
+                         "98cbde741c729812b125ad07b5a75805cb78e01fde687fb2fdf54ceaaa460871")
         self.assertEqual(receipt["cases"], 400)
         self.assertEqual(receipt["available_cues"]["host_link"], 200)
         self.assertEqual(receipt["arms"]["current_window"]["host_link_omitted"], 125)
+        self.assertLessEqual(receipt["arms"]["current_window"]["peak_retained_bytes"], HISTORY_BYTES)
         for arm in ("matched_fifo", "summary"):
             metrics = receipt["arms"][arm]
             self.assertEqual(metrics["host_link_omitted"], 0)

@@ -1,3 +1,6 @@
+#[path = "reliability/process_loss.rs"]
+mod process_loss;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -5,7 +8,11 @@ use std::time::Instant;
 use anyhow::Result;
 use fleetworks_jobs::{Command, Job, JobCursor, NewJob, NewTask, Request, Response, Store, Task};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+
+// Keep unrelated FULL-sync SQLite traffic outside the measured recovery window.
+// The other tests still run together, including their multi-worker workloads.
+static FIXTURE_IO: RwLock<()> = RwLock::const_new(());
 
 async fn exec(store: &Store, key: &str, now_ms: i64, command: Command) -> Result<Response> {
     store.execute(Request::new(key, now_ms, command)).await
@@ -104,6 +111,7 @@ async fn collect_all_pages(
 /// publications, and 0 accepted stale leases.
 #[tokio::test]
 async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     const TOTAL_JOBS: usize = 1_000;
     const WORKERS: usize = 10;
     const TENANT: &str = "tenant-job2";
@@ -375,6 +383,13 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
         );
     }
     assert_eq!(seen_requests.len(), TOTAL_JOBS);
+    eprintln!(
+        "JOB-2 workers={WORKERS} terminal_requests={} publications={} duplicate_publications={} accepted_stale_or_duplicate_leases={}",
+        seen_requests.len(),
+        total_publications,
+        total_publications - published_jobs.len(),
+        *stale_accepted.lock().await,
+    );
     Ok(())
 }
 
@@ -383,6 +398,7 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
 /// Verifies recovery within 2 configured lease intervals and rejection of expired/cancelled writes.
 #[tokio::test]
 async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     const TRIALS_PER_BOUNDARY: usize = 25;
     const LEASE_MS: i64 = 500;
     const TENANT: &str = "tenant-job3";
@@ -782,6 +798,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
 #[tokio::test]
 async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconciliation(
 ) -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     const CONCURRENCY: usize = 8;
     const JOBS_PER_OWNER: usize = 100;
     const PAGE_SIZE: usize = 23;
@@ -877,7 +894,15 @@ async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconci
     assert_eq!(queue_wait.len(), JOBS_PER_OWNER * 2);
     dispatch.sort_unstable();
     queue_wait.sort_unstable();
+    // Report nearest-rank p95 but retain the original stricter latency guards.
+    let rank = (dispatch.len() * 95).div_ceil(100) - 1;
     let p95_idx = (dispatch.len() * 95) / 100;
+    eprintln!(
+        "JOB-4 concurrency={CONCURRENCY} samples={} dispatch_p95_us={} queue_wait_p95_us={}",
+        dispatch.len(),
+        dispatch[rank],
+        queue_wait[rank]
+    );
     assert!(
         dispatch[p95_idx] < 5_000_000,
         "p95 dispatch latency must stay bounded: {}us",
@@ -986,6 +1011,7 @@ async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconci
 #[tokio::test]
 async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isolation() -> Result<()>
 {
+    let _io = FIXTURE_IO.read().await;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("jobs.sqlite3");
     let store = Store::open(&path).await?;
@@ -1056,19 +1082,6 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
             &store,
             "",
             1_002,
-            Command::AttemptsForOwner {
-                owner: "bob".into(),
-                job_id: "alice-job".into(),
-            },
-        )
-        .await?,
-        Response::Attempts(Vec::new())
-    );
-    assert_eq!(
-        exec(
-            &store,
-            "",
-            1_002,
             Command::EventsForOwner {
                 owner: "bob".into(),
                 job_id: Some("alice-job".into()),
@@ -1127,10 +1140,10 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
         "cross-owner parent attachment must be rejected"
     );
 
-    // 3. Upgrade generation fencing: claim Alice's task in gen 1, then fence to gen 2.
-    let gen1_task = claim_for_owner(
+    // Materialize an attempt and a retryable failure before checking owner isolation.
+    let first_task = claim_for_owner(
         &store,
-        "alice-claim-gen1",
+        "alice-first-claim",
         1_010,
         ("alice", "iso"),
         "alice-worker-gen1",
@@ -1138,7 +1151,67 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
         Some("alice-task".into()),
     )
     .await?
-    .expect("alice claims her task in gen 1");
+    .expect("alice claims her first attempt");
+    assert_eq!(
+        exec(
+            &store,
+            "alice-fail-first-attempt",
+            1_011,
+            Command::Fail {
+                lease: first_task.lease().expect("first attempt lease"),
+                error: "fixture failure".into(),
+                retry_at: None,
+            },
+        )
+        .await?,
+        Response::Changed(true)
+    );
+    let attempts_for = |owner: &str| Command::AttemptsForOwner {
+        owner: owner.into(),
+        job_id: "alice-job".into(),
+    };
+    let Response::Attempts(attempts) = exec(&store, "", 1_012, attempts_for("alice")).await? else {
+        anyhow::bail!("expected alice to see her job's attempts");
+    };
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].task_id, first_task.id);
+    assert_eq!(attempts[0].epoch, first_task.epoch);
+    assert_eq!(attempts[0].state, "failed");
+    assert_eq!(
+        exec(&store, "", 1_012, attempts_for("bob")).await?,
+        Response::Attempts(Vec::new()),
+        "bob must not see alice's stored attempt"
+    );
+    for (owner, expected_count) in [("bob", 0), ("alice", 1)] {
+        assert_eq!(
+            exec(
+                &store,
+                &format!("{owner}-retry-alice"),
+                1_013,
+                Command::RetryForOwner {
+                    owner: owner.into(),
+                    job_id: "alice-job".into(),
+                },
+            )
+            .await?,
+            Response::Count(expected_count),
+            "{owner}'s retry of alice's failed task"
+        );
+    }
+
+    // 3. Upgrade generation fencing: claim Alice's retry in gen 1, then fence to gen 2.
+    let gen1_task = claim_for_owner(
+        &store,
+        "alice-claim-gen1",
+        1_015,
+        ("alice", "iso"),
+        "alice-worker-gen1",
+        5_000,
+        Some("alice-task".into()),
+    )
+    .await?
+    .expect("alice claims her retried task in gen 1");
+    assert!(gen1_task.epoch > first_task.epoch);
     let gen1_lease = gen1_task.lease().expect("gen 1 lease");
 
     // Wrong expected generation must fail.
@@ -1405,12 +1478,73 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
     Ok(())
 }
 
+async fn check_dashboard_epoch(store: &Store, active: bool) -> Result<()> {
+    let owner = || "alice".to_string();
+    let job = || "job".to_string();
+    for read in [
+        Command::GetForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::ListPage {
+            owner: Some(owner()),
+            state: None,
+            cursor: None,
+            limit: 10,
+        },
+        Command::TasksForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::AttemptsForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::EventsForOwner {
+            owner: owner(),
+            job_id: Some(job()),
+            after: 0,
+            limit: 10,
+        },
+        Command::OutboxForOwner {
+            owner: owner(),
+            kind: None,
+            limit: 10,
+        },
+    ] {
+        let result = exec(store, "", 0, read).await;
+        if active {
+            result?;
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("stale Jobs writer epoch"));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("jobs.sqlite3");
     let original = Store::open(&path).await?;
     let writer = Store::open(&path).await?;
+    use fleetworks_jobs::scoped_logs::{LogDirection, LogFilters, ScopedLogRead};
+    let page = || {
+        ScopedLogRead::new(
+            vec!["job".into()],
+            LogFilters::default(),
+            LogDirection::Older,
+            None,
+            None,
+            10,
+        )
+    };
+    let event = serde_json::json!({"id":"before", "job_id":"job", "ts":"2026-01-01","severity":"info","app":"test","message":"before switch"});
+    original.log_append(event.clone()).await?;
     let mut submit = owned_submit("job", "alice", "req", "pool", "task");
     let Command::Submit { tasks, .. } = &mut submit else {
         unreachable!()
@@ -1447,6 +1581,13 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         .to_string()
         .contains("stale Jobs writer epoch"));
     assert_eq!(exec(&original, "initial", 4, submit).await?, receipt);
+    check_dashboard_epoch(&original, false).await?;
+    check_dashboard_epoch(&writer, true).await?;
+    assert!(original.log_append(event.clone()).await.is_err());
+    assert!(original.log_get("before".into()).await.is_err());
+    assert!(original.scoped_log_page(page()?).await.is_err());
+    assert_eq!(writer.scoped_log_page(page()?).await?.counts.total, 1);
+    assert!(writer.log_get("before".into()).await?.is_some());
     drop(writer);
     let writer = Store::open(&path).await?;
     let peer = Store::open(&path).await?;
@@ -1478,6 +1619,12 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     )
     .await?;
     for stale in [&original, &peer] {
+        check_dashboard_epoch(stale, false).await?;
+        assert!(stale.scoped_log_page(page()?).await.is_err());
+        assert!(stale.log_get("before".into()).await.is_err());
+        assert!(stale.log_append(event.clone()).await.is_err());
+        assert!(stale.log_prune(None).await.is_err());
+        assert!(stale.purge_job_logs(&["job".into()]).await.is_err());
         assert!(exec(stale, "stale", 8, stale_submit.clone())
             .await
             .unwrap_err()
@@ -1486,6 +1633,13 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     }
     drop(writer);
     let active = Store::open(&path).await?;
+    assert!(active.log_get("before".into()).await?.is_some());
+    active
+        .log_append(serde_json::json!({"id":"after","job_id":"job","ts":"2026-01-02","severity":"info","app":"test","message":"after switch"}))
+        .await?;
+    assert!(active.log_get("after".into()).await?.is_some());
+    check_dashboard_epoch(&active, true).await?;
+    assert_eq!(active.scoped_log_page(page()?).await?.counts.total, 2);
     let third = claim_for_owner(&active, "third", 9, ("alice", "pool"), "worker", 500, None)
         .await?
         .expect("replacement after rollback");
@@ -1505,5 +1659,49 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         Response::Changed(true)
     );
     exec(&active, "stale", 11, stale_submit).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_clock_rejects_completion_after_waiting_for_writer() -> Result<()> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clock.db");
+    let store = Store::open(&path).await?;
+    let writer = rusqlite::Connection::open(&path)?;
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    exec(
+        &store,
+        "new",
+        now(),
+        owned_submit("job", "a", "req", "pool", "task"),
+    )
+    .await?;
+    let task = claim_for_owner(&store, "claim", now(), ("a", "pool"), "worker", 300, None)
+        .await?
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let received = now();
+    let expiry = task.lease_until.unwrap();
+    assert!(received < expiry);
+    let command = Command::Complete {
+        lease: task.lease().unwrap(),
+        output: json!(1),
+    };
+    let completion = store.execute_live(Request::new("complete", received, command));
+    tokio::pin!(completion);
+    let wait = Duration::from_millis((expiry - received) as u64 + 10);
+    assert!(tokio::time::timeout(wait, &mut completion).await.is_err());
+    writer.execute_batch("COMMIT")?;
+    assert_eq!(completion.await?, Response::Changed(false));
+    assert_eq!(
+        exec(&store, "reap", now(), Command::Reap).await?,
+        Response::Count(1)
+    );
     Ok(())
 }

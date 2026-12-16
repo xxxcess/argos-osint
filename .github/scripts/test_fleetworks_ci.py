@@ -105,11 +105,26 @@ class NativeBuildSchedulingTests(unittest.TestCase):
 
     def test_review_classification_keeps_dispatch_and_push_ancestors_successful(self):
         stack = self.job("fleetworks.yml", "stack")
-        self.assertNotRegex(stack, r"(?m)^    if:")
+        self.assertRegex(stack, r"(?m)^    if: github\.event\.action != 'edited' \|\| github\.event\.changes\.base\.ref\.from$")
         self.assertIn('"$GITHUB_EVENT_NAME" != pull_request', stack)
         self.assertIn("echo 'target=standard'", stack)
         self.assertIn("echo 'target=stacked'", stack)
         self.assertIn("needs.stack.outputs.target != ''", self.job("fleetworks.yml", "scope"))
+
+    def test_metadata_edit_neither_replaces_active_review_nor_reports_required_check(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows" / "fleetworks.yml").read_text()
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]", workflow)
+        self.assertRegex(
+            workflow,
+            r"github\.event\.action == 'edited' && !github\.event\.changes\.base\.ref\.from &&\s+"
+            r"format\('fleetworks-metadata-edit-\{0\}', github\.run_id\)",
+        )
+        required = self.job("fleetworks.yml", "required")
+        self.assertRegex(
+            required,
+            r"\(github\.event\.action != 'edited' \|\| github\.event\.changes\.base\.ref\.from\) &&\s+"
+            r"'Fleetworks required'",
+        )
 
     def test_stacked_pr_checks_parent_without_dispatch(self):
         stack = self.job("fleetworks.yml", "stack")

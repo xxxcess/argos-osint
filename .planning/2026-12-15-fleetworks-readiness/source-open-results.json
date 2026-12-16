@@ -1,0 +1,1030 @@
+{
+  "fixture_sha256": "26502aab79e900961ae6cd08ec3e0ee1e4c8f0af9766b7f1b0a95abb1d71137d",
+  "profile": "Linux x86_64 Rust 1.95 test Embedded, no default features, argos-osint-core opt-level=0, debug=0, incremental=false",
+  "baseline": {
+    "workload": "embedded-csv-spectrum-48k-x2-50-refs-v1",
+    "source_revision": "1ad266162ed77597ac8ef3e1fa0a1ba170afb47c",
+    "target": "linux-x86_64",
+    "rows_per_dataset": 48000,
+    "restarts": 1,
+    "samples": [
+      {
+        "dataset": 0,
+        "row": 941,
+        "elapsed_ns": 39418303
+      },
+      {
+        "dataset": 1,
+        "row": 941,
+        "elapsed_ns": 39151850
+      },
+      {
+        "dataset": 0,
+        "row": 1882,
+        "elapsed_ns": 42251252
+      },
+      {
+        "dataset": 1,
+        "row": 1882,
+        "elapsed_ns": 42360182
+      },
+      {
+        "dataset": 0,
+        "row": 2823,
+        "elapsed_ns": 39548737
+      },
+      {
+        "dataset": 1,
+        "row": 2823,
+        "elapsed_ns": 49679944
+      },
+      {
+        "dataset": 0,
+        "row": 3764,
+        "elapsed_ns": 38820940
+      },
+      {
+        "dataset": 1,
+        "row": 3764,
+        "elapsed_ns": 42603201
+      },
+      {
+        "dataset": 0,
+        "row": 4705,
+        "elapsed_ns": 48137353
+      },
+      {
+        "dataset": 1,
+        "row": 4705,
+        "elapsed_ns": 41834296
+      },
+      {
+        "dataset": 0,
+        "row": 5646,
+        "elapsed_ns": 39986773
+      },
+      {
+        "dataset": 1,
+        "row": 5646,
+        "elapsed_ns": 40179168
+      },
+      {
+        "dataset": 0,
+        "row": 6587,
+        "elapsed_ns": 39226580
+      },
+      {
+        "dataset": 1,
+        "row": 6587,
+        "elapsed_ns": 36658903
+      },
+      {
+        "dataset": 0,
+        "row": 7528,
+        "elapsed_ns": 45052818
+      },
+      {
+        "dataset": 1,
+        "row": 7528,
+        "elapsed_ns": 43098464
+      },
+      {
+        "dataset": 0,
+        "row": 8469,
+        "elapsed_ns": 42426135
+      },
+      {
+        "dataset": 1,
+        "row": 8469,
+        "elapsed_ns": 78848264
+      },
+      {
+        "dataset": 0,
+        "row": 9410,
+        "elapsed_ns": 110106199
+      },
+      {
+        "dataset": 1,
+        "row": 9410,
+        "elapsed_ns": 456848709
+      },
+      {
+        "dataset": 0,
+        "row": 10351,
+        "elapsed_ns": 65896457
+      },
+      {
+        "dataset": 1,
+        "row": 10351,
+        "elapsed_ns": 44730822
+      },
+      {
+        "dataset": 0,
+        "row": 11292,
+        "elapsed_ns": 37477775
+      },
+      {
+        "dataset": 1,
+        "row": 11292,
+        "elapsed_ns": 48285627
+      },
+      {
+        "dataset": 0,
+        "row": 12233,
+        "elapsed_ns": 37090873
+      },
+      {
+        "dataset": 1,
+        "row": 12233,
+        "elapsed_ns": 48852690
+      },
+      {
+        "dataset": 0,
+        "row": 13174,
+        "elapsed_ns": 42509354
+      },
+      {
+        "dataset": 1,
+        "row": 13174,
+        "elapsed_ns": 37900409
+      },
+      {
+        "dataset": 0,
+        "row": 14115,
+        "elapsed_ns": 50054757
+      },
+      {
+        "dataset": 1,
+        "row": 14115,
+        "elapsed_ns": 40019082
+      },
+      {
+        "dataset": 0,
+        "row": 15056,
+        "elapsed_ns": 41646127
+      },
+      {
+        "dataset": 1,
+        "row": 15056,
+        "elapsed_ns": 47770561
+      },
+      {
+        "dataset": 0,
+        "row": 15997,
+        "elapsed_ns": 42069543
+      },
+      {
+        "dataset": 1,
+        "row": 15997,
+        "elapsed_ns": 41873793
+      },
+      {
+        "dataset": 0,
+        "row": 16938,
+        "elapsed_ns": 39559461
+      },
+      {
+        "dataset": 1,
+        "row": 16938,
+        "elapsed_ns": 41930237
+      },
+      {
+        "dataset": 0,
+        "row": 17879,
+        "elapsed_ns": 41128231
+      },
+      {
+        "dataset": 1,
+        "row": 17879,
+        "elapsed_ns": 41641685
+      },
+      {
+        "dataset": 0,
+        "row": 18820,
+        "elapsed_ns": 37923022
+      },
+      {
+        "dataset": 1,
+        "row": 18820,
+        "elapsed_ns": 39337319
+      },
+      {
+        "dataset": 0,
+        "row": 19761,
+        "elapsed_ns": 47433062
+      },
+      {
+        "dataset": 1,
+        "row": 19761,
+        "elapsed_ns": 42194729
+      },
+      {
+        "dataset": 0,
+        "row": 20702,
+        "elapsed_ns": 38411985
+      },
+      {
+        "dataset": 1,
+        "row": 20702,
+        "elapsed_ns": 43467119
+      },
+      {
+        "dataset": 0,
+        "row": 21643,
+        "elapsed_ns": 45897511
+      },
+      {
+        "dataset": 1,
+        "row": 21643,
+        "elapsed_ns": 39488928
+      },
+      {
+        "dataset": 0,
+        "row": 22584,
+        "elapsed_ns": 44111376
+      },
+      {
+        "dataset": 1,
+        "row": 22584,
+        "elapsed_ns": 42384383
+      },
+      {
+        "dataset": 0,
+        "row": 23525,
+        "elapsed_ns": 52059581
+      },
+      {
+        "dataset": 1,
+        "row": 23525,
+        "elapsed_ns": 51881920
+      },
+      {
+        "dataset": 0,
+        "row": 24466,
+        "elapsed_ns": 94087722
+      },
+      {
+        "dataset": 1,
+        "row": 24466,
+        "elapsed_ns": 44995289
+      },
+      {
+        "dataset": 0,
+        "row": 25407,
+        "elapsed_ns": 48503654
+      },
+      {
+        "dataset": 1,
+        "row": 25407,
+        "elapsed_ns": 48256148
+      },
+      {
+        "dataset": 0,
+        "row": 26348,
+        "elapsed_ns": 41228490
+      },
+      {
+        "dataset": 1,
+        "row": 26348,
+        "elapsed_ns": 43288214
+      },
+      {
+        "dataset": 0,
+        "row": 27289,
+        "elapsed_ns": 43300203
+      },
+      {
+        "dataset": 1,
+        "row": 27289,
+        "elapsed_ns": 56432636
+      },
+      {
+        "dataset": 0,
+        "row": 28230,
+        "elapsed_ns": 46799224
+      },
+      {
+        "dataset": 1,
+        "row": 28230,
+        "elapsed_ns": 41592668
+      },
+      {
+        "dataset": 0,
+        "row": 29171,
+        "elapsed_ns": 45955497
+      },
+      {
+        "dataset": 1,
+        "row": 29171,
+        "elapsed_ns": 44363094
+      },
+      {
+        "dataset": 0,
+        "row": 30112,
+        "elapsed_ns": 37742496
+      },
+      {
+        "dataset": 1,
+        "row": 30112,
+        "elapsed_ns": 41339213
+      },
+      {
+        "dataset": 0,
+        "row": 31053,
+        "elapsed_ns": 47550831
+      },
+      {
+        "dataset": 1,
+        "row": 31053,
+        "elapsed_ns": 77245369
+      },
+      {
+        "dataset": 0,
+        "row": 31994,
+        "elapsed_ns": 44359479
+      },
+      {
+        "dataset": 1,
+        "row": 31994,
+        "elapsed_ns": 40575855
+      },
+      {
+        "dataset": 0,
+        "row": 32935,
+        "elapsed_ns": 43685872
+      },
+      {
+        "dataset": 1,
+        "row": 32935,
+        "elapsed_ns": 45286749
+      },
+      {
+        "dataset": 0,
+        "row": 33876,
+        "elapsed_ns": 40829209
+      },
+      {
+        "dataset": 1,
+        "row": 33876,
+        "elapsed_ns": 41388676
+      },
+      {
+        "dataset": 0,
+        "row": 34817,
+        "elapsed_ns": 42088475
+      },
+      {
+        "dataset": 1,
+        "row": 34817,
+        "elapsed_ns": 38381897
+      },
+      {
+        "dataset": 0,
+        "row": 35758,
+        "elapsed_ns": 41737822
+      },
+      {
+        "dataset": 1,
+        "row": 35758,
+        "elapsed_ns": 46253578
+      },
+      {
+        "dataset": 0,
+        "row": 36699,
+        "elapsed_ns": 40619609
+      },
+      {
+        "dataset": 1,
+        "row": 36699,
+        "elapsed_ns": 58930028
+      },
+      {
+        "dataset": 0,
+        "row": 37640,
+        "elapsed_ns": 50920137
+      },
+      {
+        "dataset": 1,
+        "row": 37640,
+        "elapsed_ns": 51091581
+      },
+      {
+        "dataset": 0,
+        "row": 38581,
+        "elapsed_ns": 49634211
+      },
+      {
+        "dataset": 1,
+        "row": 38581,
+        "elapsed_ns": 42955447
+      },
+      {
+        "dataset": 0,
+        "row": 39522,
+        "elapsed_ns": 47168281
+      },
+      {
+        "dataset": 1,
+        "row": 39522,
+        "elapsed_ns": 41276000
+      },
+      {
+        "dataset": 0,
+        "row": 40463,
+        "elapsed_ns": 47770601
+      },
+      {
+        "dataset": 1,
+        "row": 40463,
+        "elapsed_ns": 55957764
+      },
+      {
+        "dataset": 0,
+        "row": 41404,
+        "elapsed_ns": 50236996
+      },
+      {
+        "dataset": 1,
+        "row": 41404,
+        "elapsed_ns": 46400565
+      },
+      {
+        "dataset": 0,
+        "row": 42345,
+        "elapsed_ns": 42931828
+      },
+      {
+        "dataset": 1,
+        "row": 42345,
+        "elapsed_ns": 42692954
+      },
+      {
+        "dataset": 0,
+        "row": 43286,
+        "elapsed_ns": 44212892
+      },
+      {
+        "dataset": 1,
+        "row": 43286,
+        "elapsed_ns": 45777334
+      },
+      {
+        "dataset": 0,
+        "row": 44227,
+        "elapsed_ns": 43314644
+      },
+      {
+        "dataset": 1,
+        "row": 44227,
+        "elapsed_ns": 43440705
+      },
+      {
+        "dataset": 0,
+        "row": 45168,
+        "elapsed_ns": 45362421
+      },
+      {
+        "dataset": 1,
+        "row": 45168,
+        "elapsed_ns": 103104833
+      },
+      {
+        "dataset": 0,
+        "row": 46109,
+        "elapsed_ns": 38902240
+      },
+      {
+        "dataset": 1,
+        "row": 46109,
+        "elapsed_ns": 45310635
+      },
+      {
+        "dataset": 0,
+        "row": 47050,
+        "elapsed_ns": 42936395
+      },
+      {
+        "dataset": 1,
+        "row": 47050,
+        "elapsed_ns": 43153765
+      }
+    ],
+    "p95_ns": 77245369,
+    "baseline_p95_ns": null,
+    "companion_sha256": "c6f0b761d63db88e04248d774aa15a0e59f9aee7791656064b971e074e22e48d",
+    "test_sha256": "b452e320e76872c46e9fec0d0f7bc6790326dc0bae0e6bfb4169f1a6bebea9f1"
+  },
+  "candidate": {
+    "workload": "embedded-csv-spectrum-48k-x2-50-refs-v1",
+    "source_revision": "05048439b15c1e7160e4a1f8d16d917dfedb91d6",
+    "target": "linux-x86_64",
+    "rows_per_dataset": 48000,
+    "restarts": 1,
+    "samples": [
+      {
+        "dataset": 0,
+        "row": 941,
+        "elapsed_ns": 41534627
+      },
+      {
+        "dataset": 1,
+        "row": 941,
+        "elapsed_ns": 50474323
+      },
+      {
+        "dataset": 0,
+        "row": 1882,
+        "elapsed_ns": 51088997
+      },
+      {
+        "dataset": 1,
+        "row": 1882,
+        "elapsed_ns": 37171891
+      },
+      {
+        "dataset": 0,
+        "row": 2823,
+        "elapsed_ns": 40882537
+      },
+      {
+        "dataset": 1,
+        "row": 2823,
+        "elapsed_ns": 43866869
+      },
+      {
+        "dataset": 0,
+        "row": 3764,
+        "elapsed_ns": 45964751
+      },
+      {
+        "dataset": 1,
+        "row": 3764,
+        "elapsed_ns": 54773264
+      },
+      {
+        "dataset": 0,
+        "row": 4705,
+        "elapsed_ns": 58060896
+      },
+      {
+        "dataset": 1,
+        "row": 4705,
+        "elapsed_ns": 47651595
+      },
+      {
+        "dataset": 0,
+        "row": 5646,
+        "elapsed_ns": 49495571
+      },
+      {
+        "dataset": 1,
+        "row": 5646,
+        "elapsed_ns": 48686691
+      },
+      {
+        "dataset": 0,
+        "row": 6587,
+        "elapsed_ns": 40768803
+      },
+      {
+        "dataset": 1,
+        "row": 6587,
+        "elapsed_ns": 54817880
+      },
+      {
+        "dataset": 0,
+        "row": 7528,
+        "elapsed_ns": 228584402
+      },
+      {
+        "dataset": 1,
+        "row": 7528,
+        "elapsed_ns": 255717505
+      },
+      {
+        "dataset": 0,
+        "row": 8469,
+        "elapsed_ns": 62104885
+      },
+      {
+        "dataset": 1,
+        "row": 8469,
+        "elapsed_ns": 39020148
+      },
+      {
+        "dataset": 0,
+        "row": 9410,
+        "elapsed_ns": 60592814
+      },
+      {
+        "dataset": 1,
+        "row": 9410,
+        "elapsed_ns": 56293913
+      },
+      {
+        "dataset": 0,
+        "row": 10351,
+        "elapsed_ns": 46635763
+      },
+      {
+        "dataset": 1,
+        "row": 10351,
+        "elapsed_ns": 44561220
+      },
+      {
+        "dataset": 0,
+        "row": 11292,
+        "elapsed_ns": 46819084
+      },
+      {
+        "dataset": 1,
+        "row": 11292,
+        "elapsed_ns": 41404639
+      },
+      {
+        "dataset": 0,
+        "row": 12233,
+        "elapsed_ns": 37406838
+      },
+      {
+        "dataset": 1,
+        "row": 12233,
+        "elapsed_ns": 43579834
+      },
+      {
+        "dataset": 0,
+        "row": 13174,
+        "elapsed_ns": 39254349
+      },
+      {
+        "dataset": 1,
+        "row": 13174,
+        "elapsed_ns": 40309609
+      },
+      {
+        "dataset": 0,
+        "row": 14115,
+        "elapsed_ns": 36670168
+      },
+      {
+        "dataset": 1,
+        "row": 14115,
+        "elapsed_ns": 30787556
+      },
+      {
+        "dataset": 0,
+        "row": 15056,
+        "elapsed_ns": 33241079
+      },
+      {
+        "dataset": 1,
+        "row": 15056,
+        "elapsed_ns": 38286568
+      },
+      {
+        "dataset": 0,
+        "row": 15997,
+        "elapsed_ns": 44093189
+      },
+      {
+        "dataset": 1,
+        "row": 15997,
+        "elapsed_ns": 34707382
+      },
+      {
+        "dataset": 0,
+        "row": 16938,
+        "elapsed_ns": 34350018
+      },
+      {
+        "dataset": 1,
+        "row": 16938,
+        "elapsed_ns": 35066673
+      },
+      {
+        "dataset": 0,
+        "row": 17879,
+        "elapsed_ns": 42334509
+      },
+      {
+        "dataset": 1,
+        "row": 17879,
+        "elapsed_ns": 34756013
+      },
+      {
+        "dataset": 0,
+        "row": 18820,
+        "elapsed_ns": 41923742
+      },
+      {
+        "dataset": 1,
+        "row": 18820,
+        "elapsed_ns": 35774479
+      },
+      {
+        "dataset": 0,
+        "row": 19761,
+        "elapsed_ns": 34320414
+      },
+      {
+        "dataset": 1,
+        "row": 19761,
+        "elapsed_ns": 29806080
+      },
+      {
+        "dataset": 0,
+        "row": 20702,
+        "elapsed_ns": 35181487
+      },
+      {
+        "dataset": 1,
+        "row": 20702,
+        "elapsed_ns": 35633131
+      },
+      {
+        "dataset": 0,
+        "row": 21643,
+        "elapsed_ns": 34378615
+      },
+      {
+        "dataset": 1,
+        "row": 21643,
+        "elapsed_ns": 39947170
+      },
+      {
+        "dataset": 0,
+        "row": 22584,
+        "elapsed_ns": 38379581
+      },
+      {
+        "dataset": 1,
+        "row": 22584,
+        "elapsed_ns": 39373436
+      },
+      {
+        "dataset": 0,
+        "row": 23525,
+        "elapsed_ns": 40243172
+      },
+      {
+        "dataset": 1,
+        "row": 23525,
+        "elapsed_ns": 37333318
+      },
+      {
+        "dataset": 0,
+        "row": 24466,
+        "elapsed_ns": 39171026
+      },
+      {
+        "dataset": 1,
+        "row": 24466,
+        "elapsed_ns": 34883778
+      },
+      {
+        "dataset": 0,
+        "row": 25407,
+        "elapsed_ns": 43974488
+      },
+      {
+        "dataset": 1,
+        "row": 25407,
+        "elapsed_ns": 38476044
+      },
+      {
+        "dataset": 0,
+        "row": 26348,
+        "elapsed_ns": 34764805
+      },
+      {
+        "dataset": 1,
+        "row": 26348,
+        "elapsed_ns": 46064359
+      },
+      {
+        "dataset": 0,
+        "row": 27289,
+        "elapsed_ns": 36412426
+      },
+      {
+        "dataset": 1,
+        "row": 27289,
+        "elapsed_ns": 33782147
+      },
+      {
+        "dataset": 0,
+        "row": 28230,
+        "elapsed_ns": 41577131
+      },
+      {
+        "dataset": 1,
+        "row": 28230,
+        "elapsed_ns": 40251611
+      },
+      {
+        "dataset": 0,
+        "row": 29171,
+        "elapsed_ns": 34736538
+      },
+      {
+        "dataset": 1,
+        "row": 29171,
+        "elapsed_ns": 34790623
+      },
+      {
+        "dataset": 0,
+        "row": 30112,
+        "elapsed_ns": 33794910
+      },
+      {
+        "dataset": 1,
+        "row": 30112,
+        "elapsed_ns": 35580000
+      },
+      {
+        "dataset": 0,
+        "row": 31053,
+        "elapsed_ns": 35604271
+      },
+      {
+        "dataset": 1,
+        "row": 31053,
+        "elapsed_ns": 34998885
+      },
+      {
+        "dataset": 0,
+        "row": 31994,
+        "elapsed_ns": 30963258
+      },
+      {
+        "dataset": 1,
+        "row": 31994,
+        "elapsed_ns": 31779956
+      },
+      {
+        "dataset": 0,
+        "row": 32935,
+        "elapsed_ns": 32734212
+      },
+      {
+        "dataset": 1,
+        "row": 32935,
+        "elapsed_ns": 36988687
+      },
+      {
+        "dataset": 0,
+        "row": 33876,
+        "elapsed_ns": 40355921
+      },
+      {
+        "dataset": 1,
+        "row": 33876,
+        "elapsed_ns": 31244098
+      },
+      {
+        "dataset": 0,
+        "row": 34817,
+        "elapsed_ns": 44864512
+      },
+      {
+        "dataset": 1,
+        "row": 34817,
+        "elapsed_ns": 31495255
+      },
+      {
+        "dataset": 0,
+        "row": 35758,
+        "elapsed_ns": 35284627
+      },
+      {
+        "dataset": 1,
+        "row": 35758,
+        "elapsed_ns": 36027782
+      },
+      {
+        "dataset": 0,
+        "row": 36699,
+        "elapsed_ns": 35168550
+      },
+      {
+        "dataset": 1,
+        "row": 36699,
+        "elapsed_ns": 35772275
+      },
+      {
+        "dataset": 0,
+        "row": 37640,
+        "elapsed_ns": 33185814
+      },
+      {
+        "dataset": 1,
+        "row": 37640,
+        "elapsed_ns": 38653032
+      },
+      {
+        "dataset": 0,
+        "row": 38581,
+        "elapsed_ns": 35510392
+      },
+      {
+        "dataset": 1,
+        "row": 38581,
+        "elapsed_ns": 35052104
+      },
+      {
+        "dataset": 0,
+        "row": 39522,
+        "elapsed_ns": 33090694
+      },
+      {
+        "dataset": 1,
+        "row": 39522,
+        "elapsed_ns": 37586957
+      },
+      {
+        "dataset": 0,
+        "row": 40463,
+        "elapsed_ns": 48271790
+      },
+      {
+        "dataset": 1,
+        "row": 40463,
+        "elapsed_ns": 38551653
+      },
+      {
+        "dataset": 0,
+        "row": 41404,
+        "elapsed_ns": 58725655
+      },
+      {
+        "dataset": 1,
+        "row": 41404,
+        "elapsed_ns": 43741376
+      },
+      {
+        "dataset": 0,
+        "row": 42345,
+        "elapsed_ns": 44527759
+      },
+      {
+        "dataset": 1,
+        "row": 42345,
+        "elapsed_ns": 37532116
+      },
+      {
+        "dataset": 0,
+        "row": 43286,
+        "elapsed_ns": 39500690
+      },
+      {
+        "dataset": 1,
+        "row": 43286,
+        "elapsed_ns": 65437488
+      },
+      {
+        "dataset": 0,
+        "row": 44227,
+        "elapsed_ns": 32319288
+      },
+      {
+        "dataset": 1,
+        "row": 44227,
+        "elapsed_ns": 37307820
+      },
+      {
+        "dataset": 0,
+        "row": 45168,
+        "elapsed_ns": 32286966
+      },
+      {
+        "dataset": 1,
+        "row": 45168,
+        "elapsed_ns": 38385312
+      },
+      {
+        "dataset": 0,
+        "row": 46109,
+        "elapsed_ns": 34723839
+      },
+      {
+        "dataset": 1,
+        "row": 46109,
+        "elapsed_ns": 33809616
+      },
+      {
+        "dataset": 0,
+        "row": 47050,
+        "elapsed_ns": 36518372
+      },
+      {
+        "dataset": 1,
+        "row": 47050,
+        "elapsed_ns": 43311696
+      }
+    ],
+    "p95_ns": 58725655,
+    "baseline_p95_ns": 77245369,
+    "companion_sha256": "e30d4f6f8e9bb998b5da6e639579b3d41f27a2193057163dbf9d1642b777dc80",
+    "test_sha256": "41bf4806dae1130784c9a93aba22eb18bb0436b900acbbd06d50b25fb77c52e0"
+  }
+}

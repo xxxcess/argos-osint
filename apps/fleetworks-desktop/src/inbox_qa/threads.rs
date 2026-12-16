@@ -901,6 +901,20 @@ impl State {
                     self.retire_inbox_access(Some(tx));
                     self.inbox_qa.status = Some(QaStatus::Conversation(status_message(error)));
                 }
+                Err(ClientError::Status(503)) if scope.source().is_some() => {
+                    // This includes inference being off while our settings are still stale.
+                    qa.threads.invalidate_request();
+                    qa.threads.source_admitted = false;
+                    qa.threads.history_read = ReadState::Failed;
+                    qa.history = TranscriptHistory::default();
+                    qa.reset_transcript_view();
+                    if qa.latest.as_ref().and_then(|turn| turn.thread.as_ref()) == Some(&scope) {
+                        qa.adopt(None);
+                    }
+                    qa.settings_refresh_required = true;
+                    qa.next_settings_at = tx.clock();
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
                 Err(_) => qa.threads.history_read = ReadState::Failed,
             },
             _ => {}
@@ -1566,6 +1580,31 @@ mod tests {
         runtime.update(|state, tx| {
             state.receive_inbox_threads(
                 ticket,
+                Reply::History(scope.clone(), Err(ClientError::Status(503))),
+                tx,
+            );
+            state.receive_inbox_threads(
+                ticket,
+                Reply::History(scope.clone(), Ok(vec![answer.clone()])),
+                tx,
+            );
+            state.send_inbox_question(tx);
+        });
+        runtime.frame(0.75);
+        assert!(runtime.state.inbox_qa.settings.unwrap().enabled);
+        assert!(runtime.state.inbox_qa.settings_refresh_required);
+        assert!(!runtime.state.can_send_inbox_qa());
+        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        assert!(!runtime.accessibility_json().to_string().contains(ANSWER));
+
+        let ticket = Ticket {
+            request_revision: runtime.state.inbox_qa.threads.revision,
+            ..ticket
+        };
+        runtime.update(|state, tx| {
+            state.receive_inbox_threads(
+                ticket,
                 Reply::History(scope.clone(), Err(ClientError::Status(403))),
                 tx,
             );
@@ -1576,7 +1615,7 @@ mod tests {
             );
             state.send_inbox_question(tx);
         });
-        runtime.frame(0.75);
+        runtime.frame(1.0);
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("This chat thread is no longer available."));
         assert!(!tree.contains(ANSWER));

@@ -216,6 +216,12 @@ fn timeline(state: &State, pending: Option<&Pending>, turn: Option<&QaTurn>, kit
     } else {
         None
     };
+    // Empty phase markers can push Retry below the compact drawer. Retain
+    // the explicit unavailable status and any actual execution history.
+    let show_markers = pending.is_some()
+        || !turn.is_some_and(|turn| turn.state.is_terminal())
+        || last.is_some()
+        || observed.is_some_and(|history| history.completed.iter().any(|done| *done));
     let markers = PHASES.map(|phase| {
         let marker = if Some(phase) == current {
             Marker::Current
@@ -234,14 +240,14 @@ fn timeline(state: &State, pending: Option<&Pending>, turn: Option<&QaTurn>, kit
         .w_full()
         .center_y()
         .gap(4.0)
-        .child(
+        .children(show_markers.then(|| {
             rune::col()
                 .key("inbox-qa-phase-markers")
                 .role("group")
                 .label("Reply phases")
                 .min_w(130.0)
-                .children(markers),
-        )
+                .children(markers)
+        }))
         .children(phase_status.map(|(name, description)| {
             let label = if name == description {
                 name.to_owned()

@@ -449,6 +449,29 @@ async fn csv_import_resource_measurement() {
             }
         }
     });
+    // Time a real interactive read on the same repository. Include scheduler
+    // delay from the intended start, and never queue overlapping probes.
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let first = tokio::time::Instant::now();
+    let interactive = tokio::spawn({
+        let repo = repo.clone();
+        async move {
+            let mut samples = Vec::new();
+            let mut deadline = first;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+                datasets(&repo, "benchmark").await.unwrap();
+                let now = tokio::time::Instant::now();
+                samples.push(now.duration_since(deadline).as_micros());
+                deadline = now + Duration::from_millis(200);
+            }
+            samples
+        }
+    });
     let started = Instant::now();
     let imported = import_csv(
         &repo,
@@ -461,12 +484,20 @@ async fn csv_import_resource_measurement() {
     .await;
     let elapsed = started.elapsed();
     sampling.abort();
+    stop.send(()).unwrap();
+    let mut samples = interactive.await.unwrap();
+    samples.sort_unstable();
+    let probes = samples.len();
+    let p95 = samples
+        .get((probes * 95).div_ceil(100).saturating_sub(1))
+        .map_or_else(|| "unavailable".to_owned(), ToString::to_string);
     let imported = imported.unwrap();
     assert_eq!(imported.row_count, Some(rows));
     eprintln!(
-        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={}",
+        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={} interactive_p95_us={p95} probes={probes} fixture_sha256={}",
         elapsed.as_millis(),
-        peak.load(Ordering::Relaxed)
+        peak.load(Ordering::Relaxed),
+        request.sha256
     );
 }
 

@@ -7,7 +7,6 @@ use anyhow::anyhow;
 use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
-use chrono::Utc;
 use fleetworks_jobs::queue::Delivery;
 use fleetworks_jobs::queue::Queue;
 use fleetworks_jobs::queue::QueueCommand;
@@ -90,8 +89,8 @@ impl Client {
     async fn execute(&self, key: String, command: QueueCommand) -> Result<QueueResponse> {
         match &self.transport {
             Transport::Local(queue_handle) => {
-                let request = QueueRequest::new(key, Utc::now().timestamp_millis(), command);
-                queue_handle.execute(request).await
+                let request = QueueRequest::new(key, 0, command);
+                queue_handle.execute_live(request).await
             }
             Transport::Http { http, endpoint } => {
                 let request = QueueRequest::new(key, 0, command);

@@ -101,9 +101,24 @@ impl Queue {
         })))
     }
 
-    /// Executes an operation using the service's authoritative clock. Retries
-    /// reuse the original key and command; their service timestamps may differ.
+    /// Execute with the supplied timestamp for deterministic simulations.
+    /// Live callers must use [`Self::execute_live`].
     pub async fn execute(&self, request: QueueRequest) -> Result<QueueResponse> {
+        let fixed_time = request.now_ms;
+        self.execute_at(request, Some(fixed_time)).await
+    }
+
+    /// Sample service time after acquiring write access. Receipt retries
+    /// return the original result without renewing the lease.
+    pub async fn execute_live(&self, request: QueueRequest) -> Result<QueueResponse> {
+        self.execute_at(request, None).await
+    }
+
+    async fn execute_at(
+        &self,
+        request: QueueRequest,
+        fixed_time: Option<i64>,
+    ) -> Result<QueueResponse> {
         let permit = self.0.permit.clone().acquire_owned().await?;
         let inner = self.0.clone();
         tokio::task::spawn_blocking(move || -> Result<QueueResponse> {
@@ -132,7 +147,11 @@ impl Queue {
                 return Ok(receipt.response);
             }
             let mut batch = WriteBatch::default();
-            let response = execute(&db, &mut batch, &request.command, request.now_ms)?;
+            let now = match fixed_time {
+                Some(time) => time,
+                None => crate::service_time_ms()?,
+            };
+            let response = execute(&db, &mut batch, &request.command, now)?;
             if matches!(request.command, QueueCommand::Claim { .. })
                 && matches!(response, QueueResponse::Delivery(None))
             {

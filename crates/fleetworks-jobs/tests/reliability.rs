@@ -1652,3 +1652,47 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     exec(&active, "stale", 11, stale_submit).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn live_clock_rejects_completion_after_waiting_for_writer() -> Result<()> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clock.db");
+    let store = Store::open(&path).await?;
+    let writer = rusqlite::Connection::open(&path)?;
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    exec(
+        &store,
+        "new",
+        now(),
+        owned_submit("job", "a", "req", "pool", "task"),
+    )
+    .await?;
+    let task = claim_for_owner(&store, "claim", now(), ("a", "pool"), "worker", 300, None)
+        .await?
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let received = now();
+    let expiry = task.lease_until.unwrap();
+    assert!(received < expiry);
+    let command = Command::Complete {
+        lease: task.lease().unwrap(),
+        output: json!(1),
+    };
+    let completion = store.execute_live(Request::new("complete", received, command));
+    tokio::pin!(completion);
+    let wait = Duration::from_millis((expiry - received) as u64 + 10);
+    assert!(tokio::time::timeout(wait, &mut completion).await.is_err());
+    writer.execute_batch("COMMIT")?;
+    assert_eq!(completion.await?, Response::Changed(false));
+    assert_eq!(
+        exec(&store, "reap", now(), Command::Reap).await?,
+        Response::Count(1)
+    );
+    Ok(())
+}

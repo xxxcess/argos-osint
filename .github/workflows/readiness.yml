@@ -1,0 +1,61 @@
+name: Fleetworks readiness contracts
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/readiness.yml'
+      - '.planning/2026-12-15-fleetworks-readiness/**'
+      - 'tools/watch-trainer/**'
+      - 'crates/argos-osint-core/src/watch.rs'
+      - 'crates/argos-osint-core/src/watch/**'
+      - 'crates/fleetworks-contracts/src/watch.rs'
+      - 'crates/fleetworks-contracts/src/watch/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readiness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Evidence ledger integrity and Vigil development tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      KIT: .planning/2026-12-15-fleetworks-readiness
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Validate the evidence kit and tracked ledger
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m unittest discover -s "$KIT" -v
+      - name: Report recorded evidence separately from CI status
+        run: |
+          set -euo pipefail
+          # Exit 1 is a valid, incomplete assessment. Invalid inputs must fail CI.
+          status=0
+          python3 "$KIT/readiness.py" "$KIT/ledger.json" > "$RUNNER_TEMP/readiness.txt" || status=$?
+          case "$status" in
+            0|1) ;;
+            *) exit "$status" ;;
+          esac
+          {
+            echo '### Recorded evidence (development checks do not qualify a release)'
+            echo "Checked at $SOURCE"
+            echo
+            sed 's/^/    /' "$RUNNER_TEMP/readiness.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Test Vigil against public development fixtures
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/vigil"
+          "$RUNNER_TEMP/vigil/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
+          "$RUNNER_TEMP/vigil/bin/python" -m unittest discover -s tools/watch-trainer -v

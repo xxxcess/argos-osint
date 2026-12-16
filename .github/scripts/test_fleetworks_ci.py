@@ -1,4 +1,4 @@
-"""Offline contracts for first-pass and second-pass verification routing."""
+"""Offline contracts for scoped PR and release verification routing."""
 
 import re
 import subprocess
@@ -35,36 +35,32 @@ class BuildProviderTests(unittest.TestCase):
             ci.build_providers("github", "unknown")
 
     def test_nightly_defaults_to_depot_for_linux_compute_and_images(self):
-        self.assertEqual(ci.review_providers("first", True, False, "depot", "auto"),
+        self.assertEqual(ci.review_providers("review", True, False, "depot", "auto"),
                          ("depot", "depot", "depot"))
-        self.assertEqual(ci.review_providers("second", True, False, "", "auto"),
+        self.assertEqual(ci.review_providers("review", True, False, "", "auto"),
                          ("buildx", "depot", "depot"))
 
-    def test_review_passes_and_image_builders_override_independently(self):
-        variables = {
-            "first_provider": "depot", "first_builder": "buildx",
-            "second_provider": "github", "second_builder": "depot",
-        }
-        self.assertEqual(ci.review_providers("first", True, False, "", "auto", **variables),
+    def test_review_provider_and_image_builder_override_independently(self):
+        self.assertEqual(ci.review_providers("review", True, False, "", "auto", "depot", "buildx"),
                          ("buildx", "buildx", "depot"))
-        self.assertEqual(ci.review_providers("second", True, False, "", "auto", **variables),
+        self.assertEqual(ci.review_providers("review", True, False, "", "auto", "github", "depot"),
                          ("buildx", "depot", "github"))
-        self.assertEqual(ci.review_providers("second", True, False, "", "buildx", **variables),
+        self.assertEqual(ci.review_providers("review", True, False, "", "buildx", "github", "depot"),
                          ("buildx", "buildx", "github"))
 
     def test_standard_and_non_nightly_follow_the_repository_provider(self):
-        for stage, nightly, fork in (("standard", True, False), ("second", False, False)):
+        for stage, nightly, fork in (("standard", True, False), ("review", False, False)):
             with self.subTest(stage=stage, nightly=nightly, fork=fork):
                 self.assertEqual(ci.review_providers(stage, nightly, fork, "depot", "auto"),
                                  ("depot", "depot", "depot"))
-        self.assertEqual(ci.review_providers("first", True, True, "depot", "auto"),
+        self.assertEqual(ci.review_providers("review", True, True, "depot", "auto"),
                          ("depot", "depot", "github"))
 
-    def test_invalid_pass_configuration_names_the_failed_variable(self):
-        with self.assertRaisesRegex(ValueError, "FLEETWORKS_FIRST_PASS_PROVIDER"):
-            ci.review_providers("first", True, False, "", "auto", first_provider="other")
-        with self.assertRaisesRegex(ValueError, "FLEETWORKS_SECOND_PASS_IMAGE_BUILDER"):
-            ci.review_providers("second", True, False, "", "", second_builder="other")
+    def test_invalid_review_configuration_names_the_failed_variable(self):
+        with self.assertRaisesRegex(ValueError, "FLEETWORKS_REVIEW_PROVIDER"):
+            ci.review_providers("review", True, False, "", "auto", review_provider="other")
+        with self.assertRaisesRegex(ValueError, "FLEETWORKS_REVIEW_IMAGE_BUILDER"):
+            ci.review_providers("review", True, False, "", "", review_builder="other")
 
 
 class MacOSPreviewTests(unittest.TestCase):
@@ -99,10 +95,6 @@ class MacOSPreviewTests(unittest.TestCase):
                     ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
 
 
-def success(name):
-    return {"name": name, "status": "completed", "conclusion": "success"}
-
-
 class NativeBuildSchedulingTests(unittest.TestCase):
     def job(self, workflow, job_id):
         directory = Path(__file__).resolve().parents[1] / "workflows"
@@ -119,20 +111,27 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIn("echo 'target=stacked'", stack)
         self.assertIn("needs.stack.outputs.target != ''", self.job("fleetworks.yml", "scope"))
 
-    def test_stacked_dispatch_is_separate_from_pr_code_and_requires_green_gate(self):
+    def test_stacked_pr_checks_parent_without_dispatch(self):
         stack = self.job("fleetworks.yml", "stack")
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", stack)
         self.assertIn('-f state=all', stack)
         self.assertIn('grep -Fxq "$BASE_SHA"', stack)
-        dispatch = self.job("fleetworks.yml", "dispatch_stacked")
-        self.assertIn("needs.required.result == 'success'", dispatch)
-        self.assertIn("needs.stack.outputs.target == 'stacked'", dispatch)
-        self.assertIn("github.event.pull_request.draft == false", dispatch)
-        self.assertNotIn("actions/checkout", dispatch)
-        self.assertIn(".base.sha == env.BASE_SHA", dispatch)
-        self.assertIn(".head.sha == env.HEAD_SHA", dispatch)
-        self.assertIn("inputs[stage]=second", dispatch)
-        self.assertIn("inputs[head]=$HEAD_SHA", dispatch)
+        workflow = (Path(__file__).resolve().parents[1] / "workflows" / "fleetworks.yml").read_text()
+        self.assertNotIn("dispatch_stacked:", workflow)
+        self.assertNotIn("inputs.stage == 'second'", workflow)
+        self.assertIn("github.event_name == 'pull_request' && 'review'", workflow)
+
+    def test_review_keeps_scoped_csv_and_full_arm_embedded_in_parallel(self):
+        for job_id in ("embedded", "embedded_depot"):
+            with self.subTest(job=job_id):
+                job = self.job("gsd-nightly-core.yml", job_id)
+                self.assertIn("include: ${{ fromJson(inputs.backend-matrix) }}", job)
+                self.assertIn("fail-fast: false", job)
+                self.assertIn("arch: ${{ matrix.arch }}", job)
+                self.assertIn("scoped: ${{ github.event_name == 'pull_request' && matrix.arch == 'amd64' }}", job)
+        # Calls for the two architectures must not displace one another.
+        embedded = Path(__file__).resolve().parents[1] / "workflows/embedded.yml"
+        self.assertRegex(embedded.read_text(), r"(?m)^  group: embedded-.*inputs.arch")
 
     def test_selected_platform_builds_can_start_together_after_scope(self):
         for job_id in ("gsd_core", "gsd_ui"):
@@ -142,7 +141,7 @@ class NativeBuildSchedulingTests(unittest.TestCase):
                 self.assertEqual(set(re.findall(r"\bneeds\.(\w+)\.", job)), {"scope"})
         mac = self.job("fleetworks.yml", "gsd_ui_macos")
         self.assertIn("needs: scope", mac)
-        self.assertIn("github.event_name != 'pull_request' && inputs.stage != 'second'", mac)
+        self.assertIn("github.event_name != 'pull_request'", mac)
         self.assertIn("needs.scope.outputs.desktop_macos == 'true'", mac)
         self.assertIn("expected-head: ${{ needs.scope.outputs.head }}", mac)
         for job_id in ("desktop", "desktop_linux", "web", "web_depot"):
@@ -161,13 +160,14 @@ class NativeBuildSchedulingTests(unittest.TestCase):
             job,
         )
 
-    def test_scope_passes_same_repository_nightly_and_promotion_evidence_to_policy(self):
+    def test_scope_passes_same_repository_nightly_to_policy(self):
         scope = self.job("fleetworks.yml", "scope")
         self.assertNotIn("EARLY_MACOS", scope)
         self.assertIn("github.event.pull_request.base.ref == 'nightly' &&", scope)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", scope)
-        self.assertIn("first_run_id: ${{ steps.promotion.outputs.first_run_id }}", scope)
-        self.assertNotIn("FIRST_PASS_MACOS_VERIFIED", scope)
+        self.assertNotIn("steps.promotion", scope)
+        self.assertIn("REVIEW_PROVIDER:", scope)
+        self.assertIn("REVIEW_IMAGE_BUILDER:", scope)
 
     def test_mac_artifacts_still_gate_packaged_qa_and_required_checks(self):
         mac_qa = self.job("fleetworks.yml", "inbox_qa_embedded_macos")
@@ -180,7 +180,7 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         required = self.job("fleetworks.yml", "required")
         self.assertIn("'Fleetworks required'", required)
         self.assertRegex(required, r"(?m)^    needs: source_checks$")
-        self.assertIn("name: Require first-pass checks at ${{ github.event.pull_request.base.sha }}", required)
+        self.assertIn("name: Require scoped checks at ${{ github.event.pull_request.base.sha }}", required)
         mac_checks = self.job("fleetworks.yml", "macos_checks")
         self.assertIn("needs: [scope, gsd_ui_macos, inbox_qa_embedded_macos]", mac_checks)
         prepublish = self.job("fleetworks.yml", "prepublish")
@@ -232,7 +232,7 @@ class DepotNativeWorkflowTests(unittest.TestCase):
                 self.assertIn('--inbox-pack-digests "$pack/digests.json"', workflow)
 
 
-class VerificationPassTests(unittest.TestCase):
+class VerificationSelectionTests(unittest.TestCase):
     def scopes(self, *paths):
         with patch.object(planner, "git_paths", return_value=[*paths, ""]):
             return {"scope": ci.compare(planner, "a" * 40, "b" * 40)}
@@ -244,16 +244,11 @@ class VerificationPassTests(unittest.TestCase):
         self.assertEqual(plan["scope"]["scopes"], [])
         self.assertFalse(ci.inbox_qa_path("docs/wiki/code/assistant-chat-contract.md"))
 
-        first = ci.verification("first", plan, inbox_qa=True)
-        self.assertFalse(first["desktop_linux"])
-        self.assertFalse(first["desktop_macos"])
-        self.assertFalse(first["inbox_qa"])
-
-        second = ci.verification("second", plan, inbox_qa=True)
-        self.assertFalse(second["desktop_macos"])
-        self.assertFalse(second["desktop_linux"])
-        self.assertFalse(second["inbox_qa"])
-        self.assertFalse(second["web"])
+        review = ci.verification("review", plan, inbox_qa=True)
+        self.assertFalse(review["desktop_macos"])
+        self.assertFalse(review["desktop_linux"])
+        self.assertFalse(review["inbox_qa"])
+        self.assertFalse(review["web"])
 
     def test_workstation_benchmark_is_deferred_to_standard(self):
         for path in ("scripts/fleetworks_workstation_bench.py", "scripts/test_fleetworks_workstation_bench.py"):
@@ -261,11 +256,11 @@ class VerificationPassTests(unittest.TestCase):
                 self.assertTrue(ci.inbox_qa_path(path))
                 plan = self.scopes(path)
                 self.assertEqual(plan["scope"]["scopes"], [])
-                first = ci.verification("first", plan, inbox_qa=True)
-                self.assertFalse(first["desktop_linux"])
-                self.assertFalse(first["server"])
-                self.assertFalse(first["images"])
-                self.assertFalse(first["inbox_qa"])
+                review = ci.verification("review", plan, inbox_qa=True)
+                self.assertFalse(review["desktop_linux"])
+                self.assertFalse(review["server"])
+                self.assertFalse(review["images"])
+                self.assertFalse(review["inbox_qa"])
 
     def test_inbox_qa_support_modules_trigger_inbox_qa_path(self):
         for path in (
@@ -290,37 +285,31 @@ class VerificationPassTests(unittest.TestCase):
             "assets/brand/orbit/fleetworks-core-texture.rgba",
             "docs/design/matte-canvas/mockups/02-setup-gateway.png",
         )
-        first = ci.verification("first", plan)
-        self.assertFalse(first["desktop_linux"])
-        self.assertFalse(first["core_native_linux"])
-        self.assertFalse(first["desktop_macos"])
-        self.assertFalse(first["server"])
-        self.assertFalse(first["images"])
-        self.assertFalse(first["web"])
-        self.assertFalse(first["inbox_qa"])
-        second = ci.verification("second", plan)
-        self.assertFalse(second["desktop_macos"])
-        self.assertFalse(second["inbox_qa"])
+        review = ci.verification("review", plan)
+        self.assertFalse(review["desktop_linux"])
+        self.assertFalse(review["core_native_linux"])
+        self.assertFalse(review["desktop_macos"])
+        self.assertFalse(review["server"])
+        self.assertFalse(review["images"])
+        self.assertFalse(review["web"])
+        self.assertFalse(review["inbox_qa"])
 
     def test_backend_change_preserves_scoped_checks_without_native_parity(self):
         plan = self.scopes("crates/argos-osint-core/src/storage/setup_jobs.rs")
-        first = ci.verification("first", plan)
-        self.assertFalse(first["desktop_linux"])
-        self.assertFalse(first["core_native_linux"])
-        self.assertFalse(first["inbox_qa"])
+        review = ci.verification("review", plan)
+        self.assertFalse(review["desktop_linux"])
+        self.assertFalse(review["core_native_linux"])
+        self.assertFalse(review["inbox_qa"])
         for selected in ("server", "storage", "queue", "images"):
-            self.assertTrue(first[selected], selected)
-        self.assertFalse(first["web"])
-        self.assertEqual(first["backend_arch"], "amd64")
-        self.assertEqual(first["image_matrix"][0]["targets"], "runtime")
-        self.assertEqual(len(first["image_matrix"]), 1)
-        self.assertTrue(first["review_images"])
-        self.assertEqual(first["review_image_matrix"], [{**first["image_matrix"][0], "dev": False}])
-        self.assertFalse(first["full"])
-        second = ci.verification("second", plan)
-        self.assertTrue(second["server"])
-        self.assertFalse(second["core_native_linux"])
-        self.assertFalse(second["desktop_macos"])
+            self.assertTrue(review[selected], selected)
+        self.assertFalse(review["web"])
+        self.assertEqual(review["backend_arch"], "both")
+        self.assertEqual(review["image_matrix"][0]["targets"], "runtime")
+        self.assertEqual(len(review["image_matrix"]), 2)
+        self.assertTrue(review["review_images"])
+        self.assertEqual(review["review_image_matrix"], [{**row, "dev": False} for row in review["image_matrix"]])
+        self.assertFalse(review["full"])
+        self.assertFalse(review["desktop_macos"])
 
     def test_mixed_core_and_ui_paths_retain_backend_and_web(self):
         plan = self.scopes(
@@ -328,25 +317,21 @@ class VerificationPassTests(unittest.TestCase):
             "apps/fleetworks-desktop/src/startup.rs",
             "packages/intel/src/views/bulletin/SearchResults.tsx",
         )
-        first = ci.verification("first", plan)
-        self.assertFalse(first["desktop_linux"])
-        self.assertFalse(first["core_native_linux"])
-        self.assertTrue(first["server"])
-        self.assertFalse(first["web"])
-        second = ci.verification("second", plan)
-        self.assertFalse(second["desktop_linux"])
-        self.assertFalse(second["desktop_macos"])
-        self.assertTrue(second["server"])
-        self.assertTrue(second["web"])
+        review = ci.verification("review", plan)
+        self.assertFalse(review["desktop_linux"])
+        self.assertFalse(review["core_native_linux"])
+        self.assertTrue(review["server"])
+        self.assertTrue(review["web"])
+        self.assertFalse(review["desktop_macos"])
 
     def test_shared_rust_contracts_select_core_and_ui(self):
         plan = self.scopes("crates/fleetworks-contracts/src/lib.rs")
-        first = ci.verification("first", plan)
-        self.assertFalse(first["desktop_linux"])
-        self.assertFalse(first["core_native_linux"])
-        self.assertTrue(first["server"])
-        self.assertTrue(first["storage"])
-        self.assertFalse(ci.verification("second", plan)["desktop_macos"])
+        review = ci.verification("review", plan)
+        self.assertFalse(review["desktop_linux"])
+        self.assertFalse(review["core_native_linux"])
+        self.assertTrue(review["server"])
+        self.assertTrue(review["storage"])
+        self.assertFalse(review["desktop_macos"])
 
     def test_broker_selects_its_core_runtime_lanes(self):
         plan = self.scopes("crates/fleetworks-broker/src/lib.rs")
@@ -359,7 +344,7 @@ class VerificationPassTests(unittest.TestCase):
             "docs/design/matte-canvas/mockup.png",
             "crates/fleetworks-broker/README.md",
         )
-        for stage in ("first", "second", "standard"):
+        for stage in ("review", "standard"):
             with self.subTest(stage=stage):
                 selection = ci.verification(stage, plan)
                 for lane in ("core_native_linux", "server", "storage", "bert",
@@ -380,60 +365,58 @@ class VerificationPassTests(unittest.TestCase):
         self.assertFalse(ui["review_images"])
 
     def test_workflow_only_pr_uses_policy_checks_without_native_builds(self):
-        first = ci.verification("first", self.scopes(".github/workflows/fleetworks.yml"))
-        self.assertFalse(first["desktop_linux"])
+        review = ci.verification("review", self.scopes(".github/workflows/fleetworks.yml"))
+        self.assertFalse(review["desktop_linux"])
         for skipped in ("desktop_macos", "server", "images", "storage", "compose", "web"):
-            self.assertFalse(first[skipped], skipped)
+            self.assertFalse(review[skipped], skipped)
 
-    def test_both_review_passes_defer_native_apps_and_packaged_inbox_checks(self):
+    def test_review_defers_native_apps_and_packaged_inbox_checks(self):
         plan = self.scopes("Cargo.lock", "package.json")
-        first = ci.verification("first", plan, inbox_qa=True)
-        self.assertFalse(first["desktop_linux"])
-        self.assertFalse(first["desktop_macos"])
-        self.assertFalse(first["inbox_qa"])
-        self.assertFalse(first["web"])
-        second = ci.verification("second", plan, inbox_qa=True)
-        self.assertFalse(second["desktop_linux"])
-        self.assertFalse(second["desktop_macos"])
-        self.assertFalse(second["inbox_qa"])
-        self.assertTrue(second["server"])
-        self.assertTrue(second["web"])
+        review = ci.verification("review", plan, inbox_qa=True)
+        self.assertFalse(review["desktop_linux"])
+        self.assertFalse(review["desktop_macos"])
+        self.assertFalse(review["inbox_qa"])
+        self.assertTrue(review["server"])
+        self.assertTrue(review["web"])
 
     def test_native_release_plan_runs_both_platforms_only_on_standard(self):
         plan = self.scopes("apps/fleetworks-desktop/src/startup.rs")
         plan.update(publish=True, inbox_qa=True)
-        for stage in ("first", "second", "standard"):
+        for stage in ("review", "standard"):
             selected = ci.verification(stage, plan, inbox_qa=True)
             for lane in ("desktop_linux", "desktop_macos", "inbox_qa"):
                 with self.subTest(stage=stage, lane=lane):
                     self.assertEqual(selected[lane], stage == "standard")
             self.assertFalse(selected["core_native_linux"])
 
-    def test_web_only_first_pass_selects_no_unrelated_builds(self):
+    def test_web_only_review_selects_no_unrelated_builds(self):
         plan = self.scopes("package.json", "packages/intel/src/views/bulletin/SearchResults.tsx")
-        first = ci.verification("first", plan)
-        for skipped in ("desktop_linux", "desktop_macos", "server", "compose", "images", "web"):
-            self.assertFalse(first[skipped], skipped)
-        self.assertEqual(first["image_matrix"], [])
-        self.assertFalse(first["inbox_qa"])
-        self.assertFalse(first["review_images"])
-        second = ci.verification("second", plan)
-        self.assertTrue(second["web"])
-        self.assertFalse(second["inbox_qa"])
-        self.assertEqual({entry["targets"] for entry in second["image_matrix"]}, {"web"})
-        self.assertEqual({entry["targets"] for entry in second["review_image_matrix"]}, {"web"})
+        review = ci.verification("review", plan)
+        for skipped in ("desktop_linux", "desktop_macos", "server", "storage"):
+            self.assertFalse(review[skipped], skipped)
+        self.assertTrue(review["web"])
+        self.assertFalse(review["inbox_qa"])
+        self.assertEqual({entry["targets"] for entry in review["image_matrix"]}, {"web"})
+        self.assertEqual({entry["targets"] for entry in review["review_image_matrix"]}, {"web"})
 
-    def test_second_pass_defers_only_the_remaining_architectures_and_web(self):
+    def test_web_diff_does_not_hide_compose_smoke_targets(self):
+        plan = self.scopes("deploy/compose.yml", "package.json")
+        review = ci.verification("review", plan)
+        self.assertEqual(review["image_targets"], "web")
+        self.assertEqual(
+            {(i["arch"], i["targets"], i["compose"]) for i in review["review_image_matrix"]},
+            {(arch, "runtime,search-index,surrealdb,web", True) for arch in ("amd64", "arm64")},
+        )
+
+    def test_review_runs_both_architectures_and_web_together(self):
         plan = self.scopes("Cargo.lock", "package.json")
-        second = ci.verification("second", plan)
-        self.assertFalse(second["desktop_macos"])
-        self.assertFalse(second["desktop_linux"])
-        self.assertTrue(second["web"])
-        self.assertEqual(second["backend_arch"], "arm64")
-        images = {entry["arch"]: entry for entry in second["image_matrix"]}
-        self.assertEqual(images["amd64"]["targets"], "web")
-        self.assertFalse(images["amd64"]["compose"])
-        self.assertEqual(images["arm64"]["targets"], "runtime,search-index,web")
+        review = ci.verification("review", plan)
+        self.assertEqual(review["backend_arch"], "both")
+        self.assertEqual([job["arch"] for job in review["backend_matrix"]], ["amd64", "arm64"])
+        self.assertEqual([job["arch"] for job in review["image_matrix"]], ["amd64", "arm64"])
+        for image in review["image_matrix"]:
+            self.assertEqual(image["targets"], "runtime,search-index,web")
+            self.assertEqual(image["compose"], review["compose"])
 
     def test_standard_verification_keeps_trusted_release_matrix(self):
         plan = self.scopes("Cargo.lock", "package.json")
@@ -471,18 +454,16 @@ class VerificationPassTests(unittest.TestCase):
             {("amd64", "web", False, False), ("arm64", "web", False, False)},
         )
 
-    def test_compose_only_checks_use_the_review_builder_on_each_pass(self):
+    def test_compose_only_checks_use_the_review_builder_on_both_architectures(self):
         plan = self.scopes("deploy/compose.yml")
-        first = ci.verification("first", plan)
-        self.assertFalse(first["images"])
-        self.assertEqual(first["image_targets"], "")
-        self.assertTrue(first["review_images"])
-        self.assertEqual(first["review_image_matrix"], [{
+        review = ci.verification("review", plan)
+        self.assertFalse(review["images"])
+        self.assertEqual(review["image_targets"], "")
+        self.assertTrue(review["review_images"])
+        self.assertEqual(review["review_image_matrix"], [{
             "arch": "amd64", "runner": "ubuntu-24.04",
-            "targets": "runtime,search-index,surrealdb", "compose": True, "dev": False,
-        }])
-        second = ci.verification("second", plan)
-        self.assertEqual(second["review_image_matrix"], [{
+            "targets": "runtime,search-index,surrealdb,web", "compose": True, "dev": False,
+        }, {
             "arch": "arm64", "runner": "ubuntu-24.04-arm",
             "targets": "runtime,search-index,surrealdb,web", "compose": True, "dev": False,
         }])
@@ -509,7 +490,7 @@ class VerificationPassTests(unittest.TestCase):
         self.assertEqual((amd64["arch"], amd64["targets"], amd64["dev"]), ("amd64", "runtime,search-index,web", True))
         self.assertEqual((arm64["arch"], arm64["targets"], arm64["dev"]), ("arm64", "runtime,search-index", False))
 
-    def test_reviewer_pass_uses_real_three_dot_diff_and_ignores_empty_path(self):
+    def test_review_uses_real_three_dot_diff_and_ignores_empty_path(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
                 return subprocess.check_output(["git", *args], text=True, cwd=directory).strip()
@@ -538,100 +519,6 @@ class VerificationPassTests(unittest.TestCase):
             self.assertEqual(result["scopes"], ["desktop", "local_backend"])
             self.assertEqual(result["image_targets"], [])
             self.assertEqual(select.call_args_list[-1].args[1], "")
-
-
-class SecondPassBindingTests(unittest.TestCase):
-    def setUp(self):
-        self.repository = "example/fleetworks"
-        self.branch = "refs/heads/feature"
-        self.head = "a" * 40
-        self.base = "b" * 40
-        self.pr = {
-            "state": "open",
-            "draft": False,
-            "head": {"repo": {"full_name": self.repository}, "sha": self.head, "ref": "feature"},
-            "base": {"repo": {"full_name": self.repository}, "ref": "nightly", "sha": self.base},
-        }
-        self.gate = success("Fleetworks required")
-        self.gate["steps"] = [success(f"Require first-pass checks at {self.base}")]
-
-    def promotion(self, runs, *, jobs=None, revision=None):
-        job_pages = [{"jobs": [self.gate] if jobs is None else jobs}]
-        with patch.object(ci, "github_json", side_effect=[self.pr, [{"workflow_runs": runs}], job_pages]):
-            return ci.promote(
-                self.repository, self.branch, "7", self.head, revision or self.head, "", "auto",
-            )
-
-    def first_run(self, *, number=7, base=None, **updates):
-        run = {
-            "id": 42,
-            "event": "pull_request",
-            "head_sha": self.head,
-            "status": "completed",
-            "conclusion": "success",
-            "run_attempt": 1,
-            "pull_requests": [{
-                "number": number,
-                "head": {"sha": "c" * 40},
-                "base": {"sha": base or self.base},
-            }],
-        }
-        return dict(run, **updates)
-
-    def test_exact_successful_gate_allows_promotion_while_macos_is_pending_or_failed(self):
-        for status, conclusion in (("queued", None), ("in_progress", None), ("completed", "failure")):
-            with self.subTest(status=status):
-                run = self.first_run(status=status, conclusion=conclusion)
-                self.assertEqual(self.promotion([run]), (self.base, "nightly", 42))
-
-    def test_stack_requires_eligible_parent_at_exact_same_repository_base(self):
-        self.pr["base"]["ref"] = "codex/parent"
-        parent = dict(self.pr["base"])
-        with patch.object(ci, "github_json", side_effect=[
-            self.pr, [{"state": "open", "head": parent}], [{"workflow_runs": [self.first_run()]}], [{"jobs": [self.gate]}],
-        ]) as api:
-            self.assertEqual(ci.promote(self.repository, self.branch, "7", self.head, self.head, "", "auto"),
-                             (self.base, "codex/parent", 42))
-            self.assertIn("state=all", api.call_args_list[1].args)
-        for parents in ([], [{"state": "closed", "head": parent, "merged_at": None}],
-                        [{"state": "open", "head": dict(parent, sha="d" * 40)}],
-                        [{"state": "open", "head": dict(parent, repo=None)}], [{"state": "open", "head": dict(parent, ref="other")}]):
-            with self.subTest(parents=parents), patch.object(ci, "github_json", side_effect=[self.pr, parents]):
-                with self.assertRaisesRegex(ValueError, "open or merged parent"):
-                    ci.review_base(self.repository, self.branch, "7", self.head)
-
-    def test_stale_branch_head_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "exact branch head"):
-            self.promotion([self.first_run()], revision="c" * 40)
-
-    def test_other_pr_or_changed_base_do_not_allow_promotion(self):
-        with self.assertRaisesRegex(ValueError, "No first-pass run matches"):
-            self.promotion([self.first_run(number=8), self.first_run(base="c" * 40)])
-
-    def test_other_head_or_manual_run_does_not_allow_promotion(self):
-        with self.assertRaisesRegex(ValueError, "No first-pass run matches"):
-            self.promotion([self.first_run(head_sha="c" * 40), self.first_run(event="workflow_dispatch")])
-
-    def test_latest_first_pass_needs_one_completed_successful_required_gate(self):
-        for jobs in ([], [self.gate, self.gate], [dict(self.gate, status="in_progress", conclusion=None)],
-                     [dict(self.gate, conclusion="failure")], [dict(self.gate, conclusion="skipped")]):
-            with self.subTest(jobs=jobs), self.assertRaisesRegex(ValueError, "successful Fleetworks required"):
-                self.promotion([self.first_run(), self.first_run(id=41)], jobs=jobs)
-
-    def test_current_pr_metadata_cannot_replace_an_exact_base_witness(self):
-        step = self.gate["steps"][0]
-        old_step = success(f"Require first-pass checks at {'d' * 40}")
-        for steps in ([], [old_step], [step, step], [dict(step, conclusion="skipped")]):
-            with self.subTest(steps=steps), self.assertRaisesRegex(ValueError, "does not certify"):
-                self.promotion([self.first_run()], jobs=[dict(self.gate, steps=steps)])
-
-    def test_closed_draft_and_fork_pull_requests_cannot_be_promoted(self):
-        original = self.pr
-        fork = dict(original["head"], repo={"full_name": "other/fleetworks"})
-        for pr in (dict(original, state="closed"), dict(original, draft=True), dict(original, head=fork)):
-            self.pr = pr
-            with self.subTest(pr=pr), self.assertRaisesRegex(ValueError, "open non-draft same-repository PR branch"):
-                self.promotion([self.first_run()])
 
 
 if __name__ == "__main__":

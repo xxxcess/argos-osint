@@ -600,6 +600,46 @@ jobs:
             --scene analysis-assistant-off \
             --size 1280x800 --size 640x480 --scale 1
 
+          # Each native-ui manifest allows one script per scene. Keep the different
+          # paths through the same numeric and published fixtures independently replayable.
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          capture_guided_views() {
+            local group="$1"
+            shift
+            python3 scripts/fleetworks_verify.py timed --phase "linux-native-guided-$group" -- \
+              python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+              --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+              --output "$RUNNER_TEMP/linux-native-evidence/ui/guided-$group" \
+              --script-at 1.2 --scale 1 "$@"
+          }
+          capture_guided_views wide --size 1364x1024 \
+            --scene analysis-exploration-entry --scene analysis-exploration-initialize \
+            --scene analysis-exploration-explore --scene analysis-exploration-verify \
+            --scene analysis-studio-assistant --scene analysis-studio-explore \
+            --scene analysis-product-text-review --scene analysis-product-spectrum-projection \
+            --scene watch-replay --scene bbk-studio-why
+
+          sizes=(--size 1364x1024 --size 1280x800 --size 640x480)
+          capture_guided_views histogram "${sizes[@]}" \
+            --scene analysis-exploration-numeric --scene analysis-exploration-publish \
+            --scene inbox-qa-measurement --scene analysis-product-change --scene analysis-product-evidence \
+            --script "analysis-exploration-numeric=$scripts/guided-histogram.json" \
+            --script-expect-key analysis-exploration-numeric=studio-profile-histogram \
+            --script "analysis-exploration-publish=$scripts/guided-questions.json" \
+            --script-expect-key analysis-exploration-publish=analysis-question-fields \
+            --script "inbox-qa-measurement=$scripts/guided-explanation.json" \
+            --script-expect-key inbox-qa-measurement=inbox-qa-guide-step
+          capture_guided_views pairs "${sizes[@]}" \
+            --scene analysis-exploration-numeric --scene analysis-exploration-publish \
+            --script "analysis-exploration-numeric=$scripts/guided-pairs.json" \
+            --script-expect-key analysis-exploration-numeric=studio-profile-scatter \
+            --script "analysis-exploration-publish=$scripts/guided-inspector.json" \
+            --script-expect-key analysis-exploration-publish=evidence-inspector
+          capture_guided_views sources "${sizes[@]}" \
+            --scene analysis-exploration-numeric \
+            --script "analysis-exploration-numeric=$scripts/guided-source-map.json" \
+            --script-expect-key analysis-exploration-numeric=source-graph-0-node-3
+
       - name: Publish Linux UI captures for early review
         if: inputs.capture-ui
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

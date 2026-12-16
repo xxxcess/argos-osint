@@ -131,6 +131,20 @@ FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \
   -- --exact --ignored --nocapture
 ```
 
+### Saved evidence open benchmark
+
+The opt-in EVD-4 test publishes a Spectrum report for each of two synthetic 48,000-row CSVs. After a clean Embedded restart it opens 50 distinct saved references per dataset over registered IPC. The test checks exact row IDs and complete source values and reports 100 monotonic elapsed times and their nearest-rank p95 in nanoseconds. Import, publication, restart, and row validation sit outside the timed calls. The measurement covers the Embedded request and response path.
+
+Run the same test source and module declaration against Nightly `1ad266162ed77597ac8ef3e1fa0a1ba170afb47c` and the candidate. Use the same idle host, storage, toolchain and build settings. Use each checkout's Cargo-built companion, or record the matching companion artifact if using the parity harness override. Set `FLEETWORKS_EVD4_REVISION` to the full measured commit and run:
+
+```sh
+python3 scripts/agent_cargo.py test --locked -p argos-api-host --features embedded \
+  --test dataset_studio evidence_benchmark::saved_evidence_open_benchmark \
+  -- --exact --ignored --nocapture
+```
+
+Save the populated JSON object printed after `EVD-4 ` from the successful Nightly run. Leave `FLEETWORKS_EVD4_BASELINE_JSON` unset during that run. Set it to the saved Nightly JSON path for the candidate. The candidate test requires the same ordered references and rejects a p95 greater than 110% of the Nightly p95.
+
 ## Offline datasets for training and evaluation
 
 Use the [synthetic generator](../../../tools/dataset-scenarios/README.md) for reproducible

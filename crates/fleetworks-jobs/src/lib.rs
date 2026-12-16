@@ -131,7 +131,13 @@ impl Store {
             let mut guard = inner.connection.lock().map_err(|_| anyhow!("Jobs database mutex poisoned"))?;
             let (connection, bound_epoch) = &mut *guard;
             if request.command.is_read() {
-                return read::execute(connection, &request.command);
+                // Pin the authority check and all rows of a dashboard read to
+                // one SQLite snapshot, including after a generation rollback.
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                ensure!(writer_epoch(&tx)? == *bound_epoch, "stale Jobs writer epoch");
+                let response = read::execute(&tx, &request.command)?;
+                tx.commit()?;
+                return Ok(response);
             }
             ensure!(!request.operation_key.trim().is_empty(), "mutation requires an operation key");
             ensure!(request.operation_key.len() <= 512, "operation key exceeds 512 bytes");

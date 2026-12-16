@@ -1470,6 +1470,53 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
     Ok(())
 }
 
+async fn check_dashboard_epoch(store: &Store, active: bool) -> Result<()> {
+    let owner = || "alice".to_string();
+    let job = || "job".to_string();
+    for read in [
+        Command::GetForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::ListPage {
+            owner: Some(owner()),
+            state: None,
+            cursor: None,
+            limit: 10,
+        },
+        Command::TasksForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::AttemptsForOwner {
+            owner: owner(),
+            job_id: job(),
+        },
+        Command::EventsForOwner {
+            owner: owner(),
+            job_id: Some(job()),
+            after: 0,
+            limit: 10,
+        },
+        Command::OutboxForOwner {
+            owner: owner(),
+            kind: None,
+            limit: 10,
+        },
+    ] {
+        let result = exec(store, "", 0, read).await;
+        if active {
+            result?;
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("stale Jobs writer epoch"));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1525,6 +1572,8 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         .to_string()
         .contains("stale Jobs writer epoch"));
     assert_eq!(exec(&original, "initial", 4, submit).await?, receipt);
+    check_dashboard_epoch(&original, false).await?;
+    check_dashboard_epoch(&writer, true).await?;
     assert!(original.log_append(event.clone()).await.is_err());
     assert!(original.log_get("before".into()).await.is_err());
     assert!(original.scoped_log_page(page()?).await.is_err());
@@ -1561,6 +1610,7 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     )
     .await?;
     for stale in [&original, &peer] {
+        check_dashboard_epoch(stale, false).await?;
         assert!(stale.scoped_log_page(page()?).await.is_err());
         assert!(stale.log_get("before".into()).await.is_err());
         assert!(stale.log_append(event.clone()).await.is_err());
@@ -1579,6 +1629,7 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         .log_append(serde_json::json!({"id":"after","job_id":"job","ts":"2026-01-02","severity":"info","app":"test","message":"after switch"}))
         .await?;
     assert!(active.log_get("after".into()).await?.is_some());
+    check_dashboard_epoch(&active, true).await?;
     assert_eq!(active.scoped_log_page(page()?).await?.counts.total, 2);
     let third = claim_for_owner(&active, "third", 9, ("alice", "pool"), "worker", 500, None)
         .await?

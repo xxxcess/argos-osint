@@ -10,6 +10,7 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingProducer;
 use fleetworks_contracts::analysis::FindingProvenance;
 use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::Lens;
@@ -71,14 +72,17 @@ pub struct StageOutput {
 
 /// Assign stable run-scoped identities to new, deterministic findings.
 ///
-/// The hash includes the complete finding and its run, but excludes ordering
-/// and the ID itself. Identical observations within a run share an identity.
+/// The hash includes the observation and its run. The ID, ordering, and
+/// provenance attached to the observation are excluded.
 pub fn identify_findings(job_id: &str, findings: &mut [Finding]) -> serde_json::Result<()> {
     for finding in findings {
         if finding.id.is_some() {
             continue;
         }
-        let encoded = serde_json::to_vec(&("analysis-finding-v1", job_id, &*finding))?;
+        let provenance = finding.provenance.take();
+        let encoded = serde_json::to_vec(&("analysis-finding-v1", job_id, &*finding));
+        finding.provenance = provenance;
+        let encoded = encoded?;
         finding.id = Some(format!("{:x}", Sha256::digest(encoded)));
     }
     Ok(())
@@ -262,6 +266,9 @@ pub fn run_stage(
     for finding in &mut findings {
         finding.stage = stage;
         finding.coverage = receipt.coverage;
+        if let Some(provenance) = &mut finding.provenance {
+            provenance.coverage = finding.coverage;
+        }
     }
     StageOutput { receipt, findings }
 }
@@ -543,6 +550,24 @@ pub(crate) fn scope_roles(scope: &AnalysisScope) -> Vec<FindingRole> {
     roles
 }
 
+// The worker supplies the owner from its authorized run before saving.
+fn record_computation(
+    finding: &mut Finding,
+    scope: &AnalysisScope,
+    roles: Vec<FindingRole>,
+    producer: FindingProducer,
+) {
+    finding.provenance = Some(FindingProvenance::new(
+        UNKNOWN_PROVENANCE.to_owned(),
+        scope.revision.clone(),
+        finding.method.clone(),
+        roles,
+        finding.coverage,
+        finding.collected_evidence_ids(),
+        producer,
+    ));
+}
+
 fn reproduces_finding(
     recomputed: &Finding,
     saved: &Finding,
@@ -552,13 +577,22 @@ fn reproduces_finding(
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
         return false;
     }
-    // Storage attaches provenance after computation. Check its reproducible
-    // fields against the pinned source and the exact citations retained by the
-    // checkpoint. Owner and producer come from the authorized run context.
+    // Check the reproducible fields against the pinned source and checkpoint.
+    // Older checkpoints recorded selection provenance and the run's scope roles.
     if saved.provenance.as_ref().is_some_and(|bound| {
         let evidence_ids = saved.collected_evidence_ids();
+        let matches_roles_and_producer = match &bound.producer {
+            FindingProducer::Unknown
+            | FindingProducer::ExplicitRun
+            | FindingProducer::DeterministicRule { .. }
+            | FindingProducer::NeuralPolicy { .. }
+            | FindingProducer::FindingsContinuation { .. } => bound.roles == roles,
+            _ => recomputed.provenance.as_ref().is_some_and(|expected| {
+                bound.roles == expected.roles && bound.producer == expected.producer
+            }),
+        };
         let matches_provenance = bound.revision == revision
-            && bound.roles == roles
+            && matches_roles_and_producer
             && bound.method == recomputed.method
             && bound.coverage == recomputed.coverage
             && bound.evidence_ids == evidence_ids;

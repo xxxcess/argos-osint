@@ -32,7 +32,7 @@ impl FindingRole {
     }
 }
 
-/// Actual component that produced a finding's run or selection.
+/// Component that computed a finding or selected its analysis run.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -52,6 +52,12 @@ pub enum FindingProducer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_job_id: Option<String>,
     },
+    /// Deterministic calculation in the analysis engine.
+    DeterministicAnalysis,
+    /// Local all-MiniLM-L6-v2 embeddings scored by cosine similarity.
+    MiniLmTextEmbedding,
+    /// Directed preview traversal computed by SurrealDB.
+    SurrealDbGraph,
 }
 
 impl FindingProducer {

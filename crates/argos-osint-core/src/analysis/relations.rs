@@ -8,6 +8,8 @@ use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::GraphEdge;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 use fleetworks_contracts::analysis::GraphNode;
@@ -16,6 +18,7 @@ use fleetworks_contracts::analysis::Verification;
 use super::cell;
 use super::number;
 use super::preview;
+use super::record_computation;
 use super::table;
 use super::Source;
 use super::EVIDENCE_LIMIT;
@@ -94,6 +97,22 @@ impl Index {
         if self.omitted_values > 0 {
             finding.limitations.push(format!("Excluded {} cells longer than {MAX_ATTRIBUTE_BYTES} bytes from attribute matching.", self.omitted_values));
         }
+    }
+
+    fn record_computation(&self, source: &Source<'_>, finding: &mut Finding) {
+        let roles = self
+            .fields
+            .iter()
+            .map(|&field| {
+                FindingRole::new("attribute".to_owned(), source.dataset.fields[field].clone())
+            })
+            .collect();
+        record_computation(
+            finding,
+            source.scope,
+            roles,
+            FindingProducer::DeterministicAnalysis,
+        );
     }
 }
 
@@ -282,6 +301,8 @@ pub(super) fn resolve(source: &Source<'_>) -> Result<Vec<Finding>, &'static str>
     graph
         .limitations
         .push("Edges represent candidate matches from shared attributes.".to_owned());
+    index.record_computation(source, &mut finding);
+    index.record_computation(source, &mut graph);
     Ok(vec![finding, graph])
 }
 
@@ -371,6 +392,7 @@ pub(super) fn graph(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     finding.evidence = preview.row_ids.into_iter().take(EVIDENCE_LIMIT).collect();
     index.limitations(source, &mut finding);
     finding.limitations.push(format!("The preview allows {MAX_GRAPH_NODES} nodes and {MAX_GRAPH_EDGES} edges. Edges show shared field values."));
+    index.record_computation(source, &mut finding);
     findings.push(finding);
     Ok(findings)
 }
@@ -437,6 +459,15 @@ fn recorded_graph(source: &Source<'_>) -> Option<Finding> {
     finding.limitations.push(
         "Each edge represents a source unit–turn activity row in the selected session.".to_owned(),
     );
+    let roles = ["unit", "turn"]
+        .map(|role| FindingRole::new(role.to_owned(), role.to_owned()))
+        .into();
+    record_computation(
+        &mut finding,
+        source.scope,
+        roles,
+        FindingProducer::DeterministicAnalysis,
+    );
     Some(finding)
 }
 
@@ -496,5 +527,6 @@ pub(super) fn graph_metrics(source: &Source<'_>) -> Result<Vec<Finding>, &'stati
         .collect();
     index.limitations(source, &mut finding);
     finding.limitations.push("Path and neighborhood counts apply to the capped preview. Relationships express shared attributes.".to_owned());
+    index.record_computation(source, &mut finding);
     Ok(vec![finding])
 }

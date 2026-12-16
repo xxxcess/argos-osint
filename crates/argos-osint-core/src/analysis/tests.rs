@@ -3,6 +3,7 @@ use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::FindingProducer;
 use fleetworks_contracts::analysis::FindingProvenance;
+use fleetworks_contracts::analysis::FindingRole;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 
 use super::pca;
@@ -587,7 +588,9 @@ fn bbk_activity_edges_use_canonical_rows_and_do_not_merge_with_derived_edges() {
         "revision".to_owned(),
         ["unit", "turn", "controller"].map(str::to_owned).into(),
     );
-    let scope = AnalysisScope::new(key, dataset.revision.clone());
+    let mut scope = AnalysisScope::new(key, dataset.revision.clone());
+    scope.fields = ["controller", "turn", "unit"].map(str::to_owned).into();
+    scope.group_field = Some("controller".to_owned());
     let rows = [
         AnalysisRow::new(
             "turn-1-knight".to_owned(),
@@ -602,15 +605,18 @@ fn bbk_activity_edges_use_canonical_rows_and_do_not_merge_with_derived_edges() {
                 .into(),
         ),
     ];
-    let output = run_stage(
-        Stage::Organize,
-        Lens::Nexus,
-        &scope,
-        &dataset,
-        &rows,
-        Some(2),
-        &[],
-    );
+    let run = |stage, upstream: &[Finding]| {
+        run_stage(
+            stage,
+            Lens::Nexus,
+            &scope,
+            &dataset,
+            &rows,
+            Some(2),
+            upstream,
+        )
+    };
+    let output = run(Stage::Organize, &[]);
     let edge_kinds: Vec<Vec<GraphEdgeKind>> = output
         .findings
         .iter()
@@ -626,6 +632,58 @@ fn bbk_activity_edges_use_canonical_rows_and_do_not_merge_with_derived_edges() {
     assert!(edge_kinds[1]
         .iter()
         .all(|kind| *kind == GraphEdgeKind::SharedAttribute));
+
+    let mut findings = output.findings;
+    for finding in &mut findings {
+        let provenance = finding.provenance.as_mut().unwrap();
+        provenance.owner = "fixture-owner".to_owned();
+        assert_eq!(provenance.producer, FindingProducer::DeterministicAnalysis);
+        assert_eq!(provenance.coverage, finding.coverage);
+    }
+    assert_eq!(
+        findings[0].resolved_provenance().roles,
+        ["unit", "turn"].map(|role| FindingRole::new(role.into(), role.into()))
+    );
+    assert_eq!(
+        findings[1].resolved_provenance().roles,
+        ["unit", "turn", "controller"]
+            .map(|field| FindingRole::new("attribute".into(), field.into()))
+    );
+    assert_eq!(
+        run(Stage::Verify, &findings).receipt.status,
+        StageStatus::Complete
+    );
+
+    let mut legacy = findings.clone();
+    for finding in &mut legacy {
+        bind_checkpoint(finding, &scope);
+    }
+    assert_eq!(
+        run(Stage::Verify, &legacy).receipt.status,
+        StageStatus::Complete
+    );
+
+    let mut altered = findings.clone();
+    altered[0].provenance.as_mut().unwrap().roles.reverse();
+    assert_eq!(
+        run(Stage::Verify, &altered).receipt.status,
+        StageStatus::Failed
+    );
+    altered[0].provenance = findings[0].provenance.clone();
+    altered[0].provenance.as_mut().unwrap().producer = FindingProducer::MiniLmTextEmbedding;
+    assert_eq!(
+        run(Stage::Verify, &altered).receipt.status,
+        StageStatus::Failed
+    );
+
+    let mut without_provenance = findings.clone();
+    for finding in &mut without_provenance {
+        finding.provenance = None;
+    }
+    super::identify_findings("nexus-job", &mut findings).unwrap();
+    super::identify_findings("nexus-job", &mut without_provenance).unwrap();
+    assert_eq!(findings[0].id, without_provenance[0].id);
+    assert!(findings[0].provenance.is_some());
 }
 
 #[test]

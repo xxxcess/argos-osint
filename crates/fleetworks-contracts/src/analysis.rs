@@ -460,7 +460,7 @@ pub enum VerificationReceipt {
     Failed,
 }
 
-/// The source-reading method used for a stage.
+/// The source-reading method used for a stage or finding.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -468,6 +468,7 @@ pub enum CoverageMethod {
     Window,
     FullScan,
     Mixed,
+    Sample,
 }
 
 impl CoverageMethod {
@@ -477,6 +478,7 @@ impl CoverageMethod {
             Self::Window => "Source window",
             Self::FullScan => "Full revision scan",
             Self::Mixed => "Full scan and bounded lenses",
+            Self::Sample => "Bounded source sample",
         }
     }
 }

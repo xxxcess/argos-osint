@@ -117,6 +117,7 @@ async fn read_window(
                 "analysis_source_count_changed"
             );
             window.total_rows = Some(total);
+            window.dataset.row_count = Some(total);
         }
         let cpu = CpuSlice::start(grant.map_or(1_000, |grant| grant.checkpoint_cpu()));
         for row in page.rows {
@@ -135,6 +136,7 @@ async fn read_window(
                 "analysis_source_count_changed"
             );
             window.total_rows = Some(total);
+            window.dataset.row_count = Some(total);
             break;
         };
         if window.rows.len() == engine::MAX_ANALYSIS_ROWS {
@@ -530,6 +532,9 @@ pub(super) async fn execute(
         for finding in &mut output.findings {
             if finding.coverage.is_none() {
                 finding.coverage = output.receipt.coverage;
+            }
+            if let Some(provenance) = &mut finding.provenance {
+                provenance.owner.clone_from(&owner);
             }
         }
         engine::identify_findings(&run.job_id, &mut output.findings)?;

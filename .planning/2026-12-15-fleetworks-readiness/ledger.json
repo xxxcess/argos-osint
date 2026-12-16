@@ -1,5 +1,5 @@
 {
-  "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+  "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
   "blockers": [
     "Development assessment only. Freeze an integrated candidate and its binary and model digests after CI and review.",
     "Independent panel receipts, two-reviewer labels and uncoached study outcomes are missing.",
@@ -58,17 +58,17 @@
     },
     "JOB-2": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
       "actual": "10 workers and 3,000 submissions. 1,000 terminal requests and publications, zero duplicates or accepted stale and repeated leases."
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
-      "actual": "125 SQLite and 50 Embedded brief process losses recovered within two leases. The production cross-store sequence remains open."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
+      "actual": "125 SQLite and 100 Embedded brief process losses recovered within two leases. The production cross-store sequence remains open."
     },
     "JOB-4": {
       "status": "blocked",
@@ -93,23 +93,23 @@
     },
     "ING-1": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
       "actual": "The Embedded checkpoint regression passed for owner, source digest, pinned revision and committed byte offset."
     },
     "ING-2": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
       "actual": "Independent parser and persisted-row digests matched at 100 MiB and 1 GiB. Malformed pairs remained unpublished."
     },
     "ING-3": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
       "actual": "Interruptions at 10%, 50% and 95%, indexing cancellation and isolated WAL ENOSPC recovered to the clean digest and count."
     },
     "ING-4": {
@@ -135,9 +135,9 @@
     },
     "STU-1": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
       "actual": "Registered IPC passed independent typed decoding and K=1/K=3 switch and replay checks. Trainer and runtime share candidate IDs and rejection stages. The companion trace emitted both fields at both bounds."
     },
     "STU-2": {
@@ -191,9 +191,9 @@
     },
     "EVD-3": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
       "actual": "Committed Studio submissions replayed with matching run inventory and evidence IDs. Five publications remained five. The expired source reported unavailable for the original citation."
     },
     "EVD-4": {
@@ -219,10 +219,10 @@
     },
     "VIG-1": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
-      "actual": "Summary tests passed. No equal-memory native comparison with scope, attribution and gap review."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
+      "actual": "Five public panels at a shared Python byte ceiling. Matched native memory remains open."
     },
     "VIG-2": {
       "status": "blocked",
@@ -232,11 +232,11 @@
       "actual": "19 Vigil development tests passed including the 95% threshold checks. No sealed 3,200-decision run and 256 controls."
     },
     "VIG-3": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/development-results.json",
-      "actual": "Development replay reduced omitted links from 125/200 to 0/200 with 0/200 false links. Native sleep, restart and concurrent replay receipts are missing."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
+      "actual": "Native public chronology omitted 0/200 versus 125/200 with no future or expired links. Retry, concurrent same-host jobs, sleep, cold start, persisted replay and restart tests passed."
     },
     "VIG-4": {
       "status": "blocked",
@@ -387,10 +387,10 @@
     },
     "UI-1": {
       "status": "pass",
-      "revision": "b055be73bfe1be42446a1a87a3cb94b7840a4193",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-typed-replay.md",
-      "actual": "631 desktop tests passed. Today, compact Inbox and loaded-page Jobs filters passed. Studio, Vigil, Assistant and BBK share bounded chapter navigation."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
+      "actual": "632 desktop tests passed. Today, compact Inbox and loaded-page Jobs filters passed. Studio, Vigil, Assistant and BBK share bounded chapter navigation."
     },
     "UI-2": {
       "status": "blocked",
@@ -400,11 +400,11 @@
       "actual": "Verified 505 Linux PNG/tree pairs. Close is now visible at y=38 in all three compact Commands variants. The 1364×1024 set and full review of primary actions across states remain outstanding."
     },
     "UI-3": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": "apps/fleetworks-desktop/src/inbox.rs",
-      "actual": "Keyboard, focus restoration and unfinished review retention need recorded interactions."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/vigil-and-recovery-replay.md",
+      "actual": "Keyboard navigation, Back, interrupted review, focus restoration and Assistant retry passed in the Rune suite. Vigil acknowledgement follows the reviewed snapshot."
     },
     "UI-4": {
       "status": "blocked",

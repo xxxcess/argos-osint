@@ -97,6 +97,38 @@ pub(in crate::inbox_qa) fn explanation(
     Some(text)
 }
 
+fn validated_funnel(receipt: &SelectionReceipt, rows_profiled: u64) -> Option<&SelectionFunnel> {
+    let funnel = receipt.model_funnel.as_ref()?;
+    let counts = funnel.counts;
+    (funnel.sample_count > 0
+        && funnel.sample_count as u64 <= rows_profiled
+        && counts.above_threshold <= counts.scores
+        && counts.scores <= counts.score_calls
+        && counts.score_calls <= counts.observations
+        && counts.observations <= counts.plans
+        && counts.plans <= counts.configurations)
+        .then_some(funnel)
+}
+
+fn fallback_reason(stage: Option<SelectionStage>) -> Option<&'static str> {
+    match stage? {
+        SelectionStage::ProfileIneligible => {
+            Some("The profile was ineligible for learned ranking.")
+        }
+        SelectionStage::ModelUnavailable => Some("The ranking model was unavailable."),
+        SelectionStage::NoConfiguration => {
+            Some("Learned ranking found no candidate configuration.")
+        }
+        SelectionStage::AllPlansRejected => {
+            Some("Plan validation rejected every ranking proposal.")
+        }
+        SelectionStage::NoValidObservation => Some("The ranker produced no valid score."),
+        SelectionStage::AllScoresBelowThreshold => Some("No ranking score cleared the cutoff."),
+        SelectionStage::Error => Some("Learned ranking ended with an error."),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fleetworks_contracts::analysis::{
@@ -191,37 +223,5 @@ mod tests {
         funnel.counts.scores = 9;
         let answer = explanation(&saved, "selected-job", ProductTopic::Alternatives).unwrap();
         assert!(!answer.contains("scored plans cleared the cutoff"));
-    }
-}
-
-fn validated_funnel(receipt: &SelectionReceipt, rows_profiled: u64) -> Option<&SelectionFunnel> {
-    let funnel = receipt.model_funnel.as_ref()?;
-    let counts = funnel.counts;
-    (funnel.sample_count > 0
-        && funnel.sample_count as u64 <= rows_profiled
-        && counts.above_threshold <= counts.scores
-        && counts.scores <= counts.score_calls
-        && counts.score_calls <= counts.observations
-        && counts.observations <= counts.plans
-        && counts.plans <= counts.configurations)
-        .then_some(funnel)
-}
-
-fn fallback_reason(stage: Option<SelectionStage>) -> Option<&'static str> {
-    match stage? {
-        SelectionStage::ProfileIneligible => {
-            Some("The profile was ineligible for learned ranking.")
-        }
-        SelectionStage::ModelUnavailable => Some("The ranking model was unavailable."),
-        SelectionStage::NoConfiguration => {
-            Some("Learned ranking found no candidate configuration.")
-        }
-        SelectionStage::AllPlansRejected => {
-            Some("Plan validation rejected every ranking proposal.")
-        }
-        SelectionStage::NoValidObservation => Some("The ranker produced no valid score."),
-        SelectionStage::AllScoresBelowThreshold => Some("No ranking score cleared the cutoff."),
-        SelectionStage::Error => Some("Learned ranking ended with an error."),
-        _ => None,
     }
 }

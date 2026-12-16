@@ -16,6 +16,8 @@ from pathlib import Path
 import re
 import sys
 
+from evaluate import unique
+
 DIMENSIONS = ("source", "entity", "time_period", "device_session")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -220,13 +222,14 @@ def _load_input_records(path: Path) -> tuple[str, object]:
     stripped = raw.strip()
     if not stripped:
         raise ValueError(f"Input file {path} is empty")
+    parse = json.JSONDecoder(object_pairs_hook=unique).decode
     if path.suffix.lower() == ".jsonl":
-        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        rows = [parse(line) for line in raw.splitlines() if line.strip()]
         return str(path), rows
     try:
-        return str(path), json.loads(stripped)
+        return str(path), parse(stripped)
     except json.JSONDecodeError:
-        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        rows = [parse(line) for line in raw.splitlines() if line.strip()]
         return str(path), rows
 
 
@@ -237,6 +240,7 @@ def _ingest_studio(
     split_role: str,
     buckets: dict[str, dict[str, list[dict[str, str]]]],
     integrity_errors: list[str],
+    seen_sealed_cases: dict[str, str],
 ) -> None:
     if isinstance(data, list):
         cases = data
@@ -289,21 +293,42 @@ def _ingest_studio(
                     _add_hashes(buckets, "source", src[key],
                                 path_label=path_label, record_id=str(src_key), field=key)
 
-    seen_case_ids: set[str] = set()
+    qualification_panel = (
+        isinstance(data, dict) and data.get("schema") == "sampled-task-qualification-v2"
+    )
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             integrity_errors.append(f"{path_label}: case #{idx} must be a JSON object")
             continue
-        record_id = str(case.get("id") or case.get("case_id") or f"case-{idx}")
+        case_id = case.get("id")
+        if not qualification_panel:
+            case_id = str(case_id or case.get("case_id") or "")
+        has_case_id = isinstance(case_id, str) and bool(case_id.strip())
+        record_id = case_id if has_case_id else f"case-{idx}"
         if split_role == "sealed":
-            if record_id in seen_case_ids:
-                integrity_errors.append(f"{path_label}: duplicate sealed case id {record_id!r}")
-            seen_case_ids.add(record_id)
+            if has_case_id:
+                previous_path = seen_sealed_cases.get(record_id)
+                if previous_path is not None:
+                    integrity_errors.append(
+                        f"{path_label}: duplicate sealed case id {record_id!r} first seen in {previous_path}"
+                    )
+                else:
+                    seen_sealed_cases[record_id] = path_label
+            elif qualification_panel:
+                integrity_errors.append(f"{path_label}: record #{idx} missing sealed case id")
             partition = case.get("partition")
-            if partition is not None and partition != "sealed_test":
+            if (qualification_panel or partition is not None) and partition != "sealed_test":
                 integrity_errors.append(
                     f"{path_label}: sealed case {record_id!r} has non-sealed partition {partition!r}"
                 )
+            if qualification_panel:
+                source = case.get("source")
+                metadata = sources.get(source) if isinstance(sources, dict) and isinstance(source, str) else None
+                digest = metadata.get("original_sha256") if isinstance(metadata, dict) else None
+                if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                    integrity_errors.append(
+                        f"{path_label}: sealed case {record_id!r} missing original source hash"
+                    )
         _audit_case(buckets, path_label, record_id, [("", case)], integrity_errors)
 
 
@@ -391,6 +416,7 @@ def audit_splits(
     integrity_errors: list[str] = []
     dev_loaded: list[str] = []
     sealed_loaded: list[str] = []
+    seen_sealed_studio_cases: dict[str, str] = {}
 
     for split_role, paths, buckets, loaded in (
         ("dev", dev_paths, dev_buckets, dev_loaded),
@@ -403,7 +429,8 @@ def audit_splits(
             fmt = _detect_format(Path(path_label), data, panel_format)
             if fmt == "studio":
                 _ingest_studio(data, path_label=path_label, split_role=split_role,
-                               buckets=buckets, integrity_errors=integrity_errors)
+                               buckets=buckets, integrity_errors=integrity_errors,
+                               seen_sealed_cases=seen_sealed_studio_cases)
             elif fmt == "vigil":
                 _ingest_vigil(data, path_label=path_label, split_role=split_role,
                               buckets=buckets, integrity_errors=integrity_errors)

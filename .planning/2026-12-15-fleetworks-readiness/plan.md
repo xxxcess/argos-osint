@@ -68,6 +68,8 @@ The [#146 Nightly run](https://github.com/xxxcess/argos-osint/actions/runs/49690
 
 ## Evidence tracking
 
+Use the [uncoached study procedure](study.md) to check aggregate journey outcomes against frozen package hashes before independent review.
+
 The [ledger](ledger.json) records the development assessment for the source revision named in its `revision` field. The [local results](development-results.json) list the test commands, aggregate counts, Studio panel availability and Vigil replay measurements for that revision. The results cover 191 local tests, including 15 native verification script tests and 10 ledger tests. The tracking commit follows the code it evaluates.
 
 - **Integration.** #140 and [#141](https://github.com/xxxcess/argos-osint/commit/83be9ce58a9b9e5598f7317af968ce6dc06fba83) merged into Nightly. Follow #142, #143 and #144 in that order. Recheck the head, base, CI and review state before each merge.
@@ -88,3 +90,20 @@ On the integrated revision, run the desktop command search and status switch tes
 ### Reliability development evidence
 
 On [#143 at d31e38d9](https://github.com/xxxcess/argos-osint/actions/runs/49653657618/job/152934033398), all five reliability tests passed. The replay asserted 1,000 completed logical requests, one publication each and no stale or duplicate lease acceptances with ten workers. The dispatch test enforces absolute bounds. JOB-4 still needs the paired p95 comparison against the baseline. Repeat all measurements on the integrated candidate before awarding credit.
+
+### Candidate evidence collection
+
+Use the integrated checkout for the candidate. Retrieve each native archive and its standalone manifest together. Supply trusted SHA-256 values for the inner archives from the packaging jobs. The GitHub artifact wrapper has a different digest. Run from the repository root on a machine with sufficient temporary space to extract the largest archive.
+
+```sh
+python3 -B scripts/fleetworks_candidate.py verify-native-set \
+  --revision "$REVISION" --version "$ARTIFACT_VERSION" \
+  --package x86_64-unknown-linux-gnu "$LINUX_ARCHIVE" "$LINUX_SHA256" \
+  --package x86_64-apple-darwin "$INTEL_ARCHIVE" "$INTEL_SHA256" \
+  --package aarch64-apple-darwin "$ARM_ARCHIVE" "$ARM_SHA256" \
+  > "$PRIVATE/candidate.json"
+```
+
+Stop on error. Missing Dense, Vigil or BBK model resources block the inventory even when the Assistant pack is present. Record any missing producer separately. Check dependencies on the target hosts and perform physical installation, trust, offline, upgrade and removal tests separately. Use the successful inventory for the [uncoached study](study.md).
+
+Run the packaged workstation benchmark on each target with the same hardware, warmup, cases and token limits for baseline and candidate. Use the same benchmark script for both. Compare the resulting reports with `python3 -B scripts/fleetworks_qa_latency.py "$BASELINE" "$CANDIDATE"`. Retain the report digests, target and both p95 values. IPC measurements alone cannot demonstrate visible response or cancellation. No command here grants automatic release credit.

@@ -21,12 +21,12 @@ from unittest import mock
 import fleetworks_qa_pack as qa_pack
 from fleetworks_candidate import (
     COMPANION_BINARY, COMPANION_PACKAGE, MAX_NATIVE_ARCHIVE_BYTES, MAX_NATIVE_UNPACKED_BYTES,
-    DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
+    DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, MODEL_RESOURCES, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
     NATIVE_MANIFEST,
 )
 from fleetworks_candidate import _json_bytes, _validated_dataset_pins, _verify_bundled_datasets
 from fleetworks_candidate import main, native_main, open_native, _run_cargo, apple_versions, cargo_companion_command, cargo_executable, cargo_native_command
-from fleetworks_candidate import artifact_version, checksum_line, elf_architecture, extract_native, linux_runtime_preflight, native_output, package_native, sha256, verify_engine_free
+from fleetworks_candidate import artifact_version, checksum_line, elf_architecture, extract_native, linux_runtime_preflight, native_output, package_native, sha256, verify_engine_free, verify_native_set
 from fleetworks_platform import PlatformInfo
 
 
@@ -49,7 +49,7 @@ def fixture_datasets(test):
     return root, pins
 
 
-def fixture_inbox_pack(test, target, *, run_attempt=None, worker=None):
+def fixture_inbox_pack(test, target, *, run_attempt=None, worker=None, revision="1" * 40):
     model = "gpt2-small"
     root = test.root / f"inbox pack fixture {target}"
     worker = worker or test.binary
@@ -74,7 +74,7 @@ def fixture_inbox_pack(test, target, *, run_attempt=None, worker=None):
         model=model_dir, worker=worker, listener=None, lib=libraries, license=[],
         output=archive, target=target, chat_model=model,
     ))
-    receipt["source_sha"] = "1" * 40
+    receipt["source_sha"] = revision
     if run_attempt is not None:
         receipt["run_attempt"] = run_attempt
     digests = root / "digests.json"
@@ -520,6 +520,129 @@ class NativeAppTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "missing a matching default dataset"):
                         self.verify(result)
                     self.assertFalse((self.root / "download check").exists())
+
+
+class NativePackageSetTests(unittest.TestCase):
+    revision = "1" * 40
+    rune_revision = "2" * 40
+    version = "0.2.1-nightly.1.g1111111"
+    targets = ("x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin")
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        fixture_datasets(self)
+        self.resources = self.root / "resources"
+        self.resources.mkdir()
+        (self.resources / "fleetworks.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+        (self.resources / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "dev.fleetworks.desktop", "LSMinimumSystemVersion": "13.0",
+        }))
+        for name in MODEL_RESOURCES.values():
+            path = self.resources / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(name.encode())
+
+    def build_fixture(self, target, *, revision=None, include_assistant=True, worker_filetype=2):
+        revision = revision or self.revision
+        work = self.root / target
+        work.mkdir()
+        binary = work / NATIVE_BINARY
+        if target == self.targets[0]:
+            binary.write_bytes(b"\x7fELF\x02\x01" + b"\x00" * 10 + struct.pack("<HH", 3, 62))
+        else:
+            cpu = 0x01000007 if target == self.targets[1] else 0x0100000C
+            binary.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 0, 0, 0, 0))
+        binary.chmod(0o755)
+        worker = binary
+        if worker_filetype != 2:
+            worker = work / "worker"
+            worker.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 0, worker_filetype, 0, 0, 0, 0))
+            worker.chmod(0o755)
+
+        def runner(command, **_kwargs):
+            listings = {"readelf": "(NEEDED) Shared library: [libc.so.6]",
+                        "otool": f"{binary}:\n\t/usr/lib/libSystem.B.dylib", "strip": ""}
+            return subprocess.CompletedProcess(command, 0, listings[command[0]], "")
+
+        embedded = {}
+        if include_assistant:
+            archive, digests, _ = fixture_inbox_pack(self, target, worker=worker, revision=revision)
+            embedded = dict(companion_binary=binary, inbox_pack_archive=archive, inbox_pack_digests=digests)
+        return package_native(
+            work / "dist", binary, self.resources, version=self.version, target=target, revision=revision,
+            profile="release", rune_revision=self.rune_revision, toolchain="1.95.0", dirty=False,
+            run_id="123", attempt="2", workflow="fixture", archive=True, runner=runner, **embedded,
+        )
+
+    def verify_set(self, fixtures):
+        return verify_native_set(
+            [(target, bundle["archive"], bundle["sha256"]) for target, bundle in fixtures],
+            version=self.version, revision=self.revision, rune_revision=self.rune_revision, profile="release",
+        )
+
+    def test_cli_verifies_all_three_immutable_candidate_archives(self):
+        fixtures = [(target, self.build_fixture(target)) for target in self.targets]
+        mac = fixtures[-1][1]
+        Path(mac["manifest"]).rename(Path(mac["archive"]).with_suffix(".manifest.json"))
+        argv = ["fleetworks_candidate.py", "verify-native-set", "--version", self.version,
+                "--revision", self.revision, "--rune-revision", self.rune_revision]
+        for target, bundle in fixtures:
+            argv.extend(("--package", target, bundle["archive"], bundle["sha256"]))
+        with mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", new_callable=io.StringIO) as output, \
+                mock.patch("fleetworks_candidate.subprocess.run", side_effect=AssertionError("external command")):
+            self.assertEqual(main(), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["revision"], self.revision)
+        self.assertEqual(report["installed_verification"], "not_run")
+        self.assertEqual(report["dependency_inspection"], "not_run")
+        self.assertEqual(set(report["packages"]), set(self.targets))
+        for target, bundle in fixtures:
+            package = report["packages"][target]
+            self.assertEqual(package["sha256"], bundle["sha256"])
+            self.assertEqual(set(package["model_assets"]), set(MODEL_RESOURCES))
+            self.assertEqual(package["assistant_worker_mode"], "0755")
+            self.assertEqual(package["assistant_manifest_sha256"], bundle["identity"]["inbox_qa_pack"]["manifest_sha256"])
+
+    def test_rejects_missing_duplicate_and_other_revision_packages(self):
+        fixtures = [(target, self.build_fixture(target, revision="3" * 40 if index == 2 else None))
+                    for index, target in enumerate(self.targets)]
+        for invalid in (fixtures[:2], fixtures[:2] + fixtures[:1]):
+            with self.subTest(targets=[target for target, _ in invalid]), \
+                    self.assertRaisesRegex(ValueError, "Provide exactly one"):
+                self.verify_set(invalid)
+        with self.assertRaisesRegex(ValueError, "aarch64-apple-darwin: Native manifest does not match"):
+            self.verify_set(fixtures)
+
+    def test_rejects_altered_retained_manifest_and_wrong_job_digest(self):
+        fixtures = [(target, self.build_fixture(target)) for target in self.targets]
+        target, bundle = fixtures[0]
+        first = [(target, dict(bundle, sha256="0" * 64)), *fixtures[1:]]
+        with self.assertRaisesRegex(ValueError, "packaging job's SHA-256"):
+            self.verify_set(first)
+        retained = Path(bundle["manifest"])
+        retained.write_bytes(retained.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "Retained manifest does not match"):
+            self.verify_set(fixtures)
+
+    def test_rejects_missing_required_model(self):
+        fixtures = [(target, self.build_fixture(target)) for target in self.targets[:2]]
+        (self.resources / MODEL_RESOURCES["bbk"]).unlink()
+        fixtures.append((self.targets[2], self.build_fixture(self.targets[2])))
+        with self.assertRaisesRegex(ValueError, "lacks a verified bbk model"):
+            self.verify_set(fixtures)
+
+    def test_rejects_client_only_archives_or_worker_libraries(self):
+        mac = self.targets[1]
+        fixtures = [(self.targets[0], self.build_fixture(self.targets[0])),
+                    (mac, self.build_fixture(mac, worker_filetype=6))]
+        last = self.targets[2]
+        fixtures.append((last, self.build_fixture(last, include_assistant=False)))
+        with self.assertRaisesRegex(ValueError, "Mach-O input is not an executable"):
+            self.verify_set(fixtures)
+        with self.assertRaisesRegex(ValueError, "must contain Embedded and its pinned Assistant pack"):
+            self.verify_set([fixtures[0], fixtures[2], fixtures[1]])
 
 
 class NativeBuildProgressTests(unittest.TestCase):

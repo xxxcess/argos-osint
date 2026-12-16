@@ -625,12 +625,16 @@ def run_iteration(args, binary, target, profile_overrides):
     return {**report, "paused_job_thread_survived_restart": restart_verified, "restart_shutdown": restart_shutdown}
 
 
+def p95(samples):
+    ordered = sorted(samples)
+    return ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
+
+
 def summarize(rows):
     generated = [row for row in rows if row["route"] == "generated_reply"]
     verified = [row for row in generated if row["checks_passed"] and not row["style_issues"]]
     expected_generation = [row for row in rows if row["expected_route"] == "generated_reply"]
-    first_text = sorted(row["first_answer_text_ms"] for row in generated
-                        if row["first_answer_text_ms"] is not None)
+    first_text = [row["first_answer_text_ms"] for row in generated if row["first_answer_text_ms"] is not None]
     return {
         "checks_passed": sum(row["checks_passed"] for row in rows), "cases": len(rows),
         "expected_route_passed": sum(row["route_passed"] for row in rows),
@@ -650,8 +654,9 @@ def summarize(rows):
             for row in generated
         ),
         "median_first_answer_text_ms": statistics.median(first_text) if first_text else None,
-        "p95_first_answer_text_ms": first_text[math.ceil(0.95 * len(first_text)) - 1] if first_text else None,
+        "p95_first_answer_text_ms": p95(first_text),
         "median_generated_ms": statistics.median(row["terminal_ms"] for row in generated) if generated else None,
+        "p95_generated_ms": p95(row["terminal_ms"] for row in generated),
     }
 
 
@@ -659,7 +664,7 @@ def benchmark(args):
     app = args.app.expanduser().resolve()
     binary, manifest, digest = verify_companion(app)
     overrides = json.loads(args.inference_profile.read_text()) if args.inference_profile else {}
-    qa.checked_inference_profile(overrides)
+    profile = qa.checked_inference_profile(overrides)
     runs = []
     for iteration in range(1, args.iterations + 1):
         run = run_iteration(args, binary, manifest["target"], overrides)
@@ -675,6 +680,7 @@ def benchmark(args):
             "host": {"system": platform.system(), "release": platform.release(), "arch": platform.machine()},
             "pack_manifest_sha256": args.manifest_sha256, "warmup_turns": args.warmup_turns,
             "inference_profile_override": overrides or None,
+            "inference_profile": profile, "writing_output_max_tokens": qa.WRITING_OUTPUT_TOKENS,
             **evidence, "summary": summarize(rows), "cases": rows}
 
 

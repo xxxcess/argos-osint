@@ -41,6 +41,19 @@ done
 
 Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Outcome training uses sampled actions on the training split and clips updates with PPO. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-checkpoint match JSON files for individual games.
 
+### Audit the BBK-2 Classic comparison
+
+Use a frozen checkpoint and its matching worker. The existing two-mode schedule supplies 100 Classic starts and 100 Control starts, with both policies playing each seat.
+
+```sh
+"$bbk" benchmark-neural --mode-suite classic-control --pairs 200 --seed 79013 \
+  --variant cnn-gnn-gru-tcn --python python3 --worker "$worker" \
+  --checkpoint "$checkpoint" > "$out/bbk-readiness-matches.json"
+python3 tools/bbk-trainer/neural/bbk_readiness.py "$out/bbk-readiness-matches.json"
+```
+
+The checker validates 200 Classic matches, matching start digests, shared decision limits, and outcome totals. It reports wins, draws, losses, and turn limits from the learned policy's perspective. The benchmark aborts on invalid policy choices or engine-rejected commands. A successful audit leaves BBK-2 pending until independent checks cover hidden-state reads and replay divergence.
+
 ## Test transfer to dataset lens selection
 
 Generate the benchmark cases with the application's deterministic lens and verification code:

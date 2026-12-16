@@ -37,6 +37,17 @@ records. Each case supplies these scoring fields.
   continuation results. Each choice has `lens` and an ordered `fields` list
   identifying its roles.
 
+Run the split auditor before scoring. Include development manifests and cases
+that cover the source, entity, time-period and device-session groups. Give
+sealed cases unique IDs across all input files and preserve their references
+to original source digests.
+
+```sh
+python3 -B tools/dataset-evaluation/audit_splits.py \
+  --dev tools/dataset-evaluation/manifest.json /private/development-cases.json \
+  --sealed /private/sealed-panel.json
+```
+
 For each candidate and comparator, freeze the checkpoint, binary, revision,
 recipe and budget before running the sealed cases. Use one initial decision
 opportunity per case, the same source records and authorized continuation
@@ -82,7 +93,18 @@ fallbacks still count toward product yield. The first failure counts
 distinguish empty admission, missing field combinations, missed selections,
 verification, publication and restart failures.
 
-Every valid publication on a labeled task must reopen. Record its stable
+Unsupported publications on any panel case fail qualification. Count a
+neural publication only when it matches the independently allowed and
+verified initial winner. Publications on ambiguous cases still require a
+predeclared acceptable product, independent verification and exact recovery.
+Negative cases count as correct abstentions when the policy abstains or
+selects an allowed non-neural product.
+
+Each case can contain distinct published results. Reusing a stable result ID
+within the case or reissuing the same evidence digest for the same action and
+producer is a duplicate publication and fails qualification.
+
+Every valid publication must reopen. Record its stable
 `result_id` and `result_sha256` over canonical persisted evidence. After
 restarting the worker, read that evidence from storage and populate the
 publication's `restart` object with the observed `result_id`, `result_sha256`,

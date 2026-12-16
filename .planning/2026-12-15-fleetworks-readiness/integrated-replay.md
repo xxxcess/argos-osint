@@ -57,6 +57,14 @@ ING-2 bytes=1073741824 input=5890a817d13d9544d6d90fedcc25db5527bf34e1a34a3d23de7
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1136 filtered out; finished in 300.46s
 ```
 
+### Briefs
+
+```text
+JOB-3 brief boundary=pending trials=25 max_reopen_ms=1738 limit_ms=240000
+JOB-3 brief boundary=published trials=25 max_reopen_ms=1617 limit_ms=240000
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 422.55s
+```
+
 ### Replay
 
 ```text

@@ -68,7 +68,7 @@
       "revision": "56750a577dcace0fc4a530d232f764604dc0380a",
       "reviewer": "Codex (development review)",
       "evidence": ".planning/2026-12-15-fleetworks-readiness/integrated-replay.md",
-      "actual": "125 SQLite exits recovered within two leases. Complete combined recovery is unverified. The cross-store production sequence remains open."
+      "actual": "125 SQLite and 50 Embedded brief process losses recovered within two leases. The cross-store production sequence remains open."
     },
     "JOB-4": {
       "status": "blocked",

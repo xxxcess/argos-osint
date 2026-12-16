@@ -21,6 +21,7 @@ use fleetworks_contracts::readiness::ReadinessCheckId;
 use tokio::time::Instant;
 
 use super::analysis_evidence;
+use super::analysis_evidence::selection;
 use super::question::ProductTopic;
 use super::require;
 use super::storage_error;
@@ -175,16 +176,14 @@ pub(super) async fn activity(
         }
     };
     let mut fact = activity_projection(&row.job, label);
-    if finding_id.is_some()
-        && (source.kind != ChatSourceKind::Job
-            || row.job.operation != analysis::POOL
-            || fact.status != "completed")
-    {
+    let analysis_job = source.kind == ChatSourceKind::Job && row.job.operation == analysis::POOL;
+    let selection_topic = topic.filter(|topic| topic.is_selection());
+    if finding_id.is_some() && (!analysis_job || fact.status != "completed") {
         return Err(crate::missing());
     }
-    if source.kind == ChatSourceKind::Job
-        && row.job.operation == analysis::POOL
+    if analysis_job
         && fact.status == "completed"
+        && (finding_id.is_some() || selection_topic.is_none())
     {
         let owner = &context.registered()?.workstation_id;
         let read = analysis::read_run(&state.repo, owner, &source.id);
@@ -210,6 +209,25 @@ pub(super) async fn activity(
         context.revalidate(&state.repo).await?;
         if finding_id.is_some() && fact.reason.is_none() {
             return Err(crate::missing());
+        }
+    }
+    if let Some(topic) = selection_topic {
+        fact.reason = Some(Cow::Borrowed(selection::UNAVAILABLE));
+        if analysis_job {
+            let owner = &context.registered()?.workstation_id;
+            let read = analysis::read_exploration(&state.repo, owner, &source.id);
+            if let Ok(Ok(Some(exploration))) =
+                tokio::time::timeout(Duration::from_millis(350), read).await
+            {
+                if let Some(text) = selection::explanation(&exploration, &source.id, topic) {
+                    fact.reason = Some(Cow::Owned(text));
+                }
+            }
+            let authorized =
+                activity_api::authorized_job(&state.repo, context, &scope, &source.id).await?;
+            if !authorized.private_details_available || authorized.job.operation != analysis::POOL {
+                return Err(crate::missing());
+            }
         }
     }
     Ok(fact)

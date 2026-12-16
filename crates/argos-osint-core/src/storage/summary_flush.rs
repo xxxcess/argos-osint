@@ -377,8 +377,9 @@ async fn drain_inner(
             let (lost, stop) = (lost.clone(), stop.clone());
             let every = Duration::from_millis((lease_secs.max(1) as u64 * 1000 / 3).max(50));
             tokio::spawn(async move {
+                let mut heartbeat = jobs::heartbeat_interval(every);
                 while !stop.load(Ordering::SeqCst) {
-                    tokio::time::sleep(every).await;
+                    heartbeat.tick().await;
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }

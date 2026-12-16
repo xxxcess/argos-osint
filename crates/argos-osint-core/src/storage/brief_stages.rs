@@ -589,11 +589,11 @@ pub async fn commit(
     let json = output.to_string();
     let hash = crate::nlp::cache::hash(&json);
     let op_key = format!("brief-commit:{}:{}", leased.id, leased.lease_epoch);
-    let now = Utc::now();
     let committed = run_tx(repo.db(), RetryPolicy::default(), |tx| {
         let (json, hash, op_key) = (&json, &hash, &op_key);
         async move {
-            match jobs::commit_stage_in(&tx, leased, json, hash, now, op_key).await? {
+            // A conflict retry must not inherit lease validity from the first attempt.
+            match jobs::commit_stage_in(&tx, leased, json, hash, Utc::now(), op_key).await? {
                 StageCommit::Applied => {
                     finish_stage_in(&tx, leased, items, reason).await?;
                     publication::enqueue_in(&tx, leased).await?;
@@ -667,17 +667,17 @@ async fn finish_stage_in(
 /// Fenced stage failure. The model chain is the single retry owner, so the
 /// stage waits for an explicit Retry. False when the lease was lost.
 pub async fn fail(repo: &Repository, leased: &Leased, error: &anyhow::Error) -> Result<bool> {
-    let now = jobs::ts(Utc::now());
     let (category, message) = (
         stage_error_category(error).as_str().to_string(),
         error.to_string(),
     );
     let done = run_tx(repo.db(), RetryPolicy::default(), |tx| {
-        let (now, category, message) = (now.clone(), category.clone(), message.clone());
+        let (category, message) = (category.clone(), message.clone());
         async move {
             jobs::bump(&tx, "job_guard", &leased.root_id).await?;
+            let now = jobs::ts(Utc::now());
             match jobs::fence(&tx, leased, &now).await? {
-                Some(f) if jobs::holds(&f, leased) => {}
+                Some(f) if !f.cancelled && jobs::holds(&f, leased) => {}
                 _ => return Ok(false),
             }
             jobs::run(

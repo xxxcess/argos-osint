@@ -43,6 +43,7 @@ use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::views::count_label;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
@@ -1013,14 +1014,6 @@ fn truncate_id(value: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-fn job_count_text(count: usize) -> String {
-    if count == 1 {
-        "1 job".to_owned()
-    } else {
-        format!("{count} jobs")
-    }
-}
-
 fn jobs(state: &State, preferences: ViewPreferences, kit: &Kit, log_width: f32) -> El {
     let show_detail = state.registration.context.is_some() && state.backend.selected_job.is_some();
     let (key, offset, pane) = if show_detail {
@@ -1086,19 +1079,17 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let header_count = match (&state.scoped_jobs.page, state.scoped_jobs.status) {
         (Some(page), crate::jobs_query::JobsLoad::Ready) => {
             if let Some(total) = page.matched_total {
-                let label = if total == 1 {
-                    "1 match".to_owned()
-                } else {
-                    format!("{total} matches")
-                };
-                Some((total, label))
+                Some((total, format!("{} in scope", count_label(total, "job"))))
             } else {
                 let loaded = state.scoped_jobs.row_count() as u64;
                 Some((loaded, format!("{loaded} loaded")))
             }
         }
         _ => match &state.backend.jobs {
-            Load::Ready(jobs) => Some((jobs.rows.len() as u64, job_count_text(jobs.rows.len()))),
+            Load::Ready(jobs) => {
+                let loaded = jobs.rows.len() as u64;
+                Some((loaded, count_label(loaded, "loaded job")))
+            }
             _ => None,
         },
     };
@@ -1266,7 +1257,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             }
             let search = TextInput::new(&filter.search)
                 .label("Search loaded jobs by name or app")
-                .placeholder("Search loaded jobs by name or app")
+                .placeholder("By name or app")
                 .width(None)
                 .on_edit(|state: &mut State| &mut state.backend.jobs_filter.search)
                 .build(kit)
@@ -1300,6 +1291,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 }
             }
             body = body
+                .child(quiet("Search loaded jobs", kit).key("jobs-loaded-search-label"))
                 .child(material::glass_control(search, preferences))
                 .child(statuses);
             let mut any_visible = false;
@@ -3837,6 +3829,13 @@ mod workflow_tests {
         state.backend.jobs_filter.search = rune::TextEdit::new("restricted-detail");
         let mut runtime = render(state, (640.0, 480.0));
         assert!(runtime.find("activity-job-restricted-row").is_none());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("jobs-loaded-search-label")
+                && element.text.as_deref() == Some("Search loaded jobs")
+        }));
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains(r#""name":"Search loaded jobs by name or app""#));
+        assert!(tree.contains("No loaded jobs match these filters."));
         runtime.update(|state, _| {
             state.backend.jobs_filter.search = rune::TextEdit::new("SYNTHETIC-SOURCE");
         });

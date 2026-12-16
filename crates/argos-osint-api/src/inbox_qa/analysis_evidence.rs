@@ -21,6 +21,7 @@ use super::question::ProductTopic;
 mod product;
 #[cfg(test)]
 mod publication_tests;
+pub(super) mod selection;
 
 pub(super) const PUBLISHED: &str = "Dataset publication";
 pub(super) const WITH_BREAKDOWN: &str = "Dataset publication with breakdown";

@@ -10,25 +10,28 @@ on:
       - 'crates/argos-osint-core/src/storage/analysis/**'
       - 'services/api-host/models/**'
       - 'services/api-host/tests/dataset_studio.rs'
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: stacked-investigation-${{ github.event.pull_request.number }}
+  group: stacked-investigation-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   pack:
     uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
     with:
-      head: ${{ github.event.pull_request.head.sha }}
+      head: ${{ github.event.pull_request.head.sha || github.sha }}
       target: x86_64-unknown-linux-gnu
       runner: ubuntu-24.04
       stream-gate: true
   native:
+    # PRs check the Assistant worker stream; package benchmarks use an explicit preview.
+    if: github.event_name == 'workflow_dispatch'
     needs: pack
     uses: ./.github/workflows/fleetworks-native-linux.yml
     with:
-      expected-head: ${{ github.event.pull_request.head.sha }}
+      expected-head: ${{ github.sha }}
       mode: pr
       profile: debug
       capture-ui: false
@@ -37,6 +40,6 @@ jobs:
     needs: native
     uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
     with:
-      head: ${{ github.event.pull_request.head.sha }}
+      head: ${{ github.sha }}
       target: x86_64-unknown-linux-gnu
       runner: ubuntu-24.04

@@ -1501,7 +1501,7 @@ def _extract_linux_archive(archive, destination, *, version, target, revision,
 
 def extract_native(archive, destination, *, expected_digest, version, target, revision,
                    rune_revision, profile=None, require_clean=False, verify_libraries=True, runner=None):
-    """Validate a downloaded immutable archive before bounded private extraction.
+    """Validate a downloaded immutable archive and publish the verified extraction.
 
     The caller obtains the expected digest/identity from its trusted packaging
     job or review record, not from the archive being verified. Extraction does
@@ -1523,12 +1523,25 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
         raise ValueError("Native archive checksum sidecar does not match the packaging job")
     if destination.is_symlink() or (destination.exists() and (not destination.is_dir() or any(destination.iterdir()))):
         raise ValueError("Native extraction requires an empty private directory")
-    if target in LINUX_NATIVE_TARGETS:
-        return _extract_linux_archive(
-            archive, destination, version=version,
+    extract = _extract_linux_archive if target in LINUX_NATIVE_TARGETS else _extract_macos_archive
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".fleetworks-extract-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "verified"
+        app, manifest = extract(
+            archive, staged, version=version,
             target=target, revision=revision, rune_revision=rune_revision,
             profile=profile, require_clean=require_clean, verify_libraries=verify_libraries, runner=runner,
         )
+        if destination.is_dir():
+            staged.chmod(stat.S_IMODE(destination.stat().st_mode))
+        else:
+            staged.chmod(0o700)
+        os.replace(staged, destination)
+    return destination / app.name, manifest
+
+
+def _extract_macos_archive(archive, destination, *, version, target, revision,
+                           rune_revision, profile, require_clean, verify_libraries, runner):
     embedded_name = f"{NATIVE_APP}/{embedded_manifest_path(target)}"
     with zipfile.ZipFile(archive) as zipped:
         entries = zipped.infolist()

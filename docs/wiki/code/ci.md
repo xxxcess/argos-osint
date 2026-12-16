@@ -14,7 +14,7 @@ The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects che
 | Manual Fleetworks dispatch | Full or exact-base scoped checks | Evidence only; no channel publication |
 | Direct embedded / mutation dispatch | Explicit compatibility / diagnostic matrix | Diagnostic evidence only |
 
-For a same-repository stacked PR, the base branch must be the exact head of an open or merged parent PR. Opening, reopening, marking ready or pushing to the child starts the same scoped review. Same-repository PRs targeting other bases use GitHub Buildx for selected images without Depot credentials. Publication stays restricted to integration pushes. If the parent advances, sync it into the child and push to refresh the gate.
+For a same-repository stacked PR, the base branch must be the exact head of an open or merged parent PR. Opening, reopening, marking ready, changing the base branch or pushing to the child starts the same scoped review. Title and description edits leave the scoped review running. Same-repository PRs targeting other bases use GitHub Buildx for selected images without Depot credentials. Publication stays restricted to integration pushes. If the parent advances, sync it into the child and push to refresh the gate.
 
 PR synchronization covers each feature or fix push. Commit-policy title/body edits and path-scoped dataset integrity retain their own triggers. No independent scheduled full rebuild, retired terminal build, duplicate candidate workflow or automatic Release Please PR remains.
 
@@ -243,6 +243,15 @@ The [BERT workflow](../../../.github/workflows/atlas-bert.yml) runs only for aff
 Policy/helper tests run in the lightweight scope job. The backend resolves `ARGOS_SURREAL_BIN` and required server mode **before API unit tests**; passing checks without a configured datastore cannot replace storage evidence. Container Rust builds use the installed Git CLI for pinned Git dependencies; a source fetch is distinct from compiling the Rune UI or C++ storage engine.
 
 Only trusted integration pushes get publication writes, with packages permissions confined to image staging/promotion and contents writes confined to the publisher. All selected artifacts must verify before channel aliases move. Retries preserve existing immutable assets. [Artifact identities, channels and recovery](versioning.md#release-automation)
+
+## Timing reports
+
+The [readiness workflow](../../../.github/workflows/readiness.yml) checks the two scheduler
+comparisons and saved-source timings in the readiness kit. It recomputes each p95
+and checks sample counts, paired revisions and recorded outcomes. These three
+JSON files alone select no application builds. A mixed change still selects
+all checks for the changed code. Unrecognized inputs retain full verification.
+Checking the arithmetic gives no release credit.
 
 ## Nightly gsd order
 

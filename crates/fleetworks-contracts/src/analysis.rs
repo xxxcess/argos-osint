@@ -718,11 +718,31 @@ impl RunStatus {
     }
 }
 
+/// Operator-selected interpretation pinned to each registered analysis.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioDecoding {
+    #[default]
+    Baseline,
+    Calendar,
+    Numeric,
+    CalendarNumeric,
+}
+
+impl StudioDecoding {
+    #[must_use]
+    pub fn is_baseline(&self) -> bool {
+        *self == Self::Baseline
+    }
+}
+
 /// The public snapshot of one registered workstation's durable analysis job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AnalysisRun {
+    #[serde(default, skip_serializing_if = "StudioDecoding::is_baseline")]
+    pub decoding: StudioDecoding,
     pub job_id: String,
     pub scope: AnalysisScope,
     pub lens: Lens,
@@ -740,6 +760,7 @@ impl AnalysisRun {
             scope,
             lens,
             mode,
+            decoding: StudioDecoding::Baseline,
             status: RunStatus::Queued,
             receipts: Vec::new(),
             findings: Vec::new(),

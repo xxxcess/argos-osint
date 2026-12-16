@@ -19,9 +19,9 @@ SEED = 20261215
 CONTRACT = "singleton"
 
 
-def case(group, index):
+def case(group, index, *, seed=SEED):
     """Build a session from scratch. Only observation data enter the encoder."""
-    rng = random.Random(f"{SEED}/{group}/{index}")
+    rng = random.Random(f"{seed}/{group}/{index}")
     now = 1_805_000_000_000 + rng.randrange(86_400_000)
     host = f"{index}.invalid"
     digest = hashlib.sha256(host.encode()).hexdigest()

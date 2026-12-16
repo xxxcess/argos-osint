@@ -281,7 +281,10 @@ impl AnalysisState {
 
     fn set_run(&mut self, run: AnalysisRun) {
         if self.product_modal.is_none()
-            && self.run.as_ref().is_none_or(|old| old.job_id != run.job_id)
+            && self
+                .run
+                .as_ref()
+                .is_none_or(|old| old.job_id != run.job_id || old.scope != run.scope)
         {
             self.clear_findings();
         }
@@ -3652,6 +3655,23 @@ mod tests {
                 .review_phase,
             None
         );
+    }
+
+    #[test]
+    fn evidence_cache_is_scoped_to_the_revision_even_when_ids_repeat() {
+        let mut view = runtime("inline-evidence", (640.0, 480.0));
+        assert!(view.accessibility_json().to_string().contains("Order 7"));
+        view.update(|state, _| {
+            let mut run = state.analysis.run.clone().unwrap();
+            state.analysis.set_run(run.clone());
+            assert!(state.analysis.evidence.contains_key("csv-7"));
+            run.scope.revision.push_str("-replacement");
+            state.analysis.set_run(run);
+            assert!(state.analysis.evidence.is_empty());
+            assert!(state.analysis.expanded.is_empty());
+        });
+        view.frame(0.5);
+        assert!(!view.accessibility_json().to_string().contains("Order 7"));
     }
 
     #[test]

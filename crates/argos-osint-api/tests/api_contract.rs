@@ -7,10 +7,12 @@ mod classifier_fixture;
 mod current_admission;
 use argos_osint_api::ScopedCredential;
 use argos_osint_api::{loopback_url, network_router, router, ApiState, NetworkPolicy};
+#[cfg(feature = "classifier")]
+use argos_osint_core::storage::atlas;
 use argos_osint_core::storage::connect_registry;
 use argos_osint_core::storage::job_actions::Action;
 use argos_osint_core::storage::job_actions::ActionReceipt;
-use argos_osint_core::storage::{atlas, open::Target, repo::Repository};
+use argos_osint_core::storage::{open::Target, repo::Repository};
 #[cfg(feature = "classifier")]
 use argos_osint_core::store::AtlasArticleRow;
 use axum::{

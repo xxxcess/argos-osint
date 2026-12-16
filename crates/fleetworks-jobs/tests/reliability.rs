@@ -8,7 +8,11 @@ use std::time::Instant;
 use anyhow::Result;
 use fleetworks_jobs::{Command, Job, JobCursor, NewJob, NewTask, Request, Response, Store, Task};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+
+// Keep unrelated FULL-sync SQLite traffic outside the measured recovery window.
+// The other tests still run together, including their multi-worker workloads.
+static FIXTURE_IO: RwLock<()> = RwLock::const_new(());
 
 async fn exec(store: &Store, key: &str, now_ms: i64, command: Command) -> Result<Response> {
     store.execute(Request::new(key, now_ms, command)).await
@@ -107,6 +111,7 @@ async fn collect_all_pages(
 /// publications, and 0 accepted stale leases.
 #[tokio::test]
 async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     const TOTAL_JOBS: usize = 1_000;
     const WORKERS: usize = 10;
     const TENANT: &str = "tenant-job2";
@@ -393,6 +398,7 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
 /// Verifies recovery within 2 configured lease intervals and rejection of expired/cancelled writes.
 #[tokio::test]
 async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     const TRIALS_PER_BOUNDARY: usize = 25;
     const LEASE_MS: i64 = 500;
     const TENANT: &str = "tenant-job3";
@@ -792,6 +798,7 @@ async fn job_3_crash_injection_boundaries_recover_within_two_lease_intervals() -
 #[tokio::test]
 async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconciliation(
 ) -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     const CONCURRENCY: usize = 8;
     const JOBS_PER_OWNER: usize = 100;
     const PAGE_SIZE: usize = 23;
@@ -1004,6 +1011,7 @@ async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconci
 #[tokio::test]
 async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isolation() -> Result<()>
 {
+    let _io = FIXTURE_IO.read().await;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("jobs.sqlite3");
     let store = Store::open(&path).await?;
@@ -1425,6 +1433,7 @@ async fn job_5_fresh_init_upgrade_fencing_single_writer_rollback_and_owner_isola
 
 #[tokio::test]
 async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<()> {
+    let _io = FIXTURE_IO.read().await;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("jobs.sqlite3");
     let original = Store::open(&path).await?;

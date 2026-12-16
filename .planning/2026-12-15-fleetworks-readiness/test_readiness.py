@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import io
 import json
 import subprocess
@@ -106,6 +105,35 @@ class OfficialReadinessKitTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         readiness.assess(ledger)
 
+    def test_stale_or_placeholder_pass_rejected_even_on_extension(self) -> None:
+        for field, value in (
+            ("revision", "b" * 40),
+            ("evidence", " Pending "),
+            ("actual", "TBD"),
+            ("reviewer", "unknown"),
+        ):
+            with self.subTest(field=field), contextlib.redirect_stdout(io.StringIO()):
+                ledger = _make_passing_ledger(include_extensions=True)
+                ledger["checks"]["VIG-6"][field] = value
+                with self.assertRaisesRegex(ValueError, "VIG-6 incomplete or stale pass"):
+                    readiness.assess(ledger)
+
+    def test_untriaged_blockers_cannot_qualify_complete_ledger(self) -> None:
+        ledger = _make_passing_ledger(include_extensions=True)
+        ledger["blockers"] = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(readiness.assess(ledger), 1)
+
+    def test_duplicate_status_cannot_overwrite_a_failed_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.json"
+            ledger.write_text(
+                '{"checks":{"VAL-1":{"status":"fail","status":"pass"}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate key status"):
+                readiness.read(ledger)
+
     def test_missing_gate_raises_value_error(self) -> None:
         ledger = _make_passing_ledger()
         del ledger["checks"]["UI-3"]
@@ -124,6 +152,7 @@ class OfficialReadinessKitTest(unittest.TestCase):
         for code, row in ledger["checks"].items():
             if row["evidence"].endswith("/development-results.json"):
                 self.assertEqual(row["revision"], results["revision"], code)
+                self.assertNotEqual(row["status"], "pass", code)
 
     def test_cli_exit_codes(self) -> None:
         script = str(KIT_DIR / "readiness.py")

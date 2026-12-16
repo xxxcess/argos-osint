@@ -172,36 +172,27 @@ def backend_matrix(arches):
     return entries
 
 
-def image_matrix(stage, targets, compose):
-    entries = []
-    for arch, (runner, _, _) in ARCHITECTURES.items():
-        selected = targets
-        smoke_compose = compose
-        if stage == "first":
-            selected = targets - {"web"} if arch == "amd64" else set()
-        elif stage == "second" and arch == "amd64":
-            selected = targets & {"web"}
-            smoke_compose = False
-        if selected:
-            entries.append({
-                "arch": arch,
-                "runner": runner,
-                "targets": ",".join(sorted(selected)),
-                "compose": smoke_compose,
-            })
-    return entries
+def image_matrix(targets, compose):
+    if not targets:
+        return []
+    return [
+        {
+            "arch": arch,
+            "runner": runner,
+            "targets": ",".join(sorted(targets)),
+            "compose": compose,
+        }
+        for arch, (runner, _, _) in ARCHITECTURES.items()
+    ]
 
 
-def review_image_matrix(stage, images, scopes, *, publish, full):
+def review_image_matrix(images, scopes, *, publish, full):
     """Select builds for smoke without adding verification targets to publication."""
     if publish and images:
         return []
     if not images and "compose" in scopes:
         targets = BACKEND_IMAGES | ({"web"} if "web" in scopes else set())
-        images = image_matrix(stage, targets, True)
-        if stage == "second":
-            # A standalone Compose check uses only this pass's backend runner.
-            images = [entry for entry in images if entry["arch"] == "arm64"]
+        images = image_matrix(targets, True)
 
     entries = []
     for image in images:
@@ -215,31 +206,26 @@ def review_image_matrix(stage, images, scopes, *, publish, full):
 
 
 def verification(stage, plan, *, inbox_qa=False):
-    """Apply the pass to checks while leaving release publication inputs intact."""
+    """Select all affected architectures together while leaving release publication inputs intact."""
     scope = plan["scope"]
     scopes = set(scope["scopes"])
     targets = set(scope["image_targets"])
-    if stage == "first":
-        scopes.difference_update({"web", "web_dev"})
-        targets.discard("web")
-        # The Web build planner may mark Compose for browser/relay tooling alone.
-        if not (scopes & {"server", "storage", "queue"} or targets):
-            scopes.discard("compose")
-    arches = {
-        "first": ["amd64"],
-        "second": ["arm64"],
-        "standard": list(ARCHITECTURES),
-    }[stage]
-    images = image_matrix(stage, targets, "compose" in scopes)
+    if stage not in {"review", "standard"}:
+        raise ValueError(f"Unknown verification stage {stage!r}")
+    images = image_matrix(targets, "compose" in scopes)
     full = stage == "standard" and scope["full"]
-    review_images = review_image_matrix(stage, images, scopes, publish=plan.get("publish", False), full=full)
+    # A Web target must not suppress the standalone backend Compose smoke
+    # when a PR changes both the Web package and the deployment definition.
+    smoke_images = images
+    if stage == "review" and targets == {"web"} and "compose" in scopes and scopes & {"server", "storage", "queue"}:
+        smoke_images = image_matrix(BACKEND_IMAGES | targets, True)
+    review_images = review_image_matrix(smoke_images, scopes, publish=plan.get("publish", False), full=full)
     if not images:
         scopes.discard("images")
     inbox_qa_release = stage == "standard" and plan.get("inbox_qa", False)
     inbox_qa_smoke = inbox_qa or inbox_qa_release
     desktop = "desktop" in scopes or inbox_qa_smoke
     companion = "local_backend" in scopes or inbox_qa_smoke
-    # Both review passes retain their backend, image and Web selections.
     # Only branch builds and explicit standard previews package native apps.
     desktop_linux = stage == "standard" and (desktop or companion)
     desktop_macos = stage == "standard" and desktop
@@ -251,8 +237,8 @@ def verification(stage, plan, *, inbox_qa=False):
         "core_native_linux": desktop_linux and companion and not desktop,
         "desktop_macos": desktop_macos,
         "inbox_qa": inbox_qa_smoke and (desktop_linux or desktop_macos),
-        "backend_matrix": backend_matrix(arches),
-        "backend_arch": arches[0] if len(arches) == 1 else "both",
+        "backend_matrix": backend_matrix(ARCHITECTURES),
+        "backend_arch": "both",
         "image_matrix": images,
         "image_targets": ",".join(sorted(targets)),
         "review_image_matrix": review_images,
@@ -272,25 +258,21 @@ def build_providers(repository_provider, requested_builder):
 
 
 def review_providers(stage, nightly_review, fork, repository_provider, requested_builder,
-                     first_provider="", second_provider="", first_builder="", second_builder=""):
+                     review_provider="", review_builder=""):
     """Select review compute independently from the standard or release provider."""
     automatic, selected = build_providers(repository_provider, requested_builder)
     if fork:
         return automatic, selected, "github"
     if not nightly_review or stage == "standard":
         return automatic, selected, "depot" if repository_provider == "depot" else "github"
-    provider, image_builder = {
-        "first": (first_provider or "depot", first_builder),
-        "second": (second_provider or "depot", second_builder),
-    }[stage]
-    prefix = f"FLEETWORKS_{stage.upper()}_PASS"
+    provider = review_provider or "depot"
     if provider not in {"github", "depot"}:
-        raise ValueError(f"{prefix}_PROVIDER must be github, depot, or unset")
-    if image_builder not in {"", "buildx", "depot"}:
-        raise ValueError(f"{prefix}_IMAGE_BUILDER must be buildx, depot, or unset")
+        raise ValueError("FLEETWORKS_REVIEW_PROVIDER must be github, depot, or unset")
+    if review_builder not in {"", "buildx", "depot"}:
+        raise ValueError("FLEETWORKS_REVIEW_IMAGE_BUILDER must be buildx, depot, or unset")
     selected = (
         requested_builder if requested_builder not in ("", "auto")
-        else image_builder or ("depot" if provider == "depot" else "buildx")
+        else review_builder or ("depot" if provider == "depot" else "buildx")
     )
     return automatic, selected, provider
 
@@ -301,99 +283,6 @@ def exact_revision(value):
 
 def github_json(*arguments, timeout=None):
     return json.loads(subprocess.check_output(["gh", "api", *arguments], text=True, timeout=timeout))
-
-
-def review_base(repository, branch, number, head):
-    pr = github_json(f"repos/{repository}/pulls/{number}")
-    source, destination = pr["head"], pr["base"]
-    if (
-        pr["state"] != "open"
-        or pr.get("draft") is not False
-        or (source.get("repo") or {}).get("full_name") != repository
-        or (destination.get("repo") or {}).get("full_name") != repository
-        or source["sha"] != head
-        or f"refs/heads/{source['ref']}" != branch
-        or not exact_revision(destination["sha"])
-    ):
-        raise ValueError("Dispatch the open non-draft same-repository PR branch at its current exact head")
-    if destination["ref"] not in {"dev", "nightly", "main"}:
-        parents = github_json(
-            "--method", "GET", f"repos/{repository}/pulls", "-f", "state=all",
-            "-f", f"head={repository.split('/')[0]}:{destination['ref']}",
-        )
-        if not any(
-            (parent["state"] == "open" or parent.get("merged_at"))
-            and parent["head"]["sha"] == destination["sha"]
-            and parent["head"]["ref"] == destination["ref"]
-            and (parent["head"].get("repo") or {}).get("full_name") == repository
-            for parent in parents
-        ):
-            raise ValueError("Stacked review requires the current head of an open or merged parent PR")
-    return destination["sha"], destination["ref"]
-
-
-def applicable_first_run(run, number, head, base):
-    # The nested PR head may change after the run was created.
-    return run["event"] == "pull_request" and run["head_sha"] == head and any(
-        record["number"] == int(number) and record["base"]["sha"] == base
-        for record in run["pull_requests"]
-    )
-
-
-def latest_first_run(repository, number, head, base):
-    pages = github_json(
-        "--paginate", "--slurp", "--method", "GET",
-        f"repos/{repository}/actions/workflows/fleetworks.yml/runs",
-        "-f", "event=pull_request", "-f", f"head_sha={head}", "-f", "per_page=100",
-    )
-    latest = next((
-        run for page in pages for run in page["workflow_runs"]
-        if applicable_first_run(run, number, head, base)
-    ), None)
-    if latest is None or type(latest["id"]) is not int or latest["id"] < 1:
-        raise ValueError("No first-pass run matches this PR, head, and base")
-    return latest
-
-
-def first_run_jobs(repository, run_id):
-    # Successful jobs retained by a selective rerun still count for this run.
-    pages = github_json(
-        "--paginate", "--slurp",
-        f"repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
-    )
-    return [job for page in pages for job in page["jobs"]]
-
-
-def completed_success(job):
-    return job["status"] == "completed" and job["conclusion"] == "success"
-
-
-def require_first_gate(jobs, base):
-    gates = [job for job in jobs if job["name"] == "Fleetworks required"]
-    if len(gates) != 1 or not completed_success(gates[0]):
-        raise ValueError("The latest first pass must have one successful Fleetworks required job")
-    proofs = [
-        step for step in gates[0].get("steps", ())
-        if step["name"] == f"Require first-pass checks at {base}"
-    ]
-    if len(proofs) != 1 or not completed_success(proofs[0]):
-        raise ValueError("The latest first-pass gate does not certify the current PR base")
-
-
-def promote(repository, branch, number, head, revision, standard_base, components):
-    """Allow the second pass after the required gate succeeds at the exact head and base."""
-    if (
-        not re.fullmatch(r"[1-9][0-9]{0,8}", number)
-        or not exact_revision(head)
-        or head != revision
-        or standard_base
-        or components != "auto"
-    ):
-        raise ValueError("Second pass requires an open PR number and exact branch head; omit base and components")
-    base, base_ref = review_base(repository, branch, number, head)
-    latest = latest_first_run(repository, number, head, base)
-    require_first_gate(first_run_jobs(repository, latest["id"]), base)
-    return base, base_ref, latest["id"]
 
 
 def macos_preview(repository, branch, number, head, revision):
@@ -424,14 +313,12 @@ def main():
     compare_parser.add_argument("--base", required=True)
     compare_parser.add_argument("--head", required=True)
     compare_parser.add_argument("--output", required=True, type=Path)
-    promote_parser = commands.add_parser("promote")
-    promote_parser.add_argument("--output", required=True, type=Path)
     providers_parser = commands.add_parser("providers")
     providers_parser.add_argument("--output", required=True, type=Path)
     preview_parser = commands.add_parser("macos-preview")
     preview_parser.add_argument("--output", required=True, type=Path)
     select_parser = commands.add_parser("select")
-    select_parser.add_argument("--stage", choices=("first", "second", "standard"), required=True)
+    select_parser.add_argument("--stage", choices=("review", "standard"), required=True)
     select_parser.add_argument("--plan", required=True, type=Path)
     select_parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -443,21 +330,6 @@ def main():
         fleetworks_verify.checkout_head(args.head)
         plan = compare(fleetworks_verify, args.base, args.head)
         args.output.write_text(json.dumps(plan), encoding="utf-8")
-    elif args.command == "promote":
-        try:
-            base, base_ref, first_run = promote(
-                os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["PR_NUMBER"],
-                os.environ["EXPECTED_HEAD"], os.environ["FLEETWORKS_HEAD"], os.environ["STANDARD_BASE"],
-                os.environ["COMPONENTS"],
-            )
-        except (ValueError, subprocess.SubprocessError) as error:
-            raise SystemExit(str(error)) from error
-        with args.output.open("a", encoding="utf-8") as output:
-            print(f"base={base}", file=output)
-            print(f"base_ref={base_ref}", file=output)
-            print(f"first_run_id={first_run}", file=output)
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-            print(f"The required gate passed in first-pass run {first_run}.", file=summary)
     elif args.command == "macos-preview":
         try:
             head = macos_preview(
@@ -473,9 +345,8 @@ def main():
             automatic, selected, runner = review_providers(
                 os.environ["FLEETWORKS_STAGE"], os.environ["NIGHTLY_REVIEW"] == "true",
                 os.environ["FORK_PR"] == "true", os.environ["REPOSITORY_CI_PROVIDER"],
-                os.environ["REQUESTED_IMAGE_BUILDER"], os.environ["FIRST_PASS_PROVIDER"],
-                os.environ["SECOND_PASS_PROVIDER"], os.environ["FIRST_PASS_IMAGE_BUILDER"],
-                os.environ["SECOND_PASS_IMAGE_BUILDER"],
+                os.environ["REQUESTED_IMAGE_BUILDER"], os.environ["REVIEW_PROVIDER"],
+                os.environ["REVIEW_IMAGE_BUILDER"],
             )
         except ValueError as error:
             raise SystemExit(str(error)) from error

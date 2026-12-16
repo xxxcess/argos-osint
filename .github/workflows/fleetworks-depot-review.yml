@@ -81,7 +81,7 @@ jobs:
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.head.sha == inputs.head) ||
             (github.event_name == 'workflow_dispatch' &&
-            contains(fromJSON('["standard","second"]'), github.event.inputs.stage) &&
+            github.event.inputs.stage == 'standard' &&
             github.ref_type == 'branch' && github.sha == inputs.head) ||
             (github.event_name == 'push' &&
             contains(fromJSON('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref) &&

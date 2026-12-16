@@ -168,9 +168,9 @@ Verified Rust-BERT Linux worker bundles and exported image archives are attached
 
 ```mermaid
 flowchart LR
-  A[Nightly PR creation / update] --> B[Backend and policy first pass]
+  A[Nightly PR creation / update] --> B[Policy and all selected non-native checks]
   B --> C[Merge into nightly]
-  C --> I[Verify selected second-pass checks for promotion]
+  C --> I[Verify merged packages before promotion]
   I --> J[Merge verified revision into dev]
   C --> D[Recover unpublished source scope]
   J --> D
@@ -186,7 +186,7 @@ build failed. The first publication covers all production targets. Later
 native-only or web-only changes leave unrelated images alone; every branch push,
 including a documentation-only change, builds all three native packages.
 
-First-pass checks gate entry to `nightly`. Post-merge native and second-pass checks for the selected
+Scoped checks gate entry to `nightly`. Post-merge native and scoped checks for the selected
 revision gate promotion to `dev`. Trusted integration pushes publish only after
 their selected checks pass. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
 

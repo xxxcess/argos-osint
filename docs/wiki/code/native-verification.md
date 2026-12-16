@@ -180,7 +180,7 @@ helper across its explicit `--scene` and `--script` selections (`1280x800` and
 `640x480` at `1×` and `2×`) before building the debug `.app` (or packaging and
 verifying the release ZIP on trusted channel runs). The debug app ZIP, checksum
 and manifest are retained for review even when the Inbox Assistant smoke is
-outside the scope. Both PR passes omit native packages.
+outside the scope. PR checks omit native packages.
 Adding or renaming native scenes
 or interaction scripts requires coordinating
 `.github/workflows/fleetworks-native.yml` updates with Code Architect.

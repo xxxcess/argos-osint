@@ -27,7 +27,7 @@ python3 tools/atlas-bert/scripts/verify_linux.py run --finetune --agent --requir
   --target x86_64-unknown-linux-gnu --revision "$revision" --output "$proof_dir"
 ```
 
-For GitHub Actions, dispatch the existing Fleetworks workflow on the verified PR branch with `stage=standard`, `mode=pr`, `components=backend`, and the exact `head` and `base` SHAs. That explicit AMD64 proof adds the evaluated candidate under `proof/candidate/` while preserving the ordinary checkpoint under `model/`. Routine first and second passes verify the baseline and do not fit new weights.
+For GitHub Actions, dispatch the existing Fleetworks workflow on the verified PR branch with `stage=standard`, `mode=pr`, `components=backend`, and the exact `head` and `base` SHAs. That explicit AMD64 proof adds the evaluated candidate under `proof/candidate/` while preserving the ordinary checkpoint under `model/`. Routine scoped checks verify the baseline and do not fit new weights.
 
 ## Explicit activation
 

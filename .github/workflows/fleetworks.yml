@@ -1,12 +1,10 @@
 name: Fleetworks
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
-    format('Fleetworks second pass #{0}', inputs.pr) ||
-    github.event_name == 'workflow_dispatch' && inputs.components == 'macos' && inputs.pr &&
+  ${{ github.event_name == 'workflow_dispatch' && inputs.components == 'macos' && inputs.pr &&
     format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
     github.event.head_commit.message || 'Fleetworks' }}
 
-# Review passes run non-native checks. Branch pushes package both native
+# PRs run non-native checks. Branch pushes package both native
 # platforms at the merged revision. Explicit standard previews never publish.
 on:
   push:
@@ -16,12 +14,12 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: Standard verification or second pass after first-pass CI succeeds
+        description: Standard manual verification
         type: choice
-        options: [standard, second]
+        options: [standard]
         default: standard
       pr:
-        description: Open pull request number for second pass, early Mac packages, or review labels
+        description: Open pull request number for early Mac packages or review labels
         type: string
       mode:
         description: Run every hosted check or compare an exact base
@@ -71,7 +69,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
-  FLEETWORKS_STAGE: ${{ github.event_name == 'pull_request' && 'first' || inputs.stage == 'second' && 'second' || 'standard' }}
+  FLEETWORKS_STAGE: ${{ github.event_name == 'pull_request' && 'review' || 'standard' }}
   FLEETWORKS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: always
@@ -137,7 +135,7 @@ jobs:
           lfs: false
       - name: >-
           ${{ inputs.pr && format('Pin nightly PR #{0} at {1} for early Mac review', inputs.pr, inputs.head)
-            || 'Pin the candidate independently of the Linux first pass' }}
+            || 'Pin the candidate independently of the scoped PR review' }}
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -237,11 +235,7 @@ jobs:
       review_pr: >-
         ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          format('{0}', github.event.pull_request.number) ||
-          github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
-          steps.promotion.outputs.base_ref == 'nightly' && inputs.pr || '' }}
-      promotion_base: ${{ steps.promotion.outputs.base }}
-      first_run_id: ${{ steps.promotion.outputs.first_run_id }}
+          format('{0}', github.event.pull_request.number) || '' }}
       desktop_linux: ${{ steps.verification.outputs.desktop_linux }}
       core_native_linux: ${{ steps.verification.outputs.core_native_linux }}
       desktop_macos: ${{ steps.verification.outputs.desktop_macos }}
@@ -254,7 +248,7 @@ jobs:
       trusted_nightly_release: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' }}
       automatic_image_builder: ${{ steps.builders.outputs.automatic }}
       review_runner: ${{ steps.builders.outputs.review_runner }}
-      review_base: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha || steps.depot_base.outputs.sha }}
+      review_base: ${{ github.event.pull_request.base.sha || steps.depot_base.outputs.sha }}
       selected_image_builder: ${{ steps.builders.outputs.selected }}
       local_backend: ${{ steps.verification.outputs.local_backend }}
       server: ${{ steps.verification.outputs.server }}
@@ -279,17 +273,6 @@ jobs:
           ref: ${{ env.FLEETWORKS_HEAD }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Validate second pass against the open PR and green first pass
-        if: inputs.stage == 'second'
-        id: promotion
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr }}
-          EXPECTED_HEAD: ${{ inputs.head }}
-          STANDARD_BASE: ${{ inputs.base }}
-          COMPONENTS: ${{ inputs.components }}
-        run: python3 .github/scripts/fleetworks_ci.py promote --output "$GITHUB_OUTPUT"
-
       - name: Select CI build providers
         id: builders
         env:
@@ -298,14 +281,11 @@ jobs:
                 contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref) &&
                 'github' || vars.FLEETWORKS_CI_PROVIDER }}
           REQUESTED_IMAGE_BUILDER: ${{ inputs.image_builder }}
-          FIRST_PASS_PROVIDER: ${{ vars.FLEETWORKS_FIRST_PASS_PROVIDER }}
-          SECOND_PASS_PROVIDER: ${{ vars.FLEETWORKS_SECOND_PASS_PROVIDER }}
-          FIRST_PASS_IMAGE_BUILDER: ${{ vars.FLEETWORKS_FIRST_PASS_IMAGE_BUILDER }}
-          SECOND_PASS_IMAGE_BUILDER: ${{ vars.FLEETWORKS_SECOND_PASS_IMAGE_BUILDER }}
+          REVIEW_PROVIDER: ${{ vars.FLEETWORKS_REVIEW_PROVIDER || vars.FLEETWORKS_FIRST_PASS_PROVIDER }}
+          REVIEW_IMAGE_BUILDER: ${{ vars.FLEETWORKS_REVIEW_IMAGE_BUILDER || vars.FLEETWORKS_FIRST_PASS_IMAGE_BUILDER }}
           FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           NIGHTLY_REVIEW: >-
-            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
-                (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') }}
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') }}
         run: python3 .github/scripts/fleetworks_ci.py providers --output "$GITHUB_OUTPUT"
       - name: Resolve the trusted base for a Depot release or manual run
         id: depot_base
@@ -370,7 +350,7 @@ jobs:
       - name: Classify changes at the event head
         id: plan
         env:
-          FLEETWORKS_BASE: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha || github.event.before }}
+          FLEETWORKS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           DISPATCH_MODE: ${{ inputs.mode }}
           DISPATCH_BASE: ${{ inputs.base }}
           DISPATCH_HEAD: ${{ inputs.head }}
@@ -555,14 +535,13 @@ jobs:
               print("plan=" + json.dumps(plan, separators=(",", ":")), file=output)
           PY
 
-      - name: Select jobs for the current pass
+      - name: Select all affected jobs
         id: verification
         env:
           INBOX_QA_ELIGIBLE: >-
             ${{ (github.event_name == 'pull_request' &&
                  (github.event.pull_request.base.ref == 'nightly' ||
                   github.event.pull_request.head.repo.full_name == github.repository)) ||
-                (github.event_name == 'workflow_dispatch' && inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') ||
                 github.ref == 'refs/heads/nightly' ||
                 (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.head == github.sha) }}
         run: |
@@ -592,7 +571,6 @@ jobs:
               || (github.event_name == 'workflow_dispatch'
                 && ((inputs.stage == 'standard' &&
                     (github.ref == 'refs/heads/nightly' || inputs.components == 'intel-web'))
-                  || (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly')
                   || inputs.image_builder == 'depot' || inputs.image_builder == 'buildx'))
               || (github.event_name == 'push' && github.ref == 'refs/heads/nightly') }}
           DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
@@ -601,6 +579,9 @@ jobs:
           set -euo pipefail
           if [[ "$FORK_PR" == true ]]; then
             printf '%s\n' 'skip_reason=fork' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" != nightly ]]; then
+            # Stacks and other same-repository bases get smoke coverage without Depot credentials.
+            echo 'builder=buildx' >> "$GITHUB_OUTPUT"
           elif [[ "$REVIEW_ELIGIBLE" == true ]]; then
             if [[ "$SELECTED_BUILDER" == depot && -z "$DEPOT_REVIEW_PROJECT_ID" ]]; then
               echo '::error::Depot review images require DEPOT_REVIEW_PROJECT_ID'
@@ -679,7 +660,7 @@ jobs:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
     needs: scope
     if: >-
-      github.event_name != 'pull_request' && inputs.stage != 'second' &&
+      github.event_name != 'pull_request' &&
       needs.scope.outputs.desktop_macos == 'true'
     strategy:
       fail-fast: false
@@ -917,7 +898,7 @@ jobs:
           retention-days: 7
 
   source_checks:
-    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
+    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
     if: always() && needs.scope.result != 'skipped' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
@@ -1009,7 +990,7 @@ jobs:
           exit "$failed"
 
   required:
-    name: ${{ github.event_name == 'pull_request' && 'Fleetworks required' || 'Fleetworks first pass' }}
+    name: ${{ github.event_name == 'pull_request' && 'Fleetworks required' || 'Fleetworks PR verification' }}
     needs: source_checks
     if: always() && github.event_name == 'pull_request' && needs.source_checks.result != 'skipped'
     runs-on: ubuntu-24.04
@@ -1017,40 +998,10 @@ jobs:
     permissions: {}
     steps:
       # Linked PR metadata can reflect a base that moved after the run started.
-      - name: Require first-pass checks at ${{ github.event.pull_request.base.sha }}
+      - name: Require scoped checks at ${{ github.event.pull_request.base.sha }}
         env:
           SOURCE_RESULT: ${{ needs.source_checks.result }}
         run: test "$SOURCE_RESULT" = success
-
-  dispatch_stacked:
-    name: Start stacked second pass
-    needs: [stack, required]
-    if: >-
-      !cancelled() && needs.required.result == 'success' && needs.stack.outputs.target == 'stacked' &&
-      github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      pull-requests: read
-    steps:
-      # Never check out or execute PR code with this job's dispatch token.
-      - name: Dispatch only the unchanged open stack
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e '
-            .state == "open" and .draft == false and
-            .head.repo.full_name == env.GITHUB_REPOSITORY and
-            .head.ref == env.GITHUB_HEAD_REF and .head.sha == env.HEAD_SHA and
-            .base.ref == env.GITHUB_BASE_REF and .base.sha == env.BASE_SHA'
-          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/fleetworks.yml/dispatches" \
-            -f ref="$GITHUB_HEAD_REF" -f 'inputs[stage]=second' -f "inputs[pr]=$PR" -f "inputs[head]=$HEAD_SHA"
 
   macos_checks:
     name: Fleetworks Mac checks
@@ -1196,7 +1147,7 @@ jobs:
     steps: *release_image_steps
 
   prepublish:
-    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || inputs.stage == 'second' && 'Fleetworks second pass artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
+    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
     needs: [scope, source_checks, macos_checks, release_images, release_images_nightly]
     if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
@@ -1308,12 +1259,12 @@ jobs:
             --directory "$RUNNER_TEMP/release"
 
   verification:
-    name: ${{ github.event_name == 'pull_request' && 'Fleetworks branch verification' || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
+    name: ${{ github.event_name == 'pull_request' && 'Fleetworks branch verification' || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
     if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
-      - name: ${{ inputs.stage == 'second' && format('Require second-pass checks at {0}', needs.scope.outputs.promotion_base) || 'Require every selected check and publication' }}
+      - name: Require every selected check and publication
         env:
           CHECKS_RESULT: ${{ needs.prepublish.result }}
           PUBLISH_SELECTED: ${{ needs.scope.outputs.publish }}

@@ -492,8 +492,13 @@ def run_iteration(args, binary, target, profile_overrides):
                 request("turns", {"request_id": "workstation-bench-general-free-text",
                                   "context": context, "thread": qa.GENERAL_THREAD,
                                   "question": "What is 5 * 5?"}, expected=400)
+            warmup_completed = 0
             for warmup in range(args.warmup_turns):
-                read_turn(request, context, f"warmup-{warmup}", "Hi!")
+                turn, timings, admitted = read_turn(request, context, f"warmup-{warmup}", "Hi!")
+                warmup_row = result_row((f"warmup-{warmup}", "Hi!", "greeting"), turn, timings, admitted, {}, None)
+                warmup_completed += int(warmup_row["route_passed"] and warmup_row["checks_passed"]
+                                        and not warmup_row["style_issues"] and admitted
+                                        and warmup_row["effective_model"] == model)
             previous_memory = None
             previous_job_reading = None
             job = None
@@ -536,14 +541,20 @@ def run_iteration(args, binary, target, profile_overrides):
                         qa.require(case_oracle["checks"]["actor_catalog"] == "not_ready"
                                    and case_oracle["checks"]["gateway"] == "ready",
                                    "The mixed overview must run before the catalog blocker is seeded")
+                notification = source is not None and (thread is None or kind == "job_notification")
                 turn, timings, admitted_to_worker = read_turn(
                     request, context, key, source=source, thread=thread, shortcut=shortcut,
-                    job_notification=source is not None and (thread is None or kind == "job_notification"),
-                    **submission,
+                    job_notification=notification, **submission,
                 )
                 if kind in {"catalog", "overview", "blockers"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
                 row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_reading)
+                row["submission"] = {
+                    "question": submission["question"], "starter": submission.get("starter"),
+                    "source_kind": source["kind"] if source is not None else None,
+                    "thread_kind": thread["kind"] if thread is not None else None,
+                    "shortcut": shortcut, "job_notification": notification,
+                }
                 if thread is not None:
                     row["thread"] = turn.get("thread")
                     if row["thread"] != thread:
@@ -593,7 +604,8 @@ def run_iteration(args, binary, target, profile_overrides):
 
         report = {
             "transport": transport, "generator": generator, "related_activity": related_activity,
-            "operator_memory_limit_mib": memory_limit, "warmup_ms": warm_ms, "worker_rss_bytes": rss,
+            "operator_memory_limit_mib": memory_limit, "warmup_ms": warm_ms,
+            "warmup_completed": warmup_completed, "worker_rss_bytes": rss,
             "worker_peak_rss_bytes": peak_rss, "oracle": oracle, "retained_turns": len(retained),
             "cases": rows, "initial_shutdown": initial_shutdown,
         }

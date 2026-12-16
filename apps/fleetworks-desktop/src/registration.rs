@@ -156,22 +156,24 @@ impl State {
     ) {
         self.registration.request = None;
         self.registration.request_id = request_id;
+        if self.registration.context.as_ref().is_some_and(|previous| {
+            result.as_ref().map_or(true, |registered| {
+                previous.workstation_id != registered.context.workstation_id
+                    || !previous.same_request_context(&registered.context)
+            })
+        }) {
+            self.reset_inbox_for_authority();
+            self.reset_inbox_qa_authority();
+            self.watch = Default::default();
+            self.analysis = Default::default();
+            self.studio_workspace = Default::default();
+            self.workspace_return = None;
+            self.commands.close();
+            self.data_catalog = Default::default();
+            self.reset_bbk_authority();
+        }
         match result {
             Ok(registered) => {
-                if self
-                    .registration
-                    .context
-                    .as_ref()
-                    .is_some_and(|previous| !previous.same_request_context(&registered.context))
-                {
-                    self.reset_inbox_for_authority();
-                    self.analysis = Default::default();
-                    self.studio_workspace = Default::default();
-                    self.workspace_return = None;
-                    self.commands.close();
-                    self.data_catalog = Default::default();
-                    self.reset_bbk_authority();
-                }
                 self.registration.context = Some(registered.context);
                 self.sync_jobs_binding();
                 self.registration.receipt = Load::Ready(registered.receipt);
@@ -181,15 +183,6 @@ impl State {
                 self.refresh_page();
             }
             Err(error) => {
-                if self.registration.context.is_some() {
-                    self.reset_inbox_for_authority();
-                    self.analysis = Default::default();
-                    self.studio_workspace = Default::default();
-                    self.workspace_return = None;
-                    self.commands.close();
-                    self.data_catalog = Default::default();
-                    self.reset_bbk_authority();
-                }
                 self.registration.context = None;
                 self.sync_jobs_binding();
                 self.registration.receipt = Load::Failed(error);

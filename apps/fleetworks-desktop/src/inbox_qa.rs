@@ -149,11 +149,10 @@ impl Binding {
 
     fn matches(&self, state: &State) -> bool {
         self.matches_target(state)
-            && state
-                .registration
-                .context
-                .as_ref()
-                .is_some_and(|context| self.context.same_request_context(context))
+            && state.registration.context.as_ref().is_some_and(|context| {
+                self.context.workstation_id == context.workstation_id
+                    && self.context.same_request_context(context)
+            })
     }
 }
 
@@ -2027,6 +2026,14 @@ impl State {
         })
     }
 
+    pub(crate) fn reset_inbox_qa_authority(&mut self) {
+        self.inbox_qa = InboxQa {
+            request_revision: self.inbox_qa.request_revision.wrapping_add(1),
+            ..InboxQa::default()
+        };
+        self.inbox.clear_chat_popout();
+    }
+
     fn sync_inbox_qa_binding(&mut self) -> bool {
         if self.fixture {
             return false;
@@ -2038,11 +2045,7 @@ impl State {
                     && self.registration.context.is_some()
                     && (!binding.matches(self) || !self.supports_inbox_qa()))
         }) {
-            self.inbox_qa = InboxQa {
-                request_revision: self.inbox_qa.request_revision.wrapping_add(1),
-                ..InboxQa::default()
-            };
-            self.inbox.clear_chat_popout();
+            self.reset_inbox_qa_authority();
             changed = true;
         }
         if self.inbox_qa.binding.is_none() && self.supports_inbox_qa() {
@@ -9662,6 +9665,69 @@ mod tests {
         assert!(state.inbox_qa.draft.text.is_empty());
         assert!(state.inbox_qa.latest.is_none());
         assert!(!state.inbox_qa_visible());
+    }
+
+    #[test]
+    fn registration_change_retires_open_citations_and_drafts() {
+        use fleetworks_contracts::connect::RegistrationReceipt;
+
+        const PRIVATE_DRAFT: &str = "Unsent follow-up from the previous owner";
+        for revoked in [false, true] {
+            let answered = turn(QaTurnState::Answered, 3);
+            let mut view = qa_drawer((640.0, 480.0), Some(answered.clone()));
+            view.update(|state, _| {
+                state.fixture = false;
+                assert!(state.sync_inbox_qa_binding());
+                state.fixture = true;
+                state.inbox_qa.draft = TextEdit::new(PRIVATE_DRAFT);
+                state
+                    .inbox_qa
+                    .scoped_drafts
+                    .insert(QaThreadScope::General, TextEdit::new(PRIVATE_DRAFT));
+            });
+            view.frame(0.6);
+            press_disclosure(&mut view, SOURCES_TOGGLE, 0.7);
+            assert!(view.find(FIXTURE_CITATION).is_some());
+
+            view.update(|state, tx| {
+                let old_ticket = Ticket {
+                    epoch: state.connection.epoch,
+                    origin_revision: state.origin_revision,
+                    request_revision: state.inbox_qa.request_revision,
+                };
+                let previous = state.registration.context.as_ref().unwrap();
+                let registration = if revoked {
+                    Err("Workstation registration was revoked".to_owned())
+                } else {
+                    let receipt = RegistrationReceipt::new(
+                        previous.deployment_id.clone(),
+                        "replacement-workstation".to_owned(),
+                        "replacement-registration".to_owned(),
+                        None,
+                        1,
+                    );
+                    let context = RegisteredContext::new(
+                        receipt.clone(),
+                        1,
+                        1,
+                        previous.configuration_epoch.clone(),
+                        previous.access_epoch.clone(),
+                    )
+                    .expect("replacement registered context");
+                    Ok(crate::registration::Registered { receipt, context })
+                };
+                state.complete_registration(None, registration);
+                state.receive_inbox_qa(old_ticket, Reply::Latest(Ok(Some(answered))), tx);
+                assert!(state.inbox_qa.latest.is_none());
+                assert!(state.inbox_qa.draft.text.is_empty());
+                assert!(state.inbox_qa.scoped_drafts.is_empty());
+            });
+            view.frame(0.9);
+            assert!(view.find(FIXTURE_CITATION).is_none());
+            let visible = view.accessibility_json().to_string();
+            assert!(!visible.contains(FINDING));
+            assert!(!visible.contains(PRIVATE_DRAFT));
+        }
     }
 
     #[test]

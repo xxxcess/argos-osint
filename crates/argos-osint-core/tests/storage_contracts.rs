@@ -18,6 +18,8 @@
 //! Nothing here touches an Argos home, `argos.db` or `memory_lancedb/`.
 #![cfg(feature = "surreal")]
 
+#[path = "support/qa_interruptions.rs"]
+mod qa_interruptions;
 mod support;
 #[path = "support/workstation.rs"]
 mod workstation;
@@ -1313,6 +1315,11 @@ async fn qa_saved_thread_outlives_live_inference_and_keeps_next_scoped() {
         .unwrap();
     assert_ne!(reenabled.history_generation, enabled.history_generation);
     assert!(qa::threads::list(&repo, &actor).await.unwrap().is_empty());
+    assert!(matches!(
+        qa::threads::history(&repo, &actor, &selected.scope).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    qa::threads::open(&repo, &actor, &gateway).await.unwrap();
     assert!(qa::threads::history(&repo, &actor, &selected.scope)
         .await
         .unwrap()

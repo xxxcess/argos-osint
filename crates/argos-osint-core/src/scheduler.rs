@@ -254,6 +254,23 @@ pub struct WorkerPool {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Sleep only between drain passes. An unrelated or spurious wake must
+/// not shorten the backoff. A stop just before parking leaves a wake token.
+fn wait_for_stop(stop: &AtomicBool, delay: Duration) {
+    wait_for_stop_with(stop, delay, std::thread::park_timeout);
+}
+
+fn wait_for_stop_with(stop: &AtomicBool, delay: Duration, mut park: impl FnMut(Duration)) {
+    let start = std::time::Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let remaining = delay.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        park(remaining);
+    }
+}
+
 impl WorkerPool {
     /// Independent derivative ownership; never inherits a collection lease.
     #[cfg(feature = "surreal")]
@@ -273,12 +290,7 @@ impl WorkerPool {
                     });
                     report_drainer(&db_path, "atlas-derivatives", result);
                     // Always yield between activations, including continuation pages.
-                    for _ in 0..4 {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_secs(1));
                 }
             })
             .expect("spawn Atlas derivative worker");
@@ -347,12 +359,7 @@ impl WorkerPool {
                         drained.map(|(worked, _)| usize::from(worked)),
                     );
                     if !busy {
-                        for _ in 0..4 {
-                            if flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(250));
-                        }
+                        wait_for_stop(&flag, Duration::from_secs(1));
                     }
                 }
             })
@@ -388,12 +395,7 @@ impl WorkerPool {
                     let busy = matches!(result, Ok(count) if count > 0);
                     report_drainer(&db_path, "classifier-calibration", result);
                     if !busy {
-                        for _ in 0..4 {
-                            if flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(250));
-                        }
+                        wait_for_stop(&flag, Duration::from_secs(1));
                     }
                 }
             })
@@ -452,12 +454,7 @@ impl WorkerPool {
                     let busy = matches!(drained, Ok(n) if n > 0);
                     report_drainer(&db_path, "summary", drained);
                     if !busy {
-                        for _ in 0..3 {
-                            if flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(250));
-                        }
+                        wait_for_stop(&flag, Duration::from_millis(750));
                     }
                 }
             })
@@ -535,12 +532,7 @@ impl WorkerPool {
                     let busy = matches!(drained, Ok(n) if n > 0);
                     report_drainer(&db_path, "index", drained);
                     let pause = if busy { 1 } else { 8 };
-                    for _ in 0..pause {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_millis(pause * 250));
                 }
             })
             .ok();
@@ -579,12 +571,7 @@ impl WorkerPool {
                             .await
                         }),
                     );
-                    for _ in 0..120 {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_secs(30));
                 }
             })
             .ok();
@@ -616,12 +603,7 @@ impl WorkerPool {
                     let busy = matches!(ran, Ok(Some(false)));
                     report_drainer(&db_path, "brain-backfill", ran);
                     let pause = if busy { 1 } else { 30 };
-                    for _ in 0..pause * 4 {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_secs(pause));
                 }
             })
             .ok();
@@ -715,12 +697,7 @@ impl WorkerPool {
                         swept_at = Some(std::time::Instant::now());
                     }
                     report_drainer(&db_path, "intel-brief", result);
-                    for _ in 0..3 {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_millis(750));
                 }
             })
             .ok();
@@ -781,12 +758,7 @@ impl WorkerPool {
                             }
                         }),
                     );
-                    for _ in 0..8 {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_secs(2));
                 }
             })
             .ok();
@@ -819,12 +791,7 @@ impl WorkerPool {
                             crate::storage::brain_scope::drain(&repo, &owner, &stop).await
                         }),
                     );
-                    for _ in 0..3 {
-                        if flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                    wait_for_stop(&flag, Duration::from_millis(750));
                 }
             })
             .ok();
@@ -833,6 +800,9 @@ impl WorkerPool {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
     }
 
     /// Explicitly stop and join the worker thread, blocking until clean termination.
@@ -947,6 +917,34 @@ mod tests {
     fn counting_runtime() -> Option<crate::model_exec::RoleRuntime> {
         LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
+    }
+
+    #[test]
+    fn worker_stop_interrupts_long_backoff() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            super::wait_for_stop_with(&flag, Duration::from_secs(30), |remaining| {
+                // Announce each park after checking the flag. An unpark
+                // between this send and park_timeout must not be lost.
+                ready.send(()).unwrap();
+                std::thread::park_timeout(remaining);
+            });
+            done.send(flag.load(Ordering::Acquire)).unwrap();
+        });
+        let pool = WorkerPool {
+            stop,
+            handle: Some(handle),
+        };
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Waking without a stop request must preserve the backoff.
+        pool.handle.as_ref().unwrap().thread().unpark();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        pool.stop();
+        assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+        pool.join();
     }
 
     #[test]

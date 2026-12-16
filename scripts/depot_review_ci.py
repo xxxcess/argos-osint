@@ -51,7 +51,6 @@ def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False,
         raise ValueError(f"Expected one canonical {job} job in {filename}")
     body = dict(zip(blocks[1::2], blocks[2::2]))[job]
     guard = {
-        "server": "    if: inputs.server && inputs.review-runner == 'github'\n",
         "pack": "    if: endsWith(inputs.target, '-linux-gnu')\n",
     }.get(lane)
     if guard:

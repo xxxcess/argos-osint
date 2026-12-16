@@ -172,6 +172,12 @@ class NativeBuildSchedulingTests(unittest.TestCase):
             def run(**changes):
                 return subprocess.run(["bash", "-c", script], env={**env, **changes},
                                       capture_output=True, text=True, check=False)
+            for native in ("CORE_LINUX", "UI_LINUX", "BERT"):
+                selected = {native + "_SELECTED": "true"}
+                for result in ("success", "failure", "cancelled", "skipped", ""):
+                    with self.subTest(lane=native, result=result):
+                        actual = run(**selected, **{native + "_RESULT": result})
+                        self.assertEqual(actual.returncode == 0, result == "success")
             good = run()
             self.assertEqual(good.returncode, 0, good.stderr + good.stdout)
             for lane in ("SCOPE_RESULT", "SERVER_RESULT", "EMBEDDED_RESULT", "WEB_RESULT"):
@@ -210,8 +216,8 @@ class NativeBuildSchedulingTests(unittest.TestCase):
     def test_review_keeps_scoped_csv_and_full_arm_embedded_in_parallel(self):
         for job_id in ("embedded", "embedded_depot"):
             with self.subTest(job=job_id):
-                job = self.job("gsd-nightly-core.yml", job_id)
-                self.assertIn("include: ${{ fromJson(inputs.backend-matrix) }}", job)
+                job = self.job("fleetworks.yml", job_id)
+                self.assertIn("include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}", job)
                 self.assertIn("fail-fast: false", job)
                 self.assertIn("arch: ${{ matrix.arch }}", job)
                 self.assertIn("scoped: ${{ github.event_name == 'pull_request' && matrix.arch == 'amd64' }}", job)
@@ -220,19 +226,24 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertRegex(embedded.read_text(), r"(?m)^  group: embedded-.*inputs.arch")
 
     def test_selected_platform_builds_can_start_together_after_scope(self):
-        for job_id in ("gsd_core", "gsd_ui"):
+        for job_id in ("core_linux", "ui_linux", "embedded", "server", "bert", "embedded_depot", "server_depot", "bert_depot", "web", "web_depot"):
             with self.subTest(job=job_id):
                 job = self.job("fleetworks.yml", job_id)
                 self.assertRegex(job, r"(?m)^    needs: scope$")
+                track = "UI" if job_id in ("ui_linux", "web", "web_depot") else "Core"
+                self.assertIn(f'name: "GSD Nightly: {track}', job)
                 self.assertEqual(set(re.findall(r"\bneeds\.(\w+)\.", job)), {"scope"})
         mac = self.job("fleetworks.yml", "gsd_ui_macos")
         self.assertIn("needs: scope", mac)
         self.assertIn("github.event_name != 'pull_request'", mac)
         self.assertIn("needs.scope.outputs.desktop_macos == 'true'", mac)
         self.assertIn("expected-head: ${{ needs.scope.outputs.head }}", mac)
-        for job_id in ("desktop", "desktop_linux", "web", "web_depot"):
-            with self.subTest(ui_job=job_id):
-                self.assertNotRegex(self.job("gsd-nightly-ui.yml", job_id), r"(?m)^    needs:")
+        gate = self.job("fleetworks.yml", "source_checks")
+        for lane in ("server", "embedded", "bert", "web"):
+            self.assertIn(f"{lane.upper()}_RESULT: ${{{{ needs.scope.outputs.review_runner == 'depot' && "
+                          f"needs.{lane}_depot.result || needs.{lane}.result }}}}", gate)
+        for lane in ("core_linux", "ui_linux"):
+            self.assertIn(f"{lane.upper()}_RESULT: ${{{{ needs.{lane}.result }}}}", gate)
 
     def test_selected_mac_review_packaging_reuses_host_graph_and_always_retains_bundle(self):
         job = self.job("fleetworks-native.yml", "package")
@@ -259,13 +270,13 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         mac_qa = self.job("fleetworks.yml", "inbox_qa_embedded_macos")
         self.assertIn("needs: [scope, gsd_ui_macos]", mac_qa)
         linux_qa = self.job("fleetworks.yml", "inbox_qa_embedded_linux")
-        self.assertIn("needs: [scope, gsd_ui]", linux_qa)
+        self.assertIn("needs: [scope, core_linux, ui_linux]", linux_qa)
         source = self.job("fleetworks.yml", "source_checks")
         self.assertIn("inbox_qa_embedded_linux", source)
         self.assertNotRegex(source, r"\b(reuse_macos|gsd_ui_macos|inbox_qa_embedded_macos)\b")
         required = self.job("fleetworks.yml", "source_checks")
         self.assertIn("'Fleetworks required'", required)
-        self.assertIn("needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]", required)
+        self.assertIn("needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]", required)
         self.assertIn("needs.scope.outputs.target != 'unsupported'", required)
         self.assertIn('if [[ "$SCOPE_RESULT" != success ]]', required)
         self.assertIn("true:success|false:skipped", required)

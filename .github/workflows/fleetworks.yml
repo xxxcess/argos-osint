@@ -608,63 +608,162 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/trusted-planner" "$RUNNER_TEMP/trusted-planner-ready"
 
-  gsd_core:
+  core_linux:
+    name: "GSD Nightly: Core / Linux app / x86_64-unknown-linux-gnu"
+    needs: scope
+    if: needs.scope.outputs.core_native_linux == 'true'
+    uses: ./.github/workflows/fleetworks-native-linux-route.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      expected-head: ${{ needs.scope.outputs.head }}
+      provider: ${{ needs.scope.outputs.review_runner }}
+      base: ${{ needs.scope.outputs.review_base }}
+      mode: ${{ needs.scope.outputs.full == 'true' && 'full' || 'pr' }}
+      profile: ${{ needs.scope.outputs.publish == 'true' && 'release' || 'debug' }}
+      capture-ui: ${{ needs.scope.outputs.publish == 'true' }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
+    secrets:
+      depot-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+
+  embedded:
+    name: "GSD Nightly: Core / Affected embedded storage"
+    needs: scope
+    if: needs.scope.outputs.storage == 'true' && needs.scope.outputs.review_runner == 'github'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/embedded.yml
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      arch: ${{ matrix.arch }}
+      # Keep the CSV smoke on AMD64 and the full Embedded matrix on ARM64.
+      scoped: ${{ github.event_name == 'pull_request' && matrix.arch == 'amd64' }}
+
+  server:
     name: "GSD Nightly: Core"
     needs: scope
-    if: >-
-      needs.scope.outputs.core_native_linux == 'true' || needs.scope.outputs.server == 'true' ||
-      needs.scope.outputs.storage == 'true' || needs.scope.outputs.bert == 'true'
+    if: needs.scope.outputs.server == 'true' && needs.scope.outputs.review_runner == 'github'
     uses: ./.github/workflows/gsd-nightly-core.yml
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: write
     with:
-      review-runner: ${{ needs.scope.outputs.review_runner }}
-      review-base: ${{ needs.scope.outputs.review_base }}
       head: ${{ needs.scope.outputs.head }}
-      review-pr: ${{ needs.scope.outputs.review_pr }}
-      full: ${{ needs.scope.outputs.full == 'true' }}
-      publish: ${{ needs.scope.outputs.publish == 'true' }}
-      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
-      linux-native: ${{ needs.scope.outputs.core_native_linux == 'true' }}
-      backend-arch: ${{ needs.scope.outputs.backend_arch }}
       backend-matrix: ${{ needs.scope.outputs.backend_matrix }}
-      server: ${{ needs.scope.outputs.server == 'true' }}
+      full: ${{ needs.scope.outputs.full == 'true' }}
       storage: ${{ needs.scope.outputs.storage == 'true' }}
       queue: ${{ needs.scope.outputs.queue == 'true' }}
-      bert: ${{ needs.scope.outputs.bert == 'true' }}
-      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
-    secrets:
-      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
 
-  gsd_ui:
-    name: "GSD Nightly: UI"
+  bert:
+    name: "GSD Nightly: Core / Atlas BERT runtime"
     needs: scope
-    if: >-
-      ${{ !cancelled() && needs.scope.result == 'success' &&
-        ((needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
-         needs.scope.outputs.web == 'true') }}
-    uses: ./.github/workflows/gsd-nightly-ui.yml
+    if: needs.scope.outputs.bert == 'true' && needs.scope.outputs.review_runner == 'github'
+    uses: ./.github/workflows/atlas-bert.yml
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      arch: ${{ needs.scope.outputs.backend_arch }}
+
+  embedded_depot:
+    name: "GSD Nightly: Core / Depot review / embedded / ${{ matrix.arch }}"
+    needs: scope
+    if: needs.scope.outputs.storage == 'true' && needs.scope.outputs.review_runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: embedded
+      arch: ${{ matrix.arch }}
+      # Keep the CSV smoke on AMD64 and the full Embedded matrix on ARM64.
+      scoped: ${{ github.event_name == 'pull_request' && matrix.arch == 'amd64' }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
+
+  server_depot:
+    name: "GSD Nightly: Core / Depot review / server / ${{ matrix.arch }}"
+    needs: scope
+    if: needs.scope.outputs.server == 'true' && needs.scope.outputs.review_runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: server
+      arch: ${{ matrix.arch }}
+      full: ${{ needs.scope.outputs.full == 'true' }}
+      storage: ${{ needs.scope.outputs.storage == 'true' }}
+      queue: ${{ needs.scope.outputs.queue == 'true' }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
+
+  bert_depot:
+    name: "GSD Nightly: Core / Depot review / bert / ${{ matrix.arch }}"
+    needs: scope
+    if: needs.scope.outputs.bert == 'true' && needs.scope.outputs.review_runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: bert
+      arch: ${{ matrix.arch }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
+
+  ui_linux:
+    name: "GSD Nightly: UI / Linux app / x86_64-unknown-linux-gnu"
+    needs: scope
+    if: needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true'
+    uses: ./.github/workflows/fleetworks-native-linux-route.yml
     permissions:
       actions: read
       contents: read
       pull-requests: write
     with:
-      review-runner: ${{ needs.scope.outputs.review_runner }}
-      review-base: ${{ needs.scope.outputs.review_base }}
-      head: ${{ needs.scope.outputs.head }}
-      review-pr: ${{ needs.scope.outputs.review_pr }}
-      full: ${{ needs.scope.outputs.full == 'true' }}
-      publish: ${{ needs.scope.outputs.publish == 'true' }}
+      expected-head: ${{ needs.scope.outputs.head }}
+      provider: ${{ needs.scope.outputs.review_runner }}
+      base: ${{ needs.scope.outputs.review_base }}
+      mode: ${{ needs.scope.outputs.full == 'true' && 'full' || 'pr' }}
+      profile: ${{ needs.scope.outputs.publish == 'true' && 'release' || 'debug' }}
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
-      linux-native: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
-      macos: false
-      web: ${{ needs.scope.outputs.web == 'true' }}
-      web-dev: ${{ needs.scope.outputs.web_dev == 'true' }}
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
     secrets:
-      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+      depot-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
+
+  web:
+    name: "GSD Nightly: UI / Scoped web"
+    needs: scope
+    if: needs.scope.outputs.web == 'true' && needs.scope.outputs.review_runner == 'github'
+    uses: ./.github/workflows/intel-web.yml
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      development: ${{ needs.scope.outputs.web_dev == 'true' }}
+
+  web_depot:
+    name: "GSD Nightly: UI / Depot review / web"
+    needs: scope
+    if: needs.scope.outputs.web == 'true' && needs.scope.outputs.review_runner == 'depot'
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ needs.scope.outputs.review_base }}
+      head: ${{ needs.scope.outputs.head }}
+      lane: web
+      development: ${{ needs.scope.outputs.web_dev == 'true' }}
+    secrets:
+      token: ${{ secrets.DEPOT_REVIEW_CI_TOKEN }}
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
@@ -690,11 +789,11 @@ jobs:
 
   inbox_qa_embedded_linux:
     name: Inbox QA Embedded / x86_64-unknown-linux-gnu
-    needs: [scope, gsd_ui]
+    needs: [scope, core_linux, ui_linux]
     if: >-
       ${{ !cancelled() && needs.scope.result == 'success' &&
         needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_linux == 'true' &&
-        needs.gsd_ui.outputs.desktop_linux_result == 'success' }}
+        (needs.ui_linux.result == 'success' || needs.core_linux.result == 'success') }}
     uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
     permissions:
       contents: read
@@ -807,10 +906,10 @@ jobs:
 
   native_embedded_image:
     name: Embedded desktop development image (${{ needs.scope.outputs.selected_image_builder }}) / Linux x86_64
-    needs: [scope, gsd_ui]
+    needs: [scope, core_linux, ui_linux]
     if: >-
       always() && needs.scope.result == 'success' && github.event_name == 'workflow_dispatch' &&
-      inputs.native_embedded_image && needs.gsd_ui.outputs.desktop_linux_result == 'success' &&
+      inputs.native_embedded_image && (needs.ui_linux.result == 'success' || needs.core_linux.result == 'success') &&
       needs.scope.outputs.publish != 'true'
     permissions:
       actions: read
@@ -916,7 +1015,7 @@ jobs:
         'Fleetworks required' || github.event_name == 'pull_request' && 'Fleetworks PR verification' ||
         inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' ||
         github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
-    needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
+    needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
     if: always() && needs.scope.result != 'skipped' && needs.scope.outputs.target != 'unsupported' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -944,12 +1043,12 @@ jobs:
           IMAGE_TARGETS: ${{ needs.scope.outputs.image_targets }}
           QUEUE_SELECTED: ${{ needs.scope.outputs.queue }}
           STORAGE_SELECTED: ${{ needs.scope.outputs.storage }}
-          CORE_LINUX_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.desktop_linux_result }}
-          UI_LINUX_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.desktop_linux_result }}
-          SERVER_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.server_result }}
-          EMBEDDED_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.embedded_result }}
-          BERT_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.bert_result }}
-          WEB_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.web_result }}
+          CORE_LINUX_RESULT: ${{ needs.core_linux.result }}
+          UI_LINUX_RESULT: ${{ needs.ui_linux.result }}
+          SERVER_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.server_depot.result || needs.server.result }}
+          EMBEDDED_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.embedded_depot.result || needs.embedded.result }}
+          BERT_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.bert_depot.result || needs.bert.result }}
+          WEB_RESULT: ${{ needs.scope.outputs.review_runner == 'depot' && needs.web_depot.result || needs.web.result }}
           BUILDX_IMAGES_RESULT: ${{ needs.images_buildx.result }}
           DEPOT_IMAGES_RESULT: ${{ needs.images_depot.result }}
           NATIVE_EMBEDDED_IMAGE_RESULT: ${{ needs.native_embedded_image.result }}

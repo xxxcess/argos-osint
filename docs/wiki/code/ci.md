@@ -252,7 +252,7 @@ Only trusted integration pushes get publication writes, with packages permission
 
 Orchestrate affected checks, tests, builds, smoke runs and captures through GitHub Actions using the [review provider settings](#switch-the-default-provider). Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture. Keep local execution for authorized host-specific evidence that hosted runners cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)
 
-[GSD Nightly: Core](../../../.github/workflows/gsd-nightly-core.yml) covers functional application logic across the Cargo workspace. [GSD Nightly: UI](../../../.github/workflows/gsd-nightly-ui.yml) focuses on review, polish, and refinement of Rune, Rune Kit, and React Native Web production views. The shared planner dispatches the selected work to each reusable workflow and keeps one required result per revision.
+[Fleetworks](../../../.github/workflows/fleetworks.yml) starts each selected Core and UI lane directly after scope planning. The required gate reads each job result directly, including the selected GitHub or Depot provider. This avoids a separate runner queue for each result collector. The [backend suite](../../../.github/workflows/gsd-nightly-core.yml) owns the GitHub server matrix. Linux package checks can start as soon as the selected native build succeeds, independently of web tests.
 
 | Changed scope | Core | UI |
 | --- | --- | --- |

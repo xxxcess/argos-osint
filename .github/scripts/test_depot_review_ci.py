@@ -106,7 +106,7 @@ class DepotReviewTests(unittest.TestCase):
         self.assertNotIn(guard, self.render("embedded", "amd64", scoped=False))
 
     def test_depot_core_passes_one_architecture_per_selected_job(self):
-        core = (depot_review_ci.WORKFLOWS / "gsd-nightly-core.yml").read_text()
+        core = (depot_review_ci.WORKFLOWS / "fleetworks.yml").read_text()
         jobs = dict(re.findall(
             r"(?ms)^  (embedded_depot|server_depot|bert_depot):\n(.*?)(?=^  \w+:|\Z)", core
         ))
@@ -114,7 +114,7 @@ class DepotReviewTests(unittest.TestCase):
         for lane, job in jobs.items():
             with self.subTest(lane=lane):
                 self.assertIn("fail-fast: false", job)
-                self.assertIn("include: ${{ fromJson(inputs.backend-matrix) }}", job)
+                self.assertIn("include: ${{ fromJson(needs.scope.outputs.backend_matrix) }}", job)
                 self.assertIn("arch: ${{ matrix.arch }}", job)
                 self.assertNotIn("inputs.backend-arch", job)
 

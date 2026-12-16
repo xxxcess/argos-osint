@@ -1,5 +1,5 @@
 {
-  "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+  "revision": "225196dd47c0cdf688072ae20111274e23346feb",
   "blockers": [
     "Development assessment only. Freeze an integrated candidate and its binary and model digests after CI and review.",
     "Independent panel receipts, two-reviewer labels and uncoached study outcomes are missing.",
@@ -57,25 +57,25 @@
       "actual": "Store mutations check writer epochs. No end-to-end shadow comparison of production routes and retention."
     },
     "JOB-2": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "225196dd47c0cdf688072ae20111274e23346feb",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "The 1,000-job replay test is present. Need executed terminal, duplicate and stale-lease counts."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-recovery.md",
+      "actual": "10 workers, 3,000 submissions, 1,000 unique terminal requests after reopen, 1,000 publications, zero duplicates and zero accepted stale or repeated leases."
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "225196dd47c0cdf688072ae20111274e23346feb",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "Four recovery boundaries are scripted. No reviewed process-loss timing results for the 25 trials per boundary."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-recovery.md",
+      "actual": "125 abrupt exits across five Jobs boundaries, maximum recovery 585.276 ms against 1,000 ms. Independent domain commit recovery remains unverified."
     },
     "JOB-4": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "225196dd47c0cdf688072ae20111274e23346feb",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "Dispatch and pagination tests exist. Paired queue-wait and dispatch p95 measurements against the current backend are missing."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-recovery.md",
+      "actual": "200 samples at concurrency 8. Dispatch p95 104.623 ms and queue wait p95 2,417.813 ms. No controlled paired baseline."
     },
     "JOB-5": {
       "status": "blocked",

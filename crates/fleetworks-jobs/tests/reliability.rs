@@ -1,3 +1,6 @@
+#[path = "reliability/process_loss.rs"]
+mod process_loss;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -375,6 +378,13 @@ async fn job_2_thousand_job_ten_worker_duplicate_replay_and_stale_lease_fencing(
         );
     }
     assert_eq!(seen_requests.len(), TOTAL_JOBS);
+    eprintln!(
+        "JOB-2 workers={WORKERS} terminal_requests={} publications={} duplicate_publications={} accepted_stale_or_duplicate_leases={}",
+        seen_requests.len(),
+        total_publications,
+        total_publications - published_jobs.len(),
+        *stale_accepted.lock().await,
+    );
     Ok(())
 }
 
@@ -877,7 +887,15 @@ async fn job_4_fixed_concurrency_dispatch_metrics_and_restart_pagination_reconci
     assert_eq!(queue_wait.len(), JOBS_PER_OWNER * 2);
     dispatch.sort_unstable();
     queue_wait.sort_unstable();
+    // Report nearest-rank p95 but retain the original stricter latency guards.
+    let rank = (dispatch.len() * 95).div_ceil(100) - 1;
     let p95_idx = (dispatch.len() * 95) / 100;
+    eprintln!(
+        "JOB-4 concurrency={CONCURRENCY} samples={} dispatch_p95_us={} queue_wait_p95_us={}",
+        dispatch.len(),
+        dispatch[rank],
+        queue_wait[rank]
+    );
     assert!(
         dispatch[p95_idx] < 5_000_000,
         "p95 dispatch latency must stay bounded: {}us",

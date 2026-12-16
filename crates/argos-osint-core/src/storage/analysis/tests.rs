@@ -524,7 +524,8 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("resumable.csv");
     let repo = repo(root.path()).await;
-    let total_rows: u64 = 2_000;
+    // Align 10%, 50% and 95% with the 128-row checkpoint boundary.
+    let total_rows: u64 = 2_560;
     let mut data = String::from("item,group,value,note\n");
     for number in 1..=total_rows {
         writeln!(
@@ -585,6 +586,24 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
             false,
         ),
         (
+            "owner-fault-cancel-in-batch",
+            csv::CsvImportFaults {
+                cancel_during_batch_at_row: Some(total_rows / 2),
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            false,
+        ),
+        (
+            "owner-fault-cancel-index",
+            csv::CsvImportFaults {
+                cancel_during_publish: true,
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            false,
+        ),
+        (
             "owner-fault-cancel-publish",
             csv::CsvImportFaults {
                 cancel_before_publish: true,
@@ -596,12 +615,13 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     ];
 
     for (owner, faults, expected_error, test_changed_input) in scenarios {
+        let attempt_cancel = Arc::new(AtomicBool::new(false));
         let error = csv::import_csv_with_faults(
             &repo,
             owner,
             &upload,
             &path,
-            cancel.clone(),
+            attempt_cancel.clone(),
             None,
             None,
             faults,
@@ -648,6 +668,42 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
         assert_eq!(checkpoint.source_hash, upload.sha256);
         assert_eq!(checkpoint.revision, clean.revision);
 
+        if faults.cancel_during_publish {
+            assert!(attempt_cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(checkpoint.rows_written as u64, total_rows);
+            assert!(!datasets(&repo, owner)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.key == key));
+        }
+        if let Some(row) = faults.interrupt_after_rows {
+            assert_eq!(checkpoint.rows_written as u64, row, "{owner}");
+        }
+        if let Some(row) = faults.cancel_during_batch_at_row {
+            assert!(attempt_cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(checkpoint.rows_written as u64, row - 128);
+            // This fixture has one physical line per row plus its header.
+            let expected_end = data
+                .match_indices('\n')
+                .nth(checkpoint.rows_written as usize)
+                .unwrap()
+                .0
+                + 1;
+            assert_eq!(checkpoint.committed_offset, Some(expected_end as i64));
+            // Check the raw staging table before retry can overwrite an orphan.
+            let next = csv_row_key(&dataset_id, checkpoint.rows_written as u64 + 1);
+            let mut result = repo
+                .db()
+                .query("SELECT VALUE id FROM ONLY $row")
+                .bind(("row", rid("analysis_csv_row", &next)))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            assert!(result.take::<Option<RecordId>>(0).unwrap().is_none());
+        }
+
         if test_changed_input {
             // Mutate staged bytes without changing file size: resume must reject.
             let mut mutated = data.as_bytes().to_vec();
@@ -691,6 +747,15 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
             .await
             .unwrap();
         assert_eq!(recovered.revision, clean.revision);
+        assert_eq!(
+            datasets(&repo, owner)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.key == key)
+                .count(),
+            1
+        );
         assert_eq!(recovered.row_count, Some(total_rows));
         let recovered_scope = AnalysisScope::new(recovered.key, recovered.revision);
         let (count, digest) = digest_all_rows(&repo, owner, &recovered_scope).await;

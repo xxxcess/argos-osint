@@ -9,55 +9,35 @@ input digests must come from trusted artifact receipts.
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 import platform
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
 import time
 
+from fleetworks_bbk_pack import (
+    CHECKPOINT,
+    check_cpu_venv,
+    hex_argument,
+    read_small,
+    regular_file,
+    require,
+    sha256_bytes,
+    verified_pack,
+)
 from fleetworks_candidate import binary_architecture_matches, embedded_manifest_path, sha256
 from fleetworks_local_backend_smoke import LocalIpcSession
 from fleetworks_platform import NATIVE_TARGETS
 
 
-CHECKPOINT = "fleetworks-moe.pt"
-PACK_FILES = (CHECKPOINT, "imitated.pt", "runner.py", "features.py", "decision_head.py", "manifest.json")
-MAX_PACK_FILE_BYTES = 4 * 1024 * 1024
 MOE_CAPABILITY = "bbk.autopilot.moe"
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def json_bytes(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def regular_file(root, relative):
-    path = root
-    for component in Path(relative).parts:
-        path = path / component
-        require(not path.is_symlink(), f"Artifact path contains a symlink: {relative}")
-    require(path.is_file(), f"Missing regular artifact file: {relative}")
-    return path
-
-
-def read_small(path):
-    with path.open("rb") as source:
-        data = source.read(MAX_PACK_FILE_BYTES + 1)
-    require(0 < len(data) <= MAX_PACK_FILE_BYTES, f"Artifact size out of bounds: {path.name}")
-    return data
 
 
 def verify_companion(app, revision, manifest_sha256):
@@ -87,54 +67,6 @@ def verify_companion(app, revision, manifest_sha256):
     require(companion["sha256"] == digest, "Companion SHA-256 mismatch")
     require(binary_architecture_matches(binary, target), "Companion architecture does not match the manifest")
     return binary, digest, target
-
-
-def verified_pack(root, revision, sums_sha256):
-    root = root.resolve(strict=True)
-    sums = read_small(regular_file(root, "SHA256SUMS"))
-    require(sha256_bytes(sums) == sums_sha256, "Model pack SHA256SUMS digest mismatch")
-    pins = {}
-    for line in sums.decode("utf-8").splitlines():
-        entry = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
-        require(entry is not None, "Malformed model pack checksum entry")
-        digest, name = entry.groups()
-        require(name not in pins, f"Duplicate model pack checksum entry: {name}")
-        pins[name] = digest
-
-    files = {}
-    for name in PACK_FILES:
-        relative = f"models/bbk/{name}"
-        data = read_small(regular_file(root, relative))
-        require(pins.get(relative) == sha256_bytes(data), f"BBK pack SHA-256 mismatch: {name}")
-        files[name] = data
-    manifest = json.loads(files["manifest.json"])
-    require(manifest["source"] == revision, "BBK pack source revision mismatch")
-    require(manifest["model"] == "Fleetworks MoE" and manifest["checkpoint"] == CHECKPOINT,
-            "BBK pack does not declare the Fleetworks MoE checkpoint")
-    require(manifest["checkpoint_sha256"] == pins[f"models/bbk/{CHECKPOINT}"],
-            "BBK manifest checkpoint SHA-256 mismatch")
-    require(type(manifest["checkpoint_version"]) is int and manifest["checkpoint_version"] > 0,
-            "BBK manifest checkpoint version is invalid")
-    return files, manifest
-
-
-def check_cpu_venv(venv, root):
-    python = venv / "bin/python"
-    require((venv / "pyvenv.cfg").is_file() and python.is_file() and os.access(python, os.X_OK),
-            "Expected a pre-provisioned Python virtual environment")
-    home = root / "python-check"
-    home.mkdir(mode=0o700)
-    probe = subprocess.run(
-        [str(python), "-I", "-B", "-c",
-         "import json, sys, torch; print(json.dumps([sys.prefix, torch.__version__, torch.version.cuda]))"],
-        cwd=home, env={"HOME": str(home), "TMPDIR": str(home), "CUDA_VISIBLE_DEVICES": ""},
-        capture_output=True, text=True, timeout=30, check=False,
-    )
-    require(probe.returncode == 0, "Cannot import PyTorch from the supplied virtual environment")
-    prefix, version, cuda = json.loads(probe.stdout)
-    require(Path(prefix).resolve() == venv and isinstance(version, str) and version and cuda is None,
-            "Expected CPU PyTorch in the supplied virtual environment")
-    return version
 
 
 def rpc(session, op, args=None, *, registration=None):
@@ -286,10 +218,10 @@ def replace_scratch_checkpoint(model, data):
 
 def run_recovery(app, models, venv, revision, app_manifest_sha256, pack_sums_sha256):
     binary, binary_sha256, target = verify_companion(app, revision, app_manifest_sha256)
-    files, manifest = verified_pack(models, revision, pack_sums_sha256)
-    weights = files[CHECKPOINT]
-    checkpoint_sha256 = manifest["checkpoint_sha256"]
-    model_version = manifest["checkpoint_version"]
+    pack = verified_pack(models, revision, pack_sums_sha256)
+    weights = pack.files[CHECKPOINT]
+    checkpoint_sha256 = pack.manifest["checkpoint_sha256"]
+    model_version = pack.manifest["checkpoint_version"]
     venv = venv.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="fleetworks-bbk3-") as directory:
         root = Path(directory).resolve()
@@ -298,7 +230,7 @@ def run_recovery(app, models, venv, revision, app_manifest_sha256, pack_sums_sha
         state.mkdir(mode=0o700)
         model = state / "models/bbk"
         model.mkdir(parents=True)
-        for name, data in files.items():
+        for name, data in pack.files.items():
             (model / name).write_bytes(data)
         (model / "venv").symlink_to(venv, target_is_directory=True)
         checkpoint = model / CHECKPOINT
@@ -336,15 +268,6 @@ def run_recovery(app, models, venv, revision, app_manifest_sha256, pack_sums_sha
             "saved_history_and_request_replay": {"corrupt": ["initial"], "restored": ["initial", "corrupt"]},
             "phases": phases,
         }
-
-
-def hex_argument(length):
-    def parse(value):
-        value = value.lower()
-        if re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is None:
-            raise argparse.ArgumentTypeError(f"expected {length} hexadecimal characters")
-        return value
-    return parse
 
 
 def main():

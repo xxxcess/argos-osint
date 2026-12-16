@@ -234,6 +234,26 @@ impl AnalysisState {
         self.show_all_products = false;
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_next_publication(&mut self, job_id: &str) {
+        let Load::Ready(current) = &self.profile else {
+            panic!("expected the published dataset profile");
+        };
+        let mut next = current.clone();
+        next.revision.push_str("-updated");
+        let mut modal = self.product_modal.take().unwrap();
+        let Load::Ready(run) = &mut modal.run else {
+            panic!("expected a published analysis");
+        };
+        assert_eq!(run.scope.revision, current.revision);
+        run.job_id = job_id.to_owned();
+        run.scope.revision.clone_from(&next.revision);
+        modal.job_id.clone_from(&run.job_id);
+        modal.scope = Some(run.scope.clone());
+        self.use_profile(next);
+        self.product_modal = Some(modal);
+    }
+
     fn use_profile(&mut self, profile: DatasetRef) {
         if self
             .scope

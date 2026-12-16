@@ -6050,60 +6050,73 @@ mod tests {
         }
     }
 
+    const FIRST_FINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SECOND_FINDING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn leave_running_publication(
+        size: (f32, f32),
+        writing: bool,
+    ) -> (Runtime<State>, QaThreadScope) {
+        const RETURN: &str = "analysis-product-assistant-return";
+        let mut runtime = qa_drawer(size, None);
+        runtime.update(|state, _| {
+            assert!(state.seed_analysis_fixture("product-change"));
+            state.inbox.close();
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+            state.fixture_enable_guided_inbox();
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .extend([
+                    QA_TRIAGE_FEATURE.to_owned(),
+                    fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned(),
+                ]);
+            let modal = state.analysis.product_modal.as_mut().unwrap();
+            let crate::app::Load::Ready(run) = &mut modal.run else {
+                panic!("expected a published product fixture");
+            };
+            run.findings[0].id = Some(FIRST_FINDING.to_owned());
+            let mut next = run.findings[0].clone();
+            next.id = Some(SECOND_FINDING.to_owned());
+            next.title = "Distribution by carrier".to_owned();
+            run.findings.push(next);
+        });
+        runtime.frame(0.75);
+        press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
+        let first_scope = runtime.state.inbox_qa.selected_thread().unwrap().clone();
+        assert_eq!(first_scope.analysis_finding_id(), Some(FIRST_FINDING));
+        assert!(runtime.find(COMPOSER).is_some());
+        assert_eq!(
+            runtime.find("analysis-product-visual").is_some(),
+            size.0 >= 1050.0,
+        );
+        runtime.update(|state, _| {
+            let mut running = turn(QaTurnState::Running, 1);
+            running.thread = Some(first_scope.clone());
+            running.provisional_reply = writing.then(|| "First revision draft".to_owned());
+            state.inbox_qa.adopt(Some(running));
+        });
+        runtime.frame(1.5);
+        let shown = runtime.state.displayed_inbox_qa_turn().unwrap();
+        assert_eq!(shown.thread.as_ref(), Some(&first_scope));
+        assert_eq!(shown.provisional_reply.is_some(), writing);
+        press_disclosure(&mut runtime, RETURN, 1.75);
+        assert!(runtime.find("analysis-product-visual").is_some());
+        (runtime, first_scope)
+    }
+
     #[test]
     fn publication_assistant_keeps_late_replies_with_their_selected_finding() {
-        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        const RETURN: &str = "analysis-product-assistant-return";
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
-            let mut runtime = qa_drawer(size, None);
-            runtime.update(|state, _| {
-                assert!(state.seed_analysis_fixture("product-change"));
-                state.inbox.close();
-                state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
-                state.fixture_enable_guided_inbox();
-                state
-                    .connection
-                    .capabilities
-                    .as_mut()
-                    .unwrap()
-                    .features
-                    .extend([
-                        QA_TRIAGE_FEATURE.to_owned(),
-                        fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned(),
-                    ]);
-                let modal = state.analysis.product_modal.as_mut().unwrap();
-                let crate::app::Load::Ready(run) = &mut modal.run else {
-                    panic!("expected a published product fixture");
-                };
-                run.findings[0].id = Some(FIRST.to_owned());
-                let mut next = run.findings[0].clone();
-                next.id = Some(SECOND.to_owned());
-                next.title = "Distribution by carrier".to_owned();
-                run.findings.push(next);
-            });
-            runtime.frame(0.75);
-            press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
-            let first_scope = runtime.state.inbox_qa.selected_thread().unwrap().clone();
-            assert_eq!(first_scope.analysis_finding_id(), Some(FIRST));
-            assert!(runtime.find(COMPOSER).is_some());
-            assert_eq!(
-                runtime.find("analysis-product-visual").is_some(),
-                size.0 >= 1050.0,
-            );
-            runtime.update(|state, _| {
-                let mut running = turn(QaTurnState::Running, 1);
-                running.thread = Some(first_scope.clone());
-                state.inbox_qa.adopt(Some(running));
-            });
-            runtime.frame(1.5);
-            press_disclosure(&mut runtime, RETURN, 1.75);
-            assert!(runtime.find("analysis-product-visual").is_some());
+            let (mut runtime, first_scope) = leave_running_publication(size, false);
             runtime.update(|state, _| state.select_analysis_product_finding(1));
             runtime.frame(2.25);
             press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 2.5);
             let second_scope = runtime.state.inbox_qa.selected_thread().unwrap();
-            assert_eq!(second_scope.analysis_finding_id(), Some(SECOND));
+            assert_eq!(second_scope.analysis_finding_id(), Some(SECOND_FINDING));
             assert_eq!(first_scope.source(), second_scope.source());
 
             runtime.update(|state, _| {
@@ -6122,6 +6135,41 @@ mod tests {
             press_disclosure(&mut runtime, "analysis-product-assistant-evidence", 3.25);
             assert!(runtime.find(COMPOSER).is_none());
             assert!(runtime.find("analysis-finding-1-details").is_some());
+        }
+    }
+
+    #[test]
+    fn publication_assistant_isolates_the_same_finding_across_dataset_revisions() {
+        const NEXT: &str = "next-publication";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            for writing in [false, true] {
+                let (mut runtime, first_scope) = leave_running_publication(size, writing);
+                runtime.update(|state, _| state.analysis.fixture_next_publication(NEXT));
+                runtime.frame(2.25);
+                press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 2.5);
+                assert!(runtime.state.studio_assistant_matches(NEXT, FIRST_FINDING));
+                assert!(runtime.state.displayed_inbox_qa_turn().is_none());
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains("First revision"));
+                let selected = runtime.state.inbox_qa.selected_thread().unwrap().clone();
+                assert_ne!(first_scope.source(), selected.source());
+                runtime.update(|state, _| {
+                    let mut late = turn(QaTurnState::Answered, 3);
+                    late.reply = Some("First revision answer".to_owned());
+                    late.thread = Some(first_scope.clone());
+                    state.inbox_qa.adopt(Some(late));
+                });
+                runtime.frame(3.0);
+                assert_eq!(runtime.state.inbox_qa.selected_thread(), Some(&selected));
+                assert!(runtime.state.displayed_inbox_qa_turn().is_none());
+                assert!(runtime.find(COMPOSER).is_some());
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains("First revision"));
+            }
         }
     }
 

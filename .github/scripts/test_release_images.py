@@ -12,6 +12,28 @@ SPEC.loader.exec_module(release)
 
 
 class ImageScopeTests(unittest.TestCase):
+    def test_mirrored_build_inputs_are_pinned_for_both_architectures(self):
+        dockerfile = (release.ROOT / "deploy/Dockerfile").read_text()
+        inputs = set()
+        for line in dockerfile.splitlines():
+            if line.startswith(("# syntax=", "ARG NODE_IMAGE=")):
+                inputs.add(line.split("=", 1)[1])
+            elif line.startswith("FROM ") and "/" in line:
+                inputs.add(line.split()[1])
+        self.assertEqual(len(inputs), 6)
+        for image in inputs:
+            self.assertRegex(image, r"^mirror\.gcr\.io/[^@]+@sha256:[0-9a-f]{64}$")
+
+        workflows = release.ROOT / ".github/workflows"
+        containers = []
+        for name in ("atlas-bert", "fleetworks-inbox-qa-pack", "fleetworks-inbox-qa-evaluation"):
+            lines = (workflows / f"{name}.yml").read_text().splitlines()
+            pins = [line.strip() for line in lines if line.strip().startswith("container:")]
+            self.assertEqual(len(pins), 1, name)
+            containers.extend(pins)
+        self.assertEqual(len(set(containers)), 1)
+        self.assertRegex(containers[0], r"^container: mirror\.gcr\.io/library/python:3\.11-bookworm@sha256:[0-9a-f]{64}$")
+
     def args(self, directory, targets):
         return argparse.Namespace(targets=targets, revision="a" * 40, arch="amd64",
             registry="ghcr.io/synthetic", image_tag="review-1", version="0.2.1",

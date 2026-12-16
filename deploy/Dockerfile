@@ -1,11 +1,11 @@
-# syntax=docker/dockerfile:1
+# syntax=mirror.gcr.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-ARG NODE_IMAGE=node:24.22.1-bookworm-slim
+ARG NODE_IMAGE=mirror.gcr.io/library/node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c
 
 # The upstream runtime has no shell. Add only the static applet binary used
 # to load the root credential file before exec'ing SurrealDB.
-FROM busybox:1.37.0-uclibc AS secret_tools
-FROM surrealdb/surrealdb:v3.3.4@sha256:649a60a3b9c0177d9923c938e1c2563e48cde2a9d06ac2c0519714be719b02af AS surrealdb
+FROM mirror.gcr.io/library/busybox:1.37.0-uclibc@sha256:7aa3d3c53cc1ed823c6a5967ebaac87700a5b0766af45ff599dbca3506c8b072 AS secret_tools
+FROM mirror.gcr.io/surrealdb/surrealdb:v3.3.4@sha256:649a60a3b9c0177d9923c938e1c2563e48cde2a9d06ac2c0519714be719b02af AS surrealdb
 COPY --from=secret_tools /bin/busybox /busybox
 COPY --chmod=0555 deploy/start-surreal.sh /usr/local/bin/start-surreal
 ENTRYPOINT ["/busybox", "sh", "/usr/local/bin/start-surreal"]
@@ -56,7 +56,7 @@ WORKDIR /opt/fleetworks-web/apps/web-desktop
 USER node
 ENTRYPOINT ["node", "server.mjs"]
 
-FROM rust:1.95.0-bookworm AS build
+FROM mirror.gcr.io/library/rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=1
 ARG FLEETWORKS_CORE_CODEGEN_UNITS=256
@@ -96,7 +96,7 @@ RUN --mount=type=cache,id=fleetworks-registry-${TARGETARCH},target=/usr/local/ca
         --config "profile.release.package.argos-osint-core.opt-level=${FLEETWORKS_CORE_OPT_LEVEL}" \
     && install -D target/release/argos-api-host /out/argos-api-host
 
-FROM debian:bookworm-slim AS runtime
+FROM mirror.gcr.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libgcc-s1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
@@ -109,7 +109,7 @@ ENTRYPOINT ["/usr/local/bin/argos-api-host"]
 # Independent Linux search graph: load every workspace manifest but only the
 # contracts/search source. Native views and inference/core source do
 # not invalidate this compile or enter its selected dependency graph.
-FROM rust:1.95.0-bookworm AS search_build
+FROM mirror.gcr.io/library/rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS search_build
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=1
 ENV CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -144,7 +144,7 @@ RUN --mount=type=cache,id=fleetworks-registry-${TARGETARCH},target=/usr/local/ca
     cargo build --release --locked --no-default-features -p fleetworks-search-index \
     && install -D target/release/fleetworks-search-index /out/fleetworks-search-index
 
-FROM debian:bookworm-slim AS search-index
+FROM mirror.gcr.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS search-index
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libgcc-s1 \
     && rm -rf /var/lib/apt/lists/*

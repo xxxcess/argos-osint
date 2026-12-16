@@ -49,7 +49,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Match deploy/Dockerfile's Debian bookworm/glibc2.36 runtime. No QEMU or
     # Ubuntu24/glibc2.39 host binary is accepted as deployment-compatible.
-    container: python:3.11-bookworm
+    container: mirror.gcr.io/library/python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

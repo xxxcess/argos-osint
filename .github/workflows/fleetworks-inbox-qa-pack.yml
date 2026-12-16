@@ -39,7 +39,7 @@ jobs:
     name: Debian bookworm CPU worker
     if: endsWith(inputs.target, '-linux-gnu')
     runs-on: ${{ inputs.runner }}
-    container: python:3.11-bookworm
+    container: mirror.gcr.io/library/python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149
     timeout-minutes: ${{ inputs.probe-all-models && 85 || 60 }}
     steps:
       - &checkout

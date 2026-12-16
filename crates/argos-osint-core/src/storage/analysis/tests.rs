@@ -1153,11 +1153,14 @@ async fn finding_provenance_binds_metadata_and_preserves_legacy_receipts() {
         .await
         .unwrap()
         .unwrap();
-    assert!(legacy.findings[0].provenance.is_none());
+    assert_eq!(legacy.findings[0].provenance.as_ref(), Some(&unknown));
     let resolved = legacy.findings[0].resolved_provenance();
     assert_eq!(resolved.owner, UNKNOWN_PROVENANCE);
     assert_eq!(resolved.revision, UNKNOWN_PROVENANCE);
     assert_eq!(resolved.producer, FindingProducer::Unknown);
+    let visible = serde_json::to_value(&legacy).unwrap();
+    let coverage = &visible["findings"][0]["provenance"];
+    assert_eq!(coverage.get("coverage"), Some(&serde_json::Value::Null));
     let (_, resumed) = run_for_worker(&repo, &plan.job_id).await.unwrap().unwrap();
     assert_eq!(resumed.findings[0].id, inherited_id);
     assert_eq!(resumed.findings[0].provenance.as_ref(), Some(&unknown));

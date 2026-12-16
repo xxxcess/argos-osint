@@ -2266,6 +2266,13 @@ mod tests {
             press(&mut view, "analysis-guide-next");
             assert!(view.find("analysis-guide-next").is_none());
             assert!(view.find("analysis-guide-review-pulse").is_some());
+            assert!(view.find("analysis-guide-scope-pulse").is_some());
+            if view.find("analysis-guide-more").is_some() {
+                press(&mut view, "analysis-guide-more");
+                assert_eq!(view.state.analysis.guide_step, 3);
+                assert!(view.find("analysis-guide-review-pulse").is_none());
+                press(&mut view, "analysis-guide-back");
+            }
             press(&mut view, "analysis-guide-back");
             assert_eq!(view.state.analysis.guide_field, 1);
             assert!(view.state.analysis.last_request.is_none());
@@ -3222,7 +3229,9 @@ mod tests {
     fn studio_compact_evidence_returns_to_the_same_finding() {
         let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
         assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
-        assert!(runtime.find("analysis-studio-workspace").is_none());
+        assert!(runtime.find("analysis-studio-workspace").is_some());
+        assert!(runtime.find("analysis-evidence-dialog").is_some());
+        assert!(runtime.find("evidence-inspector-evidence").is_none());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("analysis-studio-evidence-source")
                 && element.text.as_deref().is_some_and(|text| {

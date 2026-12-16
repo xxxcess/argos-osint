@@ -152,14 +152,29 @@ pub(super) fn view(
 ) -> El {
     let rows = profile.rows_profiled;
     let count = profile.columns.len();
-    let last = if rows == 0 || count == 0 { 0 } else { 2 };
+    const CHOICES_PER_SLIDE: usize = 3;
+    let mut choices = profile
+        .products
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.status,
+                ProductStatus::Recommended | ProductStatus::Available
+            )
+        })
+        .collect::<Vec<_>>();
+    choices.sort_by_key(|p| p.status != ProductStatus::Recommended);
+    let mut titles = vec!["Which fields have values?"];
+    if rows != 0 && count != 0 {
+        titles.push("How complete is this field?");
+        titles.resize(
+            2 + choices.len().div_ceil(CHOICES_PER_SLIDE).max(1),
+            "What can we ask next?",
+        );
+    }
+    let last = titles.len() - 1;
     let step = state.analysis.guide_step.min(last);
-    let titles = [
-        "Which fields have values?",
-        "How complete is this field?",
-        "What can we ask next?",
-    ];
-    let Some(chapter) = crate::presentation::Chapter::at(&titles[..=last], step) else {
+    let Some(chapter) = crate::presentation::Chapter::at(&titles, step) else {
         return rune::col();
     };
     let progress =
@@ -173,7 +188,11 @@ pub(super) fn view(
                 .finish(MetalFinish::Gunmetal)
                 .on_press(move |state: &mut State| {
                     state.analysis.guide_step = previous;
-                    state.reveal_control("analysis-guide-next");
+                    state.reveal_control(if previous >= 2 {
+                        "analysis-guide-more"
+                    } else {
+                        "analysis-guide-next"
+                    });
                 })
                 .build(kit, preferences, None),
         );
@@ -253,19 +272,13 @@ pub(super) fn view(
         }
     } else {
         let mut shown = false;
-        for product in profile
-            .products
-            .iter()
-            .filter(|p| p.status == ProductStatus::Recommended)
-            .chain(
-                profile
-                    .products
-                    .iter()
-                    .filter(|p| p.status == ProductStatus::Available),
-            )
-            .take(3)
+        for product in choices
+            .into_iter()
+            .skip((step - 2) * CHOICES_PER_SLIDE)
+            .take(CHOICES_PER_SLIDE)
         {
             let lens = product.lens;
+            let (icon, _, scope) = super::identity(lens);
             let resume = state.analysis.current_run(lens).is_some();
             card = card.child(
                 rune::row()
@@ -273,8 +286,19 @@ pub(super) fn view(
                     .min_w(0.0)
                     .center_y()
                     .gap(10.0)
-                    .child(super::avatar(super::identity(lens).0, kit))
-                    .child(line(question(lens), kit).min_w(0.0).grow(1.0).wrap())
+                    .child(super::avatar(icon, kit))
+                    .child(
+                        rune::col()
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .gap(3.0)
+                            .child(line(question(lens), kit).wrap())
+                            .child(
+                                quiet(format!("{} · {scope}", lens.label()), kit)
+                                    .key(format!("analysis-guide-scope-{}", lens.id()))
+                                    .wrap(),
+                            ),
+                    )
                     .child(
                         ActionButton::new("Review")
                             .key(format!("analysis-guide-review-{}", lens.id()))
@@ -299,7 +323,7 @@ pub(super) fn view(
                 .key("analysis-guide-skip")
                 .finish(MetalFinish::Gunmetal)
                 .on_press(move |state: &mut State| {
-                    state.analysis.guide_step = last;
+                    state.analysis.guide_step = 2;
                     state.reveal_control("analysis-guide-back");
                 })
                 .build(kit, preferences, None),
@@ -311,13 +335,17 @@ pub(super) fn view(
         .child(rune::el().grow(1.0));
     if let Some(next) = chapter.next() {
         controls = controls.child(
-            ActionButton::new("Next")
-                .key("analysis-guide-next")
+            ActionButton::new(if step >= 2 { "More lenses" } else { "Next" })
+                .key(if step >= 2 {
+                    "analysis-guide-more"
+                } else {
+                    "analysis-guide-next"
+                })
                 .icon(&icons::CHEVRON_RIGHT)
                 .finish(MetalFinish::GoldCta)
                 .on_press(move |state: &mut State| {
                     state.analysis.guide_step = next;
-                    state.reveal_control(if next == last {
+                    state.reveal_control(if next >= 2 {
                         "analysis-guide-back"
                     } else {
                         "analysis-guide-next"

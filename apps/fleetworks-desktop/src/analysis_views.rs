@@ -225,7 +225,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
     let content = match state.analysis.data {
         Some(DataPage::Import) => import_page(state, preferences, kit),
         Some(DataPage::Profile) => {
-            if let Some(journey) = exploration::page(state, cx, preferences, kit) {
+            if let Some(journey) = exploration::page(state, cx, preferences, kit, layers) {
                 return journey;
             }
             profile_page(state, cx, preferences, kit)

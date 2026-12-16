@@ -30,7 +30,6 @@ use crate::app::Load;
 use crate::app::State;
 use crate::connection::RequestTask;
 use crate::evidence_inspector;
-use crate::evidence_inspector::Tab;
 
 use super::DataPage;
 use super::ProductModal;
@@ -152,7 +151,6 @@ pub(crate) struct StudioView {
     pub(crate) graph_extended: bool,
     pub(crate) filter: Option<usize>,
     pub(crate) evidence_opener: Option<String>,
-    pub(crate) inspector_tab: Tab,
     pub(crate) findings_query: rune::TextEdit,
     pub(crate) show_menu: bool,
     pub(crate) show_findings: bool,
@@ -172,13 +170,11 @@ impl StudioView {
         self.graph_extended = false;
         self.filter = None;
         self.evidence_opener = None;
-        self.inspector_tab = Tab::Evidence;
         self.show_filters = false;
     }
 
     pub(crate) fn inspect_evidence(&mut self, opener: &str, tx: &mut Tx) {
         self.evidence_opener = Some(opener.to_owned());
-        self.inspector_tab = Tab::Evidence;
         tx.focus(EVIDENCE_BACK_KEY, tx.focus_visible());
     }
 
@@ -491,7 +487,7 @@ impl State {
                 table: exploration.studio.table,
                 focused: exploration.studio.focus,
                 inspect_evidence: exploration.studio.evidence_opener.is_some(),
-                assistant_was_open: exploration.studio.inspector_tab == Tab::Assistant,
+                assistant_was_open: false,
                 selection_fingerprint,
                 graph_node_fingerprint: node_fingerprint,
                 scroll_y: exploration.scroll_y.get() as u32,
@@ -642,19 +638,6 @@ impl State {
                 .is_some_and(|exploration| exploration.studio.evidence_opener.is_some())
     }
 
-    pub(crate) fn studio_owns_assistant_surface(&self) -> bool {
-        self.analysis
-            .exploration
-            .as_ref()
-            .is_some_and(|exploration| exploration.studio.evidence_opener.is_some())
-            && self.active_studio_finding().is_some_and(|(run, finding)| {
-                finding
-                    .id
-                    .as_deref()
-                    .is_some_and(|id| self.studio_assistant_matches(&run.job_id, id))
-            })
-    }
-
     pub(crate) fn restore_studio_scroll(&self, tx: &mut Tx) {
         if let Some(exploration) = &self.analysis.exploration {
             tx.scroll_to_y("analysis-exploration-scroll", exploration.scroll_y.get());
@@ -690,12 +673,6 @@ impl State {
         }
     }
 
-    pub(crate) fn show_studio_evidence(&mut self, _: &mut Tx) {
-        if let Some(exploration) = &mut self.analysis.exploration {
-            exploration.studio.inspector_tab = Tab::Evidence;
-        }
-    }
-
     pub(crate) fn open_studio_assistant(&mut self, tx: &mut Tx) {
         let Some((run, finding)) = self.active_studio_finding() else {
             return;
@@ -710,21 +687,14 @@ impl State {
             .analysis_source_title(run)
             .unwrap_or_else(|| run.lens.label().to_owned());
         let selection = (id.to_owned(), finding.title.clone());
-        if !self.studio_assistant_matches(&source.id, id)
-            && !self.explain_analysis_selection(
-                &source,
-                &title,
-                Some((&selection.0, &selection.1)),
-                tx,
-            )
-        {
-            return;
-        }
-        if let Some(exploration) = &mut self.analysis.exploration {
-            exploration
-                .studio
-                .inspect_evidence(crate::analysis::ASK_PRODUCT, tx);
-            exploration.studio.inspector_tab = Tab::Assistant;
+        let route = self.workspace_route();
+        if self.open_analysis_assistant_route(
+            &source,
+            &title,
+            Some((&selection.0, &selection.1)),
+            tx,
+        ) {
+            self.set_workspace_return(route, crate::analysis::ASK_PRODUCT.to_owned());
         }
     }
 
@@ -1060,11 +1030,6 @@ impl State {
                 }
             }
             state.refresh_active_studio_review();
-            if state.studio_assistant_open() && !state.studio_owns_assistant_surface() {
-                // The old thread retains its own history. Retire the visible binding
-                // when this snapshot can no longer resolve its finding.
-                state.retire_studio_assistant();
-            }
         });
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.request = task;
@@ -1167,7 +1132,6 @@ impl State {
             table: false,
             compare_finding: None,
             from_inbox: false,
-            ask_on_load: false,
             require_publication: true,
             job_id: publication.job_id.clone(),
             scope: Some(snapshot.run.scope.clone()),

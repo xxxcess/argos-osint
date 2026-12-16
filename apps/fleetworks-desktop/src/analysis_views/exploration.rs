@@ -45,9 +45,7 @@ use crate::views::count_with_total;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
-use crate::workspace_navigation::{
-    WorkspacePanes, INSPECTOR_WIDTH, NAVIGATOR_WIDTH, WINDOW_PADDING,
-};
+use crate::workspace_navigation::{WorkspacePanes, NAVIGATOR_WIDTH, WINDOW_PADDING};
 
 use super::counts;
 use super::visuals;
@@ -96,6 +94,7 @@ pub(super) fn page(
     cx: &Cx<State>,
     preferences: ViewPreferences,
     kit: &Kit,
+    layers: &mut Vec<El>,
 ) -> Option<El> {
     let exploration = state
         .analysis
@@ -170,20 +169,15 @@ pub(super) fn page(
             .as_ref()
             .map(|error| quiet(error, kit).role("alert").wrap()),
     );
-    let inspector_requested = state.studio_inspector_open();
     let window = cx.layout_size("app-shell").map_or(640.0, |size| size[0]);
-    let layout = WorkspacePanes::measure(window, width, inspector_requested);
-    let show_inspector = matches!(
-        layout,
-        WorkspacePanes::ResultAndInspector | WorkspacePanes::All
-    );
+    let layout = WorkspacePanes::measure(window, width, false);
     let show_navigator = !exploration.studio.focus
         && matches!(
             layout,
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
         );
     let inspector = exploration.snapshot.as_ref().and_then(|snapshot| {
-        if !inspector_requested {
+        if !state.studio_inspector_open() || state.analysis.product_modal.is_some() {
             return None;
         }
         let phase = exploration
@@ -199,9 +193,6 @@ pub(super) fn page(
             preferences,
             kit,
         );
-        let assistant = state
-            .studio_assistant_open()
-            .then(|| crate::inbox_qa::assistant_tab_panel(state, cx, kit, preferences, false));
         let source = quiet(
             format!(
                 "{} · Revision {} · Run {}",
@@ -211,42 +202,49 @@ pub(super) fn page(
         )
         .key("analysis-studio-evidence-source")
         .wrap_anywhere();
-        Some(evidence_inspector::view(
-            "Back to analysis",
-            source,
-            evidence,
-            assistant,
-            exploration.studio.inspector_tab,
+        let height = cx
+            .layout_size("native-canvas")
+            .map_or(480.0, |size| size[1]);
+        Some(
+            rune::col()
+                .key("evidence-inspector")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(source)
+                .child(
+                    crate::views::scroll_contents(evidence, "evidence-inspector-scroll")
+                        .h((height - 244.0).clamp(100.0, 480.0)),
+                )
+                .child(
+                    ActionButton::new("Back to analysis")
+                        .key(evidence_inspector::RETURN_KEY)
+                        .icon(&icons::CHEVRON_LEFT)
+                        .on_press_tx(State::close_studio_inspector)
+                        .build(kit, preferences, None),
+                ),
+        )
+    });
+    if let Some(body) = inspector {
+        layers.extend(ui_components::dialog_layers(
+            "analysis-evidence",
+            "Evidence",
+            680.0,
+            body,
+            true,
             State::close_studio_inspector,
-            State::show_studio_evidence,
             preferences,
             kit,
-        ))
-    });
-    if inspector_requested && !show_inspector {
-        if let Some(inspector) = inspector {
-            return Some(
-                rune::row()
-                    .key("analysis-studio-shell")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .w_full()
-                    .child(inspector.grow(1.0).h_full()),
-            );
-        }
+            ui_components::DialogStyle::Lesson,
+        ));
     }
     let body = if let Some(snapshot) = &exploration.snapshot {
-        let inspector_space = if show_inspector {
-            INSPECTOR_WIDTH + 8.0
-        } else {
-            0.0
-        };
         body.child(progress(
             state,
             exploration,
             snapshot,
             show_navigator,
-            width - WINDOW_PADDING - inspector_space,
+            width - WINDOW_PADDING,
             preferences,
             kit,
         ))
@@ -271,8 +269,7 @@ pub(super) fn page(
                     .on_scroll_offset(move |position| scroll_y.set(position.offset[1]))
                     .h_full()
                     .min_w(0.0),
-            )
-            .children(inspector.map(|inspector| inspector.w(INSPECTOR_WIDTH).h_full())),
+            ),
     )
 }
 
@@ -1982,7 +1979,6 @@ fn evidence_content(
         .key("analysis-studio-evidence-inspector")
         .min_w(0.0)
         .gap(8.0)
-        .child(section_name("Evidence", kit))
         .child(title_label(&finding.title, kit));
     let selected = view.selected_mark;
     let mut source_mark = None;

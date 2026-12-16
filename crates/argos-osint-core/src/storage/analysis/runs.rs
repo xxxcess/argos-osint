@@ -603,6 +603,59 @@ pub async fn latest_publications(
     Ok(published)
 }
 
+/// Check recent private publications in the exact scope for a cited row.
+pub async fn published_evidence_cites(
+    repo: &Repository,
+    authority_scope: &str,
+    activity_scope: &ActivityScope,
+    scope: &AnalysisScope,
+    row_id: &str,
+) -> Result<bool> {
+    const LIMIT: i64 = 8;
+    scope.validate()?;
+    jobs_view::validate_activity_scope(authority_scope, activity_scope)?;
+    let source = source_key(scope)?;
+    let scopes = compatible_scope_keys(scope)?;
+    let membership = jobs_view::activity_membership();
+    let private = jobs_view::activity_private();
+
+    #[derive(SurrealValue)]
+    struct Publication {
+        payload: String,
+    }
+
+    let mut output = repo.db().query(format!(
+            "SELECT id, saved_at, payload FROM analysis_run
+             WHERE owner=$activity_node AND source_hash=$source AND scope_hash IN $scopes AND published=true
+             AND type::record('job', record::id(id)).state='completed'
+             AND !record::exists(type::record('job_retirement', record::id(id)))
+             AND ({membership}) AND ({private}) ORDER BY saved_at DESC, id ASC LIMIT $limit"
+        ))
+        .bind(("source", source))
+        .bind(("scopes", scopes))
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", activity_scope.deployment_id.clone()))
+        .bind(("activity_node", activity_scope.workstation_id.clone()))
+        .bind(("limit", LIMIT))
+        .await?
+        .check()?;
+    let publications: Vec<Publication> = output.take(0)?;
+    for publication in publications {
+        let run: AnalysisRun = serde_json::from_str(&publication.payload)?;
+        if run.scope == *scope
+            && run.findings.iter().any(|finding| {
+                finding
+                    .collected_evidence_ids()
+                    .iter()
+                    .any(|id| id == row_id)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Find the longest reusable stage prefix, including interrupted checkpoints.
 pub async fn reusable_run(
     repo: &Repository,

@@ -8,11 +8,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use argos_osint_core::storage::open::Target;
+use argos_osint_core::storage::repo::Repository;
+use argos_osint_core::storage::server;
 use fleetworks_contracts::analysis::{
     AnalysisRequest, AnalysisResponse, AnalysisRun, AnalysisScope, CsvDelimiter, DatasetKey,
-    DatasetProfile, EvidenceResolution, EvidenceUnavailableReason, FindingData, FindingProducer,
-    FindingRole, Lens, RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus,
-    Verification, VerificationReceipt,
+    DatasetProfile, EvidenceUnavailableReason, FindingData, FindingProducer, FindingRole, Lens,
+    RunMode, RunStatus, SelectionProducer, SelectionStage, Stage, StageStatus, Verification,
+    VerificationReceipt,
 };
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;
@@ -205,8 +208,60 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
         assert_eq!(provenance.owner, owner);
         assert_eq!(provenance.revision, run.scope.revision);
         assert_eq!(provenance.method, finding.method);
-        assert_eq!(provenance.roles, roles);
         assert_eq!(provenance.evidence_ids, finding.collected_evidence_ids());
+        assert_eq!(provenance.coverage, finding.coverage);
+        // A model may have selected this run while a different engine
+        // calculated a specific finding. These fixtures bind the inputs
+        // in source-column order, independent of the requested order.
+        match finding.method.as_str() {
+            "Field-value Jaccard over blocked candidate pairs v1"
+            | "Ranked Jaccard candidates v1"
+            | "Bipartite attribute membership v1"
+            | "SurrealDB one-hop directed graph degree" => {
+                let fields: &[&str] = if run.scope.fields == ["d", "e"] {
+                    &["d", "e"]
+                } else {
+                    assert_eq!(run.scope.fields, ["address", "contact_domain", "tax_id"]);
+                    // Only the two shared attributes seed the top-pair neighborhood.
+                    if matches!(
+                        finding.method.as_str(),
+                        "Bipartite attribute membership v1"
+                            | "SurrealDB one-hop directed graph degree"
+                    ) {
+                        &["address", "contact_domain"]
+                    } else {
+                        &["address", "tax_id", "contact_domain"]
+                    }
+                };
+                let attributes: Vec<_> = fields
+                    .iter()
+                    .map(|name| FindingRole::new("attribute".into(), (*name).into()))
+                    .collect();
+                assert_eq!(provenance.roles, attributes);
+                let expected = if finding.method == "SurrealDB one-hop directed graph degree" {
+                    FindingProducer::SurrealDbGraph
+                } else {
+                    FindingProducer::DeterministicAnalysis
+                };
+                assert_eq!(provenance.producer, expected);
+                continue;
+            }
+            "MiniLM cosine similarity v1" | "Text token Jaccard v1" => {
+                let [role] = provenance.roles.as_slice() else {
+                    panic!("one text input required")
+                };
+                assert_eq!(role.role, "text");
+                assert!(run.scope.fields.contains(&role.field));
+                let expected = if finding.method == "MiniLM cosine similarity v1" {
+                    FindingProducer::MiniLmTextEmbedding
+                } else {
+                    FindingProducer::DeterministicAnalysis
+                };
+                assert_eq!(provenance.producer, expected);
+                continue;
+            }
+            _ => assert_eq!(provenance.roles, roles),
+        }
         if expect_neural {
             assert!(
                 matches!(provenance.producer, FindingProducer::NeuralPolicy { .. }),
@@ -217,37 +272,12 @@ fn assert_finding_provenance(run: &AnalysisRun, owner: &str, expect_neural: bool
     }
 }
 
-fn classify_evidence_result(
-    result: Result<AnalysisResponse, ClientError>,
-    row_id: &str,
-    revision: &str,
-) -> EvidenceResolution {
-    match result {
-        Ok(AnalysisResponse::Evidence(row)) => EvidenceResolution::available(row),
-        Ok(AnalysisResponse::EvidenceUnavailable {
-            reason,
-            row_id,
-            revision,
-        }) => EvidenceResolution::unavailable(reason, row_id, revision),
-        Err(ClientError::Status(409)) => EvidenceResolution::unavailable(
-            EvidenceUnavailableReason::RevisionChanged,
-            row_id.to_owned(),
-            revision.to_owned(),
-        ),
-        Err(ClientError::Status(401 | 403 | 404)) => EvidenceResolution::unavailable(
-            EvidenceUnavailableReason::SourceExpiredOrRemoved,
-            row_id.to_owned(),
-            revision.to_owned(),
-        ),
-        other => panic!("unexpected evidence response: {other:?}"),
-    }
-}
-
 async fn verify_delivery_recovery(
     base: &Client,
     client: &Client,
     registration: &RegisteredContext,
     snapshot: studio_regression::StudioSnapshot,
+    expired: AnalysisRequest,
 ) {
     // Recover with only the original request, as if the caller lost the acknowledgement.
     // A newer explicit run has already inspected the same revision.
@@ -327,30 +357,43 @@ async fn verify_delivery_recovery(
         verify_analysis_latest(client, run).await;
     }
 
-    // EVD-3: Expired/removed evidence source reports explicit Unavailable with no substitution.
-    let expired_scope = AnalysisScope::new(
-        DatasetKey::Csv {
-            id: "expired-removed-dataset".to_owned(),
-        },
-        "expired-revision".to_owned(),
-    );
-    let expired_resolution = classify_evidence_result(
+    // A previously accessible citation now resolves to the original row's unavailable status.
+    let AnalysisRequest::Evidence { scope, row_id } = &expired else {
+        panic!("expected an expired evidence request");
+    };
+    assert_eq!(
         client
-            .analysis(AnalysisRequest::Evidence {
-                scope: expired_scope,
-                row_id: "1".to_owned(),
-            })
+            .analysis(AnalysisRequest::Dataset(scope.dataset.clone()))
             .await,
-        "1",
-        "expired-revision",
+        Err(ClientError::Status(404))
     );
     assert_eq!(
-        expired_resolution,
-        EvidenceResolution::unavailable(
-            EvidenceUnavailableReason::SourceExpiredOrRemoved,
-            "1".to_owned(),
-            "expired-revision".to_owned(),
-        )
+        client.analysis(expired.clone()).await,
+        Ok(AnalysisResponse::EvidenceUnavailable {
+            reason: EvidenceUnavailableReason::SourceExpiredOrRemoved,
+            row_id: row_id.clone(),
+            revision: scope.revision.clone(),
+        })
+    );
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Evidence {
+                scope: scope.clone(),
+                row_id: "never-cited".to_owned(),
+            })
+            .await,
+        Err(ClientError::Status(404))
+    );
+    let mut adjacent = scope.clone();
+    adjacent.order_field = Some("unpublished-order".to_owned());
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Evidence {
+                scope: adjacent,
+                row_id: row_id.clone(),
+            })
+            .await,
+        Err(ClientError::Status(404))
     );
 
     // EVD-5: Owner switch leaks zero citations, runs, or publications.
@@ -362,6 +405,7 @@ async fn verify_delivery_recovery(
     .await;
     assert_ne!(context.workstation_id, registration.workstation_id);
     let other = base.with_registered_context(&context).unwrap();
+    assert_eq!(other.analysis(expired).await, Err(ClientError::Status(404)));
     assert_eq!(
         other.analysis(job.clone()).await,
         Err(ClientError::Status(404))
@@ -392,25 +436,15 @@ async fn verify_delivery_recovery(
             other.analysis(request.clone()).await,
             Err(ClientError::Status(404))
         );
-        // Revision change: explicit Unavailable (409), zero stale substitution.
+        // Revision change still returns the conflict without a replacement row.
         let mut changed_rev = request.clone();
-        let AnalysisRequest::Evidence { scope, row_id } = &mut changed_rev else {
+        let AnalysisRequest::Evidence { scope, .. } = &mut changed_rev else {
             panic!("expected evidence request");
         };
         scope.revision = "changed-revision-v2".to_owned();
-        let row_id = row_id.clone();
-        let changed_resolution = classify_evidence_result(
-            client.analysis(changed_rev).await,
-            &row_id,
-            "changed-revision-v2",
-        );
         assert_eq!(
-            changed_resolution,
-            EvidenceResolution::unavailable(
-                EvidenceUnavailableReason::RevisionChanged,
-                row_id,
-                "changed-revision-v2".to_owned(),
-            )
+            client.analysis(changed_rev).await,
+            Err(ClientError::Status(409))
         );
         // Authorized owner on pinned revision still resolves exact row.
         assert_eq!(
@@ -453,7 +487,10 @@ async fn verify_delivery_recovery(
 
 #[tokio::test]
 async fn dataset_studio_csv_products_survive_restart() {
-    let home = tempfile::tempdir().expect("isolated companion home");
+    let home = tempfile::Builder::new()
+        .prefix("studio-evidence-")
+        .tempdir()
+        .expect("isolated companion home");
     let data = tempfile::tempdir().expect("isolated fixtures");
     let state_dir = home.path().join("state");
     let start = || async {
@@ -482,10 +519,46 @@ async fn dataset_studio_csv_products_survive_restart() {
         &registration.registration_id,
     ))
     .await;
+    let supplier = snapshot
+        .runs
+        .iter()
+        .find(|run| run.lens == Lens::EntityLinkReview)
+        .expect("saved supplier publication");
+    let row_id = supplier
+        .findings
+        .iter()
+        .filter(|finding| finding.stage == Stage::Analyze)
+        .find_map(|finding| finding.collected_evidence_ids().into_iter().next())
+        .expect("supplier evidence citation");
+    let expiry = AnalysisRequest::Evidence {
+        scope: supplier.scope.clone(),
+        row_id: row_id.clone(),
+    };
+    let AnalysisResponse::Evidence(row) = client.analysis(expiry.clone()).await.unwrap() else {
+        panic!("supplier evidence must be readable before expiry");
+    };
+    assert_eq!(row.id, row_id);
     drop(client);
     drop(base);
     assert!(ipc.shutdown("studio-restart").await.unwrap().checkpointed);
 
+    // Only the test owns this database. Remove the source descriptor while its
+    // companion is down, leaving the committed publication and row references.
+    let DatasetKey::Csv { id } = &supplier.scope.dataset else {
+        panic!("expected a supplier CSV source");
+    };
+    // RocksDB background tasks can retain the exclusive lock after the
+    // repository drops. Complete expiry in a separate process before restart.
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(home.path())
+        .env("STUDIO_EXPIRY_ID", id)
+        .env("STUDIO_EXPIRY_OWNER", &registration.workstation_id)
+        .args(["--ignored", "--exact", "expire_test_source", "--nocapture"])
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
     let restarted = start().await;
     let base = Client::from_local_ipc(Arc::clone(&restarted));
     let client = base.with_registered_context(&registration).unwrap();
@@ -494,6 +567,7 @@ async fn dataset_studio_csv_products_survive_restart() {
         &client,
         &registration,
         snapshot,
+        expiry,
     ))
     .await;
     drop(client);
@@ -505,4 +579,41 @@ async fn dataset_studio_csv_products_survive_restart() {
             .unwrap()
             .checkpointed
     );
+}
+
+#[tokio::test]
+#[ignore = "private source-expiry step run by dataset_studio_csv_products_survive_restart"]
+async fn expire_test_source() {
+    let home = std::env::current_dir().unwrap();
+    assert!(home
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("studio-evidence-"));
+    let state_dir = home.join("state");
+    for dir in [&state_dir, &state_dir.join("surreal")] {
+        assert!(tokio::fs::symlink_metadata(dir).await.unwrap().is_dir());
+    }
+    let id = std::env::var("STUDIO_EXPIRY_ID").unwrap();
+    let owner = std::env::var("STUDIO_EXPIRY_OWNER").unwrap();
+    {
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: state_dir.join("surreal"),
+            },
+            server::NS,
+            server::DB,
+        )
+        .await
+        .unwrap();
+        repo.db()
+            .query("DELETE type::record('analysis_dataset', $dataset) WHERE owner=$owner")
+            .bind(("dataset", id))
+            .bind(("owner", owner))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+    }
 }

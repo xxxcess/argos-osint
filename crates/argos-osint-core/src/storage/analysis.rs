@@ -34,8 +34,9 @@ pub use profile::{
 };
 pub use runs::{
     insert_confirmed_build_in, insert_exploration_in, insert_run_in, latest_exploration,
-    latest_publications, latest_run, read_build_attempt, read_exploration, read_run, reusable_run,
-    run_for_worker, save_run_for_worker,
+    latest_publications, latest_run, published_evidence_cites, read_build_attempt,
+    read_exploration, read_run, resolve_evidence, reusable_run, run_for_worker,
+    save_run_for_worker,
 };
 
 pub const SCHEMA: &str = concat!(

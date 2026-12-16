@@ -24,6 +24,8 @@ use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::CsvUploadRequest;
 use fleetworks_contracts::analysis::DatasetProfile;
+use fleetworks_contracts::analysis::EvidenceResolution;
+use fleetworks_contracts::analysis::EvidenceUnavailableReason;
 use fleetworks_contracts::analysis::ExplorationContext;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildPlan;
@@ -223,12 +225,44 @@ impl LocalGateway {
                 }
                 AnalysisResponse::Latest(latest)
             }
-            AnalysisRequest::Evidence { scope, row_id } => AnalysisResponse::Evidence(
-                analysis::evidence(repo, owner, &scope, &row_id)
+            AnalysisRequest::Evidence { scope, row_id } => {
+                match analysis::resolve_evidence(repo, owner, &scope, &row_id)
                     .await
                     .map_err(analysis_error)?
-                    .ok_or_else(crate::missing)?,
-            ),
+                {
+                    EvidenceResolution::Available { row } => AnalysisResponse::Evidence(row),
+                    EvidenceResolution::Unavailable {
+                        reason: EvidenceUnavailableReason::RevisionChanged,
+                        ..
+                    } => return Err(analysis_error(analysis::ScopeError::SourceChanged.into())),
+                    EvidenceResolution::Unavailable {
+                        reason,
+                        row_id,
+                        revision,
+                    } => {
+                        let activity_scope =
+                            activity::scope_for_request(repo, &context, None).await?;
+                        if !analysis::published_evidence_cites(
+                            repo,
+                            context.scope_id(),
+                            &activity_scope,
+                            &scope,
+                            &row_id,
+                        )
+                        .await
+                        .map_err(analysis_error)?
+                        {
+                            return Err(crate::missing().into());
+                        }
+                        AnalysisResponse::EvidenceUnavailable {
+                            reason,
+                            row_id,
+                            revision,
+                        }
+                    }
+                    _ => return Err(crate::missing().into()),
+                }
+            }
             AnalysisRequest::UploadStart(request) => {
                 self.begin_analysis_upload(&context, request).await?
             }

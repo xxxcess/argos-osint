@@ -51,8 +51,11 @@ jobs:
     runs-on: ${{ matrix.platform.os }}
     # Only scoped Linux x86 runs both the backend and the CSV smoke check.
     # Reserve 90 + 12 minutes plus three minutes for setup and cleanup.
+    # The full Linux x86 matrix reached desktop tests at minute 90 on a cold build.
     timeout-minutes: >-
       ${{ matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 150 ||
+          matrix.platform.os == 'ubuntu-24.04' && !inputs.scoped &&
+          !contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) && 120 ||
           matrix.platform.os == 'ubuntu-24.04' && inputs.scoped && 105 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

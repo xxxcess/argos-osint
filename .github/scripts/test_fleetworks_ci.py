@@ -108,6 +108,8 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         job = self.job("embedded.yml", "embedded")
         budget = job.split("    steps:", 1)[0]
         self.assertIn("matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 150 ||", budget)
+        self.assertIn("matrix.platform.os == 'ubuntu-24.04' && !inputs.scoped &&", budget)
+        self.assertIn("""!contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) && 120 ||""", budget)
         self.assertIn("matrix.platform.os == 'ubuntu-24.04' && inputs.scoped && 105 || 90", budget)
         self.assertIn("Verify affected embedded backend\n        timeout-minutes: 90", job)
         smoke = job.split("- name: Verify CSV import and report timings")[1]

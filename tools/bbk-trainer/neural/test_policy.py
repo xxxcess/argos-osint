@@ -248,6 +248,46 @@ class PolicyTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "training-only critic state"):
                     serve(args)
 
+    def test_benchmark_worker_scopes_temporal_history_to_one_match_and_unit(self):
+        variant = "cnn-gnn-gru-tcn"
+        policy = Policy(variant)
+        infer = policy.forward
+        history = []
+
+        def record(frame, steps, previous, **options):
+            logits, next_state = infer(frame, steps, previous, **options)
+            history.append((previous, next_state))
+            return logits, next_state
+
+        forced = decision(5, game=10, turn=2)
+        forced["actions"] = forced["actions"][:1]
+        forced["forced"] = True
+        rows = [
+            decision(3, game=10),
+            decision(4, game=10, observer="P1-K2", turn=1),
+            forced,
+            decision(5, game=11),
+            decision(6, game=11, observer="P1-K2", turn=1),
+        ]
+        replies = io.StringIO()
+        args = SimpleNamespace(checkpoint=None, variant=variant, live=False, sample_seed=None)
+        wire = "\n".join(map(json.dumps, rows))
+        with (
+            patch("runner.load_checkpoint", return_value=policy),
+            patch.object(policy, "forward", side_effect=record),
+            patch("sys.stdin", io.StringIO(wire)),
+            patch("sys.stdout", replies),
+        ):
+            serve(args)
+
+        self.assertEqual(len(history), len(rows))
+        for index in (0, 1, 3, 4):
+            self.assertIsNone(history[index][0])
+        self.assertIs(history[2][0], history[0][1])
+        selected = [json.loads(line)["selected"] for line in replies.getvalue().splitlines()]
+        self.assertEqual(selected[2], 0)
+        self.assertTrue(all(0 <= result < len(row["actions"]) for result, row in zip(selected, rows, strict=True)))
+
     def test_variant_backbones_are_identical_and_each_active_layer_gets_gradients(self):
         params = None
         for variant in VARIANTS:

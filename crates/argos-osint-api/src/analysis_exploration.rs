@@ -1,5 +1,6 @@
 //! Admission and recovery for one bounded dataset journey.
 
+use argos_osint_core::analysis::decoding;
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_context;
 use axum::http::StatusCode;
@@ -12,7 +13,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::analysis_error;
-use super::builds::profile_key;
 use super::plan_stages;
 use super::request_conflict;
 use super::AnalysisAdmission;
@@ -84,6 +84,12 @@ impl LocalGateway {
                     .read_exploration_job(context, previous_job_id)
                     .await?
                     .ok_or_else(crate::missing)?;
+                if prior.run.decoding != decoding() {
+                    return Err(DispatchError::new(
+                        StatusCode::CONFLICT,
+                        "Dataset decoding changed. Start a new exploration.",
+                    ));
+                }
                 let scope = AnalysisScope::new(
                     prior.run.scope.dataset.clone(),
                     prior.run.scope.revision.clone(),
@@ -91,17 +97,34 @@ impl LocalGateway {
                 (scope, Some(prior))
             }
         };
-        let key = profile_key(context, &scope)?;
+        let key = self.analysis_profile_key(context, &scope)?;
         let policy = self.analysis_policy.as_deref();
         let (plan, selection) = if let Some(previous) = &previous {
-            analysis::plan_next_exploration(repo, owner, &key, &scope, previous, policy).await
+            analysis::plan_next_exploration(
+                repo,
+                owner,
+                &key,
+                &scope,
+                previous,
+                policy,
+                self.analysis_proposals,
+            )
+            .await
         } else {
             let dataset = analysis::dataset_for_scope(repo, owner, &scope)
                 .await
                 .map_err(analysis_error)?
                 .ok_or_else(crate::missing)?;
-            analysis::plan_exploration_with_policy(repo, owner, &key, &scope, dataset.title, policy)
-                .await
+            analysis::plan_exploration_with_policy(
+                repo,
+                owner,
+                &key,
+                &scope,
+                dataset.title,
+                policy,
+                self.analysis_proposals,
+            )
+            .await
         }
         .map_err(analysis_error)?
         .ok_or_else(|| {
@@ -127,6 +150,7 @@ impl LocalGateway {
             plan.config.lens,
             plan.config.mode,
         );
+        run.decoding = decoding();
         plan_stages(&mut run, None)?;
         // A predecessor identifies a single successor even across registrations.
         // Once committed, another request must associate with that exact job.

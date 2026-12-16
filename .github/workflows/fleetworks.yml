@@ -10,7 +10,7 @@ on:
   push:
     branches: [dev, nightly, main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
     inputs:
       stage:
@@ -65,7 +65,16 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
+  # Title and body edits must not replace a pending or active PR verification.
+  group: >-
+    ${{ (github.event.action == 'edited' && !github.event.changes.base.ref.from &&
+      format('fleetworks-metadata-edit-{0}', github.run_id)) ||
+      format('fleetworks-{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref,
+        inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) ||
+        inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' ||
+        (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) ||
+        (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) ||
+        (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard') }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -82,6 +91,7 @@ jobs:
     name: Check current native review labels
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
+        (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
         github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
         inputs.components == 'review-labels' && !inputs.depot_linux_native_pilot &&
@@ -192,6 +202,7 @@ jobs:
   # skips descendants with implicit success(), including Core and Mac reuse.
   stack:
     name: Identify review target
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -990,7 +1001,11 @@ jobs:
           exit "$failed"
 
   required:
-    name: ${{ github.event_name == 'pull_request' && 'Fleetworks required' || 'Fleetworks PR verification' }}
+    # A skipped metadata edit must not replace the required check for the same SHA.
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+        (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+        'Fleetworks required' || 'Fleetworks PR verification' }}
     needs: source_checks
     if: always() && github.event_name == 'pull_request' && needs.source_checks.result != 'skipped'
     runs-on: ubuntu-24.04

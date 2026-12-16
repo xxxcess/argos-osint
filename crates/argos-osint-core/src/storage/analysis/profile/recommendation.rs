@@ -1272,7 +1272,6 @@ pub(super) fn rank_sampled(
 }
 
 /// Rank only validated plans with explicit enumeration options.
-#[allow(dead_code)]
 pub(super) fn model_ranked_with_options(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
@@ -1347,29 +1346,19 @@ pub(super) fn model_ranked_with_options(
     Ok(result)
 }
 
-/// Rank only validated plans. The full and sampled paths have separate weights.
-pub(super) fn model_ranked_diagnosed(
-    profile: &Checkpoint,
-    policy: &DeepSetsPolicy,
-    eligible: impl Fn(Lens) -> bool,
-    diagnostics: Option<&mut SelectionDiagnostics>,
-) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
-    model_ranked_with_options(
-        profile,
-        policy,
-        EnumerationOptions::BASELINE_K1,
-        eligible,
-        diagnostics,
-    )
-}
-
 #[cfg(test)]
 pub(super) fn model_ranked(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
     eligible: impl Fn(Lens) -> bool,
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
-    model_ranked_diagnosed(profile, policy, eligible, None)
+    model_ranked_with_options(
+        profile,
+        policy,
+        EnumerationOptions::BASELINE_K1,
+        eligible,
+        None,
+    )
 }
 
 pub(super) fn combined_configs(profile: &Checkpoint) -> impl Iterator<Item = ProductBuildConfig> {

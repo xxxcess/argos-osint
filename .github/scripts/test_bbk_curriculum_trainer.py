@@ -71,3 +71,35 @@ class CurriculumTrainer(unittest.TestCase):
             self.assertIn("needs: train", section)
             self.assertIn("bash .github/scripts/bbk_curriculum_trainer.sh restore", section)
             self.assertIn('--trainer "$RUNNER_TEMP/bbk-arms/bbk-mode-classic-control/bbk-trainer"', section)
+
+    def test_trials_preserve_each_seed_and_propagate_a_middle_failure(self):
+        from textwrap import dedent
+
+        workflow = (ROOT / ".github/workflows/bbk-curriculum.yml").read_text()
+        job = workflow.split("\n  architecture:\n")[1]
+        self.assertNotIn("needs: architecture", job)
+        self.assertEqual(job.count("pip install"), 1)
+        self.assertIn('summary \\', job)
+        script = dedent(job.split("id: trials\n        run: |\n")[1].split("      - uses:")[0])
+        python = self.root / "bbk-architecture-venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/bash\necho "${!#}"\n[[ "${!#}" != "$FAIL_SEED" ]]\n')
+        python.chmod(0o755)
+        for failed in ("", "43"):
+            outputs = self.root / "outputs"
+            outputs.write_text("")
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True,
+                env=dict(os.environ, SOURCE=self.revision, RUNNER_TEMP=str(self.root),
+                         GITHUB_OUTPUT=str(outputs), GITHUB_STEP_SUMMARY=str(self.root / "summary"),
+                         FAIL_SEED=failed),
+            )
+            self.assertEqual(result.returncode, int(bool(failed)), result.stderr)
+            for seed in ("42", "43", "44"):
+                name = f"bbk-head-seed-{seed}"
+                report = self.root / "bbk-head-trials" / name / "comparison.md"
+                self.assertEqual(report.read_text().strip(), seed)
+                self.assertEqual(f"seed_{seed}=true" in outputs.read_text(), seed != failed)
+                self.assertIn(f"steps.trials.outputs.seed_{seed} == 'true'", job)
+                self.assertIn(f"name: {name}\n", job)
+                self.assertIn(f"/bbk-head-trials/{name}/", job)

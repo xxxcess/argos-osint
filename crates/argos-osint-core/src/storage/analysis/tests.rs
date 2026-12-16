@@ -1287,6 +1287,7 @@ async fn csv_independent_parser_comparison() {
         valid_rows: u64,
         accepted_rows: u64,
         rejected_rows: u64,
+        rejected_lines: Vec<u64>,
         rows_sha256: Option<String>,
     }
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1334,34 +1335,37 @@ async fn csv_independent_parser_comparison() {
                 None,
             )
             .await;
-            if malformed {
-                assert!(matches!(
-                    result.unwrap_err().downcast_ref::<CsvImportError>(),
-                    Some(CsvImportError::Malformed { .. })
-                ));
-                assert_eq!((expected.accepted_rows, expected.rejected_rows), (0, 1));
-                assert!(expected.rows_sha256.is_none());
+            let (accepted_rows, rejected_lines, rows_sha256) = if malformed {
+                let error = result.unwrap_err();
+                let Some(CsvImportError::Malformed { line: Some(line) }) =
+                    error.downcast_ref::<CsvImportError>()
+                else {
+                    panic!("expected a rejected record with a physical line for {size} bytes: {error:#}");
+                };
                 assert!(datasets(&repo, owner)
                     .await
                     .unwrap()
                     .iter()
                     .all(|entry| !matches!(entry.key, DatasetKey::Csv { .. })));
+                // This fixture has one malformed record and ingestion stops at its first error.
+                (0, vec![*line], None)
             } else {
                 let published = result.unwrap();
                 assert_eq!(expected.accepted_rows, expected.valid_rows);
-                assert_eq!(expected.rejected_rows, 0);
                 assert_eq!(published.row_count, Some(expected.accepted_rows));
                 let scope = AnalysisScope::new(published.key, published.revision);
                 let (count, actual) = digest_all_rows(&repo, owner, &scope).await;
-                assert_eq!(count, expected.accepted_rows);
-                assert_eq!(Some(&actual), expected.rows_sha256.as_ref());
-            }
+                (count, Vec::new(), Some(actual))
+            };
+            let rejected_rows = rejected_lines.len() as u64;
+            assert_eq!(accepted_rows, expected.accepted_rows);
+            assert_eq!(rejected_rows, expected.rejected_rows);
+            assert_eq!(rejected_lines, expected.rejected_lines);
+            assert_eq!(rows_sha256, expected.rows_sha256);
             eprintln!(
-                "ING-2 bytes={size} input={} accepted={} rejected={} rows_digest={}",
+                "ING-2 bytes={size} input={} accepted={accepted_rows} rejected={rejected_rows} rows_digest={} rejected_lines={rejected_lines:?}",
                 expected.sha256,
-                expected.accepted_rows,
-                expected.rejected_rows,
-                expected.rows_sha256.as_deref().unwrap_or("unpublished")
+                rows_sha256.as_deref().unwrap_or("unpublished")
             );
         }
     }

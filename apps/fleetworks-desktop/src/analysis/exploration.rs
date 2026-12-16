@@ -743,9 +743,11 @@ impl State {
             .analysis_source_title(run)
             .unwrap_or_else(|| run.lens.label().to_owned());
         let selection = (id.to_owned(), finding.title.clone());
+        let scope = run.scope.clone();
         let route = self.workspace_route();
         if self.open_analysis_assistant_route(
             &source,
+            &scope,
             &title,
             Some((&selection.0, &selection.1)),
             tx,

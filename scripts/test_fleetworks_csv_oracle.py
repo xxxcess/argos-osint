@@ -35,6 +35,7 @@ class CsvOracleTests(unittest.TestCase):
         self.assertEqual(report["size_bytes"], size)
         self.assertEqual(report["accepted_rows"], len(rows))
         self.assertEqual(report["rejected_rows"], 0)
+        self.assertEqual(report["rejected_lines"], [])
 
     def test_wrong_width_final_record_rejects_all_rows(self):
         valid_path = self.root / "valid.csv"
@@ -53,7 +54,17 @@ class CsvOracleTests(unittest.TestCase):
         self.assertEqual(result["valid_rows"], inspect_fixture(valid_path)["valid_rows"] - 1)
         self.assertEqual(result["accepted_rows"], 0)
         self.assertEqual(result["rejected_rows"], 1)
+        self.assertEqual(len(result["rejected_lines"]), 1)
         self.assertIsNone(result["rows_sha256"])
+
+    def test_rejected_lines_are_physical_record_starts(self):
+        path = self.root / "ragged.csv"
+        path.write_bytes(b'left,right\n"prior\r\nvalid",1\n"short\nrecord"\nwide,row,here\nok,2\n')
+        report = inspect_fixture(path)
+        self.assertEqual(report["valid_rows"], 2)
+        self.assertEqual(report["accepted_rows"], 0)
+        self.assertEqual(report["rejected_rows"], 2)
+        self.assertEqual(report["rejected_lines"], [4, 6])
 
     def test_digest_uses_public_row_ids_and_exact_decoded_cells(self):
         path = self.root / "known.csv"

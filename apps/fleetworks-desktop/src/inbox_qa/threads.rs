@@ -162,6 +162,12 @@ impl Threads {
         };
     }
 
+    pub(super) fn retire_sources(&mut self, retired: impl Fn(&QaThreadScope) -> bool) {
+        self.entries.retain(|entry| !retired(&entry.scope));
+        self.fixture_turns
+            .retain(|turn| !turn.thread.as_ref().is_some_and(&retired));
+    }
+
     pub(super) fn detach(&mut self) {
         self.invalidate_request();
         self.entries.clear();
@@ -854,7 +860,13 @@ impl State {
         }
         let qa = &mut self.inbox_qa;
         match reply {
-            Reply::List(Ok(entries)) => {
+            Reply::List(Ok(mut entries)) => {
+                entries.retain(|entry| {
+                    !entry
+                        .scope
+                        .source()
+                        .is_some_and(|source| qa.retired_analysis_source(source))
+                });
                 qa.threads.entries = entries;
                 if qa.threads.confirming_delete.as_ref().is_some_and(|target| {
                     !qa.threads.entries.iter().any(|entry| target.matches(entry))

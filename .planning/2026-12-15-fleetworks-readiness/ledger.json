@@ -114,10 +114,10 @@
     },
     "ING-4": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "93f2f90adb6b80997b326fe757786085d9516051",
       "reviewer": "Codex (development review)",
-      "evidence": ".github/workflows/embedded.yml",
-      "actual": "Hosted smoke uses 200 MiB. No paired 1 GiB throughput, RSS and interaction measurements against pinned Nightly."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/csv-import-comparison.md",
+      "actual": "Rejected 256-row batches after three 1 GiB pairs. Median throughput +6.8%, max sampled RSS +5.1%, worst dataset-list p95 +49.9%. Only RSS passed. Restored 128-row writes require a new comparison for any subsequent optimization."
     },
     "ING-5": {
       "status": "blocked",

@@ -1,5 +1,37 @@
 # Fleetworks Component Readiness (>85% / ≥90 Evidence Points)
 
+## Current work
+
+Start with the [component dashboard](work.md) or filter [the task list](work.csv). Each row is a single checkable unit of work. The five mandatory gates per component, evidence points and release blockers remain under the original validator. The [prior assessment](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/.planning/2026-12-15-fleetworks-readiness/ledger.json) remains available for historical comparison. Never add scores across revisions.
+
+### Choose a section
+
+1. **Engineering** can proceed on identity, authority, storage and model routing while CI runs.
+2. **Regression and replay** checks behavior against a fixed revision. Save commands, log hashes, denominators and results in [replay receipts](replay-receipts.json).
+3. **Performance** needs a pinned baseline, comparable hardware and a declared budget. Keep timing runs separate from contended builds.
+4. **Platform verification** needs the same Nightly revision on Linux x86_64, Intel Mac and Apple Silicon. Run affected non-native checks together on each PR update. Native packaging follows merge.
+5. **Independent evaluation** begins with reserving panels before tuning. Keep private data and labels with evaluators. Record only aggregate results.
+6. **Participant study** follows the [study protocol](study.md) on the frozen candidate. Count abandonments.
+
+### Maintain the tracker
+
+Run these commands in this directory.
+
+```sh
+python3 -B track.py --component MOD
+python3 -B track.py --lane engineering --state partial
+python3 -B track.py --state external --extensions
+python3 -B track.py --write
+python3 -B -m unittest discover
+python3 -B readiness.py ledger.json
+```
+
+Keep the gate and task ID stable when changing the task wording. Every task needs a proof condition. Mark implementation as partial with a source path. Mark a task verified only after reviewing the named successful test result and pinning its revision. A new candidate needs fresh receipts. Clear old task verifications and re-evaluate every gate when changing revisions. Regenerate the dashboard after edits. The existing readiness CI runs these integrity tests without launching another workflow.
+
+A reviewer records a gate pass in `ledger.json` only when all its original criteria hold. The validator returns 1 for incomplete and 2 for invalid evidence. A passing CI job alone cannot qualify a component.
+
+## Historical planning baseline
+
 - **Spec date:** 2026-12-15
 - **PR base branch:** `codex/analytical-presentation` (stacked on `#140` → `#141` → `#142`; `origin/nightly` at `aeb2333c04acaa6b95b8d1f58bd1dfa5548591e5`, `#142` head at `155ba3d0d5297589fdfb75849a0bc2be66fcf418`)
 - **Verification mode:** GitHub CI first (exact-head hosted runs and artifacts for Linux x86_64, Intel Mac, Apple Silicon, and Web; scoped local unit/contract tests for iteration; physical-host checks only when authorized)

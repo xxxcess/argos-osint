@@ -1,0 +1,179 @@
+gate,id,lane,task,proof,state,source,verified_revision
+AST-1,candidate-reasons,engineering,Explain selected and rejected candidates,Responses identify recorded selection and rejection reasons and label unavailable details explicitly,partial,crates/argos-osint-api/src/inbox_qa/analysis_evidence/selection.rs,
+AST-1,composer-admission,replay,Replay guided General and contextual typing,General never attaches a source or opens typing and a scoped composer renders only after admission,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+AST-1,grounded-explanations,engineering,Bind explanations to authorized stored evidence,"Findings describe recorded facts, coverage and uncertainty with citations belonging to the admitted scope",partial,crates/argos-osint-api/src/inbox_qa/analysis_evidence.rs,
+AST-2,audit-claims-citations,evaluator,Audit claims and citations against source records,All 120 replies contain zero invented citations or unsupported factual claims,external,,
+AST-2,grade-replies,evaluator,Score all unseen replies,At least 114 of 120 responses are independently graded correct and useful,external,,
+AST-2,seal-prompt-set,evaluator,Seal the unseen prompt set,Record 20 unused prompts per each of the six named categories before any execution,external,,
+AST-3,fault-matrix,replay,Replay interruption and retry faults,Across 30 thinking and writing interruption cases only the authorized retry commits one final answer,verified,q1307-ast.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+AST-3,revision-switch,replay,Replay revision switches during active turns,A reused finding ID accepts no old draft or late reply in the new publication thread at both tested widths,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+AST-3,saved-thread-reopen,replay,Reopen the saved thread after inference restart,The original thread retains authorized history and fresh replies stay in the admitted thread,verified,q1307-ast.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+AST-4,latency-harness,engineering,Capture comparable response timings,The packaged benchmark emits clocked first visible answer text and terminal completion samples with matching output budgets,partial,scripts/fleetworks_workstation_bench.py,
+AST-4,packaged-latency,performance,Benchmark equivalent packaged CPU workloads,Both response-time p95 metrics stay within 110% of the equal-budget baseline on Linux and both Mac targets,external,,
+AST-4,visible-cancellation,performance,Time cancellation on installed targets,Stop is reflected visibly within two seconds on each target while thinking or writing,external,,
+AST-5,packaged-offline,platform,"Check installed recovery offline, disabled and without a pack","Each unavailable state has a clear action, no automatic attachment and no stale evidence after live revocation",external,,
+AST-5,recovery-fixtures,replay,Replay disabled and unavailable Assistant controls,Rune failure fixtures retain Inbox and expose the matching pack or connection recovery action,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+AST-5,revoke-admission,replay,Revoke active contextual admission,Rune replay discards stale citations and late thread history and the General composer acquires no source automatically,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+AST-6,grade-interpretation,study,Grade uncoached abstention interpretation,At least 90% correctly explain why the system abstained against the sealed grading key,external,,
+AST-6,prepare-abstention-questions,study,Prepare 30 unseen abstention questions,Seal 30 new questions and a grading key before exposing them to uncoached participants,external,,
+BBK-1,pack,engineering,Install and remove the MoE pack locally,Dependencies checked and pack verified before activation,partial,scripts/fleetworks_bbk_pack.py,
+BBK-1,source,replay,Compare setup and replay,Configured pack shown before play and actual producer shown in replay,partial,crates/fleetworks-contracts/src/bbk.rs,
+BBK-2,audit,replay,Audit committed moves and replay,"No hidden reads, illegal commits or replay differences across the cohort",open,,
+BBK-2,pairs,replay,Play mirrored Classic positions,"100 starts and 200 matches at equal budgets with separate win, draw and loss totals",open,,
+BBK-2,visibility,replay,Vary unobservable state,Foreign memory and private views do not change actor inputs in the regression,verified,q1307-bbk-trainer.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+BBK-3,remove,replay,Remove or damage the installed pack,Planner fallback is explicit and saved replay survives restart,partial,scripts/fleetworks_bbk_recovery.py,
+BBK-3,restore,replay,Restore and resume learned play,The next learned decision carries the restored digest,open,,
+BBK-4,budget,performance,Check the frozen turn limit,At least 99% of decisions meet budget,open,,
+BBK-4,latency,performance,Profile each CPU target,"p50, p95, timeout and RSS reports separate Planner from the learned policy",open,,
+BBK-5,claims,engineering,Review performance claims,Any advantage claim links to a paired comparison,open,,
+BBK-5,install,platform,Install without a shell,Offline play works after installation on every platform,external,,
+BBK-5,memory,replay,Check per-unit isolation,Unit visibility and memory boundaries hold across live play and replay,partial,tools/bbk-trainer/src/simulation/visibility.rs,
+BBK-6,interval,replay,Compute the paired interval,The lower 95% confidence bound exceeds 50%,open,,
+BBK-6,score,replay,Score paired results,Draws count as half a point,open,,
+EVD-1,actual-producer,engineering,Audit actual producers across saved runs,"Saved deterministic, learned, rule fallback and continuation findings identify the producer that made the finding",partial,crates/argos-osint-core/src/storage/analysis/runs.rs,
+EVD-1,bound-metadata,replay,Replay finding metadata and evidence binding,"Stored fixture binds owner, revision, method, roles, coverage and evidence IDs without borrowing another stage's coverage",verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-1,legacy-unknown,replay,Replay legacy receipt decoding,Older missing provenance remains explicitly unknown and bound provenance round-trips,verified,q1307-fleetworks-contracts.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-2,independent-oracles,engineering,Extend independent figure oracles to mixed briefs,"Oracle implementations use source rows, exact counts and tolerances declared before the 30 runs",partial,services/api-host/tests/fixtures/dataset-studio/evidence_audit.rs,
+EVD-2,recompute-thirty,replay,Recompute the published figures in 30 mixed briefs,Every published figure across the 30 matches its independent exact or tolerance-bounded result,open,,
+EVD-2,reject-wrong-identities,replay,Replay conflicting identity and denominator inputs,Fixtures show conflicting identities and incorrect denominators cannot pass publication verification,partial,services/api-host/tests/fixtures/dataset-studio/evidence_audit.rs,
+EVD-3,expired-references,replay,Resolve expired evidence after restart,Registered replay returns explicit unavailable for the original saved citation with no replacement value,verified,q1307-studio.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-3,restart-replay,replay,Replay committed submissions across restart,Original dataset run and evidence IDs match and the five publications remain five,verified,q1307-studio.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-4,hundred-reference-fixture,engineering,Prepare 100 saved reference checks,Registered IPC benchmark prepares two 48k-row sources and exact expected rows for 100 authorized citations,partial,services/api-host/tests/fixtures/dataset-studio/evidence_benchmark.rs,
+EVD-4,paired-open-latency,performance,Compare saved reference latency to baseline,Matched-host p95 over 100 saved opens stays within 110% of pinned Nightly,open,,
+EVD-4,reference-resolution,replay,Resolve all 100 references after restart,"Report shows 100 correct authorized opens with matching source revision, row ID and value",open,,
+EVD-5,combined-revision-switch,engineering,Replay revision switch with both contexts retained,"One fixture changes the live revision with an open inspector and admitted Assistant thread and exposes no old values, citations or drafts",open,,
+EVD-5,native-revision-guards,replay,Replay separate inspector and Assistant revision guards,Rune tests hide stale cached rows and late Assistant answers under repeated identities,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-5,owner-switch,replay,Switch owner with evidence and Assistant open,"Present fixture verifies old values, citations and drafts retire and a stale reply is rejected",verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-5,revoke-access,replay,Revoke access with evidence and Assistant open,"Present fixture verifies the old inspector, citation and draft disappear and stale replies remain fenced",verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+EVD-6,independent-hash-replay,evaluator,Replay and compare a redacted export independently,Offline reviewer reproduces the report from the export and every evidence hash matches,external,,
+EVD-6,offline-redacted-export,engineering,Export a redacted report offline,Export contains sufficient scoped facts and original evidence hashes for replay without restricted values,open,,
+ING-1,resume,replay,Resume from committed batch boundaries,"Owner, input digest, revision and committed offset identify each Embedded resume",verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+ING-1,visibility,replay,Protect publication across retries,Partial revisions stay hidden and changed inputs fail on resume,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+ING-2,invalid,replay,Match malformed rows against the independent parser,Rejected counts and physical line positions agree at both sizes with no published dataset,partial,crates/argos-osint-core/src/storage/analysis/tests.rs,
+ING-2,valid,replay,Compare valid multiline and wide UTF-8 inputs,"100 MiB and 1 GiB match the independent parser on 14,532 and 148,801 rows and both content digests",verified,q1307-parser.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+ING-3,disk,replay,Recover after Linux disk exhaustion,An Embedded WAL write hits ENOSPC and the reopened retry restores the clean row set and digest,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+ING-3,index,replay,Cancel during indexing,Retry after cancellation at the index update matches the clean count and digest,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+ING-3,interrupt,replay,"Interrupt imports at 10%, 50% and 95%",Each retry matches the clean digest and row set without gaps or duplicates,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+ING-4,impact,performance,Check memory and interaction during import,Peak RSS stays within 110% and interactive p95 within 120% of baseline,partial,crates/argos-osint-core/src/storage/analysis/tests.rs,
+ING-4,speed,performance,Benchmark median throughput on the same host,Identical 1 GiB fixture runs at least 15% faster than pinned Nightly,partial,crates/argos-osint-core/src/storage/analysis/tests.rs,
+ING-5,deny,platform,Deny and revoke folder access per target,"Reads stop, the previous revision survives and a working recovery action appears",external,,
+ING-5,reopen,platform,Install and reopen the import on all targets,Linux x86_64 and both Mac architectures reopen the installed import offline,external,,
+ING-6,memory,performance,Compare the two peak memory samples,10 GiB peak memory is at most 125% of 1 GiB peak memory,open,,
+ING-6,scale,performance,Run equal-width 1 GiB and 10 GiB imports,Both imports complete with matching expected row counts and recorded peak RSS,open,,
+JOB-1,authority,engineering,Unify admission and execution,"One generation fences admission, leases, heartbeats, retry, cancellation and completion",partial,crates/fleetworks-jobs/src/operations.rs,
+JOB-1,dashboard,engineering,Cut over dashboard and retention,Dashboard and retention read the same generation as workers,partial,crates/fleetworks-jobs/src/read.rs,
+JOB-1,shadow,engineering,Compare scheduler reads in shadow mode,"Read-only comparisons reconcile ownership, generation and state before cutover",open,,
+JOB-2,publication,replay,Audit outbox publication and stale writes,"Exactly 1,000 publications, zero duplicates and zero accepted stale or repeated leases",verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-2,submissions,replay,Replay duplicate SQLite submissions,"Ten workers submit 3,000 requests with exactly 1,000 distinct terminal records",verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-3,boundaries,replay,Kill the Embedded profile worker at each boundary,"25 trials before and after claim, domain commit and acknowledgement recover within two leases",partial,crates/argos-osint-core/src/storage/analysis/tests/jobs_recovery.rs,
+JOB-3,stale,replay,Reject expired and cancelled profile deliveries,Neither invalid delivery can advance a profile checkpoint,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-4,compare,performance,Compare both latencies against the live backend,Both p95 values are at most 110% of the matched baseline,partial,crates/fleetworks-jobs/tests/reliability.rs,
+JOB-4,reconcile,replay,Walk terminal records after restart,SQLite pagination reproduces all terminal states after reopening,verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-4,sample,performance,Measure fixed-concurrency SQLite scheduling,Record dispatch and queue wait p95 for 200 samples at concurrency eight,verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-5,isolation,replay,Check worker ownership in SQLite,A worker cannot read jobs belonging to another owner,verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-5,telemetry,engineering,Switch telemetry reads and writes together,Across production upgrade and rollback both sides use the same active generation,open,,
+JOB-5,writer,replay,"Test SQLite initialization, upgrade and rollback",Fresh initialization and generation switches permit only one active writer,verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+JOB-6,audit,replay,Reconcile the soak trace,"Zero orphaned leases, inconsistent counters or duplicate notifications",open,,
+JOB-6,soak,performance,Run a 24-hour mixed workload,"Retain a full trace of leases, transitions and notification IDs",open,,
+MOD-1,activation,engineering,Trace both Dense activation paths,"Bundled, staged, loaded and fallback hashes match complete and sampled decisions",partial,crates/fleetworks-contracts/src/analysis/selection.rs,
+MOD-1,assistant,engineering,Trace Assistant reply producer,Bind the admitted assets to the worker and distinguish calculated answers,partial,crates/fleetworks-contracts/src/chat/qa.rs,
+MOD-1,bbk,engineering,Trace BBK pack activation,"Reconcile requested pack, loaded worker, decision digest and Planner fallback",partial,crates/fleetworks-contracts/src/bbk.rs,
+MOD-1,dense,replay,Check Dense selection attribution,Receipt names only the model that scored,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+MOD-1,oracle,engineering,Separate Oracle fit and split identities,"Both fingerprints survive save, reopen and independent recomputation",partial,crates/argos-osint-core/src/analysis/oracle.rs,
+MOD-1,vigil,engineering,Separate Vigil activation from action,"Identify scored decisions, forced waits and fallback rules",partial,crates/argos-osint-core/src/watch/model.rs,
+MOD-2,assistant,replay,Check Assistant runtime parity,Packaged encoder and generation routing match the pinned reference,open,,
+MOD-2,bbk,replay,Check BBK routing and selections,"Worker masks, expert routes and actions match the reference",open,,
+MOD-2,dense,replay,Compare both Dense policies,Exact masks and selections with bounded numeric error on both packages,open,,
+MOD-2,inventory,platform,Reconcile packages on all targets,Every model matches its reference and zero invalid artifacts are accepted,external,,
+MOD-2,vigil,replay,Compare Vigil with the CPU reference,"1,619 Linux development cases within 0.0001 absolute logit tolerance",verified,q1307-parity.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+MOD-3,activation,replay,Interrupt installs and fail activation,Restart recovers the last valid digest with explicit fallback,partial,scripts/fleetworks_bbk_recovery.py,
+MOD-3,rollback,replay,Replay manual rollback,After restart each model restores the exact prior artifact,open,,
+MOD-3,seeds,replay,Repeat every stochastic recipe,Five frozen seeds per recipe with verified identities on the same revision,partial,tools/bbk-trainer/neural/workstation_replay.py,
+MOD-4,contention,performance,Measure concurrent workloads,Compare every runtime on the same fixed CPU budget per target,open,,
+MOD-4,load,performance,Measure cold and warm execution,"Per-target cold load, warm p95, RSS and fallback costs are within budget",open,,
+MOD-5,negative,replay,Run promotion negative controls,"All runtimes reject corruption, encoder mismatch, absent weights and revoked digests",partial,scripts/fleetworks_model_qualification.py,
+MOD-5,receipts,evaluator,Independently qualify each promotion,Each promoted checkpoint has a valid receipt tied to deterministic verification,external,,
+MOD-5,vigil,replay,Reject incompatible Vigil checkpoints,Malformed weights and incompatible metadata fail closed,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+MOD-6,freeze,engineering,Freeze training inputs,"Immutable digests cover data, recipe and environment",open,,
+MOD-6,repeat,platform,Train on a second clean runner,Identity matches or a declared numerical equivalence test passes,external,,
+PKG-1,arm,platform,Apple Silicon · Inspect the Nightly package,"Same revision, digest manifest, assets, worker architecture and permissions verified",external,,
+PKG-1,intel,platform,Intel Mac · Inspect the Nightly package,"Same revision, digest manifest, assets, worker architecture and permissions verified",external,,
+PKG-1,linux,platform,Linux x86_64 · Inspect the Nightly package,"Same revision, digest manifest, assets, worker architecture and permissions verified",external,,
+PKG-2,arm,platform,Apple Silicon · Install on a clean host,"No dev tools. Launch, pair if required, run Embedded, import, publish and reopen offline",external,,
+PKG-2,intel,platform,Intel Mac · Install on a clean host,"No dev tools. Launch, pair if required, run Embedded, import, publish and reopen offline",external,,
+PKG-2,linux,platform,Linux x86_64 · Install on a clean host,"No dev tools. Launch, pair if required, run Embedded, import, publish and reopen offline",external,,
+PKG-3,faults,replay,Interrupt download and damage cache,"Interrupted, corrupt and low-space paths preserve the usable installation",partial,scripts/fleetworks_quick_start.py,
+PKG-3,upgrade,platform,"Upgrade, back up, restore and roll back",Prior data remains usable with no duplicate jobs or missing evidence,external,,
+PKG-4,arm,performance,Apple Silicon · Measure five clean launches,Median and worst launch and first-result times within 115% of baseline. Record installed size,open,,
+PKG-4,intel,performance,Intel Mac · Measure five clean launches,Median and worst launch and first-result times within 115% of baseline. Record installed size,open,,
+PKG-4,linux,performance,Linux x86_64 · Measure five clean launches,Median and worst launch and first-result times within 115% of baseline. Record installed size,open,,
+PKG-5,arm,platform,Apple Silicon · Verify physical host trust,"Check credential store, trust, folder dialogs, owner boundaries and model receipts",external,,
+PKG-5,ci,replay,Reconcile CI and Nightly receipts,All scoped checks and post-merge package reports match the frozen revision,open,,
+PKG-5,intel,platform,Intel Mac · Verify physical host trust,"Check credential store, trust, folder dialogs, owner boundaries and model receipts",external,,
+PKG-5,linux,platform,Linux x86_64 · Verify physical host trust,"Check credential store, trust, folder dialogs, owner boundaries and model receipts",external,,
+PKG-6,linux,platform,Repeat on a second Linux version,Full upgrade and restore verified,external,,
+PKG-6,mac,platform,Repeat on a second macOS version,Full upgrade and restore verified,external,,
+STU-1,enumerator,replay,Reuse the trainer and diagnostic enumerator,Baseline K=1 and bounded K=3 share enumeration and candidate IDs,verified,q1307-bbk-trainer.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+STU-1,switches,replay,Switch decoding and proposal limits independently,Registered worker reprofiles the same source for each switch and preserves prior results,verified,q1307-studio.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+STU-1,trace,replay,Check runtime rejection diagnostics,Candidate IDs remain stable and rejected plans record their rejection stages,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+STU-2,baseline,replay,Reproduce baseline with one proposal,K=1 matches baseline choices and K=3 enumerates independently,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+STU-2,boundaries,replay,Exercise admission limits,"255, 256, 257, 4,096, 4,097 and 48,000 rows plus the 16 MiB boundary pass",verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+STU-2,sealed,evaluator,Grade admission independently,Sealed admission reaches 90% per lens and 80% per family,external,,
+STU-3,publication,evaluator,Recompute neural publications independently,At least 63% verified neural publication per lens and zero unsupported publications,external,,
+STU-3,recovery,replay,Reopen the published neural results,Recovered choices and receipts exactly match pre-restart publications,partial,services/api-host/tests/dataset_studio.rs,
+STU-3,selection,evaluator,Grade neural selection by lens,Conditional selection reaches at least 70% per lens,external,,
+STU-4,cost,performance,Benchmark warm decisions separately from scans,Warm p95 CPU stays within 125% and peak RSS within 110% of baseline,open,,
+STU-4,passes,engineering,Count decisions and winner verifications,A single initial decision leads to one verification of the winner with scans reported separately,partial,crates/argos-osint-core/src/storage/analysis/profile/continuation.rs,
+STU-5,ambiguity,engineering,Require explicit date and unit scope,All ambiguous dates and units require an explicit interpretation before use,partial,crates/argos-osint-core/src/analysis/history.rs,
+STU-5,authority,replay,Reject unauthorized and stale Studio requests,"Registered IPC rejects changed owner, mismatched revision and retired registration",verified,q1307-studio.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+STU-5,choice,engineering,Distinguish assisted and explicit choices,Each visible result accurately identifies who selected its lens,partial,crates/argos-osint-core/src/storage/analysis/profile/continuation.rs,
+STU-5,counts,engineering,Expose result coverage across all lenses,"Each result shows the correct sample, window, eligible and total counts",partial,crates/fleetworks-contracts/src/analysis/selection.rs,
+STU-6,method,engineering,Separate monthly aggregation from weekly analysis,Dedicated monthly logic handles missing months and partial periods,open,,
+STU-6,unseen,evaluator,Qualify monthly results on unseen sources,Two unseen families pass independent checks including missing and partial periods,external,,
+UI-1,evidence-navigation,replay,Replay scoped evidence navigation,"Rune fixtures restore Studio findings, Vigil records, Assistant citations and BBK turn details",verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+UI-1,loaded-jobs-filter,replay,Replay the loaded-page Jobs filter,Matches visible loaded rows and clears when leaving activity,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+UI-1,today-inbox-layout,replay,Replay Today and compact Inbox layouts,Rune tests preserve Today health disclosure and compact Inbox focus and resizing,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+UI-2,capture-reference,platform,Capture Rune at 1364×1024,Same-revision PNG and accessibility tree pairs cover each core destination in all five required states,partial,scripts/fleetworks_verify.py,
+UI-2,capture-standard-compact,platform,Capture Rune at 1280×800 and 640×480,Same-revision PNG and accessibility tree pairs cover each core destination in all five required states at both sizes,partial,scripts/fleetworks_verify.py,
+UI-2,inspect-primary-actions,evaluator,Review primary actions across all captures,"Inspect normal, empty, busy, partial and error states and record zero clipped primary actions",open,,
+UI-3,interrupted-review,replay,Replay interruption before Inbox review completion,Backing out of a Vigil investigation restores its Inbox item without acknowledging it,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+UI-3,keyboard-routes,replay,Replay keyboard navigation and Back,"Rune cases cover keyboard command navigation, Studio evidence Back and BBK catalog focus return",verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+UI-3,retry-focus,replay,Replay retry and focus restoration,Assistant retry recovers scoped history and keyboard closing restores the invoking control,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+UI-4,concurrent-import-input,performance,Measure interaction while importing,Record on each reference platform that core route and input controls remain responsive during import,external,,
+UI-4,warm-route-switches,performance,Measure warm route switching,Record 50 switches per reference platform with a p95 below 250 ms,external,,
+UI-5,installed-enlarged-text,platform,Run both installed journeys at enlarged text size,"Record completion and verify names, visible focus and source isolation on each target",external,,
+UI-5,installed-standard-text,platform,Run both installed journeys at standard text size,"Record completion and verify names, visible focus and source isolation on each target",external,,
+UI-6,linux-screen-reader,evaluator,Repeat both journeys with a Linux screen reader,A second reviewer records both complete journeys and any accessibility defects on Linux,external,,
+UI-6,mac-screen-reader,evaluator,Repeat both journeys with a macOS screen reader,A second reviewer records both complete journeys and any accessibility defects on macOS,external,,
+VAL-1,development,replay,Run the six development tables,Each table has separate counts and excludes sealed cases,open,,
+VAL-1,reserve,evaluator,Reserve data before tuning,"Independent source, entity, time and device groups are frozen",external,,
+VAL-1,review,evaluator,Freeze two independent reviews,"Answers, actions, tolerances and dependency clusters are signed off",external,,
+VAL-2,overlap,evaluator,Compare split hashes,No source or dependency cluster overlaps,external,,
+VAL-2,studio,evaluator,Check Studio panel coverage,Every lens and family meets the panel minimums,external,,
+VAL-2,vigil,evaluator,Check Vigil denominators,"3,200 independent decisions and 256 single-choice controls",external,,
+VAL-3,grade,evaluator,Run both sealed graders,Both reports meet the release thresholds on the pinned binaries,external,,
+VAL-3,recompute,evaluator,Recompute from original records,"Every publication, abstention and unsupported case reconciles",external,,
+VAL-4,journeys,study,Observe both journeys without coaching,Ten participants per OS family with abandoned attempts counted,external,,
+VAL-4,reopen,study,Verify successful reopen,At least nine of ten per journey and OS family reopen the correct result,external,,
+VAL-5,custody,evaluator,Keep raw cases with evaluator,Only aggregate receipts leave private storage,external,,
+VAL-5,revision,platform,Reopen after a revision change,Every OS rejects stale substitution,external,,
+VAL-5,revoke,platform,Reopen after revocation on each OS,No unauthorized reads or cross-owner disclosure,external,,
+VAL-6,compare,evaluator,Reconcile both evaluations,Aggregate scores and denominators reproduced,external,,
+VAL-6,replicate,evaluator,Reserve a second independent panel,Separate evaluator uses the frozen protocol,external,,
+VIG-1,advisory,engineering,Preserve advisory model behavior,Only deterministic checks authorize actions and warnings when the summary is active,partial,crates/argos-osint-core/src/watch/model.rs,
+VIG-1,compare,performance,Compare bounded history at equal memory,Summary and current window run under a shared measured memory cap with separate results,partial,tools/watch-trainer/history_comparison.py,
+VIG-1,scope,replay,Check causal retention and attribution,"Scope changes, expiration, cutoffs, dropped gaps and host attribution pass bounded summary tests",verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+VIG-2,controls,evaluator,Check all single-choice controls,All 256 single-choice controls select the allowed action,external,,
+VIG-2,error,evaluator,Audit action errors on the sealed panel,"Missed actions at most 5%, unnecessary checks at most 2% and zero unsupported actions",external,,
+VIG-2,macro,evaluator,Grade independent Vigil decisions,Sealed grader passes with macro score of at least 95%,external,,
+VIG-3,history,replay,Stress history under interruption and concurrency,"Cold start, retries, concurrent jobs, collisions, sleep, restart and expiry preserve causal links",verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+VIG-3,omissions,replay,Replay the public retention chronology,Missed links fall from 125 of 200 to at most 20 without future evidence,verified,q1307-retention.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+VIG-4,budgets,performance,Compare inference latency and memory per target,Inference p95 stays within 120% of baseline and RSS growth below 10% after warmup,open,,
+VIG-4,soak,performance,Run eight hours per platform,"Each target records idle, burst and concurrent workloads with post-warmup RSS",external,,
+VIG-4,stop,replay,Check shutdown during every workload,Zero scans occur after stop acknowledgement on any platform,partial,crates/argos-osint-core/src/watch/net/requests.rs,
+VIG-5,egress,replay,Disable collection and disconnect networking,Opt-out and network unavailability yield zero unauthorized egress,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+VIG-5,macos,platform,Verify missing socket visibility on macOS,Mac views state socket coverage is unavailable without implying safety,partial,apps/fleetworks-desktop/src/watch/tests.rs,
+VIG-5,scope,replay,"Exercise denied scope, symlinks and revocation",Linux disk tests collect no unauthorized file observations,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+VIG-5,traffic,replay,Label unattributed interface traffic,Desktop traffic views explicitly state that bytes cannot be assigned to an app,verified,q1307-desktop.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
+VIG-6,attribution,evaluator,Verify process attribution independently,Independent comparison finds zero unsupported process claims,external,,
+VIG-6,consent,engineering,Implement a consented macOS socket provider,Collection requires explicit consent and stops on revocation,open,,

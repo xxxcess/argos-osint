@@ -45,6 +45,7 @@ jobs:
         with:
           key: bbk-neural
           workspaces: . -> target/agents
+          save-if: ${{ matrix.suite == 'classic-control' && (github.event_name != 'pull_request' || contains(fromJSON('["nightly","dev","main"]'), github.base_ref)) }}
       - name: Prepare exact-revision benchmark and PyTorch
         run: |
           set -euo pipefail
@@ -174,16 +175,10 @@ jobs:
           retention-days: 14
 
   architecture:
-    name: Compare dense and routed heads (seed ${{ matrix.seed }})
+    name: Compare dense and routed heads (seeds 42–44)
     needs: train
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        seed: [42, 43, 44]
-    env:
-      FIT_SEED: ${{ matrix.seed }}
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -194,7 +189,7 @@ jobs:
         with:
           pattern: bbk-mode-*
           path: ${{ runner.temp }}/bbk-arms
-      - name: Fit and evaluate three heads on identical inputs
+      - name: Prepare shared inputs and CPU runtime
         run: |
           set -euo pipefail
           bash .github/scripts/bbk_curriculum_trainer.sh restore
@@ -202,34 +197,47 @@ jobs:
           python="$RUNNER_TEMP/bbk-architecture-venv/bin/python"
           "$python" -m pip install --disable-pip-version-check --only-binary=:all: \
             --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
-          output="$RUNNER_TEMP/bbk-architecture"
-          mkdir -p "$output"
-          "$python" tools/bbk-trainer/neural/architecture_benchmark.py trial \
-            --trainer "$RUNNER_TEMP/bbk-arms/bbk-mode-classic-control/bbk-trainer" --arms "$RUNNER_TEMP/bbk-arms" \
-            --source "$SOURCE" --output "$output" --seed "$FIT_SEED" \
-            | tee "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Fit and evaluate three heads for each seed
+        id: trials
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-architecture-venv/bin/python"
+          failed=0
+          for seed in 42 43 44; do
+            output="$RUNNER_TEMP/bbk-head-trials/bbk-head-seed-$seed"
+            mkdir -p "$output"
+            if "$python" tools/bbk-trainer/neural/architecture_benchmark.py trial \
+              --trainer "$RUNNER_TEMP/bbk-arms/bbk-mode-classic-control/bbk-trainer" --arms "$RUNNER_TEMP/bbk-arms" \
+              --source "$SOURCE" --output "$output" --seed "$seed" \
+              | tee "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"; then
+              echo "seed_$seed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Architecture trial failed for seed $seed"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && steps.trials.outputs.seed_42 == 'true' }}
         with:
-          name: bbk-head-seed-${{ matrix.seed }}
-          path: ${{ runner.temp }}/bbk-architecture/
+          name: bbk-head-seed-42
+          path: ${{ runner.temp }}/bbk-head-trials/bbk-head-seed-42/
           if-no-files-found: error
           retention-days: 14
-
-  architecture-summary:
-    name: Summarize held-out architecture tradeoffs
-    needs: architecture
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && steps.trials.outputs.seed_43 == 'true' }}
         with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          lfs: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+          name: bbk-head-seed-43
+          path: ${{ runner.temp }}/bbk-head-trials/bbk-head-seed-43/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && steps.trials.outputs.seed_44 == 'true' }}
         with:
-          pattern: bbk-head-seed-*
-          path: ${{ runner.temp }}/bbk-head-trials
+          name: bbk-head-seed-44
+          path: ${{ runner.temp }}/bbk-head-trials/bbk-head-seed-44/
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify shared inputs and report paired results
         run: |
           set -euo pipefail

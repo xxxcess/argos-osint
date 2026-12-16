@@ -47,6 +47,7 @@ jobs:
         with:
           key: bbk-observations
           workspaces: . -> target/agents
+          save-if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["nightly","dev","main"]'), github.base_ref) }}
       - name: Test the standalone simulator and encoder
         run: |
           python3 scripts/agent_cargo.py test --locked -p bbk-trainer

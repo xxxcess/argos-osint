@@ -70,7 +70,7 @@ jobs:
           test -x "$binary"
           printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
           printf 'ARGOS_SURREAL_BIN=%s\nARGOS_SURREAL_MODE=server\nARGOS_SURREAL_REQUIRED=1\n' "$binary" >> "$GITHUB_ENV"
-      - name: Check, build, and test the backend
+      - name: Build and test the backend
         shell: bash
         run: |
           set -euo pipefail
@@ -86,10 +86,8 @@ jobs:
             echo "::error::The Distributed runtime must use the private search service over HTTP"
             exit 1
           fi
-          python3 scripts/fleetworks_verify.py timed --phase server-check -- \
-            python3 scripts/agent_cargo.py check --timings --locked -p argos-api-host "${features[@]}"
           python3 scripts/fleetworks_verify.py timed --phase server-build -- \
-            python3 scripts/agent_cargo.py build --timings --locked -p argos-api-host --bin argos-api-host "${features[@]}"
+            python3 scripts/agent_cargo.py build --timings --locked -p argos-api-host "${features[@]}"
           file target/agents/debug/argos-api-host | grep -Ei "$EXPECTED_EXECUTABLE"
           python3 scripts/fleetworks_verify.py timed --phase server-test -- \
             python3 scripts/agent_cargo.py test --timings --locked -p argos-api-host -p argos-osint-api \

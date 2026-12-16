@@ -57,6 +57,7 @@ jobs:
         with:
           key: bbk-rune
           workspaces: . -> target/agents
+          save-if: "false"
       - name: Test BBK and dataset exploration contracts and native input
         run: |
           set -euo pipefail
@@ -115,7 +116,7 @@ jobs:
         with:
           key: bbk-embedded
           workspaces: . -> target/agents
-          cache-on-failure: true
+          save-if: "false"
       - name: Test the Embedded dataset exploration journey
         run: |
           ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \

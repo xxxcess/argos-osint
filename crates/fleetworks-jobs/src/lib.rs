@@ -42,7 +42,7 @@ pub struct Store(Arc<Inner>);
 impl Store {
     pub(crate) async fn with_connection<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&mut Connection, i64) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let permit = self.0.permit.clone().acquire_owned().await?;
         let inner = self.0.clone();
@@ -52,7 +52,8 @@ impl Store {
                 .connection
                 .lock()
                 .map_err(|_| anyhow!("Jobs database mutex poisoned"))?;
-            operation(&mut connection.0)
+            let (db, epoch) = &mut *connection;
+            operation(db, *epoch)
         })
         .await
         .context("execute Jobs database worker")?

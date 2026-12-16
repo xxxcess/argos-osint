@@ -65,24 +65,24 @@
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+      "revision": "38deb4b6debb3e1c2f59b2a5ccb05b697ed8dcd5",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
-      "actual": "125 abrupt exits covered SQLite recovery. The separate domain commit remains unverified."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Embedded brief publication rejects cancelled and expired success and failure writes. Complete same-revision combined recovery is pending."
     },
     "JOB-4": {
       "status": "blocked",
-      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+      "revision": "d060553bcc6ebd1044003c0cc98a969b3b76b01c",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
-      "actual": "200 dispatch and queue samples. No controlled paired baseline."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Isolated SQLite source replay improved median dispatch p95 by 6.26% and queue p95 by 4.60% with restart reconciliation. Measurements varied under load. Deployed scheduler comparison remains outstanding."
     },
     "JOB-5": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "d060553bcc6ebd1044003c0cc98a969b3b76b01c",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "Cutover and rollback fixtures cover the final attempt. Need executed migration, tenant isolation and telemetry switch evidence."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Fresh initialization, migration, generation fences, owner isolation and log cutover passed on SQLite. Integrated service cutover remains open."
     },
     "JOB-6": {
       "status": "unknown",
@@ -107,10 +107,10 @@
     },
     "ING-3": {
       "status": "blocked",
-      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
+      "revision": "a733bc395b2238a7b5aef6444853813031554d32",
       "reviewer": "Codex (development review)",
-      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
-      "actual": "Interrupts at 10%, 50%, 95%, staged and post-commit capacity faults, batch and indexed publication cancellation all recovered 2,560 rows with matching digest. Capacity was injected at the application boundary, not a full physical volume."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Interrupt and cancellation fixtures passed. A real Linux per-file limit interrupted the WAL append. Reopen and retry matched clean import. Physical volume exhaustion still outstanding."
     },
     "ING-4": {
       "status": "blocked",

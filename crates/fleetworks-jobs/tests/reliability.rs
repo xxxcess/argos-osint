@@ -1438,6 +1438,19 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     let path = directory.path().join("jobs.sqlite3");
     let original = Store::open(&path).await?;
     let writer = Store::open(&path).await?;
+    use fleetworks_jobs::scoped_logs::{LogDirection, LogFilters, ScopedLogRead};
+    let page = || {
+        ScopedLogRead::new(
+            vec!["job".into()],
+            LogFilters::default(),
+            LogDirection::Older,
+            None,
+            None,
+            10,
+        )
+    };
+    let event = serde_json::json!({"id":"before", "job_id":"job", "ts":"2026-01-01","severity":"info","app":"test","message":"before switch"});
+    original.log_append(event.clone()).await?;
     let mut submit = owned_submit("job", "alice", "req", "pool", "task");
     let Command::Submit { tasks, .. } = &mut submit else {
         unreachable!()
@@ -1474,6 +1487,11 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
         .to_string()
         .contains("stale Jobs writer epoch"));
     assert_eq!(exec(&original, "initial", 4, submit).await?, receipt);
+    assert!(original.log_append(event.clone()).await.is_err());
+    assert!(original.log_get("before".into()).await.is_err());
+    assert!(original.scoped_log_page(page()?).await.is_err());
+    assert_eq!(writer.scoped_log_page(page()?).await?.counts.total, 1);
+    assert!(writer.log_get("before".into()).await?.is_some());
     drop(writer);
     let writer = Store::open(&path).await?;
     let peer = Store::open(&path).await?;
@@ -1505,6 +1523,11 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     )
     .await?;
     for stale in [&original, &peer] {
+        assert!(stale.scoped_log_page(page()?).await.is_err());
+        assert!(stale.log_get("before".into()).await.is_err());
+        assert!(stale.log_append(event.clone()).await.is_err());
+        assert!(stale.log_prune(None).await.is_err());
+        assert!(stale.purge_job_logs(&["job".into()]).await.is_err());
         assert!(exec(stale, "stale", 8, stale_submit.clone())
             .await
             .unwrap_err()
@@ -1513,6 +1536,12 @@ async fn writer_epoch_and_last_attempt_survive_cutover_and_rollback() -> Result<
     }
     drop(writer);
     let active = Store::open(&path).await?;
+    assert!(active.log_get("before".into()).await?.is_some());
+    active
+        .log_append(serde_json::json!({"id":"after","job_id":"job","ts":"2026-01-02","severity":"info","app":"test","message":"after switch"}))
+        .await?;
+    assert!(active.log_get("after".into()).await?.is_some());
+    assert_eq!(active.scoped_log_page(page()?).await?.counts.total, 2);
     let third = claim_for_owner(&active, "third", 9, ("alice", "pool"), "worker", 500, None)
         .await?
         .expect("replacement after rollback");

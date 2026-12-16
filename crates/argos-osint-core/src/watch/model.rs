@@ -2,6 +2,9 @@
 //! observations from one age range. A GRU processes those sets oldest first,
 //! then the focus event. A score never authorizes a tool or creates a warning.
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) mod summary;
+
 use std::sync::LazyLock;
 
 use fleetworks_contracts::watch::nonempty;
@@ -233,6 +236,20 @@ impl Model {
         let state = self.step(frame, state);
         self.weights.out.each_ref().map(|w| affine(w, &state))
     }
+}
+
+/// Build a versioned, expiring, scope-cleared bounded past-only summary for
+/// `focus` from strictly causal `previous` observations. Advisory only.
+#[cfg_attr(not(test), allow(dead_code))]
+#[must_use]
+pub(super) fn summarize(
+    scope_id: &str,
+    epoch: u64,
+    previous: &[Observation],
+    focus: &Observation,
+) -> (summary::SummaryFeatures, summary::SummaryMetadata) {
+    let state = summary::BoundedPastSummary::from_history(scope_id, epoch, previous, focus);
+    state.features_for(focus)
 }
 
 /// Rank intersected local candidates, retaining Wait even if the caller
@@ -564,5 +581,340 @@ mod tests {
         assert!(!json.contains("private-tool"));
         assert!(!json.contains("private-job"));
         assert!(!json.contains("host.invalid"));
+    }
+
+    #[test]
+    fn bounded_summary_is_versioned_expiring_scope_cleared_and_memory_bounded() {
+        use summary::BoundedPastSummary;
+        use summary::MAX_FILE_HOSTS;
+        use summary::MAX_JOB_HOSTS;
+        use summary::RETENTION_WINDOW_MS;
+        use summary::SUMMARY_SCHEMA;
+        use summary::SUMMARY_VERSION;
+
+        let mut state = BoundedPastSummary::new("workstation-a", 1);
+        assert_eq!(state.version(), SUMMARY_VERSION);
+        assert!(state.is_empty());
+
+        let base_ms = 10_000_000_u64;
+        for i in 1..=200_u64 {
+            state.observe(&Observation {
+                id: i,
+                at_ms: base_ms + i * 100,
+                kind: Kind::File,
+                subject: format!("staged/{i}.csv"),
+                host: Some(format!("file-{i}.invalid")),
+                ..Observation::default()
+            });
+            state.observe(&Observation {
+                id: 200 + i,
+                at_ms: base_ms + i * 100,
+                kind: Kind::Request,
+                subject: "sync".into(),
+                host: Some(format!("req-{i}.invalid")),
+                job_id: Some(format!("job-{}", i % 7)),
+                ..Observation::default()
+            });
+        }
+        let focus = Observation {
+            id: 500,
+            at_ms: base_ms + 30_000,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("file-200.invalid".into()),
+            job_id: Some("job-1".into()),
+            ..Observation::default()
+        };
+        let (_, meta) = state.features_for(&focus);
+        assert_eq!(meta.schema, SUMMARY_SCHEMA);
+        assert_eq!(meta.version, SUMMARY_VERSION);
+        assert!(meta.active_file_hosts <= MAX_FILE_HOSTS);
+        assert!(meta.active_job_hosts <= MAX_JOB_HOSTS);
+        assert!(meta.evicted_keys > 0);
+        assert!(meta.has_matching_host_link);
+
+        // Expiration after sleep/idle > 1 hour evicts stale keys.
+        state.expire(base_ms + RETENTION_WINDOW_MS + 50_000);
+        assert!(state.is_empty());
+
+        // Incompatible summary version clears retained state.
+        state.observe(&Observation {
+            id: 501,
+            at_ms: base_ms + RETENTION_WINDOW_MS + 60_000,
+            kind: Kind::File,
+            subject: "fresh.csv".into(),
+            host: Some("fresh.invalid".into()),
+            ..Observation::default()
+        });
+        assert_eq!(state.len(), 1);
+        assert!(!state.reconcile_version(SUMMARY_VERSION + 1));
+        assert!(state.is_empty());
+
+        // Scope change (owner or restart epoch) clears retained state immediately.
+        state.observe(&Observation {
+            id: 502,
+            at_ms: base_ms + RETENTION_WINDOW_MS + 61_000,
+            kind: Kind::File,
+            subject: "fresh.csv".into(),
+            host: Some("fresh.invalid".into()),
+            ..Observation::default()
+        });
+        assert!(!state.set_scope("workstation-a", 1));
+        assert_eq!(state.len(), 1);
+        assert!(state.set_scope("workstation-a", 2));
+        assert!(state.is_empty());
+        assert_eq!(state.scope().epoch, 2);
+
+        state.observe(&Observation {
+            id: 503,
+            at_ms: base_ms + RETENTION_WINDOW_MS + 62_000,
+            kind: Kind::File,
+            subject: "fresh.csv".into(),
+            host: Some("fresh.invalid".into()),
+            ..Observation::default()
+        });
+        assert!(state.set_scope("workstation-b", 2));
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn bounded_summary_strictly_excludes_future_events_and_preserves_attribution() {
+        let focus = Observation {
+            id: 20,
+            at_ms: 2_000_000,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("target.invalid".into()),
+            job_id: Some("job-alpha".into()),
+            ..Observation::default()
+        };
+        let prior = [
+            // Future timestamp (delayed focus) must never leak.
+            Observation {
+                id: 10,
+                at_ms: focus.at_ms + 1,
+                kind: Kind::File,
+                subject: "future.csv".into(),
+                host: Some("target.invalid".into()),
+                ..Observation::default()
+            },
+            // Future arrival ID must never leak.
+            Observation {
+                id: 21,
+                at_ms: focus.at_ms - 1000,
+                kind: Kind::File,
+                subject: "later-arrival.csv".into(),
+                host: Some("target.invalid".into()),
+                ..Observation::default()
+            },
+            // Different job_id at same host must not collide with job-alpha.
+            Observation {
+                id: 11,
+                at_ms: focus.at_ms - 2000,
+                kind: Kind::Request,
+                subject: "sync".into(),
+                host: Some("target.invalid".into()),
+                job_id: Some("job-beta".into()),
+                ..Observation::default()
+            },
+            // Unknown job_id at same host must not collide with known job-alpha.
+            Observation {
+                id: 12,
+                at_ms: focus.at_ms - 3000,
+                kind: Kind::Request,
+                subject: "sync".into(),
+                host: Some("target.invalid".into()),
+                job_id: None,
+                ..Observation::default()
+            },
+            // Causal gap is preserved; future gap is ignored.
+            Observation {
+                id: 13,
+                at_ms: focus.at_ms - 4000,
+                kind: Kind::Gap,
+                subject: "TCP snapshots".into(),
+                ..Observation::default()
+            },
+            Observation {
+                id: 14,
+                at_ms: focus.at_ms + 500,
+                kind: Kind::Gap,
+                subject: "Future gap".into(),
+                ..Observation::default()
+            },
+        ];
+
+        let (features, meta) = summarize("workstation-a", 1, &prior, &focus);
+        assert!(!meta.has_matching_host_link);
+        assert!(!meta.has_same_job_retry);
+        assert_eq!(meta.observed_gaps, 1);
+        assert_eq!(features.same_tool_host_requests_15s, 0.0);
+        assert_eq!(features.matching_file_request_pairs_10m, 0.0);
+        assert!(features.retained_gaps > 0.0);
+    }
+
+    #[test]
+    fn bounded_summary_eliminates_omitted_positive_links_under_stress_replay() {
+        let burst_sizes = [7_usize, 8, 9, 31, 32, 33];
+        let mut raw_window_omitted = 0_usize;
+        let mut summary_omitted = 0_usize;
+        let mut expired_false_links = 0_usize;
+        let mut future_false_links = 0_usize;
+
+        for episode in 0..200_usize {
+            let now_ms = 5_000_000_u64 + (episode as u64) * 1000;
+            let host = format!("stress-{episode}.invalid");
+            let file_age = if episode % 2 == 0 { 600_000 } else { 59_999 };
+            let noise_count = burst_sizes[episode % burst_sizes.len()];
+
+            let mut events = Vec::with_capacity(noise_count + 2);
+            events.push(Observation {
+                id: 1,
+                at_ms: now_ms - file_age,
+                kind: Kind::File,
+                subject: "import.csv".into(),
+                host: Some(host.clone()),
+                sha256: Some("a".repeat(64)),
+                ..Observation::default()
+            });
+            for j in 0..noise_count {
+                events.push(Observation {
+                    id: (j + 2) as u64,
+                    at_ms: now_ms - 16_000 - ((j as u64 * 1237) % 43_000),
+                    kind: Kind::Request,
+                    subject: "sync".into(),
+                    host: Some(format!("{j}.other.invalid")),
+                    job_id: Some("bg-job".into()),
+                    ..Observation::default()
+                });
+            }
+            let focus = Observation {
+                id: (noise_count + 2) as u64,
+                at_ms: now_ms,
+                kind: Kind::Request,
+                subject: "sync".into(),
+                host: Some(host.clone()),
+                job_id: Some("main-job".into()),
+                ..Observation::default()
+            };
+
+            let raw_history = retain(&events, &focus);
+            let raw_visible = raw_history
+                .buckets
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|ev| ev.kind == Kind::File && ev.host.as_deref() == Some(host.as_str()));
+            if !raw_visible {
+                raw_window_omitted += 1;
+            }
+
+            let (features, meta) = summarize("workstation-a", 1, &events, &focus);
+            if !meta.has_matching_host_link || features.matching_file_request_pairs_10m <= 0.0 {
+                summary_omitted += 1;
+            }
+
+            // Expired (>10m) and future (-1ms) controls must never produce a link.
+            if episode < 100 {
+                let mut expired = events.clone();
+                expired[0].at_ms = now_ms - 600_001;
+                if summarize("workstation-a", 1, &expired, &focus)
+                    .1
+                    .has_matching_host_link
+                {
+                    expired_false_links += 1;
+                }
+                let mut future = events;
+                future[0].at_ms = now_ms + 1;
+                if summarize("workstation-a", 1, &future, &focus)
+                    .1
+                    .has_matching_host_link
+                {
+                    future_false_links += 1;
+                }
+            }
+        }
+
+        assert!(
+            raw_window_omitted >= 100,
+            "expected stress workload to crowd out raw 32-slot window, got {raw_window_omitted}/200"
+        );
+        assert!(
+            summary_omitted <= 20,
+            "bounded summary omitted {summary_omitted}/200 positive links (limit 20/200)"
+        );
+        assert_eq!(summary_omitted, 0);
+        assert_eq!(expired_false_links, 0);
+        assert_eq!(future_false_links, 0);
+    }
+
+    #[test]
+    fn bounded_summary_handles_cold_start_rapid_retries_and_concurrent_jobs() {
+        let focus = Observation {
+            id: 50,
+            at_ms: 9_000_000,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("relay.invalid".into()),
+            job_id: Some("job-1".into()),
+            ..Observation::default()
+        };
+
+        // Cold start: empty history yields all-zero features and valid advisory rank.
+        let (cold_features, cold_meta) = summarize("workstation-a", 1, &[], &focus);
+        assert_eq!(cold_features.as_array(), [0.0; 8]);
+        assert!(!cold_meta.has_matching_host_link);
+        assert!(!cold_meta.has_same_job_retry);
+        let (ranked, receipt) = rank(&[], &focus, &focus.eligible());
+        assert!(ranked
+            .iter()
+            .all(|action| focus.eligible().contains(action)));
+        assert_eq!(receipt.cutoff_id, focus.id);
+
+        // Rapid retries by job-1 interleaved with concurrent job-2 and other hosts.
+        let mut prior = Vec::new();
+        for i in 1..=6_u64 {
+            prior.push(Observation {
+                id: i * 2,
+                at_ms: focus.at_ms - i * 2000,
+                kind: Kind::Request,
+                subject: "sync".into(),
+                host: Some("relay.invalid".into()),
+                job_id: Some("job-1".into()),
+                ..Observation::default()
+            });
+            prior.push(Observation {
+                id: i * 2 + 1,
+                at_ms: focus.at_ms - i * 2000 + 500,
+                kind: Kind::Request,
+                subject: "sync".into(),
+                host: Some("relay.invalid".into()),
+                job_id: Some("job-2".into()),
+                ..Observation::default()
+            });
+        }
+        prior.push(Observation {
+            id: 20,
+            at_ms: focus.at_ms - 30_000,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("other.invalid".into()),
+            job_id: Some("job-1".into()),
+            ..Observation::default()
+        });
+
+        let (features, meta) = summarize("workstation-a", 1, &prior, &focus);
+        assert!(meta.has_same_job_retry);
+        assert!(!meta.has_matching_host_link);
+        // 6 retries of job-1 are at 2s, 4s, 6s, 8s, 10s, 12s (all within 15s and 60s).
+        let expected_count_6 = (7.0_f32).log2() / (33.0_f32).log2();
+        let expected_min_age = (1.0_f32 + 2.0).log2() / 12.0;
+        let expected_spacing = (1.0_f32 + 2.0).log2() / 12.0;
+        let expected_other_1 = (2.0_f32).log2() / (33.0_f32).log2();
+        assert!((features.same_tool_host_requests_15s - expected_count_6).abs() < 1e-6);
+        assert!((features.same_tool_host_requests_60s - expected_count_6).abs() < 1e-6);
+        assert!((features.closest_same_tool_host_age - expected_min_age).abs() < 1e-6);
+        assert!((features.mean_same_tool_host_interval - expected_spacing).abs() < 1e-6);
+        assert!((features.same_tool_other_host_requests_10m - expected_other_1).abs() < 1e-6);
     }
 }

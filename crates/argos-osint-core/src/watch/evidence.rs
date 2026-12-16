@@ -362,4 +362,86 @@ mod tests {
         assert_eq!(links, [4, 3, 2, 1]);
         assert!(result.contains("Job identity and response unknown"));
     }
+
+    #[test]
+    fn unattributed_sockets_and_missing_visibility_never_imply_safe_device() {
+        let unattributed = Observation {
+            id: 1,
+            at_ms: 10_000,
+            kind: Kind::Socket,
+            subject: "[2001:db8::1]:443".into(),
+            ip: Some("2001:db8::1".into()),
+            app: None,
+            ..Observation::default()
+        };
+        let interface_row = Observation {
+            id: 2,
+            at_ms: 20_000,
+            kind: Kind::Interface,
+            subject: "en0 · 0123456789ab".into(),
+            sent: 1024,
+            duration_ms: 5000,
+            ..Observation::default()
+        };
+        let (apps_result, app_links) = check(&[unattributed], &interface_row, Action::Applications);
+        assert_eq!(app_links, [1]);
+        assert!(apps_result.contains("1 unattributed socket records"));
+        assert!(apps_result.contains("Per-app bytes unavailable"));
+        assert!(!apps_result.to_ascii_lowercase().contains("safe"));
+
+        let request = Observation {
+            id: 3,
+            at_ms: 25_000,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("unknown.invalid".into()),
+            ..Observation::default()
+        };
+        let (dest_result, _) = check(&[], &request, Action::Destination);
+        assert!(dest_result.contains("Reputation unknown"));
+        assert!(!dest_result.to_ascii_lowercase().contains("safe"));
+
+        let (link_result, _) = check(&[], &request, Action::LinkHost);
+        assert!(link_result.contains("Cause unknown"));
+    }
+
+    #[test]
+    fn expired_history_and_sleep_gaps_never_leak_stale_links_or_baselines() {
+        let old_file = Observation {
+            id: 1,
+            at_ms: 1_000,
+            kind: Kind::File,
+            subject: "old.csv".into(),
+            host: Some("stale.invalid".into()),
+            ..Observation::default()
+        };
+        let old_request = Observation {
+            id: 2,
+            at_ms: 2_000,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("stale.invalid".into()),
+            job_id: Some("job-1".into()),
+            ..Observation::default()
+        };
+        let after_sleep = Observation {
+            id: 3,
+            at_ms: 2_000 + HOUR + SECOND,
+            kind: Kind::Request,
+            subject: "sync".into(),
+            host: Some("stale.invalid".into()),
+            job_id: Some("job-1".into()),
+            ..Observation::default()
+        };
+        assert!(check(
+            &[old_file, old_request.clone()],
+            &after_sleep,
+            Action::LinkHost
+        )
+        .1
+        .is_empty());
+        assert!(check(&[old_request], &after_sleep, Action::ReviewJob)
+            .1
+            .is_empty());
+    }
 }

@@ -19,13 +19,21 @@ from runner import CHECKPOINT_VERSION, COMBINED_VARIANT, decision_rows, load_che
 
 
 FIT_SEED = 42
+FROZEN_FIT_SEEDS = (42, 137, 2026, 4099, 98231)
 TRAINING_GAMES = 96
 EPOCHS = 8
 CHECKPOINT_NAME = "fleetworks-moe.pt"
 PAIRED_STARTS = 72
 
 
-def fit(trainer, checkpoint, teacher_seed, *, encoder=None):
+def parse_seeds(raw):
+    seeds = [int(part.strip()) for part in raw.split(",") if part.strip()]
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("seeds must be a non-empty list of unique integers")
+    return tuple(seeds)
+
+
+def fit(trainer, checkpoint, teacher_seed, *, encoder=None, fit_seed=FIT_SEED):
     training = checkpoint.with_suffix(".jsonl")
     with training.open("w", encoding="utf-8") as output:
         subprocess.run(
@@ -35,12 +43,12 @@ def fit(trainer, checkpoint, teacher_seed, *, encoder=None):
     head = "legacy" if encoder is None else "hybrid"
     command = [sys.executable, str(NEURAL / "runner.py"), "train", "--data", str(training),
                "--variant", COMBINED_VARIANT, "--checkpoint", str(checkpoint),
-               "--seed", str(FIT_SEED), "--epochs", str(EPOCHS)]
+               "--seed", str(fit_seed), "--epochs", str(EPOCHS)]
     if encoder is not None:
         command.extend(("--initialize", str(encoder), "--head", head))
     report = run_report(command, checkpoint.with_suffix(".json"))
     if (report["head"], report["seed"], report["epochs"], report["training_games"]) != (
-        head, FIT_SEED, EPOCHS, TRAINING_GAMES
+        head, fit_seed, EPOCHS, TRAINING_GAMES
     ):
         raise ValueError(f"{head} fit does not match the workstation recipe")
     if encoder is not None and report["trainable_parameters"] != report["head_parameters"]:
@@ -59,7 +67,7 @@ def verify_encoder(encoder, checkpoint):
             raise ValueError(f"Fleetworks MoE changed frozen tensor {name}")
 
 
-def smoke(pack, training):
+def smoke(pack, training, checkpoint_path=None):
     with training.open(encoding="utf-8") as input_rows:
         decision = next(row for row in decision_rows(input_rows)
                         if row["observation"]["board"]["mode"] == "classic" and len(row["actions"]) > 1)
@@ -71,9 +79,10 @@ def smoke(pack, training):
         {"event": "reset", "game": decision["game"]},
     )
     wire = "".join(json.dumps(request) + "\n" for request in requests)
+    target_checkpoint = checkpoint_path if checkpoint_path is not None else (pack / CHECKPOINT_NAME)
     result = subprocess.run(
         [sys.executable, "-E", "-s", "-B", str(pack / "runner.py"), "serve", "--live",
-         "--variant", COMBINED_VARIANT, "--checkpoint", str(pack / CHECKPOINT_NAME)],
+         "--variant", COMBINED_VARIANT, "--checkpoint", str(target_checkpoint)],
         text=True, input=wire, stdout=subprocess.PIPE, check=True, timeout=20,
     )
     ready, choice, commit, reset = map(json.loads, result.stdout.splitlines())
@@ -86,37 +95,81 @@ def smoke(pack, training):
         raise ValueError(f"BBK live memory did not accept commit and reset: {commit}, {reset}")
 
 
-def build_pack(trainer, output, pack, source):
+def build_pack(trainer, output, pack, source, *, seeds=FROZEN_FIT_SEEDS):
+    seeds = tuple(seeds)
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("seeds must be a non-empty sequence of unique integers")
     pack.mkdir(parents=True, exist_ok=True)
     for name in ("runner.py", "features.py", "decision_head.py"):
         shutil.copyfile(NEURAL / name, pack / name)
     shutil.copyfile(output / "imitated.pt", pack / "imitated.pt")
 
+    seed_runs = []
+    primary = None
     with tempfile.TemporaryDirectory(prefix="bbk-workstation-fit-") as temporary:
-        encoder = Path(temporary) / "imitated.pt"
-        checkpoint = Path(temporary) / "hybrid.pt"
-        _, encoder_fit = fit(trainer, encoder, FIT_SEED)
-        training, head_fit = fit(trainer, checkpoint, TRAINING_SEED, encoder=encoder)
+        temp_dir = Path(temporary)
         installed = pack / CHECKPOINT_NAME
-        shutil.copyfile(checkpoint, installed)
-        checkpoint_sha256 = sha256(installed)
-        if checkpoint_sha256 != sha256(checkpoint):
-            raise ValueError("packaged checkpoint differs from the freshly fitted checkpoint")
-        verify_encoder(encoder, installed)
-        smoke(pack, training)
+        for index, seed in enumerate(seeds):
+            encoder = temp_dir / f"imitated-seed-{seed}.pt"
+            checkpoint = temp_dir / f"hybrid-seed-{seed}.pt"
+            _, encoder_fit = fit(trainer, encoder, seed, fit_seed=seed)
+            training, head_fit = fit(
+                trainer, checkpoint, TRAINING_SEED, encoder=encoder, fit_seed=seed
+            )
+            verify_encoder(encoder, checkpoint)
+            checkpoint_sha256 = sha256(checkpoint)
+            encoder_sha256 = sha256(encoder)
+            if index == 0:
+                shutil.copyfile(checkpoint, installed)
+                if sha256(installed) != checkpoint_sha256:
+                    raise ValueError("packaged checkpoint differs from the freshly fitted checkpoint")
+                smoke(pack, training, checkpoint_path=installed)
+            else:
+                smoke(pack, training, checkpoint_path=checkpoint)
+            entry = {
+                "seed": seed,
+                "checkpoint_sha256": checkpoint_sha256,
+                "encoder_checkpoint_sha256": encoder_sha256,
+                "encoder_fit": encoder_fit,
+                "head_fit": head_fit,
+                "live_smoke": "classic",
+            }
+            seed_runs.append(entry)
+            if index == 0:
+                primary = entry
+
         manifest = {
             "source": source,
             "model": "Fleetworks MoE",
             "checkpoint": CHECKPOINT_NAME,
-            "checkpoint_sha256": checkpoint_sha256,
+            "checkpoint_sha256": primary["checkpoint_sha256"],
             "checkpoint_version": CHECKPOINT_VERSION,
-            "encoder_checkpoint_sha256": sha256(encoder),
+            "encoder_checkpoint_sha256": primary["encoder_checkpoint_sha256"],
             "training_mode_suite": "all",
-            "encoder_fit": encoder_fit,
-            "head_fit": head_fit,
+            "encoder_fit": primary["encoder_fit"],
+            "head_fit": primary["head_fit"],
             "live_smoke": "classic",
+            "seeds": list(seeds),
+            "seed_count": len(seeds),
+            "primary_seed": primary["seed"],
+            "seed_runs": seed_runs,
         }
     (pack / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "fleetworks-moe-seeds.json").write_text(
+        json.dumps(
+            {
+                "source": source,
+                "model": "Fleetworks MoE",
+                "checkpoint_version": CHECKPOINT_VERSION,
+                "seeds": list(seeds),
+                "seed_count": len(seeds),
+                "primary_seed": primary["seed"],
+                "seed_runs": seed_runs,
+            },
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
 
 
 def benchmark_pack(trainer, output, pack, source):
@@ -168,6 +221,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--benchmark", action="store_true", help="evaluate an existing pack against the planner")
+    parser.add_argument(
+        "--seeds",
+        default=",".join(str(seed) for seed in FROZEN_FIT_SEEDS),
+        help="comma-separated predeclared fit seeds (defaults to 5 frozen seeds)",
+    )
+    parser.add_argument(
+        "--single-seed",
+        action="store_true",
+        help="run only the primary frozen seed (42) for fast smoke checks",
+    )
     args = parser.parse_args()
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=NEURAL, text=True).strip()
     if source != args.source:
@@ -175,8 +238,11 @@ def main():
 
     output = args.output.resolve()
     pack = output / "workstation-models" / "models" / "bbk"
-    command = benchmark_pack if args.benchmark else build_pack
-    command(args.trainer.resolve(), output, pack, source)
+    if args.benchmark:
+        benchmark_pack(args.trainer.resolve(), output, pack, source)
+    else:
+        selected_seeds = (FIT_SEED,) if args.single_seed else parse_seeds(args.seeds)
+        build_pack(args.trainer.resolve(), output, pack, source, seeds=selected_seeds)
 
 
 if __name__ == "__main__":

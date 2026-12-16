@@ -3487,6 +3487,24 @@ mod tests {
     }
 
     #[test]
+    fn exploration_fixture_reserves_verified_for_the_completed_scan() {
+        for (scene, expected, unexpected) in [
+            ("exploration-verify", "Observed", "Verified"),
+            ("exploration-publish", "Verified", "Observed"),
+        ] {
+            let runtime = runtime(scene, (1280.0, 800.0));
+            let elements = runtime.elements();
+            let shows = |label: &str| {
+                elements
+                    .iter()
+                    .any(|element| element.text.as_deref() == Some(label))
+            };
+            assert!(shows(expected), "{scene} should show {expected}");
+            assert!(!shows(unexpected), "{scene} should not show {unexpected}");
+        }
+    }
+
+    #[test]
     fn exploration_keeps_a_reviewed_stage_while_live_receipts_advance() {
         let mut runtime = runtime("exploration-verify", (1280.0, 800.0));
         assert!(runtime

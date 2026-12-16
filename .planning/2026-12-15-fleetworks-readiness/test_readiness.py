@@ -22,8 +22,20 @@ import readiness  # noqa: E402
 SAMPLE_SHA = "a" * 40
 
 
+def _blank_ledger() -> dict:
+    gates = readiness.read(KIT_DIR / "gates.json")
+    return {
+        "revision": "",
+        "blockers": None,
+        "checks": {
+            code: dict(status="unknown", revision="", reviewer="", evidence="", actual="")
+            for component in gates.values() for code in component["checks"]
+        },
+    }
+
+
 def _make_passing_ledger(*, include_extensions: bool = False) -> dict:
-    data = readiness.read(KIT_DIR / "ledger.json")
+    data = _blank_ledger()
     data.update(revision=SAMPLE_SHA, blockers=[])
     for code, row in data["checks"].items():
         if include_extensions or not code.endswith("-6"):
@@ -49,7 +61,7 @@ class OfficialReadinessKitTest(unittest.TestCase):
             self.assertEqual(sum(g["points"] for g in checks.values()), 100)
 
     def test_blank_ledger_returns_incomplete(self) -> None:
-        ledger = readiness.read(KIT_DIR / "ledger.json")
+        ledger = _blank_ledger()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = readiness.assess(ledger)
@@ -101,21 +113,32 @@ class OfficialReadinessKitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 readiness.assess(ledger)
 
+    def test_tracked_ledger_is_valid_and_development_counts_reconcile(self) -> None:
+        ledger = readiness.read(KIT_DIR / "ledger.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn(readiness.assess(ledger), (0, 1))
+        results = readiness.read(KIT_DIR / "development-results.json")
+        for command in results["commands"]:
+            self.assertEqual(command["passed"], len(command["tests"]))
+            self.assertEqual(command["exit"], 0)
+        for code, row in ledger["checks"].items():
+            if row["evidence"].endswith("/development-results.json"):
+                self.assertEqual(row["revision"], results["revision"], code)
+
     def test_cli_exit_codes(self) -> None:
         script = str(KIT_DIR / "readiness.py")
-        blank = str(KIT_DIR / "ledger.json")
-
-        res_blank = subprocess.run(
-            [sys.executable, script, blank],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res_blank.returncode, 1)
-        self.assertIn("INCOMPLETE", res_blank.stdout)
-
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            blank = tmp_path / "blank.json"
+            blank.write_text(json.dumps(_blank_ledger()), encoding="utf-8")
+            res_blank = subprocess.run(
+                [sys.executable, script, str(blank)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_blank.returncode, 1)
+            self.assertIn("INCOMPLETE", res_blank.stdout)
 
             passing = tmp_path / "pass.json"
             passing.write_text(json.dumps(_make_passing_ledger()), encoding="utf-8")

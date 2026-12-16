@@ -337,4 +337,22 @@ mod tests {
             .await
             .is_err());
     }
+
+    #[tokio::test]
+    async fn offline_opt_out_and_network_unavailability_cause_zero_egress_and_never_imply_safety() {
+        let mut state = Enrichment::default();
+        assert!(!state.matches("192.0.2.1"));
+        let status = state.status();
+        assert!(status.contains("IP list unavailable"));
+        assert!(!status.to_ascii_lowercase().contains("safe"));
+
+        let err = state
+            .lookup_with(&file(), |_| {
+                future::ready(Err(anyhow::anyhow!("network unavailable")))
+            })
+            .await
+            .expect_err("offline lookup must fail cleanly");
+        assert!(err.to_string().contains("network unavailable"));
+        assert!(state.hashes.is_empty());
+    }
 }

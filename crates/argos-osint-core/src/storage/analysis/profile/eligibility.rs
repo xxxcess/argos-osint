@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use fleetworks_contracts::analysis::tentative_products;
-#[cfg(test)]
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
@@ -21,6 +20,17 @@ use crate::analysis;
 const MAX_TRACKED_VALUES: usize = 128;
 const DAY_MICROS: i64 = 86_400_000_000;
 
+/// Exact high-cardinality group recount bound to a pinned dataset revision.
+/// Stores only aggregate cardinality counts; never retains raw cell values.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct HighCardinalityRecount {
+    pub(super) revision: String,
+    pub(super) rows_scanned: u64,
+    pub(super) distinct_values: u64,
+    pub(super) recurring_groups: usize,
+    pub(super) largest_group: u64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct ColumnFacts {
     pub(super) column: ProfileColumn,
@@ -33,6 +43,8 @@ pub(super) struct ColumnFacts {
     pub(super) integer_values: u64,
     #[serde(default)]
     pub(super) value_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) high_cardinality_recount: Option<HighCardinalityRecount>,
 }
 
 pub(super) struct ObservedCell {
@@ -52,6 +64,7 @@ impl ColumnFacts {
             recent_weeks: Some(BTreeMap::new()),
             integer_values: 0,
             value_bytes: 0,
+            high_cardinality_recount: None,
         }
     }
 
@@ -115,6 +128,83 @@ impl ColumnFacts {
         !self.distinct_overflow
             && self.column.temporal == 0
             && self.groups() >= 2
+            && covers(rows - self.column.missing, rows)
+            && self.column.numeric < rows.saturating_sub(self.column.missing)
+    }
+
+    /// Perform an exact high-cardinality group recount against a pinned revision.
+    #[allow(dead_code)]
+    pub(super) fn recount_high_cardinality_groups<'a>(
+        &mut self,
+        pinned_revision: &str,
+        column_index: usize,
+        rows: impl IntoIterator<Item = &'a AnalysisRow>,
+    ) -> HighCardinalityRecount {
+        let mut exact = BTreeMap::<u64, u64>::new();
+        let mut rows_scanned = 0_u64;
+        for row in rows {
+            rows_scanned += 1;
+            let Some(value) = row
+                .values
+                .get(column_index)
+                .and_then(|cell| cell.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let digest = Sha256::digest(value.as_bytes());
+            let mut first = [0; 8];
+            first.copy_from_slice(&digest[..8]);
+            let fingerprint = u64::from_be_bytes(first);
+            *exact.entry(fingerprint).or_default() += 1;
+        }
+        let distinct_values = exact.len() as u64;
+        let recurring_groups = exact.values().filter(|&&count| count >= 2).count();
+        let largest_group = exact.values().copied().max().unwrap_or(0);
+        self.column.distinct_at_least = self.column.distinct_at_least.max(distinct_values);
+        let recount = HighCardinalityRecount {
+            revision: pinned_revision.to_owned(),
+            rows_scanned,
+            distinct_values,
+            recurring_groups,
+            largest_group,
+        };
+        self.high_cardinality_recount = Some(recount.clone());
+        recount
+    }
+
+    /// Return the recount only if it matches the exact pinned revision and row count.
+    #[must_use]
+    pub(super) fn verified_recount(
+        &self,
+        pinned_revision: &str,
+        expected_rows: u64,
+    ) -> Option<&HighCardinalityRecount> {
+        self.high_cardinality_recount.as_ref().filter(|recount| {
+            recount.revision == pinned_revision && recount.rows_scanned == expected_rows
+        })
+    }
+
+    /// Recurring group count using the pinned-revision recount when the bounded sketch overflowed.
+    #[must_use]
+    pub(super) fn recurring_groups_for_revision(&self, pinned_revision: &str, rows: u64) -> usize {
+        if self.distinct_overflow {
+            self.verified_recount(pinned_revision, rows)
+                .map_or(0, |recount| recount.recurring_groups)
+        } else {
+            self.groups()
+        }
+    }
+
+    /// Group eligibility supporting high-cardinality recounts pinned to the active revision.
+    #[must_use]
+    pub(super) fn eligible_group_on_revision(&self, pinned_revision: &str, rows: u64) -> bool {
+        if !self.distinct_overflow {
+            return self.eligible_group(rows);
+        }
+        self.column.temporal == 0
+            && self.recurring_groups_for_revision(pinned_revision, rows) >= 2
             && covers(rows - self.column.missing, rows)
             && self.column.numeric < rows.saturating_sub(self.column.missing)
     }
@@ -820,5 +910,91 @@ mod tests {
         assert!(!reopened.dated_comparison(4));
         let _ = reopened.observe(Some("2026-09-07"));
         assert!(reopened.dated_comparison(5));
+    }
+
+    #[test]
+    fn high_cardinality_group_recount_requires_matching_pinned_revision() {
+        let mut column = ColumnFacts::new("site".to_owned());
+        let rows: Vec<_> = (0..400)
+            .map(|index| {
+                AnalysisRow::new(
+                    index.to_string(),
+                    vec![Some(format!("site-{:03}", index % 160))],
+                )
+            })
+            .collect();
+        for row in &rows {
+            let _ = column.observe(row.values[0].as_deref());
+        }
+        assert!(column.distinct_overflow);
+        assert!(!column.eligible_group(400));
+        assert!(!column.eligible_group_on_revision("rev-1", 400));
+
+        let recount = column.recount_high_cardinality_groups("rev-1", 0, &rows);
+        assert_eq!(recount.distinct_values, 160);
+        assert_eq!(recount.recurring_groups, 160);
+        assert_eq!(recount.rows_scanned, 400);
+        assert_eq!(column.column.distinct_at_least, 160);
+        assert!(column.eligible_group_on_revision("rev-1", 400));
+        assert_eq!(column.recurring_groups_for_revision("rev-1", 400), 160);
+
+        // Stale revision or mismatched row count must be rejected.
+        assert!(!column.eligible_group_on_revision("rev-2", 400));
+        assert!(!column.eligible_group_on_revision("rev-1", 401));
+        assert_eq!(column.recurring_groups_for_revision("rev-2", 400), 0);
+    }
+
+    #[test]
+    fn sixteen_mib_boundary_transitions_bounded_products_at_exact_limit() {
+        let names = ["carrier", "event_time", "delivery_minutes", "final_status"];
+        let mut columns: Vec<_> = names.map(|name| ColumnFacts::new(name.to_owned())).into();
+        for index in 0..48 {
+            let row = AnalysisRow::new(
+                index.to_string(),
+                vec![
+                    Some(format!("carrier-{}", index % 4)),
+                    Some(format!("2026-11-{:02}", index % 24 + 1)),
+                    Some(format!("{}", index % 20 + 20)),
+                    Some(format!("status-{}", index % 2)),
+                ],
+            );
+            observe(&mut columns, &row);
+        }
+        let key = DatasetKey::Csv {
+            id: "boundary-16mib".to_owned(),
+        };
+        let at_limit = products(
+            &key,
+            &columns,
+            48,
+            analysis::MAX_ANALYSIS_BYTES as u64,
+            true,
+        );
+        let over_limit = products(
+            &key,
+            &columns,
+            48,
+            analysis::MAX_ANALYSIS_BYTES as u64 + 1,
+            true,
+        );
+        let status_for = |list: &[DatasetProduct], lens: Lens| {
+            list.iter().find(|p| p.lens == lens).unwrap().status
+        };
+        assert_eq!(
+            status_for(&at_limit, Lens::Oracle),
+            ProductStatus::NeedsInput
+        );
+        assert_eq!(
+            status_for(&at_limit, Lens::ModelReadiness),
+            ProductStatus::NeedsInput
+        );
+        assert_eq!(
+            status_for(&over_limit, Lens::Oracle),
+            ProductStatus::Unsupported
+        );
+        assert_eq!(
+            status_for(&over_limit, Lens::ModelReadiness),
+            ProductStatus::Unsupported
+        );
     }
 }

@@ -182,4 +182,48 @@ mod tests {
         next.drain(10, &mut events);
         assert!(events.is_empty());
     }
+
+    #[tokio::test]
+    async fn stop_acknowledgement_and_opt_out_capture_zero_requests_and_isolate_jobs() {
+        let url = Url::parse("https://relay.invalid/check").unwrap();
+        let registry = ToolEvents::default();
+
+        // Opt-out: no subscription for owner -> zero captures.
+        registry
+            .scope("opt-out-owner", "job-0", async {
+                attempt("sync", &url);
+            })
+            .await;
+
+        // Concurrent jobs while subscribed preserve exact per-job attribution.
+        let inbox = registry.subscribe("owner-a");
+        let first = registry.scope("owner-a", "job-alpha", async {
+            attempt("sync", &url);
+        });
+        let second = registry.scope("owner-a", "job-beta", async {
+            attempt("sync", &url);
+        });
+        tokio::join!(first, second);
+        let mut rows = Vec::new();
+        inbox.drain(5, &mut rows);
+        assert_eq!(rows.len(), 2);
+        let jobs: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.job_id.as_deref())
+            .collect();
+        assert!(jobs.contains(&"job-alpha"));
+        assert!(jobs.contains(&"job-beta"));
+
+        // Stop acknowledgement drops the inbox; zero captures occur afterwards.
+        drop(inbox);
+        registry
+            .scope("owner-a", "job-after-stop", async {
+                attempt("sync", &url);
+            })
+            .await;
+        let fresh_after_restart = registry.subscribe("owner-a");
+        let mut post_restart = Vec::new();
+        fresh_after_restart.drain(6, &mut post_restart);
+        assert!(post_restart.is_empty());
+    }
 }

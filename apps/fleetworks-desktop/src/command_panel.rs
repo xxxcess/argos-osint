@@ -398,6 +398,7 @@ pub(crate) fn view(
     kit: &Kit,
     preferences: ViewPreferences,
     narrow: bool,
+    height: f32,
     layers: &mut Vec<El>,
 ) {
     if !state.commands.open || state.has_active_confirmation_dialog() {
@@ -494,6 +495,9 @@ pub(crate) fn view(
             ),
         )
         .child(material::glass_control(close, preferences));
+    // Keep the header and search field fixed. Reserve room for both, body
+    // padding and the overlay margins before sizing the scrollable results.
+    let results = rune_kit::popover::fit_scroll(list).max_h((height - 152.0).max(64.0));
     let body = rune::col()
         .key("body")
         .w_full()
@@ -501,7 +505,7 @@ pub(crate) fn view(
         .pb(16.0)
         .gap(10.0)
         .child(material::glass_control(search, preferences))
-        .child(rune_kit::popover::fit_scroll(list));
+        .child(results);
     let mut panel = rune::col()
         .key("command-panel-dialog")
         .role("dialog")
@@ -625,7 +629,7 @@ mod tests {
         use rune::Mods;
         use rune::Runtime;
 
-        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
             let mut runtime = Runtime::new(
                 crate::tests::registered_fixture(),
                 crate::app::view,
@@ -647,6 +651,20 @@ mod tests {
             runtime.key(open());
             runtime.frame(1.0 / 60.0);
             assert!(runtime.find("command-panel-dialog").is_some());
+            let close = runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element.path.ends_with("command-panel-dialog/header/close") && !element.exiting
+                })
+                .expect("command panel close button");
+            let [x, y, w, h] = close.rect;
+            assert_eq!(close.visible, close.rect);
+            assert!(
+                x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 && x + w <= size.0 && y + h <= size.1,
+                "close button {:?} outside {size:?}",
+                close.rect
+            );
             runtime.paste("jobs logs");
             runtime.frame(1.0 / 60.0);
             assert_eq!(runtime.state.commands.query.text, "jobs logs");

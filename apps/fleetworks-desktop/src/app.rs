@@ -1834,6 +1834,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         rune::el()
                             .key("assistant-scrim")
+                            .label("Close Assistant")
                             .grow(1.0)
                             .h_full()
                             .on_press(|state: &mut State| {
@@ -1889,7 +1890,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     if !state.has_active_confirmation() {
         workspace_overlays(state, cx, preferences, &kit, &mut layers);
-        crate::command_panel::view(state, &kit, preferences, compact_shell, &mut layers);
+        let height = cx
+            .layout_size("native-canvas")
+            .map_or(480.0, |size| size[1]);
+        crate::command_panel::view(state, &kit, preferences, compact_shell, height, &mut layers);
     }
 
     if !state.analysis_product_assistant()

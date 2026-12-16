@@ -148,7 +148,15 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
     let mut primary_winner = None;
     let mut expanded_winner = None;
     let mut best = f32::NEG_INFINITY;
-    for (primary, config) in recommendation::offline_field_configs(&profile) {
+    for candidate in recommendation::enumerate_candidates(
+        &profile,
+        recommendation::EnumerationOptions::BOUNDED_K3,
+        None,
+    ) {
+        let primary = candidate.primary;
+        let candidate_id = candidate.candidate_id;
+        let conflict_disclosure = candidate.conflict_disclosure;
+        let config = candidate.config;
         let lens = config.lens;
         // Planning normalizes the field order. Match the production receipt,
         // retaining proposal order only when admission rejected the plan.
@@ -170,16 +178,25 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
             .as_ref()
             .ok()
             .and_then(|plan| recommendation::rank_sampled(&profile, plan, model, Some(&mut trace)));
-        let stage = if plan.is_err() {
-            "plan_rejected"
+        let (stage, rejection_stage) = if plan.is_err() {
+            (
+                "plan_rejected",
+                recommendation::RejectionStage::PlanRejected,
+            )
         } else if trace.score_calls == 0 {
-            "no_observation"
+            (
+                "no_observation",
+                recommendation::RejectionStage::NoObservation,
+            )
         } else if trace.scores == 0 {
-            "scorer_rejected"
+            (
+                "scorer_rejected",
+                recommendation::RejectionStage::ScorerRejected,
+            )
         } else if score.is_none() {
-            "below_cutoff"
+            ("below_cutoff", recommendation::RejectionStage::BelowCutoff)
         } else {
-            "above_cutoff"
+            ("above_cutoff", recommendation::RejectionStage::None)
         };
         if let Some(value) = score.filter(|value| *value > best) {
             best = value;
@@ -190,11 +207,14 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
         }
         candidates.push((
             json!({
+                "candidate_id": candidate_id,
                 "lens": lens,
                 "primary": primary,
                 "fields": fields,
                 "admitted": plan.is_ok(),
                 "stage": stage,
+                "rejection_stage": rejection_stage,
+                "conflict_disclosure": conflict_disclosure,
                 "score": score,
             }),
             plan.ok(),
@@ -240,10 +260,29 @@ fn process(
     model: Option<&Model>,
     diagnose: bool,
 ) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
+    process_with_options(
+        table,
+        model,
+        diagnose,
+        recommendation::EnumerationOptions::BASELINE_K1,
+    )
+}
+
+fn process_with_options(
+    table: Table,
+    model: Option<&Model>,
+    diagnose: bool,
+    options: recommendation::EnumerationOptions,
+) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
     let id = table.id;
     let (data, profile, source) = profile_table(table)?;
     let mut diagnostics = diagnose.then(|| recommendation::SelectionDiagnostics::offline(&profile));
-    let plans = recommendation::validated_candidates(&profile, |_| true, diagnostics.as_mut())?;
+    let plans = recommendation::validated_candidates_with_options(
+        &profile,
+        options,
+        |_| true,
+        diagnostics.as_mut(),
+    )?;
     let mut examples = Vec::new();
     let mut attempts = Vec::new();
     let mut choice = json!({"id":id, "lens":"abstain", "fields":[], "verified":false});
@@ -494,5 +533,66 @@ mod tests {
         assert_eq!(score["above_threshold"], false);
         assert_eq!(diagnostics["verification_calls"], 0);
         assert_eq!(diagnostics["selected_verification"], "not_run");
+    }
+
+    #[test]
+    fn k1_flag_matches_baseline_and_k3_shares_enumerator_candidate_ids() {
+        let table = || Table {
+            id: 21,
+            fields: ["date", "site", "amount", "cost", "price", "volume"]
+                .map(str::to_owned)
+                .into(),
+            rows: (0..400)
+                .map(|i| {
+                    vec![
+                        if i < 200 { "2026-10-19" } else { "2026-10-26" }.into(),
+                        format!("site-{}", i % 3),
+                        (i % 31).to_string(),
+                        (i % 23).to_string(),
+                        (i % 17).to_string(),
+                        (i % 19).to_string(),
+                    ]
+                })
+                .collect(),
+        };
+        let model = Model::load(include_bytes!(
+            "../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        let (baseline, baseline_sidecar) = process(table(), Some(&model), true).unwrap();
+        let (k1, k1_sidecar) = process_with_options(
+            table(),
+            Some(&model),
+            true,
+            recommendation::EnumerationOptions::BASELINE_K1,
+        )
+        .unwrap();
+        assert_eq!(k1, baseline);
+        assert_eq!(k1_sidecar, baseline_sidecar);
+
+        let (_, k3_sidecar) = process_with_options(
+            table(),
+            Some(&model),
+            true,
+            recommendation::EnumerationOptions::BOUNDED_K3,
+        )
+        .unwrap();
+        let k3_candidates = k3_sidecar.unwrap()["selection"]["candidates"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let comparison = compare_table(table(), &model).unwrap();
+        let compared = comparison["candidates"].as_array().unwrap();
+        assert_eq!(k3_candidates.len(), 3);
+        assert_eq!(compared.len(), 3);
+        let k3_ids: Vec<_> = k3_candidates
+            .iter()
+            .map(|c| c["candidate_id"].as_str().unwrap())
+            .collect();
+        let compared_ids: Vec<_> = compared
+            .iter()
+            .map(|c| c["candidate_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(k3_ids, compared_ids);
     }
 }

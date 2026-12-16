@@ -5,6 +5,8 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
+import statistics
 import subprocess
 import sys
 
@@ -14,9 +16,17 @@ from encode_policy import sampled
 from scenarios import VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bbk-trainer' / 'neural'))
-from sampled_policy import batch, fit, forward, LENSES
+from sampled_policy import batch, forward, LENSES, WIDTH
 
 PARTITIONS = {'train': 80_000, 'calibration': 10_000, 'test': 10_000}
+FROZEN_SEEDS = (42, 137, 2026, 4099, 98231)
+
+
+def parse_seeds(raw):
+    seeds = [int(part.strip()) for part in raw.split(',') if part.strip()]
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError('seeds must be a non-empty list of unique integers')
+    return tuple(seeds)
 
 
 def validate(row, index):
@@ -51,6 +61,45 @@ def read(path):
     if {name: len(rows) for name, rows in data.items()} != PARTITIONS:
         raise ValueError('expected the complete 100,000-case export')
     return data, digest.hexdigest()
+
+
+def fit_seeded(train_cases, *, seed, batch_size=2048):
+    """Deterministic Adam on binary cross entropy with an explicit predeclared seed."""
+    rng = np.random.default_rng(seed)
+    data = batch(train_cases)
+    groups = []
+    if batch_size is not None:
+        for i in range(len(LENSES)):
+            for label in (0, 1):
+                group = np.flatnonzero((data[2][:, 5 + i] == 1) & (data[-1] == label))
+                if not len(group):
+                    raise ValueError('a training class is missing')
+                groups.append(group)
+        if batch_size < 4 or batch_size % 4:
+            raise ValueError('batch size must be a positive multiple of four')
+    params = {}
+    for name, size, out in (('columns', 12, WIDTH), ('pairs', 4, WIDTH),
+                            ('hidden', WIDTH * 2 + data[2].shape[1], WIDTH), ('scorer', WIDTH, 1)):
+        params[name] = rng.normal(0, np.sqrt(2 / size), (size, out))
+        params[name + '_bias'] = np.zeros(out)
+    first = {k: np.zeros_like(v) for k, v in params.items()}
+    second = {k: np.zeros_like(v) for k, v in params.items()}
+    for step in range(1, 401):
+        sample = data
+        if batch_size is not None:
+            indices = np.concatenate([rng.choice(g, size=batch_size // 4) for g in groups])
+            columns, pairs, aux, labels = data
+            sample = (tuple(x[indices] for x in columns), tuple(x[indices] for x in pairs),
+                      aux[indices], labels[indices])
+        scores, grads = forward(params, sample, train=True)
+        if not np.isfinite(scores).all():
+            raise ValueError('nonfinite training logits')
+        for name, grad in grads.items():
+            first[name] = .9 * first[name] + .1 * grad
+            second[name] = .999 * second[name] + .001 * grad**2
+            params[name] -= .012 * (first[name] / (1 - .9**step)) / (
+                np.sqrt(second[name] / (1 - .999**step)) + 1e-8)
+    return params
 
 
 def evaluate(cases, scores, threshold):
@@ -111,35 +160,29 @@ def training_targets(cases):
     return targets, ambiguous
 
 
-def train(path, out, trainer):
-    data, digest = read(path)
-    out.mkdir(parents=True, exist_ok=False)
-    targets, ambiguous = training_targets(data['train'])
-    counts = Counter((item['input']['fields']['lens'], item['useful'])
-                     for row in targets for item in row['examples'])
-    params = fit(targets, batch_size=2048)
-    cal = batch(data['calibration'])
+def fit_one_seed(path, seed_out, trainer, data, digest, targets, ambiguous, counts,
+                 cal, test_batch, available_by_lens, seed):
+    seed_out.mkdir(parents=True, exist_ok=True)
+    params = fit_seeded(targets, seed=seed, batch_size=2048)
     logits = forward(params, cal)
     threshold = []
     for i in range(len(LENSES)):
-        negatives = logits[(cal[2][:, 5+i] == 1) & (cal[-1] == 0)]
+        negatives = logits[(cal[2][:, 5 + i] == 1) & (cal[-1] == 0)]
         if not len(negatives) or not np.isfinite(negatives).all():
             raise ValueError('missing valid negative controls')
         threshold.append(max(1., float(negatives.max()) + .5))
     # This file has no runtime schema and cannot be selected in Embedded.
-    frozen = dict(generator=VERSION, fixtures_sha256=digest, threshold=threshold,
+    frozen = dict(generator=VERSION, seed=seed, fixtures_sha256=digest, threshold=threshold,
                   parameters={key: value.tolist() for key, value in params.items()})
-    checkpoint = write(out / 'research.json', frozen)
-    result, probes = evaluate(data['test'], forward(params, batch(data['test'])), threshold)
+    checkpoint = write(seed_out / 'research.json', frozen)
+    result, probes = evaluate(data['test'], forward(params, test_batch), threshold)
     checks = gates(result, probes, threshold)
-    available_by_lens = Counter(e['input']['fields']['lens'] for case in data['test']
-                                for e in case['examples'] if e['useful'])
     conditional = {}
     for lens, useful in zip(LENSES, result['useful'], strict=True):
         available = available_by_lens[lens]
         conditional[lens] = dict(useful=useful, available=available,
                                  recall=useful / available if available else None)
-    report = dict(generator=VERSION, partitions=PARTITIONS, fixtures_sha256=digest,
+    report = dict(generator=VERSION, seed=seed, partitions=PARTITIONS, fixtures_sha256=digest,
                   research_sha256=checkpoint, threshold=threshold, test=result,
                   ambiguous_training_positives=ambiguous,
                   training_cases_with_proposals=sum(bool(c['examples']) for c in data['train']),
@@ -153,17 +196,116 @@ def train(path, out, trainer):
                         link_threshold=threshold[1], probes=probes)
         for key in ('columns', 'pairs', 'hidden', 'scorer'):
             artifact[key] = dict(weights=params[key].T.tolist(), bias=params[key + '_bias'].tolist())
-        pending = out / 'validating.json'
+        pending = seed_out / 'validating.json'
         try:
             candidate = write(pending, artifact)
             subprocess.run([trainer, 'validate-sampled-policy', '--input', pending,
                             '--replay', path], check=True)
-            pending.rename(out / 'candidate.json')
+            pending.rename(seed_out / 'candidate.json')
             report.update(qualified=True, candidate_sha256=candidate)
         finally:
             pending.unlink(missing_ok=True)
+    return report
+
+
+def summarize_seed_runs(seed_runs):
+    useful_totals = [sum(run['test']['useful']) for run in seed_runs]
+    unsupported_totals = [run['test']['unsupported'] for run in seed_runs]
+    return dict(
+        useful_min=min(useful_totals),
+        useful_median=statistics.median(useful_totals),
+        useful_max=max(useful_totals),
+        unsupported_max=max(unsupported_totals),
+        qualified_count=sum(1 for run in seed_runs if run['qualified']),
+    )
+
+
+def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
+    seeds = tuple(seeds)
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError('seeds must be a non-empty sequence of unique integers')
+    data, digest = read(path)
+    out.mkdir(parents=True, exist_ok=False)
+    targets, ambiguous = training_targets(data['train'])
+    counts = Counter((item['input']['fields']['lens'], item['useful'])
+                     for row in targets for item in row['examples'])
+    cal = batch(data['calibration'])
+    test_batch = batch(data['test'])
+    available_by_lens = Counter(e['input']['fields']['lens'] for case in data['test']
+                                for e in case['examples'] if e['useful'])
+
+    if len(seeds) == 1:
+        seed = seeds[0]
+        report = fit_one_seed(
+            path, out, trainer, data, digest, targets, ambiguous, counts,
+            cal, test_batch, available_by_lens, seed,
+        )
+        seed_run = dict(
+            seed=seed,
+            research_sha256=report['research_sha256'],
+            candidate_sha256=report.get('candidate_sha256'),
+            threshold=report['threshold'],
+            test=report['test'],
+            conditional_test_selection=report['conditional_test_selection'],
+            checks=report['checks'],
+            qualified=report['qualified'],
+        )
+        report.update(
+            seeds=list(seeds),
+            seed_count=1,
+            primary_seed=seed,
+            qualified_seeds=[seed] if report['qualified'] else [],
+            all_seeds_qualified=report['qualified'],
+            seed_summary=summarize_seed_runs([seed_run]),
+            seed_runs=[seed_run],
+        )
+        write(out / 'qualification.json', report)
+        print(json.dumps(report))
+        return report
+
+    seed_reports = []
+    seed_runs = []
+    for seed in seeds:
+        seed_dir = out / f'seed-{seed}'
+        seed_report = fit_one_seed(
+            path, seed_dir, trainer, data, digest, targets, ambiguous, counts,
+            cal, test_batch, available_by_lens, seed,
+        )
+        write(seed_dir / 'qualification.json', seed_report)
+        seed_reports.append((seed, seed_dir, seed_report))
+        seed_runs.append(dict(
+            seed=seed,
+            research_sha256=seed_report['research_sha256'],
+            candidate_sha256=seed_report.get('candidate_sha256'),
+            threshold=seed_report['threshold'],
+            test=seed_report['test'],
+            conditional_test_selection=seed_report['conditional_test_selection'],
+            checks=seed_report['checks'],
+            qualified=seed_report['qualified'],
+        ))
+
+    primary_seed, primary_dir, primary_report = next(
+        (item for item in seed_reports if item[2]['qualified']),
+        seed_reports[0],
+    )
+    shutil.copyfile(primary_dir / 'research.json', out / 'research.json')
+    if primary_report['qualified'] and (primary_dir / 'candidate.json').exists():
+        shutil.copyfile(primary_dir / 'candidate.json', out / 'candidate.json')
+
+    qualified_seeds = [run['seed'] for run in seed_runs if run['qualified']]
+    report = dict(
+        primary_report,
+        seeds=list(seeds),
+        seed_count=len(seeds),
+        primary_seed=primary_seed,
+        qualified_seeds=qualified_seeds,
+        all_seeds_qualified=len(qualified_seeds) == len(seeds),
+        seed_summary=summarize_seed_runs(seed_runs),
+        seed_runs=seed_runs,
+    )
     write(out / 'qualification.json', report)
     print(json.dumps(report))
+    return report
 
 
 if __name__ == '__main__':
@@ -171,5 +313,16 @@ if __name__ == '__main__':
     parser.add_argument('--trainer', type=Path, required=True)
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument(
+        '--seeds',
+        default=','.join(str(seed) for seed in FROZEN_SEEDS),
+        help='comma-separated predeclared training seeds (defaults to 5 frozen seeds)',
+    )
+    parser.add_argument(
+        '--single-seed',
+        action='store_true',
+        help='run only the primary frozen seed (42) for fast smoke checks',
+    )
     args = parser.parse_args()
-    train(args.cases, args.out, args.trainer)
+    selected_seeds = (FROZEN_SEEDS[0],) if args.single_seed else parse_seeds(args.seeds)
+    train(args.cases, args.out, args.trainer, seeds=selected_seeds)

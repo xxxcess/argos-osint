@@ -60,6 +60,25 @@
 - **Scope:** Run sealed `VAL` graders (`qualification.py`, `holdout_v2.py`), 10-participant/OS uncoached Journey A & B studies, and clean-machine `PKG` installs across Linux x86_64, Intel Mac, and Apple Silicon. Populate a fresh `ledger.json` for the frozen SHA, triage all critical/high blockers, and run `python3 readiness.py ledger.json` (must exit `0`, minimum score `≥90`).
 - **Merge evidence & rollback:** Reopen all affected checks after any fix. A failed sealed panel becomes development evidence; reserve a new panel before any new superiority claim.
 
-## Next step
+## Evidence tracking
 
-Complete Slice 01–02 implementation branches (`swarm/plan-kit`, `swarm/jobs-author`, `swarm/ing-evd-author`, `swarm/pkg-val-author`), verify via `@verifier`, and integrate onto `codex/analytical-presentation` for hosted GitHub CI verification.
+The [ledger](ledger.json) records the development assessment for the source revision named in its `revision` field. The [local results](development-results.json) list the test commands, aggregate counts, Studio panel availability and Vigil replay measurements for that revision. The results cover 191 local tests, including 15 native verification script tests and 10 ledger tests. The tracking commit follows the code it evaluates.
+
+- **Integration.** #140 and [#141](https://github.com/xxxcess/argos-osint/commit/83be9ce58a9b9e5598f7317af968ce6dc06fba83) merged into Nightly. Follow #142, #143 and #144 in that order. Recheck the head, base, CI and review state before each merge.
+- **Evidence.** Read blocked rows as partial observations and missing checks. Source paths identify the implementation or test under review. Only an independently reviewed result satisfying the full criterion can receive points. Extension gates remain open.
+- **Candidate changes.** Preserve the previous assessment in Git. Re-run affected checks and refresh the ledger for one frozen candidate before claiming readiness. Keep private source records and reviewer labels with the evaluator. Reference only aggregate receipts and artifact digests.
+- **Validation.** Run `python3 readiness.py ledger.json` from this directory. Exit 1 means incomplete evidence and exit 2 indicates invalid input. A zero result requires the recorded gates and blocker review to pass.
+
+### UI-2 and UI-5 development findings
+
+The Linux fixture archives for [#141 at 76d51a64](https://github.com/xxxcess/argos-osint/actions/runs/49649084698/artifacts/16931544413) and [#142 at 8c6b0871](https://github.com/xxxcess/argos-osint/actions/runs/49649371818/artifacts/16935265542) each contained 505 PNG and accessibility tree pairs. Manifest revisions, hashes and dimensions matched. At 640×480 the Commands dialog started at y = −35 and its Close button occupied y = −21 through −1 in three variants. Each archive also contained 38 unnamed clickable toggle rows and one unnamed Assistant dismissal target.
+
+On [#144 at 3f41c227](https://github.com/xxxcess/argos-osint/actions/runs/49660138212/artifacts/16936649246), the Linux desktop unit test step passed. The archive SHA-256 was `dc793249d54d0c0ac28a73b0250c231d2218752a0fae410fce77ff781f5ed1e4`. The 505 PNG and accessibility pairs matched the clean source revision and manifest digests. All three compact Close buttons moved to y = 38. The accessibility scan found zero unnamed buttons. The running analysis fixture still showed a verified finding before completion.
+
+The [d00a97b0 Linux archive](https://github.com/xxxcess/argos-osint/actions/runs/49664981910/artifacts/16941540727) matched SHA-256 `bab2cf73f86b249c0b410b17e0738d9b9831881b65029be18a705121f33570b1`. All 505 PNG and tree pairs matched their manifests. At both 640×480 and 1280×800, the running Verify fixture displayed Observed and the published fixture displayed Verified. These synthetic fixtures do not qualify live verification or replace the 1364×1024 review.
+
+On the integrated revision, run the desktop command search and status switch tests in hosted CI. Inspect the Linux and Mac captures for visible controls, keyboard focus and named actions. Capture 1364×1024 in addition to 1280×800 and 640×480, then complete the state matrix and installed journeys at both text settings. Keep both gates blocked pending that review.
+
+### Reliability development evidence
+
+On [#143 at d31e38d9](https://github.com/xxxcess/argos-osint/actions/runs/49653657618/job/152934033398), all five reliability tests passed. The replay asserted 1,000 completed logical requests, one publication each and no stale or duplicate lease acceptances with ten workers. The dispatch test enforces absolute bounds. JOB-4 still needs the paired p95 comparison against the baseline. Repeat all measurements on the integrated candidate before awarding credit.

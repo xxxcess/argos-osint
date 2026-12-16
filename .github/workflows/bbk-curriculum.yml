@@ -45,6 +45,7 @@ jobs:
         with:
           key: bbk-neural
           workspaces: . -> target/agents
+          save-if: ${{ matrix.suite == 'classic-control' && (github.event_name != 'pull_request' || contains(fromJSON('["nightly","dev","main"]'), github.base_ref)) }}
       - name: Prepare exact-revision benchmark and PyTorch
         run: |
           set -euo pipefail

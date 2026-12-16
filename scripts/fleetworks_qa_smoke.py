@@ -390,6 +390,27 @@ def general_question(guided, starter, legacy_question):
     return {"question": legacy_question}
 
 
+def general_overview_checks(findings, seed_source):
+    """Check the overview citations without retaining their prose or identifiers."""
+    health_source = {"kind": "readiness", "id": "workstation_status_checks"}
+    pressure_source = {"kind": "host_metric", "id": "resource_pressure"}
+    pressure = next((entry for entry in findings if entry["source"] == pressure_source), None)
+    active = [entry for entry in findings if entry["source"] == seed_source]
+    return {
+        "readiness_citation": any(entry["source"] == health_source for entry in findings),
+        "resource_pressure_citation": pressure is not None,
+        "resource_pressure_format": pressure is not None
+        and pressure["text"].startswith("On the API host, CPU is ")
+        and ", memory is " in pressure["text"] and ", and disk is " in pressure["text"],
+        "one_seed_citation": len(active) == 1,
+        "seed_reported_running": len(active) == 1 and "running" in active[0]["text"],
+        "allowed_citation_kinds": all(entry["source"]["kind"] in {"readiness", "job", "job_count", "host_metric"}
+                                      for entry in findings),
+        "current_provenance": all(entry.get("provenance") == {"kind": "current"} for entry in findings),
+        "job_logs_excluded": all(not entry["label"].startswith("Job log recorded ") for entry in findings),
+    }
+
+
 def source_thread(source, launch_id=None):
     if launch_id is None:
         return {"kind": "source", "source": source}
@@ -783,28 +804,27 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
             "request_id": "qa-general-implicit-job-progress", "context": context,
             "thread": general, **general_question(guided, "job-progress", "How far along is the running job?"),
         }, release)
-        _, general_rows = check_progress(general_progress, before_general, job())
+        before_overview = job()
+        _, general_rows = check_progress(general_progress, before_general, before_overview)
 
         overview = finish_scoped_turn({
             "request_id": "qa-general-workstation-overview", "context": context,
             "thread": general, **general_question(guided, "status", "What is our workstation status right now?"),
         }, release)
-        health = next((entry for entry in overview["findings"] if entry["source"] == {
-            "kind": "readiness", "id": "workstation_status_checks",
-        }), None)
-        pressure = next((entry for entry in overview["findings"] if entry["source"] == {
-            "kind": "host_metric", "id": "resource_pressure",
-        }), None)
-        active = [entry for entry in overview["findings"] if entry["source"] == source]
-        require(health is not None and pressure is not None
-                and pressure["text"].startswith("On the API host, CPU is ")
-                and ", memory is " in pressure["text"] and ", and disk is " in pressure["text"]
-                and len(active) == 1 and "running" in active[0]["text"]
-                and all(entry["source"]["kind"] in {"readiness", "job", "job_count", "host_metric"}
-                        and entry.get("provenance") == {"kind": "current"}
-                        and not entry["label"].startswith("Job log recorded ")
-                        for entry in overview["findings"]),
-                "General overview did not use current health, active job states and host pressure without logs")
+        overview_checks = general_overview_checks(overview["findings"], source)
+        failed_checks = [check for check, passed in overview_checks.items() if not passed]
+        if failed_checks:
+            evidence["general_overview_checks"] = overview_checks
+            evidence["general_overview_seed_before"] = {
+                "state": before_overview["state"], "progress_done": before_overview["progress_done"],
+            }
+            with suppress(KeyError, OSError, ValueError):
+                after_overview = job()
+                if after_overview is not None:
+                    evidence["general_overview_seed_after"] = {
+                        "state": after_overview["state"], "progress_done": after_overview.get("progress_done"),
+                    }
+            raise ValueError(f"General overview failed evidence checks ({', '.join(failed_checks)})")
         general_context = require_context(overview)
         require(general_context["window_tokens"] == DEFAULT_INFERENCE_PROFILE["writing_input_target"],
                 "A short General overview needed the expanded Writing context")

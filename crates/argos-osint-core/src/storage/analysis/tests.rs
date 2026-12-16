@@ -782,12 +782,22 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn csv_resumes_after_embedded_file_limit() {
+    csv_capacity_recovery("csv_resumes_after_embedded_file_limit", false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn csv_resumes_after_embedded_disk_full() {
+    csv_capacity_recovery("csv_resumes_after_embedded_disk_full", true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn csv_capacity_recovery(test: &str, disk_full: bool) {
     use std::fmt::Write;
     use std::time::Duration;
 
     use rustix::process::{self, Resource, Rlimit};
 
-    const TEST: &str = "storage::analysis::tests::csv_resumes_after_embedded_file_limit";
     const CHILD: &str = "FLEETWORKS_TEST_CSV_FILE_LIMIT";
     const FIXTURE_PREFIX: &str = "fleetworks-csv-file-limit-";
     const OWNER: &str = "capacity-fixture";
@@ -836,37 +846,74 @@ async fn csv_resumes_after_embedded_file_limit() {
             Some(&CsvImportError::Cancelled)
         );
 
-        // The isolated child may still read existing files. The kernel returns
-        // EFBIG on the next WAL write when SIGXFSZ is ignored.
-        let inherited = process::getrlimit(Resource::Fsize);
-        // SAFETY: SIG_IGN is a valid disposition for SIGXFSZ in this child.
-        let disposition = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
-        assert_ne!(disposition, libc::SIG_ERR);
-        process::setrlimit(
-            Resource::Fsize,
-            Rlimit {
-                current: Some(0),
-                ..inherited
-            },
-        )
-        .expect("apply file growth limit to the capacity child");
-        let result = import_csv(&repo, OWNER, &upload, &path, cancel, None).await;
-        process::setrlimit(Resource::Fsize, inherited)
-            .expect("restore inherited file growth limit");
-        // SAFETY: the earlier signal call returned this valid disposition.
-        assert_ne!(
-            unsafe { libc::signal(libc::SIGXFSZ, disposition) },
-            libc::SIG_ERR
-        );
+        let result = if disk_full {
+            use std::os::fd::AsRawFd;
+
+            // Redirect only the disposable child's open RocksDB WAL. Linux
+            // returns ENOSPC on every /dev/full write without consuming space.
+            let wals: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| {
+                    let target = std::fs::read_link(entry.path()).ok()?;
+                    (target.parent() == Some(store.as_path())
+                        && target.extension()?.to_str()? == "log")
+                        .then(|| entry.file_name().to_str().unwrap().parse::<i32>().unwrap())
+                })
+                .collect();
+            assert_eq!(wals.len(), 1, "expected one open fixture WAL");
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let wal = wals[0];
+            // SAFETY: full remains open throughout dup2. RocksDB owns the
+            // target descriptor in this child and retains its responsibility
+            // to close it. dup2 replaces the file atomically, without a gap.
+            assert_eq!(unsafe { libc::dup2(full.as_raw_fd(), wal) }, wal);
+            import_csv(&repo, OWNER, &upload, &path, cancel, None).await
+        } else {
+            // The isolated child may still read existing files. The kernel returns
+            // EFBIG on the next WAL write when SIGXFSZ is ignored.
+            let inherited = process::getrlimit(Resource::Fsize);
+            // SAFETY: SIG_IGN is a valid disposition for SIGXFSZ in this child.
+            let disposition = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            assert_ne!(disposition, libc::SIG_ERR);
+            process::setrlimit(
+                Resource::Fsize,
+                Rlimit {
+                    current: Some(0),
+                    ..inherited
+                },
+            )
+            .expect("apply file growth limit to the capacity child");
+            let result = import_csv(&repo, OWNER, &upload, &path, cancel, None).await;
+            process::setrlimit(Resource::Fsize, inherited)
+                .expect("restore inherited file growth limit");
+            // SAFETY: the earlier signal call returned this valid disposition.
+            assert_ne!(
+                unsafe { libc::signal(libc::SIGXFSZ, disposition) },
+                libc::SIG_ERR
+            );
+            result
+        };
         let error = result.expect_err("the limited RocksDB write must fail");
         // The embedded driver may surface the database error directly or
         // through a transaction wrapper. Require the actual WAL append fault.
         let report = format!("{error:#}");
+        let reason = if disk_full {
+            "No space left on device"
+        } else {
+            "File too large"
+        };
         assert!(
-            report.contains("IO error: While appending to file:")
-                && report.contains(".log: File too large")
+            report.contains(if disk_full {
+                "While appending to file:"
+            } else {
+                "IO error: While appending to file:"
+            }) && report.contains(&format!(".log: {reason}"))
                 && report.contains(FIXTURE_PREFIX),
-            "expected a storage transaction error from EFBIG: {error:#}"
+            "expected a storage transaction error from {reason}: {error:#}"
         );
         return;
     }
@@ -884,7 +931,11 @@ async fn csv_resumes_after_embedded_file_limit() {
         .kill_on_drop(true)
         .env(CHILD, "1")
         .env("LC_ALL", "C")
-        .args(["--exact", TEST, "--nocapture"]);
+        .args([
+            "--exact",
+            &format!("storage::analysis::tests::{test}"),
+            "--nocapture",
+        ]);
     let result = tokio::time::timeout(Duration::from_secs(60), child.output())
         .await
         .expect("capacity child timed out")

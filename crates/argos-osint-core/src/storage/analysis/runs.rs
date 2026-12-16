@@ -603,7 +603,7 @@ pub async fn latest_publications(
     Ok(published)
 }
 
-/// Check recent private publications in the exact scope for a cited row.
+/// Check private publications in the exact scope for a cited row.
 pub async fn published_evidence_cites(
     repo: &Repository,
     authority_scope: &str,
@@ -611,49 +611,74 @@ pub async fn published_evidence_cites(
     scope: &AnalysisScope,
     row_id: &str,
 ) -> Result<bool> {
-    const LIMIT: i64 = 8;
+    const PAGE_SIZE: i64 = 8;
     scope.validate()?;
     jobs_view::validate_activity_scope(authority_scope, activity_scope)?;
     let source = source_key(scope)?;
     let scopes = compatible_scope_keys(scope)?;
+    let encoded_row_id = serde_json::to_string(row_id)?;
     let membership = jobs_view::activity_membership();
     let private = jobs_view::activity_private();
 
     #[derive(SurrealValue)]
     struct Publication {
+        id: RecordId,
         payload: String,
     }
 
-    let mut output = repo.db().query(format!(
-            "SELECT id, saved_at, payload FROM analysis_run
+    let mut after = None::<RecordId>;
+    loop {
+        let cursor = if after.is_some() {
+            "AND id > $after"
+        } else {
+            ""
+        };
+        let mut page = repo.db().query(format!(
+            "SELECT id, payload FROM analysis_run
              WHERE owner=$activity_node AND source_hash=$source AND scope_hash IN $scopes AND published=true
              AND type::record('job', record::id(id)).state='completed'
              AND !record::exists(type::record('job_retirement', record::id(id)))
-             AND ({membership}) AND ({private}) ORDER BY saved_at DESC, id ASC LIMIT $limit"
+             AND ({membership}) AND ({private}) AND string::contains(payload, $row_id)
+             {cursor} ORDER BY id ASC LIMIT $limit"
         ))
-        .bind(("source", source))
-        .bind(("scopes", scopes))
+        .bind(("source", source.clone()))
+        .bind(("scopes", scopes.clone()))
+        .bind(("row_id", encoded_row_id.clone()))
         .bind(("activity_scope", authority_scope.to_owned()))
         .bind(("activity_deployment", activity_scope.deployment_id.clone()))
         .bind(("activity_node", activity_scope.workstation_id.clone()))
-        .bind(("limit", LIMIT))
-        .await?
-        .check()?;
-    let publications: Vec<Publication> = output.take(0)?;
-    for publication in publications {
-        let run: AnalysisRun = serde_json::from_str(&publication.payload)?;
-        if run.scope == *scope
-            && run.findings.iter().any(|finding| {
-                finding
-                    .collected_evidence_ids()
-                    .iter()
-                    .any(|id| id == row_id)
-            })
-        {
-            return Ok(true);
+        .bind(("limit", PAGE_SIZE));
+        if let Some(last_id) = after {
+            page = page.bind(("after", last_id));
+        }
+        let mut output = page.await?.check()?;
+        let publications: Vec<Publication> = output.take(0)?;
+        if publications.len() == PAGE_SIZE as usize {
+            after = publications
+                .last()
+                .map(|publication| publication.id.clone());
+        } else {
+            after = None;
+        }
+        for publication in publications {
+            // The indexed scope narrows the search and the serialized ID only
+            // screens payloads. Authorize the exact scope and citation here.
+            let run: AnalysisRun = serde_json::from_str(&publication.payload)?;
+            if run.scope == *scope
+                && run.findings.iter().any(|finding| {
+                    finding
+                        .collected_evidence_ids()
+                        .iter()
+                        .any(|id| id == row_id)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        if after.is_none() {
+            return Ok(false);
         }
     }
-    Ok(false)
 }
 
 /// Find the longest reusable stage prefix, including interrupted checkpoints.
@@ -964,6 +989,198 @@ mod tests {
     use fleetworks_contracts::analysis::SelectionStage;
 
     use super::*;
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn published_evidence_finds_older_private_citation_after_a_full_page() {
+        use fleetworks_contracts::analysis::{DatasetKey, Finding, RunMode};
+        use fleetworks_contracts::connect::RegistrationEnsureRequest;
+        use fleetworks_contracts::context::{JobOrigin, OriginSource, RegisteredContext};
+
+        use crate::storage::analysis::POOL;
+        use crate::storage::connect_registry::{self, RegistryAuthority};
+        use crate::storage::job_context::InteractiveAdmission;
+        use crate::storage::open::Target;
+
+        async fn register(
+            repo: &Repository,
+            authority: &RegistryAuthority,
+            node: &str,
+        ) -> RegisteredContext {
+            let receipt = connect_registry::ensure(
+                repo,
+                authority,
+                &RegistrationEnsureRequest::new(
+                    format!("evidence-replay-{node}"),
+                    None,
+                    format!("evidence-replay-{node}-installation"),
+                ),
+            )
+            .await
+            .unwrap()
+            .receipt;
+            connect_registry::registration_context(
+                repo,
+                authority,
+                &receipt.registration_id,
+                receipt.revision,
+            )
+            .await
+            .unwrap()
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: directory.path().join("db"),
+            },
+            "fixture",
+            "evidence_replay",
+        )
+        .await
+        .unwrap();
+        let db = repo.db();
+        crate::storage::bootstrap::ensure_network_identity(db)
+            .await
+            .unwrap();
+        connect_registry::initialize_control(db).await.unwrap();
+        job_dispatch::enable_pool(db, POOL).await.unwrap();
+        let authority =
+            RegistryAuthority::new("fixture-scope", "fixture-native", "fixture-access").unwrap();
+        let owner = register(&repo, &authority, "owner").await;
+        let other = register(&repo, &authority, "other").await;
+        assert_ne!(owner.workstation_id, other.workstation_id);
+        let activity_scope = ActivityScope::for_workstation(&owner);
+        let scope = AnalysisScope::new(DatasetKey::Actors, "fixture-revision".to_owned());
+
+        let admission = |context: &RegisteredContext, request_id: &str| {
+            InteractiveAdmission::native(
+                authority.clone(),
+                context.clone(),
+                JobOrigin::new(
+                    context,
+                    OriginSource::Native,
+                    request_id.to_owned(),
+                    chrono::Utc::now().to_rfc3339(),
+                    0,
+                    Vec::new(),
+                ),
+            )
+            .unwrap()
+        };
+
+        let scope_hash = scope_key(&scope).unwrap();
+        let source_hash = source_key(&scope).unwrap();
+        for index in 0..=8 {
+            let id = format!("publication-{index:02}");
+            let created_at = chrono::Utc::now();
+            job_dispatch::submit_interactive(
+                db,
+                &jobs::NewJob {
+                    id: &id,
+                    parent: None,
+                    kind: "analysis",
+                    operation: POOL,
+                    created_at,
+                },
+                &jobs::NewTask {
+                    id: &format!("{id}-pipeline"),
+                    job: &id,
+                    pool: POOL,
+                    operation: POOL,
+                    input_hash: "fixture",
+                    priority: 0,
+                    deps: Vec::new(),
+                    created_at,
+                },
+                &admission(&owner, &id),
+            )
+            .await
+            .unwrap();
+            let mut run =
+                AnalysisRun::new(id.clone(), scope.clone(), Lens::Spectrum, RunMode::Continue);
+            run.status = RunStatus::Completed;
+            // A title matching the sought ID is a prefilter hit, but only the
+            // older publication cites it. The first page contains eight hits.
+            let mut finding = Finding::new(
+                "expired-row".to_owned(),
+                String::new(),
+                "Fixture method".to_owned(),
+                Verification::Observed,
+            );
+            let saved_at = if index == 8 {
+                finding.evidence.push("expired-row".to_owned());
+                "2026-12-01T00:00:00Z"
+            } else {
+                "2026-12-02T00:00:00Z"
+            };
+            run.findings.push(finding);
+            db.query(
+                "CREATE $run SET owner=$owner, scope_hash=$scope, source_hash=$source, lens=$lens,
+                 covered=7, saved_at=<datetime>$saved_at, payload=$payload, published=true RETURN NONE;
+                 UPDATE $job SET state='completed' RETURN NONE;",
+            )
+            .bind(("run", rid("analysis_run", &id)))
+            .bind(("job", rid("job", &id)))
+            .bind(("owner", owner.workstation_id.clone()))
+            .bind(("scope", scope_hash.clone()))
+            .bind(("source", source_hash.clone()))
+            .bind(("lens", run.lens.id()))
+            .bind(("saved_at", saved_at))
+            .bind(("payload", encode(&run).unwrap()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        }
+
+        assert!(published_evidence_cites(
+            &repo,
+            authority.scope_id(),
+            &activity_scope,
+            &scope,
+            "expired-row"
+        )
+        .await
+        .unwrap());
+        let mut adjacent = scope.clone();
+        adjacent.fields.push("other-field".to_owned());
+        assert!(!published_evidence_cites(
+            &repo,
+            authority.scope_id(),
+            &activity_scope,
+            &adjacent,
+            "expired-row"
+        )
+        .await
+        .unwrap());
+        assert!(!published_evidence_cites(
+            &repo,
+            authority.scope_id(),
+            &ActivityScope::for_workstation(&other),
+            &scope,
+            "expired-row",
+        )
+        .await
+        .unwrap());
+
+        let shared = admission(&other, "shared-publication");
+        run_tx(db, RetryPolicy::default(), |tx| {
+            let shared = &shared;
+            async move { shared.record_in(&tx, "publication-08", POOL, false).await }
+        })
+        .await
+        .unwrap();
+        assert!(!published_evidence_cites(
+            &repo,
+            authority.scope_id(),
+            &activity_scope,
+            &scope,
+            "expired-row"
+        )
+        .await
+        .unwrap());
+    }
 
     #[test]
     fn finding_provenance_uses_the_rule_policy_when_a_scoring_model_abstains() {

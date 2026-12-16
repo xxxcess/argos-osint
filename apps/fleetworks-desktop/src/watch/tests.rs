@@ -409,7 +409,17 @@ fn replay_timeline_and_feed_select_one_read_only_summary() {
         assert!(app
             .elements()
             .iter()
-            .any(|e| e.text.as_deref() == Some("What did this check show?")));
+            .any(|e| e.text.as_deref() == Some("Which earlier files mention the requested host?")));
+        for detail in [
+            "relay.invalid",
+            "#9 · staged-datasets/sources.csv",
+            "#10 · exports/sources.csv",
+        ] {
+            assert!(app
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(detail)));
+        }
         press(&mut app, "watch-replay-older");
         assert_ne!(app.state.watch.selected, original);
         press(&mut app, "watch-replay-newer");

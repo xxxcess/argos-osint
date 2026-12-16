@@ -271,7 +271,8 @@ pub(super) fn next_lens(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let choices = if state.analysis_exploration_lens_choice_supported() {
+    let selectable = state.analysis_exploration_lens_choice_supported();
+    let choices = if selectable {
         rune::col()
             .role("group")
             .label("Eligible lenses")
@@ -288,11 +289,18 @@ pub(super) fn next_lens(
         rune::col()
     };
     let start_label = if exploration.starting() {
-        "Starting exploration…"
+        Some("Starting exploration…")
     } else if exploration.retrying_start() {
-        "Retry exploration"
+        Some("Retry exploration")
+    } else if !selectable {
+        Some("Continue exploration")
     } else {
-        "Use recommended lens"
+        None
+    };
+    let prompt = if selectable {
+        "Choose a lens to start analysis on revision"
+    } else {
+        "Continue with automatic selection on revision"
     };
     rune::col()
         .key("analysis-studio-lens-lesson")
@@ -300,16 +308,7 @@ pub(super) fn next_lens(
         .min_w(0.0)
         .gap(8.0)
         .child(lesson_heading("What should you explore next?", kit))
-        .child(
-            quiet(
-                format!(
-                    "Choose a lens to start analysis on revision {}",
-                    snapshot.run.scope.revision
-                ),
-                kit,
-            )
-            .wrap_anywhere(),
-        )
+        .child(quiet(format!("{prompt} {}", snapshot.run.scope.revision), kit).wrap_anywhere())
         .child(choices)
         .child(
             rune::row()
@@ -328,15 +327,15 @@ pub(super) fn next_lens(
                         .build(kit, preferences, None),
                 )
                 .children(has_questions.then(|| dots(2, 3, kit)))
-                .child(
-                    ActionButton::new(start_label)
+                .children(start_label.map(|label| {
+                    ActionButton::new(label)
                         .key(START)
                         .finish(MetalFinish::Fractured)
                         .busy(exploration.starting())
                         .disabled(exploration.reading() || exploration.changing())
                         .on_press_tx(State::start_analysis_exploration)
-                        .build(kit, preferences, None),
-                ),
+                        .build(kit, preferences, None)
+                })),
         )
 }
 

@@ -2778,6 +2778,7 @@ mod tests {
             view.frame(0.5);
             open_studio_lens_lesson(&mut view);
             assert_visible_focus(&view, "analysis-studio-lens-spectrum");
+            assert!(view.find("analysis-exploration-start").is_none());
             assert!(view.find("analysis-studio-lens-pulse").is_none());
             let key = "analysis-studio-lens-change_investigation";
             assert!(view.elements().iter().any(|element| {
@@ -2928,11 +2929,14 @@ mod tests {
         let mut runtime = runtime("exploration-publish", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-save-position");
         open_studio_lens_lesson(&mut runtime);
-        press(&mut runtime, "analysis-exploration-start");
+        press(&mut runtime, "analysis-studio-lens-spectrum");
         let pending = runtime.state.analysis.last_request.clone();
         assert!(matches!(
             pending,
-            Some(AnalysisRequest::ExplorationNext { .. })
+            Some(AnalysisRequest::ExplorationNext {
+                lens: Some(Lens::Spectrum),
+                ..
+            })
         ));
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("analysis-studio-resume-position") && !element.focusable

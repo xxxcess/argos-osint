@@ -1204,7 +1204,9 @@ impl State {
 
     fn displayed_inbox_qa_turn(&self) -> Option<&QaTurn> {
         let qa = &self.inbox_qa;
-        if let Some(turn) = self.browsed_inbox_qa_turn() {
+        if self.supports_inbox_threads() && qa.threads.awaiting_source_admission() {
+            None
+        } else if let Some(turn) = self.browsed_inbox_qa_turn() {
             Some(turn)
         } else if qa.displayed_pending().is_some() {
             None

@@ -106,6 +106,7 @@ pub(super) struct Threads {
     open_general_if_empty: bool,
     list_read: ReadState,
     history_read: ReadState,
+    source_admitted: bool,
     opening: Option<QaOpenThreadRequest>,
     open_failed: bool,
     task: Option<RequestTask>,
@@ -132,6 +133,7 @@ impl Default for Threads {
             open_general_if_empty: false,
             list_read: ReadState::Needed,
             history_read: ReadState::Needed,
+            source_admitted: false,
             opening: None,
             open_failed: false,
             task: None,
@@ -165,6 +167,7 @@ impl Threads {
         self.inventory_loaded = false;
         self.list_read = ReadState::Needed;
         self.history_read = ReadState::Needed;
+        self.source_admitted = false;
         self.open_failed = false;
         self.deleting = None;
         self.delete_revision = self.delete_revision.wrapping_add(1);
@@ -180,7 +183,13 @@ impl Threads {
     }
 
     pub(super) fn can_submit(&self) -> bool {
-        self.opening.is_none() && !self.is_deleting(&self.scope)
+        self.opening.is_none()
+            && !self.awaiting_source_admission()
+            && !self.is_deleting(&self.scope)
+    }
+
+    pub(super) fn awaiting_source_admission(&self) -> bool {
+        self.scope.source().is_some() && !self.source_admitted
     }
 
     fn is_deleting(&self, scope: &QaThreadScope) -> bool {
@@ -505,6 +514,8 @@ impl State {
             .map_or(GENERAL_TITLE, |source| &source.title)
             .to_owned();
         qa.threads.preview = preview;
+        // A saved row identifies the source. The companion still has to authorize its transcript.
+        qa.threads.source_admitted = false;
         qa.threads.opening = opening;
         qa.threads.open_failed = false;
         qa.threads.history_read = ReadState::Needed;
@@ -870,6 +881,7 @@ impl State {
                     }
                     qa.threads.refresh_entry(thread);
                     qa.threads.opening = None;
+                    qa.threads.source_admitted = scope.source().is_some();
                     if self.inbox_contextual_surface()
                         && self.can_type_inbox_question()
                         && tx.focused() == Some(inbox::CLOSE_TOGGLE)
@@ -932,6 +944,7 @@ impl super::InboxQa {
         }
         self.replace_history(turns, now);
         self.threads.history_read = ReadState::Ready;
+        self.threads.source_admitted = scope.source().is_some();
     }
 }
 
@@ -1388,8 +1401,21 @@ fn conversation_problem(state: &State) -> Option<&'static str> {
 }
 
 pub(super) fn has_conversation_status(state: &State) -> bool {
-    conversation_problem(state).is_some()
-        || (state.supports_inbox_threads() && state.inbox_qa.threads.opening.is_some())
+    conversation_problem(state).is_some() || loading_conversation(state).is_some()
+}
+
+fn loading_conversation(state: &State) -> Option<&'static str> {
+    if !state.supports_inbox_threads() {
+        return None;
+    }
+    let threads = &state.inbox_qa.threads;
+    if threads.opening.is_some() {
+        Some("Opening chat thread")
+    } else if threads.awaiting_source_admission() {
+        Some("Checking access to this chat thread")
+    } else {
+        None
+    }
 }
 
 pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
@@ -1409,15 +1435,13 @@ pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
             )
             .key("inbox-qa-thread-load-status"),
         )
-    } else if state.supports_inbox_threads() && state.inbox_qa.threads.opening.is_some() {
-        Some(
-            hint("Opening chat thread", kit)
+    } else {
+        loading_conversation(state).map(|label| {
+            hint(label, kit)
                 .align(rune::Align::Center)
                 .role("status")
-                .live_region(LiveRegion::Polite),
-        )
-    } else {
-        None
+                .live_region(LiveRegion::Polite)
+        })
     }
 }
 
@@ -1454,6 +1478,103 @@ mod tests {
     use rune::TextEdit;
 
     use super::*;
+
+    #[test]
+    fn saved_source_requires_current_admission_and_revocation_fences_late_history() {
+        const ANSWER: &str = "The saved job waited for an indexing worker.";
+        let scope = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Job, "fixture-saved-job".into())
+                .unwrap(),
+        };
+        let mut answer = QaTurn::queued(
+            "fixture-saved-turn".into(),
+            "fixture-saved-request".into(),
+            "Why did the job wait?".into(),
+        );
+        answer.thread = Some(scope.clone());
+        answer.state = QaTurnState::Answered;
+        answer.reply = Some(ANSWER.into());
+
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        state.seed_inbox_qa_drawer_fixture();
+        state.seed_inbox_qa_fixture(
+            QaSettings::new(true, QaPhase::Ready, 1, 1, true),
+            Some(answer.clone()),
+        );
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(scope.clone(), "Saved indexing job".into(), 1)],
+            Vec::new(),
+            QaThreadScope::General,
+        );
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        state.fixture_show_inbox_threads();
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        runtime.update(|state, tx| {
+            // Let the real list selection wait for a companion response.
+            state.fixture = false;
+            state.select_listed_inbox_thread(&scope, tx);
+            state.fixture = true;
+            state.inbox_qa.draft = TextEdit::new("When did it start?");
+            state.send_inbox_question(tx);
+        });
+        runtime.frame(0.25);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Checking access to this chat thread"));
+        assert!(!tree.contains(ANSWER));
+        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
+
+        let ticket = Ticket {
+            epoch: runtime.state.connection.epoch,
+            origin_revision: runtime.state.origin_revision,
+            request_revision: runtime.state.inbox_qa.threads.revision,
+        };
+        runtime.update(|state, tx| {
+            state.receive_inbox_threads(
+                ticket,
+                Reply::History(scope.clone(), Ok(vec![answer.clone()])),
+                tx,
+            );
+        });
+        runtime.frame(0.5);
+        assert!(runtime.find(COMPOSER).is_some());
+        assert!(runtime.accessibility_json().to_string().contains(ANSWER));
+
+        runtime.update(|state, tx| {
+            state.receive_inbox_threads(
+                ticket,
+                Reply::History(scope.clone(), Err(ClientError::Status(403))),
+                tx,
+            );
+            state.receive_inbox_threads(
+                ticket,
+                Reply::History(scope.clone(), Ok(vec![answer])),
+                tx,
+            );
+            state.send_inbox_question(tx);
+        });
+        runtime.frame(0.75);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("This chat thread is no longer available."));
+        assert!(!tree.contains(ANSWER));
+        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        assert!(!runtime.state.inbox_qa.scoped_drafts.contains_key(&scope));
+    }
 
     #[test]
     fn thread_inventory_denial_removes_saved_metadata_and_fences_an_inflight_reply() {

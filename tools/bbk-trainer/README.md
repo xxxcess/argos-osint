@@ -52,7 +52,11 @@ Use a frozen checkpoint and its matching worker. The existing two-mode schedule 
 python3 tools/bbk-trainer/neural/bbk_readiness.py "$out/bbk-readiness-matches.json"
 ```
 
-The checker validates 200 Classic matches, matching start digests, shared decision limits, and outcome totals. It reports wins, draws, losses, and turn limits from the learned policy's perspective. The benchmark aborts on invalid policy choices or engine-rejected commands. A successful audit leaves BBK-2 pending until independent checks cover hidden-state reads and replay divergence.
+The checker validates 200 Classic matches, matching start digests, shared decision limits, and outcome totals. It reports wins, draws, losses, and turn limits from the learned policy's perspective. The benchmark aborts on invalid policy choices or engine-rejected commands. For each Classic seat, the benchmark redeploys the same roster, rules and seed, reapplies every command and compares the initial state, ordered events and final state. A divergence stops the run. The checker reconciles each seat's command count and visibility checks against its recorded decisions and the aggregate `classic_replay` fields. Reports without replay data retain the outstanding replay requirement.
+
+Outside the timed decision, the benchmark changes internal counters, an unseen opponent's health and a hidden bomb when present. It compares observations, ordered choices, worker input bytes and the action index map. A visible health change acts as a positive control. Only the original request reaches the worker. The policy callback has no engine state reference and receives no critic features on held-out games.
+
+The audit keeps BBK-2 pending. These checks can detect hidden data that changes a tested input. They cannot establish that no hidden read occurred internally or cover every private memory value.
 
 ## Test transfer to dataset lens selection
 

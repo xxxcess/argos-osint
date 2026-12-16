@@ -1,5 +1,5 @@
 {
-  "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+  "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
   "blockers": [
     "Development assessment only. Freeze an integrated candidate and its binary and model digests after CI and review.",
     "Independent panel receipts, two-reviewer labels and uncoached study outcomes are missing.",
@@ -57,32 +57,32 @@
       "actual": "Store mutations check writer epochs. No end-to-end shadow comparison of production routes and retention."
     },
     "JOB-2": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "The 1,000-job replay test is present. Need executed terminal, duplicate and stale-lease counts."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
+      "actual": "10 workers and 3,000 submissions. 1,000 unique terminal requests, 1,000 publications, zero duplicates and zero accepted stale or repeated leases."
     },
     "JOB-3": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "38deb4b6debb3e1c2f59b2a5ccb05b697ed8dcd5",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "Four recovery boundaries are scripted. No reviewed process-loss timing results for the 25 trials per boundary."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Embedded brief publication rejects cancelled and expired success and failure writes. Complete same-revision combined recovery is pending."
     },
     "JOB-4": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "d060553bcc6ebd1044003c0cc98a969b3b76b01c",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "Dispatch and pagination tests exist. Paired queue-wait and dispatch p95 measurements against the current backend are missing."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Isolated SQLite source replay improved median dispatch p95 by 6.26% and queue p95 by 4.60% with restart reconciliation. Measurements varied under load. Deployed scheduler comparison remains outstanding."
     },
     "JOB-5": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "d060553bcc6ebd1044003c0cc98a969b3b76b01c",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/fleetworks-jobs/tests/reliability.rs",
-      "actual": "Cutover and rollback fixtures cover the final attempt. Need executed migration, tenant isolation and telemetry switch evidence."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Fresh initialization, migration, generation fences, owner isolation and log cutover passed on SQLite. Integrated service cutover remains open."
     },
     "JOB-6": {
       "status": "unknown",
@@ -92,25 +92,25 @@
       "actual": ""
     },
     "ING-1": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/argos-osint-core/src/storage/analysis/csv.rs",
-      "actual": "Staging checks the digest, revision and committed byte offset. Need executed resume and changed-input rejection evidence."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
+      "actual": "Owner isolation and idempotency passed. The 2,560-row replay rejected changed input and an altered byte cursor. Each successful retry matched the original digest and published once."
     },
     "ING-2": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "6850435a5e0d7b9536cc19899158baf4767da572",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/argos-osint-core/src/storage/analysis/tests.rs",
-      "actual": "No independent parser comparison receipts for both 100 MiB and 1 GiB fixtures."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/ingestion-replay.md",
+      "actual": "Python and Embedded matched 14532 rows at 100 MiB and 148801 at 1 GiB, including stored cell digests. One malformed final record in each negative input, zero rows published for either file."
     },
     "ING-3": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "a733bc395b2238a7b5aef6444853813031554d32",
       "reviewer": "Codex (development review)",
-      "evidence": "crates/argos-osint-core/src/storage/analysis/tests.rs",
-      "actual": "Interrupt, capacity and pre-publication cases exist. Need measured digest parity and cancellation during indexing."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/jobs-cutover.md",
+      "actual": "Interrupt and cancellation fixtures passed. A real Linux per-file limit interrupted the WAL append. Reopen and retry matched clean import. Physical volume exhaustion still outstanding."
     },
     "ING-4": {
       "status": "blocked",

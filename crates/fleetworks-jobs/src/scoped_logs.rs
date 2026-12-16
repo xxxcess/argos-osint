@@ -258,9 +258,13 @@ impl Store {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelRead(cancelled.clone());
         let deadline = Instant::now() + SCAN_BUDGET;
-        let operation = self.with_connection(move |connection| {
+        let operation = self.with_connection(move |connection, epoch| {
             bounded_read(connection, cancelled, deadline, |connection| {
                 let transaction = connection.transaction()?;
+                ensure!(
+                    crate::writer_epoch(&transaction)? == epoch,
+                    "stale Jobs writer epoch"
+                );
                 let jobs = serde_json::to_string(&read.job_ids)?;
                 let filters = &read.filters;
                 let captured: i64 = transaction.query_row(
@@ -479,7 +483,7 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let store = Store::open(temporary.path().join("logs.sqlite3")).await?;
         let expired = store
-            .with_connection(|connection| {
+            .with_connection(|connection, _| {
                 bounded_read(
                     connection,
                     Arc::new(AtomicBool::new(false)),
@@ -493,12 +497,12 @@ mod tests {
         let guard = CancelRead(cancelled.clone());
         let (started, ready) = tokio::sync::oneshot::channel();
         let interrupt = store
-            .with_connection(|connection| Ok(connection.get_interrupt_handle()))
+            .with_connection(|connection, _| Ok(connection.get_interrupt_handle()))
             .await?;
         let worker = store.clone();
         let mut running = tokio::spawn(async move {
             worker
-                .with_connection(move |connection| {
+                .with_connection(move |connection, _| {
                     bounded_read(
                         connection,
                         cancelled,

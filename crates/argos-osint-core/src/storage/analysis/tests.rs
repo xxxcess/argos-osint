@@ -524,7 +524,8 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("resumable.csv");
     let repo = repo(root.path()).await;
-    let total_rows: u64 = 2_000;
+    // Align 10%, 50% and 95% with the 128-row checkpoint boundary.
+    let total_rows: u64 = 2_560;
     let mut data = String::from("item,group,value,note\n");
     for number in 1..=total_rows {
         writeln!(
@@ -576,12 +577,39 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
             false,
         ),
         (
+            "owner-fault-capacity-in-transaction",
+            csv::CsvImportFaults {
+                disk_full_during_batch_at_row: Some(total_rows / 4),
+                ..Default::default()
+            },
+            CsvImportError::Capacity,
+            false,
+        ),
+        (
             "owner-fault-disk-full",
             csv::CsvImportFaults {
                 disk_full_after_rows: Some(total_rows / 4),
                 ..Default::default()
             },
             CsvImportError::Capacity,
+            false,
+        ),
+        (
+            "owner-fault-cancel-in-batch",
+            csv::CsvImportFaults {
+                cancel_during_batch_at_row: Some(total_rows / 2),
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
+            false,
+        ),
+        (
+            "owner-fault-cancel-index",
+            csv::CsvImportFaults {
+                cancel_during_publish: true,
+                ..Default::default()
+            },
+            CsvImportError::Cancelled,
             false,
         ),
         (
@@ -596,12 +624,13 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     ];
 
     for (owner, faults, expected_error, test_changed_input) in scenarios {
+        let attempt_cancel = Arc::new(AtomicBool::new(false));
         let error = csv::import_csv_with_faults(
             &repo,
             owner,
             &upload,
             &path,
-            cancel.clone(),
+            attempt_cancel.clone(),
             None,
             None,
             faults,
@@ -648,6 +677,48 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
         assert_eq!(checkpoint.source_hash, upload.sha256);
         assert_eq!(checkpoint.revision, clean.revision);
 
+        if faults.cancel_during_publish {
+            assert!(attempt_cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(checkpoint.rows_written as u64, total_rows);
+            assert!(!datasets(&repo, owner)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.key == key));
+        }
+        if let Some(row) = faults.interrupt_after_rows {
+            assert_eq!(checkpoint.rows_written as u64, row, "{owner}");
+        }
+        if let Some(row) = faults
+            .cancel_during_batch_at_row
+            .or(faults.disk_full_during_batch_at_row)
+        {
+            assert_eq!(
+                attempt_cancel.load(std::sync::atomic::Ordering::Acquire),
+                faults.cancel_during_batch_at_row.is_some()
+            );
+            assert_eq!(checkpoint.rows_written as u64, row - 128);
+            // This fixture has one physical line per row plus its header.
+            let expected_end = data
+                .match_indices('\n')
+                .nth(checkpoint.rows_written as usize)
+                .unwrap()
+                .0
+                + 1;
+            assert_eq!(checkpoint.committed_offset, Some(expected_end as i64));
+            // Check the raw staging table before retry can overwrite an orphan.
+            let next = csv_row_key(&dataset_id, checkpoint.rows_written as u64 + 1);
+            let mut result = repo
+                .db()
+                .query("SELECT VALUE id FROM ONLY $row")
+                .bind(("row", rid("analysis_csv_row", &next)))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            assert!(result.take::<Option<RecordId>>(0).unwrap().is_none());
+        }
+
         if test_changed_input {
             // Mutate staged bytes without changing file size: resume must reject.
             let mut mutated = data.as_bytes().to_vec();
@@ -691,12 +762,193 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
             .await
             .unwrap();
         assert_eq!(recovered.revision, clean.revision);
+        assert_eq!(
+            datasets(&repo, owner)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.key == key)
+                .count(),
+            1
+        );
         assert_eq!(recovered.row_count, Some(total_rows));
         let recovered_scope = AnalysisScope::new(recovered.key, recovered.revision);
         let (count, digest) = digest_all_rows(&repo, owner, &recovered_scope).await;
         assert_eq!(count, total_rows, "missing/duplicate rows for {owner}");
         assert_eq!(digest, clean_digest, "digest mismatch for {owner}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn csv_resumes_after_embedded_file_limit() {
+    use std::fmt::Write;
+    use std::time::Duration;
+
+    use rustix::process::{self, Resource, Rlimit};
+
+    const TEST: &str = "storage::analysis::tests::csv_resumes_after_embedded_file_limit";
+    const CHILD: &str = "FLEETWORKS_TEST_CSV_FILE_LIMIT";
+    const FIXTURE_PREFIX: &str = "fleetworks-csv-file-limit-";
+    const OWNER: &str = "capacity-fixture";
+    const CHECKPOINT_ROWS: u64 = 128;
+    const TOTAL_ROWS: u64 = CHECKPOINT_ROWS * 2;
+
+    let mut data = String::from("item,value\n");
+    for row in 1..=TOTAL_ROWS {
+        writeln!(data, "item-{row:03},{row:03}").unwrap();
+    }
+    let upload = request(data.as_bytes(), CsvDelimiter::Comma);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    if let Some(phase) = std::env::var_os(CHILD) {
+        assert_eq!(phase, "1");
+        let fixture = std::env::current_dir().unwrap();
+        assert!(
+            fixture
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(FIXTURE_PREFIX)),
+            "capacity child must run in a private trial directory: {fixture:?}"
+        );
+        let path = fixture.join("upload.csv");
+        let store = fixture.join("db");
+        let error = tokio::fs::symlink_metadata(&store).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let repo = repo(&fixture).await;
+        let interrupted = csv::import_csv_with_faults(
+            &repo,
+            OWNER,
+            &upload,
+            &path,
+            cancel.clone(),
+            None,
+            None,
+            csv::CsvImportFaults {
+                interrupt_after_rows: Some(CHECKPOINT_ROWS),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            interrupted.downcast_ref::<CsvImportError>(),
+            Some(&CsvImportError::Cancelled)
+        );
+
+        // The isolated child may still read existing files. The kernel returns
+        // EFBIG on the next WAL write when SIGXFSZ is ignored.
+        let inherited = process::getrlimit(Resource::Fsize);
+        // SAFETY: SIG_IGN is a valid disposition for SIGXFSZ in this child.
+        let disposition = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        assert_ne!(disposition, libc::SIG_ERR);
+        process::setrlimit(
+            Resource::Fsize,
+            Rlimit {
+                current: Some(0),
+                ..inherited
+            },
+        )
+        .expect("apply file growth limit to the capacity child");
+        let result = import_csv(&repo, OWNER, &upload, &path, cancel, None).await;
+        process::setrlimit(Resource::Fsize, inherited)
+            .expect("restore inherited file growth limit");
+        // SAFETY: the earlier signal call returned this valid disposition.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGXFSZ, disposition) },
+            libc::SIG_ERR
+        );
+        let error = result.expect_err("the limited RocksDB write must fail");
+        // The embedded driver may surface the database error directly or
+        // through a transaction wrapper. Require the actual WAL append fault.
+        let report = format!("{error:#}");
+        assert!(
+            report.contains("IO error: While appending to file:")
+                && report.contains(".log: File too large")
+                && report.contains(FIXTURE_PREFIX),
+            "expected a storage transaction error from EFBIG: {error:#}"
+        );
+        return;
+    }
+
+    let fixture =
+        tokio::task::spawn_blocking(|| tempfile::Builder::new().prefix(FIXTURE_PREFIX).tempdir())
+            .await
+            .unwrap()
+            .unwrap();
+    let path = fixture.path().join("upload.csv");
+    tokio::fs::write(&path, &data).await.unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .current_dir(fixture.path())
+        .kill_on_drop(true)
+        .env(CHILD, "1")
+        .env("LC_ALL", "C")
+        .args(["--exact", TEST, "--nocapture"]);
+    let result = tokio::time::timeout(Duration::from_secs(60), child.output())
+        .await
+        .expect("capacity child timed out")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed; 0 failed"),
+        "capacity child failed ({}):\n{}\n{stdout}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let repo = repo(fixture.path()).await;
+    let revision = hash(&[
+        "csv-v1",
+        &upload.sha256,
+        &upload.delimiter.byte().unwrap().to_string(),
+    ]);
+    let id = hash(&["workstation-csv-v1", OWNER, &revision]);
+    let key = DatasetKey::Csv { id: id.clone() };
+    assert!(dataset(&repo, OWNER, &key).await.unwrap().is_none());
+    let mut checkpoint = repo
+        .db()
+        .query(
+            "SELECT VALUE committed_offset FROM $dataset WHERE !ready AND rows_written=$rows;
+             SELECT VALUE record::id(id) FROM analysis_csv_row;",
+        )
+        .bind(("dataset", rid("analysis_dataset", &id)))
+        .bind(("rows", i64::try_from(CHECKPOINT_ROWS).unwrap()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let offsets: Vec<i64> = checkpoint.take(0).unwrap();
+    let expected_offset: usize = data
+        .split_inclusive('\n')
+        .take(usize::try_from(CHECKPOINT_ROWS + 1).unwrap())
+        .map(str::len)
+        .sum();
+    assert_eq!(offsets, [i64::try_from(expected_offset).unwrap()]);
+    let staged: Vec<String> = checkpoint.take(1).unwrap();
+    let expected: BTreeSet<_> = (1..=CHECKPOINT_ROWS)
+        .map(|number| csv_row_key(&id, number))
+        .collect();
+    assert_eq!(staged.len(), expected.len());
+    assert_eq!(staged.into_iter().collect::<BTreeSet<_>>(), expected);
+
+    let recovered = import_csv(&repo, OWNER, &upload, &path, cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(recovered.key, key);
+    assert_eq!(recovered.revision, revision);
+    assert_eq!(recovered.row_count, Some(TOTAL_ROWS));
+    let clean = import_csv(&repo, "capacity-clean", &upload, &path, cancel, None)
+        .await
+        .unwrap();
+    let recovered = AnalysisScope::new(recovered.key, recovered.revision);
+    let clean = AnalysisScope::new(clean.key, clean.revision);
+    let recovered_rows = digest_all_rows(&repo, OWNER, &recovered).await;
+    assert_eq!(recovered_rows.0, TOTAL_ROWS);
+    assert_eq!(
+        recovered_rows,
+        digest_all_rows(&repo, "capacity-clean", &clean).await
+    );
 }
 
 #[tokio::test]
@@ -915,4 +1167,96 @@ async fn resolve_evidence_returns_explicit_unavailable_for_expired_changed_or_ot
             dataset_ref.revision,
         )
     );
+}
+
+/// Keep multi-GiB scratch space and Python out of ordinary Embedded test runs.
+#[tokio::test]
+#[ignore = "opt-in independent CSV parser and persisted row comparison"]
+async fn csv_independent_parser_comparison() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Oracle {
+        size_bytes: u64,
+        sha256: String,
+        valid_rows: u64,
+        accepted_rows: u64,
+        rejected_rows: u64,
+        rows_sha256: Option<String>,
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/fleetworks_csv_oracle.py");
+    for size in [100 * 1024 * 1024_u64, 1024 * 1024 * 1024] {
+        for malformed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("independent.csv");
+            let mut command = std::process::Command::new("python3");
+            command
+                .arg("-B")
+                .arg(&script)
+                .arg("--output")
+                .arg(&path)
+                .arg("--bytes")
+                .arg(size.to_string());
+            if malformed {
+                command.arg("--malformed");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected: Oracle = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(expected.size_bytes, size);
+            assert!(expected.valid_rows > 0);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+            let upload = CsvUploadRequest::new(
+                "Parser comparison".into(),
+                expected.sha256.clone(),
+                size,
+                CsvDelimiter::Comma,
+            )
+            .unwrap();
+            let repo = repo(root.path()).await;
+            let owner = "oracle";
+            let result = import_csv(
+                &repo,
+                owner,
+                &upload,
+                &path,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .await;
+            if malformed {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<CsvImportError>(),
+                    Some(CsvImportError::Malformed { .. })
+                ));
+                assert_eq!((expected.accepted_rows, expected.rejected_rows), (0, 1));
+                assert!(expected.rows_sha256.is_none());
+                assert!(datasets(&repo, owner)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|entry| !matches!(entry.key, DatasetKey::Csv { .. })));
+            } else {
+                let published = result.unwrap();
+                assert_eq!(expected.accepted_rows, expected.valid_rows);
+                assert_eq!(expected.rejected_rows, 0);
+                assert_eq!(published.row_count, Some(expected.accepted_rows));
+                let scope = AnalysisScope::new(published.key, published.revision);
+                let (count, actual) = digest_all_rows(&repo, owner, &scope).await;
+                assert_eq!(count, expected.accepted_rows);
+                assert_eq!(Some(&actual), expected.rows_sha256.as_ref());
+            }
+            eprintln!(
+                "ING-2 bytes={size} input={} accepted={} rejected={} rows_digest={}",
+                expected.sha256,
+                expected.accepted_rows,
+                expected.rejected_rows,
+                expected.rows_sha256.as_deref().unwrap_or("unpublished")
+            );
+        }
+    }
 }

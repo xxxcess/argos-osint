@@ -131,6 +131,10 @@ FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \
   -- --exact --ignored --nocapture
 ```
 
+The resource test reports the fixture SHA-256, elapsed import time, sampled peak RSS and concurrent dataset-list latency. The first list request is due at import start. Each later request is due 200 ms after the previous one completes. The nearest-rank p95 includes scheduling delay and the repository read. It excludes UI rendering. Very small fixtures can finish before the first probe and report `unavailable`.
+
+For an ING-4 comparison, run the same instrumented test on pinned Nightly and the candidate with identical compiler settings, storage and hardware. Check the fixture hashes and row counts. Alternate the order across three 1 GiB pairs. Keep every log and require at least 20 probes per run to resolve the upper 5% tail. Compare median throughput, maximum sampled RSS and the worst per-run p95 for each build. The respective limits are at least 115%, at most 110% and at most 120% of Nightly. Smaller fixtures and unpaired CI timings are diagnostic only.
+
 ### Saved evidence open benchmark
 
 The opt-in EVD-4 test publishes a Spectrum report for each of two synthetic 48,000-row CSVs. After a clean Embedded restart it opens 50 distinct saved references per dataset over registered IPC. The test checks exact row IDs and complete source values and reports 100 monotonic elapsed times and their nearest-rank p95 in nanoseconds. Import, publication, restart, and row validation sit outside the timed calls. The measurement covers the Embedded request and response path.

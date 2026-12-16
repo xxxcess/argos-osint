@@ -27,8 +27,7 @@ use super::{csv_dataset_in, csv_row_key, hash, MAX_CSV_DATASETS};
 
 const MAX_RAW_RECORD_BYTES: usize = MAX_ANALYSIS_FIELDS * (2 * MAX_ANALYSIS_VALUE_BYTES + 4);
 const MAX_ROWS: u64 = 5_000_000;
-const CPU_CHECKPOINT_ROWS: u64 = 128;
-pub(super) const MAX_BATCH_ROWS: usize = 256;
+const MAX_BATCH_ROWS: usize = 128;
 const MAX_BATCH_BYTES: usize = 512 * 1024;
 const CAPACITY: &str = "analysis_dataset_capacity";
 const CANCELLED: &str = "analysis_csv_cancelled";
@@ -503,7 +502,7 @@ fn stream_batches(
         cancel,
         validated.delimiter,
         |number, byte_offset, row| {
-            if number.is_multiple_of(CPU_CHECKPOINT_ROWS) {
+            if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
                 cpu.checkpoint(cancel, cpu_limit());
             }
             if already_written > 0 && number == already_written {
@@ -767,7 +766,7 @@ async fn import_csv_inner(
             let mut cpu = CpuSlice::start(cpu_limit());
             let delimiter = detect_delimiter(&mut file, &request, &cancel)?;
             let validated = scan(&mut file, &request, &cancel, delimiter, |number, _, _| {
-                if number.is_multiple_of(CPU_CHECKPOINT_ROWS) {
+                if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
                     cpu.checkpoint(&cancel, cpu_limit());
                 }
                 Ok(())

@@ -494,9 +494,10 @@ async fn csv_import_resource_measurement() {
     let imported = imported.unwrap();
     assert_eq!(imported.row_count, Some(rows));
     eprintln!(
-        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={} interactive_p95_us={p95} probes={probes}",
+        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={} interactive_p95_us={p95} probes={probes} fixture_sha256={}",
         elapsed.as_millis(),
-        peak.load(Ordering::Relaxed)
+        peak.load(Ordering::Relaxed),
+        request.sha256
     );
 }
 
@@ -554,8 +555,8 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("resumable.csv");
     let repo = repo(root.path()).await;
-    // Align 10%, 50% and 95% with the checkpoint boundary.
-    let total_rows = 20 * csv::MAX_BATCH_ROWS as u64;
+    // Align 10%, 50% and 95% with the 128-row checkpoint boundary.
+    let total_rows: u64 = 2_560;
     let mut data = String::from("item,group,value,note\n");
     for number in 1..=total_rows {
         writeln!(
@@ -727,10 +728,7 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
                 attempt_cancel.load(std::sync::atomic::Ordering::Acquire),
                 faults.cancel_during_batch_at_row.is_some()
             );
-            assert_eq!(
-                checkpoint.rows_written as u64,
-                row - csv::MAX_BATCH_ROWS as u64
-            );
+            assert_eq!(checkpoint.rows_written as u64, row - 128);
             // This fixture has one physical line per row plus its header.
             let expected_end = data
                 .match_indices('\n')
@@ -834,7 +832,7 @@ async fn csv_capacity_recovery(test: &str, disk_full: bool) {
     const CHILD: &str = "FLEETWORKS_TEST_CSV_FILE_LIMIT";
     const FIXTURE_PREFIX: &str = "fleetworks-csv-file-limit-";
     const OWNER: &str = "capacity-fixture";
-    const CHECKPOINT_ROWS: u64 = csv::MAX_BATCH_ROWS as u64;
+    const CHECKPOINT_ROWS: u64 = 128;
     const TOTAL_ROWS: u64 = CHECKPOINT_ROWS * 2;
 
     let mut data = String::from("item,value\n");

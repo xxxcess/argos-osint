@@ -435,7 +435,7 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     let scale = Scale::fit(domain_values, data.kind == ChartKind::Bars)?;
     let label_width = (width * 0.27).clamp(64.0, 164.0);
     let value_width = if data.kind == ChartKind::Paired {
-        (width * 0.27).clamp(78.0, 126.0)
+        (width * 0.27).clamp(78.0, 156.0)
     } else {
         (width * 0.18).clamp(56.0, 95.0)
     };
@@ -511,7 +511,7 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
                         .color(kit.c.text_base)
                         .align(Align::End)
                         .w(value_width)
-                        .truncate()
+                        .wrap_anywhere()
                         .a11y_hidden(),
                 ),
         );

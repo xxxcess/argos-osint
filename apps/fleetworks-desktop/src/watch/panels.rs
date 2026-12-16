@@ -990,8 +990,9 @@ impl View<'_> {
                             || "Unknown time".into(),
                             |date| date.format("%b %d %H:%M").to_string(),
                         );
-                    let mut mark = ChartMark::new(label, hour.sent.into());
-                    mark.comparison = Some(hour.received.into());
+                    // Paired charts draw the comparison first (open circle).
+                    let mut mark = ChartMark::new(label, hour.received.into());
+                    mark.comparison = Some(hour.sent.into());
                     mark
                 })
                 .collect();
@@ -1088,9 +1089,12 @@ impl View<'_> {
             ))
             .child(line(
                 format!(
-                    "{} recurring hosts · {} repeated file digests",
-                    frequent.len(),
-                    digests.values().filter(|&&count| count > 1).count()
+                    "{} · {}",
+                    count_label(frequent.len() as u64, "recurring host"),
+                    count_label(
+                        digests.values().filter(|&&count| count > 1).count() as u64,
+                        "repeated file digest"
+                    )
                 ),
                 kit,
             ));

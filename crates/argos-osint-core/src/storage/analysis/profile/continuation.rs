@@ -123,7 +123,9 @@ pub(super) fn rank_product(
     };
     let mut diagnostics = recommendation::SelectionDiagnostics::default();
     let ranked =
-        recommendation::model_ranked_diagnosed(profile, policy, eligible, Some(&mut diagnostics))?;
+        recommendation::model_ranked_diagnosed(profile, policy, eligible, Some(&mut diagnostics));
+    super::trace_candidate_selection(profile, &diagnostics);
+    let ranked = ranked?;
     if ranked.is_some() {
         receipt.producer = SelectionProducer::NeuralPolicy;
     }

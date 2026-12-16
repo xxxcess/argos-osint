@@ -190,6 +190,23 @@ async fn completed_checkpoint(
         .transpose()
 }
 
+fn trace_candidate_selection(
+    profile: &Checkpoint,
+    diagnostics: &recommendation::SelectionDiagnostics,
+) {
+    for candidate in &diagnostics.candidates {
+        tracing::debug!(
+            target: "fleetworks::studio",
+            profile_job_id = %profile.job_id,
+            candidate_id = %candidate.candidate_id,
+            lens = candidate.lens.id(),
+            rejection_stage = ?candidate.rejection_stage,
+            selected = diagnostics.selected_candidate_id.as_deref() == Some(candidate.candidate_id.as_str()),
+            "Dataset Studio proposal evaluated"
+        );
+    }
+}
+
 /// Select a configuration from the current authorized profile, if usable.
 pub async fn recommend_product(
     repo: &Repository,

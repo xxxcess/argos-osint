@@ -105,6 +105,7 @@ pub(crate) enum RejectionStage {
     #[default]
     None,
     PlanRejected,
+    ModelUnavailable,
     NoObservation,
     ScorerRejected,
     BelowCutoff,
@@ -122,17 +123,19 @@ pub(crate) struct SelectionDiagnostics {
     pub(crate) above_threshold: usize,
     pub(crate) used_model: Option<String>,
     pub(crate) selected_lens: Option<Lens>,
-    candidates: Vec<CandidateDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) selected_candidate_id: Option<String>,
+    pub(super) candidates: Vec<CandidateDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recognition: Option<Recognition>,
 }
 
 #[derive(Serialize)]
-struct CandidateDiagnostic {
-    candidate_id: String,
-    lens: Lens,
+pub(super) struct CandidateDiagnostic {
+    pub(super) candidate_id: String,
+    pub(super) lens: Lens,
     primary: bool,
-    rejection_stage: RejectionStage,
+    pub(super) rejection_stage: RejectionStage,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_rejection: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -776,22 +779,15 @@ impl SelectionDiagnostics {
         }
     }
 
-    fn candidate(&mut self, candidate_id: &str, lens: Lens) -> Option<&mut CandidateDiagnostic> {
-        if let Some(pos) = self
-            .candidates
-            .iter()
-            .position(|candidate| candidate.candidate_id == candidate_id)
-        {
-            return self.candidates.get_mut(pos);
-        }
+    fn candidate(&mut self, candidate_id: &str) -> Option<&mut CandidateDiagnostic> {
         self.candidates
             .iter_mut()
-            .find(|candidate| candidate.lens == lens)
+            .find(|candidate| candidate.candidate_id == candidate_id)
     }
 
-    fn record_observation(&mut self, candidate_id: &str, lens: Lens, status: ObservationStatus) {
+    fn record_observation(&mut self, candidate_id: &str, status: ObservationStatus) {
         self.observations += usize::from(matches!(status, ObservationStatus::Ready));
-        if let Some(candidate) = self.candidate(candidate_id, lens) {
+        if let Some(candidate) = self.candidate(candidate_id) {
             candidate.observation = Some(status);
             if !matches!(status, ObservationStatus::Ready) {
                 candidate.rejection_stage = RejectionStage::NoObservation;
@@ -802,7 +798,6 @@ impl SelectionDiagnostics {
     fn record_score(
         &mut self,
         candidate_id: &str,
-        lens: Lens,
         logit: Option<f32>,
         cutoff: f32,
         eligible: bool,
@@ -814,7 +809,7 @@ impl SelectionDiagnostics {
             self.used_model.get_or_insert_with(|| model.to_owned());
             let above_threshold = eligible && logit > cutoff;
             self.above_threshold += usize::from(above_threshold);
-            if let Some(candidate) = self.candidate(candidate_id, lens) {
+            if let Some(candidate) = self.candidate(candidate_id) {
                 candidate.score = Some(ScoreDiagnostic {
                     logit,
                     cutoff,
@@ -827,15 +822,15 @@ impl SelectionDiagnostics {
                     RejectionStage::BelowCutoff
                 };
             }
-        } else if let Some(candidate) = self.candidate(candidate_id, lens) {
+        } else if let Some(candidate) = self.candidate(candidate_id) {
             candidate.observation = Some(ObservationStatus::RejectedByScorer);
             candidate.rejection_stage = RejectionStage::ScorerRejected;
         }
     }
 
-    pub(super) fn finish(&mut self, selected_lens: Option<Lens>, encoding: bool) {
-        self.selected_lens = selected_lens;
-        self.stage = if selected_lens.is_some() {
+    pub(super) fn finish(&mut self, selected: Option<(String, Lens)>, encoding: bool) {
+        (self.selected_candidate_id, self.selected_lens) = selected.unzip();
+        self.stage = if self.selected_lens.is_some() {
             SelectionStage::Selected
         } else if self.configurations == 0 {
             SelectionStage::NoConfiguration
@@ -848,6 +843,18 @@ impl SelectionDiagnostics {
         } else {
             SelectionStage::AllScoresBelowThreshold
         };
+    }
+
+    fn model_unavailable(&mut self) {
+        self.finish(None, false);
+        if self.plans != 0 {
+            self.stage = SelectionStage::ModelUnavailable;
+        }
+        for candidate in &mut self.candidates {
+            if candidate.rejection_stage == RejectionStage::None {
+                candidate.rejection_stage = RejectionStage::ModelUnavailable;
+            }
+        }
     }
 }
 
@@ -1237,7 +1244,7 @@ pub(super) fn encode_candidate(
             .copied()
             .unwrap_or(ObservationStatus::Ready);
         let id = candidate_id(profile, &plan.config);
-        diagnostics.record_observation(&id, plan.config.lens, status);
+        diagnostics.record_observation(&id, status);
     }
     result.ok()
 }
@@ -1259,7 +1266,7 @@ pub(super) fn rank_sampled(
     let logit = model.score(&input);
     if let Some(diagnostics) = diagnostics {
         let id = candidate_id(profile, &plan.config);
-        diagnostics.record_score(&id, lens, logit, cutoff, true, model.artifact_identity());
+        diagnostics.record_score(&id, logit, cutoff, true, model.artifact_identity());
     }
     logit.filter(|value| *value > cutoff)
 }
@@ -1287,10 +1294,7 @@ pub(super) fn model_ranked_with_options(
     let result = if profile.rows_profiled > SAMPLE_ROWS as u64 {
         let Some(model) = policy.sampled() else {
             if let Some(diagnostics) = diagnostics {
-                diagnostics.finish(None, false);
-                if diagnostics.plans != 0 {
-                    diagnostics.stage = SelectionStage::ModelUnavailable;
-                }
+                diagnostics.model_unavailable();
             }
             return Ok(None);
         };
@@ -1321,15 +1325,8 @@ pub(super) fn model_ranked_with_options(
             let logit = policy.score(&candidate);
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                 let id = candidate_id(profile, &plan.config);
-                diagnostics.record_observation(&id, lens, ObservationStatus::Ready);
-                diagnostics.record_score(
-                    &id,
-                    lens,
-                    logit,
-                    cutoff,
-                    candidate.eligible,
-                    policy.identity(),
-                );
+                diagnostics.record_observation(&id, ObservationStatus::Ready);
+                diagnostics.record_score(&id, logit, cutoff, candidate.eligible, policy.identity());
             }
             if let Some(logit) = logit.filter(|&value| candidate.eligible && value > cutoff) {
                 lenses.push(lens);
@@ -1342,7 +1339,10 @@ pub(super) fn model_ranked_with_options(
         best.map(|plan| (plan, lenses))
     };
     if let Some(diagnostics) = diagnostics {
-        diagnostics.finish(result.as_ref().map(|(plan, _)| plan.config.lens), false);
+        let selected = result
+            .as_ref()
+            .map(|(plan, _)| (candidate_id(profile, &plan.config), plan.config.lens));
+        diagnostics.finish(selected, false);
     }
     Ok(result)
 }
@@ -2406,6 +2406,54 @@ mod tests {
             .candidates
             .iter()
             .all(|c| c.rejection_stage == RejectionStage::None));
+
+        let ids: Vec<_> = k3
+            .iter()
+            .map(|plan| candidate_id(&profile, &plan.config))
+            .collect();
+        let mut profile = profile;
+        profile.total_rows = Some(profile.rows_profiled + 1);
+        assert!(encode_candidate(&profile, &k3[1], false, Some(&mut diag_k3)).is_none());
+        diag_k3.record_score(&ids[2], Some(0.5), 0.5, true, "fixture");
+        diag_k3.record_score("change:o0:g1:t99", None, 0.5, true, "fixture");
+        let stages: Vec<_> = diag_k3
+            .candidates
+            .iter()
+            .map(|c| c.rejection_stage)
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                RejectionStage::None,
+                RejectionStage::NoObservation,
+                RejectionStage::BelowCutoff
+            ]
+        );
+
+        let mut rejected = SelectionDiagnostics::default();
+        profile.job_id.clear();
+        let plans = validated_candidates_with_options(
+            &profile,
+            EnumerationOptions::BOUNDED_K3,
+            |_| true,
+            Some(&mut rejected),
+        )
+        .unwrap();
+        assert!(plans.is_empty());
+        rejected.model_unavailable();
+        assert_eq!(rejected.stage, SelectionStage::AllPlansRejected);
+        for (candidate, id) in rejected.candidates.iter().zip(&ids) {
+            assert_eq!(&candidate.candidate_id, id);
+            assert_eq!(candidate.rejection_stage, RejectionStage::PlanRejected);
+        }
+        assert_eq!(rejected.candidates.len(), ids.len());
+
+        diag_k3.model_unavailable();
+        assert_eq!(diag_k3.stage, SelectionStage::ModelUnavailable);
+        assert_eq!(
+            diag_k3.candidates[0].rejection_stage,
+            RejectionStage::ModelUnavailable
+        );
     }
 
     #[test]

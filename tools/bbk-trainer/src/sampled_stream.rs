@@ -96,6 +96,7 @@ pub(crate) fn validate(path: &Path, replay: Option<&Path>) -> Result<()> {
 
 #[derive(Serialize)]
 struct VerificationAttempt {
+    candidate_id: String,
     lens: Lens,
     status: &'static str,
     detail: VerificationDiagnostic,
@@ -291,6 +292,7 @@ fn process_with_options(
     for plan in plans {
         let lens = plan.config.lens;
         let scope = &plan.config.scope;
+        let candidate_id = recommendation::candidate_id(&profile, &plan.config);
         let mut verify_plan = || {
             if !diagnose {
                 return verify(&data, &source, &plan.config);
@@ -298,6 +300,7 @@ fn process_with_options(
             let mut detail = VerificationDiagnostic::default();
             let verified = verify_diagnosed(&data, &source, &plan.config, Some(&mut detail))?;
             attempts.push(VerificationAttempt {
+                candidate_id: candidate_id.clone(),
                 lens,
                 status: if verified { "passed" } else { "failed" },
                 detail,
@@ -308,9 +311,10 @@ fn process_with_options(
             let score = recommendation::rank_sampled(&profile, &plan, policy, diagnostics.as_mut());
             if let Some(score) = score.filter(|score| *score > best) {
                 best = score;
-                selected = Some(lens);
+                let verified = verify_plan()?;
+                selected = Some((candidate_id, lens));
                 choice = json!({"id":id, "lens":lens,"fields":scope.fields,
-                    "verified":verify_plan()?});
+                    "verified":verified});
             }
         } else if let Some(input) =
             recommendation::encode_candidate(&profile, &plan, true, diagnostics.as_mut())
@@ -324,10 +328,11 @@ fn process_with_options(
         }
     }
     let sidecar = diagnostics.map(|mut diagnostics| {
-        diagnostics.finish(selected, model.is_none());
         let verification = selected
-            .and_then(|lens| attempts.iter().find(|attempt| attempt.lens == lens))
+            .as_ref()
+            .and_then(|(id, _)| attempts.iter().find(|attempt| &attempt.candidate_id == id))
             .map_or("not_run", |attempt| attempt.status);
+        diagnostics.finish(selected, model.is_none());
         json!({
             "schema": "sampled-diagnostics-v1",
             "id": id,
@@ -463,6 +468,11 @@ mod tests {
         assert_eq!(sidecar["selection"]["score_calls"], 1);
         assert_eq!(sidecar["verification_calls"], 1);
         assert_eq!(sidecar["selected_verification"], "passed");
+        assert_eq!(sidecar["selection"]["selected_candidate_id"], "link:f0-f1");
+        assert_eq!(
+            sidecar["verification_attempts"][0]["candidate_id"],
+            "link:f0-f1"
+        );
         assert!(!sidecar.to_string().contains("E123"));
         assert_eq!(actual["lens"], "entity_link_review");
         assert_eq!(actual["verified"], true);
@@ -527,6 +537,12 @@ mod tests {
         assert_eq!(choice["lens"], "abstain");
         assert_eq!(selection["stage"], "all_scores_below_threshold");
         assert_eq!(selection["score_calls"], 1);
+        assert_eq!(selection["candidates"][0]["candidate_id"], "link:f0-f1");
+        assert_eq!(
+            selection["candidates"][0]["rejection_stage"],
+            "below_cutoff"
+        );
+        assert!(selection.get("selected_candidate_id").is_none());
         let score = &selection["candidates"][0]["score"];
         assert_eq!(score["logit"], cutoff);
         assert_eq!(score["margin"], 0.0);
@@ -577,10 +593,8 @@ mod tests {
             recommendation::EnumerationOptions::BOUNDED_K3,
         )
         .unwrap();
-        let k3_candidates = k3_sidecar.unwrap()["selection"]["candidates"]
-            .as_array()
-            .unwrap()
-            .clone();
+        let k3_sidecar = k3_sidecar.unwrap();
+        let k3_candidates = k3_sidecar["selection"]["candidates"].as_array().unwrap();
         let comparison = compare_table(table(), &model).unwrap();
         let compared = comparison["candidates"].as_array().unwrap();
         assert_eq!(k3_candidates.len(), 3);
@@ -594,5 +608,62 @@ mod tests {
             .map(|c| c["candidate_id"].as_str().unwrap())
             .collect();
         assert_eq!(k3_ids, compared_ids);
+
+        let (_, encoded_sidecar) = process_with_options(
+            table(),
+            None,
+            true,
+            recommendation::EnumerationOptions::BOUNDED_K3,
+        )
+        .unwrap();
+        let encoded_sidecar = encoded_sidecar.unwrap();
+        let encoded_ids: Vec<_> = encoded_sidecar["selection"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(encoded_ids, k3_ids);
+
+        let mut policy = DeepSetsPolicy::from_json(include_bytes!(
+            "../../../services/api-host/models/analysis-deep-sets.json"
+        ))
+        .unwrap();
+        policy
+            .install_sampled(include_bytes!(
+                "../../../services/api-host/models/analysis-sampled.json"
+            ))
+            .unwrap();
+        let (_, profile, _) = profile_table(table()).unwrap();
+        let mut runtime = recommendation::SelectionDiagnostics::default();
+        let ranked = recommendation::model_ranked_with_options(
+            &profile,
+            &policy,
+            recommendation::EnumerationOptions::BOUNDED_K3,
+            |_| true,
+            Some(&mut runtime),
+        )
+        .unwrap();
+        let runtime = serde_json::to_value(runtime).unwrap();
+        assert_eq!(runtime["candidates"], k3_sidecar["selection"]["candidates"]);
+        for (candidate, comparison) in k3_candidates.iter().zip(compared) {
+            assert_eq!(candidate["rejection_stage"], comparison["rejection_stage"]);
+        }
+        let selected = &k3_sidecar["selection"]["selected_candidate_id"];
+        assert_eq!(selected, &runtime["selected_candidate_id"]);
+        assert_eq!(
+            selected,
+            &json!(ranked.map(|(plan, _)| recommendation::candidate_id(&profile, &plan.config)))
+        );
+        assert_eq!(selected, &comparison["expanded"]["candidate_id"]);
+        if let Some(selected) = selected.as_str() {
+            let attempt = k3_sidecar["verification_attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|attempt| attempt["candidate_id"] == selected)
+                .unwrap();
+            assert_eq!(k3_sidecar["selected_verification"], attempt["status"]);
+        }
     }
 }

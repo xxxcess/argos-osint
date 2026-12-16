@@ -763,10 +763,10 @@ async fn qa_source_thread_erasure_fences_reopen_and_preserves_general() {
         qa::threads::prepare_admission(&repo, &actor, pending.thread.as_ref()).await,
         Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
     ));
-    assert!(qa::threads::history(&repo, &actor, &initial.scope)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(matches!(
+        qa::threads::history(&repo, &actor, &initial.scope).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
     let threads = qa::threads::list(&repo, &actor).await.unwrap();
     let [general_thread] = threads.as_slice() else {
         panic!("expected only the General thread");

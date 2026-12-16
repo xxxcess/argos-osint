@@ -1,5 +1,8 @@
 //! A field selection always refers to the current saved profile, never a new scan.
+mod plots;
+
 use crate::icons;
+use crate::presentation::{dots, lesson_heading};
 use std::rc::Rc;
 
 use fleetworks_contracts::analysis::{AnalysisExploration, GraphEdge, GraphEdgeKind, GraphNode};
@@ -46,7 +49,6 @@ pub(super) fn metrics(snapshot: &AnalysisExploration, kit: &Kit) -> El {
         .padding(12.0)
         .gap(14.0)
         .radius(9.0)
-        .fill(kit.c.bg_deep)
         .child(readout(
             number(source.rows_profiled),
             "Rows profiled",
@@ -76,6 +78,8 @@ fn choose(index: usize) -> impl Fn(&mut State, &mut Tx) {
                 .is_some_and(|s| index < s.context.observed_fields.len())
             {
                 exploration.studio.profile_field = index;
+                exploration.studio.profile_slide = Some(0);
+                exploration.studio.profile_bin = None;
                 let key = format!("studio-profile-field-{index}");
                 tx.scroll_into_view(key.as_str());
                 tx.focus(key, tx.focus_visible());
@@ -86,6 +90,7 @@ fn choose(index: usize) -> impl Fn(&mut State, &mut Tx) {
 
 pub(super) fn view(
     snapshot: &AnalysisExploration,
+    phase: Phase,
     view: &StudioView,
     width: f32,
     preferences: ViewPreferences,
@@ -93,16 +98,40 @@ pub(super) fn view(
 ) -> El {
     let source = &snapshot.context;
     let fields = &source.observed_fields;
-    let mut body = rune::col()
-        .gap(12.0)
-        .w_full()
-        .min_w(0.0)
-        .child(metrics(snapshot, kit));
+    let mut body = rune::col().gap(12.0).w_full().min_w(0.0);
     if fields.is_empty() {
         return body
             .child(line("No field measurements were recorded for this profile.", kit).wrap());
     }
-    let selected = view.profile_field.min(fields.len() - 1);
+    let explore = phase == Phase::Explore && view.profile_slide.is_none();
+    let initial = source.scatter.iter().find(|p| plots::valid_pair(source, p));
+    let selected = if explore {
+        initial.map_or(view.profile_field, |pair| pair.x)
+    } else {
+        view.profile_field
+    }
+    .min(fields.len() - 1);
+    let histogram = plots::histogram_for(source, selected);
+    let pairs: Vec<_> = source
+        .scatter
+        .iter()
+        .filter(|pair| {
+            (pair.x == selected || pair.y == selected) && plots::valid_pair(source, pair)
+        })
+        .take(6)
+        .collect();
+    let first_pair = 1 + usize::from(histogram.is_some());
+    let map = first_pair + pairs.len();
+    let default_slide = if explore && !pairs.is_empty() {
+        first_pair
+    } else {
+        0
+    };
+    let slide = view.profile_slide.unwrap_or(default_slide).min(map);
+    let pair = slide
+        .checked_sub(first_pair)
+        .and_then(|i| pairs.get(i).copied());
+    let other = pair.map(|p| if p.x == selected { p.y } else { p.x });
     let start = selected / PAGE * PAGE;
     let end = (start + PAGE).min(fields.len());
     let wide = width >= 660.0;
@@ -124,17 +153,18 @@ pub(super) fn view(
         let id = format!("field-{index}");
         nodes.push(GraphNode::new(id.clone(), field.name.clone()));
         edges.push(GraphEdge::new(root.clone(), id, GraphEdgeKind::Recorded));
+        let active = selected == index || other == Some(index);
         let button = ActionButton::new(&field.name)
             .key(format!("studio-profile-field-{index}"))
             .truncate_label()
-            .finish(if selected == index {
+            .finish(if active {
                 MetalFinish::GoldCta
             } else {
                 MetalFinish::Gunmetal
             })
             .on_press_tx(choose(index))
             .build(kit, preferences, None)
-            .checked(selected == index)
+            .checked(active)
             .min_w(0.0);
         options = options.child(if wide {
             button.w_full()
@@ -168,14 +198,83 @@ pub(super) fn view(
         );
     }
     let field = &fields[selected];
-    let total = source.rows_profiled;
+    let graph_width = (width - if wide { 246.0 } else { 48.0 }).max(220.0);
     let mut detail = rune::col()
         .key("studio-profile-detail")
         .min_w(0.0)
+        .gap(if wide { 18.0 } else { 10.0 });
+    if slide == map {
+        detail = detail.child(lesson_heading("Which fields belong to this source?", kit));
+        if let Some(graph) = visuals::graph_with_selection(
+            &nodes,
+            &edges,
+            0,
+            graph_width,
+            Some(visuals::GraphSelection::Edge(selected - start)),
+            Rc::new(move |state, selection, _, tx| match selection {
+                visuals::GraphSelection::Node(0) => state.select_analysis_stage(Phase::Ingest, tx),
+                visuals::GraphSelection::Node(node) => choose(start + node - 1)(state, tx),
+                visuals::GraphSelection::Edge(edge) => choose(start + edge)(state, tx),
+            }),
+            kit,
+        ) {
+            detail = detail.child(graph);
+        }
+    } else if let Some(pair) = pair {
+        detail = detail.child(plots::scatter(source, pair, graph_width, kit));
+    } else if let Some(hist) = histogram.filter(|_| slide == 1) {
+        detail = detail.child(plots::distribution(
+            hist,
+            &field.name,
+            graph_width,
+            view.profile_bin,
+            kit,
+        ));
+    } else {
+        detail = detail.child(coverage(
+            &field.name,
+            source.rows_profiled,
+            field.missing,
+            kit,
+        ));
+    }
+    detail = detail.child(navigation(slide, map + 1, selected, preferences, kit));
+    options = options.child(
+        ActionButton::new("Source map")
+            .key("studio-profile-map")
+            .on_press_tx(go_to(selected, map, "studio-lesson-back"))
+            .build(kit, preferences, None),
+    );
+    let fields_panel = rune::col()
         .gap(8.0)
-        .child(title_label(&field.name, kit).key("studio-profile-name"));
-    if total > 0 && field.missing <= total {
-        let present = total - field.missing;
+        .min_w(0.0)
+        .child(section_name("Fields", kit))
+        .child(options);
+    if wide {
+        body = body.child(
+            rune::row()
+                .w_full()
+                .min_w(0.0)
+                .gap(18.0)
+                .items_start()
+                .child(fields_panel.w(184.0))
+                .child(detail.grow(1.0)),
+        );
+    } else {
+        body = body.child(fields_panel.w_full()).child(detail.w_full());
+    }
+    body
+}
+
+fn coverage(name: &str, total: u64, missing: u64, kit: &Kit) -> El {
+    let mut detail = rune::col()
+        .gap(16.0)
+        .min_w(0.0)
+        .w_full()
+        .child(lesson_heading("How complete is this field?", kit))
+        .child(title_label(name, kit).key("studio-profile-name"));
+    if total > 0 && missing <= total {
+        let present = total - missing;
         let rate = if present == total {
             "100%".to_owned()
         } else {
@@ -201,75 +300,109 @@ pub(super) fn view(
                             })
                             .color(hex(CYAN)),
                     )
-                    .child(line("populated", kit)),
+                    .child(line("present", kit)),
             )
-            .child(visual_primitives::proportional_bar(
-                "studio-profile-coverage",
-                &field.name,
-                &[
-                    Segment {
-                        key: "present",
-                        label: "populated",
-                        count: present,
-                        color: hex(CYAN),
-                        activate: None,
-                    },
-                    Segment {
-                        key: "missing",
-                        label: "missing",
-                        count: field.missing,
-                        color: hex(GOLD),
-                        activate: None,
-                    },
-                ],
-                kit,
-            ))
+            .child(
+                visual_primitives::proportional_bar(
+                    "studio-profile-coverage",
+                    name,
+                    &[
+                        Segment {
+                            key: "present",
+                            label: "populated",
+                            count: present,
+                            color: hex(CYAN),
+                            activate: None,
+                        },
+                        Segment {
+                            key: "missing",
+                            label: "missing",
+                            count: missing,
+                            color: hex(GOLD),
+                            activate: None,
+                        },
+                    ],
+                    kit,
+                )
+                .h(56.0),
+            )
             .child(
                 rune::row()
                     .w_full()
                     .flex_wrap()
                     .gap(8.0)
-                    .child(quiet(format!("{} populated", number(present)), kit).grow(1.0))
-                    .child(
-                        quiet(format!("{} missing", number(field.missing)), kit).color(hex(GOLD)),
-                    ),
+                    .child(line(format!("{} present", number(present)), kit).grow(1.0))
+                    .child(line(format!("{} missing", number(missing)), kit).color(hex(GOLD))),
             );
     } else {
         detail = detail.child(quiet("Coverage unavailable for this profile.", kit));
     }
-    let graph_width = (width - if wide { 228.0 } else { 40.0 }).max(180.0);
-    if let Some(graph) = visuals::graph_with_selection(
-        &nodes,
-        &edges,
-        0,
-        graph_width,
-        Some(visuals::GraphSelection::Edge(selected - start)),
-        Rc::new(move |state, selection, _, tx| match selection {
-            visuals::GraphSelection::Node(0) => state.select_analysis_stage(Phase::Ingest, tx),
-            visuals::GraphSelection::Node(node) => choose(start + node - 1)(state, tx),
-            visuals::GraphSelection::Edge(edge) => choose(start + edge)(state, tx),
-        }),
-        kit,
-    ) {
-        detail = detail.child(graph);
-    }
-    let fields_panel = rune::col()
-        .gap(8.0)
-        .min_w(0.0)
-        .child(section_name("Select a field", kit))
-        .child(options);
-    if wide {
-        body = body.child(
-            rune::row()
-                .w_full()
-                .min_w(0.0)
-                .gap(18.0)
-                .items_start()
-                .child(fields_panel.w(184.0))
-                .child(detail.grow(1.0)),
+
+    if total > 0 && missing <= total {
+        detail = detail.child(
+            line(
+                format!(
+                    "{} of {} rows have a value in this field.",
+                    number(total - missing),
+                    number(total)
+                ),
+                kit,
+            )
+            .wrap(),
         );
-    } else {
-        body = body.child(fields_panel.w_full()).child(detail.w_full());
     }
-    body
+    detail
+}
+
+fn go_to(field: usize, page: usize, focus: &'static str) -> impl Fn(&mut State, &mut Tx) {
+    move |state, tx| {
+        if let Some(exploration) = state.analysis.exploration.as_mut() {
+            exploration.studio.profile_field = field;
+            exploration.studio.profile_slide = Some(page);
+            exploration.studio.profile_bin = None;
+            tx.focus(focus, tx.focus_visible());
+            tx.scroll_into_view(focus);
+        }
+    }
+}
+
+fn navigation(
+    slide: usize,
+    count: usize,
+    selected: usize,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    const BACK: &str = "studio-lesson-back";
+    const NEXT: &str = "studio-lesson-next";
+    rune::row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(
+            ActionButton::new("Back")
+                .key(BACK)
+                .disabled(slide == 0)
+                .on_press_tx(go_to(
+                    selected,
+                    slide.saturating_sub(1),
+                    if slide <= 1 { NEXT } else { BACK },
+                ))
+                .build(kit, preferences, None),
+        )
+        .child(rune::spacer())
+        .child(dots(slide, count, kit))
+        .child(rune::spacer())
+        .child(
+            ActionButton::new("Next")
+                .key(NEXT)
+                .disabled(slide + 1 == count)
+                .finish(MetalFinish::GoldCta)
+                .on_press_tx(go_to(
+                    selected,
+                    slide + 1,
+                    if slide + 2 >= count { BACK } else { NEXT },
+                ))
+                .build(kit, preferences, None),
+        )
 }

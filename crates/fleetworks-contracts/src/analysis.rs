@@ -15,6 +15,8 @@ pub use charts::ChartKind;
 pub use charts::ChartMark;
 pub use exploration::AnalysisExploration;
 pub use exploration::ExplorationContext;
+pub use exploration::FieldHistogram;
+pub use exploration::PairGrid;
 pub use products::tentative_products;
 pub use products::DatasetProduct;
 pub use products::DatasetProfile;

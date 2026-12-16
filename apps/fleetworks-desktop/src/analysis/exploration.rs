@@ -139,6 +139,9 @@ enum Operation {
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
     pub(crate) profile_field: usize,
+    pub(crate) profile_slide: Option<usize>,
+    pub(crate) profile_bin: Option<usize>,
+    pub(crate) show_questions: bool,
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) compare_counts: bool,
@@ -158,6 +161,9 @@ pub(crate) struct StudioView {
 
 impl StudioView {
     fn reset_finding(&mut self) {
+        self.show_questions = false;
+        self.profile_slide = None;
+        self.profile_bin = None;
         self.compare_counts = false;
         self.selected_mark = None;
         self.graph_node = None;

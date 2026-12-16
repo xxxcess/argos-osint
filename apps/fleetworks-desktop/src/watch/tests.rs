@@ -405,6 +405,11 @@ fn replay_timeline_and_feed_select_one_read_only_summary() {
         app.set_system_reduced_motion(true);
         assert!(app.find("watch-timeline-22").is_none());
         let original = app.state.watch.selected;
+        assert!(app.find("watch-replay-position").is_some());
+        assert!(app
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("What did this check show?")));
         press(&mut app, "watch-replay-older");
         assert_ne!(app.state.watch.selected, original);
         press(&mut app, "watch-replay-newer");

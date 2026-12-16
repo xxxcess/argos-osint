@@ -84,7 +84,7 @@ pub(crate) fn view_with_keys(
     } else {
         views::scroll(evidence, "evidence-inspector-scroll")
     };
-    material::glass_panel(
+    material::lesson_panel(
         rune::col()
             .key("evidence-inspector")
             .w_full()

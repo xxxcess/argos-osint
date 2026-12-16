@@ -373,9 +373,15 @@ impl<'a> Review<'a> {
             .min_w(0.0)
             .gap(7.0)
             .child(
-                heading("Why this move?", kit)
-                    .key("bbk-replay-inspector-heading")
-                    .role("heading"),
+                crate::presentation::lesson_heading(
+                    if self.preview.is_some() {
+                        "How do the options compare?"
+                    } else {
+                        "Why this move?"
+                    },
+                    kit,
+                )
+                .key("bbk-replay-inspector-heading"),
             );
         if self.turn.autopilot.len() > 1 && !self.turn.end.public_view {
             let mut picks = rune::row().gap(5.0).flex_wrap();

@@ -91,7 +91,7 @@ fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
 }
 
 fn panel(body: El, preferences: ViewPreferences) -> El {
-    material::glass_panel(
+    material::lesson_panel(
         body.w_full().min_w(0.0).padding(10.0).radius(8.0),
         preferences,
     )
@@ -874,7 +874,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 kit,
             ));
             if profile.status == RunStatus::Completed {
-                body = body.child(guide::view(state, dataset, profile, preferences, kit));
+                body = body.child(guide::view(state, profile, preferences, kit));
             }
             body = body.child(profile_columns(state, profile, preferences, kit));
             if state.analysis_exploration_available() {
@@ -1418,6 +1418,7 @@ fn product_overview(
         .gap(8.0)
         .w_full()
         .min_w(0.0);
+    let navigation = brief::navigation(&options, index, preferences, kit);
     if options.len() > 1 {
         let labels: Vec<String> = options
             .iter()
@@ -1629,7 +1630,7 @@ fn product_overview(
         preferences,
         kit,
     ));
-    summary
+    summary.children(navigation)
 }
 
 fn text_clue(lens: Lens, finding: &Finding) -> bool {

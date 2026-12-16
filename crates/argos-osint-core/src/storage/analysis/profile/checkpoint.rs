@@ -7,6 +7,9 @@ use serde::Serialize;
 use super::eligibility::ColumnFacts;
 use super::recommendation::JointSample;
 
+#[path = "distributions.rs"]
+mod distributions;
+
 pub(super) const POLICY_VERSION: &str = "dataset-profile-v2";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -19,6 +22,9 @@ pub(super) struct Checkpoint {
     pub(super) columns: Vec<ColumnFacts>,
     #[serde(default)]
     pub(super) joint_sample: JointSample,
+    // A pre-summary checkpoint must not publish aggregates over only a suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) distributions: Option<distributions::Distributions>,
     pub(super) next_cursor: Option<String>,
 }
 
@@ -37,6 +43,7 @@ impl Checkpoint {
                 .map(ColumnFacts::new)
                 .collect(),
             joint_sample: JointSample::default(),
+            distributions: Some(distributions::Distributions::default()),
             next_cursor: None,
         }
     }

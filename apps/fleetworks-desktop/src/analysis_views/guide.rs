@@ -1,7 +1,5 @@
 //! Session-local reading steps over an accepted dataset profile.
-use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
-use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductStatus;
 use rune::El;
@@ -43,28 +41,9 @@ fn coverage(key: &str, label: &str, observed: u64, remaining: u64, kit: &Kit) ->
     )
 }
 
-fn source(
-    dataset: &DatasetRef,
-    profile: &DatasetProfile,
-    state_preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    let meaning = match &dataset.key {
-        DatasetKey::Actors => {
-            "These records describe the actor catalog. A shared name alone cannot establish identity."
-        }
-        DatasetKey::Bbk { .. } => {
-            "These records come from BBK play. Multiple records can belong to the same game."
-        }
-        _ => {
-            "Each row is one record. Several records may describe the same person, object or event."
-        }
-    };
+fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Kit) -> El {
     let rows = profile.rows_profiled;
-    let mut body = rune::col()
-        .w_full()
-        .gap(7.0)
-        .child(line(meaning, kit).wrap());
+    let mut body = rune::col().w_full().gap(10.0);
     if rows == 0 {
         return body.child(
             quiet(
@@ -110,7 +89,7 @@ fn source(
                             field.missing,
                             kit,
                         )
-                        .h(5.0),
+                        .h(12.0),
                     )
                     .child(quiet(format!("{present} of {rows} present"), kit).wrap());
             } else {
@@ -119,7 +98,7 @@ fn source(
             strip = strip.child(column);
         }
         body = body
-            .child(quiet("Choose a field to inspect its values and gaps.", kit).wrap())
+            .child(line("Choose a field to inspect its values and gaps.", kit).wrap())
             .child(strip);
     }
     if let Some(total) = profile.total_rows.filter(|total| *total >= rows) {
@@ -167,7 +146,6 @@ fn question(lens: Lens) -> &'static str {
 
 pub(super) fn view(
     state: &State,
-    dataset: &DatasetRef,
     profile: &DatasetProfile,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -177,56 +155,17 @@ pub(super) fn view(
     let last = if rows == 0 || count == 0 { 0 } else { 2 };
     let step = state.analysis.guide_step.min(last);
     let titles = [
-        "What does a row represent?",
+        "Which fields have values?",
         "How complete is this field?",
         "What can we ask next?",
     ];
     let Some(chapter) = crate::presentation::Chapter::at(&titles[..=last], step) else {
         return rune::col();
     };
-    let mut progress = rune::row()
-        .key("analysis-guide-progress")
-        .center_y()
-        .gap(5.0)
-        .child(
-            rune::text(format!("DATASET GUIDE   /   {}", chapter.progress()))
-                .font(kit.ty.small_medium)
-                .color(theme::hex(visual_primitives::CYAN))
-                .role("status")
-                .wrap(),
-        );
-    for index in 0..chapter.count {
-        let color = match index.cmp(&step) {
-            std::cmp::Ordering::Less => theme::hex(visual_primitives::CYAN),
-            std::cmp::Ordering::Equal => theme::hex(visual_primitives::GOLD),
-            std::cmp::Ordering::Greater => kit.c.layer_02,
-        };
-        progress = progress.child(
-            rune::el()
-                .size(24.0, 4.0)
-                .radius(2.0)
-                .fill(color)
-                .a11y_hidden(),
-        );
-    }
-    let title = rune::col()
-        .min_w(230.0)
-        .grow(1.0)
-        .gap(6.0)
-        .child(progress)
-        .child(
-            rune::text(*chapter.selected)
-                .font(rune::TextStyle {
-                    size: 20.0,
-                    line_height: 25.0,
-                    ..kit.ty.body_medium
-                })
-                .color(kit.c.text_base)
-                .role("heading")
-                .wrap(),
-        );
+    let progress =
+        crate::presentation::dots(step, chapter.count, kit).key("analysis-guide-progress");
     let mut card = rune::col().min_w(0.0).w_full().gap(10.0);
-    let mut controls = rune::row().center_y().gap(7.0).flex_wrap();
+    let mut controls = rune::row().w_full().center_y().gap(8.0).flex_wrap();
     if let Some(previous) = chapter.previous() {
         controls = controls.child(
             ActionButton::new("Back")
@@ -240,7 +179,7 @@ pub(super) fn view(
         );
     }
     if step == 0 {
-        card = card.child(source(dataset, profile, preferences, kit));
+        card = card.child(source(profile, preferences, kit));
     } else if step == 1 {
         let index = state.analysis.guide_field.min(count - 1);
         let field = &profile.columns[index];
@@ -253,19 +192,35 @@ pub(super) fn view(
         );
         if let Some(present) = rows.checked_sub(field.missing) {
             card = card
-                .child(coverage(
-                    "analysis-guide-present",
-                    &field.name,
-                    present,
-                    field.missing,
-                    kit,
-                ))
+                .child(
+                    rune::row()
+                        .w_full()
+                        .center_y()
+                        .flex_wrap()
+                        .gap(8.0)
+                        .child(
+                            heading(format!("{present} present"), kit)
+                                .color(theme::hex(visual_primitives::CYAN))
+                                .grow(1.0),
+                        )
+                        .child(
+                            heading(format!("{} missing", field.missing), kit)
+                                .color(theme::hex(visual_primitives::GOLD)),
+                        ),
+                )
+                .child(
+                    coverage(
+                        "analysis-guide-present",
+                        &field.name,
+                        present,
+                        field.missing,
+                        kit,
+                    )
+                    .h(26.0),
+                )
                 .child(
                     quiet(
-                        format!(
-                            "{present} present · {} missing · at least {} distinct values",
-                            field.missing, field.distinct_at_least
-                        ),
+                        format!("At least {} distinct values", field.distinct_at_least),
                         kit,
                     )
                     .wrap(),
@@ -275,11 +230,11 @@ pub(super) fn view(
             } else if field.missing > 0 {
                 "A comparison using this field may leave out records with missing values."
             } else if field.temporal == present {
-                "These values look like dates. Check which event the date refers to before ordering records."
+                "These values can be ordered by date."
             } else if field.numeric == present {
-                "These values look numeric. Check whether they are measurements or identifiers before averaging."
+                "All values are numeric. Check that averaging them makes sense."
             } else {
-                "A value appears in every examined row. Check its meaning before grouping records."
+                "Every examined row has a value."
             };
             card = card.child(line(cue, kit).wrap());
         } else {
@@ -296,86 +251,91 @@ pub(super) fn view(
                     .build(kit, preferences, None),
             );
         }
-    } else if let Some(product) = profile
-        .products
-        .iter()
-        .find(|product| product.status == ProductStatus::Recommended)
-    {
-        card = card
-            .child(
-                heading(question(product.lens), kit)
-                    .color(theme::hex(visual_primitives::GOLD))
-                    .wrap(),
-            )
-            .child(
-                quiet(
-                    format!(
-                        "{} · {}",
-                        product.title,
-                        super::counts::reason(&product.reason)
-                    ),
-                    kit,
-                )
-                .wrap(),
-            )
-            .child(
-                quiet(
-                    "This is a suggested analysis. Review the fields before starting it.",
-                    kit,
-                )
-                .wrap(),
-            );
     } else {
-        card = card.child(line("No analysis was recommended. Open Columns below to review which fields could answer your question.",kit).wrap());
-    }
-    if let Some(next) = chapter.next() {
-        controls = controls.child(
-            ActionButton::new(if step == 0 {
-                "Explore a field"
-            } else {
-                "See next question"
-            })
-            .key("analysis-guide-next")
-            .icon(&icons::CHEVRON_RIGHT)
-            .finish(MetalFinish::GoldCta)
-            .on_press(move |state: &mut State| {
-                state.analysis.guide_step = next;
-                state.reveal_control(if next == last {
-                    "analysis-guide-back"
-                } else {
-                    "analysis-guide-next"
-                });
-            })
-            .build(kit, preferences, None),
-        );
-        if step == 0 {
-            controls = controls.child(
-                ActionButton::new("Skip to question")
-                    .key("analysis-guide-skip")
-                    .finish(MetalFinish::Gunmetal)
-                    .on_press(move |state: &mut State| {
-                        state.analysis.guide_step = last;
-                        state.reveal_control("analysis-guide-back");
-                    })
-                    .build(kit, preferences, None),
+        let mut shown = false;
+        for product in profile
+            .products
+            .iter()
+            .filter(|p| p.status == ProductStatus::Recommended)
+            .chain(
+                profile
+                    .products
+                    .iter()
+                    .filter(|p| p.status == ProductStatus::Available),
+            )
+            .take(3)
+        {
+            let lens = product.lens;
+            let resume = state.analysis.current_run(lens).is_some();
+            card = card.child(
+                rune::row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(10.0)
+                    .child(super::avatar(super::identity(lens).0, kit))
+                    .child(line(question(lens), kit).min_w(0.0).grow(1.0).wrap())
+                    .child(
+                        ActionButton::new("Review")
+                            .key(format!("analysis-guide-review-{}", lens.id()))
+                            .icon(&icons::CHEVRON_RIGHT)
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.open_analysis_product(lens, !resume, tx)
+                            })
+                            .build(kit, preferences, None)
+                            .label(format!("Review {}", product.title)),
+                    ),
             );
+            shown = true;
+        }
+        if !shown {
+            card =
+                card.child(line("Open Columns below to review the available fields.", kit).wrap());
         }
     }
-    let header = rune::row()
-        .w_full()
-        .center_y()
-        .flex_wrap()
-        .gap(8.0)
-        .child(title)
-        .children((last > 0).then_some(controls));
+    if step == 0 && last > 0 {
+        controls = controls.child(
+            ActionButton::new("Skip to question")
+                .key("analysis-guide-skip")
+                .finish(MetalFinish::Gunmetal)
+                .on_press(move |state: &mut State| {
+                    state.analysis.guide_step = last;
+                    state.reveal_control("analysis-guide-back");
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    controls = controls
+        .child(rune::el().grow(1.0))
+        .child(progress)
+        .child(rune::el().grow(1.0));
+    if let Some(next) = chapter.next() {
+        controls = controls.child(
+            ActionButton::new("Next")
+                .key("analysis-guide-next")
+                .icon(&icons::CHEVRON_RIGHT)
+                .finish(MetalFinish::GoldCta)
+                .on_press(move |state: &mut State| {
+                    state.analysis.guide_step = next;
+                    state.reveal_control(if next == last {
+                        "analysis-guide-back"
+                    } else {
+                        "analysis-guide-next"
+                    });
+                })
+                .build(kit, preferences, None),
+        );
+    }
     super::panel(
         rune::col()
             .key("analysis-guide")
             .w_full()
             .min_w(0.0)
-            .gap(10.0)
-            .child(header)
-            .child(card),
+            .gap(16.0)
+            .padding(8.0)
+            .child(crate::presentation::lesson_heading(*chapter.selected, kit))
+            .child(card)
+            .children((last > 0).then_some(controls)),
         preferences,
     )
 }

@@ -146,12 +146,17 @@ impl View<'_> {
         };
         row()
             .child(title)
-            .child(
-                quiet(format!("{} · newest first", chapter.progress()), self.kit)
-                    .key("watch-replay-position")
-                    .role("status"),
-            )
             .child(step("watch-replay-older", "Earlier", chapter.next()))
+            // Records arrive newest first. The timeline and its pager run oldest to newest.
+            .child(
+                crate::presentation::dots(
+                    chapter.count - 1 - chapter.index,
+                    chapter.count,
+                    self.kit,
+                )
+                .key("watch-replay-position")
+                .role("status"),
+            )
             .child(step("watch-replay-newer", "Later", chapter.previous()))
     }
 
@@ -241,7 +246,7 @@ impl View<'_> {
         }
         let feed = stack()
             .key("watch-replay-feed")
-            .child(heading("Saved decisions", kit))
+            .child(heading("Saved decisions · newest first", kit))
             .child(filters);
         body.child(self.feed_rows(feed, &records))
     }
@@ -263,7 +268,7 @@ impl View<'_> {
                             .then(|| quiet("Outside this filter", kit).key("watch-replay-outside")),
                     ),
             )
-            .child(heading(format!("01  ·  {}", record.subject), kit).wrap_anywhere())
+            .child(heading(&record.subject, kit).wrap_anywhere())
             .children(
                 record
                     .warning
@@ -287,27 +292,37 @@ impl View<'_> {
         let card = |title: &str, text: &str| {
             stack()
                 .gap(4.0)
-                .child(quiet(title, kit))
+                .child(quiet(title, kit).color(StatusTone::Cyan.fg()))
                 .child(line(text, kit).wrap_anywhere())
         };
-        let check = card("02  ·  Selected check", d.selected.label())
+        let check = card("Selected check", d.selected.label())
             .child(quiet(check_purpose(d.selected), kit).wrap_anywhere());
         let outcome = card(
-            "03  ·  Saved result",
+            "Saved result",
             if d.result.trim().is_empty() {
                 "No result recorded."
             } else {
                 &d.result
             },
         );
+        body = body.child(crate::presentation::lesson_heading(
+            "What did this check show?",
+            kit,
+        ));
+        let connector = |arrow: &str| {
+            heading(arrow, kit)
+                .color(StatusTone::Cyan.fg())
+                .a11y_hidden()
+        };
         body = body.child(if self.width >= 820.0 {
             rune::row()
                 .w_full()
-                .gap(20.0)
+                .gap(14.0)
                 .child(rune::col().w(310.0).child(check))
+                .child(connector("→"))
                 .child(rune::col().min_w(0.0).grow(1.0).child(outcome))
         } else {
-            stack().child(check).child(outcome)
+            stack().child(check).child(connector("↓")).child(outcome)
         });
         let expanded = self.state.watch.replay.expanded;
         body = body.child(

@@ -81,7 +81,16 @@ impl Checkpoint {
     }
 
     fn encode(&self) -> Result<String, TxError> {
-        let payload = serde_json::to_string(self).map_err(|_| abort("dataset_profile_invalid"))?;
+        let mut payload =
+            serde_json::to_string(self).map_err(|_| abort("dataset_profile_invalid"))?;
+        // A guide is optional and must never crowd out a viable checkpoint.
+        if payload.len() > MAX_PROFILE_BYTES && self.distributions.is_some() {
+            let mut original: Self =
+                serde_json::from_str(&payload).map_err(|_| abort("dataset_profile_invalid"))?;
+            original.distributions = None;
+            payload =
+                serde_json::to_string(&original).map_err(|_| abort("dataset_profile_invalid"))?;
+        }
         if payload.len() > MAX_PROFILE_BYTES {
             return Err(abort("dataset_profile_exceeds_budget"));
         }
@@ -489,6 +498,13 @@ pub async fn execute_profile_with_resources(
             reason: "dataset_profile_invalid",
         });
     }
+    if checkpoint
+        .distributions
+        .as_ref()
+        .is_some_and(|summary| !summary.valid(checkpoint.columns.len(), checkpoint.rows_profiled))
+    {
+        checkpoint.distributions = None;
+    }
     let mut previously_saved = checkpoint.rows_profiled;
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -531,6 +547,9 @@ pub async fn execute_profile_with_resources(
             checkpoint
                 .joint_sample
                 .observe(&mut checkpoint.columns, row);
+            if let Some(summary) = &mut checkpoint.distributions {
+                summary.observe(&row.values);
+            }
             let record_bytes =
                 row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>();
             checkpoint.stored_value_bytes += record_bytes as u64;

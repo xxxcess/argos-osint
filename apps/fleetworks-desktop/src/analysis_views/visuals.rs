@@ -397,8 +397,7 @@ fn chart_with_action(
         .min_w(0.0)
         .gap(5.0)
         .padding(INSET)
-        .radius(6.0)
-        .fill(kit.c.bg_deep);
+        .radius(6.0);
     let axis = if data.kind == ChartKind::Histogram {
         "Records"
     } else {
@@ -1057,7 +1056,6 @@ fn graph_with_action(
         .gap(4.0)
         .padding(INSET)
         .radius(6.0)
-        .fill(kit.c.bg_deep)
         .child(quiet(
             format!(
                 "{} nodes · {} relationships in preview",

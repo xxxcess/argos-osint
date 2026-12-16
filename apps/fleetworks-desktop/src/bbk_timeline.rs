@@ -941,7 +941,15 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .key("bbk-turn-strip")
         .role("list")
         .label("Recorded turns")
-        .child(quiet(format!("{} loaded", chapter.progress()), kit).key("bbk-replay-progress"));
+        .child(
+            rune::col()
+                .gap(3.0)
+                .child(quiet("Loaded turns", kit))
+                .child(
+                    crate::presentation::dots(chapter.index, chapter.count, kit)
+                        .key("bbk-replay-progress"),
+                ),
+        );
     for (index, record) in timeline.turns.iter().enumerate().filter(|(index, _)| {
         *index == 0 || *index == last || (start..start + visible_ticks).contains(index)
     }) {

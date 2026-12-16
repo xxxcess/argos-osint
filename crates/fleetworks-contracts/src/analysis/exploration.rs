@@ -12,6 +12,26 @@ use super::SelectionReceipt;
 use super::Stage;
 use super::StageStatus;
 
+/// Counts in eight equal-width, left-closed, right-open numeric bins.
+/// Field indexes refer to the same revision's observed_fields.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldHistogram {
+    pub field: usize,
+    pub edges: Vec<String>,
+    pub counts: Vec<u64>,
+}
+
+/// Co-occurrence counts for numeric values on the same row. The cell at
+/// y_bin * 8 + x_bin uses the corresponding FieldHistogram edges on each axis.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairGrid {
+    pub x: usize,
+    pub y: usize,
+    pub counts: Vec<u64>,
+}
+
 /// Observed dataset-to-field graph and the policy choice used to start a run.
 /// The profile contains schema and aggregate counts only.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,6 +42,10 @@ pub struct ExplorationContext {
     pub profile_job_id: String,
     pub observed_fields: Vec<ProfileColumn>,
     pub rows_profiled: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub histograms: Vec<FieldHistogram>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scatter: Vec<PairGrid>,
     /// Lenses available when this run was selected, including the selected lens.
     /// A successor drops the previous lens from this list.
     pub eligible_lenses: Vec<Lens>,
@@ -50,6 +74,8 @@ impl ExplorationContext {
             profile_job_id,
             observed_fields,
             rows_profiled,
+            histograms: Vec::new(),
+            scatter: Vec::new(),
             eligible_lenses,
             selection_reason,
             policy_version: "rule-based-v1".to_owned(),

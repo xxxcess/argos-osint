@@ -5,6 +5,60 @@ pub(crate) mod comparison;
 pub(crate) mod evidence_inspector;
 pub(crate) mod visual_primitives;
 
+use rune::El;
+use rune_kit::Kit;
+
+use crate::theme;
+
+/// One question per step. All numerical claims belong to the underlying view.
+pub(crate) fn lesson_heading(question: impl Into<String>, kit: &Kit) -> El {
+    rune::col()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(
+            rune::text("GUIDED ANALYSIS")
+                .font(kit.ty.small_medium)
+                .color(theme::hex(theme::ACCENT)),
+        )
+        .child(
+            rune::text(question.into())
+                .font(rune::TextStyle {
+                    size: 24.0,
+                    line_height: 30.0,
+                    ..kit.ty.body_medium
+                })
+                .color(kit.c.text_base)
+                .wrap_anywhere()
+                .role("heading"),
+        )
+}
+
+/// A compact position indicator. Large result sets use the fraction alone.
+pub(crate) fn dots(index: usize, count: usize, kit: &Kit) -> El {
+    if index >= count {
+        return rune::el().a11y_hidden();
+    }
+    let mut position = rune::col().gap(3.0).center();
+    if (2..=8).contains(&count) {
+        position = position.child(rune::row().gap(7.0).center_y().a11y_hidden().children(
+            (0..count).map(|i| {
+                let dot = rune::el().size(7.0, 7.0).radius(3.5);
+                if index == i {
+                    dot.fill(theme::hex(theme::ACCENT))
+                } else {
+                    dot.border(1.0, kit.c.text_muted)
+                }
+            }),
+        ));
+    }
+    position.child(
+        rune::text(format!("{} / {count}", index + 1))
+            .font(kit.ty.small_medium)
+            .color(kit.c.text_muted)
+            .label(format!("Step {} of {count}", index + 1)),
+    )
+}
+
 /// A bounded, manually navigated chapter. Never substitute another observation
 /// when the selected one disappears.
 pub(crate) struct Chapter<'a, T> {

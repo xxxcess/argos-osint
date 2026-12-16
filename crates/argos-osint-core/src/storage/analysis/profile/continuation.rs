@@ -84,6 +84,9 @@ pub(super) fn select_exploration(
         eligible_lenses,
         follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned()),
     );
+    if let Some(distributions) = profile.distributions {
+        distributions.attach(&mut exploration);
+    }
     exploration.previous_job_id = previous.map(|prior| prior.run.job_id.clone());
     if follow_up.is_some() {
         exploration.policy_version = "findings-based-v1".to_owned();

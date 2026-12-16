@@ -449,6 +449,29 @@ async fn csv_import_resource_measurement() {
             }
         }
     });
+    // Time a real interactive read on the same repository. Include scheduler
+    // delay from the intended start, and never queue overlapping probes.
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let first = tokio::time::Instant::now();
+    let interactive = tokio::spawn({
+        let repo = repo.clone();
+        async move {
+            let mut samples = Vec::new();
+            let mut deadline = first;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+                datasets(&repo, "benchmark").await.unwrap();
+                let now = tokio::time::Instant::now();
+                samples.push(now.duration_since(deadline).as_micros());
+                deadline = now + Duration::from_millis(200);
+            }
+            samples
+        }
+    });
     let started = Instant::now();
     let imported = import_csv(
         &repo,
@@ -461,10 +484,17 @@ async fn csv_import_resource_measurement() {
     .await;
     let elapsed = started.elapsed();
     sampling.abort();
+    stop.send(()).unwrap();
+    let mut samples = interactive.await.unwrap();
+    samples.sort_unstable();
+    let probes = samples.len();
+    let p95 = samples
+        .get((probes * 95).div_ceil(100).saturating_sub(1))
+        .map_or_else(|| "unavailable".to_owned(), ToString::to_string);
     let imported = imported.unwrap();
     assert_eq!(imported.row_count, Some(rows));
     eprintln!(
-        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={}",
+        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={} interactive_p95_us={p95} probes={probes}",
         elapsed.as_millis(),
         peak.load(Ordering::Relaxed)
     );
@@ -524,8 +554,8 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("resumable.csv");
     let repo = repo(root.path()).await;
-    // Align 10%, 50% and 95% with the 128-row checkpoint boundary.
-    let total_rows: u64 = 2_560;
+    // Align 10%, 50% and 95% with the checkpoint boundary.
+    let total_rows = 20 * csv::MAX_BATCH_ROWS as u64;
     let mut data = String::from("item,group,value,note\n");
     for number in 1..=total_rows {
         writeln!(
@@ -697,7 +727,10 @@ async fn csv_resumable_checkpoints_recover_from_faults_and_reject_changed_inputs
                 attempt_cancel.load(std::sync::atomic::Ordering::Acquire),
                 faults.cancel_during_batch_at_row.is_some()
             );
-            assert_eq!(checkpoint.rows_written as u64, row - 128);
+            assert_eq!(
+                checkpoint.rows_written as u64,
+                row - csv::MAX_BATCH_ROWS as u64
+            );
             // This fixture has one physical line per row plus its header.
             let expected_end = data
                 .match_indices('\n')
@@ -801,7 +834,7 @@ async fn csv_capacity_recovery(test: &str, disk_full: bool) {
     const CHILD: &str = "FLEETWORKS_TEST_CSV_FILE_LIMIT";
     const FIXTURE_PREFIX: &str = "fleetworks-csv-file-limit-";
     const OWNER: &str = "capacity-fixture";
-    const CHECKPOINT_ROWS: u64 = 128;
+    const CHECKPOINT_ROWS: u64 = csv::MAX_BATCH_ROWS as u64;
     const TOTAL_ROWS: u64 = CHECKPOINT_ROWS * 2;
 
     let mut data = String::from("item,value\n");

@@ -197,6 +197,16 @@ pub(super) fn histogram<'a>(
         counts[index] += count;
         examples[index].get_or_insert(row_id);
     }
+    // Keep familiar formatting only when the printed boundary can be used
+    // to reproduce membership in the saved interval.
+    let boundary_label = |value: f64| {
+        let label = number(value);
+        if label.parse::<f64>().ok() == Some(value) {
+            label
+        } else {
+            format!("{value:?}")
+        }
+    };
     let marks = boundaries
         .windows(2)
         .enumerate()
@@ -205,8 +215,8 @@ pub(super) fn histogram<'a>(
             let mut mark = ChartMark::new(
                 format!(
                     "[{}, {}{}",
-                    number(lower),
-                    number(upper),
+                    boundary_label(lower),
+                    boundary_label(upper),
                     if index == 3 { "]" } else { ")" },
                 ),
                 counts[index].into(),
@@ -233,7 +243,7 @@ pub(super) fn category_chart<'a>(
     }
     let mut ranked: Vec<_> = values.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
-    let marks = ranked
+    let mut marks: Vec<_> = ranked
         .into_iter()
         .take(MAX_CATEGORIES)
         .map(|(label, count, row_id)| {
@@ -244,6 +254,15 @@ pub(super) fn category_chart<'a>(
             mark
         })
         .collect();
+    // Distinct values can have the same shortened or sanitized preview.
+    // Prefix every displayed row in that case so a literal prefix in the
+    // source cannot collide with a generated label.
+    let mut seen = BTreeSet::new();
+    if marks.iter().any(|mark| !seen.insert(mark.label.as_str())) {
+        for (index, mark) in marks.iter_mut().enumerate() {
+            mark.label = format!("{}. {}", index + 1, mark.label);
+        }
+    }
     Some(ChartData::new(ChartKind::Bars, "Records", marks))
 }
 

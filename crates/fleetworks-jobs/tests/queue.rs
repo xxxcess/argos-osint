@@ -390,3 +390,27 @@ async fn synchronous_wal_survives_process_exit_without_destructors() {
         b"synthetic-one"
     );
 }
+
+#[tokio::test]
+async fn live_clock_rejects_delayed_ack_and_allows_redelivery() {
+    let directory = tempfile::tempdir().unwrap();
+    let queue = Queue::open(directory.path().join("delivery"))
+        .await
+        .unwrap();
+    call(&queue, "publish", 1000, publish("one")).await;
+    let first = claim(&queue, "first", "worker-a", 1001).await.unwrap();
+    let ack = QueueRequest::new(
+        "ack",
+        1002,
+        QueueCommand::Ack {
+            token: first.token.clone(),
+        },
+    );
+    assert_eq!(
+        queue.execute_live(ack).await.unwrap(),
+        QueueResponse::Changed(false)
+    );
+    let second = claim(&queue, "second", "worker-b", 1101).await.unwrap();
+    assert!(second.token.epoch > first.token.epoch);
+    assert_eq!(second.payload, first.payload);
+}

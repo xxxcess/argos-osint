@@ -234,6 +234,26 @@ impl AnalysisState {
         self.show_all_products = false;
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_next_publication(&mut self, job_id: &str) {
+        let Load::Ready(current) = &self.profile else {
+            panic!("expected the published dataset profile");
+        };
+        let mut next = current.clone();
+        next.revision.push_str("-updated");
+        let mut modal = self.product_modal.take().unwrap();
+        let Load::Ready(run) = &mut modal.run else {
+            panic!("expected a published analysis");
+        };
+        assert_eq!(run.scope.revision, current.revision);
+        run.job_id = job_id.to_owned();
+        run.scope.revision.clone_from(&next.revision);
+        modal.job_id.clone_from(&run.job_id);
+        modal.scope = Some(run.scope.clone());
+        self.use_profile(next);
+        self.product_modal = Some(modal);
+    }
+
     fn use_profile(&mut self, profile: DatasetRef) {
         if self
             .scope
@@ -261,7 +281,10 @@ impl AnalysisState {
 
     fn set_run(&mut self, run: AnalysisRun) {
         if self.product_modal.is_none()
-            && self.run.as_ref().is_none_or(|old| old.job_id != run.job_id)
+            && self
+                .run
+                .as_ref()
+                .is_none_or(|old| old.job_id != run.job_id || old.scope != run.scope)
         {
             self.clear_findings();
         }
@@ -3516,7 +3539,14 @@ mod tests {
             press(&mut view, "studio-lesson-next");
             assert!(view.find("studio-profile-histogram").is_some());
             press(&mut view, "studio-lesson-next");
-            assert!(view.find("studio-profile-scatter").is_some());
+            // Users should be able to read the whole pair plot and navigate
+            // without having to scroll between the heading and the buttons.
+            let [_, _, _, available] = view.presented("analysis-exploration-scroll").unwrap().0;
+            let [_, top, _, _] = view.presented("studio-profile-scatter").unwrap().0;
+            for key in ["studio-lesson-back", "studio-lesson-next"] {
+                let [_, y, _, height] = view.presented(key).unwrap().0;
+                assert!(y + height - top <= available, "{key} at {size:?}");
+            }
             press(&mut view, "studio-lesson-back");
             assert!(view.find("studio-profile-histogram").is_some());
             assert!(view.state.analysis.last_request.is_none());
@@ -3632,6 +3662,23 @@ mod tests {
                 .review_phase,
             None
         );
+    }
+
+    #[test]
+    fn evidence_cache_is_scoped_to_the_revision_even_when_ids_repeat() {
+        let mut view = runtime("inline-evidence", (640.0, 480.0));
+        assert!(view.accessibility_json().to_string().contains("Order 7"));
+        view.update(|state, _| {
+            let mut run = state.analysis.run.clone().unwrap();
+            state.analysis.set_run(run.clone());
+            assert!(state.analysis.evidence.contains_key("csv-7"));
+            run.scope.revision.push_str("-replacement");
+            state.analysis.set_run(run);
+            assert!(state.analysis.evidence.is_empty());
+            assert!(state.analysis.expanded.is_empty());
+        });
+        view.frame(0.5);
+        assert!(!view.accessibility_json().to_string().contains("Order 7"));
     }
 
     #[test]

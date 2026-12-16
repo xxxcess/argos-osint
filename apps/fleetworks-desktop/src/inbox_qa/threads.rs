@@ -1498,6 +1498,13 @@ mod tests {
         let mut state = crate::tests::registered_fixture();
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .permissions
+            .push(Permission::SubmitInteractive);
         state.seed_inbox_qa_drawer_fixture();
         state.seed_inbox_qa_fixture(
             QaSettings::new(true, QaPhase::Ready, 1, 1, true),
@@ -1534,6 +1541,7 @@ mod tests {
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("Checking access to this chat thread"));
         assert!(!tree.contains(ANSWER));
+        assert!(!runtime.state.can_send_inbox_qa());
         assert!(runtime.find(COMPOSER).is_none());
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
@@ -1551,6 +1559,7 @@ mod tests {
             );
         });
         runtime.frame(0.5);
+        assert!(runtime.state.can_send_inbox_qa());
         assert!(runtime.find(COMPOSER).is_some());
         assert!(runtime.accessibility_json().to_string().contains(ANSWER));
 

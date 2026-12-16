@@ -1,4 +1,4 @@
-"""Offline unit tests for sanitized QA stage diagnostics in the Linux X11 GUI harness."""
+"""Offline unit tests for the Linux X11 GUI harness."""
 
 import contextlib
 import io
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import fleetworks_qa_ipc_observer as observer
 import fleetworks_qa_linux_gui as linux_gui
@@ -35,6 +36,47 @@ class QaLinuxGuiMemoryTests(unittest.TestCase):
                          {"The API host memory usage is 13.3% (normal pressure)."})
         self.assertEqual(linux_gui.host_utilization_text("API host memory usage", 950),
                          "The API host memory usage is 95.0%.")
+
+
+class QaLinuxGuiCancellationTimingTests(unittest.TestCase):
+    def test_measures_from_click_through_visible_observation(self):
+        calls = mock.Mock()
+        calls.clock.side_effect = [10_000_000_000, 10_250_000_000, 11_975_000_000]
+        app, canceled_view = object(), mock.Mock()
+        with (mock.patch.object(linux_gui.subprocess, "run", calls.xdotool),
+              mock.patch.object(linux_gui.time, "monotonic_ns", calls.clock),
+              mock.patch.object(linux_gui, "wait_for", calls.wait)):
+            elapsed = linux_gui.measure_visible_cancellation((10, 20, 24, 36), canceled_view, app)
+        self.assertEqual(elapsed, 1975.0)
+        self.assertEqual(calls.mock_calls, [
+            mock.call.xdotool(["xdotool", "mousemove", "22", "38"], check=True, timeout=5),
+            mock.call.clock(),
+            mock.call.xdotool(["xdotool", "click", "--delay", "0", "1"], check=True, timeout=2),
+            mock.call.clock(),
+            mock.call.wait(canceled_view, app, "the visible Sources panel with Stop removed",
+                           timeout=1.75, interval=0.03, retry_stale_node=True),
+            mock.call.clock(),
+        ])
+
+    def test_observation_must_finish_within_the_exact_limit(self):
+        limit_ns = 2_000_000_000
+        for elapsed_ns in (limit_ns, limit_ns + 1):
+            with (self.subTest(elapsed_ns=elapsed_ns),
+                  mock.patch.object(linux_gui.subprocess, "run"),
+                  mock.patch.object(linux_gui.time, "monotonic_ns", side_effect=[0, 1, elapsed_ns]),
+                  mock.patch.object(linux_gui, "wait_for", return_value=True)):
+                if elapsed_ns == limit_ns:
+                    self.assertEqual(linux_gui.measure_visible_cancellation((0, 0, 10, 10), None, None), 2000.0)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "exceeding 2000 ms"):
+                        linux_gui.measure_visible_cancellation((0, 0, 10, 10), None, None)
+
+    def test_timing_out_without_visible_cancellation_fails(self):
+        with (mock.patch.object(linux_gui.subprocess, "run"),
+              mock.patch.object(linux_gui.time, "monotonic_ns", side_effect=[0, 600_000_000]),
+              mock.patch.object(linux_gui, "wait_for", side_effect=TimeoutError)):
+            with self.assertRaisesRegex(AssertionError, "not observed within 2000 ms"):
+                linux_gui.measure_visible_cancellation((0, 0, 10, 10), None, None)
 
 
 class QaLinuxGuiDiagnosticsTests(unittest.TestCase):

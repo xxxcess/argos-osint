@@ -18,6 +18,11 @@ CLI = Path(__file__).with_name("generate.py")
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_repeated_context_columns_keep_v1_csv_bytes(self):
+        # Freeze shuffled columns with multiple copies of the same context type.
+        self.assertEqual(emit(scenario(19, rows=71, width=64))["sha256"],
+                         "d94f672f00db43ea772925d4cf0b5f90723629f58484916274b10c73820903da")
+
     def test_signal_and_control_pairs(self):
         def facts(i):
             return emit(scenario(i, rows=80))["expected"]

@@ -171,9 +171,7 @@ def day(epoch, offset):
     return (epoch + timedelta(days=offset)).isoformat()
 
 
-def context_value(role, i, x, amount, epoch):
-    name, suffix = role.rsplit("_", 1)
-    j = int(suffix)
+def context_value(name, j, i, x, amount, epoch):
     z = (x * (2 * j + 1) + j * 1777) % 100003
     if name == "sequence":
         return i * (j + 1) + j
@@ -211,7 +209,7 @@ def context_value(role, i, x, amount, epoch):
         return STATES[z % 4]
     if name == "tag":
         return f"set-{z % 3}|type-{z % 17}"
-    raise ValueError(role)
+    raise ValueError(f"{name}_{j}")
 
 
 def generate(s):
@@ -219,7 +217,12 @@ def generate(s):
     n, family, base, delta = s.size, s.family, s.base, s.delta
     cut = n - 1 if family == "sparse" else n // 2
     roles = [role for role, _, _ in s.fields]
-    extra = [r for r in roles if r not in TYPES]
+    # Context roles and copy numbers are fixed for the entire CSV.
+    extra = []
+    for role in roles:
+        if role not in TYPES:
+            name, suffix = role.rsplit("_", 1)
+            extra.append((role, name, int(suffix)))
     measure = "value" if "value" in roles else "count"
     step = 1 + s.seed % 29
     pair_size = 2 + (s.seed // 5) % 5
@@ -270,6 +273,6 @@ def generate(s):
             core["parent"] = f"R{(i - 1) // 2}" if i else ""
         elif family == "network":
             core["partner"] = f"P{(i // 4) % 3}"
-        for r in extra:
-            core[r] = context_value(r, i, x, core[measure], s.epoch)
+        for role, name, copy in extra:
+            core[role] = context_value(name, copy, i, x, core[measure], s.epoch)
         yield [core[r] for r in roles]

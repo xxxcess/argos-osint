@@ -61,8 +61,11 @@ def predict(logits, allowed, threshold):
 
 def calibrate(logits, masks, truth):
     # Unnecessary inspection and missed inspection each count as one error.
+    probs = probabilities(logits, masks)
+    confidence = probs.max(axis=1)
+    choices = probs.argmax(axis=1)
     return max(np.arange(50, 96, 5) / 100, key=lambda threshold:
-               np.sum(predict(logits, masks, threshold) == truth))
+               np.sum(np.where(confidence >= threshold, choices, WAIT) == truth))
 
 
 def metrics(pred, allowed, expected):

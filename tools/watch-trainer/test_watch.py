@@ -4,13 +4,25 @@ import hashlib
 import json
 import unittest
 
-from train import MODEL, ROOT, SEED, build, predict
+from train import MODEL, ROOT, SEED, build, calibrate, predict
 from network import fit, forward, gradients, probabilities
 from scenarios import ACTIONS, FEATURES, SPLITS, eligible, encode, episode, record
 import numpy as np
 
 
 class WatchTests(unittest.TestCase):
+    def test_calibration_matches_masked_predictions_and_first_best_threshold(self):
+        logits = np.zeros((3, len(ACTIONS)))
+        mask = np.zeros_like(logits, dtype=bool)
+        mask[:, [0, ACTIONS.index("wait")]] = True
+        logits[:, 1] = 100  # Ineligible even at high confidence.
+        logits[1, 0] = np.log(4)
+        mask[2, 0] = False
+        truth = np.array([ACTIONS.index("wait"), 0, ACTIONS.index("wait")])
+        cutoff = calibrate(logits, mask, truth)
+        self.assertEqual(cutoff, 0.55)
+        np.testing.assert_array_equal(predict(logits, mask, cutoff), truth)
+
     def test_manifest_and_isolation(self):
         report = json.loads((ROOT / "evaluation.json").read_text())
         checkpoint = (MODEL / "v1.json").read_bytes()

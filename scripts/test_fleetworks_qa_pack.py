@@ -168,6 +168,17 @@ class PackTest(unittest.TestCase):
                         self.assertEqual(json.loads(named.read_text())["root"], str(options.output.resolve()))
                         self.assertEqual(pointer.read_text(), previous)
 
+                        # Same size, different content must fail before publishing the archive.
+                        asset = next(generator.iterdir())
+                        asset.write_bytes(b"x" * asset.stat().st_size)
+                        rejected = root / f"rejected-{model}.tar.gz"
+                        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                            pack.build(argparse.Namespace(
+                                model=model_dir, worker=worker, listener=None, lib=libraries, license=[],
+                                output=rejected, target=TARGET, chat_model=requested,
+                            ))
+                        self.assertFalse(rejected.exists())
+
     def test_generic_import_rejects_mixed_pinned_model_entries(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

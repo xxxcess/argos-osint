@@ -323,7 +323,13 @@ def build(args: argparse.Namespace) -> dict:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
             dest.chmod(0o755 if name in EXECUTABLES else 0o644)
-            files[name] = sha256(dest)
+            # verify_directory hashes the staged bytes against these pins before archiving.
+            if name in expected_generator:
+                files[name] = expected_generator[name][1]
+            elif name in MODEL:
+                files[name] = MODEL[name]
+            else:
+                files[name] = sha256(dest)
         manifest = {"protocol": 1, "model_revision": revision, "target": args.target, "files": files}
         manifest_path = root / MANIFEST
         manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")

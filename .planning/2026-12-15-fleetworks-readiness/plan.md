@@ -107,3 +107,13 @@ python3 -B scripts/fleetworks_candidate.py verify-native-set \
 Stop on error. Missing Dense, Vigil or BBK model resources block the inventory even when the Assistant pack is present. Record any missing producer separately. Check dependencies on the target hosts and perform physical installation, trust, offline, upgrade and removal tests separately. Use the successful inventory for the [uncoached study](study.md).
 
 Run the packaged workstation benchmark on each target with the same hardware, warmup, cases and token limits for baseline and candidate. Use the same benchmark script for both. Compare the resulting reports with `python3 -B scripts/fleetworks_qa_latency.py "$BASELINE" "$CANDIDATE"`. Retain the report digests, target and both p95 values. IPC measurements alone cannot demonstrate visible response or cancellation. No command here grants automatic release credit.
+
+For the Assistant portion of MOD-4, measure the bundled GPT-2 Small worker with the clean candidate and the trusted native manifest digest. Use the same logical CPU IDs for comparable Linux runs. Select IDs from the runner's available scheduler affinity.
+
+```sh
+python3 -B scripts/fleetworks_assistant_performance.py \
+  --app "$APP" --revision "$REVISION" --app-manifest-sha256 "$APP_MANIFEST_SHA256" \
+  --cpu-set "$CPU_SET" > "$PRIVATE/assistant-performance.json"
+```
+
+The Linux report records fresh worker activation after bundle verification, warm IPC latency, separate companion and worker RSS, paired request overlap across two companions constrained to the same CPUs, and the cost of rejecting turns when the pack is missing. On macOS, omit `--cpu-set` to measure sequential activation, latency and sampled RSS. Shared-budget concurrency and the missing-pack measurement remain pending on macOS. Use the AST-4 paired workstation benchmark for the Assistant latency comparison. MOD-4 still needs component-budget checks and performance receipts for the other models on each target.

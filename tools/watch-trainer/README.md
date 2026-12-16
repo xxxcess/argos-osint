@@ -28,6 +28,19 @@ FLEETWORKS_VIGIL_REPLAY="$PWD/.agent-scratch/vigil-native-v1.jsonl" \
 
 The isolated test uses an export of all 1,600 legacy holdout cases and additional chronology, retention and eligibility boundaries. It compares the compiled scorer with Python for eligible masks, selected actions and logits. The test prints cold policy initialization and warm multi-choice wall-clock percentiles for feature extraction, ranking and receipts on the selected machine and build profile. The timings exclude deterministic checks, storage and collection. Record the hardware and workload for any comparison.
 
+### Packaged MOD-2 replay
+
+Use the source checkout for the candidate revision. Verify and extract the native archive with `scripts/fleetworks_candidate.py verify-native --directory`, keeping the release receipt with its manifest SHA-256. On the target machine, run the following command against the extracted bundle.
+
+```sh
+python -B tools/watch-trainer/qualify_native_replay.py \
+  --bundle "$bundle" --target "$target" --manifest-sha256 "$manifest_sha256"
+```
+
+The command regenerates the synthetic Python reference and checks that the package inventory, model resource, and bundled scorer agree on the checkpoint SHA-256. It invokes the packaged companion's offline `--role vigil-model-replay` and requires exact action masks and selected actions on 1,619 cases. Each of the seven logits must differ from the reference by less than 0.0001. The replay also checks checkpoint routing and distinguishes the single-choice Wait path from model inference. Save the JSON receipt with the package manifest and candidate revision for each of Linux x86_64, Intel Mac, and Apple Silicon.
+
+The companion reads synthetic JSONL from standard input and exits without starting a service, storage, or collection. The Rust unit test `rejects_incompatible_vigil_checkpoints` checks that the loader rejects corrupt schema, feature and action metadata, invalid thresholds and weights, and missing weights.
+
 ## Data contract
 
 One JSON line represents one independent decision. Its metadata contains a split, synthetic source, scenario family and desired action. Only the ordered `observations` array enters the feature encoder. Rows follow [Observation](../../crates/fleetworks-contracts/src/watch.rs) with arrival IDs, millisecond timestamps, optional fields and zero defaults. The last row is the event being investigated. No system identifiers or traffic were collected for training.

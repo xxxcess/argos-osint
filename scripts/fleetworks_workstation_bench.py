@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime
+import hashlib
 import json
 import math
 import os
@@ -411,7 +412,7 @@ def check_related_activity(session, registration, request):
     return result
 
 
-def verify_companion(app):
+def verify_companion(app, manifest_sha256=None):
     binary = qa.embedded.resolve_companion_binary(app=app)
     manifest_path = (
         app / "Contents/Resources/fleetworks-manifest.json"
@@ -427,6 +428,9 @@ def verify_companion(app):
                    "App manifest must be a bounded regular file")
         raw = source.read(MAX_APP_MANIFEST_BYTES + 1)
     qa.require(len(raw) <= MAX_APP_MANIFEST_BYTES, "App manifest exceeds its size bound")
+    if manifest_sha256 is not None:
+        qa.require(pack.is_digest(manifest_sha256) and hashlib.sha256(raw).hexdigest() == manifest_sha256,
+                   "App manifest SHA-256 does not match the candidate receipt")
     manifest = json.loads(raw, object_pairs_hook=pack.unique_pairs)
     qa.require(isinstance(manifest, dict) and isinstance(manifest.get("revision"), str)
                and type(manifest.get("dirty")) is bool, "Expected an app manifest with revision metadata")
@@ -444,7 +448,7 @@ def verify_companion(app):
     return binary, manifest, digest
 
 
-def peak_worker_rss(pid):
+def process_high_water_rss_bytes(pid):
     try:
         status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
     except OSError:
@@ -588,7 +592,7 @@ def run_iteration(args, binary, target, profile_overrides):
                                                  if finding["source"] == {"kind": "job", "id": job["id"]}), None)
                 if platform.system() == "Linux":
                     workers = qa.embedded_tree(session.proc.pid)
-                    if len(workers) == 1 and (sample := peak_worker_rss(workers[0])) is not None:
+                    if len(workers) == 1 and (sample := process_high_water_rss_bytes(workers[0])) is not None:
                         peak_rss = max(peak_rss or 0, sample)
                 print(f"{key}: {row['route']}, {row['terminal_ms']:.1f} ms, checks={'pass' if row['checks_passed'] else 'fail'}",
                       file=sys.stderr, flush=True)

@@ -345,10 +345,10 @@
     },
     "BBK-1": {
       "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": "tools/bbk-trainer/neural/workstation_pack.py",
-      "actual": "Pack tooling exists. Verify installation, removal, dependency checks and configured versus actual replay producer."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/bbk-recovery.md",
+      "actual": "Local CLI installation, CPU dependency check, worker probe, setup and fallback presentation tests and removal passed. Shell-free installation remains open."
     },
     "BBK-2": {
       "status": "blocked",
@@ -358,11 +358,11 @@
       "actual": "No equal-budget 100 mirrored pairs report with legality, visibility and replay checks."
     },
     "BBK-3": {
-      "status": "blocked",
-      "revision": "3f41c227f6f0fd7bd0736933a4b6ed717cab650b",
+      "status": "pass",
+      "revision": "85cfeb0c3feb1024dd8510aeaa67a8b29656987d",
       "reviewer": "Codex (development review)",
-      "evidence": "apps/fleetworks-desktop/src/bbk_lab/tests.rs",
-      "actual": "No corrupt/remove/restart/restore receipt with recovered pack digest and saved replay comparison."
+      "evidence": ".planning/2026-12-15-fleetworks-readiness/bbk-recovery.md",
+      "actual": "Three Linux companion processes reused one deployment. Truncation reported invalid_policy with Planner fallback, earlier turns replayed unchanged, and restoration recovered the original checkpoint digest on the next decision."
     },
     "BBK-4": {
       "status": "blocked",

@@ -104,7 +104,7 @@ fn published_run<'a>(
         .analysis
         .exploration
         .as_ref()
-        .and_then(|exploration| exploration.snapshot.as_deref())
+        .and_then(|exploration| exploration.displayed_snapshot())
         .filter(|snapshot| {
             snapshot.run.job_id == source.reference.id && snapshot.publication.is_some()
         })

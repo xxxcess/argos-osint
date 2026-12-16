@@ -71,53 +71,15 @@ fn status_checks<'a>(
     })
 }
 
-/// One mark per applicable check, scoped to the current registration. An old
-/// success cannot increase the ready count or retain a green mark.
-pub(crate) fn health_overview(state: &State, kit: &Kit) -> Option<El> {
-    if !state.permission(Permission::ReadBackend) {
-        return None;
+pub(crate) fn compact_check_status(
+    check: &ReadinessCheck,
+    fresh: bool,
+) -> (&'static str, StatusTone) {
+    if !fresh {
+        return ("Stale", StatusTone::Neutral);
     }
-    let snapshot = startup_checks::scoped_readiness(state)?;
-    let mut marks = Vec::new();
-    let mut ready = 0;
-    for check in status_checks(state, snapshot) {
-        let fresh = state.readiness_check_fresh(check);
-        let status = CheckStatus::of(check, fresh);
-        let (label, tone) = if fresh {
-            ready += usize::from(status == CheckStatus::Ready);
-            (status.label(), status.tone())
-        } else {
-            ("Stale", StatusTone::Neutral)
-        };
-        let label = format!("{} · {label}", title(check.id));
-        marks.push(
-            rune::el()
-                .key(format!("today-check-{}", check.id.as_str()))
-                .role("status")
-                .label(label.clone())
-                .help(label)
-                .min_w(0.0)
-                .grow(1.0)
-                .h(7.0)
-                .radius(3.0)
-                .fill(tone.fg()),
-        );
-    }
-    if marks.is_empty() {
-        return None;
-    }
-    let summary = format!("{ready} of {} checks ready", marks.len());
-    Some(
-        rune::row()
-            .key("today-check-summary")
-            .role("group")
-            .label(summary.clone())
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(rune::row().gap(4.0).grow(1.0).min_w(0.0).children(marks))
-            .child(quiet(summary, kit).a11y_hidden()),
-    )
+    let status = CheckStatus::of(check, true);
+    (status.label(), status.tone())
 }
 
 pub(crate) fn workstation_health(state: &State) -> (&'static str, StatusTone) {
@@ -266,75 +228,14 @@ pub(crate) fn can_seed_actor_catalog(state: &State) -> bool {
         .is_some_and(|check| admitted_action(state, check) == Some(ReadinessActionId::SeedActors))
 }
 
-pub(crate) fn workstation_section(
+pub(crate) fn today_checks(
     state: &State,
     width: f32,
-    compact: bool,
+    _compact: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let open = state.workstation_status_checks_open;
-    let (health, tone) = connect_health(state);
-    rune::col()
-        .key("status-checks-toggle")
-        .w_full()
-        .gap(6.0)
-        .child(
-            disclosure_trigger("trigger", format!("Health · {health}"), open, kit)
-                .fill(kit.c.surface_base)
-                .child(
-                    rune::icon(&icons::SHIELD_CHECK, 16.0)
-                        .key("workstation-health-icon")
-                        .color(kit.c.std_text)
-                        .a11y_hidden(),
-                )
-                .child(
-                    rune::text("Health")
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.std_text)
-                        .a11y_hidden(),
-                )
-                .child(
-                    rune::row().grow(1.0).min_w(0.0).center_y().child(
-                        rune::row()
-                            .min_w(0.0)
-                            .min_h(22.0)
-                            .px(7.0)
-                            .gap(5.0)
-                            .center_y()
-                            .radius(12.0)
-                            .fill(tone.bg())
-                            .child(
-                                ui_components::status_dot(tone, preferences)
-                                    .key("workstation-health-dot"),
-                            )
-                            .child(
-                                rune::text(health)
-                                    .font(kit.ty.text_xsmall)
-                                    .color(tone.fg())
-                                    .wrap()
-                                    .a11y_hidden(),
-                            ),
-                    ),
-                )
-                .child(chevron(open, kit))
-                .on_press(|state: &mut State| {
-                    state.workstation_status_checks_open = !state.workstation_status_checks_open;
-                }),
-        )
-        .children(open.then(|| {
-            if state.connected() {
-                checks(
-                    state,
-                    preferences,
-                    kit,
-                    CheckLayout::Workstation { width, compact },
-                )
-                .focus_return("status-checks-toggle")
-            } else {
-                quiet("Connect a backend to see status checks.", kit)
-            }
-        }))
+    checks(state, preferences, kit, CheckLayout::Workstation { width })
 }
 
 pub(crate) fn setup_section(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -447,7 +348,6 @@ const STATUS_COLUMN_WIDTH: f32 = 148.0;
 const ACTION_COLUMN_WIDTH: f32 = 52.0;
 const HEALTH_CARD_GAP: f32 = 6.0;
 const HEALTH_CARD_MIN_WIDTH: f32 = 190.0;
-const HEALTH_STACKED_PAGE_SIZE: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HealthCard {
@@ -462,45 +362,62 @@ struct StatusCheckRow<'a> {
     primary: Option<ReadinessActionId>,
 }
 
+enum WorkstationCard<'a> {
+    Check(StatusCheckRow<'a>),
+    Assistant(AssistantHealth),
+}
+
+impl WorkstationCard<'_> {
+    fn anchor(&self) -> HealthCard {
+        match self {
+            Self::Check(row) => HealthCard::Check(row.check.id),
+            Self::Assistant(_) => HealthCard::Assistant,
+        }
+    }
+
+    fn priority(&self) -> (u8, bool, Option<ReadinessCheckId>) {
+        match self {
+            Self::Check(row) => (row.status.rank(), row.primary.is_none(), Some(row.check.id)),
+            Self::Assistant(health) => {
+                let status = match health {
+                    AssistantHealth::Failed(_) => CheckStatus::Failed,
+                    AssistantHealth::Off
+                    | AssistantHealth::Unavailable
+                    | AssistantHealth::Unreachable => CheckStatus::Unavailable,
+                    AssistantHealth::Ready => CheckStatus::Ready,
+                    _ => CheckStatus::Checking,
+                };
+                (status.rank(), true, None)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CheckLayout {
     Setup,
-    Workstation { width: f32, compact: bool },
+    Workstation { width: f32 },
 }
 
 impl CheckLayout {
-    fn columns(self) -> usize {
-        match self {
-            Self::Workstation {
-                width,
-                compact: false,
-            } => ((width + HEALTH_CARD_GAP) / (HEALTH_CARD_MIN_WIDTH + HEALTH_CARD_GAP)) as usize,
-            _ => 0,
-        }
+    fn page_size(self) -> Option<usize> {
+        let Self::Workstation { width } = self else {
+            return None;
+        };
+        let columns = (width + HEALTH_CARD_GAP) / (HEALTH_CARD_MIN_WIDTH + HEALTH_CARD_GAP);
+        Some((columns as usize).max(1))
     }
 
     fn cell_width(self) -> Option<f32> {
-        let columns = self.columns() as f32;
-        match self {
-            Self::Workstation { width, .. } if columns >= 2.0 => {
-                Some(((width - HEALTH_CARD_GAP * (columns - 1.0)) / columns).floor())
-            }
-            _ => None,
-        }
-    }
-
-    fn page_size(self) -> Option<usize> {
-        match self {
-            Self::Workstation { .. } => {
-                let columns = self.columns();
-                Some(if columns >= 2 {
-                    columns
-                } else {
-                    HEALTH_STACKED_PAGE_SIZE
-                })
-            }
-            Self::Setup => None,
-        }
+        let Self::Workstation { width } = self else {
+            return None;
+        };
+        let columns = self.page_size()? as f32;
+        Some(
+            ((width - HEALTH_CARD_GAP * (columns - 1.0)) / columns)
+                .floor()
+                .max(0.0),
+        )
     }
 }
 
@@ -587,42 +504,44 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit, layout: CheckL
     if rows.is_empty() && assistant.is_none() {
         return body.child(quiet("No applicable status checks", kit));
     }
-    rows.sort_by_key(|row| {
-        (
-            row.status != CheckStatus::Failed,
-            row.primary.is_none(),
-            row.status.rank(),
-            row.check.id,
-        )
-    });
-    let page = layout.page_size().map(|size| {
-        let cards: Vec<_> = rows
-            .iter()
-            .map(|row| HealthCard::Check(row.check.id))
-            .chain(assistant.map(|_| HealthCard::Assistant))
-            .collect();
-        let current = state
-            .workstation_status
-            .health_anchor
-            .and_then(|anchor| cards.iter().position(|card| *card == anchor))
-            .unwrap_or(0)
-            / size;
-        let anchors = cards.chunks(size).map(|chunk| chunk[0]).collect::<Vec<_>>();
-        (size, current, anchors)
-    });
-    let rows = rows
-        .into_iter()
-        .map(|row| check_row(state, row, layout, preferences, kit))
-        .chain(assistant_row());
-    let Some((size, current, anchors)) = page else {
+    let Some(size) = layout.page_size() else {
+        rows.sort_by_key(|row| {
+            (
+                row.status != CheckStatus::Failed,
+                row.primary.is_none(),
+                row.status.rank(),
+                row.check.id,
+            )
+        });
+        let rows = rows
+            .into_iter()
+            .map(|row| check_row(state, row, layout, preferences, kit))
+            .chain(assistant_row());
         return body.child(status_table(rows, kit, layout));
     };
-    body.child(status_table(
-        rows.skip(current * size).take(size),
-        kit,
-        layout,
-    ))
-    .children((anchors.len() > 1).then(|| health_pagination(&anchors, current, kit)))
+    let mut cards: Vec<_> = rows
+        .into_iter()
+        .map(WorkstationCard::Check)
+        .chain(assistant.map(WorkstationCard::Assistant))
+        .collect();
+    cards.sort_by_key(WorkstationCard::priority);
+    let current = state
+        .workstation_status
+        .health_anchor
+        .and_then(|anchor| cards.iter().position(|card| card.anchor() == anchor))
+        .unwrap_or(0)
+        / size;
+    let anchors: Vec<_> = cards.chunks(size).map(|chunk| chunk[0].anchor()).collect();
+    let shown = cards
+        .into_iter()
+        .skip(current * size)
+        .take(size)
+        .map(|card| match card {
+            WorkstationCard::Check(row) => check_row(state, row, layout, preferences, kit),
+            WorkstationCard::Assistant(health) => assistant_check_row(state, health, layout, kit),
+        });
+    body.child(status_table(shown, kit, layout))
+        .children((anchors.len() > 1).then(|| health_pagination(&anchors, current, kit)))
 }
 
 fn health_page_key(page: usize) -> String {
@@ -740,13 +659,16 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, layout: CheckLayo
     });
     let table = if let Some(width) = layout.cell_width() {
         rune::row()
-            .flex_wrap()
             .items_start()
             .gap(HEALTH_CARD_GAP)
-            .children(
-                rows.into_iter()
-                    .map(|row| row.w(width).radius(6.0).fill(kit.c.surface_base)),
-            )
+            .children(rows.into_iter().map(|row| {
+                row.w(width)
+                    .min_w(0.0)
+                    .shrink()
+                    .radius(6.0)
+                    .border(1.0, kit.c.border_base)
+                    .fill(kit.c.surface_base)
+            }))
     } else {
         rune::col().gap(3.0).children(header).children(rows)
     };
@@ -1714,8 +1636,69 @@ mod tests {
     }
 
     #[test]
+    fn today_health_pages_are_one_row_and_show_failures_first() {
+        use ReadinessCheckId as Check;
+        use ReadinessState as Status;
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = state_with_checks(
+                [
+                    (Check::Gateway, Status::Ready, "ready"),
+                    (Check::ActorCatalog, Status::NotReady, "catalog_empty"),
+                    (Check::ActorSearch, Status::Running, "index_building"),
+                    (Check::Brain, Status::Ready, "ready"),
+                    (Check::Control, Status::Ready, "ready"),
+                    (Check::Datastore, Status::NotReady, "process_not_ready"),
+                ]
+                .into_iter()
+                .map(|(id, status, reason)| {
+                    ReadinessCheck::new(id, status, reason.into(), String::new(), OBSERVED.into())
+                })
+                .collect(),
+            );
+            state.backend_kind = BackendKind::Local;
+            let mut assistant = QaSettings::new(true, QaPhase::Unavailable, 1, 1, true);
+            assistant.availability_reason = Some(QaAvailabilityReason::PackInvalid);
+            state.seed_inbox_qa_fixture(assistant, None);
+            let mut runtime =
+                rune::Runtime::new(state, crate::app::view, size, rune::Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            runtime.update(|state, tx| state.expand_today_health(tx));
+            runtime.frame(0.0);
+            runtime.frame(0.05);
+
+            let elements = runtime.elements();
+            let cards: Vec<_> = elements
+                .iter()
+                .filter(|el| {
+                    !el.exiting && el.role == "row" && el.path.contains("readiness-status-table")
+                })
+                .collect();
+            assert!(cards.len() >= 2);
+            assert_eq!(cards[0].key.as_deref(), Some("readiness-assistant-health"));
+            assert_eq!(cards[1].key.as_deref(), Some("readiness-datastore"));
+            assert!(cards.windows(2).all(|pair| {
+                (pair[0].rect[1] - pair[1].rect[1]).abs() < 1.0 && pair[0].rect[0] < pair[1].rect[0]
+            }));
+            assert!(cards
+                .iter()
+                .all(|card| card.rect[0] + card.rect[2] <= size.0));
+
+            let second_page = health_page_key(1);
+            runtime.update(|_, tx| tx.scroll_into_view(second_page.clone()));
+            runtime.frame(0.08);
+            let (x, y) = runtime.find(&second_page).expect("health page selector");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.1);
+            assert!(runtime.find("readiness-assistant-health").is_none());
+            assert!(runtime.state.workstation_status.health_anchor.is_some());
+        }
+    }
+
+    #[test]
     fn health_disclosure_collapses_on_a_fresh_all_ready_transition() {
-        const TRIGGER: &str = "status-checks-toggle/trigger";
+        const TRIGGER: &str = "today-health-details";
         const GATEWAY: &str = "readiness-trigger-gateway";
         let mut state = state_with_checks(vec![ReadinessCheck::new(
             ReadinessCheckId::Gateway,
@@ -1748,9 +1731,21 @@ mod tests {
                 let elements = runtime.elements();
                 let header = elements
                     .iter()
-                    .find(|el| el.path.ends_with(TRIGGER))
+                    .find(|el| el.key.as_deref() == Some(TRIGGER))
                     .expect("Health disclosure");
-                assert_eq!(header.label.as_deref(), Some(summary));
+                assert_eq!(
+                    header.label.as_deref(),
+                    Some(if open {
+                        "Hide checks"
+                    } else {
+                        "Health details"
+                    })
+                );
+                let card = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some("workstation-health-card"))
+                    .expect("Health card");
+                assert_eq!(card.label.as_deref(), Some(summary));
                 let dot = elements
                     .iter()
                     .find(|el| el.key.as_deref() == Some("workstation-health-dot"))

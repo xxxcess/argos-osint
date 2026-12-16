@@ -25,8 +25,7 @@ const MAX_RECORDS_PER_SOURCE: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Go(WorkspaceRoute),
-    Dataset(DatasetKey, String),
-    Case(String),
+    Dataset(DatasetKey),
     Actor(String, u64),
     Job(String),
     Finding(FindingRef),
@@ -104,7 +103,9 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
                 format!("{} {} {}", entry.label, entry.group, entry.qualifier).to_lowercase();
             match entry.command {
                 Command::Go(WorkspaceRoute::Actors) => haystack.push_str(" search"),
-                Command::Go(WorkspaceRoute::Datasets) => haystack.push_str(" data"),
+                Command::Go(WorkspaceRoute::Studio) => {
+                    haystack.push_str(" data datasets collections import ingest csv")
+                }
                 Command::Go(WorkspaceRoute::Today) => haystack.push_str(" home status"),
                 Command::Go(WorkspaceRoute::Tools) => haystack.push_str(" box"),
                 Command::Go(WorkspaceRoute::Jobs) => haystack.push_str(" logs"),
@@ -185,17 +186,12 @@ impl State {
             if let Load::Ready(datasets) = &self.analysis.datasets {
                 records.extend(datasets.iter().take(MAX_RECORDS_PER_SOURCE).map(|dataset| {
                     Entry::record(
-                        Command::Dataset(dataset.key.clone(), dataset.revision.clone()),
+                        Command::Dataset(dataset.key.clone()),
                         "Dataset",
                         &dataset.title,
                     )
                 }));
             }
-            records.extend(
-                self.studio_case_targets()
-                    .take(MAX_RECORDS_PER_SOURCE)
-                    .map(|(id, title)| Entry::record(Command::Case(id.to_owned()), "Case", title)),
-            );
             records.extend(
                 self.studio_finding_targets()
                     .into_iter()
@@ -338,12 +334,10 @@ impl State {
             Command::SetupGateway => self.open_workstation_setup(tx),
             Command::OpenSettings => self.open_workstation_settings(),
             Command::OpenActorMaintenance => self.navigate_destination(Page::Seed, tx),
-            Command::Dataset(dataset, revision) => {
-                self.open_workspace_route(WorkspaceRoute::Studio, tx);
+            Command::Dataset(dataset) => {
+                self.open_analysis_profile(dataset, tx);
                 self.set_workspace_return(from, opener);
-                self.open_pinned_studio_dataset(dataset, revision, tx);
             }
-            Command::Case(id) => self.open_studio_case(id, tx),
             Command::Actor(id, _) => {
                 self.open_workspace_route(WorkspaceRoute::Actors, tx);
                 self.set_workspace_return(from, opener);

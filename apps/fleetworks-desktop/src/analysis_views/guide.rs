@@ -131,11 +131,11 @@ fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Ki
 pub(super) fn lens_scope(lens: Lens) -> &'static str {
     match lens {
         Lens::Spectrum => "Count common values and see how they vary across fields.",
-        Lens::Sentinel => "Check selected fields for gaps, repeated values and outliers.",
-        Lens::Resolve => "Find records that share values in the selected fields.",
+        Lens::Sentinel => "Check gaps, repeats and unusual combinations of values.",
+        Lens::Resolve => "Review shared values and possible links between records.",
         Lens::Nexus => "Trace direct links and paths between connected records.",
         Lens::Ensemble => "Compare a measure across values of a grouping field.",
-        Lens::Pulse => "Track how a measure changes across ordered records.",
+        Lens::Pulse => "Track changes and forecast one step when the series supports it.",
         Lens::Oracle => "Test predictions against known values of the target field.",
         Lens::ChangeInvestigation => {
             "Compare two periods and see how each group contributed to the change."
@@ -386,4 +386,71 @@ pub(super) fn view(
             .children((last > 0).then_some(controls)),
         preferences,
     )
+}
+
+/// Show the completed profile's options before the first run. Once the run
+/// exists its own context determines which continuations are available.
+pub(super) fn lens_overview(
+    state: &State,
+    exploration: &crate::analysis::exploration::Exploration,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    use crate::app::Load;
+    use fleetworks_contracts::analysis::RunStatus;
+    let mut overview = rune::col()
+        .key("analysis-lens-overview")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            heading("Which lenses fit this revision?", kit)
+                .role("heading")
+                .wrap(),
+        );
+    let mut lenses = Vec::new();
+    if let (Load::Ready(dataset), Load::Ready(profile)) =
+        (&state.analysis.profile, &state.analysis.workspace)
+    {
+        if dataset.key == exploration.scope.dataset
+            && dataset.revision == exploration.scope.revision
+            && profile.status == RunStatus::Completed
+        {
+            for product in &profile.products {
+                if matches!(
+                    product.status,
+                    ProductStatus::Recommended | ProductStatus::Available
+                ) && !lenses.contains(&product.lens)
+                {
+                    lenses.push(product.lens);
+                }
+            }
+        }
+    }
+    let note = if lenses.is_empty() {
+        "The first run checks the fields and shows which lenses can follow."
+    } else {
+        "These lenses fit the profile. Start with one run, review its evidence, then choose the next lens."
+    };
+    overview = overview.child(quiet(note, kit).wrap());
+    for lens in lenses {
+        overview = overview.child(
+            rune::row()
+                .key(format!("analysis-overview-{}", lens.id()))
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .center_y()
+                .child(super::avatar(super::identity(lens).0, kit))
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(line(lens.label(), kit).wrap())
+                        .child(quiet(lens_scope(lens), kit).wrap()),
+                ),
+        );
+    }
+    crate::material::lesson_panel(overview.padding(12.0), preferences)
 }

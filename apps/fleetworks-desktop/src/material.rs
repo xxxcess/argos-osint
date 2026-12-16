@@ -96,7 +96,7 @@ pub(crate) fn glass_recipe(
             rim_alpha: 0.10,
         },
         GlassSurface::Panel => GlassRecipe {
-            alpha: 0.54,
+            alpha: 0.47,
             blur: 12.0,
             rim_alpha: 0.10,
         },
@@ -161,7 +161,7 @@ pub(crate) fn lesson_panel(el: El, preferences: ViewPreferences) -> El {
         return glass_panel(el, preferences);
     }
     glass_panel(el, preferences)
-        .fill(theme::hex(theme::WORK_SURFACE).alpha(0.35))
+        .fill(theme::hex(theme::WORK_SURFACE).alpha(0.30))
         .border_gradient(
             1.0,
             rim_color(0.20),
@@ -657,7 +657,7 @@ mod glass_tests {
     fn recipes_stay_inside_the_spec_ranges() {
         for (surface, alpha, blur, rim) in [
             (GlassSurface::Chrome, 0.62..=0.66, 8.0..=12.0, 0.10..=0.18),
-            (GlassSurface::Panel, 0.52..=0.56, 10.0..=14.0, 0.10..=0.18),
+            (GlassSurface::Panel, 0.45..=0.49, 10.0..=14.0, 0.10..=0.18),
             (GlassSurface::Control, 0.76..=0.86, 0.0..=0.0, 0.10..=0.18),
             (GlassSurface::Composer, 0.80..=0.88, 8.0..=12.0, 0.10..=0.18),
             (GlassSurface::Overlay, 0.80..=0.88, 14.0..=18.0, 0.16..=0.24),

@@ -304,7 +304,7 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .gap(8.0)
                 .children(
                     (state.page != Page::Bbk)
-                        .then(|| back("Back to Collections", "bbk-data-back", kit, preferences)),
+                        .then(|| back("Back to Studio", "bbk-data-back", kit, preferences)),
                 )
                 .child(
                     line(
@@ -341,7 +341,7 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .flex_wrap()
                 .children(
                     (!destination)
-                        .then(|| back("Back to Collections", "bbk-data-back", kit, preferences)),
+                        .then(|| back("Back to Studio", "bbk-data-back", kit, preferences)),
                 )
                 .w_full()
                 .child(

@@ -572,6 +572,14 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A locally fitted result, distinct from the policy that chose a lens.
+    #[must_use]
+    pub fn is_learned_analysis(&self) -> bool {
+        self.provenance
+            .as_ref()
+            .is_some_and(|p| matches!(p.producer, FindingProducer::NeuralAnalysis { .. }))
+    }
+
     #[must_use]
     pub fn new(title: String, detail: String, method: String, verification: Verification) -> Self {
         Self {

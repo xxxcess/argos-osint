@@ -52,6 +52,11 @@ pub enum FindingProducer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_job_id: Option<String>,
     },
+    /// Locally fitted on this revision. Distinct from a policy that selected a lens.
+    NeuralAnalysis {
+        model: String,
+        sha256: String,
+    },
     /// Deterministic calculation in the analysis engine.
     DeterministicAnalysis,
     /// Local all-MiniLM-L6-v2 embeddings scored by cosine similarity.

@@ -3878,10 +3878,15 @@ mod tests {
 
             click(&mut runtime, "inbox-toggle", 2.5);
             runtime.frame(2.9);
-            click(&mut runtime, "nav-datasets", 3.0);
+            click(&mut runtime, "nav-studio", 3.0);
             runtime.frame(3.4);
-            assert_eq!(runtime.state.page, Page::Brain);
+            assert_eq!(
+                runtime.state.workspace_route(),
+                crate::workspace_navigation::WorkspaceRoute::Studio
+            );
             assert!(runtime.state.inbox.open);
+            runtime.update(|_, tx| tx.scroll_into_view(crate::data_catalog::FILTER_INPUT));
+            runtime.frame(3.45);
             click(&mut runtime, crate::data_catalog::FILTER_INPUT, 3.5);
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Text("fixture dataset".into()),

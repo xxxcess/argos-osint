@@ -1625,6 +1625,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             Page::Vault => Some("vault-search/value/input"),
             _ => None,
         } {
+            if input == crate::data_catalog::FILTER {
+                tx.scroll_into_view(input);
+            }
             tx.focus(input, true);
             return true;
         }
@@ -1935,11 +1938,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     });
     let analysis = matches!(
         route,
-        WorkspaceRoute::Studio
-            | WorkspaceRoute::Datasets
-            | WorkspaceRoute::Vigil
-            | WorkspaceRoute::Bbk
-            | WorkspaceRoute::Assistant
+        WorkspaceRoute::Vigil | WorkspaceRoute::Bbk | WorkspaceRoute::Assistant
     );
     native_canvas(shell, cx, preferences, analysis)
 }

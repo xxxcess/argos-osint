@@ -146,6 +146,36 @@ pub fn embedded_status_checks(state: &mut State) {
     }
 }
 
+pub fn workstation_healthy(state: &mut State) {
+    super::registered(state);
+    state.backend_kind = BackendKind::Local;
+    state.connection.origin = TextEdit::new("local://embedded");
+    state
+        .connection
+        .capabilities
+        .as_mut()
+        .unwrap()
+        .features
+        .push(fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE.to_owned());
+    let checks = [
+        ReadinessCheckId::Datastore,
+        ReadinessCheckId::ActorCatalog,
+        ReadinessCheckId::ActorSearch,
+        ReadinessCheckId::Registration,
+    ]
+    .into_iter()
+    .map(|id| check(id, ReadinessState::Ready, "ready", "The check passed."))
+    .collect();
+    let mut readiness =
+        WorkstationReadiness::new("synthetic-deployment".into(), OBSERVED.into(), checks);
+    if let Load::Ready(receipt) = &state.registration.receipt {
+        readiness.registration = Some(receipt.clone());
+    }
+    state.readiness = Load::Ready(readiness);
+    state.readiness_received_at = Some(0.0);
+    state.workstation_status_checks_open = false;
+}
+
 pub fn workstation_health_pages(state: &mut State) {
     embedded_status_checks(state);
     state.fixture_workstation_folder_bytes(3 * 1024 * 1024 * 1024);

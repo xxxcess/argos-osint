@@ -1,0 +1,6 @@
+{
+  "events": [
+    {"t": 0.15, "type": "click", "key": "analysis-guided-previous-results"},
+    {"t": 0.5, "type": "click", "key": "analysis-guided-history-fixture-exploration"}
+  ]
+}

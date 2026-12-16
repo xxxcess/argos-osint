@@ -3,10 +3,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::search::ActorSearchHit;
 use fleetworks_contracts::search::IndexState;
-use fleetworks_contracts::studio::Source;
 use rune::Cursor;
 use rune::El;
 use rune_kit::Kit;
@@ -358,22 +356,6 @@ pub(super) fn detail(
                 kit,
             )
             .on_press(move |state: &mut State| state.brain_facet = tab),
-        );
-    }
-    if state.can_start_investigation() && state.permission(Permission::ReadBackend) {
-        let actor_id = actor.id.clone();
-        tabs = tabs.child(
-            ActionButton::new("Start investigation")
-                .key("actor-start-investigation")
-                .on_press_tx(move |state: &mut State, tx| {
-                    state.start_investigation(
-                        Source::Actor {
-                            actor_id: actor_id.clone(),
-                        },
-                        tx,
-                    );
-                })
-                .build(kit, preferences, None),
         );
     }
     let mut card = rune::col()

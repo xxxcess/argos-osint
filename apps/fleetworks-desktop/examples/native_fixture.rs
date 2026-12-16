@@ -1481,6 +1481,12 @@ mod native {
                 ("analysis-actors-profile", |state| {
                     analysis_scene(state, "actors-profile")
                 }),
+                ("analysis-exploration-history", |state| {
+                    analysis_scene(state, "exploration-history")
+                }),
+                ("analysis-exploration-ready", |state| {
+                    analysis_scene(state, "exploration-ready")
+                }),
                 ("analysis-exploration-entry", |state| {
                     analysis_scene(state, "exploration-entry")
                 }),
@@ -1998,6 +2004,14 @@ mod native {
                 ("gateway-qa-sandbox-unsupported", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::SandboxUnsupported);
                     state.fixture_show_gateway_qa_details();
+                }),
+                (
+                    "workstation-status-healthy",
+                    readiness_scenes::workstation_healthy,
+                ),
+                ("workstation-status-priority", |state| {
+                    readiness_scenes::mixed_status_checks(state);
+                    state.workstation_status_checks_open = true;
                 }),
                 ("workstation-status-checks-mixed", workstation_status),
                 (

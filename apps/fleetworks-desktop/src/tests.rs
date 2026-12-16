@@ -75,12 +75,19 @@ fn one_backdrop_spans_setup_and_the_native_shell() {
         let nebula = elements.next().expect("window backdrop");
         assert!(elements.next().is_none());
         assert_eq!(nebula.rect, [0.0, 0.0, size.0, size.1]);
-        nebula.path
+        let texture = runtime
+            .instances
+            .iter()
+            .find(|instance| {
+                instance.rect == nebula.rect && instance.params[1] == rune::render::KIND_IMAGE
+            })
+            .expect("the full-window nebula image was painted");
+        (nebula.path, texture.params[0], texture.uv)
     };
 
     runtime.frame(0.0);
     assert!(runtime.find("startup").is_some());
-    let setup_path = backdrop(&runtime);
+    let shared_backdrop = backdrop(&runtime);
     runtime.update(|state, tx| {
         state.startup.finish();
         state.navigate(Page::Brain);
@@ -88,11 +95,26 @@ fn one_backdrop_spans_setup_and_the_native_shell() {
     });
     runtime.frame(1.0);
     assert!(runtime.find("app-shell").is_some());
-    assert_eq!(backdrop(&runtime), setup_path);
+    assert_eq!(backdrop(&runtime), shared_backdrop);
     runtime.update(|state, _| state.navigate(Page::Jobs));
     runtime.frame(1.2);
     runtime.frame(1.7);
-    assert_eq!(backdrop(&runtime), setup_path);
+    assert_eq!(backdrop(&runtime), shared_backdrop);
+    for route in [
+        crate::workspace_navigation::WorkspaceRoute::Today,
+        crate::workspace_navigation::WorkspaceRoute::Inbox,
+    ] {
+        runtime.update(|state, tx| state.open_workspace_route(route, tx));
+        runtime.frame(0.5);
+        assert_eq!(backdrop(&runtime), shared_backdrop);
+    }
+    runtime.update(|state, tx| {
+        assert!(state.seed_analysis_fixture("exploration-publish"));
+        tx.instant();
+    });
+    runtime.frame(0.5);
+    assert!(runtime.find("analysis-studio-workspace").is_some());
+    assert_eq!(backdrop(&runtime), shared_backdrop);
     let commits = runtime.stats.commits;
     runtime.frame(2.0);
     runtime.frame(2.5);
@@ -120,7 +142,10 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
             assert_eq!(element.label.as_deref(), Some(route.title()));
             (key, element.rect)
         });
-        assert!(runtime.find("nav-datasets").is_some());
+        assert_eq!(WorkspaceRoute::LIBRARY, [WorkspaceRoute::Actors]);
+        assert!(runtime.find("nav-actors").is_some());
+        assert!(runtime.find("nav-datasets").is_none());
+        assert!(runtime.find("nav-collections").is_none());
         assert!(runtime.find("nav-jobs").is_none());
         assert_eq!(
             status_check_element(&runtime, "workspace-group-system").expanded,
@@ -131,7 +156,7 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
         for route in [
             WorkspaceRoute::Inbox,
             WorkspaceRoute::Studio,
-            WorkspaceRoute::Datasets,
+            WorkspaceRoute::Actors,
         ] {
             let key = format!("nav-{}", route.key());
             click_shell_element(&mut runtime, &key, &mut frame);
@@ -256,33 +281,133 @@ fn inbox_bell_keeps_keyboard_focus_on_resize() {
 }
 
 #[test]
-fn compact_areas_select_a_destination_and_keep_search_focus_through_resize() {
+fn healthy_today_shows_a_compact_header_and_discloses_health_checks() {
+    use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
+    use fleetworks_contracts::readiness::ReadinessCheck;
+    use fleetworks_contracts::readiness::ReadinessCheckId;
+    use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::readiness::WorkstationReadiness;
+
+    const OBSERVED: &str = "2026-01-01T00:00:00Z";
+    for size in [(640.0, 480.0), (1440.0, 860.0)] {
+        let mut state = registered_fixture();
+        state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .features
+            .push(DATASET_ANALYSIS_FEATURE.to_owned());
+        assert!(state.analysis_supported());
+        let checks = [ReadinessCheckId::ActorCatalog, ReadinessCheckId::Datastore]
+            .into_iter()
+            .map(|id| {
+                let mut check = ReadinessCheck::new(
+                    id,
+                    ReadinessState::Ready,
+                    "ready".into(),
+                    "The check passed.".into(),
+                    OBSERVED.into(),
+                );
+                check.fresh_for_ms = 60_000;
+                check
+            })
+            .collect();
+        let context = state.registration.context.as_ref().unwrap();
+        let mut readiness =
+            WorkstationReadiness::new(context.deployment_id.clone(), OBSERVED.into(), checks);
+        readiness.registration = Some(RegistrationReceipt::new(
+            context.deployment_id.clone(),
+            context.workstation_id.clone(),
+            context.registration_id.clone(),
+            context.workstation_ip,
+            context.registration_revision,
+        ));
+        state.complete_readiness(Ok(readiness));
+        state.workstation_status_checks_open = false;
+        let mut runtime = Runtime::new(state, app::view, size, Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+
+        const DISCLOSURE: &str = "today-health-details";
+        assert!(runtime.find("today-health-header").is_some());
+        assert!(runtime.find("today-check-actor_catalog").is_some());
+        assert!(runtime.find("today-check-datastore").is_some());
+        assert!(runtime.find("backend-readiness-checks").is_none());
+        let disclosure = assert_status_check_fully_visible(&runtime, DISCLOSURE);
+        assert_eq!(disclosure.label.as_deref(), Some("Health details"));
+        assert_eq!(disclosure.expanded, Some(false));
+        for key in [
+            "today-next-action",
+            "workstation-active-work",
+            "workstation-attention",
+            "workstation-activity-toggle",
+        ] {
+            assert!(runtime.find(key).is_none(), "unexpected {key} on Today");
+        }
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Workstation ready"));
+        for copy in ["Explore a dataset", "Open Studio"] {
+            assert!(!tree.contains(copy), "unexpected {copy} on Today");
+        }
+
+        let mut frame = 6;
+        focus_status_check(&mut runtime, DISCLOSURE, &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.find("backend-readiness-checks").is_some());
+        assert!(runtime.find("readiness-trigger-actor_catalog").is_some());
+        assert!(runtime.find("readiness-trigger-datastore").is_some());
+        assert!(runtime.find("today-check-summary").is_none());
+        assert_eq!(
+            status_check_element(&runtime, DISCLOSURE).expanded,
+            Some(true)
+        );
+
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.find("backend-readiness-checks").is_none());
+        assert!(runtime.find("today-check-summary").is_some());
+        assert!(status_check_element(&runtime, DISCLOSURE).focused);
+    }
+}
+
+#[test]
+fn compact_areas_open_studio_and_keep_dataset_search_focus_through_resize() {
     use crate::workspace_navigation::WorkspaceRoute;
 
-    let mut runtime = Runtime::new(
-        registered_fixture(),
-        app::view,
-        (640.0, 480.0),
-        Env::new(true, 1.0),
-    );
+    let mut state = registered_fixture();
+    assert!(state.seed_analysis_fixture("data-collections"));
+    state.page = Page::Workstation;
+    let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
     runtime.on_key = app::spec().on_key;
     runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
     runtime.frame(0.1);
     assert!(runtime.find("workspace-areas-menu").is_none());
-    assert!(runtime.find("nav-datasets").is_none());
+    assert!(runtime.find("nav-studio").is_none());
 
     let mut frame = 6;
     focus_status_check(&mut runtime, "workspace-areas", &mut frame);
     press_status_check(&mut runtime, &mut frame);
     let destinations = assert_status_check_fully_visible(&runtime, "workspace-areas-menu");
-    let data = assert_status_check_fully_visible(&runtime, "nav-datasets");
-    assert_eq!(data.label.as_deref(), Some("Datasets"));
-    assert!(data.focusable && data.path.starts_with(&destinations.path));
+    let studio = assert_status_check_fully_visible(&runtime, "nav-studio");
+    assert_eq!(studio.label.as_deref(), Some("Studio"));
+    assert!(studio.focusable && studio.path.starts_with(&destinations.path));
+    assert!(runtime.find("nav-datasets").is_none());
+    assert!(runtime.find("nav-collections").is_none());
 
-    click_shell_element(&mut runtime, "nav-datasets", &mut frame);
-    assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Datasets);
+    click_shell_element(&mut runtime, "nav-studio", &mut frame);
+    assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Studio);
     assert!(runtime.find("workspace-areas-menu").is_none());
+    for key in [
+        "studio-sources",
+        "analysis-ingested-datasets",
+        crate::data_catalog::INGEST,
+        "data-collections",
+    ] {
+        assert!(runtime.find(key).is_some(), "Studio should show {key}");
+    }
     let search_focus = |runtime: &Runtime<State>| {
         runtime.elements().into_iter().any(|element| {
             element.focused
@@ -290,15 +415,17 @@ fn compact_areas_select_a_destination_and_keep_search_focus_through_resize() {
                 && element.path.ends_with(crate::data_catalog::FILTER_INPUT)
         })
     };
-    runtime.update(|_, tx| tx.focus(crate::data_catalog::FILTER, true));
-    tick_status_checks(&mut runtime, &mut frame);
+    focus_status_check(&mut runtime, crate::data_catalog::FILTER_INPUT, &mut frame);
     assert!(search_focus(&runtime));
     for width in [1280.0, 640.0] {
         runtime.set_viewport((width, 480.0), 1.0);
         tick_status_checks(&mut runtime, &mut frame);
         tick_status_checks(&mut runtime, &mut frame);
-        assert!(search_focus(&runtime), "Datasets search focus at {width}");
-        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Datasets);
+        assert!(
+            search_focus(&runtime),
+            "Studio dataset search focus at {width}"
+        );
+        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Studio);
     }
 }
 
@@ -1190,13 +1317,15 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
 
     const OBSERVED: &str = "2026-01-01T00:00:00Z";
     const CRITICAL: &str = "readiness-critical-action";
-    const SECTION: &str = "status-checks-toggle/trigger";
+    const SECTION: &str = "today-health-details";
     const SETUP_SWITCH: &str = "setup-advanced-toggle/switch";
     const FAILED_ROW: &str = "readiness-trigger-jobs";
     const FAILED_DETAIL: &str = "readiness-details-jobs";
     const FAILED_ACTION: &str = "readiness-action-jobs";
     const ACTOR_ROW: &str = "readiness-trigger-actor_search";
     const PASSED_ROW: &str = "readiness-trigger-gateway";
+    const NEXT_PAGE: &str = "workstation-health-next";
+    const PREVIOUS_PAGE: &str = "workstation-health-previous";
 
     let check = |id, state, reason: &str, explanation: &str| {
         let mut check = ReadinessCheck::new(
@@ -1294,7 +1423,19 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
             assert!(summary.contains("2 passed"), "{summary}");
             assert!(summary.contains("1 failed"), "{summary}");
         } else {
-            assert_eq!(summary, "Health · Service failure");
+            assert_eq!(summary, "Hide checks");
+            assert_eq!(
+                status_check_element(&runtime, "workstation-health-card")
+                    .label
+                    .as_deref(),
+                Some("Health · Service failure")
+            );
+            assert_eq!(
+                assert_status_check_fully_visible(&runtime, "today-next-action")
+                    .label
+                    .as_deref(),
+                Some("View check")
+            );
             let region = status_check_element(&runtime, "workstation-status-content");
             assert_eq!(region.role, "region");
             assert_eq!(region.label.as_deref(), Some("Today"));
@@ -1345,9 +1486,9 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
         assert_eq!(action.role, "button");
         assert_eq!(action.label.as_deref(), Some("View Jobs details"));
         assert!(action.target[0] > failed.target[0]);
-        assert!(failed.target[1] < actor.target[1], "{kind:?}");
         assert!(status_check_element(&runtime, "readiness-icon-jobs").rect[2] > 0.0);
         if setup {
+            assert!(failed.target[1] < actor.target[1], "{kind:?}");
             let passed = status_check_element(&runtime, PASSED_ROW);
             assert_eq!(passed.label.as_deref(), Some("Gateway: Ready"));
             assert!(actor.target[1] < passed.target[1], "{kind:?}");
@@ -1356,8 +1497,11 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
                 status_check_element(&runtime, "readiness-action-gateway").target[0]
             );
         } else {
+            assert_eq!(failed.target[1], actor.target[1], "{kind:?}");
+            assert!(failed.target[0] < actor.target[0], "{kind:?}");
             assert!(runtime.find(PASSED_ROW).is_none());
-            assert!(runtime.find("workstation-health-next").is_some());
+            focus_status_check(&mut runtime, NEXT_PAGE, &mut frame);
+            press_status_check(&mut runtime, &mut frame);
         }
         let unverified = status_check_element(&runtime, "readiness-unsynced-datastore");
         assert!(unverified
@@ -1369,6 +1513,11 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
         assert!(!tree.contains("process_not_ready"));
         assert!(!tree.contains("The Jobs service reported that its dispatcher was not ready."));
 
+        if !setup {
+            focus_status_check(&mut runtime, PREVIOUS_PAGE, &mut frame);
+            press_status_check(&mut runtime, &mut frame);
+            focus_status_check(&mut runtime, disclosure, &mut frame);
+        }
         runtime.key(rune::KeyEvent {
             key: rune::Key::Tab,
             mods: rune::Mods::default(),
@@ -1459,6 +1608,7 @@ fn workstation_health_pages_keep_check_identity_across_navigation_and_resize() {
     const SECOND: &str = "workstation-health-page-2";
     const JOBS: &str = "readiness-trigger-jobs";
     const CATALOG: &str = "readiness-trigger-actor_catalog";
+    const GATEWAY: &str = "readiness-trigger-gateway";
 
     let mut state = registered_fixture();
     let checks = [
@@ -1510,7 +1660,7 @@ fn workstation_health_pages_keep_check_identity_across_navigation_and_resize() {
     focus_status_check(&mut runtime, NEXT, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.find(JOBS).is_none());
-    assert!(runtime.find(CATALOG).is_some());
+    assert!(runtime.find(GATEWAY).is_some());
     focus_status_check(&mut runtime, PREV, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.find(JOBS).is_some());
@@ -1520,7 +1670,7 @@ fn workstation_health_pages_keep_check_identity_across_navigation_and_resize() {
     runtime.pointer_down(left + width / 2.0, top + height / 2.0);
     runtime.pointer_up(left + width / 2.0, top + height / 2.0);
     tick_status_checks(&mut runtime, &mut frame);
-    assert!(runtime.find(CATALOG).is_some());
+    assert!(runtime.find(GATEWAY).is_some());
     focus_status_check(&mut runtime, FIRST, &mut frame);
     press_status_check(&mut runtime, &mut frame);
 
@@ -1951,7 +2101,7 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     assert!(runtime.find("workstation-services").is_none());
     assert!(runtime.find("workstation-jobs-counts").is_none());
     assert!(runtime.find("backend-readiness-checks").is_some());
-    assert!(runtime.find("status-checks-toggle/trigger").is_some());
+    assert!(runtime.find("today-health-details").is_some());
     const SETTINGS: &str = "open-workstation-settings";
     assert!(runtime.find("workstation-diagnostics-toggle").is_none());
     assert!(runtime.find("host-resources-card").is_none());
@@ -1991,7 +2141,7 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.state.settings_open);
     assert!(runtime.find("settings-backend").is_some());
-    assert!(runtime.find("status-checks-toggle/trigger").is_some());
+    assert!(runtime.find("today-health-details").is_some());
     runtime.update(|_, tx| tx.scroll_into_view("workstation-registration-id"));
     tick_status_checks(&mut runtime, &mut frame);
     assert_status_check_fully_visible(&runtime, "workstation-registration-id");
@@ -2026,7 +2176,7 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     assert!(!runtime.state.settings_open);
     assert!(runtime.find("workstation-connection-details").is_none());
     assert!(runtime.find("today-setup").is_some());
-    assert!(runtime.find("status-checks-toggle/trigger").is_none());
+    assert!(runtime.find("today-health-details").is_none());
     assert!(status_check_element(&runtime, SETTINGS).focused);
 }
 

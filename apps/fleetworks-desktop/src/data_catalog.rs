@@ -1,4 +1,4 @@
-//! The Data catalog filters authorized dataset descriptors locally.
+//! Studio sources and locally filtered, authorized dataset descriptors.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -89,35 +89,26 @@ impl State {
         }
     }
 
-    fn reset_catalog_scroll(&mut self, tx: &mut Tx) {
-        self.data_catalog.scroll.set(0.0);
-        tx.scroll_to_y(SCROLL, 0.0);
-    }
-
     pub(crate) fn data_catalog_open(&self) -> bool {
         self.page == Page::Brain
             && !self.actor_catalog_open
             && !self.bbk.data_open
             && !self.watch.visible()
-            && (!self.analysis_supported()
-                || self.analysis.data.is_none()
-                || self.workspace_destination == Some(WorkspaceRoute::Collections))
+            && !self.studio_observation_open()
+            && !self.analysis_product_visible()
+            && (!self.analysis_supported() || self.analysis.data.is_none())
+            && self.workspace_route() == WorkspaceRoute::Studio
     }
 
     pub(crate) fn restore_data_catalog(&self, opener: Option<&CatalogOpener>, tx: &mut Tx) {
         let filter = self.data_catalog.filter.text.trim().to_lowercase();
         let focus = match opener {
             Some(CatalogOpener::Ingest) if self.analysis_can_import() => Some(INGEST.to_owned()),
-            Some(CatalogOpener::Dataset(DatasetKey::Actors))
-                if self.workspace_destination != Some(WorkspaceRoute::Collections)
-                    && matches_name("Actors", &filter) =>
-            {
+            Some(CatalogOpener::Dataset(DatasetKey::Actors)) if matches_name("Actors", &filter) => {
                 Some(ACTOR_CATALOG_TRIGGER.to_owned())
             }
             Some(CatalogOpener::Dataset(DatasetKey::Bbk { .. }))
-                if self.workspace_destination != Some(WorkspaceRoute::Collections)
-                    && self.apps_supported()
-                    && matches_name("BBK", &filter) =>
+                if self.apps_supported() && matches_name("BBK", &filter) =>
             {
                 Some(crate::bbk_timeline::BBK_COLLECTION_TRIGGER.to_owned())
             }
@@ -128,57 +119,141 @@ impl State {
                 .then(|| csv_row_key(id)),
             _ => None,
         };
-        tx.focus(
-            focus.unwrap_or_else(|| FILTER.to_owned()),
-            tx.focus_visible(),
-        );
-        tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
+        if let Some(focus) = focus {
+            tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
+            tx.focus(focus, tx.focus_visible());
+        } else {
+            tx.scroll_into_view(FILTER);
+            tx.focus(FILTER, tx.focus_visible());
+        }
     }
 
     pub(crate) fn restore_watch_collection(&self, tx: &mut Tx) {
         let filter = self.data_catalog.filter.text.trim().to_lowercase();
-        let focus = if self.watch_supported() && matches_vigil(&filter) {
-            VIGIL_COLLECTION
+        if self.watch_supported() && matches_vigil(&filter) {
+            tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
+            tx.focus(VIGIL_COLLECTION, tx.focus_visible());
         } else {
-            FILTER
-        };
-        tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
-        tx.focus(focus, tx.focus_visible());
+            tx.scroll_into_view(FILTER);
+            tx.focus(FILTER, tx.focus_visible());
+        }
     }
 }
 
-pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    catalog_view(state, preferences, kit, true, true)
-}
-
-pub(crate) fn datasets_view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    catalog_view(state, preferences, kit, true, false)
-}
-
-pub(crate) fn collections_view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    catalog_view(state, preferences, kit, false, true)
-}
-
-fn catalog_view(
+pub(crate) fn studio_catalog(
     state: &State,
     preferences: ViewPreferences,
     kit: &Kit,
-    show_datasets: bool,
-    show_collections: bool,
+    shortcuts: El,
 ) -> El {
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
-    // Actors and BBK have dedicated tabs outside the combined catalog.
-    let combined = show_datasets && show_collections;
-    let actors = combined && matches_name("Actors", &filter);
-    let bbk = combined && state.apps_supported() && matches_name("BBK", &filter);
-    let watch = show_collections && state.watch_supported() && matches_vigil(&filter);
-    let can_ingest = show_datasets && state.analysis_can_import();
-    let title = if show_datasets {
-        "Datasets"
+    let actors = matches_name("Actors", &filter);
+    let bbk = state.apps_supported() && matches_name("BBK", &filter);
+    let watch = state.watch_supported() && matches_vigil(&filter);
+    let can_ingest = state.analysis_can_import();
+    let toolbar = rune::row()
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(8.0)
+        .key("data-catalog-toolbar")
+        .child(views::heading("Datasets", kit).role("heading"))
+        .child(rune::spacer())
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(156.0)
+                .max_w(300.0)
+                .child(name_filter(state, kit)),
+        )
+        .children(can_ingest.then(|| {
+            ActionButton::new("Ingest CSV")
+                .key(INGEST)
+                .icon(&icons::PAPERCLIP)
+                .on_press_tx(State::open_analysis_import)
+                .build(kit, preferences, None)
+        }));
+    let mut catalog = rune::col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(shortcuts)
+        .child(toolbar);
+
+    let mut count = 0;
+    let mut visible = 0;
+    let mut datasets = rune::col()
+        .key("analysis-ingested-datasets")
+        .w_full()
+        .gap(4.0)
+        .role("list")
+        .label("Ingested datasets");
+    for (id, dataset) in csv_datasets(state) {
+        count += 1;
+        if matches_name(&dataset.title, &filter) {
+            visible += 1;
+            datasets = datasets.child(csv_row(id, dataset, state, preferences, kit));
+        }
+    }
+    if count >= MAX_CSV_DATASETS {
+        catalog = catalog.child(
+            views::quiet(
+                format!("Name filter covers the {count} loaded datasets."),
+                kit,
+            )
+            .key("data-catalog-bound"),
+        );
+    }
+    if state.analysis_supported() {
+        if visible > 0 {
+            catalog = catalog.child(datasets);
+        } else if filter.is_empty() && matches!(state.analysis.datasets, Load::Ready(_)) {
+            catalog = catalog.child(
+                views::empty_workspace(
+                    &icons::DATA,
+                    "No ingested datasets yet",
+                    if can_ingest {
+                        "Select Ingest CSV to add a dataset."
+                    } else {
+                        ""
+                    },
+                    kit,
+                )
+                .key("analysis-ingested-datasets"),
+            );
+        } else if !matches!(state.analysis.datasets, Load::Ready(_) | Load::Failed(_)) {
+            catalog = catalog.child(loading(kit));
+        }
+        let error = match &state.analysis.datasets {
+            Load::Failed(error) => Some(error.as_str()),
+            _ => state.data_catalog.refresh_error.as_deref(),
+        };
+        if let Some(error) = error {
+            catalog = catalog.child(
+                rune::col()
+                    .key("analysis-catalog-error")
+                    .gap(6.0)
+                    .child(views::line(error, kit).role("alert"))
+                    .child(
+                        ActionButton::new("Retry")
+                            .key("analysis-catalog-error-retry")
+                            .icon(&icons::REFRESH)
+                            .on_press(State::refresh_analysis_catalog)
+                            .build(kit, preferences, None),
+                    ),
+            );
+        }
     } else {
-        "Collections"
-    };
-    let mut catalog = rune::col().w_full().gap(16.0);
+        catalog = catalog.child(
+            views::empty_workspace(
+                &icons::DATA,
+                "Dataset inventory is unavailable on this workstation.",
+                "",
+                kit,
+            )
+            .role("status"),
+        );
+    }
 
     if actors || bbk || watch {
         let collections =
@@ -208,190 +283,44 @@ fn catalog_view(
             collections,
             kit,
         ));
-    }
-    if show_collections && !show_datasets && filter.is_empty() && !state.watch_supported() {
-        catalog = catalog.child(
-            views::empty_workspace(
-                &icons::WATCH,
-                "No observation collections",
-                "Vigil observations are unavailable on this workstation.",
-                kit,
-            )
-            .role("status"),
-        );
-    }
-    if show_datasets && !state.analysis_supported() {
-        catalog = catalog.child(
-            views::empty_workspace(
-                &icons::DATA,
-                "Dataset inventory is unavailable on this workstation.",
-                "",
-                kit,
-            )
-            .role("status"),
-        );
-    }
-
-    let mut count = 0;
-    let mut visible = 0;
-    let mut datasets = rune::col()
-        .w_full()
-        .gap(4.0)
-        .role("list")
-        .label("Ingested datasets");
-    for (id, dataset) in csv_datasets(state).filter(|_| show_datasets) {
-        count += 1;
-        if matches_name(&dataset.title, &filter) {
-            visible += 1;
-            datasets = datasets.child(csv_row(id, dataset, state, preferences, kit));
-        }
-    }
-
-    if show_datasets && state.analysis_supported() {
-        if visible > 0 {
-            catalog = catalog.child(section(
-                "analysis-ingested-datasets",
-                "Ingested datasets",
-                datasets,
-                kit,
-            ));
-        } else if filter.is_empty() {
-            let contents = match &state.analysis.datasets {
-                Load::Ready(_) => views::empty_workspace(
-                    &icons::DATA,
-                    "No ingested datasets yet",
-                    if can_ingest {
-                        "Select Ingest CSV to add a dataset."
-                    } else {
-                        ""
-                    },
-                    kit,
-                ),
-                Load::Failed(_) => rune::el(),
-                _ => loading(kit),
-            };
-            catalog = catalog.child(section(
-                "analysis-ingested-datasets",
-                "Ingested datasets",
-                contents,
-                kit,
-            ));
-        } else if !matches!(state.analysis.datasets, Load::Ready(_) | Load::Failed(_)) {
-            catalog = catalog.child(loading(kit));
-        }
-
-        let error = match &state.analysis.datasets {
-            Load::Failed(error) => Some(error.as_str()),
-            _ => state.data_catalog.refresh_error.as_deref(),
-        };
-        if let Some(error) = error {
-            catalog = catalog.child(
-                rune::col()
-                    .key("analysis-catalog-error")
-                    .gap(6.0)
-                    .child(views::line(error, kit).role("alert"))
-                    .child(
-                        ActionButton::new("Retry")
-                            .key("analysis-catalog-error-retry")
-                            .icon(&icons::REFRESH)
-                            .on_press(State::refresh_analysis_catalog)
-                            .build(kit, preferences, None),
-                    ),
-            );
-        }
-    }
-
-    if !filter.is_empty()
-        && !actors
-        && !bbk
-        && !watch
+    } else if !filter.is_empty()
         && visible == 0
-        && (!show_datasets
-            || !state.analysis_supported()
-            || matches!(state.analysis.datasets, Load::Ready(_)))
+        && (!state.analysis_supported() || matches!(state.analysis.datasets, Load::Ready(_)))
     {
         catalog = catalog.child(
-            views::quiet(format!("No {} match this name", title.to_lowercase()), kit)
+            views::quiet("No datasets or collections match this name", kit)
                 .key("data-catalog-no-match")
                 .role("status"),
         );
     }
 
     let offset = Rc::clone(&state.data_catalog.scroll);
-    rune::el()
+    rune::col()
         .key("data-catalog")
         .w_full()
         .h_full()
         .min_h(0.0)
         .child(
-            rune::col()
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .child(
-                    rune::col()
-                        .w_full()
-                        .px(20.0)
-                        .pt(18.0)
-                        .gap(4.0)
-                        .child(
-                            rune::row()
-                                .w_full()
-                                .flex_wrap()
-                                .center_y()
-                                .gap(8.0)
-                                .key("data-catalog-toolbar")
-                                .child(views::heading(title, kit).role("heading"))
-                                .child(rune::spacer())
-                                .child(
-                                    rune::col()
-                                        .grow(1.0)
-                                        .min_w(156.0)
-                                        .max_w(300.0)
-                                        .child(name_filter(state, !show_datasets, kit)),
-                                )
-                                .children(can_ingest.then(|| {
-                                    ActionButton::new("Ingest CSV")
-                                        .key(INGEST)
-                                        .icon(&icons::PAPERCLIP)
-                                        .on_press_tx(State::open_analysis_import)
-                                        .build(kit, preferences, None)
-                                })),
-                        )
-                        .children((count >= MAX_CSV_DATASETS).then(|| {
-                            views::quiet(
-                                format!("Name filter covers the {count} loaded datasets."),
-                                kit,
-                            )
-                            .key("data-catalog-bound")
-                        })),
-                )
-                .child(
-                    views::scroll(catalog, SCROLL)
-                        .on_scroll_offset(move |position| offset.set(position.offset[1])),
-                ),
+            views::scroll(catalog, SCROLL).on_scroll_offset(move |position| {
+                offset.set(position.offset[1]);
+            }),
         )
 }
 
-fn name_filter(state: &State, collections_only: bool, kit: &Kit) -> El {
-    let noun = if collections_only {
-        "collections"
-    } else {
-        "datasets"
-    };
+fn name_filter(state: &State, kit: &Kit) -> El {
     let field = TextInput::new(&state.data_catalog.filter)
-        .label(format!("Filter {noun} by name"))
-        .placeholder(format!("Filter {noun}"))
+        .label("Filter datasets and collections by name")
+        .placeholder("Filter by name")
         .leading_icon(kit.glyph.search)
         .width(None)
         .on_edit(|state: &mut State| &mut state.data_catalog.filter)
-        .on_change(State::reset_catalog_scroll);
+        .on_change(|_: &mut State, tx| tx.scroll_into_view(FILTER));
     let field = if state.data_catalog.filter.text.is_empty() {
         field
     } else {
         field.clear_button().on_action(|state: &mut State, tx| {
             state.data_catalog.filter.replace_text("");
-            state.reset_catalog_scroll(tx);
+            tx.scroll_into_view(FILTER);
             tx.focus(FILTER, tx.focus_visible());
         })
     };

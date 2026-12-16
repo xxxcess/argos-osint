@@ -8,7 +8,11 @@ Dataset Intelligence is the Embedded data intelligence workflow in [Fleetworks](
 
 ## Analyze a dataset
 
-Connect an Embedded workstation and open **Datasets**. Select an ingested dataset to open it in **Studio**, or use **Ingest CSV**. The name filter matches the loaded catalog, which includes up to 100 ingested CSVs. Collections can list authorized sources, and **BBK** opens directly from Work.
+Connect an Embedded workstation and open **Studio**. **Start with a source** offers shortcuts across the top. Choose **Browse datasets** or press Command+F (Ctrl+F on Linux) to focus search. Filter ingested datasets and source collections by name, select a dataset for guided analysis, or use **Ingest CSV**. Search covers the loaded catalog of up to 100 ingested CSVs. **BBK** also opens directly from Work.
+
+**Open guided analysis** previews the lenses suggested by the completed profile. The first run confirms the available choices for this revision. Follow **Ingest**, **Understand**, **Explore**, **Verify** and **Products** for each lens. The stages show what was read, which fields were used, what changed and how the result was checked.
+
+Use **Previous results** to reopen an earlier lens in the same sequence. **Return to current lens** restores your place without submitting another job. When reopening a sequence, Studio follows the recorded job links back to published results for the same profile and dataset revision. If a result is unavailable, retry the read. Starting another analysis is a separate action.
 
 The Studio investigation workspace keeps **Ingest**, **Understand**, **Explore**, **Verify** and **Products** on one horizontal rail. The findings rail lists saved computations and identifies each distribution by its column name. The compact list and screen readers use the full finding title. Selecting **Group by** switches between groupings the backend has already computed. A filter hides other groups in the current view and preserves the run and saved product. **Chart** or **Graph** shows the result at a glance. **Table** exposes the equivalent values and supports evidence selection. The evidence inspector reports the selected data, method, limitations and available source references for the pinned revision. Compact layouts open the inspector as a separate view and **Back to analysis** retains the selected finding. **Focus** expands the analysis area by hiding its side panels. Save the current stage and finding with **Save place**, and choose **Resume saved place** to return. **More** provides the supporting run and navigation controls.
 
@@ -37,12 +41,20 @@ Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run
 | Lens | Produces |
 | --- | --- |
 | Spectrum | Field types, missingness, numeric statistics, bounded distributions, and a principal component for a strongly correlated group of measures |
-| Sentinel | Quality findings, with bounded duplicate, leakage and outlier checks |
-| Resolve | Ranked reviewable pairs and candidate links using comparable fields and deterministic similarity |
+| Sentinel | Quality checks and possible anomalies across numeric fields |
+| Resolve | Shared-value matches and possible links learned from repeated field combinations |
 | Nexus | Bounded recorded or shared-attribute links, node metrics and paths |
 | Ensemble | Group profiles and numerical comparisons using a grouping field and an optional measure |
-| Pulse | Ordered observations and temporal baselines where the history qualifies, with weekly rollups for large dated sources |
+| Pulse | Ordered observations, weekly summaries and eligible one-step forecasts |
 | Oracle | Outcome baselines and eligible held-out model evaluation using an explicit target |
+
+### Learned findings in Studio
+
+Use **Build product** to run the selected lens through Analyze and Verify. Embedded fits these small networks locally on complete revisions within the 4,096-row and 16 MiB analysis limits. The existing analyses remain available when a model lacks support. Each learned finding records its own model version and fit digest, separately from the policy that picked the lens. Verify recomputes the finding from the same revision. A successful replay establishes reproducibility only.
+
+- **Sentinel** needs at least 160 rows and two eligible numeric fields. An autoencoder learns combinations of up to six fields from a stable training partition. A separate calibration partition checks reconstruction against a median baseline and sets the error cutoff. The chart shows unusual rows from the remaining review partition. A large error is a reason to inspect the original values.
+- **Resolve** examines the first 512 rows and up to eight selected fields. A classifier learns recurring combinations and compares them with swapped values on separate rows. Suggestions require observed support in both directions. Inspect both cited records before deciding whether a pair is related. A compatibility score does not establish identity.
+- **Pulse** needs an order field and a numeric measure with at least 40 regularly spaced observations. It uses the first 60% for training and tests one-step errors on two later periods. A forecast appears only when mean absolute error improves by at least 5% over repeating the last value on both periods. If grouped, it evaluates the largest eligible series.
 
 ### Combined products
 

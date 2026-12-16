@@ -85,7 +85,8 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
     for mut rt in [disconnected_satin, disconnected_matte] {
         rt.frame(0.0);
         assert!(rt.find("nav-today").is_some());
-        assert!(rt.find("nav-datasets").is_some());
+        assert!(rt.find("nav-studio").is_some());
+        assert!(rt.find("nav-actors").is_some());
         assert!(rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
         assert!(rt
             .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
@@ -191,7 +192,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     let mut state = crate::tests::registered_fixture();
     state.page = Page::Workstation;
     state.accessibility.fixture_override = Some(FixtureAccessibility::default());
-    state.workstation_status_checks_open = true;
+    state.workstation_status_checks_open = false;
     let mut runtime = Runtime::new(
         state,
         app::view,
@@ -223,10 +224,8 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     );
     runtime.reduced_motion = true;
     runtime.frame(0.0);
-    assert!(runtime.find("readiness-trigger-gateway").is_some());
-    assert!(runtime
-        .find("readiness-trigger-classifier_inference")
-        .is_some());
+    assert!(runtime.find("readiness-trigger-gateway").is_none());
+    assert!(runtime.find("today-check-summary").is_some());
 
     let (x, y) = runtime
         .find("today-health-details")
@@ -234,10 +233,14 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     runtime.frame(1.0 / 60.0);
-    runtime.update(|_, tx| tx.focus("status-checks-toggle", true));
+    assert!(runtime.find("readiness-trigger-gateway").is_some());
+    assert!(runtime
+        .find("readiness-trigger-classifier_inference")
+        .is_some());
+    runtime.update(|_, tx| tx.focus("today-health-details", true));
     runtime.frame(2.0 / 60.0);
     assert!(runtime.elements().iter().any(|element| {
-        element.focused && element.path.ends_with("/status-checks-toggle/trigger")
+        element.focused && element.key.as_deref() == Some("today-health-details")
     }));
     let space = || KeyEvent {
         key: Key::Text(" ".into()),
@@ -247,6 +250,8 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.frame(3.0 / 60.0);
     let collapsed = runtime.accessibility_json().to_string();
     assert!(collapsed.contains("Health · Checks unresolved"));
+    assert!(collapsed.contains("0 of 2 checks ready"));
+    assert!(collapsed.contains("Gateway · Stale"));
     assert!(runtime.find("readiness-trigger-gateway").is_none());
     runtime.key(space());
     runtime.frame(4.0 / 60.0);
@@ -258,8 +263,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         .find(|element| element.key.as_deref() == Some("readiness-unsynced-gateway"))
         .expect("unsynced glyph for the last gateway observation");
     assert!(unsynced_glyph.visible[2] > 0.0 && unsynced_glyph.visible[3] > 0.0);
-    assert!(tree.contains("0 of 2 checks ready"));
-    assert!(tree.contains("Gateway · Stale"));
+    assert!(runtime.find("today-check-summary").is_none());
     assert!(tree.contains("Gateway: Last ready"));
     assert!(tree.contains("Gateway observation unsynced."));
     assert!(!tree.contains("Gateway: Ready"));
@@ -432,7 +436,7 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
             Page::Workstation,
             vec![
                 "nav-today",
-                "status-checks-toggle/trigger",
+                "today-health-details",
                 "workstation-folder-toggle",
                 "workstation-folder-choose",
                 "workstation-connection-embedded",

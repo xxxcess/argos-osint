@@ -55,6 +55,10 @@ use super::visuals;
 const FIELD_ACTION_MAX_WIDTH: f32 = 208.0;
 const FINDINGS_KEY: &str = "analysis-studio-findings";
 const FILTER_KEY: &str = "analysis-studio-filter";
+const EXPLORE_SCROLL: &str = "analysis-exploration-scroll";
+const GUIDED_HISTORY: &str = "analysis-guided-previous-results";
+const GUIDED_CURRENT: &str = "analysis-guided-current-lens";
+const GUIDED_NEXT: &str = "analysis-guided-next-lens";
 
 pub(super) fn entry(preferences: ViewPreferences, kit: &Kit) -> El {
     super::panel(
@@ -79,7 +83,7 @@ pub(super) fn entry(preferences: ViewPreferences, kit: &Kit) -> El {
                     ),
             )
             .child(
-                ActionButton::new("Open investigation")
+                ActionButton::new("Open guided analysis")
                     .key(ENTRY_KEY)
                     .icon(&icons::OBSERVE)
                     .finish(MetalFinish::GoldCta)
@@ -106,7 +110,8 @@ pub(super) fn page(
         .layout_size("analysis-studio-shell")
         .or_else(|| cx.layout_size("page-content"))
         .map_or(550.0, |size| size[0]);
-    let has_snapshot = exploration.snapshot.is_some();
+    let snapshot = exploration.displayed_snapshot();
+    let has_snapshot = snapshot.is_some();
     let body = rune::col()
         .key("analysis-exploration-body")
         .w_full()
@@ -132,42 +137,50 @@ pub(super) fn page(
                         .wrap_anywhere(),
                 )
         }))
-        .children(exploration.read_error.as_ref().map(|error| {
-            let message = if exploration.snapshot.is_some() {
-                "Could not refresh this run. Showing the last saved progress."
-            } else {
-                error.as_str()
-            };
-            rune::row()
-                .flex_wrap()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    line(message, kit)
-                        .role("status")
-                        .min_w(0.0)
-                        .shrink()
-                        .wrap_anywhere(),
-                )
-                .child(
-                    ActionButton::new("Retry status")
-                        .key("analysis-exploration-retry-status")
-                        .icon(&icons::REFRESH)
-                        .disabled(exploration.reading() || exploration.changing())
-                        .on_press(State::read_analysis_exploration)
-                        .build(kit, preferences, None),
-                )
-        }))
+        .children(
+            exploration
+                .read_error
+                .as_ref()
+                .filter(|_| !exploration.viewing_guided_history())
+                .map(|error| {
+                    let message = if exploration.snapshot.is_some() {
+                        "Could not refresh this run. Showing the last saved progress."
+                    } else {
+                        error.as_str()
+                    };
+                    rune::row()
+                        .flex_wrap()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            line(message, kit)
+                                .role("status")
+                                .min_w(0.0)
+                                .shrink()
+                                .wrap_anywhere(),
+                        )
+                        .child(
+                            ActionButton::new("Retry status")
+                                .key("analysis-exploration-retry-status")
+                                .icon(&icons::REFRESH)
+                                .disabled(exploration.reading() || exploration.changing())
+                                .on_press(State::read_analysis_exploration)
+                                .build(kit, preferences, None),
+                        )
+                }),
+        )
         .children(
             exploration
                 .action_error
                 .as_ref()
+                .filter(|_| !exploration.viewing_guided_history())
                 .map(|error| line(error, kit).role("alert").wrap_anywhere()),
         );
     let body = body.children(
         exploration
             .bookmark_error
             .as_ref()
+            .filter(|_| !exploration.viewing_guided_history())
             .map(|error| quiet(error, kit).role("alert").wrap()),
     );
     let window = cx.layout_size("app-shell").map_or(640.0, |size| size[0]);
@@ -177,7 +190,7 @@ pub(super) fn page(
             layout,
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
         );
-    let inspector = exploration.snapshot.as_ref().and_then(|snapshot| {
+    let inspector = snapshot.and_then(|snapshot| {
         if !state.studio_inspector_open() || state.analysis.product_modal.is_some() {
             return None;
         }
@@ -248,7 +261,7 @@ pub(super) fn page(
             ui_components::DialogStyle::Lesson,
         ));
     }
-    let body = if let Some(snapshot) = &exploration.snapshot {
+    let body = if let Some(snapshot) = snapshot {
         body.child(progress(
             state,
             exploration,
@@ -261,26 +274,172 @@ pub(super) fn page(
     } else if !exploration.checked && exploration.read_error.is_none() {
         body.child(quiet("Looking for a saved exploration…", kit).role("status"))
     } else {
-        body.child(line("Explore this revision one lens at a time.", kit))
-            .children(start_action(state, exploration, preferences, kit))
-            .children(automatic_action(state, exploration, preferences, kit))
+        body.child(super::guide::lens_overview(
+            state,
+            exploration,
+            preferences,
+            kit,
+        ))
+        .children(start_action(state, exploration, preferences, kit))
+        .children(automatic_action(state, exploration, preferences, kit))
     };
     let scroll_y = exploration.scroll_y.clone();
     Some(
-        rune::row()
+        rune::col()
             .key("analysis-studio-shell")
             .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .gap(8.0)
+            .gap(4.0)
+            .children(snapshot.map(|snapshot| {
+                guided_lens_progress(state, exploration, snapshot, preferences, kit)
+            }))
+            .children(
+                snapshot
+                    .filter(|_| exploration.show_guided_history)
+                    .map(|snapshot| guided_history(exploration, snapshot, preferences, kit)),
+            )
             .child(
-                crate::views::scroll(body, "analysis-exploration-scroll")
+                crate::views::scroll(body, EXPLORE_SCROLL)
                     .on_scroll_offset(move |position| scroll_y.set(position.offset[1]))
-                    .h_full()
                     .min_w(0.0),
             ),
     )
+}
+
+fn can_choose_next_lens(state: &State, exploration: &Exploration) -> bool {
+    !exploration.viewing_guided_history()
+        && state.analysis_can_run()
+        && state.analysis_exploration_next_supported()
+        && exploration.checked
+        && exploration.bookmark_live.is_none()
+        && exploration.next_job().is_some()
+}
+
+fn toggle_guided_history(state: &mut State) {
+    let Some(exploration) = &mut state.analysis.exploration else {
+        return;
+    };
+    exploration.show_guided_history = !exploration.show_guided_history;
+    if exploration.show_guided_history {
+        state.refresh_guided_history();
+    }
+}
+
+fn guided_lens_progress(
+    state: &State,
+    exploration: &Exploration,
+    shown: &AnalysisExploration,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let current = exploration.snapshot.as_deref().unwrap_or(shown);
+    let historical = exploration.viewing_guided_history();
+    let has_history =
+        current.context.previous_job_id.is_some() || exploration.guided_history().next().is_some();
+    let preview_next = !historical && lessons::follow_up_lenses(current).next().is_some();
+    let status = rune::col()
+        .grow(1.0)
+        .min_w(130.0)
+        .gap(3.0)
+        .child(line(format!("Current lens · {}", current.run.lens.label()), kit).wrap_anywhere())
+        .children(historical.then(|| {
+            quiet(
+                format!("Viewing previous result · {}", shown.run.lens.label()),
+                kit,
+            )
+            .wrap_anywhere()
+        }));
+    rune::row()
+        .key("analysis-guided-lens-progress")
+        .role("group")
+        .label("Lens progress")
+        .center_y()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .px(20.0)
+        .pt(4.0)
+        .gap(6.0)
+        .child(status)
+        .children(has_history.then(|| {
+            ActionButton::new("Previous results")
+                .key(GUIDED_HISTORY)
+                .icon(&icons::CHEVRON_DOWN)
+                .on_press(toggle_guided_history)
+                .build(kit, preferences, None)
+                .expanded(exploration.show_guided_history)
+        }))
+        .children(historical.then(|| {
+            ActionButton::new("Return to current lens")
+                .key(GUIDED_CURRENT)
+                .icon(&icons::CHEVRON_RIGHT)
+                .on_press_tx(State::return_to_analysis_live)
+                .build(kit, preferences, None)
+        }))
+        .children(preview_next.then(|| {
+            let focus = lessons::lens_focus(
+                state,
+                exploration,
+                current,
+                can_choose_next_lens(state, exploration),
+            );
+            lessons::open_lenses(GUIDED_NEXT, &focus, preferences, kit)
+        }))
+}
+
+fn guided_history(
+    exploration: &Exploration,
+    shown: &AnalysisExploration,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    rune::row()
+        .key("analysis-guided-history")
+        .role("group")
+        .label("Previous results")
+        .center_y()
+        .flex_wrap()
+        .px(20.0)
+        .gap(6.0)
+        .w_full()
+        .min_w(0.0)
+        .children(exploration.guided_history().map(|snapshot| {
+            let job = snapshot.run.job_id.clone();
+            let selected = job == shown.run.job_id;
+            ActionButton::new(snapshot.run.lens.label())
+                .key(format!("analysis-guided-history-{job}"))
+                .icon(&icons::SOURCES)
+                .on_press_tx(move |state: &mut State, tx| state.open_guided_history_job(&job, tx))
+                .build(kit, preferences, None)
+                .checked(selected)
+        }))
+        .children(
+            exploration
+                .guided_history_loading()
+                .then(|| quiet("Loading previous results…", kit).role("status")),
+        )
+        .children(
+            (!exploration.guided_history_loading()
+                && exploration.guided_history_error().is_none()
+                && exploration.guided_history().next().is_none())
+            .then(|| quiet("Previous results are unavailable.", kit).role("status")),
+        )
+        .children(exploration.guided_history_error().map(|error| {
+            rune::row()
+                .gap(6.0)
+                .min_w(0.0)
+                .flex_wrap()
+                .child(quiet(error, kit).role("status").wrap_anywhere())
+                .child(
+                    ActionButton::new("Retry previous results")
+                        .key("analysis-guided-history-retry")
+                        .icon(&icons::REFRESH)
+                        .on_press(State::refresh_guided_history)
+                        .build(kit, preferences, None),
+                )
+        }))
 }
 
 fn start_action(
@@ -358,9 +517,18 @@ fn next_stage_action(phase: Phase, preferences: ViewPreferences, kit: &Kit) -> E
         .finish(MetalFinish::Fractured)
         .on_press_tx(move |state: &mut State, tx| {
             state.select_analysis_stage(phase, tx);
-            // Compact finding views hide the stage rail. The live-return control
-            // stays available in every reviewing layout.
-            focus_control(tx, "analysis-exploration-live");
+            // The fixed current-lens control remains available in history;
+            // the live-stage control remains available during current review.
+            if state
+                .analysis
+                .exploration
+                .as_ref()
+                .is_some_and(Exploration::viewing_guided_history)
+            {
+                tx.focus(GUIDED_CURRENT, tx.focus_visible());
+            } else {
+                focus_control(tx, "analysis-exploration-live");
+            }
         })
         .build(kit, preferences, None)
 }
@@ -375,6 +543,7 @@ fn progress(
     kit: &Kit,
 ) -> El {
     let run = &snapshot.run;
+    let historical = exploration.viewing_guided_history();
     let live = Phase::current(run);
     let reviewing = exploration.review_phase.filter(|phase| *phase <= live);
     let selected = reviewing.unwrap_or(live);
@@ -410,13 +579,13 @@ fn progress(
     let next_phase = Phase::ALL
         .into_iter()
         .find(|phase| *phase > selected && *phase <= live);
-    let has_next_lens = state.analysis_can_run()
-        && state.analysis_exploration_next_supported()
-        && exploration.checked
-        && exploration.bookmark_live.is_none()
-        && exploration.next_job().is_some();
-    let can_restart =
-        !has_next_lens && !crate::analysis::active(run) && exploration.bookmark_live.is_none();
+    let has_next_lens = can_choose_next_lens(state, exploration);
+    let preview_next = !historical && lessons::follow_up_lenses(snapshot).next().is_some();
+    let can_cancel = !historical && state.analysis_can_cancel(run.status);
+    let can_restart = !historical
+        && !has_next_lens
+        && !crate::analysis::active(run)
+        && exploration.bookmark_live.is_none();
     let primary = if next_phase.is_none() && can_restart {
         start_action(state, exploration, preferences, kit)
     } else {
@@ -437,13 +606,17 @@ fn progress(
     if published || width < 690.0 {
         controls = controls.child(view_job_action(preferences, kit));
     }
-    if reviewing.is_some() {
+    if reviewing.is_some() && !historical {
         controls = controls.child(return_action(exploration, run, preferences, kit));
     }
-    if state.analysis_can_cancel(run.status) {
+    if can_cancel {
         controls = controls.child(cancel_action(exploration, preferences, kit));
     }
-    controls = controls.children(automatic_action(state, exploration, preferences, kit));
+    controls = controls.children(
+        (!historical)
+            .then(|| automatic_action(state, exploration, preferences, kit))
+            .flatten(),
+    );
     let candidates = stage_findings(snapshot, selected);
     let step = exploration
         .review_step
@@ -456,13 +629,15 @@ fn progress(
     let profile_view =
         matches!(selected, Phase::Initialize | Phase::Explore) && candidates.is_empty();
     let lens_focus = (selected == Phase::Publish && has_next_lens)
-        .then(|| lessons::lens_focus(state, exploration, snapshot));
-    let visual = if lens_focus.is_some() && exploration.studio.lesson == StudioLesson::NextLens {
+        .then(|| lessons::lens_focus(state, exploration, snapshot, true));
+    let showing_next_lenses = preview_next && exploration.studio.lesson == StudioLesson::NextLens;
+    let visual = if showing_next_lenses {
         lessons::next_lens(
             state,
             snapshot,
             exploration,
-            chosen.is_some(),
+            selected == Phase::Publish && chosen.is_some() && has_next_lens,
+            has_next_lens,
             preferences,
             kit,
         )
@@ -519,43 +694,47 @@ fn progress(
             .gap(10.0)
             .padding(4.0)
             .children(
-                (chosen.is_none() && !matches!(selected, Phase::Initialize | Phase::Explore)).then(
-                    || {
-                        let position = Phase::ALL
-                            .iter()
-                            .position(|phase| *phase == selected)
-                            .unwrap_or_default()
-                            + 1;
-                        rune::col()
-                            .gap(5.0)
-                            .min_w(0.0)
-                            .child(
-                                section_name(
-                                    format!(
-                                        "{position:02} / {:02}     {}",
-                                        Phase::ALL.len(),
-                                        selected.label().to_uppercase()
-                                    ),
-                                    kit,
-                                )
-                                .color(crate::theme::hex(crate::theme::ACCENT)),
+                (!showing_next_lenses
+                    && chosen.is_none()
+                    && !matches!(selected, Phase::Initialize | Phase::Explore))
+                .then(|| {
+                    let position = Phase::ALL
+                        .iter()
+                        .position(|phase| *phase == selected)
+                        .unwrap_or_default()
+                        + 1;
+                    rune::col()
+                        .gap(5.0)
+                        .min_w(0.0)
+                        .child(
+                            section_name(
+                                format!(
+                                    "{position:02} / {:02}     {}",
+                                    Phase::ALL.len(),
+                                    selected.label().to_uppercase()
+                                ),
+                                kit,
                             )
-                            .child(
-                                title_label(selected.title(), kit)
-                                    .font(rune::TextStyle {
-                                        size: if width >= 690.0 { 26.0 } else { 20.0 },
-                                        line_height: 31.0,
-                                        ..kit.ty.body_medium
-                                    })
-                                    .key("analysis-exploration-heading"),
-                            )
-                    },
-                ),
+                            .color(crate::theme::hex(crate::theme::ACCENT)),
+                        )
+                        .child(
+                            title_label(selected.title(), kit)
+                                .font(rune::TextStyle {
+                                    size: if width >= 690.0 { 26.0 } else { 20.0 },
+                                    line_height: 31.0,
+                                    ..kit.ty.body_medium
+                                })
+                                .key("analysis-exploration-heading"),
+                        )
+                }),
             )
             .child(visual)
             .children(
                 next_phase
-                    .filter(|_| !profile_view || snapshot.context.observed_fields.is_empty())
+                    .filter(|_| {
+                        !showing_next_lenses
+                            && (!profile_view || snapshot.context.observed_fields.is_empty())
+                    })
                     .map(|phase| {
                         rune::row().w_full().justify_end().child(next_stage_action(
                             phase,
@@ -631,19 +810,16 @@ fn progress(
                 .on_press_tx(State::open_studio_assistant)
                 .build(kit, preferences, None)
         });
-    let investigations = state.studio_cases_supported().then(|| {
-        ActionButton::new("Investigations")
-            .key("analysis-studio-open-cases")
-            .on_press_tx(State::show_studio_cases)
-            .build(kit, preferences, None)
-    });
     let header_actions = rune::row()
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .children((width >= 800.0).then(|| save_action(state, exploration, preferences, kit)))
         .children(
-            (width >= 800.0 && exploration.bookmark.is_some())
+            (!historical && width >= 800.0)
+                .then(|| save_action(state, exploration, preferences, kit)),
+        )
+        .children(
+            (!historical && width >= 800.0 && exploration.bookmark.is_some())
                 .then(|| resume_action(state, preferences, kit)),
         )
         .children((!compact_result).then_some(ask.clone()).flatten())
@@ -662,26 +838,20 @@ fn progress(
                 .expanded(exploration.studio.show_menu),
         );
     let show_aux = exploration.studio.show_menu
-        || reviewing.is_some()
-        || state.analysis_can_cancel(run.status)
-        || exploration.automatic_remaining > 0;
+        || (!historical
+            && (reviewing.is_some() || can_cancel || exploration.automatic_remaining > 0));
     let overflow = show_aux.then(|| {
         let menu = if exploration.studio.show_menu {
             controls
                 .children(compact_result.then_some(ask).flatten())
-                .children(compact_result.then_some(investigations.clone()).flatten())
                 .children(
                     (next_phase.is_some() && can_restart)
                         .then(|| start_action(state, exploration, preferences, kit))
                         .flatten(),
                 )
-                .child(bookmark_controls(
-                    state,
-                    exploration,
-                    width < 800.0,
-                    preferences,
-                    kit,
-                ))
+                .children((!historical).then(|| {
+                    bookmark_controls(state, exploration, width < 800.0, preferences, kit)
+                }))
                 .children(
                     chosen
                         .is_none()
@@ -706,7 +876,7 @@ fn progress(
                 live_actions =
                     live_actions.child(return_action(exploration, run, preferences, kit));
             }
-            if state.analysis_can_cancel(run.status) {
+            if can_cancel {
                 live_actions = live_actions.child(cancel_action(exploration, preferences, kit));
             }
             live_actions.children(automatic_action(state, exploration, preferences, kit))
@@ -746,8 +916,7 @@ fn progress(
                 .gap(8.0)
                 .child(back_action(preferences, kit))
                 .children((!compact_result).then_some(title))
-                .child(header_actions)
-                .children((!compact_result).then_some(investigations).flatten()),
+                .child(header_actions),
         )
         .children(show_run_navigation.then(|| {
             rune::row()
@@ -769,22 +938,24 @@ fn progress(
                 })
                 .flatten(),
         )
-        .children((exploration.automatic_remaining > 0).then(|| {
-            quiet(
-                if exploration.studio.lesson == StudioLesson::NextLens && has_next_lens {
-                    "Automatic exploration is paused while you choose.".to_owned()
-                } else if reviewing.is_some() && !crate::analysis::active(run) {
-                    "Automatic exploration will continue when you return to the live stage."
-                        .to_owned()
-                } else {
-                    format!(
-                        "Automatic exploration · {} follow-ups available",
-                        exploration.automatic_remaining
-                    )
-                },
-                kit,
-            )
-        }))
+        .children(
+            (!historical && exploration.automatic_remaining > 0).then(|| {
+                quiet(
+                    if showing_next_lenses {
+                        "Automatic exploration is paused while you choose.".to_owned()
+                    } else if reviewing.is_some() && !crate::analysis::active(run) {
+                        "Automatic exploration will continue when you return to the live stage."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Automatic exploration · {} follow-ups available",
+                            exploration.automatic_remaining
+                        )
+                    },
+                    kit,
+                )
+            }),
+        )
         .child(workspace)
 }
 
@@ -1322,9 +1493,10 @@ fn finding_step(
             RunStatus::Cancelled => "Run cancelled",
             _ => "Waiting for saved findings…",
         };
-        return content
-            .child(line(label, kit).role("status"))
-            .children(lens_focus.map(|focus| lessons::open_lenses(focus, preferences, kit)));
+        return content.child(line(label, kit).role("status")).children(
+            lens_focus
+                .map(|focus| lessons::open_lenses(lessons::NEXT_LENS, focus, preferences, kit)),
+        );
     };
     let &(index, finding) = chapter.selected;
     let (icon, tone) = super::verification_signal(finding.verification);

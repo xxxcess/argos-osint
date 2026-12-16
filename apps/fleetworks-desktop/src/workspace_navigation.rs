@@ -14,9 +14,7 @@ pub(crate) enum WorkspaceRoute {
     Studio,
     Vigil,
     Bbk,
-    Datasets,
     Actors,
-    Collections,
     Jobs,
     Tools,
     Roles,
@@ -32,13 +30,13 @@ impl WorkspaceRoute {
         Self::Vigil,
         Self::Bbk,
     ];
-    pub(crate) const LIBRARY: [Self; 3] = [Self::Datasets, Self::Actors, Self::Collections];
+    pub(crate) const LIBRARY: [Self; 1] = [Self::Actors];
     pub(crate) const SYSTEM: [Self; 3] = [Self::Jobs, Self::Tools, Self::Vault];
 
     pub(crate) fn page(self) -> Page {
         match self {
             Self::Today | Self::Inbox | Self::Assistant => Page::Workstation,
-            Self::Studio | Self::Datasets | Self::Actors | Self::Collections => Page::Brain,
+            Self::Studio | Self::Actors => Page::Brain,
             Self::Vigil => Page::Watch,
             Self::Bbk => Page::Bbk,
             Self::Jobs => Page::Jobs,
@@ -51,7 +49,7 @@ impl WorkspaceRoute {
     pub(crate) fn from_page(page: Page) -> Self {
         match page {
             Page::Workstation | Page::Workspaces | Page::Profile => Self::Today,
-            Page::Brain | Page::Seed => Self::Datasets,
+            Page::Brain | Page::Seed => Self::Studio,
             Page::Watch => Self::Vigil,
             Page::Bbk => Self::Bbk,
             Page::Jobs => Self::Jobs,
@@ -68,9 +66,7 @@ impl WorkspaceRoute {
             Self::Studio => "Studio",
             Self::Vigil => "Vigil",
             Self::Bbk => "BBK",
-            Self::Datasets => "Datasets",
             Self::Actors => "Actors",
-            Self::Collections => "Collections",
             Self::Jobs => "Jobs",
             Self::Tools => "Tools",
             Self::Roles => "Roles",
@@ -86,9 +82,7 @@ impl WorkspaceRoute {
             Self::Studio => "studio",
             Self::Vigil => "vigil",
             Self::Bbk => "bbk",
-            Self::Datasets => "datasets",
             Self::Actors => "actors",
-            Self::Collections => "collections",
             Self::Jobs => "jobs",
             Self::Tools => "tools",
             Self::Roles => "roles",
@@ -101,9 +95,7 @@ impl WorkspaceRoute {
         match self {
             Self::Inbox => &icons::INBOX,
             Self::Studio => &icons::STUDIO,
-            Self::Datasets => &icons::DATA,
             Self::Actors => crate::readiness_cards::actor_catalog_icon(state),
-            Self::Collections => &icons::WORKSTATION,
             Self::Assistant => &icons::ASSISTANT,
             _ => self.page().icon(),
         }

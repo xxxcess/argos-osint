@@ -35,6 +35,12 @@ mod composition;
 pub mod deep_sets;
 #[path = "analysis/history.rs"]
 mod history;
+#[path = "analysis/learned_pulse.rs"]
+mod learned_pulse;
+#[path = "analysis/learned_resolve.rs"]
+mod learned_resolve;
+#[path = "analysis/learned_sentinel.rs"]
+mod learned_sentinel;
 #[path = "analysis/oracle.rs"]
 mod oracle;
 #[path = "analysis/pca.rs"]
@@ -395,7 +401,7 @@ fn run_batch(
                     Lens::Spectrum | Lens::Sentinel | Lens::Pulse | Lens::Ensemble
                 ) =>
             {
-                scan.run_stage(stage, lens, &relevant)
+                scan.run_stage_with_window(stage, lens, &relevant, rows)
             }
             _ => run_stage(stage, lens, scope, dataset, rows, total_rows, &relevant),
         };
@@ -486,8 +492,48 @@ impl Source<'_> {
     }
 }
 
+// A model may augment a complete revision, never extrapolate a truncated window.
+fn learned_finding(lens: Lens, source: &Source<'_>) -> Option<Finding> {
+    if source.rows.is_empty() || source.total_rows != Some(source.rows.len() as u64) {
+        return None;
+    }
+    let (mut finding, label) = match lens {
+        Lens::Sentinel => (
+            learned_sentinel::analyze(source)?,
+            "Autoencoder reconstruction error",
+        ),
+        Lens::Resolve => (
+            learned_resolve::analyze(source)?,
+            "Neural field compatibility",
+        ),
+        Lens::Pulse => (learned_pulse::analyze(source)?, "One-step neural forecast"),
+        _ => return None,
+    };
+    let (model, sha256) = finding.method.split_once(':')?;
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let producer = FindingProducer::NeuralAnalysis {
+        model: model.to_owned(),
+        sha256: sha256.to_owned(),
+    };
+    finding.method = label.to_owned();
+    finding.stage = Stage::Analyze;
+    record_computation(
+        &mut finding,
+        source.scope,
+        scope_roles(source.scope),
+        producer,
+    );
+    Some(finding)
+}
+
 fn compute(stage: Stage, lens: Lens, source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
-    let mut findings = match (stage, lens) {
+    let baseline = match (stage, lens) {
         (Stage::Ingest, _) => {
             let mut finding = source.finding(
                 "Pinned source",
@@ -527,7 +573,20 @@ fn compute(stage: Stage, lens: Lens, source: &Source<'_>) -> Result<Vec<Finding>
         (Stage::Analyze, Lens::EntityLinkReview) => composition::entity_link_review(source),
         (Stage::Analyze, Lens::ModelReadiness) => composition::model_readiness(source),
         _ => Err("This lens is unavailable in the current engine."),
-    }?;
+    };
+    let learned = if stage == Stage::Analyze {
+        learned_finding(lens, source)
+    } else {
+        None
+    };
+    let mut findings = match (baseline, learned) {
+        (Ok(mut findings), extra) => {
+            findings.extend(extra);
+            findings
+        }
+        (Err(_), Some(finding)) => vec![finding],
+        (Err(reason), None) => return Err(reason),
+    };
     for finding in &mut findings {
         finding.stage = stage;
     }
@@ -588,6 +647,20 @@ fn reproduces_finding(
 ) -> bool {
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
         return false;
+    }
+    // A fitted lens never had a legacy form. Do not let a missing receipt,
+    // chart or substituted selection policy bypass fit verification.
+    if recomputed.is_learned_analysis() {
+        let Some(bound) = &saved.provenance else {
+            return false;
+        };
+        let mut expected = recomputed.clone();
+        expected.id.clone_from(&saved.id);
+        if let Some(p) = &mut expected.provenance {
+            p.owner.clone_from(&bound.owner);
+            p.coverage = expected.coverage;
+        }
+        return expected == *saved;
     }
     // Check the reproducible fields against the pinned source and checkpoint.
     // Older checkpoints recorded selection provenance and the run's scope roles.
@@ -810,6 +883,16 @@ pub(crate) fn numeric(value: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|value| value.abs() <= 1e100)
+}
+
+// Match the table precision before JSON persistence. Model qualification and
+// hashing use full precision, while charts must replay exactly across readers.
+fn model_mark(
+    label: impl Into<String>,
+    value: f64,
+) -> Option<fleetworks_contracts::analysis::ChartMark> {
+    let shown = serde_json::from_str::<f64>(&number(value)).ok()?;
+    fleetworks_contracts::analysis::ChartMark::numeric(label, shown)
 }
 
 fn number(value: f64) -> String {

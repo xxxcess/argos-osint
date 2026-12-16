@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use super::{
     focus_control, stage_findings, title_label, ActionButton, Exploration, MetalFinish, Phase,
-    State, StudioLesson, ViewPreferences,
+    State, StudioLesson, ViewPreferences, GUIDED_NEXT,
 };
 use crate::icons;
 use crate::presentation::{dots, lesson_heading};
@@ -17,7 +17,7 @@ use crate::views::{count_label, line, quiet};
 
 const QUESTIONS: &str = "analysis-studio-questions";
 const RESULT: &str = "analysis-studio-result";
-const NEXT_LENS: &str = "analysis-studio-next-lens";
+pub(super) const NEXT_LENS: &str = "analysis-studio-next-lens";
 const LENS_BACK: &str = "analysis-studio-lens-back";
 const START: &str = "analysis-exploration-start";
 
@@ -136,9 +136,14 @@ fn switch(page: StudioLesson, focus: impl Into<String>) -> impl Fn(&mut State, &
     }
 }
 
-pub(super) fn open_lenses(focus: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(super) fn open_lenses(
+    key: &'static str,
+    focus: &str,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     ActionButton::new("Next lens")
-        .key(NEXT_LENS)
+        .key(key)
         .icon(&icons::CHEVRON_RIGHT)
         .on_press_tx(switch(StudioLesson::NextLens, focus.to_owned()))
         .build(kit, preferences, None)
@@ -181,7 +186,7 @@ fn lens_key(lens: Lens) -> String {
     format!("analysis-studio-lens-{}", lens.id())
 }
 
-fn follow_up_lenses(snapshot: &AnalysisExploration) -> impl Iterator<Item = Lens> + '_ {
+pub(super) fn follow_up_lenses(snapshot: &AnalysisExploration) -> impl Iterator<Item = Lens> + '_ {
     let mut seen = BTreeSet::new();
     snapshot
         .context
@@ -195,7 +200,11 @@ pub(super) fn lens_focus(
     state: &State,
     exploration: &Exploration,
     snapshot: &AnalysisExploration,
+    can_start: bool,
 ) -> String {
+    if !can_start {
+        return "analysis-guided-next-lens-title".to_owned();
+    }
     if state.analysis_exploration_lens_choice_supported()
         && !exploration.reading()
         && !exploration.changing()
@@ -268,27 +277,38 @@ pub(super) fn next_lens(
     snapshot: &AnalysisExploration,
     exploration: &Exploration,
     has_questions: bool,
+    can_start: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
     let selectable = state.analysis_exploration_lens_choice_supported();
-    let choices = if selectable {
-        rune::col()
-            .role("group")
-            .label("Eligible lenses")
-            .gap(6.0)
-            .children(follow_up_lenses(snapshot).map(|lens| {
-                lens_choice(
-                    lens,
-                    &snapshot.run.job_id,
-                    exploration.reading() || exploration.changing() || exploration.retrying_start(),
+    let disabled = !can_start
+        || !selectable
+        || exploration.reading()
+        || exploration.changing()
+        || exploration.retrying_start();
+    let choices = rune::col()
+        .role("group")
+        .label("Eligible lenses")
+        .gap(6.0)
+        .children(follow_up_lenses(snapshot).map(|lens| {
+            if selectable {
+                lens_choice(lens, &snapshot.run.job_id, disabled, kit)
+            } else {
+                quiet(
+                    format!(
+                        "{} · {}",
+                        lens.label(),
+                        super::super::guide::lens_scope(lens)
+                    ),
                     kit,
                 )
-            }))
-    } else {
-        rune::col()
-    };
-    let start_label = if exploration.starting() {
+                .wrap()
+            }
+        }));
+    let start_label = if !can_start {
+        None
+    } else if exploration.starting() {
         Some("Starting exploration…")
     } else if exploration.retrying_start() {
         Some("Retry exploration")
@@ -297,18 +317,31 @@ pub(super) fn next_lens(
     } else {
         None
     };
-    let prompt = if selectable {
-        "Choose a lens to start analysis on revision"
+    let prompt = if can_start && selectable {
+        format!(
+            "Choose a lens for revision {}.",
+            snapshot.run.scope.revision
+        )
+    } else if can_start {
+        "This workstation selects the next lens automatically.".to_owned()
+    } else if crate::analysis::active(&snapshot.run) {
+        "Eligible lenses are shown below. Start another lens after the current run publishes."
+            .to_owned()
     } else {
-        "Continue with automatic selection on revision"
+        "Eligible lenses are shown below. A follow-up run is unavailable.".to_owned()
     };
     rune::col()
         .key("analysis-studio-lens-lesson")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(lesson_heading("What should you explore next?", kit))
-        .child(quiet(format!("{prompt} {}", snapshot.run.scope.revision), kit).wrap_anywhere())
+        .child(
+            lesson_heading("Next lens", kit)
+                .key("analysis-guided-next-lens-title")
+                .focusable(true)
+                .focus_ring(2.0, 2.0, kit.c.border_focus),
+        )
+        .child(quiet(prompt, kit).wrap_anywhere())
         .child(choices)
         .child(
             rune::row()
@@ -322,7 +355,7 @@ pub(super) fn next_lens(
                         .on_press_tx(if has_questions {
                             switch(StudioLesson::Questions, NEXT_LENS)
                         } else {
-                            switch(StudioLesson::Result, NEXT_LENS)
+                            switch(StudioLesson::Result, GUIDED_NEXT)
                         })
                         .build(kit, preferences, None),
                 )
@@ -441,7 +474,7 @@ pub(super) fn questions(
                 .child(rune::spacer())
                 .child(lens_focus.map_or_else(
                     || rune::row().w(76.0),
-                    |focus| open_lenses(focus, preferences, kit),
+                    |focus| open_lenses(NEXT_LENS, focus, preferences, kit),
                 )),
         )
 }

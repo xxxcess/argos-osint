@@ -237,7 +237,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
                 .is_some_and(|size| size[0] < 740.0);
             lens_page(state, lens, compact, preferences, kit, layers)
         }
-        None => return crate::data_catalog::view(state, preferences, kit),
+        None => return crate::studio_workspace::view(state, cx, kit),
     };
     crate::views::scroll(content, "analysis-data-scroll")
 }
@@ -775,7 +775,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
         .gap(8.0)
         .child(
             data_header(state, "Dataset Studio", &icons::DATA, preferences, kit).children(
-                (actors && !state.analysis_pinned_dataset()).then(|| {
+                actors.then(|| {
                     ActionButton::new("Refresh dataset")
                         .key("analysis-refresh-actors")
                         .icon(&icons::REFRESH)
@@ -888,7 +888,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 "analysis-workspace-error",
                 error,
                 "Retry profile",
-                if actors && !state.analysis_pinned_dataset() {
+                if actors {
                     State::refresh_actor_dataset
                 } else {
                     State::refresh_dataset_profile
@@ -896,14 +896,6 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 preferences,
                 kit,
             ))
-            .child(manual),
-        Load::Idle if state.analysis_pinned_dataset() => body
-            .child(
-                ActionButton::new("Load profile for this revision")
-                    .key("analysis-load-pinned-profile")
-                    .on_press(State::refresh_dataset_profile)
-                    .build(kit, preferences, None),
-            )
             .child(manual),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
@@ -970,11 +962,7 @@ pub(crate) fn pinned_product_workspace(
         .for_view(state.fixture, cx.is_reduced_motion());
     let (_, body, pickers) = product_layout(state, cx, preferences, kit, true)?;
     layers.extend(pickers);
-    let back = if state.studio_workspace.has_selected_case() {
-        "Back to investigation"
-    } else {
-        "Back to Studio"
-    };
+    let back = "Back to Studio";
     Some(
         rune::col()
             .key("studio-pinned-result")
@@ -1229,6 +1217,7 @@ fn product_overview_options(run: &AnalysisRun) -> Vec<usize> {
             Stage::Analyze
         };
         (
+            !(finding.is_learned_analysis() && finding.lens.is_none_or(|lens| lens == run.lens)),
             relationship != prefers_graph,
             finding.stage != priority_stage,
             finding.lens.is_some_and(|lens| lens != run.lens),

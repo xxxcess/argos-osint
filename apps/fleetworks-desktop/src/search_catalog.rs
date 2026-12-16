@@ -59,10 +59,7 @@ impl State {
             && self.actor_catalog_open
             && !self.bbk.data_open
             && (self.analysis.data.is_none()
-                || matches!(
-                    self.workspace_destination,
-                    Some(WorkspaceRoute::Actors | WorkspaceRoute::Collections)
-                ))
+                || matches!(self.workspace_destination, Some(WorkspaceRoute::Actors)))
     }
 
     pub(crate) fn open_actor_catalog(&mut self, tx: &mut Tx) {
@@ -278,6 +275,8 @@ mod tests {
         runtime.reduced_motion = true;
         runtime.frame(0.0);
         assert!(runtime.find("data-name-filter").is_some());
+        runtime.update(|_, tx| tx.scroll_into_view(ACTOR_CATALOG_TRIGGER));
+        runtime.frame(0.01);
         let (x, y) = runtime
             .find("search-category-actors")
             .expect("Actors avatar");

@@ -164,3 +164,16 @@ omitted the matching file for nine competing-host positives. Under the separate
 retention and chronology stress, the same bounds omitted 125 of 200 positive
 links. Each refit scored 275/400 in that stratum. Test a bounded causal summary
 against an equal-cost control before considering a runtime change.
+
+### Matched history replay
+
+`python3 tools/watch-trainer/history_comparison.py` compares cue retention on
+the 400 open chronology cases. It runs the current arrival-and-age window and
+gives the bounded summary and a larger arrival-order buffer the same 64 KiB
+ceiling. The receipt reports peak retained Python object bytes for each arm.
+Packaged runtime memory and policy selection require separate measurements.
+
+`test_history_comparison.py` exercises the owner and collection epoch boundary,
+arrival and timestamp cutoffs, known job attribution, missing coverage, and
+eviction under the shared budget. The replay measures visibility of prior
+observations. The bundled policy and deterministic warnings are unchanged.

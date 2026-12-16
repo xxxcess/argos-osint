@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Contributing](contributing.md) · [Versioning](versioning.md)
 
-The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects checks, calls GSD Nightly Core and UI, and gates publication. Feature and fix PRs into `dev`, `nightly` or `main` run all selected non-native checks together on creation and every pushed update. Automatic PR verification excludes Linux and macOS app builds. Every push to `nightly`, `dev` or `main` builds Linux x86_64, Intel Mac and Apple Silicon packages. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Artifact identities](versioning.md#artifact-and-channel-identities)
+The [Fleetworks workflow](../../../.github/workflows/fleetworks.yml) selects checks, calls GSD Nightly Core and UI, and gates publication. Feature and fix PRs into `dev`, `nightly` or `main` run all selected non-native checks together on creation and every pushed update. Automatic PR verification excludes Linux and macOS app builds. Pushes to `nightly`, `dev` and `main` build Linux x86_64, Intel Mac and Apple Silicon packages. A new Nightly push cancels the older Nightly run, including its other checks. Verify only the current Nightly tip and never retry superseded runs. Nightly and Dev prereleases use `vX.Y.Z-nightly.N.gSHA` and `vX.Y.Z-dev.N.gSHA`. Production on `main` uses `vX.Y.Z`. [Artifact identities](versioning.md#artifact-and-channel-identities)
 
 [![Events, selected checks and channel publication](../../diagrams/ci-scopes.svg)](../../diagrams/ci-scopes.html)
 

@@ -75,7 +75,12 @@ concurrency:
         (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) ||
         (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) ||
         (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard') }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # Keep the existing branch group so the first new Nightly push also
+  # supersedes a run started under the previous policy. A retry must not
+  # interrupt a newer push. Dev and production still finish in order.
+  cancel-in-progress: >-
+    ${{ github.event_name != 'push' ||
+        (github.ref == 'refs/heads/nightly' && github.run_attempt == 1) }}
 
 env:
   FLEETWORKS_STAGE: ${{ github.event_name == 'pull_request' && 'review' || 'standard' }}
@@ -256,6 +261,13 @@ jobs:
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/nightly ]]; then
+            current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq '.object.sha')
+            if [[ "$current" != "$FLEETWORKS_HEAD" ]]; then
+              echo "::error::Nightly has moved. Refusing to package a superseded revision."
+              exit 1
+            fi
+          fi
           if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" =~ ^(dev|nightly|main)$ ]]; then
             echo 'target=standard' >> "$GITHUB_OUTPUT"
             exit 0
@@ -917,7 +929,7 @@ jobs:
         inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' ||
         github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
-    if: always() && needs.scope.result != 'skipped' && needs.scope.outputs.target != 'unsupported' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result != 'skipped' && needs.scope.outputs.target != 'unsupported' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1014,7 +1026,7 @@ jobs:
   macos_checks:
     name: Fleetworks Mac checks
     needs: [scope, gsd_ui_macos, inbox_qa_embedded_macos]
-    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -1051,7 +1063,7 @@ jobs:
   release_images:
     name: Verified release image staging / Linux ${{ matrix.arch }}
     needs: [scope, source_checks, macos_checks]
-    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
     permissions:
       contents: read
       packages: write
@@ -1135,7 +1147,7 @@ jobs:
   release_images_nightly:
     name: Verified nightly release image staging (${{ needs.scope.outputs.automatic_image_builder }}) / Linux ${{ matrix.arch }}
     needs: [scope, source_checks, macos_checks]
-    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
     permissions:
       contents: read
       packages: write
@@ -1157,7 +1169,7 @@ jobs:
   prepublish:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
     needs: [scope, source_checks, macos_checks, release_images, release_images_nightly]
-    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - name: Require source checks and every selected release image
@@ -1184,7 +1196,7 @@ jobs:
   publish:
     name: Publish verified version and channel
     needs: [scope, prepublish]
-    if: always() && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
     environment: ${{ github.ref == 'refs/heads/nightly' && 'fleetworks-release-images' || 'fleetworks-stable-release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1269,7 +1281,7 @@ jobs:
   verification:
     name: ${{ github.event_name == 'pull_request' && 'Fleetworks branch verification' || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
-    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - name: Require every selected check and publication

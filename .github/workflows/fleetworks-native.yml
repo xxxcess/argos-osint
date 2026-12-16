@@ -122,7 +122,7 @@ jobs:
         with:
           key: desktop-${{ inputs.target }}-${{ steps.pin.outputs.version }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml') }}
           workspaces: . -> target/agents
-          cache-on-failure: true
+          cache-on-failure: ${{ github.event_name != 'push' || github.ref != 'refs/heads/nightly' }}
           save-if: >-
             ${{ github.event_name == 'push' ||
                 (github.event_name == 'pull_request' &&
@@ -466,7 +466,7 @@ jobs:
           retention-days: 14
       - name: Retain real-view evidence and original failures
         id: evidence
-        if: always()
+        if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Fleetworks-macOS-Desktop-Verification-${{ inputs.target }}-${{ inputs.expected-head }}-${{ github.run_id }}.${{ github.run_attempt }}

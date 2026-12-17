@@ -509,8 +509,9 @@ fn hourly_traffic_pairs_follow_the_sent_then_received_legend() {
     for label in [
         "○ Sent",
         "● Received",
-        "187200000 → 32760000",
-        "10104000 → 1456000",
+        "MB",
+        "187.2 → 32.76",
+        "10.104 → 1.456",
     ] {
         assert!(
             app.elements()

@@ -156,7 +156,7 @@ pub(crate) struct StudioView {
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) compare_counts: bool,
-    pub(crate) combine_fields: bool;
+    pub(crate) combine_fields: bool,
     pub(crate) selected_mark: Option<usize>,
     pub(crate) graph_node: Option<String>,
     pub(crate) graph_origin: Option<String>,
@@ -726,7 +726,7 @@ impl State {
     }
 
     pub(crate) fn close_studio_inspector(&mut self, tx: &mut Tx) {
-        self.restore_studio_scroll(tx);
+        // Inline evidence shares the page scroll. Reveal the original control on return.
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.studio.leave_evidence(tx);
         }

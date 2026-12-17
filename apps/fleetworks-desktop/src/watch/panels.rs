@@ -450,9 +450,11 @@ impl View<'_> {
             Screen::Replay,
             None,
         ));
-        left = left
-            .children(self.inspector())
-            .child(self.records(title, &records, Screen::Investigation));
+        left = left.children(self.inspector()).child(self.records(
+            title,
+            &records,
+            Screen::Investigation,
+        ));
         stack()
             .child(self.panel(left))
             .child(crate::guided::evidence(right, kit))
@@ -977,7 +979,8 @@ impl View<'_> {
                                     MetalFinish::Gunmetal
                                 })
                                 .on_press_tx(move |s: &mut State, tx| {
-                                    if let Some(InspectorTarget::Interval { .. }) = s.watch.inspector
+                                    if let Some(InspectorTarget::Interval { .. }) =
+                                        s.watch.inspector
                                     {
                                         s.close_vigil_inspector(tx);
                                     }

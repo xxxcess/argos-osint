@@ -4,6 +4,8 @@ use crate::theme::hex;
 use rune::{El, Tx};
 use rune_kit::Kit;
 
+pub(crate) const ACCENT: &str = "#48E5DC";
+pub(crate) const SELECTED: &str = "#103236";
 pub(crate) const INK: &str = "#EFF5FF";
 pub(crate) const MUTED: &str = "#A3B7CE";
 
@@ -100,8 +102,7 @@ impl Surface {
         action: impl Fn(&mut State, &mut Tx) + 'static,
     ) -> El {
         let accent = match self {
-            Self::Studio => "#48E5DC",
-            Self::Vigil => "#ABB3FF",
+            Self::Studio | Self::Vigil => ACCENT,
             Self::Bbk => "#FFCA77",
         };
         rune::row()
@@ -201,15 +202,15 @@ impl Review<'_> {
             Surface::Studio => (
                 "DATASET STUDIO",
                 "FINDINGS",
-                "#48E5DC",
-                "#103236",
+                ACCENT,
+                SELECTED,
                 &["Ingest", "Understand", "Explore", "Verify", "Products"],
             ),
             Surface::Vigil => (
                 "VIGIL",
                 "OBSERVATIONS",
-                "#ABB3FF",
-                "#252A49",
+                ACCENT,
+                SELECTED,
                 &["Current", "Patterns", "Investigate", "Replay"],
             ),
             Surface::Bbk => (

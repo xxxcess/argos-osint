@@ -622,7 +622,13 @@ jobs:
             --scene analysis-exploration-explore --scene analysis-exploration-verify \
             --scene analysis-studio-assistant --scene analysis-studio-explore \
             --scene analysis-product-text-review --scene analysis-product-spectrum-projection \
-            --scene watch-replay --scene bbk-studio-why
+            --scene watch-replay --scene bbk-studio-why --scene watch-studio --scene watch-graph \
+            --script "watch-replay=$scripts/guided-vigil.json" \
+            --script-expect-key watch-replay=guided-review \
+            --script "watch-studio=$scripts/guided-vigil.json" \
+            --script-expect-key watch-studio=guided-review \
+            --script "watch-graph=$scripts/guided-vigil.json" \
+            --script-expect-key watch-graph=guided-review
 
           sizes=(--size 1364x1024 --size 1280x800 --size 640x480)
           capture_guided_views histogram "${sizes[@]}" \

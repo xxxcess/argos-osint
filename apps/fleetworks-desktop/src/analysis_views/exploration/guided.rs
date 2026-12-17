@@ -8,8 +8,7 @@ use super::*;
 use crate::theme::hex;
 use fleetworks_contracts::analysis::Lens;
 
-use crate::guided::review::{button, cap, label, INK, MUTED, PANEL, STROKE};
-const ACCENT: &str = "#48E5DC";
+use crate::guided::review::{button, cap, label, ACCENT, INK, MUTED, PANEL, STROKE};
 
 fn edit(state: &mut State, f: impl FnOnce(&mut StudioView)) {
     if let Some(e) = &mut state.analysis.exploration {

@@ -241,3 +241,111 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
     body.child(panel(cost, preferences))
         .child(crate::guided::evidence(timings, kit))
 }
+
+pub(super) fn guided(state: &crate::app::State, width: f32, kit: &Kit) -> Option<El> {
+    use crate::guided::review::{Item, Review, Surface};
+    let lab = &state.bbk.lab;
+    let report = lab.report.as_ref()?;
+    let totals = &report.totals[index(lab.mode)];
+    if totals.finished() == 0 || lab.error.is_some() || lab.request.is_some() {
+        return None;
+    }
+    let selection = &state.bbk.guide;
+    if !selection.open {
+        return Some(Surface::Bbk.enter(kit));
+    }
+    let timing = report.evaluation.as_ref().and_then(|e| {
+        e.modes
+            .iter()
+            .find(|m| m.mode == lab.mode && m.decisions.iter().all(|n| *n > 0))
+    });
+    let latency = selection.secondary && timing.is_some();
+    let mut items = Vec::new();
+    let source = format!(
+        "{} · {} mirrored pairs · {} completed · {} incomplete",
+        lab.mode.label(),
+        totals.pairs,
+        totals.finished(),
+        totals.truncated
+    );
+    for (i, name) in [report.candidate.as_str(), "Planner", "Draw"]
+        .into_iter()
+        .enumerate()
+    {
+        let (value, display, note) = if let Some(t) = timing.filter(|_| latency) {
+            if i == 2 {
+                break;
+            }
+            let ms = t.p95_decision_us[i] as f64 / 1000.0;
+            (
+                ms,
+                format!("{ms} ms"),
+                format!("p95 across {} decisions", t.decisions[i]),
+            )
+        } else {
+            let count = if i == 2 { totals.draws } else { totals.wins[i] };
+            (
+                f64::from(count),
+                count.to_string(),
+                format!("Of {} completed games", totals.finished()),
+            )
+        };
+        items.push(Item {
+            id: i.to_string(),
+            name: name.to_owned(),
+            value,
+            display,
+            note,
+            source: source.clone(),
+        });
+    }
+    let review = Review {
+        surface: Surface::Bbk,
+        selection,
+        title: "BBK · Laboratory",
+        lens: if latency {
+            "Decision latency"
+        } else {
+            "Laboratory"
+        },
+        stage: 3,
+        question: if latency {
+            "How long did the policies take to decide?"
+        } else {
+            "How did the two policies compare?"
+        },
+        instruction: if latency {
+            "Compare p95 decision time under the same test budget."
+        } else {
+            "Compare wins and draws across completed games."
+        },
+        unit: lab.mode.label(),
+        method: if latency {
+            "Read the recorded 95th percentile for each policy."
+        } else {
+            "Count wins and draws across completed games in mirrored pairs."
+        },
+        caveat: if latency {
+            "The neural clock includes worker transport."
+        } else {
+            "Incomplete games are excluded. A small sample cannot establish superiority."
+        },
+        rows: &items,
+    };
+    let next = timing.map(|_| {
+        Surface::Bbk.advance(
+            "review-continue",
+            if latency {
+                "Outcomes   →"
+            } else {
+                "Decision latency   →"
+            },
+            kit,
+            move |s, _| {
+                s.bbk.guide.secondary = !latency;
+                s.bbk.guide.selected = None;
+            },
+        )
+    });
+    Some(review.page(width - 40.0, kit, None, next))
+}

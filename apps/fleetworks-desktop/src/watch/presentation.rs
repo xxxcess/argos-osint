@@ -545,6 +545,14 @@ impl View<'_> {
         {
             body = body.child(quiet("Learning a baseline for this interface.", self.kit));
         }
+        if !watch.writing() && watch.inspector.is_none() && !stale && watch.error.is_none() {
+            if let Some(review) = self.guided_review() {
+                if watch.guide.open {
+                    return stack().child(review);
+                }
+                body = body.child(review);
+            }
+        }
         let stage = match self.screen {
             Screen::Warnings | Screen::Files | Screen::Network => Some(0),
             Screen::Studio => Some(1),

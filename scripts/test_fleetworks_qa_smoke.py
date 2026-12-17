@@ -9,6 +9,35 @@ from unittest.mock import Mock, patch
 import fleetworks_qa_smoke as smoke
 
 
+class ThreadHistoryTests(unittest.TestCase):
+    def test_live_deleted_and_disabled_scopes_have_distinct_history_contracts(self):
+        source = smoke.source_thread({"kind": "readiness", "id": "gateway"}, "gateway-1")
+        deleted = smoke.source_thread({"kind": "readiness", "id": "search"}, "search-1")
+        general = smoke.GENERAL_THREAD
+        disabled = False
+        rejections = []
+
+        def request(path, scope=None, *, expected=200):
+            if path == "threads":
+                return [] if disabled else [{"scope": source}, {"scope": general}]
+            self.assertEqual(path, "thread_history")
+            if scope == deleted or (disabled and scope == source):
+                self.assertEqual(expected, 503 if disabled else 404)
+                rejections.append(expected)
+                return None
+            self.assertEqual(expected, 200)
+            if disabled:
+                self.assertEqual(scope, general)
+                return []
+            return [{"turn_id": scope["kind"], "thread": scope, "reply": "Retained reply"}]
+
+        smoke.verify_thread_history(request, source, deleted,
+                                    {"source": [source["kind"]], "general": [general["kind"]]})
+        disabled = True
+        smoke.verify_disabled_threads(request, source)
+        self.assertEqual(rejections, [404, 503])
+
+
 class MissingPackTests(unittest.TestCase):
     def run_probe(self, *, effective=None, latest=None, threads=None, workers=None):
         unavailable = {"enabled": True, "phase": "unavailable", "availability_reason": "pack_missing",

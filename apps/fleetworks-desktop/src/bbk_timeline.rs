@@ -3,6 +3,7 @@
 //! Playback reads recorded end-of-turn snapshots and events only. It never computes
 //! randomness, spends AP or runs Auto pilot. "Resume current game" opens the live head.
 
+mod guide;
 pub(crate) mod interpretation;
 mod positions;
 
@@ -318,12 +319,22 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         );
     }
     if state.bbk.lab.open {
-        return crate::bbk::lab::view(state, kit, preferences);
+        return crate::bbk::lab::view(
+            state,
+            kit,
+            preferences,
+            cx.layout_size("page-content").unwrap_or([640.0, 480.0])[0],
+        );
     }
     let body = if state.bbk.timeline.is_some() {
         timeline(state, cx, preferences, kit)
     } else {
-        sessions(state, preferences, kit)
+        sessions(
+            state,
+            preferences,
+            kit,
+            cx.layout_size("page-content").unwrap_or([640.0, 480.0])[0],
+        )
     };
     crate::views::scroll(body, "bbk-data-scroll")
 }
@@ -336,7 +347,7 @@ pub(crate) fn replay_steps(active: usize, kit: &Kit) -> El {
     )
 }
 
-fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
     let destination = state.page == Page::Bbk;
     let mut body = rune::col()
         .key("bbk-sessions")
@@ -401,6 +412,10 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             );
         }
         Load::Ready(rows) => {
+            if state.bbk.guide.open {
+                return guide::sessions(state, rows, width, kit);
+            }
+            body = body.child(crate::guided::review::Surface::Bbk.enter(kit));
             body = body
                 .child(heading(format!("Sessions · {} loaded", rows.len()), kit).role("heading"));
             let mut list = rune::col()
@@ -781,6 +796,15 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         return notice.child(replay_actions);
     };
     let turn = chapter.selected;
+    if state.bbk.timeline_error.is_none() && timeline.unavailable_turn.is_none() {
+        if state.bbk.guide.open {
+            if let Some(guide) = guide::replay(state, timeline, turn, width, preferences, kit) {
+                return guide;
+            }
+        } else {
+            body = body.child(crate::guided::review::Surface::Bbk.enter(kit));
+        }
+    }
     let review = interpretation::Review::new(turn, timeline);
     let preview = review.preview();
     let mut projected = preview.map(|(view, _, _)| view.clone());

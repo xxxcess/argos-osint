@@ -1,63 +1,15 @@
 //! A single finding, its interactive visual, and the evidence for the active mark.
 mod bars;
+mod coverage;
 mod links;
+mod verify;
 
 use super::*;
 use crate::theme::hex;
 use fleetworks_contracts::analysis::Lens;
 
-const INK: &str = "#EFF5FF";
-const MUTED: &str = "#A3B7CE";
+use crate::guided::review::{button, cap, label, INK, MUTED, PANEL, STROKE};
 const ACCENT: &str = "#48E5DC";
-const STROKE: &str = "#29384B";
-const PANEL: &str = "#101926";
-
-fn label(text: impl Into<String>, size: f32, weight: f32, color: &str, kit: &Kit) -> El {
-    rune::text(text.into())
-        .font(rune::TextStyle {
-            size,
-            weight,
-            line_height: (size * 1.31).round(),
-            tracking: if size <= 11.0 {
-                1.1
-            } else if size >= 20.0 {
-                -0.45
-            } else {
-                0.0
-            },
-            ..if weight < 600.0 {
-                kit.ty.body
-            } else {
-                kit.ty.body_medium
-            }
-        })
-        .color(hex(color))
-        .min_w(0.0)
-        .wrap_anywhere()
-}
-
-fn cap(name: &str, kit: &Kit) -> El {
-    label(name, 11.0, 650.0, MUTED, kit)
-}
-
-fn button(key: &str, name: &str, kit: &Kit, action: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    rune::row()
-        .key(key.to_owned())
-        .label(name.to_owned())
-        .role("button")
-        .focusable(true)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .cursor(rune::Cursor::Pointer)
-        .hover(kit.c.hover)
-        .press(kit.c.pressed)
-        .center()
-        .min_h(37.0)
-        .px(12.0)
-        .radius(7.0)
-        .border(1.0, hex("#3B5064"))
-        .on_press_tx(action)
-        .child(label(name, 14.0, 500.0, INK, kit))
-}
 
 fn edit(state: &mut State, f: impl FnOnce(&mut StudioView)) {
     if let Some(e) = &mut state.analysis.exploration {
@@ -77,7 +29,7 @@ fn pick(index: usize) -> impl Fn(&mut State, &mut Tx) + Copy {
         let Some(&(finding, selected)) = stage_findings(s, phase).get(e.review_step) else {
             return;
         };
-        let mark = if s.run.lens == Lens::EntityLinkReview {
+        let mark = if matches!(s.run.lens, Lens::EntityLinkReview | Lens::Nexus) {
             let Some(mark) = links::source_indices(selected).get(index).copied() else {
                 return;
             };
@@ -99,7 +51,7 @@ fn supports(lens: Lens, f: &Finding) -> bool {
         return false;
     }
     match lens {
-        Lens::EntityLinkReview => !links::options(f).is_empty(),
+        Lens::EntityLinkReview | Lens::Nexus => !links::options(f).is_empty(),
         Lens::ChangeInvestigation => f.chart.as_ref().is_some_and(|c| {
             c.kind == ChartKind::Paired
                 && !c.marks.is_empty()
@@ -107,12 +59,19 @@ fn supports(lens: Lens, f: &Finding) -> bool {
                     .iter()
                     .all(|m| m.comparison.is_some() && m.section.is_none())
         }),
-        Lens::ModelReadiness => f.chart.as_ref().is_some_and(|c| {
-            c.kind == ChartKind::Bars
+        Lens::Spectrum
+        | Lens::Sentinel
+        | Lens::Ensemble
+        | Lens::Pulse
+        | Lens::Oracle
+        | Lens::ModelReadiness => f.chart.as_ref().is_some_and(|c| {
+            matches!(c.kind, ChartKind::Bars | ChartKind::Line)
                 && !c.marks.is_empty()
-                && c.marks
-                    .iter()
-                    .all(|m| m.value.as_f64().is_some_and(|n| n >= 0.0))
+                && c.marks.iter().all(|m| {
+                    m.section.is_none()
+                        && m.comparison.is_none()
+                        && m.value.as_f64().is_some_and(|n| n >= 0.0)
+                })
         }),
         _ => false,
     }
@@ -120,20 +79,65 @@ fn supports(lens: Lens, f: &Finding) -> bool {
 
 pub(super) fn active(e: &Exploration, s: &AnalysisExploration) -> bool {
     let phase = e.review_phase.unwrap_or_else(|| Phase::current(&s.run));
+    if e.viewing_guided_history()
+        || e.show_guided_history
+        || (e.studio.combine_fields && !e.studio.guide.open)
+        || e.studio.lesson != StudioLesson::Result
+    {
+        return false;
+    }
+    if e.studio.guide.open && coverage::available(s, phase) {
+        return true;
+    }
+    let primary = matches!(
+        s.run.lens,
+        Lens::ModelReadiness | Lens::EntityLinkReview | Lens::ChangeInvestigation
+    );
     !e.studio.full_controls
-        && !e.viewing_guided_history()
-        && !e.show_guided_history
-        && !e.studio.combine_fields
-        && e.studio.lesson == StudioLesson::Result
-        && matches!(phase, Phase::Explore | Phase::Verify)
+        && (e.studio.guide.open || primary && matches!(phase, Phase::Explore | Phase::Verify))
         && stage_findings(s, phase)
             .get(e.review_step)
             .is_some_and(|(_, f)| supports(s.run.lens, f))
 }
 
+fn navigate(state: &mut State, phase: Phase, tx: &mut Tx) {
+    // Phase ordering may change. Carry only the same saved finding and mark.
+    let carry = state.analysis.exploration.as_ref().and_then(|e| {
+        let s = e.displayed_snapshot()?;
+        let current = e.review_phase.unwrap_or_else(|| Phase::current(&s.run));
+        let index = stage_findings(s, current).get(e.review_step)?.0;
+        let step = stage_findings(s, phase)
+            .iter()
+            .position(|(i, _)| *i == index)?;
+        Some((step, index, e.studio.selected_mark))
+    });
+    state.select_analysis_stage(phase, tx);
+    if let Some((step, index, mark)) = carry {
+        state.select_studio_finding(phase, step, tx);
+        if let Some(mark) = mark {
+            state.select_studio_mark(index, mark, None, tx);
+        }
+    }
+    edit(state, |v| {
+        v.guide = Default::default();
+        v.guide.open = true;
+        v.full_controls = false;
+        v.show_menu = false;
+    });
+}
+
 impl State {
     pub(crate) fn guided_canvas(&self) -> bool {
-        self.workspace_route() == crate::workspace_navigation::WorkspaceRoute::Studio
+        use crate::workspace_navigation::WorkspaceRoute;
+        if self.watch.visible() && self.watch.guide.open {
+            return true;
+        }
+        if self.bbk.guide.open
+            && (self.workspace_route() == WorkspaceRoute::Bbk || self.bbk.data_open)
+        {
+            return true;
+        }
+        self.workspace_route() == WorkspaceRoute::Studio
             && self
                 .analysis
                 .exploration
@@ -142,8 +146,16 @@ impl State {
     }
 }
 
-pub(super) fn entry_control(s: &AnalysisExploration, kit: &Kit) -> Option<El> {
-    let phase = if s.run.lens == Lens::ChangeInvestigation {
+pub(super) fn entry_control(s: &AnalysisExploration, selected: Phase, kit: &Kit) -> Option<El> {
+    if coverage::available(s, selected) {
+        return Some(crate::guided::review::Surface::Studio.enter(kit));
+    }
+    let phase = if !matches!(
+        s.run.lens,
+        Lens::ChangeInvestigation | Lens::ModelReadiness | Lens::EntityLinkReview
+    ) {
+        selected
+    } else if s.run.lens == Lens::ChangeInvestigation {
         Phase::Explore
     } else {
         Phase::Verify
@@ -159,11 +171,13 @@ pub(super) fn entry_control(s: &AnalysisExploration, kit: &Kit) -> Option<El> {
         "Guided analysis",
         kit,
         move |state, tx| {
-            state.select_analysis_stage(phase, tx);
+            navigate(state, phase, tx);
             state.select_studio_finding(phase, step, tx);
             edit(state, |v| {
                 v.full_controls = false;
+                v.guide.open = true;
                 v.filter = None;
+                v.combine_fields = false;
                 v.table = false;
                 v.show_filters = false;
                 v.show_findings = false;
@@ -249,7 +263,7 @@ fn stages(phase: Phase, live: Phase, compact: bool, kit: &Kit) -> El {
                 .focusable(true)
                 .focus_ring(2.0, 2.0, kit.c.border_focus)
                 .cursor(rune::Cursor::Pointer)
-                .on_press_tx(move |state: &mut State, tx| state.select_analysis_stage(p, tx));
+                .on_press_tx(move |state: &mut State, tx| navigate(state, p, tx));
         }
         rail = rail.child(item.disabled(p > live));
     }
@@ -454,8 +468,11 @@ fn fact(value: &str, note: &str, primary: bool, kit: &Kit) -> El {
 fn evidence(f: &Finding, choice: &(String, String), pos: usize, compact: bool, kit: &Kit) -> El {
     let mut value = choice.1.clone();
     let mut note = "Candidate pair".to_owned();
-    if let Some(chart) = &f.chart {
-        let mark = &chart.marks[pos];
+    if let Some((chart, mark)) = f
+        .chart
+        .as_ref()
+        .and_then(|c| c.marks.get(pos).map(|m| (c, m)))
+    {
         note = if let Some(total) = mark.denominator {
             format!("{} of {total} · {}", mark.value, chart.unit)
         } else {
@@ -535,9 +552,20 @@ fn evidence(f: &Finding, choice: &(String, String), pos: usize, compact: bool, k
         )
 }
 
-fn footer(phase: Phase, live: Phase, compact: bool, kit: &Kit) -> El {
+fn footer(phase: Phase, live: Phase, lens: Lens, compact: bool, kit: &Kit) -> El {
     let (back, next, go, step) = if phase == Phase::Explore {
-        (Phase::Initialize, Phase::Verify, "Verify change", 3)
+        (
+            Phase::Initialize,
+            Phase::Verify,
+            if lens == Lens::ChangeInvestigation {
+                "Verify change"
+            } else {
+                "Verify"
+            },
+            3,
+        )
+    } else if phase == Phase::Publish {
+        (Phase::Verify, Phase::Publish, "Open product", 5)
     } else {
         (Phase::Explore, Phase::Publish, "See products", 4)
     };
@@ -550,7 +578,7 @@ fn footer(phase: Phase, live: Phase, compact: bool, kit: &Kit) -> El {
             "guided-back",
             &format!("‹   {}", back.label()),
             kit,
-            move |state, tx| state.select_analysis_stage(back, tx),
+            move |state, tx| navigate(state, back, tx),
         ))
         .child(gap());
     if !compact {
@@ -573,7 +601,13 @@ fn footer(phase: Phase, live: Phase, compact: bool, kit: &Kit) -> El {
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .focus_ring(2.0, 2.0, kit.c.border_focus)
-                .on_press_tx(move |state: &mut State, tx| state.select_analysis_stage(next, tx))
+                .on_press_tx(move |state: &mut State, tx| {
+                    if phase == Phase::Publish {
+                        state.open_analysis_exploration_product(tx)
+                    } else {
+                        navigate(state, next, tx)
+                    }
+                })
                 .fill(hex(ACCENT))
                 .radius(7.0)
                 .px(13.0)
@@ -597,6 +631,13 @@ pub(super) fn render(
 ) -> El {
     let live = Phase::current(&s.run);
     let phase = e.review_phase.unwrap_or(live);
+    if coverage::available(s, phase) {
+        let mut page = rune::col().w_full();
+        if state.analysis_can_cancel(s.run.status) {
+            page = page.child(cancel_action(e, preferences, kit));
+        }
+        return page.child(coverage::page(e, s, phase, width, kit));
+    }
     let (index, f) = stage_findings(s, phase)[e.review_step];
     let lens = s.run.lens;
     let view = &e.studio;
@@ -604,7 +645,7 @@ pub(super) fn render(
     let compact = w < 850.0;
     let pad = if compact { 14.0 } else { 25.0 };
     let plot = w - 2.0 * pad - 2.0;
-    let choices = if lens == Lens::EntityLinkReview {
+    let choices = if matches!(lens, Lens::EntityLinkReview | Lens::Nexus) {
         links::options(f)
     } else {
         f.chart
@@ -613,7 +654,7 @@ pub(super) fn render(
             .map(|m| (m.label.clone(), m.value.to_string()))
             .collect()
     };
-    let pos = if lens == Lens::EntityLinkReview {
+    let pos = if matches!(lens, Lens::EntityLinkReview | Lens::Nexus) {
         let indices = links::source_indices(f);
         view.selected_mark
             .and_then(|i| {
@@ -688,6 +729,7 @@ pub(super) fn render(
                     |state, tx| {
                         edit(state, |v| {
                             v.full_controls = true;
+                            v.guide = Default::default();
                             v.show_menu = false;
                             v.show_filters = false;
                             v.focus = false;
@@ -723,7 +765,14 @@ pub(super) fn render(
         && f.chart
             .as_ref()
             .is_some_and(|c| c.unit == "Values recorded after cutoff");
-    let badge = if cutoff && !f.limitations.is_empty() {
+    let comparison = (phase == Phase::Verify && lens == Lens::ChangeInvestigation)
+        .then(|| verify::columns(f, pos, kit))
+        .flatten();
+    let badge = if comparison.is_some() {
+        "VERIFY CHANGE".into()
+    } else if phase == Phase::Publish {
+        "PUBLISHED".into()
+    } else if cutoff && !f.limitations.is_empty() {
         "NEEDS INPUT".to_string()
     } else {
         lens.label().to_uppercase()
@@ -760,7 +809,15 @@ pub(super) fn render(
         tags = tags.child(gap());
     }
     tags = tags.child(label(meta, 13.0, 450.0, MUTED, kit));
+    let title = if view.combine_fields && !view.table {
+        "Which fields share the same distribution?".to_owned()
+    } else if comparison.is_some() {
+        format!("Can the change for {} be reproduced?", choices[pos].0)
+    } else {
+        f.title.clone()
+    };
     let prompt = match lens {
+        _ if comparison.is_some() => "Inspect the counts and totals behind the reported means.",
         Lens::ChangeInvestigation
             if f.chart.as_ref().and_then(|c| c.x_label.as_deref()) == Some("region")
                 && f.method.starts_with("Weekly mean") =>
@@ -783,21 +840,62 @@ pub(super) fn render(
         .gap(8.0)
         .child(tags)
         .child(
-            label(&f.title, if compact { 21.0 } else { 31.0 }, 700.0, INK, kit)
+            label(title, if compact { 21.0 } else { 31.0 }, 700.0, INK, kit)
                 .role("heading")
-                .key("analysis-exploration-heading"),
+                .key(if view.combine_fields && !view.table {
+                    "guided-combined-heading"
+                } else {
+                    "analysis-exploration-heading"
+                }),
         )
         .child(label(prompt, 14.5, 450.0, MUTED, kit));
+    let combined = if lens == Lens::Spectrum && !view.table {
+        combined::view(
+            &stage_findings(s, phase),
+            e.review_step,
+            phase,
+            view,
+            plot,
+            preferences,
+            kit,
+        )
+    } else {
+        None
+    };
     let visual = if view.table {
         finding_table(f, f.chart.as_ref(), index, view, plot, true, kit)
-    } else if lens == Lens::EntityLinkReview {
+    } else if let Some(plot) = comparison {
+        plot
+    } else if matches!(lens, Lens::EntityLinkReview | Lens::Nexus) {
         links::graph(f, pos, plot, kit)
     } else if let Some(chart) = &f.chart {
-        bars::graph(chart, pos, plot, kit)
+        if chart.kind == ChartKind::Line {
+            finding_visual(
+                s,
+                phase,
+                &stage_findings(s, phase),
+                e.review_step,
+                index,
+                f,
+                plot,
+                false,
+                view,
+                preferences,
+                kit,
+            )
+        } else {
+            bars::graph(chart, pos, plot, kit)
+        }
     } else {
         rune::col()
     };
-    body = body.child(rune::col().w_full().pt(9.0).child(visual));
+    let showing_combined = view.combine_fields && combined.is_some();
+    if let Some(combined) = combined {
+        body = body.child(combined);
+    }
+    if !showing_combined {
+        body = body.child(rune::col().w_full().pt(9.0).child(visual));
+    }
     card = card
         .child(body)
         .child(rule())
@@ -834,7 +932,7 @@ pub(super) fn render(
             )
             .child(rule());
     }
-    page = page.child(card.child(footer(phase, live, compact, kit)));
+    page = page.child(card.child(footer(phase, live, lens, compact, kit)));
     rune::row().w_full().child(gap()).child(page).child(gap())
 }
 

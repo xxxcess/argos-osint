@@ -3,6 +3,8 @@
 
 mod current;
 mod fixtures;
+mod guide;
+mod guide_charts;
 mod panels;
 mod presentation;
 mod replay;
@@ -102,6 +104,7 @@ struct LaunchPoint {
 
 #[derive(Default)]
 pub(crate) struct WatchState {
+    pub(crate) guide: crate::guided::review::Selection,
     screen: Option<Screen>,
     selected: Option<u64>,
     workspace: bool,
@@ -146,6 +149,7 @@ impl WatchState {
 
     pub(crate) fn leave(&mut self) {
         self.screen = None;
+        self.guide = Default::default();
         self.workspace = false;
         self.selected = None;
         self.search = TextEdit::new("");
@@ -632,6 +636,7 @@ impl State {
         if self.watch.selected != selected {
             self.watch.reset_exact();
         }
+        self.watch.guide = Default::default();
         self.watch.screen = Some(screen);
         self.watch.graph_origin = (screen == Screen::Graph).then_some(selected).flatten();
         self.watch.selected = selected;

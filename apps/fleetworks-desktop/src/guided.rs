@@ -1,5 +1,7 @@
 //! Shared, presentation-only controls for guided investigations.
 
+pub(crate) mod review;
+
 use chrono::DateTime;
 use chrono::Local;
 use rune::El;

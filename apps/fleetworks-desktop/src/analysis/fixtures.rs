@@ -508,6 +508,13 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
             Lens::ChangeInvestigation,
             "A date, region, and duration support a weekly comparison.",
         ),
+        "studio-combined-fields" => (
+            "delivery_checks.csv",
+            &["address_ok", "route_ok", "on_time", "reviewed"][..],
+            8,
+            Lens::Spectrum,
+            "Compare the recorded outcomes of three delivery checks.",
+        ),
         "studio-suppliers" => (
             "suppliers.csv",
             &["id", "name", "address", "tax_id", "contact_domain"][..],
@@ -534,6 +541,12 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         count,
     );
     let mut findings = match lens {
+        Lens::Spectrum => vec![
+            supplier_distribution("address_ok", &[("Yes", 6), ("No", 2)]),
+            supplier_distribution("route_ok", &[("Yes", 6), ("No", 2)]),
+            supplier_distribution("on_time", &[("No", 5), ("Yes", 3)]),
+            supplier_distribution("reviewed", &[("Pending", 6), ("Complete", 2)]),
+        ],
         Lens::ChangeInvestigation => {
             let mut overall = Finding::new(
                 "North deliveries took 18 minutes longer".into(),
@@ -809,6 +822,7 @@ impl State {
             "publish"
             | "no-finding"
             | "studio-delivery"
+            | "studio-combined-fields"
             | "studio-suppliers"
             | "studio-churn"
             | "studio-explore"
@@ -945,6 +959,8 @@ impl State {
                 profile.rows_profiled,
                 if scene == "publish" {
                     vec![lens, Lens::Spectrum, Lens::Sentinel, Lens::Ensemble]
+                } else if lens == Lens::Spectrum {
+                    vec![lens, Lens::Sentinel]
                 } else {
                     vec![lens, Lens::Spectrum]
                 },
@@ -992,6 +1008,7 @@ impl State {
                 exploration.review_phase = Some(Phase::Explore)
             }
             "studio-focus" => exploration.studio.focus = true,
+            "studio-combined-fields" => exploration.studio.combine_fields = true,
             "studio-compact-evidence" => {
                 exploration.studio.selected_mark = Some(0);
                 exploration.studio.evidence_opener = Some(EVIDENCE_KEY.to_owned());

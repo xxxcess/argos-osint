@@ -1508,6 +1508,9 @@ mod native {
                 ("analysis-studio-delivery", |state| {
                     analysis_scene(state, "studio-delivery")
                 }),
+                ("analysis-studio-combined-fields", |state| {
+                    analysis_scene(state, "studio-combined-fields")
+                }),
                 ("analysis-studio-suppliers", |state| {
                     analysis_scene(state, "studio-suppliers")
                 }),

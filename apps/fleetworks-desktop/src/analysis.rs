@@ -3362,6 +3362,27 @@ mod tests {
     }
 
     #[test]
+    fn combined_fields_keep_separate_evidence_and_skip_mismatched_categories() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut app = runtime("studio-combined-fields", size);
+            assert!(app.find("studio-combined-fields").is_some());
+            assert!(app.find("studio-series-field-3").is_none());
+            assert!(app.elements().iter().any(|element| {
+                element.text.as_deref().is_some_and(|text| {
+                    text.starts_with("3 fields · 2 distinct patterns")
+                })
+            }));
+            press(&mut app, "studio-series-field-1");
+            assert!(app.find("studio-combined-fields").is_none());
+            assert!(app.find("analysis-studio-evidence-inspector").is_some());
+            assert_eq!(app.state.analysis.exploration.as_ref().unwrap().review_step, 1);
+            press(&mut app, EVIDENCE_BACK_KEY);
+            press(&mut app, "studio-compare-fields");
+            assert!(app.find("studio-combined-fields").is_some());
+        }
+    }
+
+    #[test]
     fn studio_distribution_choices_distinguish_columns_and_keep_their_full_names() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("studio-suppliers", size);

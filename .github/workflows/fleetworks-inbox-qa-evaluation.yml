@@ -17,7 +17,7 @@ jobs:
   evaluate:
     name: ${{ matrix.candidate }} on Linux x86_64
     runs-on: ubuntu-24.04
-    container: python:3.11-bookworm
+    container: mirror.gcr.io/library/python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149
     timeout-minutes: 60
     strategy:
       fail-fast: false

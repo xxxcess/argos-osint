@@ -631,6 +631,14 @@ MODEL_RESOURCES = {
 }
 
 
+# Mirror the two include_bytes! inputs of a freshly built companion. Do not
+# infer provenance for externally packaged or retained companions.
+COMPILED_MODELS = {
+    "dense": ROOT / "services/api-host/models/analysis-deep-sets.json",
+    "vigil": ROOT / "crates/argos-osint-core/src/watch/model/v1.json",
+}
+
+
 def _validate_resource_tree(resources):
     if resources.is_symlink() or not resources.is_dir():
         raise ValueError("Native resource directory is missing or a symlink")
@@ -873,7 +881,8 @@ def package_native(destination, binary, resources, *, version, target, revision,
                    rune_revision, toolchain, dirty, minimum_os=None, bundle_version=None,
                    run_id=None, attempt="1", workflow="local", archive=False,
                    cargo_lock_sha256="", companion_binary=None, inbox_pack_archive=None,
-                   inbox_pack_digests=None, retained_embedded=None, runner=None):
+                   inbox_pack_digests=None, retained_embedded=None, runner=None,
+                   compiled_models=False):
     """Stage a checked complete app and replace only this helper's outputs.
 
     Packaging/architecture/library checks are not a GUI, signing, notarization
@@ -1069,6 +1078,13 @@ def package_native(destination, binary, resources, *, version, target, revision,
         model_paths = {}
         for model, relative in MODEL_RESOURCES.items():
             source = resources / relative
+            if compiled_models and model in COMPILED_MODELS:
+                pinned = COMPILED_MODELS[model]
+                if companion_binary is None or pinned.is_symlink() or not pinned.is_file():
+                    raise ValueError(f"Missing compiled companion or model: {model}")
+                if source.exists() and sha256(source) != sha256(pinned):
+                    raise ValueError(f"Conflicting compiled model: {model}")
+                source = pinned
             if not source.exists():
                 continue
             if not source.is_file() or not 0 < source.stat().st_size <= MAX_NATIVE_UNPACKED_BYTES:
@@ -1806,6 +1822,8 @@ def native_main(args):
     )
     if companion_binary is not None:
         package_kwargs["companion_binary"] = companion_binary
+        if args.command == "build-native":
+            package_kwargs["compiled_models"] = True
     if bundle_inbox:
         package_kwargs.update(inbox_pack_archive=inbox_pack_archive, inbox_pack_digests=inbox_pack_digests)
     result = package_native(destination, binary, resources, **package_kwargs)

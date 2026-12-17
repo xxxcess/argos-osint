@@ -13,3 +13,7 @@ The [raw samples and executable digests](source-open-results.json) cover one 100
 The [audit](../../services/api-host/tests/fixtures/dataset-studio/evidence_audit.rs) recomputed selected findings from three source files. Delivery comparisons, churn coverage and leakage, and supplier pair scores passed. The negative controls rejected a wrong denominator and a confirmed match with conflicting tax IDs. The audit uses exact counts, a 0.000500001 table tolerance and a 1e-9 chart tolerance. Run the Embedded dataset_studio test `dataset_studio_csv_products_survive_restart` with locked dependencies and the profile above.
 
 The 30-brief requirement remains open. This fixture does not cover every published figure.
+
+## Integration replay on 23f3945
+
+On Linux x86_64, the registered Embedded companion at `23f39456b69ed8603478c484b7f3f2fa40b5efdc` reopened all 100 references after one restart. Nearest-rank p95 was 80.260425 ms, 3.9% above the stored Nightly baseline of 77.245369 ms and within the 110% limit. The baseline was reused on the same development host. The source fixture hash and build profile match the earlier measurement. See the `integration` entry in [the raw samples](source-open-results.json) for individual timings and binary hashes. No rendered UI timing or other revision is covered.

@@ -128,6 +128,26 @@ fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Ki
     body
 }
 
+pub(super) fn lens_scope(lens: Lens) -> &'static str {
+    match lens {
+        Lens::Spectrum => "Count common values and see how they vary across fields.",
+        Lens::Sentinel => "Check gaps, repeats and unusual combinations of values.",
+        Lens::Resolve => "Review shared values and possible links between records.",
+        Lens::Nexus => "Trace direct links and paths between connected records.",
+        Lens::Ensemble => "Compare a measure across values of a grouping field.",
+        Lens::Pulse => "Track changes and forecast one step when the series supports it.",
+        Lens::Oracle => "Test predictions against known values of the target field.",
+        Lens::ChangeInvestigation => {
+            "Compare two periods and see how each group contributed to the change."
+        }
+        Lens::EntityLinkReview => "Inspect the shared attributes behind each proposed record link.",
+        Lens::ModelReadiness => {
+            "Check the target, training split and baseline before fitting a model."
+        }
+        _ => "Review the evidence available for the selected fields.",
+    }
+}
+
 fn question(lens: Lens) -> &'static str {
     match lens {
         Lens::Spectrum => "Which values are common in each field?",
@@ -152,14 +172,29 @@ pub(super) fn view(
 ) -> El {
     let rows = profile.rows_profiled;
     let count = profile.columns.len();
-    let last = if rows == 0 || count == 0 { 0 } else { 2 };
+    const CHOICES_PER_SLIDE: usize = 3;
+    let mut choices = profile
+        .products
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.status,
+                ProductStatus::Recommended | ProductStatus::Available
+            )
+        })
+        .collect::<Vec<_>>();
+    choices.sort_by_key(|p| p.status != ProductStatus::Recommended);
+    let mut titles = vec!["Which fields have values?"];
+    if rows != 0 && count != 0 {
+        titles.push("How complete is this field?");
+        titles.resize(
+            2 + choices.len().div_ceil(CHOICES_PER_SLIDE).max(1),
+            "What can we ask next?",
+        );
+    }
+    let last = titles.len() - 1;
     let step = state.analysis.guide_step.min(last);
-    let titles = [
-        "Which fields have values?",
-        "How complete is this field?",
-        "What can we ask next?",
-    ];
-    let Some(chapter) = crate::presentation::Chapter::at(&titles[..=last], step) else {
+    let Some(chapter) = crate::presentation::Chapter::at(&titles, step) else {
         return rune::col();
     };
     let progress =
@@ -173,7 +208,11 @@ pub(super) fn view(
                 .finish(MetalFinish::Gunmetal)
                 .on_press(move |state: &mut State| {
                     state.analysis.guide_step = previous;
-                    state.reveal_control("analysis-guide-next");
+                    state.reveal_control(if previous >= 2 {
+                        "analysis-guide-more"
+                    } else {
+                        "analysis-guide-next"
+                    });
                 })
                 .build(kit, preferences, None),
         );
@@ -253,19 +292,13 @@ pub(super) fn view(
         }
     } else {
         let mut shown = false;
-        for product in profile
-            .products
-            .iter()
-            .filter(|p| p.status == ProductStatus::Recommended)
-            .chain(
-                profile
-                    .products
-                    .iter()
-                    .filter(|p| p.status == ProductStatus::Available),
-            )
-            .take(3)
+        for product in choices
+            .into_iter()
+            .skip((step - 2) * CHOICES_PER_SLIDE)
+            .take(CHOICES_PER_SLIDE)
         {
             let lens = product.lens;
+            let (icon, _, scope) = super::identity(lens);
             let resume = state.analysis.current_run(lens).is_some();
             card = card.child(
                 rune::row()
@@ -273,8 +306,19 @@ pub(super) fn view(
                     .min_w(0.0)
                     .center_y()
                     .gap(10.0)
-                    .child(super::avatar(super::identity(lens).0, kit))
-                    .child(line(question(lens), kit).min_w(0.0).grow(1.0).wrap())
+                    .child(super::avatar(icon, kit))
+                    .child(
+                        rune::col()
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .gap(3.0)
+                            .child(line(question(lens), kit).wrap())
+                            .child(
+                                quiet(format!("{} · {scope}", lens.label()), kit)
+                                    .key(format!("analysis-guide-scope-{}", lens.id()))
+                                    .wrap(),
+                            ),
+                    )
                     .child(
                         ActionButton::new("Review")
                             .key(format!("analysis-guide-review-{}", lens.id()))
@@ -299,7 +343,7 @@ pub(super) fn view(
                 .key("analysis-guide-skip")
                 .finish(MetalFinish::Gunmetal)
                 .on_press(move |state: &mut State| {
-                    state.analysis.guide_step = last;
+                    state.analysis.guide_step = 2;
                     state.reveal_control("analysis-guide-back");
                 })
                 .build(kit, preferences, None),
@@ -311,13 +355,17 @@ pub(super) fn view(
         .child(rune::el().grow(1.0));
     if let Some(next) = chapter.next() {
         controls = controls.child(
-            ActionButton::new("Next")
-                .key("analysis-guide-next")
+            ActionButton::new(if step >= 2 { "More lenses" } else { "Next" })
+                .key(if step >= 2 {
+                    "analysis-guide-more"
+                } else {
+                    "analysis-guide-next"
+                })
                 .icon(&icons::CHEVRON_RIGHT)
                 .finish(MetalFinish::GoldCta)
                 .on_press(move |state: &mut State| {
                     state.analysis.guide_step = next;
-                    state.reveal_control(if next == last {
+                    state.reveal_control(if next >= 2 {
                         "analysis-guide-back"
                     } else {
                         "analysis-guide-next"
@@ -338,4 +386,71 @@ pub(super) fn view(
             .children((last > 0).then_some(controls)),
         preferences,
     )
+}
+
+/// Show the completed profile's options before the first run. Once the run
+/// exists its own context determines which continuations are available.
+pub(super) fn lens_overview(
+    state: &State,
+    exploration: &crate::analysis::exploration::Exploration,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    use crate::app::Load;
+    use fleetworks_contracts::analysis::RunStatus;
+    let mut overview = rune::col()
+        .key("analysis-lens-overview")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            heading("Which lenses fit this revision?", kit)
+                .role("heading")
+                .wrap(),
+        );
+    let mut lenses = Vec::new();
+    if let (Load::Ready(dataset), Load::Ready(profile)) =
+        (&state.analysis.profile, &state.analysis.workspace)
+    {
+        if dataset.key == exploration.scope.dataset
+            && dataset.revision == exploration.scope.revision
+            && profile.status == RunStatus::Completed
+        {
+            for product in &profile.products {
+                if matches!(
+                    product.status,
+                    ProductStatus::Recommended | ProductStatus::Available
+                ) && !lenses.contains(&product.lens)
+                {
+                    lenses.push(product.lens);
+                }
+            }
+        }
+    }
+    let note = if lenses.is_empty() {
+        "The first run checks the fields and shows which lenses can follow."
+    } else {
+        "These lenses fit the profile. Start with one run, review its evidence, then choose the next lens."
+    };
+    overview = overview.child(quiet(note, kit).wrap());
+    for lens in lenses {
+        overview = overview.child(
+            rune::row()
+                .key(format!("analysis-overview-{}", lens.id()))
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .center_y()
+                .child(super::avatar(super::identity(lens).0, kit))
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(line(lens.label(), kit).wrap())
+                        .child(quiet(lens_scope(lens), kit).wrap()),
+                ),
+        );
+    }
+    crate::material::lesson_panel(overview.padding(12.0), preferences)
 }

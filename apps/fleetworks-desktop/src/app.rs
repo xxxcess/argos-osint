@@ -1625,6 +1625,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             Page::Vault => Some("vault-search/value/input"),
             _ => None,
         } {
+            if input == crate::data_catalog::FILTER {
+                tx.scroll_into_view(input);
+            }
             tx.focus(input, true);
             return true;
         }
@@ -1686,13 +1689,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let focused_board = state.bbk_canvas_focused();
     let docked = !compact_shell && !focused_board && state.sidebar.is_open();
     let sidebar_el = (!compact_shell && !focused_board).then(|| workspace_sidebar(state, &kit));
-    let inbox_dock_width = state.inbox_dock_width().filter(|_| {
-        !state.has_active_confirmation()
-            && !state.analysis_product_assistant()
-            && !state.studio_owns_assistant_surface()
-            && !state.vigil_inspector_assistant_active()
-            && !state.general_assistant_inline()
-    });
+    let inbox_dock_width = state
+        .inbox_dock_width()
+        .filter(|_| !state.has_active_confirmation() && !state.general_assistant_inline());
     let workspace_room = workspace_width.map(|width| width - inbox_dock_width.unwrap_or(0.0));
     let assistant_room = if state.assistant.enabled && state.connected() && !gateway_page {
         workspace_room
@@ -1896,11 +1895,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         crate::command_panel::view(state, &kit, preferences, compact_shell, height, &mut layers);
     }
 
-    if !state.analysis_product_assistant()
-        && !state.studio_owns_assistant_surface()
-        && !state.vigil_inspector_assistant_active()
-        && !state.general_assistant_inline()
-    {
+    if !state.general_assistant_inline() {
         layers.extend(crate::inbox::drawer(state, cx, &kit, preferences));
     }
     views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
@@ -1943,11 +1938,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     });
     let analysis = matches!(
         route,
-        WorkspaceRoute::Studio
-            | WorkspaceRoute::Datasets
-            | WorkspaceRoute::Vigil
-            | WorkspaceRoute::Bbk
-            | WorkspaceRoute::Assistant
+        WorkspaceRoute::Vigil | WorkspaceRoute::Bbk | WorkspaceRoute::Assistant
     );
     native_canvas(shell, cx, preferences, analysis)
 }

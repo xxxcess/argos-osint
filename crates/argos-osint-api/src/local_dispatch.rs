@@ -362,6 +362,12 @@ impl LocalGateway {
                 .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE.to_owned());
             extra_features
                 .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE.to_owned());
+            if permissions.contains(&Permission::SubmitInteractive) {
+                extra_features.push(
+                    fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE
+                        .to_owned(),
+                );
+            }
         }
         if self.capability_config.jobs_enabled {
             for (pool, feature) in [

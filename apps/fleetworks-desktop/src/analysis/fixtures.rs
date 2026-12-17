@@ -30,6 +30,7 @@ use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
@@ -762,6 +763,45 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
 
 impl State {
     fn seed_exploration_fixture(&mut self, scene: &str) -> bool {
+        if scene == "history" {
+            if !self.seed_exploration_fixture("publish") {
+                return false;
+            }
+            let Some(mut next) = self
+                .analysis
+                .exploration
+                .as_ref()
+                .and_then(|e| e.snapshot.clone())
+            else {
+                return false;
+            };
+            next.context.previous_job_id = Some(next.run.job_id.clone());
+            next.context.eligible_lenses = vec![Lens::Spectrum, Lens::Sentinel, Lens::Ensemble];
+            next.context.selection_reason =
+                "Review how many values are present in each field.".into();
+            next.run.job_id = "fixture-spectrum".into();
+            next.run.lens = Lens::Spectrum;
+            let mut result = Finding::new(
+                "Coverage across fields".into(),
+                "All 48,000 rows include a value in both fields.".into(),
+                "Full-revision field counts".into(),
+                Verification::Verified,
+            )
+            .with_stage(Stage::Analyze);
+            result.id = Some("fixture-spectrum-coverage".into());
+            result.lens = Some(Lens::Spectrum);
+            result.denominator = Some(48_000);
+            result.data = Some(table(
+                &["Field", "Present", "Missing"],
+                &[&["carrier", "48000", "0"], &["region", "48000", "0"]],
+            ));
+            next.run.findings = vec![result];
+            next.publication = Some(PublishedProduct::new(
+                Lens::Spectrum,
+                next.run.job_id.clone(),
+            ));
+            return self.fixture_accept_guided_snapshot(next);
+        }
         let through = match scene {
             "entry" | "ready" | "initialize" | "numeric" => Stage::Ingest,
             "explore" | "reconnecting" => Stage::Analyze,
@@ -783,6 +823,7 @@ impl State {
             .get_or_insert_with(Default::default);
         for feature in [
             ANALYSIS_EXPLORATION_FEATURE,
+            ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE,
             ANALYSIS_EXPLORATION_NEXT_FEATURE,
         ] {
             if !capabilities.features.iter().any(|known| known == feature) {
@@ -902,7 +943,11 @@ impl State {
                 profile.job_id,
                 profile.columns,
                 profile.rows_profiled,
-                vec![lens, Lens::Spectrum],
+                if scene == "publish" {
+                    vec![lens, Lens::Spectrum, Lens::Sentinel, Lens::Ensemble]
+                } else {
+                    vec![lens, Lens::Spectrum]
+                },
                 reason.to_owned(),
             );
             if scene == "numeric" {
@@ -953,11 +998,7 @@ impl State {
             }
             _ => {}
         }
-        self.workspace_destination = Some(if exploration.open {
-            crate::workspace_navigation::WorkspaceRoute::Studio
-        } else {
-            crate::workspace_navigation::WorkspaceRoute::Datasets
-        });
+        self.workspace_destination = Some(crate::workspace_navigation::WorkspaceRoute::Studio);
         self.analysis.exploration = Some(exploration);
         true
     }
@@ -1389,7 +1430,6 @@ impl State {
                         table: false,
                         compare_finding: None,
                         from_inbox: false,
-                        ask_on_load: false,
                         require_publication: true,
                     });
                 }

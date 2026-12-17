@@ -119,6 +119,9 @@ enum Role {
     Combined,
     /// Run the Embedded companion over an inherited Unix socket without a listener.
     LocalIpc,
+    /// Verify the bundled Vigil model offline against reference JSONL on standard input.
+    #[cfg(all(unix, feature = "embedded"))]
+    VigilModelReplay,
     /// Authenticated Fleetworks API process.
     Api,
     /// Serve retained Brain and Intel HTTP operations on the private network.
@@ -261,6 +264,20 @@ fn main() -> Result<()> {
         args.role == Role::LocalIpc || args.local_ipc_fd.is_none(),
         "--ipc-fd requires --role local-ipc"
     );
+    #[cfg(all(unix, feature = "embedded"))]
+    if args.role == Role::VigilModelReplay {
+        ensure!(
+            args.file.is_none()
+                && args.expected_sha256.is_none()
+                && args.state_dir.is_none()
+                && args.nlp_cmd.is_none()
+                && args.classifier_cmd.is_none(),
+            "Vigil model replay does not use workstation or worker options"
+        );
+        let report = argos_osint_core::watch::verify_model_replay(std::io::stdin().lock())?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     if args.role == Role::LocalIpc {
         #[cfg(not(unix))]
         anyhow::bail!("the Embedded companion requires Unix sockets");

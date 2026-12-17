@@ -7,13 +7,14 @@ mod classifier_fixture;
 mod current_admission;
 use argos_osint_api::ScopedCredential;
 use argos_osint_api::{loopback_url, network_router, router, ApiState, NetworkPolicy};
+#[cfg(feature = "classifier")]
+use argos_osint_core::storage::atlas;
 use argos_osint_core::storage::connect_registry;
 use argos_osint_core::storage::job_actions::Action;
 use argos_osint_core::storage::job_actions::ActionReceipt;
-use argos_osint_core::{
-    storage::{atlas, open::Target, repo::Repository},
-    store::AtlasArticleRow,
-};
+use argos_osint_core::storage::{open::Target, repo::Repository};
+#[cfg(feature = "classifier")]
+use argos_osint_core::store::AtlasArticleRow;
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -1285,6 +1286,7 @@ async fn untrusted_origin_cannot_retry_jobs() {
 }
 
 // The caller owns the temporary embedded repository; these reads must be inert.
+#[cfg(feature = "classifier")]
 async fn actor_dossier_contracts(app: &Router, repo: &Repository) {
     for (id, expected) in [
         ("", StatusCode::BAD_REQUEST),

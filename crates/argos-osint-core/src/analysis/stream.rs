@@ -43,6 +43,8 @@ use super::Source;
 use super::StageOutput;
 use super::EVIDENCE_LIMIT;
 use super::FULL_SOURCE_RECEIPT;
+use super::MAX_ANALYSIS_BYTES;
+use super::MAX_ANALYSIS_ROWS;
 use super::TABLE_LIMIT;
 
 const DISTINCT_LIMIT: usize = 32;
@@ -261,6 +263,7 @@ fn recent_bucket<Key: Copy + Ord>(
 /// Accumulates bounded statistics from the authorized pages of a single revision.
 /// The caller reconciles the final row count at EOF before producing a result.
 pub struct FullSource {
+    scope: AnalysisScope,
     roles: Vec<FindingRole>,
     dataset: DatasetRef,
     columns: Vec<(usize, ColumnSummary)>,
@@ -277,27 +280,49 @@ pub struct FullSource {
     missing_evidence: Vec<String>,
     change: Option<ChangeSummary>,
     projection: Option<pca::Projection>,
+    learned_rows: Option<LearnedRows>,
+}
+
+#[derive(Default)]
+struct LearnedRows {
+    rows: Vec<AnalysisRow>,
+    bytes: usize,
+}
+
+fn add_row_bytes(bytes: usize, row: &AnalysisRow) -> usize {
+    row.values
+        .iter()
+        .flatten()
+        .fold(bytes.saturating_add(row.id.len()), |sum, value| {
+            sum.saturating_add(value.len())
+        })
+}
+
+fn learned_lens(lens: Lens) -> bool {
+    matches!(lens, Lens::Pulse | Lens::Sentinel)
 }
 
 impl FullSource {
-    /// Start a reduction with the dataset schema and explicitly assigned roles.
+    /// Start a shared reduction with the dataset schema and explicitly assigned roles.
+    /// Learned lenses can borrow a complete window from the batch runner.
     pub fn new(scope: &AnalysisScope, dataset: DatasetRef) -> Result<Self, &'static str> {
-        Self::initialize(scope, dataset, true)
+        Self::initialize(scope, dataset, true, false)
     }
 
-    /// Start a reduction and collect projection statistics only for Spectrum.
+    /// Collect projection statistics for Spectrum or bounded complete rows for learned lenses.
     pub fn new_for_lens(
         scope: &AnalysisScope,
         dataset: DatasetRef,
         lens: Lens,
     ) -> Result<Self, &'static str> {
-        Self::initialize(scope, dataset, lens == Lens::Spectrum)
+        Self::initialize(scope, dataset, lens == Lens::Spectrum, learned_lens(lens))
     }
 
     fn initialize(
         scope: &AnalysisScope,
         dataset: DatasetRef,
         project_numeric: bool,
+        retain_learned_rows: bool,
     ) -> Result<Self, &'static str> {
         validate_scope(scope, &dataset)?;
         let columns: Vec<_> = dataset
@@ -321,7 +346,13 @@ impl FullSource {
         let projection = project_numeric.then(|| {
             pca::Projection::new(scope, &dataset, columns.iter().map(|&(index, _)| index))
         });
+        let learned_rows = (retain_learned_rows
+            && dataset
+                .row_count
+                .is_none_or(|rows| rows <= MAX_ANALYSIS_ROWS as u64))
+        .then(LearnedRows::default);
         Ok(Self {
+            scope: scope.clone(),
             roles: super::scope_roles(scope),
             dataset,
             columns,
@@ -338,6 +369,7 @@ impl FullSource {
             missing_evidence: Vec::new(),
             change,
             projection,
+            learned_rows,
         })
     }
 
@@ -347,13 +379,23 @@ impl FullSource {
         self.rows
     }
 
-    /// Reduce one pinned page in source order without retaining any complete rows.
+    /// Reduce one pinned page in source order and discard learned inputs if they exceed the budget.
     pub fn observe_page(&mut self, rows: &[AnalysisRow]) -> Result<(), &'static str> {
         for row in rows {
             if row.values.len() != self.dataset.fields.len() {
                 return Err("A stored record does not match the pinned dataset schema.");
             }
             self.rows += 1;
+            if let Some(inputs) = &mut self.learned_rows {
+                let bytes = add_row_bytes(inputs.bytes, row);
+                if self.rows <= MAX_ANALYSIS_ROWS as u64 && bytes <= MAX_ANALYSIS_BYTES {
+                    inputs.bytes = bytes;
+                    inputs.rows.push(row.clone());
+                } else {
+                    // A prefix cannot qualify as a complete learned input.
+                    self.learned_rows = None;
+                }
+            }
             if self.evidence.len() < EVIDENCE_LIMIT {
                 self.evidence.push(row.id.clone());
             }
@@ -429,6 +471,46 @@ impl FullSource {
     /// and compares its findings against all candidates committed by earlier stages.
     #[must_use]
     pub fn run_stage(&self, stage: Stage, lens: Lens, upstream: &[Finding]) -> StageOutput {
+        self.run_with_learned_rows(stage, lens, upstream, None)
+    }
+
+    /// Reuse a bounded window from the same pinned revision when it reached EOF.
+    #[must_use]
+    pub(super) fn run_stage_with_window(
+        &self,
+        stage: Stage,
+        lens: Lens,
+        upstream: &[Finding],
+        window: &[AnalysisRow],
+    ) -> StageOutput {
+        let rows = (learned_lens(lens)
+            && matches!(stage, Stage::Analyze | Stage::Verify)
+            && window.len() as u64 == self.rows
+            && window.len() <= MAX_ANALYSIS_ROWS
+            && window
+                .iter()
+                .try_fold(0usize, |bytes, row| {
+                    let bytes = add_row_bytes(bytes, row);
+                    (row.values.len() == self.dataset.fields.len() && bytes <= MAX_ANALYSIS_BYTES)
+                        .then_some(bytes)
+                })
+                .is_some())
+        .then_some(window);
+        self.run_with_learned_rows(stage, lens, upstream, rows)
+    }
+
+    fn run_with_learned_rows(
+        &self,
+        stage: Stage,
+        lens: Lens,
+        upstream: &[Finding],
+        window: Option<&[AnalysisRow]>,
+    ) -> StageOutput {
+        let learned_rows = window.or_else(|| {
+            self.learned_rows
+                .as_ref()
+                .map(|input| input.rows.as_slice())
+        });
         let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
         receipt.rows_read = self.rows;
         receipt.rows_total = Some(self.rows);
@@ -438,7 +520,7 @@ impl FullSource {
             receipt.rows_total,
         ));
         let mut findings = match stage {
-            Stage::Verify => match self.verify(lens, upstream) {
+            Stage::Verify => match self.verify(lens, upstream, learned_rows) {
                 Ok(finding) => {
                     receipt.verification = Some(VerificationReceipt::Passed {
                         cited_rows: finding.evidence.len(),
@@ -483,7 +565,7 @@ impl FullSource {
                     Vec::new()
                 }
             }
-            _ => match self.compute_all(stage, lens) {
+            _ => match self.compute_all(stage, lens, learned_rows) {
                 Ok(findings) => findings,
                 Err(reason) => {
                     receipt.status = StageStatus::Skipped;
@@ -503,11 +585,19 @@ impl FullSource {
         }
         for finding in &mut findings {
             finding.coverage = receipt.coverage;
+            if let Some(provenance) = &mut finding.provenance {
+                provenance.coverage = finding.coverage;
+            }
         }
         StageOutput { receipt, findings }
     }
 
-    fn compute_all(&self, stage: Stage, lens: Lens) -> Result<Vec<Finding>, &'static str> {
+    fn compute_all(
+        &self,
+        stage: Stage,
+        lens: Lens,
+        learned_rows: Option<&[AnalysisRow]>,
+    ) -> Result<Vec<Finding>, &'static str> {
         let mut findings = vec![self.compute(stage, lens)?];
         match (stage, lens) {
             (Stage::Extract, Lens::Spectrum) => findings.extend(self.distributions()),
@@ -530,7 +620,29 @@ impl FullSource {
             }
             _ => {}
         }
+        if stage == Stage::Analyze && learned_lens(lens) {
+            findings.extend(learned_rows.and_then(|rows| self.learned_finding(lens, rows)));
+        }
         Ok(findings)
+    }
+
+    fn learned_finding(&self, lens: Lens, rows: &[AnalysisRow]) -> Option<Finding> {
+        if rows.len() as u64 != self.rows
+            || self
+                .dataset
+                .row_count
+                .is_some_and(|total| total != self.rows)
+        {
+            return None;
+        }
+        let source = Source {
+            scope: &self.scope,
+            dataset: &self.dataset,
+            rows,
+            total_rows: Some(self.rows),
+            fields: self.columns.iter().map(|(index, _)| *index).collect(),
+        };
+        super::learned_finding(lens, &source)
     }
 
     fn compute(&self, stage: Stage, lens: Lens) -> Result<Finding, &'static str> {
@@ -1105,11 +1217,16 @@ impl FullSource {
         Some(mark)
     }
 
-    fn verify(&self, lens: Lens, upstream: &[Finding]) -> Result<Finding, &'static str> {
+    fn verify(
+        &self,
+        lens: Lens,
+        upstream: &[Finding],
+        learned_rows: Option<&[AnalysisRow]>,
+    ) -> Result<Finding, &'static str> {
         let mut expected: Vec<_> = Stage::ALL
             .into_iter()
             .take_while(|stage| *stage < Stage::Verify)
-            .filter_map(|stage| self.compute_all(stage, lens).ok())
+            .filter_map(|stage| self.compute_all(stage, lens, learned_rows).ok())
             .flatten()
             .collect();
         if lens == Lens::Spectrum
@@ -1131,6 +1248,9 @@ impl FullSource {
                 self.rows,
                 Some(self.rows),
             ));
+            if let Some(provenance) = &mut finding.provenance {
+                provenance.coverage = finding.coverage;
+            }
         }
         let candidates: Vec<_> = upstream
             .iter()
@@ -1200,7 +1320,7 @@ fn measure_mark(
 /// Share rollups with complete small sources and use bounded points on integer windows.
 pub(super) fn window_trend(source: &Source<'_>) -> Option<Finding> {
     let mut summary =
-        FullSource::new_for_lens(source.scope, source.dataset.clone(), Lens::Pulse).ok()?;
+        FullSource::initialize(source.scope, source.dataset.clone(), false, false).ok()?;
     summary.observe_page(source.rows).ok()?;
     summary.check_groups().ok()?;
     if summary.mixed_order {

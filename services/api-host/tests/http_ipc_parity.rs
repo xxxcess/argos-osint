@@ -82,9 +82,11 @@ use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::VerificationReceipt;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
+use fleetworks_contracts::analysis::OPERATOR_SELECTED_EXPLORATION_POLICY;
 use fleetworks_contracts::bbk::AppPhase;
 use fleetworks_contracts::bbk::AutopilotProgressEvent;
 use fleetworks_contracts::bbk::AutopilotProgressQuery;
@@ -1815,6 +1817,10 @@ async fn verify_analysis_exploration(
         .features
         .iter()
         .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE));
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE));
     let request_id = "explore-current-revision".to_owned();
     let latest = AnalysisRequest::LatestExploration {
         scope: scope.clone(),
@@ -1921,6 +1927,7 @@ async fn verify_analysis_exploration(
     );
     let next = |request_id: &str, registration_id: &str| AnalysisRequest::ExplorationNext {
         previous_job_id: completed.run.job_id.clone(),
+        lens: None,
         request_id: request_id.to_owned(),
         registration_id: registration_id.to_owned(),
     };
@@ -2041,11 +2048,74 @@ async fn verify_stored_follow_up(
         }
         request = AnalysisRequest::ExplorationNext {
             previous_job_id: saved.run.job_id,
+            lens: None,
             request_id: "weekly-next".to_owned(),
             registration_id: registration.registration_id.clone(),
         };
     }
     unreachable!()
+}
+
+async fn verify_explicit_exploration_lens(
+    client: &Client,
+    registration: &RegisteredContext,
+    previous: &AnalysisExploration,
+) -> (AnalysisRequest, Box<AnalysisExploration>) {
+    let next = |request_id: &str, lens| AnalysisRequest::ExplorationNext {
+        previous_job_id: previous.run.job_id.clone(),
+        lens,
+        request_id: request_id.to_owned(),
+        registration_id: registration.registration_id.clone(),
+    };
+    assert!(previous.context.eligible_lenses.contains(&Lens::Sentinel));
+    for lens in [previous.run.lens, Lens::Oracle] {
+        assert_eq!(
+            client.analysis(next("weekly-choice", Some(lens))).await,
+            Err(ClientError::Status(409)),
+        );
+    }
+    let request = next("weekly-choice", Some(Lens::Sentinel));
+    let duplicate = next("weekly-choice-concurrent", Some(Lens::Sentinel));
+    let (first, second) = tokio::join!(
+        Box::pin(client.analysis(request.clone())),
+        Box::pin(client.analysis(duplicate)),
+    );
+    let (
+        AnalysisResponse::Exploration(Some(queued)),
+        AnalysisResponse::Exploration(Some(duplicate)),
+    ) = (first.unwrap(), second.unwrap())
+    else {
+        panic!("expected both requests to resolve to the same selected lens");
+    };
+    assert_eq!(queued.run.job_id, duplicate.run.job_id);
+    assert_eq!(queued.run.lens, Lens::Sentinel);
+    assert_eq!(
+        queued.context.policy_version,
+        OPERATOR_SELECTED_EXPLORATION_POLICY
+    );
+    for request_id in ["weekly-choice", "weekly-automatic-after-choice"] {
+        assert_eq!(
+            client.analysis(next(request_id, None)).await,
+            Err(ClientError::Status(409)),
+        );
+    }
+    await_analysis_completion(client, &queued.run.job_id).await;
+    let status = AnalysisRequest::ExplorationStatus {
+        request_id: "weekly-choice".to_owned(),
+        registration_id: registration.registration_id.clone(),
+    };
+    let AnalysisResponse::Exploration(Some(saved)) = client.analysis(status).await.unwrap() else {
+        panic!("expected the saved operator choice");
+    };
+    assert_eq!(saved.run.job_id, queued.run.job_id);
+    assert_eq!(saved.context.eligible_lenses, [Lens::Sentinel]);
+    assert!(saved.publication.is_some());
+    assert_saved_producer(
+        &saved,
+        &registration.workstation_id,
+        FindingProducer::ExplicitRun,
+    );
+    (request, saved)
 }
 
 #[tokio::test]
@@ -2108,6 +2178,12 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
         fixtures.path(),
     ))
     .await;
+    let (explicit_request, explicit) = Box::pin(verify_explicit_exploration_lens(
+        &registered,
+        &registration,
+        &follow_up,
+    ))
+    .await;
     drop(registered);
     drop(base);
     assert!(
@@ -2138,6 +2214,10 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     assert_eq!(
         client.analysis(exploration_status).await,
         Ok(AnalysisResponse::Exploration(Some(exploration)))
+    );
+    assert_eq!(
+        client.analysis(explicit_request).await,
+        Ok(AnalysisResponse::Exploration(Some(explicit)))
     );
     assert_eq!(
         dataset_profile(&client, &profile_scope).await,

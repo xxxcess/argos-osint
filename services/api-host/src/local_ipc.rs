@@ -183,6 +183,10 @@ mod embedded {
     use argos_osint_core::storage::open::Target;
     use argos_osint_core::storage::repo::Repository;
     use argos_osint_core::storage::server;
+    use fleetworks_contracts::analysis::ModelActivation;
+    use fleetworks_contracts::analysis::ModelActivationStatus;
+    use fleetworks_contracts::analysis::ModelArtifactSource;
+    use fleetworks_contracts::analysis::ModelRejection;
     use fleetworks_contracts::analysis::StudioDecoding;
     use fleetworks_contracts::context::Permission;
     use fleetworks_contracts::context::RegisteredContext;
@@ -608,28 +612,24 @@ mod embedded {
                 .with_studio_decoding(decoding)
                 .with_resource_settings(Arc::clone(&resource_settings));
             let policy_root = layout.root.clone();
-            let loaded = tokio::task::spawn_blocking(move || {
-                let mut policy = load_analysis_policy(&policy_root)?;
-                match super::sampled_registry::activate(&mut policy, &policy_root) {
-                    Ok(()) => tracing::info!(
-                        activation = ?policy.sampled_activation(),
-                        "Sampled dataset policy ready"
-                    ),
+            let policy = tokio::task::spawn_blocking(move || {
+                let mut policy = load_analysis_policy(&policy_root);
+                tracing::info!(activation = ?policy.complete_activation(), "Complete Dense activation");
+                match super::sampled_registry::activate_with_identity(&mut policy, &policy_root) {
+                    Ok(identity) => tracing::info!(?identity, "Sampled Dense activation"),
                     Err(error) => {
-                        tracing::warn!(%error, "Sampled dataset ranking unavailable, using rules")
+                        tracing::warn!(
+                            %error,
+                            activation = ?policy.sampled_activation(),
+                            "Sampled dataset ranking unavailable, using rules"
+                        );
                     }
                 }
-                Ok::<_, anyhow::Error>(policy)
+                policy
             })
             .await
             .context("load Dataset Studio policies")?;
-            match loaded {
-                Ok(policy) => {
-                    tracing::info!(policy = policy.identity(), "Dataset decision model ready");
-                    gateway = gateway.with_analysis_policy(Arc::new(policy));
-                }
-                Err(error) => tracing::warn!(%error, "Dataset decision model is unavailable"),
-            }
+            gateway = gateway.with_analysis_policy(Arc::new(policy));
             let lock = Arc::new(lock);
             let context_journal = if let Some(path) = layout.context {
                 let journal = Arc::new(workstation_context::Journal::start(
@@ -783,23 +783,63 @@ mod embedded {
         }
     }
 
-    fn load_analysis_policy(state_root: &Path) -> Result<DeepSetsPolicy> {
+    const COMPLETE_BUNDLED: &[u8] = include_bytes!("../models/analysis-deep-sets.json");
+
+    fn load_analysis_policy(state_root: &Path) -> DeepSetsPolicy {
+        use sha2::Digest;
+        use sha2::Sha256;
+
         let path = state_root.join("models").join("analysis-deep-sets.json");
-        let manifest = match File::open(&path) {
-            Ok(manifest) => manifest,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return DeepSetsPolicy::from_json(include_bytes!(
-                    "../models/analysis-deep-sets.json"
-                ));
+        let bundled_digest = format!("{:x}", Sha256::digest(COMPLETE_BUNDLED));
+        let mut activation = ModelActivation::new(ModelActivationStatus::Unavailable);
+        activation.bundled_digest = Some(bundled_digest.clone());
+        activation.artifact_source = Some(ModelArtifactSource::Unavailable);
+
+        let mut rejection = ModelRejection::RequestedArtifact;
+        let validated = (|| -> Result<_> {
+            let mut staged = Vec::new();
+            let (bytes, source) = match File::open(&path) {
+                Ok(manifest) => {
+                    manifest
+                        .take(MAX_ARTIFACT_BYTES as u64 + 1)
+                        .read_to_end(&mut staged)
+                        .context("read the complete dataset decision model")?;
+                    if staged.len() <= MAX_ARTIFACT_BYTES {
+                        let digest = format!("{:x}", Sha256::digest(&staged));
+                        activation.requested = Some(format!("deep-sets-v1:{digest}"));
+                        activation.staged_digest = Some(digest);
+                    }
+                    (staged.as_slice(), ModelArtifactSource::Staged)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    activation.requested = Some(format!("deep-sets-v1:{bundled_digest}"));
+                    rejection = ModelRejection::BundledArtifact;
+                    (COMPLETE_BUNDLED, ModelArtifactSource::Bundled)
+                }
+                Err(error) => {
+                    return Err(error).context("open the complete dataset decision model")
+                }
+            };
+            let policy = DeepSetsPolicy::from_json(bytes)?;
+            activation.status = if source == ModelArtifactSource::Bundled {
+                ModelActivationStatus::BundledDefault
+            } else {
+                ModelActivationStatus::Loaded
+            };
+            activation.artifact_source = Some(source);
+            Ok(policy)
+        })();
+        let mut policy = match validated {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(%error, "Complete dataset ranking unavailable, using rules");
+                activation.rejected.clone_from(&activation.requested);
+                activation.rejection = Some(rejection);
+                DeepSetsPolicy::unavailable()
             }
-            Err(error) => return Err(error).context("open the dataset decision model"),
         };
-        let mut bytes = Vec::new();
-        manifest
-            .take(MAX_ARTIFACT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .context("read the dataset decision model")?;
-        DeepSetsPolicy::from_json(&bytes)
+        policy.record_complete_activation(activation);
+        policy
     }
 
     /// Warm optional in-process NLP. Engine availability cannot block IPC startup.
@@ -1425,6 +1465,80 @@ mod embedded {
         use sha2::Digest;
 
         use super::*;
+
+        #[test]
+        fn complete_dense_records_bundled_staged_and_rejected_digests() {
+            let root = tempfile::tempdir().unwrap();
+            let bundled = format!("{:x}", sha2::Sha256::digest(COMPLETE_BUNDLED));
+            let policy = load_analysis_policy(root.path());
+            let activation = policy.complete_activation();
+            assert_eq!(activation.status, ModelActivationStatus::BundledDefault);
+            assert_eq!(
+                activation.artifact_source,
+                Some(ModelArtifactSource::Bundled)
+            );
+            assert_eq!(activation.bundled_digest.as_deref(), Some(bundled.as_str()));
+            assert_eq!(activation.loaded_digest, activation.bundled_digest);
+            assert!(activation.staged_digest.is_none());
+            assert!(activation.fallback_digest.is_none());
+
+            let models = root.path().join("models");
+            fs::create_dir(&models).unwrap();
+            let path = models.join("analysis-deep-sets.json");
+            let mut staged = COMPLETE_BUNDLED.to_vec();
+            staged.push(b'\n');
+            let staged_digest = format!("{:x}", sha2::Sha256::digest(&staged));
+            fs::write(&path, &staged).unwrap();
+            let policy = load_analysis_policy(root.path());
+            let activation = policy.complete_activation();
+            assert_eq!(activation.status, ModelActivationStatus::Loaded);
+            assert_eq!(
+                activation.artifact_source,
+                Some(ModelArtifactSource::Staged)
+            );
+            assert_eq!(activation.bundled_digest.as_deref(), Some(bundled.as_str()));
+            assert_eq!(
+                activation.staged_digest.as_deref(),
+                Some(staged_digest.as_str())
+            );
+            assert_eq!(activation.loaded_digest, activation.staged_digest);
+            assert!(activation.fallback_digest.is_none());
+
+            let malformed = b"{}";
+            let rejected_digest = format!("{:x}", sha2::Sha256::digest(malformed));
+            fs::write(&path, malformed).unwrap();
+            let mut policy = load_analysis_policy(root.path());
+            let activation = policy.complete_activation();
+            assert_eq!(activation.status, ModelActivationStatus::Unavailable);
+            assert_eq!(
+                activation.artifact_source,
+                Some(ModelArtifactSource::Unavailable)
+            );
+            assert_eq!(activation.bundled_digest.as_deref(), Some(bundled.as_str()));
+            assert_eq!(
+                activation.staged_digest.as_deref(),
+                Some(rejected_digest.as_str())
+            );
+            assert_eq!(
+                activation.rejection,
+                Some(ModelRejection::RequestedArtifact)
+            );
+            assert_eq!(activation.rejected, activation.requested);
+            assert!(activation.loaded.is_none());
+            assert!(activation.loaded_digest.is_none());
+            assert!(activation.fallback_digest.is_none());
+
+            let sampled =
+                super::super::sampled_registry::activate_with_identity(&mut policy, root.path())
+                    .unwrap();
+            assert_eq!(
+                sampled.loaded_digest,
+                policy.sampled_activation().loaded_digest
+            );
+            assert_eq!(sampled.actual_producer, ModelArtifactSource::Bundled);
+            assert!(sampled.loaded_digest.is_some());
+            assert!(policy.complete_activation().loaded.is_none());
+        }
 
         #[tokio::test]
         async fn local_engines_warm_without_helpers_or_training() {

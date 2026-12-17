@@ -8,7 +8,7 @@ use rune_kit::Kit;
 use super::{
     counts, heading, line, quiet, visuals, ActionButton, MetalFinish, State, ViewPreferences,
 };
-use crate::presentation::{dots, lesson_heading, Chapter};
+use crate::presentation::{lesson_heading, Chapter};
 
 fn question(lens: Lens) -> &'static str {
     match lens {
@@ -57,16 +57,22 @@ fn chart_cue(chart: &ChartData) -> String {
 
 pub(super) fn opening(finding: &Finding, lens: Lens, kit: &Kit) -> El {
     let lens = finding.lens.unwrap_or(lens);
+    let prompt = match (finding.is_learned_analysis(), lens) {
+        (true, Lens::Pulse) => "What might the next value be?",
+        (true, Lens::Sentinel) => "Which values break the usual pattern?",
+        (true, Lens::Resolve) => "Which possible links deserve a closer look?",
+        _ => question(lens),
+    };
     let mut body = rune::col()
         .key("analysis-brief-opening")
         .role("group")
-        .label(question(lens))
+        .label(prompt)
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .min_w(0.0)
         .w_full()
         .gap(5.0)
-        .child(lesson_heading(question(lens), kit))
+        .child(lesson_heading(prompt, kit))
         .child(heading(&finding.title, kit).role("heading").wrap_anywhere());
     if let Some(input) = finding.coverage {
         if let Some(total) = input
@@ -212,16 +218,13 @@ pub(super) fn navigation(
             .center_y()
             .flex_wrap()
             .child(button(
-                "Back",
+                "Previous finding",
                 "analysis-brief-back",
                 chapter.previous(),
                 MetalFinish::Gunmetal,
             ))
-            .child(rune::el().grow(1.0))
-            .child(dots(chapter.index, chapter.count, kit))
-            .child(rune::el().grow(1.0))
             .child(button(
-                "Next",
+                "Next finding",
                 "analysis-brief-next",
                 chapter.next(),
                 MetalFinish::GoldCta,

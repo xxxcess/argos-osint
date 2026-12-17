@@ -208,7 +208,7 @@ def export_native_replay(path):
             output.write(serialized(dict(case_id=case_id, events=events, caller_eligible=allowed,
                                          eligible_mask=bits, logits=scores.tolist(),
                                          selected=ACTIONS[choice])))
-    print(serialized(manifest), end="")
+    return manifest
 
 
 if __name__ == "__main__":
@@ -221,7 +221,7 @@ if __name__ == "__main__":
     if args.native_replay:
         if args.data_only or args.export or args.check:
             parser.error("--native-replay runs independently of --export, --data-only and --check")
-        export_native_replay(args.native_replay)
+        print(serialized(export_native_replay(args.native_replay)), end="")
     elif args.data_only:
         if not args.export or args.check:
             parser.error("--data-only requires --export and excludes --check")

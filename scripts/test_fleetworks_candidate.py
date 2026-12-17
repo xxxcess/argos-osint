@@ -23,7 +23,7 @@ import fleetworks_qa_pack as qa_pack
 from fleetworks_candidate import (
     COMPANION_BINARY, COMPANION_PACKAGE, MAX_NATIVE_ARCHIVE_BYTES, MAX_NATIVE_UNPACKED_BYTES,
     DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, MODEL_RESOURCES, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
-    NATIVE_MANIFEST,
+    NATIVE_MANIFEST, COMPILED_MODELS,
 )
 from fleetworks_candidate import _json_bytes, _validated_dataset_pins, _verify_bundled_datasets
 from fleetworks_candidate import main, native_main, open_native, _run_cargo, apple_versions, cargo_companion_command, cargo_executable, cargo_native_command
@@ -356,6 +356,26 @@ class NativeAppTests(unittest.TestCase):
         self.assertIsNone(inventory["inbox_qa_pack"])
         self.assertEqual(manifest["verification"]["gui_launch"], "not_run")
         self.assertEqual([cmd[:2] for cmd in self.commands], [["otool", "-L"], ["strip", "-S"], ["otool", "-L"]])
+
+    def test_compiled_model_inventory_matches_the_companion_inputs(self):
+        pack, digests, _ = fixture_inbox_pack(self, "x86_64-apple-darwin")
+        result = self.pack(companion_binary=self.binary, compiled_models=True,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        models = result["package_inventory"]["model_assets"]
+        self.assertEqual(set(models), {"dense", "vigil"})
+        for name, source in COMPILED_MODELS.items():
+            staged = Path(result["app"]) / models[name]["relative_path"]
+            self.assertEqual(staged.read_bytes(), source.read_bytes())
+            self.assertEqual(models[name]["sha256"], sha256(source))
+
+    def test_conflicting_compiled_model_fails_closed(self):
+        source = self.resources / MODEL_RESOURCES["dense"]
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"wrong weights")
+        pack, digests, _ = fixture_inbox_pack(self, "x86_64-apple-darwin")
+        with self.assertRaisesRegex(ValueError, "Conflicting compiled model"):
+            self.pack(companion_binary=self.binary, compiled_models=True,
+                      inbox_pack_archive=pack, inbox_pack_digests=digests)
 
     def test_release_validator_accepts_extracted_candidate_with_staged_models(self):
         from fleetworks_verify import REQUIRED_MODEL_ASSETS, _validate_single_package
@@ -973,6 +993,17 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         )
         kwargs.update(overrides)
         return package_native(self.destination, self.binary, **kwargs)
+
+    def test_compiled_model_inventory_matches_the_companion_inputs(self):
+        pack, digests, _ = fixture_inbox_pack(self, "x86_64-unknown-linux-gnu")
+        result = self.pack(companion_binary=self.binary, compiled_models=True,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        models = result["package_inventory"]["model_assets"]
+        self.assertEqual(set(models), {"dense", "vigil"})
+        for name, source in COMPILED_MODELS.items():
+            staged = Path(result["app"]) / models[name]["relative_path"]
+            self.assertEqual(staged.read_bytes(), source.read_bytes())
+            self.assertEqual(models[name]["sha256"], sha256(source))
 
     def test_tarball_bundles_the_inbox_worker_without_an_activation_pointer(self):
         target = "x86_64-unknown-linux-gnu"

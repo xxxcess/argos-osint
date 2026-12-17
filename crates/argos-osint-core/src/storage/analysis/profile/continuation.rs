@@ -14,6 +14,7 @@ use fleetworks_contracts::analysis::SelectionReceipt;
 use fleetworks_contracts::analysis::SelectionStage;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::OPERATOR_SELECTED_EXPLORATION_POLICY;
 
 use anyhow::Result;
 use fleetworks_contracts::analysis::AnalysisScope;
@@ -37,20 +38,10 @@ pub(super) fn select_exploration(
     proposals: ProposalLimit,
     previous: Option<&AnalysisExploration>,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
-    if let Some(prior) = previous {
-        if profile.job_id != prior.context.profile_job_id
-            || profile.scope.dataset != prior.run.scope.dataset
-            || profile.scope.revision != prior.run.scope.revision
-            || !prior.can_advance()
-        {
-            return Ok(None);
-        }
+    if previous.is_some_and(|prior| !can_use_profile(&profile, prior)) {
+        return Ok(None);
     }
-    let eligible = |lens| {
-        previous.is_none_or(|prior| {
-            lens != prior.run.lens && prior.context.eligible_lenses.contains(&lens)
-        })
-    };
+    let eligible = |lens| previous.is_none_or(|prior| is_unused_lens(prior, lens));
     let mut rules = rule_exploration(&profile, scope, eligible)?;
     let follow_up = previous.and_then(|prior| prefer(prior, &rules));
     // A finding can reorder already validated plans, never admit a new one.
@@ -68,28 +59,17 @@ pub(super) fn select_exploration(
     } else {
         return Ok(None);
     };
-    let mut eligible_lenses = vec![selected.config.lens];
-    for lens in ranked_lenses
-        .into_iter()
-        .chain(rules.map(|plan| plan.config.lens))
-    {
-        if !eligible_lenses.contains(&lens) {
-            eligible_lenses.push(lens);
-        }
-    }
-    eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
-    let mut exploration = ExplorationContext::new(
+    let reason = follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned());
+    let mut exploration = selection_context(
+        profile,
         source_title,
-        profile.job_id,
-        profile.columns.iter().map(ColumnFacts::view).collect(),
-        profile.rows_profiled,
-        eligible_lenses,
-        follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned()),
+        selected.config.lens,
+        ranked_lenses
+            .into_iter()
+            .chain(rules.map(|plan| plan.config.lens)),
+        reason,
+        previous,
     );
-    if let Some(distributions) = profile.distributions {
-        distributions.attach(&mut exploration);
-    }
-    exploration.previous_job_id = previous.map(|prior| prior.run.job_id.clone());
     if follow_up.is_some() {
         exploration.policy_version = "findings-based-v1".to_owned();
     } else if receipt.producer == SelectionProducer::NeuralPolicy {
@@ -101,13 +81,104 @@ pub(super) fn select_exploration(
     Ok(Some((selected, exploration)))
 }
 
+pub(super) fn select_explicit_lens(
+    profile: Checkpoint,
+    scope: &AnalysisScope,
+    prior: &AnalysisExploration,
+    proposals: ProposalLimit,
+    lens: Lens,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    if !can_use_profile(&profile, prior) || !is_unused_lens(prior, lens) {
+        return Ok(None);
+    }
+    let eligible = |lens| is_unused_lens(prior, lens);
+    let mut plans = rule_exploration(&profile, scope, eligible)?;
+    // A lens admitted through a bounded alternative configuration need not
+    // have a rule plan. Validate those same candidates without scoring lenses.
+    let additional = recommendation::validated_candidates_with_options(
+        &profile,
+        enumeration_options(proposals),
+        |lens| eligible(lens) && !plans.iter().any(|plan| plan.config.lens == lens),
+        None,
+    )?;
+    plans.extend(additional);
+    let Some(index) = plans.iter().position(|plan| plan.config.lens == lens) else {
+        return Ok(None);
+    };
+    let selected = plans.remove(index);
+    let alternatives = prior
+        .context
+        .eligible_lenses
+        .iter()
+        .copied()
+        .filter(|lens| plans.iter().any(|plan| plan.config.lens == *lens));
+    let mut context = selection_context(
+        profile,
+        prior.context.source_title.clone(),
+        lens,
+        alternatives,
+        "The operator selected this eligible lens.".to_owned(),
+        Some(prior),
+    );
+    context.policy_version = OPERATOR_SELECTED_EXPLORATION_POLICY.to_owned();
+    Ok(Some((selected, context)))
+}
+
+fn can_use_profile(profile: &Checkpoint, prior: &AnalysisExploration) -> bool {
+    profile.job_id == prior.context.profile_job_id
+        && profile.scope.dataset == prior.run.scope.dataset
+        && profile.scope.revision == prior.run.scope.revision
+        && prior.can_advance()
+}
+
+fn is_unused_lens(prior: &AnalysisExploration, lens: Lens) -> bool {
+    lens != prior.run.lens && prior.context.eligible_lenses.contains(&lens)
+}
+
+fn selection_context(
+    profile: Checkpoint,
+    source_title: String,
+    selected: Lens,
+    alternatives: impl IntoIterator<Item = Lens>,
+    reason: String,
+    previous: Option<&AnalysisExploration>,
+) -> ExplorationContext {
+    let mut eligible_lenses = vec![selected];
+    for lens in alternatives {
+        if !eligible_lenses.contains(&lens) {
+            eligible_lenses.push(lens);
+        }
+    }
+    eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
+    let mut context = ExplorationContext::new(
+        source_title,
+        profile.job_id,
+        profile.columns.iter().map(ColumnFacts::view).collect(),
+        profile.rows_profiled,
+        eligible_lenses,
+        reason,
+    );
+    if let Some(distributions) = profile.distributions {
+        distributions.attach(&mut context);
+    }
+    context.previous_job_id = previous.map(|prior| prior.run.job_id.clone());
+    context
+}
+
+fn enumeration_options(proposals: ProposalLimit) -> recommendation::EnumerationOptions {
+    match proposals {
+        ProposalLimit::One => recommendation::EnumerationOptions::BASELINE_K1,
+        ProposalLimit::Three => recommendation::EnumerationOptions::BOUNDED_K3,
+    }
+}
+
 fn selection_receipt(
     profile: &Checkpoint,
     policy: Option<&DeepSetsPolicy>,
     producer: SelectionProducer,
 ) -> SelectionReceipt {
     let mut receipt = SelectionReceipt::new(producer);
-    receipt.model = policy.map(|policy| policy.profile_activation(profile.rows_profiled));
+    receipt.model = policy.map(|policy| policy.profile_activation(profile.rows_profiled).clone());
     receipt
 }
 
@@ -120,19 +191,20 @@ pub(super) fn rank_product(
     eligible: impl Fn(Lens) -> bool,
 ) -> Result<(RankedProduct, SelectionReceipt)> {
     let mut receipt = selection_receipt(profile, policy, SelectionProducer::DeterministicRule);
-    let Some(policy) = policy else {
+    let Some(policy) = policy.filter(|policy| {
+        policy
+            .profile_activation(profile.rows_profiled)
+            .loaded
+            .is_some()
+    }) else {
         receipt.model_stage = Some(SelectionStage::ModelUnavailable);
         return Ok((None, receipt));
     };
     let mut diagnostics = recommendation::SelectionDiagnostics::default();
-    let options = match proposals {
-        ProposalLimit::One => recommendation::EnumerationOptions::BASELINE_K1,
-        ProposalLimit::Three => recommendation::EnumerationOptions::BOUNDED_K3,
-    };
     let ranked = recommendation::model_ranked_with_options(
         profile,
         policy,
-        options,
+        enumeration_options(proposals),
         eligible,
         Some(&mut diagnostics),
     );
@@ -143,6 +215,13 @@ pub(super) fn rank_product(
     }
     receipt.model_stage = Some(diagnostics.stage);
     receipt.used_model = diagnostics.used_model;
+    if let (Some(used), Some(activation)) = (&receipt.used_model, &receipt.model) {
+        if activation.loaded.as_ref() == Some(used) {
+            receipt
+                .used_model_digest
+                .clone_from(&activation.loaded_digest);
+        }
+    }
     receipt.model_funnel = Some(SelectionFunnel::new(
         SelectionCounts {
             configurations: diagnostics.configurations,
@@ -401,6 +480,75 @@ mod tests {
     }
 
     #[test]
+    fn selection_receipt_binds_only_the_model_that_scored() {
+        use sha2::Digest;
+        use sha2::Sha256;
+
+        let complete =
+            include_bytes!("../../../../../../services/api-host/models/analysis-deep-sets.json");
+        let sampled =
+            include_bytes!("../../../../../../services/api-host/models/analysis-sampled.json");
+        let mut policy = DeepSetsPolicy::from_json(complete).unwrap();
+        policy.install_sampled(sampled).unwrap();
+        for (row_count, bytes) in [(256, complete.as_slice()), (384, sampled.as_slice())] {
+            let key = DatasetKey::Csv { id: "pairs".into() };
+            let scope = AnalysisScope::new(key.clone(), "revision".into());
+            let dataset = DatasetRef::new(
+                key,
+                "Pairs".into(),
+                scope.revision.clone(),
+                vec!["a".into(), "b".into()],
+            );
+            let mut profile = Checkpoint::new(scope, &dataset, "profile".into());
+            for i in 0..row_count {
+                let row = AnalysisRow::new(
+                    format!("row-{i}"),
+                    vec![Some(format!("E{}", i / 3)), Some(format!("C{}", i / 3))],
+                );
+                profile.joint_sample.observe(&mut profile.columns, &row);
+            }
+            profile.rows_profiled = row_count;
+            profile.total_rows = Some(row_count);
+
+            let expected_digest = format!("{:x}", Sha256::digest(bytes));
+            let (ranked, receipt) =
+                rank_product(&profile, Some(&policy), ProposalLimit::One, |_| true).unwrap();
+            assert_eq!(
+                receipt.producer,
+                if ranked.is_some() {
+                    SelectionProducer::NeuralPolicy
+                } else {
+                    SelectionProducer::DeterministicRule
+                }
+            );
+            assert_eq!(
+                receipt.used_model_digest.as_deref(),
+                Some(expected_digest.as_str())
+            );
+            assert_eq!(
+                receipt.used_model.as_deref(),
+                receipt.model.as_ref().unwrap().loaded.as_deref()
+            );
+            let serialized = serde_json::to_string(&receipt).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SelectionReceipt>(&serialized).unwrap(),
+                receipt
+            );
+
+            let (ranked, receipt) =
+                rank_product(&profile, Some(&policy), ProposalLimit::One, |_| false).unwrap();
+            assert!(ranked.is_none());
+            assert_eq!(receipt.producer, SelectionProducer::DeterministicRule);
+            assert_eq!(
+                receipt.model.unwrap().loaded_digest.as_deref(),
+                Some(expected_digest.as_str())
+            );
+            assert!(receipt.used_model.is_none());
+            assert!(receipt.used_model_digest.is_none());
+        }
+    }
+
+    #[test]
     fn published_weekly_evidence_reorders_the_same_unused_plans() {
         for (swap, blank, lens, explanation) in [
             (
@@ -427,6 +575,59 @@ mod tests {
             assert_eq!(context.eligible_lenses.first(), Some(&lens));
             assert!(!context.eligible_lenses.contains(&Lens::Pulse));
         }
+    }
+
+    #[test]
+    fn explicit_lens_overrides_the_findings_order_and_retains_the_remaining_choice() {
+        let (profile, prior) = published_pulse(true, false);
+        let (automatic, _) = select(profile, &prior).unwrap();
+        assert_eq!(automatic.config.lens, Lens::ChangeInvestigation);
+
+        let (profile, prior) = published_pulse(true, false);
+        let scope = profile.scope.clone();
+        let (chosen, context) =
+            select_explicit_lens(profile, &scope, &prior, ProposalLimit::One, Lens::Sentinel)
+                .unwrap()
+                .unwrap();
+        assert_eq!(chosen.config.lens, Lens::Sentinel);
+        assert_eq!(chosen.config.profile_job_id, prior.context.profile_job_id);
+        assert_eq!(
+            context.eligible_lenses,
+            [Lens::Sentinel, Lens::ChangeInvestigation]
+        );
+        assert_eq!(context.previous_job_id.as_deref(), Some("prior"));
+        assert_eq!(context.policy_version, OPERATOR_SELECTED_EXPLORATION_POLICY);
+        assert!(context.selection_receipt.is_none());
+    }
+
+    #[test]
+    fn explicit_lens_requires_the_pinned_profile_and_a_still_valid_unspent_choice() {
+        for lens in [Lens::Pulse, Lens::Oracle] {
+            let (profile, prior) = published_pulse(true, false);
+            let scope = profile.scope.clone();
+            assert!(
+                select_explicit_lens(profile, &scope, &prior, ProposalLimit::One, lens)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        let (profile, mut prior) = published_pulse(true, false);
+        let scope = profile.scope.clone();
+        prior.context.eligible_lenses.push(Lens::Oracle);
+        assert!(
+            select_explicit_lens(profile, &scope, &prior, ProposalLimit::One, Lens::Oracle)
+                .unwrap()
+                .is_none()
+        );
+        let (profile, mut prior) = published_pulse(true, false);
+        let scope = profile.scope.clone();
+        prior.context.profile_job_id = "stale".to_owned();
+        assert!(
+            select_explicit_lens(profile, &scope, &prior, ProposalLimit::One, Lens::Sentinel)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

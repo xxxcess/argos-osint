@@ -29,3 +29,26 @@ test process_loss::abrupt_worker_loss ... ok
 
 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.82s
 ```
+
+## Embedded profile and broker recovery
+
+The follow-up to `23f39456b69ed8603478c484b7f3f2fa40b5efdc` used core source tree `d0f77b39dbe102df27702dbc5c0af50fca293e4f` (compare with `git rev-parse HEAD:crates/argos-osint-core`). The Linux x86_64 test executable had SHA-256 `96015f29b7e5ac5027e22624a68a8a9e08bc8e42501b4ec21d3603c55e71708d`. Rust 1.95 used locked Embedded dependencies, no debug symbols or incremental compilation and core test optimization level 0.
+
+Run the two tests from the repository root. The process-loss test is opt-in because it opens 150 independent stores and took 1,674 seconds on the development host.
+
+```sh
+cargo test --locked -p argos-osint-core --no-default-features --features embedded --lib jobs_recovery:: -- --include-ignored --test-threads=1 --nocapture
+```
+
+Each trial terminated a child process and opened its Embedded database and RocksDB queue in another process. Timing starts when the parent observes the abrupt exit and includes successful recovery child exit. The limit was two five-second leases. The acknowledgement check waits through queue visibility expiry. The pre-commit exit occurs inside the transaction after the writes have been staged.
+
+| Exit point | Trials passed | Maximum recovery (ms) |
+|---|---:|---:|
+| Before claim | 25 | 6,007 |
+| After claim | 25 | 5,393 |
+| Before commit | 25 | 5,306 |
+| After commit | 25 | 5,159 |
+| Before acknowledgement | 25 | 5,219 |
+| After acknowledgement | 25 | 5,131 |
+
+A separate regression confirmed expired and cancelled deliveries could not advance the saved profile. This measures the profile executor and the live local queue API. It does not cover the deployed HTTP service, every job type or a production authority migration.

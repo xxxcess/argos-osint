@@ -37,6 +37,7 @@ pub use provenance::FindingRole;
 pub use provenance::UNKNOWN_PROVENANCE;
 pub use selection::ModelActivation;
 pub use selection::ModelActivationStatus;
+pub use selection::ModelArtifactSource;
 pub use selection::ModelRejection;
 pub use selection::SelectionCounts;
 pub use selection::SelectionFunnel;
@@ -69,6 +70,10 @@ pub const ANALYSIS_RECOMMENDATIONS_FEATURE: &str = "analysis-recommendations-v1"
 pub const ANALYSIS_EXPLORATION_FEATURE: &str = "analysis-exploration-v1";
 /// Capability for explicitly continuing a published exploration with a distinct lens.
 pub const ANALYSIS_EXPLORATION_NEXT_FEATURE: &str = "analysis-exploration-next-v1";
+/// Capability for choosing the exact eligible lens of an exploration successor.
+pub const ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE: &str = "analysis-exploration-lens-choice-v1";
+/// Selection provenance for a lens chosen by the operator from the saved run.
+pub const OPERATOR_SELECTED_EXPLORATION_POLICY: &str = "operator-selected-lens-v1";
 
 /// The exact byte ceiling for an uploaded analysis CSV.
 pub const MAX_ANALYSIS_CSV_BYTES: u64 = 1024 * 1024 * 1024;
@@ -567,6 +572,14 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A locally fitted result, distinct from the policy that chose a lens.
+    #[must_use]
+    pub fn is_learned_analysis(&self) -> bool {
+        self.provenance
+            .as_ref()
+            .is_some_and(|p| matches!(p.producer, FindingProducer::NeuralAnalysis { .. }))
+    }
+
     #[must_use]
     pub fn new(title: String, detail: String, method: String, verification: Verification) -> Self {
         Self {
@@ -885,6 +898,9 @@ pub enum AnalysisRequest {
     },
     ExplorationNext {
         previous_job_id: String,
+        /// Omit to keep the companion's automatic continuation policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lens: Option<Lens>,
         request_id: String,
         registration_id: String,
     },
@@ -969,6 +985,7 @@ impl AnalysisRequest {
                 previous_job_id,
                 request_id,
                 registration_id,
+                ..
             } => {
                 validate_identifier(previous_job_id)?;
                 validate_build_registration(registration_id)?;
@@ -1190,21 +1207,29 @@ mod tests {
 
     #[test]
     fn exploration_next_binds_a_previous_job_and_original_request() {
-        let next = |previous_job_id: &str| AnalysisRequest::ExplorationNext {
+        let next = |previous_job_id: &str, lens| AnalysisRequest::ExplorationNext {
             previous_job_id: previous_job_id.to_owned(),
+            lens,
             request_id: "explore-next-1".to_owned(),
             registration_id: "reg-1".to_owned(),
         };
-        let request = next("analysis-1");
-        assert!(request.validate().is_ok());
-        let wire = serde_json::to_value(&request).unwrap();
-        assert_eq!(wire["request"], "exploration_next");
-        assert_eq!(wire["args"]["previous_job_id"], "analysis-1");
-        assert_eq!(
-            serde_json::from_value::<AnalysisRequest>(wire).unwrap(),
-            request
-        );
-        assert!(next("another/job").validate().is_err());
+        for lens in [None, Some(Lens::Sentinel)] {
+            let request = next("analysis-1", lens);
+            assert!(request.validate().is_ok());
+            let wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(wire["request"], "exploration_next");
+            assert_eq!(wire["args"]["previous_job_id"], "analysis-1");
+            if lens.is_some() {
+                assert_eq!(wire["args"]["lens"], "sentinel");
+            } else {
+                assert!(wire["args"].get("lens").is_none());
+            }
+            assert_eq!(
+                serde_json::from_value::<AnalysisRequest>(wire).unwrap(),
+                request
+            );
+        }
+        assert!(next("another/job", None).validate().is_err());
     }
 
     #[test]

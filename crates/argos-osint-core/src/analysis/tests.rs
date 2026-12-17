@@ -847,3 +847,98 @@ fn distribution_labels_distinguish_colliding_category_previews() {
         assert_eq!(chart.marks[1].count, Some(2));
     }
 }
+
+#[test]
+fn mixed_analysis_replays_forecast_and_rejects_a_substituted_producer() {
+    let (mut dataset, mut scope, _) = fixture();
+    dataset.fields = vec!["step".into(), "amount".into()];
+    scope.group_field = None;
+    let rows: Vec<_> = (0..120)
+        .map(|index| {
+            let value = [3, 5, 8, 5, 2, 1][index % 6];
+            AnalysisRow::new(
+                format!("row-{index}"),
+                vec![Some(index.to_string()), Some(value.to_string())],
+            )
+        })
+        .collect();
+    let mut scan = FullSource::new(&scope, dataset.clone()).unwrap();
+    for page in rows.chunks(17) {
+        scan.observe_page(page).unwrap();
+    }
+    let analyze = |window: &[AnalysisRow]| {
+        super::run_mixed_stage(Stage::Analyze, &scope, &dataset, window, &scan, &[]).findings
+    };
+    let forecast = |finding: &Finding| {
+        finding.lens == Some(Lens::Pulse)
+            && matches!(finding.provenance.as_ref().map(|p| &p.producer), Some(FindingProducer::NeuralAnalysis {model, sha256}) if model == "pulse-mlp-v1" && sha256.len() == 64)
+    };
+    assert!(!analyze(&rows[..119]).iter().any(forecast));
+    let mut findings = analyze(&rows);
+    super::identify_findings("job", &mut findings).unwrap();
+    let index = findings.iter().position(forecast).unwrap();
+    let verify = |saved: &[Finding]| {
+        super::run_mixed_stage(Stage::Verify, &scope, &dataset, &rows, &scan, saved)
+            .receipt
+            .status
+    };
+    let mut saved: Vec<Finding> =
+        serde_json::from_slice(&serde_json::to_vec(&findings).unwrap()).unwrap();
+    assert_eq!(verify(&findings), StageStatus::Complete, "prior to storage");
+    for (old, new) in findings.iter().zip(&saved) {
+        assert_eq!(old, new, "{}", old.title);
+    }
+    assert_eq!(verify(&saved), StageStatus::Complete);
+    saved[index].provenance.as_mut().unwrap().producer = FindingProducer::ExplicitRun;
+    assert_eq!(verify(&saved), StageStatus::Failed);
+    saved[index].provenance = None;
+    assert_eq!(verify(&saved), StageStatus::Failed);
+}
+
+#[test]
+fn resolve_replays_learned_pairs_without_claiming_identity() {
+    let (mut dataset, mut scope, _) = fixture();
+    dataset.fields = vec!["left".into(), "right".into()];
+    scope = AnalysisScope::new(scope.dataset, scope.revision);
+    let rows: Vec<_> = (0..192)
+        .map(|index| {
+            let left = index / 2 % 4;
+            let right = index % 2 * 2 + left % 2;
+            AnalysisRow::new(
+                format!("csv/{index}"),
+                vec![Some(format!("r{left}")), Some(format!("s{right}"))],
+            )
+        })
+        .collect();
+    let compute = |stage, saved: &[Finding]| {
+        run_stage(
+            stage,
+            Lens::Resolve,
+            &scope,
+            &dataset,
+            &rows,
+            Some(192),
+            saved,
+        )
+    };
+    let mut findings = compute(Stage::Analyze, &[]).findings;
+    let index = findings
+        .iter()
+        .position(|f| {
+            matches!(
+                f.provenance.as_ref().map(|p| &p.producer),
+                Some(FindingProducer::NeuralAnalysis { .. })
+            )
+        })
+        .unwrap();
+    assert_eq!(findings[index].verification, Verification::Inferred);
+    assert_eq!(
+        compute(Stage::Verify, &findings).receipt.status,
+        StageStatus::Complete
+    );
+    findings[index].evidence.push("unrelated-row".into());
+    assert_eq!(
+        compute(Stage::Verify, &findings).receipt.status,
+        StageStatus::Failed
+    );
+}

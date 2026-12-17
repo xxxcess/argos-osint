@@ -54,6 +54,8 @@ Capacity recovery follows [proof-based cache hygiene](contributing.md#build-cach
 
 ## Native app and Rune evidence
 
+When `build-native` compiles the Embedded companion, the packager copies its Dense and Vigil model inputs into the bundle and records their SHA-256 digests in the package inventory. A conflicting file under `--resources` stops packaging. The inventory describes bundled bytes. Confirm the active model separately using runtime receipts because a workstation can load a staged model or fall back. For a retained companion or an external binary, `package-native` cannot infer the inputs from the current checkout. Supply its matching resources explicitly. The BBK checkpoint requires its own verified pack.
+
 | Tool | Output |
 | --- | --- |
 | `scripts/fleetworks_candidate.py build-native --agent` | Default `dist/native/<resolved-triple>/<debug-or-release>/Fleetworks.app` (macOS) or `Fleetworks-linux-x86_64` (Linux x86_64) and its `.manifest.json`. The default `--with-companion` bundles `argos-api-host` and requires the matching `--inbox-pack-archive` and `--inbox-pack-digests` inputs. `--without-companion` produces client-only output. `--output <review-dir>` may select task-owned scratch |

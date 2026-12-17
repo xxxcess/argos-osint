@@ -342,7 +342,7 @@ impl State {
         }
     }
 
-    fn inspect_queue_target(&mut self, target: Target, ask: bool, tx: &mut Tx) {
+    fn inspect_queue_target(&mut self, target: Target, tx: &mut Tx) {
         let Some(row) = self
             .queue_rows(self.inbox.triage.filter)
             .into_iter()
@@ -354,9 +354,7 @@ impl State {
         self.select_queue_target(target.clone());
         match target {
             Target::Watch(id) => {
-                if self.open_retained_watch_observation(id, &opener, tx) && ask {
-                    self.activate_vigil_assistant(id, tx);
-                }
+                self.open_retained_watch_observation(id, &opener, tx);
             }
             Target::Finding(reference) => {
                 self.open_workspace_route(WorkspaceRoute::Studio, tx);
@@ -374,11 +372,7 @@ impl State {
                 if self.can_review_inbox_analysis_job(&id) {
                     self.open_workspace_route(WorkspaceRoute::Studio, tx);
                     self.set_workspace_return(WorkspaceRoute::Inbox, opener.clone());
-                    if ask {
-                        self.ask_inbox_analysis_job(&id, opener, tx);
-                    } else {
-                        self.review_inbox_analysis_job(&id, opener, tx);
-                    }
+                    self.review_inbox_analysis_job(&id, opener, tx);
                 }
             }
             Target::Job(id) => {
@@ -433,7 +427,7 @@ fn list_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(value) if value.eq_ignore_ascii_case("k") => state.triage_step(-1, tx),
         Key::Enter => {
             if let Some(target) = target.filter(|_| !tx.key_repeat()) {
-                state.inspect_queue_target(target, false, tx);
+                state.inspect_queue_target(target, tx);
             }
         }
         Key::Text(value) if value.eq_ignore_ascii_case("e") => {
@@ -769,9 +763,8 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
     let preview = state.inbox.triage.hover.as_ref() == Some(&target);
     let select_key = key.clone();
     let open = target.clone();
-    let primary = Button::new(row.primary()).on_press_tx(move |state: &mut State, tx| {
-        state.inspect_queue_target(open.clone(), false, tx)
-    });
+    let primary = Button::new(row.primary())
+        .on_press_tx(move |state: &mut State, tx| state.inspect_queue_target(open.clone(), tx));
     let primary = if selected {
         crate::material::primary_action(primary, kit)
     } else {
@@ -822,16 +815,6 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
         })
         .child(content);
     if selected {
-        let ask = target.clone();
-        let ask_available = match &target {
-            Target::Watch(id) => {
-                state.supports_vigil_assistant()
-                    && state.can_start_inbox_explanation()
-                    && state.vigil_source_ready(*id)
-            }
-            Target::Product(id) => state.can_ask_inbox_analysis_job(id),
-            _ => false,
-        };
         let mark_label = match &target {
             Target::Notice(_) => Some("Mark read"),
             Target::Watch(id) if state.can_review_triage_watch(*id) => Some("Mark reviewed"),
@@ -849,27 +832,14 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
                 crate::theme::hex(crate::theme::NAV_MARK),
             )
             .child(quiet(row.detail.clone(), kit).wrap_anywhere())
-            .child(
-                rune::row()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .children(ask_available.then(|| {
-                        Button::new("Ask Assistant")
-                            .variant(ButtonVariant::Ghost)
-                            .on_press_tx(move |state: &mut State, tx| {
-                                state.inspect_queue_target(ask.clone(), true, tx)
-                            })
-                            .build(kit)
-                    }))
-                    .children(mark_label.map(|label| {
-                        Button::new(label)
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(move |state: &mut State| {
-                                state.mark_queue_target(target.clone());
-                            })
-                            .build(kit)
-                    })),
-            );
+            .children(mark_label.map(|label| {
+                Button::new(label)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |state: &mut State| {
+                        state.mark_queue_target(target.clone());
+                    })
+                    .build(kit)
+            }));
     }
     if preview && !selected {
         entry = entry.child(quiet(row.detail.clone(), kit));
@@ -887,6 +857,10 @@ pub(crate) fn general_assistant_page(
     if state.general_assistant_inline() {
         return rune::col()
             .key("assistant-start")
+            .label("Assistant")
+            .focusable(true)
+            .tab_index(-1)
+            .on_key(State::dismiss_assistant_workspace_detail)
             .w_full()
             .grow(1.0)
             .min_h(0.0)

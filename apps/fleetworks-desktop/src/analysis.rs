@@ -17,6 +17,7 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductStatus;
@@ -66,7 +67,6 @@ pub(crate) enum ProductView {
     #[default]
     Overview,
     Evidence,
-    Assistant,
 }
 
 #[derive(Default)]
@@ -82,7 +82,6 @@ pub(crate) struct CsvImport {
 enum ImportReturn {
     Inbox(Page),
     Workstation(String),
-    Studio,
 }
 
 pub(crate) struct ProductModal {
@@ -94,7 +93,6 @@ pub(crate) struct ProductModal {
     pub(crate) table: bool,
     pub(crate) compare_finding: Option<usize>,
     from_inbox: bool,
-    ask_on_load: bool,
     require_publication: bool,
     job_id: String,
     scope: Option<AnalysisScope>,
@@ -136,7 +134,6 @@ pub(crate) struct AnalysisState {
     catalog_request: Option<RequestTask>,
     profile_request: Option<RequestTask>,
     profile_key: Option<DatasetKey>,
-    profile_pin: Option<String>,
     import_request: Option<RequestTask>,
     preview_request: Option<RequestTask>,
     workspace_request: Option<RequestTask>,
@@ -268,11 +265,9 @@ impl AnalysisState {
                 profile.revision.clone(),
             ));
         }
-        if self.profile_pin.is_none() {
-            if let Load::Ready(datasets) = &mut self.datasets {
-                if let Some(current) = datasets.iter_mut().find(|item| item.key == profile.key) {
-                    current.clone_from(&profile);
-                }
+        if let Load::Ready(datasets) = &mut self.datasets {
+            if let Some(current) = datasets.iter_mut().find(|item| item.key == profile.key) {
+                current.clone_from(&profile);
             }
         }
         self.profile = Load::Ready(profile);
@@ -523,14 +518,7 @@ impl State {
         match &self.analysis.import_return {
             Some(ImportReturn::Inbox(_)) => "Back to Inbox",
             Some(ImportReturn::Workstation(_)) => "Back to Workstation",
-            Some(ImportReturn::Studio) => "Back to investigation",
-            None if self.workspace_route()
-                == crate::workspace_navigation::WorkspaceRoute::Studio
-                && self.studio_workspace.has_selected_case() =>
-            {
-                "Back to investigation"
-            }
-            None => "Back to Datasets",
+            None => "Back to Studio",
         }
     }
 
@@ -564,20 +552,10 @@ impl State {
                     tx.focus("workspace-areas", tx.by_keys() || tx.focus_visible());
                 }
             }
-            Some(ImportReturn::Studio) => {
-                self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Studio, tx);
-                self.show_studio_cases(tx);
-            }
             None => {
-                use crate::workspace_navigation::WorkspaceRoute;
-                if self.workspace_route() == WorkspaceRoute::Studio
-                    && self.studio_workspace.has_selected_case()
-                {
-                    self.show_studio_cases(tx);
-                } else {
-                    self.workspace_destination = Some(WorkspaceRoute::Datasets);
-                    self.restore_data_catalog(opener.as_ref(), tx);
-                }
+                self.workspace_destination =
+                    Some(crate::workspace_navigation::WorkspaceRoute::Studio);
+                self.restore_data_catalog(opener.as_ref(), tx);
             }
         }
     }
@@ -630,15 +608,11 @@ impl State {
         self.show_analysis_import(None, tx);
     }
 
-    pub(crate) fn open_studio_case_import(&mut self, tx: &mut Tx) {
-        self.show_analysis_import(Some(ImportReturn::Studio), tx);
-    }
-
     fn show_analysis_import(&mut self, return_to: Option<ImportReturn>, tx: &mut Tx) {
         if !self.analysis_can_import() {
             return;
         }
-        self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Datasets, tx);
+        self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Studio, tx);
         self.close_bbk_data();
         self.data_catalog.analysis_opener = Some(CatalogOpener::Ingest);
         self.analysis.data = Some(DataPage::Import);
@@ -786,24 +760,10 @@ impl State {
                             && state.analysis.import_generation == generation
                         {
                             state.analysis.profile_key = Some(profile.key.clone());
-                            let for_case =
-                                matches!(state.analysis.import_return, Some(ImportReturn::Studio));
-                            if for_case {
-                                state.studio_workspace.select_imported_source(&profile);
-                            }
                             state.analysis.use_profile(profile);
-                            if for_case {
-                                state.analysis.import_return = None;
-                                state.analysis.data = None;
-                                state.workspace_destination =
-                                    Some(crate::workspace_navigation::WorkspaceRoute::Studio);
-                                state.reveal_control("studio-submit-case");
-                            } else {
-                                state.analysis.data = Some(DataPage::Profile);
-                                state.studio_workspace.show_cases = false;
-                                state.refresh_dataset_profile();
-                                state.reveal_control("analysis-profile-title");
-                            }
+                            state.analysis.data = Some(DataPage::Profile);
+                            state.refresh_dataset_profile();
+                            state.reveal_control("analysis-profile-title");
                         }
                         state.analysis.csv = CsvImport::default();
                         state.refresh_analysis_catalog();
@@ -846,7 +806,7 @@ impl State {
             return;
         }
         use crate::workspace_navigation::WorkspaceRoute;
-        self.open_workspace_route(WorkspaceRoute::Datasets, tx);
+        self.open_workspace_route(WorkspaceRoute::Studio, tx);
         self.close_bbk_data();
         self.data_catalog.analysis_opener = Some(CatalogOpener::Dataset(key.clone()));
         self.analysis.data = Some(DataPage::Profile);
@@ -855,13 +815,11 @@ impl State {
     }
 
     pub(crate) fn select_analysis_dataset(&mut self, key: DatasetKey) {
-        self.analysis.profile_pin = None;
         self.read_analysis_dataset(key, false);
     }
 
     pub(crate) fn refresh_actor_dataset(&mut self) {
         if self.analysis.data == Some(DataPage::Profile)
-            && self.analysis.profile_pin.is_none()
             && matches!(&self.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors)
             && !self.analysis.profile_pending()
         {
@@ -910,7 +868,6 @@ impl State {
             }
             return;
         }
-        let pinned = self.analysis.profile_pin.clone();
         self.analysis.profile_request =
             self.analysis_request(AnalysisRequest::Dataset(key), move |state, result| {
                 if state.analysis.profile_generation != generation {
@@ -918,11 +875,7 @@ impl State {
                 }
                 state.analysis.profile_request = None;
                 match result {
-                    Ok(AnalysisResponse::Dataset(profile))
-                        if pinned
-                            .as_ref()
-                            .is_none_or(|revision| revision == &profile.revision) =>
-                    {
+                    Ok(AnalysisResponse::Dataset(profile)) => {
                         if state
                             .analysis
                             .exploration
@@ -935,15 +888,7 @@ impl State {
                             state.hide_analysis_exploration();
                         }
                         state.analysis.use_profile(profile);
-                        if pinned.is_none() {
-                            state.refresh_dataset_profile();
-                        }
-                    }
-                    Ok(AnalysisResponse::Dataset(_)) => {
-                        state.fail_analysis_dataset(
-                            retain,
-                            "This exact dataset revision is unavailable.".into(),
-                        );
+                        state.refresh_dataset_profile();
                     }
                     Err(error) => state.fail_analysis_dataset(retain, error),
                     _ => state.fail_analysis_dataset(retain, "Dataset profile unavailable".into()),
@@ -966,10 +911,6 @@ impl State {
         if let Some(key) = self.analysis.profile_key.clone() {
             self.read_analysis_dataset(key, false);
         }
-    }
-
-    pub(crate) fn analysis_pinned_dataset(&self) -> bool {
-        self.analysis.profile_pin.is_some()
     }
 
     /// Read the persisted profile or admit its single durable job on first access.
@@ -1088,7 +1029,6 @@ impl State {
                 table: false,
                 compare_finding: None,
                 from_inbox: false,
-                ask_on_load: false,
                 require_publication: true,
                 job_id,
                 scope: self.analysis.scope.clone(),
@@ -1112,7 +1052,6 @@ impl State {
                     table: false,
                     compare_finding: None,
                     from_inbox: false,
-                    ask_on_load: false,
                     require_publication: false,
                     job_id,
                     scope: None,
@@ -1147,27 +1086,7 @@ impl State {
         self.inbox_analysis_job(job_id).is_some()
     }
 
-    pub(crate) fn can_ask_inbox_analysis_job(&self, job_id: &str) -> bool {
-        self.can_review_inbox_analysis_job(job_id) && self.can_start_inbox_explanation()
-    }
-
     pub(crate) fn review_inbox_analysis_job(&mut self, job_id: &str, opener: String, tx: &mut Tx) {
-        self.open_inbox_analysis_product(job_id, opener, false, tx);
-    }
-
-    pub(crate) fn ask_inbox_analysis_job(&mut self, job_id: &str, opener: String, tx: &mut Tx) {
-        if self.can_ask_inbox_analysis_job(job_id) {
-            self.open_inbox_analysis_product(job_id, opener, true, tx);
-        }
-    }
-
-    fn open_inbox_analysis_product(
-        &mut self,
-        job_id: &str,
-        opener: String,
-        ask: bool,
-        tx: &mut Tx,
-    ) {
         let Some(job) = self.inbox_analysis_job(job_id) else {
             return;
         };
@@ -1186,7 +1105,6 @@ impl State {
                 table: false,
                 compare_finding: None,
                 from_inbox,
-                ask_on_load: ask,
                 require_publication: true,
                 job_id: job_id.to_owned(),
                 scope: None,
@@ -1224,7 +1142,6 @@ impl State {
                 table: false,
                 compare_finding: None,
                 from_inbox: false,
-                ask_on_load: false,
                 require_publication: false,
                 job_id,
                 scope: Some(AnalysisScope::new(dataset, revision)),
@@ -1236,26 +1153,6 @@ impl State {
             true,
             tx,
         );
-    }
-
-    pub(crate) fn open_pinned_studio_dataset(
-        &mut self,
-        dataset: DatasetKey,
-        revision: String,
-        tx: &mut Tx,
-    ) {
-        if !self.analysis_supported() {
-            return;
-        }
-        self.studio_workspace.show_cases = false;
-        self.close_bbk_data();
-        self.analysis.clear_workspace();
-        self.hide_analysis_exploration();
-        self.analysis.stage();
-        self.analysis.profile_pin = Some(revision);
-        self.analysis.data = Some(DataPage::Profile);
-        self.read_analysis_dataset(dataset, false);
-        tx.focus("analysis-data-back", tx.focus_visible());
     }
 
     fn show_analysis_output(&mut self, modal: ProductModal, tx: &mut Tx) {
@@ -1296,7 +1193,6 @@ impl State {
         self.analysis.product_modal = Some(modal);
         if ready {
             self.refresh_product_review();
-            self.open_requested_product_assistant(tx);
         } else {
             self.refresh_analysis_output();
         }
@@ -1392,9 +1288,6 @@ impl State {
             self.analysis.product_pin = None;
             self.analysis.product_inline = false;
             self.analysis.product_route = None;
-            if modal.view == ProductView::Assistant {
-                self.hide_product_assistant(modal.from_inbox);
-            }
             self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
             self.analysis.product_request = None;
             self.analysis.restore_product_focus = Some(modal.opener);
@@ -1410,10 +1303,6 @@ impl State {
     }
 
     pub(crate) fn dismiss_analysis_output(&mut self, tx: &mut Tx) {
-        if self.analysis_product_assistant() {
-            self.return_from_product_assistant(tx);
-            return;
-        }
         let from_inbox = self
             .analysis
             .product_modal
@@ -1425,89 +1314,57 @@ impl State {
         }
     }
 
-    pub(crate) fn analysis_product_assistant(&self) -> bool {
-        self.inbox.open
-            && self
-                .analysis
-                .product_modal
-                .as_ref()
-                .is_some_and(|modal| modal.view == ProductView::Assistant)
-    }
-
-    fn hide_product_assistant(&mut self, return_to_inbox: bool) {
-        if return_to_inbox {
-            self.inbox.open = false;
-            self.inbox.clear_chat_popout();
-        } else {
-            self.inbox.close();
+    pub(crate) fn analysis_finding_assistant_source(
+        &self,
+        run: &AnalysisRun,
+        finding: &Finding,
+    ) -> Option<ChatSourceReference> {
+        if !self.supports_finding_assistant()
+            || self.analysis_evidence_revision_changed(run)
+            || matches!(
+                finding.verification,
+                Verification::Unsupported | Verification::Rejected
+            )
+            || (finding.data.is_none()
+                && finding.evidence.is_empty()
+                && finding
+                    .chart
+                    .as_ref()
+                    .is_none_or(|chart| chart.marks.is_empty()))
+        {
+            return None;
         }
-        self.inbox_qa.cancel_queued_explanation();
-        self.inbox_qa.reset_transcript_view();
-        self.inbox_qa.close_thread_list();
+        crate::studio_workspace::finding_reference(run, finding)?;
+        self.analysis_assistant_source(run)
     }
 
-    pub(crate) fn return_from_product_assistant(&mut self, tx: &mut Tx) {
-        if self.analysis_product_assistant() {
-            if let Some(modal) = &mut self.analysis.product_modal {
-                modal.view = ProductView::Overview;
-                let from_inbox = modal.from_inbox;
-                self.hide_product_assistant(from_inbox);
-            }
-            tx.focus(ASK_PRODUCT, tx.focus_visible());
-            tx.scroll_into_view(ASK_PRODUCT.to_owned());
-        }
-    }
-
-    fn open_requested_product_assistant(&mut self, tx: &mut Tx) -> bool {
+    pub(crate) fn open_review_assistant(&mut self, index: usize, tx: &mut Tx) {
         if !self.analysis_product_visible() {
-            return false;
+            return;
         }
-        let Some(modal) = &mut self.analysis.product_modal else {
-            return false;
-        };
-        let Load::Ready(run) = &modal.run else {
-            return false;
-        };
-        if !std::mem::take(&mut modal.ask_on_load) {
-            return false;
-        }
-        let finding = crate::analysis_views::product_overview_index(run, modal.finding);
-        self.open_review_assistant(finding, tx)
-    }
-
-    pub(crate) fn open_review_assistant(&mut self, finding: Option<usize>, tx: &mut Tx) -> bool {
         let Some(modal) = &self.analysis.product_modal else {
-            return false;
+            return;
         };
         let Load::Ready(run) = &modal.run else {
-            return false;
+            return;
         };
-        let Some(source) = self.analysis_assistant_source(run) else {
-            return false;
+        if crate::analysis_views::product_overview_index(run, modal.finding) != Some(index) {
+            return;
+        }
+        let finding = &run.findings[index];
+        let Some(source) = self.analysis_finding_assistant_source(run, finding) else {
+            return;
         };
+        let Some(id) = finding.id.clone() else { return };
+        let selection = finding.title.clone();
         let title = self
             .analysis_source_title(run)
             .unwrap_or_else(|| modal.title.clone());
-        let selected = finding
-            .and_then(|index| run.findings.get(index))
-            .and_then(|finding| Some((finding.id.clone()?, finding.title.clone())));
-        if !self.explain_analysis_selection(
-            &source,
-            &title,
-            selected
-                .as_ref()
-                .map(|(id, title)| (id.as_str(), title.as_str())),
-            tx,
-        ) || !self.inbox_contextual_surface()
-        {
-            return false;
+        let route = self.workspace_route();
+        if self.open_analysis_assistant_route(&source, &title, Some((&id, &selection)), tx) {
+            self.analysis.product_route = Some(route);
+            self.set_workspace_return(route, ASK_PRODUCT.to_owned());
         }
-        if let Some(modal) = &mut self.analysis.product_modal {
-            modal.finding = finding;
-            modal.view = ProductView::Assistant;
-        }
-        tx.focus("analysis-product-assistant-return", tx.focus_visible());
-        true
     }
 
     pub(crate) fn analysis_assistant_source(
@@ -1529,7 +1386,7 @@ impl State {
             .analysis
             .exploration
             .as_ref()
-            .and_then(|exploration| exploration.snapshot.as_ref())
+            .and_then(|exploration| exploration.displayed_snapshot())
             .filter(|snapshot| snapshot.run.job_id == run.job_id && snapshot.run.scope == run.scope)
             .map(|snapshot| snapshot.context.source_title.clone())
         {
@@ -1578,38 +1435,33 @@ impl State {
     }
 
     pub(crate) fn select_analysis_product_view(&mut self, view: ProductView, tx: &mut Tx) {
-        if self.analysis_product_assistant() {
-            self.return_from_product_assistant(tx);
+        let Some(modal) = &mut self.analysis.product_modal else {
+            return;
+        };
+        if modal.view == view {
+            return;
         }
-        if let Some(modal) = &mut self.analysis.product_modal {
-            modal.view = view;
-            self.analysis.picker = None;
-            if view == ProductView::Evidence {
-                if let Load::Ready(run) = &modal.run {
-                    if let Some(index) =
-                        crate::analysis_views::product_overview_index(run, modal.finding)
-                    {
-                        self.analysis.expanded.insert(index);
-                    }
-                }
+        if view == ProductView::Evidence {
+            let Load::Ready(run) = &modal.run else { return };
+            if let Some(index) = crate::analysis_views::product_overview_index(run, modal.finding) {
+                let mark = modal.mark;
+                self.open_analysis_product_evidence(index, mark, tx);
             }
+        } else {
+            modal.view = ProductView::Overview;
+            self.analysis.picker = None;
+            tx.focus("analysis-brief-opening", tx.focus_visible());
+            tx.scroll_into_view("analysis-brief-opening");
         }
     }
 
     pub(crate) fn select_analysis_product_finding(&mut self, index: usize) {
         if let Some(modal) = &mut self.analysis.product_modal {
-            let from_inbox = modal.from_inbox;
-            let assistant_open = modal.view == ProductView::Assistant;
-            if modal.view == ProductView::Assistant {
-                modal.view = ProductView::Overview;
-            }
+            modal.view = ProductView::Overview;
             modal.finding = Some(index);
             modal.compare_finding = None;
             modal.mark = None;
             self.analysis.picker = None;
-            if assistant_open {
-                self.hide_product_assistant(from_inbox);
-            }
         }
         self.refresh_product_review();
     }
@@ -1619,9 +1471,6 @@ impl State {
     }
 
     fn open_analysis_product_evidence(&mut self, index: usize, mark: Option<usize>, tx: &mut Tx) {
-        if self.analysis_product_assistant() {
-            self.return_from_product_assistant(tx);
-        }
         let Some(modal) = &mut self.analysis.product_modal else {
             return;
         };
@@ -2039,12 +1888,10 @@ impl State {
             tx.focus(key.clone(), tx.focus_visible());
             tx.scroll_into_view(key.clone());
         }
-        let start_assistant = self.open_requested_product_assistant(tx);
         if self.fixture {
-            return restore_focus.is_some() || start_assistant;
+            return restore_focus.is_some();
         }
-        let mut changed =
-            self.poll_product_builds(now, tx) || restore_focus.is_some() || start_assistant;
+        let mut changed = self.poll_product_builds(now, tx) || restore_focus.is_some();
         changed |= self.poll_analysis_exploration(now, tx);
         if !self.analysis_supported() {
             return changed;
@@ -2149,6 +1996,8 @@ impl ProductModal {
 
 pub(crate) mod exploration;
 mod fixtures;
+#[cfg(test)]
+mod guided_history_tests;
 mod import_preview;
 pub(crate) mod product_build;
 
@@ -2266,6 +2115,13 @@ mod tests {
             press(&mut view, "analysis-guide-next");
             assert!(view.find("analysis-guide-next").is_none());
             assert!(view.find("analysis-guide-review-pulse").is_some());
+            assert!(view.find("analysis-guide-scope-pulse").is_some());
+            if view.find("analysis-guide-more").is_some() {
+                press(&mut view, "analysis-guide-more");
+                assert_eq!(view.state.analysis.guide_step, 3);
+                assert!(view.find("analysis-guide-review-pulse").is_none());
+                press(&mut view, "analysis-guide-back");
+            }
             press(&mut view, "analysis-guide-back");
             assert_eq!(view.state.analysis.guide_field, 1);
             assert!(view.state.analysis.last_request.is_none());
@@ -2599,8 +2455,9 @@ mod tests {
             }));
             let modal = runtime.state.analysis.product_modal.as_ref().unwrap();
             assert_eq!(modal.mark, Some(1));
+            assert!(runtime.find("analysis-product-visual").is_none());
             assert!(runtime.find("analysis-finding-0-evidence-0").is_some());
-            press(&mut runtime, "analysis-product-overview");
+            press(&mut runtime, "analysis-product-evidence-back");
             assert!(runtime.find("analysis-visual-0-1").is_some());
             assert!(runtime.state.analysis.last_request.is_none());
             runtime.key(rune::KeyEvent {
@@ -2620,9 +2477,9 @@ mod tests {
     }
 
     #[test]
-    fn published_evidence_wraps_long_labels_inside_the_docked_inspector() {
-        let method = "Compare the mean for every eligible group within each of the two adjacent UTC weeks and report the change";
-        let limitation = "The comparison covers observed records and cannot establish an explanation for the difference between the periods";
+    fn published_evidence_wraps_long_labels_inside_the_detail_dialog() {
+        let method = "Compare the mean for every eligible group within each of the two adjacent UTC weeks and report the change alongside the number of observations contributing to each weekly total";
+        let limitation = "The comparison covers observed records and cannot establish an explanation for the difference between the periods or account for values missing from the original records";
         let mut runtime = runtime("product-evidence", (1280.0, 800.0));
         runtime.update(|state, _| {
             let modal = state.analysis.product_modal.as_mut().unwrap();
@@ -2638,7 +2495,7 @@ mod tests {
         let inspector = elements
             .iter()
             .find(|element| element.key.as_deref() == Some("evidence-inspector-scroll"))
-            .expect("wide evidence should use a docked inspector");
+            .expect("evidence should have its own scroll region");
         for text in [method, limitation] {
             let label = elements
                 .iter()
@@ -2752,6 +2609,24 @@ mod tests {
     }
 
     #[test]
+    fn guided_overview_lists_profile_candidates_before_any_submission() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut view = runtime("exploration-ready", size);
+            assert!(view.find("analysis-lens-overview").is_some());
+            for lens in ["pulse", "spectrum", "sentinel", "ensemble"] {
+                assert!(view.find(&format!("analysis-overview-{lens}")).is_some());
+            }
+            assert!(view.find("analysis-overview-oracle").is_none());
+            assert!(view.state.analysis.last_request.is_none());
+            view.update(|state, _| {
+                state.analysis.exploration.as_mut().unwrap().scope.revision = "different".into();
+            });
+            view.frame(0.5);
+            assert!(view.find("analysis-overview-pulse").is_none());
+        }
+    }
+
+    #[test]
     fn exploration_starts_against_the_displayed_revision_and_reuses_an_uncertain_request() {
         let mut runtime = runtime("exploration-entry", (640.0, 480.0));
         press(&mut runtime, "analysis-exploration-open");
@@ -2769,27 +2644,42 @@ mod tests {
         assert_eq!(runtime.state.analysis.last_request, first);
     }
 
+    fn open_studio_lens_lesson(view: &mut rune::Runtime<State>) {
+        assert!(view.find("analysis-exploration-start").is_none());
+        press(view, "analysis-studio-questions");
+        press(view, "analysis-studio-next-lens");
+        assert!(view.find("analysis-studio-lens-lesson").is_some());
+    }
+
     #[test]
     fn published_exploration_advances_with_the_same_recoverable_request_at_both_sizes() {
+        use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
+
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("exploration-publish", size);
-            assert!(
-                runtime.elements().iter().any(|element| {
-                    element.key.as_deref() == Some("analysis-exploration-start")
-                        && element.rect[3] > 0.0
-                        && element.visible == element.rect
-                }),
-                "the next lens must be reachable without scrolling at {size:?}"
-            );
+            runtime.update(|state, _| {
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .retain(|feature| feature != ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE);
+            });
+            runtime.frame(0.5);
+            open_studio_lens_lesson(&mut runtime);
+            assert!(runtime.find("analysis-studio-lens-spectrum").is_none());
+            assert!(runtime.state.analysis.last_request.is_none());
             press(&mut runtime, "analysis-exploration-start");
             let first = runtime.state.analysis.last_request.clone();
             let Some(AnalysisRequest::ExplorationNext {
                 previous_job_id,
+                lens: None,
                 request_id,
                 registration_id,
             }) = &first
             else {
-                panic!("expected a continuation of the displayed publication");
+                panic!("expected a recommended continuation of the displayed publication");
             };
             assert_eq!(previous_job_id, "fixture-exploration");
             assert!(runtime.elements().iter().any(|element| {
@@ -2807,6 +2697,86 @@ mod tests {
             press(&mut runtime, "analysis-exploration-start");
             assert_eq!(runtime.state.analysis.last_request, first);
         }
+    }
+
+    #[test]
+    fn studio_lens_slide_launches_only_an_eligible_choice_and_retries_it() {
+        for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
+            let mut view = runtime("exploration-publish", size);
+            view.update(|state, _| {
+                let snapshot = state
+                    .analysis
+                    .exploration
+                    .as_mut()
+                    .unwrap()
+                    .snapshot
+                    .as_mut()
+                    .unwrap();
+                snapshot
+                    .context
+                    .eligible_lenses
+                    .push(Lens::ChangeInvestigation);
+            });
+            view.frame(0.5);
+            open_studio_lens_lesson(&mut view);
+            assert_visible_focus(&view, "analysis-studio-lens-spectrum");
+            assert!(view.find("analysis-exploration-start").is_none());
+            assert!(view.find("analysis-studio-lens-pulse").is_none());
+            let key = "analysis-studio-lens-change_investigation";
+            assert!(view.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key)
+                    && element.label.as_deref() == Some("Explore Change investigation")
+            }));
+            view.update(|state, tx| {
+                state.start_analysis_exploration_lens("stale-job", Lens::Spectrum, tx);
+                state.start_analysis_exploration_lens("fixture-exploration", Lens::Oracle, tx);
+            });
+            assert!(view.state.analysis.last_request.is_none());
+            press(&mut view, "analysis-studio-lens-back");
+            assert_visible_focus(&view, "analysis-studio-next-lens");
+            assert!(view.state.analysis.last_request.is_none());
+            press(&mut view, "analysis-studio-next-lens");
+            press(&mut view, key);
+            let first = view.state.analysis.last_request.clone();
+            assert!(matches!(&first, Some(AnalysisRequest::ExplorationNext {
+                previous_job_id,
+                lens: Some(Lens::ChangeInvestigation),
+                ..
+            }) if previous_job_id == "fixture-exploration"));
+            assert!(!view.elements().iter().any(|element| {
+                element.key.as_deref() == Some("analysis-studio-lens-spectrum") && element.focusable
+            }));
+            view.update(|state, tx| {
+                state.start_analysis_exploration_lens("fixture-exploration", Lens::Spectrum, tx);
+            });
+            assert_eq!(view.state.analysis.last_request, first);
+            press(&mut view, "analysis-exploration-start");
+            assert_eq!(view.state.analysis.last_request, first);
+        }
+    }
+
+    #[test]
+    fn studio_advances_from_the_profile_map_and_verification_without_launching_work() {
+        let mut view = runtime("exploration-publish", (1280.0, 800.0));
+        press(&mut view, "analysis-exploration-initialize");
+        assert!(view.find("analysis-studio-next-stage").is_none());
+        press(&mut view, "studio-profile-map");
+        press(&mut view, "analysis-studio-next-stage");
+        assert_eq!(
+            view.state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .review_phase,
+            Some(Phase::Explore)
+        );
+        press(&mut view, "analysis-studio-next-stage");
+        assert!(view.find("analysis-studio-verification-path").is_some());
+        assert_visible_focus(&view, "analysis-exploration-live");
+        press(&mut view, "analysis-studio-next-stage");
+        assert!(view.find("analysis-studio-questions").is_some());
+        assert!(view.state.analysis.last_request.is_none());
     }
 
     #[test]
@@ -2900,11 +2870,15 @@ mod tests {
     fn studio_resume_preserves_an_uncertain_continuation_request() {
         let mut runtime = runtime("exploration-publish", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-save-position");
-        press(&mut runtime, "analysis-exploration-start");
+        open_studio_lens_lesson(&mut runtime);
+        press(&mut runtime, "analysis-studio-lens-spectrum");
         let pending = runtime.state.analysis.last_request.clone();
         assert!(matches!(
             pending,
-            Some(AnalysisRequest::ExplorationNext { .. })
+            Some(AnalysisRequest::ExplorationNext {
+                lens: Some(Lens::Spectrum),
+                ..
+            })
         ));
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("analysis-studio-resume-position") && !element.focusable
@@ -3204,6 +3178,49 @@ mod tests {
     }
 
     #[test]
+    fn learned_results_open_first_but_keep_explicit_evidence_selection() {
+        use fleetworks_contracts::analysis::FindingProducer;
+        let runtime = runtime("studio-delivery", (640.0, 480.0));
+        let mut snapshot = runtime
+            .state
+            .analysis
+            .exploration
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .clone();
+        for lens in [Lens::Sentinel, Lens::Resolve, Lens::Pulse] {
+            snapshot.run.lens = lens;
+            let mut base = snapshot.run.findings[0].clone();
+            base.lens = Some(lens);
+            base.stage = Stage::Analyze;
+            let mut learned = base.clone();
+            learned.title = "Learned result".into();
+            let mut receipt = learned.resolved_provenance();
+            receipt.producer = FindingProducer::NeuralAnalysis {
+                model: "fixture".into(),
+                sha256: "a".repeat(64),
+            };
+            learned.provenance = Some(receipt);
+            snapshot.run.findings = vec![base, learned];
+            assert_eq!(
+                super::exploration::stage_findings(&snapshot, Phase::Explore)[0].0,
+                1
+            );
+            assert_eq!(
+                crate::analysis_views::product_overview_index(&snapshot.run, None),
+                Some(1)
+            );
+            assert_eq!(
+                crate::analysis_views::product_overview_index(&snapshot.run, Some(0)),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
     fn fresh_studio_finding_exposes_a_closed_inspector_and_visible_compact_chart() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let runtime = runtime("studio-delivery", size);
@@ -3222,7 +3239,9 @@ mod tests {
     fn studio_compact_evidence_returns_to_the_same_finding() {
         let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
         assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
-        assert!(runtime.find("analysis-studio-workspace").is_none());
+        assert!(runtime.find("analysis-studio-workspace").is_some());
+        assert!(runtime.find("analysis-evidence-dialog").is_some());
+        assert!(runtime.find("evidence-inspector-evidence").is_none());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("analysis-studio-evidence-source")
                 && element.text.as_deref().is_some_and(|text| {

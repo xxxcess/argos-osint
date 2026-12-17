@@ -7,6 +7,11 @@ mod evidence;
 mod model;
 pub(crate) mod net;
 
+#[cfg(feature = "embedded")]
+pub use model::verify_model_replay;
+#[cfg(feature = "embedded")]
+pub use model::ModelReplayReport;
+
 use std::path::Path;
 
 use anyhow::ensure;

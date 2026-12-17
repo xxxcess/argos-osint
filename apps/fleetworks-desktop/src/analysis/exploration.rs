@@ -1,5 +1,7 @@
 //! Live presentation state for the companion's pinned exploration job.
 
+mod guided_history;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -12,11 +14,13 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdgeKind;
+use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::context::Permission;
 use fleetworks_workstation::native::canonical_target_origin;
@@ -30,7 +34,6 @@ use crate::app::Load;
 use crate::app::State;
 use crate::connection::RequestTask;
 use crate::evidence_inspector;
-use crate::evidence_inspector::Tab;
 
 use super::DataPage;
 use super::ProductModal;
@@ -135,13 +138,21 @@ enum Operation {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StudioLesson {
+    #[default]
+    Result,
+    Questions,
+    NextLens,
+}
+
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
     pub(crate) profile_field: usize,
     pub(crate) profile_slide: Option<usize>,
     pub(crate) profile_bin: Option<usize>,
-    pub(crate) show_questions: bool,
+    pub(crate) lesson: StudioLesson,
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) compare_counts: bool,
@@ -152,7 +163,6 @@ pub(crate) struct StudioView {
     pub(crate) graph_extended: bool,
     pub(crate) filter: Option<usize>,
     pub(crate) evidence_opener: Option<String>,
-    pub(crate) inspector_tab: Tab,
     pub(crate) findings_query: rune::TextEdit,
     pub(crate) show_menu: bool,
     pub(crate) show_findings: bool,
@@ -161,7 +171,7 @@ pub(crate) struct StudioView {
 
 impl StudioView {
     fn reset_finding(&mut self) {
-        self.show_questions = false;
+        self.lesson = StudioLesson::Result;
         self.profile_slide = None;
         self.profile_bin = None;
         self.compare_counts = false;
@@ -172,13 +182,11 @@ impl StudioView {
         self.graph_extended = false;
         self.filter = None;
         self.evidence_opener = None;
-        self.inspector_tab = Tab::Evidence;
         self.show_filters = false;
     }
 
     pub(crate) fn inspect_evidence(&mut self, opener: &str, tx: &mut Tx) {
         self.evidence_opener = Some(opener.to_owned());
-        self.inspector_tab = Tab::Evidence;
         tx.focus(EVIDENCE_BACK_KEY, tx.focus_visible());
     }
 
@@ -211,12 +219,15 @@ pub(crate) struct Exploration {
     pub(crate) bookmark_loading: bool,
     restoring_bookmark: Option<AnalysisBookmark>,
     pub(crate) bookmark_live: Option<Box<AnalysisExploration>>,
+    pub(crate) show_guided_history: bool,
+    guided: guided_history::GuidedHistory,
     pub(crate) checked: bool,
     pub(crate) read_error: Option<String>,
     pub(crate) action_error: Option<String>,
     request: Option<RequestTask>,
     operation: Option<Operation>,
     start_request: Option<AnalysisRequest>,
+    pending_manual_start: bool,
     next_poll_at: f64,
 }
 
@@ -242,12 +253,15 @@ impl Exploration {
             bookmark_loading: false,
             restoring_bookmark: None,
             bookmark_live: None,
+            show_guided_history: false,
+            guided: guided_history::GuidedHistory::default(),
             checked: false,
             read_error: None,
             action_error: None,
             request: None,
             operation: None,
             start_request: None,
+            pending_manual_start: false,
             next_poll_at: 0.0,
         }
     }
@@ -271,26 +285,37 @@ impl Exploration {
     pub(crate) fn next_job(&self) -> Option<&str> {
         self.snapshot
             .as_ref()
-            .filter(|snapshot| snapshot.can_advance())
+            .filter(|snapshot| !self.viewing_guided_history() && snapshot.can_advance())
             .map(|snapshot| snapshot.run.job_id.as_str())
     }
 
-    fn accept(&mut self, snapshot: Box<AnalysisExploration>) -> bool {
+    fn accept(&mut self, snapshot: Box<AnalysisExploration>, update_history: bool) -> bool {
         let scope = &snapshot.run.scope;
         if scope.dataset != self.scope.dataset || scope.revision != self.scope.revision {
             return false;
         }
-        if self
+        let changed_run = self
             .snapshot
             .as_ref()
-            .is_none_or(|prior| prior.run.job_id != snapshot.run.job_id)
-        {
-            self.review_phase = None;
+            .is_none_or(|prior| prior.run.job_id != snapshot.run.job_id);
+        if changed_run && update_history {
+            self.remember_guided_predecessor(&snapshot);
+        }
+        if self.viewing_guided_history() {
+            // Update the active job without overwriting the earlier result's view.
+            self.snapshot = Some(snapshot);
+            return true;
+        }
+        if changed_run {
+            self.review_phase = self.pending_manual_start.then_some(Phase::Ingest);
             self.review_step = 0;
             self.studio = StudioView::default();
             self.entry_offset = (0.0, 0.0);
             self.details = false;
             self.evidence_path = false;
+            if self.pending_manual_start {
+                self.restore_scroll_y = Some(0.0);
+            }
         } else if let Some(prior) = self
             .snapshot
             .as_ref()
@@ -376,6 +401,20 @@ impl State {
             })
     }
 
+    pub(crate) fn analysis_exploration_lens_choice_supported(&self) -> bool {
+        self.analysis_exploration_next_supported()
+            && self
+                .connection
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| {
+                    capabilities
+                        .features
+                        .iter()
+                        .any(|feature| feature == ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE)
+                })
+    }
+
     pub(crate) fn open_analysis_exploration(&mut self, tx: &mut Tx) {
         if !self.analysis_exploration_available() || self.analysis.data != Some(DataPage::Profile) {
             return;
@@ -397,7 +436,6 @@ impl State {
         use crate::workspace_navigation::WorkspaceRoute;
         let from = self.workspace_route();
         self.workspace_destination = Some(WorkspaceRoute::Studio);
-        self.studio_workspace.show_cases = false;
         if from != WorkspaceRoute::Studio {
             self.set_workspace_return(from, ENTRY_KEY.to_owned());
         }
@@ -408,6 +446,18 @@ impl State {
         self.analysis_bookmark_effect(None);
         tx.focus(BACK_KEY, tx.focus_visible());
         tx.scroll_into_view(BACK_KEY.to_owned());
+    }
+
+    pub(crate) fn fixture_accept_guided_snapshot(
+        &mut self,
+        snapshot: Box<AnalysisExploration>,
+    ) -> bool {
+        self.fixture
+            && self
+                .analysis
+                .exploration
+                .as_mut()
+                .is_some_and(|exploration| exploration.accept(snapshot, true))
     }
 
     fn analysis_bookmark_scope(&self) -> Option<String> {
@@ -441,6 +491,7 @@ impl State {
             .is_some_and(|exploration| {
                 exploration.open
                     && exploration.snapshot.is_some()
+                    && !exploration.viewing_guided_history()
                     && !exploration.bookmark_loading
                     && !exploration.changing()
                     && !exploration.reading()
@@ -491,7 +542,7 @@ impl State {
                 table: exploration.studio.table,
                 focused: exploration.studio.focus,
                 inspect_evidence: exploration.studio.evidence_opener.is_some(),
-                assistant_was_open: exploration.studio.inspector_tab == Tab::Assistant,
+                assistant_was_open: false,
                 selection_fingerprint,
                 graph_node_fingerprint: node_fingerprint,
                 scroll_y: exploration.scroll_y.get() as u32,
@@ -597,6 +648,10 @@ impl State {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
         };
+        if exploration.return_from_guided_history(tx) {
+            self.refresh_active_studio_review();
+            return;
+        }
         let refresh = if let Some(live) = exploration.bookmark_live.take() {
             exploration.snapshot = Some(live);
             true
@@ -623,7 +678,7 @@ impl State {
                 |modal| matches!(&modal.run, Load::Ready(run) if !run.findings.is_empty()),
             );
         }
-        !self.studio_workspace.show_cases && self.active_studio_finding().is_some()
+        !self.studio_observation_open() && self.active_studio_finding().is_some()
     }
 
     pub(crate) fn studio_inspector_open(&self) -> bool {
@@ -640,19 +695,6 @@ impl State {
                 .exploration
                 .as_ref()
                 .is_some_and(|exploration| exploration.studio.evidence_opener.is_some())
-    }
-
-    pub(crate) fn studio_owns_assistant_surface(&self) -> bool {
-        self.analysis
-            .exploration
-            .as_ref()
-            .is_some_and(|exploration| exploration.studio.evidence_opener.is_some())
-            && self.active_studio_finding().is_some_and(|(run, finding)| {
-                finding
-                    .id
-                    .as_deref()
-                    .is_some_and(|id| self.studio_assistant_matches(&run.job_id, id))
-            })
     }
 
     pub(crate) fn restore_studio_scroll(&self, tx: &mut Tx) {
@@ -681,18 +723,9 @@ impl State {
     }
 
     pub(crate) fn close_studio_inspector(&mut self, tx: &mut Tx) {
-        if self.studio_assistant_open() {
-            self.close_inbox(tx);
-        }
         self.restore_studio_scroll(tx);
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.studio.leave_evidence(tx);
-        }
-    }
-
-    pub(crate) fn show_studio_evidence(&mut self, _: &mut Tx) {
-        if let Some(exploration) = &mut self.analysis.exploration {
-            exploration.studio.inspector_tab = Tab::Evidence;
         }
     }
 
@@ -703,28 +736,21 @@ impl State {
         let Some(id) = finding.id.as_deref().filter(|id| run.finding(id).is_some()) else {
             return;
         };
-        let Some(source) = self.analysis_assistant_source(run) else {
+        let Some(source) = self.analysis_finding_assistant_source(run, finding) else {
             return;
         };
         let title = self
             .analysis_source_title(run)
             .unwrap_or_else(|| run.lens.label().to_owned());
         let selection = (id.to_owned(), finding.title.clone());
-        if !self.studio_assistant_matches(&source.id, id)
-            && !self.explain_analysis_selection(
-                &source,
-                &title,
-                Some((&selection.0, &selection.1)),
-                tx,
-            )
-        {
-            return;
-        }
-        if let Some(exploration) = &mut self.analysis.exploration {
-            exploration
-                .studio
-                .inspect_evidence(crate::analysis::ASK_PRODUCT, tx);
-            exploration.studio.inspector_tab = Tab::Assistant;
+        let route = self.workspace_route();
+        if self.open_analysis_assistant_route(
+            &source,
+            &title,
+            Some((&selection.0, &selection.1)),
+            tx,
+        ) {
+            self.set_workspace_return(route, crate::analysis::ASK_PRODUCT.to_owned());
         }
     }
 
@@ -734,7 +760,7 @@ impl State {
             .exploration
             .as_ref()
             .filter(|value| value.open)?;
-        let snapshot = exploration.snapshot.as_deref()?;
+        let snapshot = exploration.displayed_snapshot()?;
         let phase = exploration
             .review_phase
             .unwrap_or_else(|| Phase::current(&snapshot.run));
@@ -743,11 +769,11 @@ impl State {
             .map(|(_, finding)| (&snapshot.run, *finding))
     }
 
-    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize, tx: &mut Tx) {
+    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize, _tx: &mut Tx) {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
         };
-        let Some(snapshot) = &exploration.snapshot else {
+        let Some(snapshot) = exploration.displayed_snapshot() else {
             return;
         };
         let previous = exploration.review_step;
@@ -764,9 +790,6 @@ impl State {
         }
         exploration.studio.show_findings = false;
         exploration.entry_offset = (0.0, if step >= previous { 14.0 } else { -14.0 });
-        if (previous != step || previous_phase != phase) && self.studio_assistant_open() {
-            self.close_inbox(tx);
-        }
         self.refresh_active_studio_review();
     }
 
@@ -780,7 +803,7 @@ impl State {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
         };
-        let Some(snapshot) = &exploration.snapshot else {
+        let Some(snapshot) = exploration.displayed_snapshot() else {
             return;
         };
         let phase = exploration
@@ -851,7 +874,7 @@ impl State {
         let Some(exploration) = &mut self.analysis.exploration else {
             return;
         };
-        let Some(snapshot) = &exploration.snapshot else {
+        let Some(snapshot) = exploration.displayed_snapshot() else {
             return;
         };
         let live = Phase::current(&snapshot.run);
@@ -865,9 +888,6 @@ impl State {
             exploration.studio.reset_finding();
             let direction = if phase > previous { 1.0 } else { -1.0 };
             exploration.entry_offset = (18.0 * direction, 0.0);
-            if self.studio_assistant_open() {
-                self.close_inbox(tx);
-            }
         }
         self.refresh_active_studio_review();
         tx.focus(phase.key(), tx.focus_visible());
@@ -882,9 +902,6 @@ impl State {
 
     pub(crate) fn close_analysis_exploration(&mut self, tx: &mut Tx) {
         self.hide_analysis_exploration();
-        if self.studio_assistant_open() {
-            self.close_inbox(tx);
-        }
         if self
             .workspace_return
             .as_ref()
@@ -935,9 +952,12 @@ impl State {
             return;
         }
         if let Some(exploration) = &mut self.analysis.exploration {
+            if exploration.viewing_guided_history() {
+                return;
+            }
             exploration.automatic_remaining = 3;
         }
-        self.start_analysis_exploration(tx);
+        self.start_analysis_exploration_with_lens(None, false, tx);
     }
 
     pub(crate) fn stop_automatic_analysis_exploration(&mut self) {
@@ -947,6 +967,26 @@ impl State {
     }
 
     pub(crate) fn start_analysis_exploration(&mut self, tx: &mut Tx) {
+        self.start_analysis_exploration_with_lens(None, true, tx);
+    }
+
+    pub(crate) fn start_analysis_exploration_lens(
+        &mut self,
+        previous_job_id: &str,
+        lens: Lens,
+        tx: &mut Tx,
+    ) {
+        if self.analysis_exploration_lens_choice_supported() {
+            self.start_analysis_exploration_with_lens(Some((previous_job_id, lens)), true, tx);
+        }
+    }
+
+    fn start_analysis_exploration_with_lens(
+        &mut self,
+        choice: Option<(&str, Lens)>,
+        manual: bool,
+        tx: &mut Tx,
+    ) {
         if !self.analysis_exploration_available() || !self.analysis_can_run() {
             return;
         }
@@ -958,6 +998,7 @@ impl State {
             return;
         };
         if !exploration.open
+            || exploration.viewing_guided_history()
             || !exploration.checked
             || exploration.operation.is_some()
             || exploration
@@ -966,6 +1007,16 @@ impl State {
                 .is_some_and(|snapshot| super::active(&snapshot.run))
         {
             return;
+        }
+        if let Some((previous_job_id, lens)) = choice {
+            if exploration.start_request.is_some()
+                || exploration.next_job() != Some(previous_job_id)
+                || !exploration.snapshot.as_ref().is_some_and(|snapshot| {
+                    lens != snapshot.run.lens && snapshot.context.eligible_lenses.contains(&lens)
+                })
+            {
+                return;
+            }
         }
         let request = if let Some(request) = &exploration.start_request {
             request.clone()
@@ -981,6 +1032,7 @@ impl State {
             if let Some(previous_job_id) = exploration.next_job().filter(|_| can_advance) {
                 AnalysisRequest::ExplorationNext {
                     previous_job_id: previous_job_id.to_owned(),
+                    lens: choice.map(|(_, lens)| lens),
                     request_id,
                     registration_id,
                 }
@@ -997,6 +1049,7 @@ impl State {
             tx.scroll_into_view("analysis-exploration-initialize".to_owned());
         }
         if exploration.start_request.is_none() {
+            exploration.pending_manual_start = manual;
             exploration.automatic_remaining = exploration.automatic_remaining.saturating_sub(1);
         }
         // A lost submission reply must not create a second exploration job.
@@ -1005,6 +1058,14 @@ impl State {
     }
 
     pub(crate) fn cancel_analysis_exploration(&mut self) {
+        if self
+            .analysis
+            .exploration
+            .as_ref()
+            .is_some_and(Exploration::viewing_guided_history)
+        {
+            return;
+        }
         self.stop_automatic_analysis_exploration();
         let Some(snapshot) = self
             .analysis
@@ -1060,10 +1121,15 @@ impl State {
                 }
             }
             state.refresh_active_studio_review();
-            if state.studio_assistant_open() && !state.studio_owns_assistant_surface() {
-                // The old thread retains its own history. Retire the visible binding
-                // when this snapshot can no longer resolve its finding.
-                state.retire_studio_assistant();
+            if state
+                .analysis
+                .exploration
+                .as_ref()
+                .is_some_and(|exploration| {
+                    exploration.show_guided_history && exploration.guided_history_error().is_none()
+                })
+            {
+                state.refresh_guided_history();
             }
         });
         if let Some(exploration) = &mut self.analysis.exploration {
@@ -1102,7 +1168,10 @@ impl State {
                     .as_ref()
                     .is_some_and(|snapshot| !super::active(&snapshot.run))
             {
-                if exploration.review_phase.is_some() {
+                if exploration.viewing_guided_history()
+                    || exploration.review_phase.is_some()
+                    || exploration.studio.lesson == StudioLesson::NextLens
+                {
                     return false;
                 }
                 if can_continue
@@ -1110,7 +1179,7 @@ impl State {
                     && exploration.action_error.is_none()
                     && exploration.next_job().is_some()
                 {
-                    self.start_analysis_exploration(tx);
+                    self.start_analysis_exploration_with_lens(None, false, tx);
                     return true;
                 }
                 exploration.automatic_remaining = 0;
@@ -1144,7 +1213,7 @@ impl State {
             .exploration
             .as_ref()
             .filter(|exploration| exploration.open)
-            .and_then(|exploration| exploration.snapshot.as_ref())
+            .and_then(|exploration| exploration.displayed_snapshot())
         else {
             return;
         };
@@ -1167,7 +1236,6 @@ impl State {
             table: false,
             compare_finding: None,
             from_inbox: false,
-            ask_on_load: false,
             require_publication: true,
             job_id: publication.job_id.clone(),
             scope: Some(snapshot.run.scope.clone()),
@@ -1183,7 +1251,7 @@ impl State {
             .analysis
             .exploration
             .as_ref()
-            .and_then(|exploration| exploration.snapshot.as_ref())
+            .and_then(|exploration| exploration.displayed_snapshot())
             .map(|snapshot| snapshot.run.job_id.clone())
         {
             self.navigate_destination(crate::app::Page::Jobs, tx);
@@ -1210,8 +1278,7 @@ impl State {
                     exploration.scope.dataset == dataset.key
                         && exploration.scope.revision == dataset.revision
                         && exploration
-                            .snapshot
-                            .as_ref()
+                            .displayed_snapshot()
                             .is_some_and(|snapshot| snapshot.run.job_id == job_id)
                 })
     }
@@ -1307,7 +1374,7 @@ impl Exploration {
                 if bookmark
                     .as_ref()
                     .is_none_or(|bookmark| bookmark.job_id == snapshot.run.job_id)
-                    && self.accept(snapshot)
+                    && self.accept(snapshot, bookmark.is_none())
                 {
                     if let Some(bookmark) = &bookmark {
                         if self.bookmark_live.is_none() {
@@ -1320,6 +1387,7 @@ impl Exploration {
                         self.action_error = None;
                     }
                     self.start_request = None;
+                    self.pending_manual_start = false;
                     self.read_error = None;
                     return;
                 }
@@ -1414,7 +1482,7 @@ pub(crate) fn stage_findings(
     findings.sort_by_key(|(_, finding)| {
         let preferred_stage = finding.stage == super::lens_stage(run.lens);
         let visual = finding.chart.is_some() || finding.data.is_some();
-        (!preferred_stage, !visual)
+        (!finding.is_learned_analysis(), !preferred_stage, !visual)
     });
     findings
 }

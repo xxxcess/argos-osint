@@ -1314,18 +1314,24 @@ pub(super) fn model_ranked_with_options(
             (plan, lenses)
         })
     } else {
+        let Some(model) = policy.complete() else {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.model_unavailable();
+            }
+            return Ok(None);
+        };
         let mut best = None;
-        let cutoff = policy.abstain_logit();
+        let cutoff = model.abstain_logit();
         let mut highest = cutoff;
         let mut lenses = Vec::new();
         for plan in plans {
             let candidate = candidate_features(profile, &plan.config);
             let lens = candidate.lens;
-            let logit = policy.score(&candidate);
+            let logit = model.score(&candidate);
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                 let id = candidate_id(profile, &plan.config);
                 diagnostics.record_observation(&id, ObservationStatus::Ready);
-                diagnostics.record_score(&id, logit, cutoff, candidate.eligible, policy.identity());
+                diagnostics.record_score(&id, logit, cutoff, candidate.eligible, model.identity());
             }
             if let Some(logit) = logit.filter(|&value| candidate.eligible && value > cutoff) {
                 lenses.push(lens);
@@ -1692,7 +1698,7 @@ fn display_method(lens: Lens, roles: Roles, bounded: bool) -> (&'static str, &'s
                 if bounded {
                     "Monday UTC weeks with arithmetic means and record counts."
                 } else {
-                    "Monday UTC weeks with arithmetic means and record counts. A complete, qualified series may also be forecast."
+                    "Monday UTC weeks with arithmetic means and record counts. A regular series may qualify for a one-step neural forecast."
                 }
             } else {
                 "Monday UTC weeks with record counts."
@@ -1703,7 +1709,7 @@ fn display_method(lens: Lens, roles: Roles, bounded: bool) -> (&'static str, &'s
             let method = if bounded || roles.target.is_none() {
                 "Explicit integer sequence bounds."
             } else {
-                "Explicit integer sequence bounds. Complete, qualified measured series may also be forecast."
+                "Explicit integer sequence bounds. A regular series may qualify for a one-step neural forecast."
             };
             (method, &[Lens::Pulse])
         }
@@ -1715,9 +1721,9 @@ fn display_method(lens: Lens, roles: Roles, bounded: bool) -> (&'static str, &'s
             "Compare arithmetic means across the two latest adjacent UTC weeks and their shared groups.",
             &[Lens::Pulse, Lens::Ensemble],
         ),
-        Lens::Sentinel => ("Missingness and matched-value checks on the selected fields.", &[Lens::Sentinel]),
+        Lens::Sentinel => ("Check gaps and repeated values. Eligible numeric fields also support learned anomaly detection.", &[Lens::Sentinel]),
         Lens::Spectrum => ("Field coverage, type and distinct-value summaries.", &[Lens::Spectrum]),
-        Lens::Resolve => ("Candidate review using shared comparable values.", &[Lens::Resolve]),
+        Lens::Resolve => ("Review shared values and possible links learned from recurring field combinations.", &[Lens::Resolve]),
         Lens::Nexus => ("Relationship graph from comparable values or recorded BBK links.", &[Lens::Nexus]),
         Lens::EntityLinkReview => ("Review shared-value match candidates and their relationships.", &[Lens::Resolve, Lens::Nexus]),
         Lens::Oracle => ("Compare a held-out outcome assessment against independent baselines.", &[Lens::Oracle]),

@@ -225,7 +225,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
     let content = match state.analysis.data {
         Some(DataPage::Import) => import_page(state, preferences, kit),
         Some(DataPage::Profile) => {
-            if let Some(journey) = exploration::page(state, cx, preferences, kit) {
+            if let Some(journey) = exploration::page(state, cx, preferences, kit, layers) {
                 return journey;
             }
             profile_page(state, cx, preferences, kit)
@@ -237,7 +237,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
                 .is_some_and(|size| size[0] < 740.0);
             lens_page(state, lens, compact, preferences, kit, layers)
         }
-        None => return crate::data_catalog::view(state, preferences, kit),
+        None => return crate::studio_workspace::view(state, cx, kit),
     };
     crate::views::scroll(content, "analysis-data-scroll")
 }
@@ -775,7 +775,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
         .gap(8.0)
         .child(
             data_header(state, "Dataset Studio", &icons::DATA, preferences, kit).children(
-                (actors && !state.analysis_pinned_dataset()).then(|| {
+                actors.then(|| {
                     ActionButton::new("Refresh dataset")
                         .key("analysis-refresh-actors")
                         .icon(&icons::REFRESH)
@@ -888,7 +888,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 "analysis-workspace-error",
                 error,
                 "Retry profile",
-                if actors && !state.analysis_pinned_dataset() {
+                if actors {
                     State::refresh_actor_dataset
                 } else {
                     State::refresh_dataset_profile
@@ -896,14 +896,6 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 preferences,
                 kit,
             ))
-            .child(manual),
-        Load::Idle if state.analysis_pinned_dataset() => body
-            .child(
-                ActionButton::new("Load profile for this revision")
-                    .key("analysis-load-pinned-profile")
-                    .on_press(State::refresh_dataset_profile)
-                    .build(kit, preferences, None),
-            )
             .child(manual),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
@@ -970,11 +962,7 @@ pub(crate) fn pinned_product_workspace(
         .for_view(state.fixture, cx.is_reduced_motion());
     let (_, body, pickers) = product_layout(state, cx, preferences, kit, true)?;
     layers.extend(pickers);
-    let back = if state.studio_workspace.has_selected_case() {
-        "Back to investigation"
-    } else {
-        "Back to Studio"
-    };
+    let back = "Back to Studio";
     Some(
         rune::col()
             .key("studio-pinned-result")
@@ -1022,14 +1010,7 @@ fn product_layout(
     let [workspace_width, workspace_height] = cx
         .layout_size("page-content")
         .unwrap_or([shell_width, shell_height - 55.0]);
-    let view = if state.analysis_product_assistant() {
-        ProductView::Assistant
-    } else if modal.view == ProductView::Assistant {
-        ProductView::Overview
-    } else {
-        modal.view
-    };
-    let has_inspector = view != ProductView::Overview;
+    let has_inspector = modal.view == ProductView::Evidence;
     let wide = if inline {
         use crate::workspace_navigation::WorkspacePanes;
         matches!(
@@ -1037,22 +1018,19 @@ fn product_layout(
             WorkspacePanes::All | WorkspacePanes::ResultAndInspector
         )
     } else {
-        shell_width >= 1050.0
+        false // A dialog shows one layer at a time, even on a wide screen.
     };
     let width = if inline {
         (workspace_width - 24.0).max(240.0)
     } else {
-        (shell_width - 36.0).clamp(240.0, if wide && has_inspector { 1150.0 } else { 760.0 })
+        (shell_width - 36.0).clamp(240.0, 760.0)
     };
     let body_height = if inline {
         (workspace_height - 52.0).max(180.0)
     } else {
         (shell_height - 112.0).clamp(156.0, 660.0)
     };
-    let inspector_width = match view {
-        ProductView::Assistant | ProductView::Evidence => 320.0,
-        ProductView::Overview => 0.0,
-    };
+    let inspector_width = 320.0;
     let product_width = if wide && has_inspector {
         width - inspector_width - 12.0
     } else {
@@ -1063,15 +1041,10 @@ fn product_layout(
         .gap(7.0)
         .w_full()
         .min_w(0.0);
-    let mut controls = None;
     let mut inspector = None;
     let mut pickers = Vec::new();
     match &modal.run {
         Load::Ready(run) => {
-            let finding = product_overview_index(run, modal.finding);
-            if view != ProductView::Assistant || wide {
-                controls = Some(product_views(state, run, finding, view, preferences, kit));
-            }
             if analysis::published(run) {
                 content = content.child(
                     rune::row()
@@ -1123,7 +1096,7 @@ fn product_layout(
             }
             if run.findings.is_empty() {
                 content = content.child(quiet("No saved findings for this run.", kit));
-            } else if view == ProductView::Overview || wide {
+            } else if !has_inspector || wide {
                 content = content.child(product_overview(
                     state,
                     run,
@@ -1134,51 +1107,15 @@ fn product_layout(
                 ));
             }
             if has_inspector {
-                let mut evidence = rune::col()
-                    .key("analysis-product-inspector")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(7.0)
-                    .child(heading("Evidence", kit).role("heading"));
-                if let Some(index) = modal.finding.or(finding) {
-                    evidence = evidence.child(finding_row(
+                if let Some(index) = product_overview_index(run, modal.finding) {
+                    inspector = Some(product_evidence_inspector(
                         state,
                         run,
                         index,
-                        &run.findings[index],
-                        true,
                         preferences,
                         kit,
                     ));
                 }
-                let assistant = (view == ProductView::Assistant).then(|| {
-                    crate::inbox_qa::assistant_tab_panel(state, cx, kit, preferences, false)
-                });
-                let source = quiet(
-                    format!("Revision {} · Run {}", run.scope.revision, run.job_id),
-                    kit,
-                )
-                .wrap_anywhere();
-                let tab = if view == ProductView::Assistant {
-                    crate::evidence_inspector::Tab::Assistant
-                } else {
-                    crate::evidence_inspector::Tab::Evidence
-                };
-                inspector = Some(crate::evidence_inspector::view_with_keys(
-                    "Back to result",
-                    source,
-                    evidence,
-                    assistant,
-                    tab,
-                    |state, tx| state.select_analysis_product_view(ProductView::Overview, tx),
-                    |state, tx| state.select_analysis_product_view(ProductView::Evidence, tx),
-                    (
-                        "analysis-product-assistant-return",
-                        "analysis-product-assistant-evidence",
-                    ),
-                    preferences,
-                    kit,
-                ));
             }
         }
         Load::Failed(error) => {
@@ -1193,13 +1130,12 @@ fn product_layout(
         }
         _ => content = content.child(quiet("Loading saved findings…", kit).role("status")),
     }
-    let scroll_height = body_height - if controls.is_some() { 46.0 } else { 0.0 };
     let scroll =
-        crate::views::scroll_contents(content, "analysis-product-modal-scroll").h(scroll_height);
+        crate::views::scroll_contents(content, "analysis-product-modal-scroll").h(body_height);
     let body = match inspector {
         Some(inspector) if wide => rune::row()
             .w_full()
-            .h(scroll_height)
+            .h(body_height)
             .min_w(0.0)
             .gap(12.0)
             .child(scroll.grow(1.0).min_w(0.0))
@@ -1207,83 +1143,58 @@ fn product_layout(
         Some(inspector) => inspector.h(body_height),
         None => scroll,
     };
-    Some((
-        width,
-        rune::col()
-            .w_full()
-            .min_w(0.0)
-            .children(controls)
-            .child(body),
-        pickers,
-    ))
+    Some((width, body, pickers))
 }
 
-fn product_views(
+fn product_evidence_inspector(
     state: &State,
     run: &AnalysisRun,
-    finding: Option<usize>,
-    view: ProductView,
+    index: usize,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let tabs = [
-        (
-            ProductView::Overview,
-            "Overview",
-            "analysis-product-overview",
-        ),
-        (
-            ProductView::Evidence,
-            "Evidence",
-            "analysis-product-evidence",
-        ),
-    ]
-    .into_iter()
-    .fold(
-        rune::row()
-            .role("radiogroup")
-            .label("Product view")
-            .focus_group()
-            .gap(4.0)
-            .px(16.0)
-            .py(5.0),
-        |tabs, (option, label, key)| {
-            let selected = view == option;
-            tabs.child(
-                ActionButton::new(label)
-                    .key(key)
-                    .finish(if selected {
-                        MetalFinish::Gunmetal
-                    } else {
-                        MetalFinish::ObsidianPill
-                    })
-                    .on_press_tx(move |state: &mut State, tx| {
-                        state.select_analysis_product_view(option, tx)
-                    })
-                    .build(kit, preferences, None)
-                    .role("radio")
-                    .focus_selected(selected),
-            )
-        },
-    );
-    rune::row()
+    let finding = &run.findings[index];
+    let details = rune::col()
         .w_full()
         .min_w(0.0)
-        .flex_wrap()
-        .center_y()
-        .child(tabs)
-        .children(
-            (view != ProductView::Assistant && state.analysis_assistant_source(run).is_some())
-                .then(|| {
-                    ActionButton::new("Ask Assistant")
-                        .key(analysis::ASK_PRODUCT)
-                        .icon(&icons::ASSISTANT_EXPLAIN)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            state.open_review_assistant(finding, tx);
-                        })
-                        .build(kit, preferences, None)
-                }),
+        .gap(6.0)
+        .child(
+            heading(format!("Evidence for {}", finding.title), kit)
+                .key(format!("analysis-finding-{index}"))
+                .role("heading")
+                .focusable(true)
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .wrap_anywhere(),
         )
+        .child(finding_details(
+            state,
+            run,
+            index,
+            finding,
+            true,
+            preferences,
+            kit,
+        ));
+    crate::material::lesson_panel(
+        rune::col()
+            .key("evidence-inspector")
+            .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .padding(10.0)
+            .child(
+                ActionButton::new("Back to result")
+                    .key("analysis-product-evidence-back")
+                    .icon(&icons::CHEVRON_LEFT)
+                    .on_press_tx(|state: &mut State, tx| {
+                        state.select_analysis_product_view(ProductView::Overview, tx)
+                    })
+                    .build(kit, preferences, None),
+            )
+            .child(crate::views::scroll(details, "evidence-inspector-scroll")),
+        preferences,
+    )
 }
 
 fn product_overview_options(run: &AnalysisRun) -> Vec<usize> {
@@ -1306,6 +1217,7 @@ fn product_overview_options(run: &AnalysisRun) -> Vec<usize> {
             Stage::Analyze
         };
         (
+            !(finding.is_learned_analysis() && finding.lens.is_none_or(|lens| lens == run.lens)),
             relationship != prefers_graph,
             finding.stage != priority_stage,
             finding.lens.is_some_and(|lens| lens != run.lens),
@@ -1323,15 +1235,21 @@ pub(super) fn product_overview_index(run: &AnalysisRun, selected: Option<usize>)
         .filter(|&index| index < run.findings.len())
         .or_else(|| product_overview_options(run).first().copied())
         .or_else(|| {
-            (0..run.findings.len()).find(|&index| {
-                let finding = &run.findings[index];
-                finding.stage == Stage::Analyze
-                    && !matches!(
+            run.findings
+                .iter()
+                .enumerate()
+                .filter(|(_, finding)| {
+                    !matches!(
                         finding.verification,
                         Verification::Unsupported | Verification::Rejected
                     )
-            })
+                })
+                .min_by_key(|(_, finding)| {
+                    (finding.data.is_none(), finding.stage != Stage::Analyze)
+                })
+                .map(|(index, _)| index)
         })
+        .or_else(|| (!run.findings.is_empty()).then_some(0))
 }
 
 fn product_overview(
@@ -1346,73 +1264,11 @@ fn product_overview(
         return rune::col();
     };
     let options = product_overview_options(run);
-
-    let (index, finding) = if let Some(index) = modal
-        .finding
-        .filter(|index| options.contains(index))
-        .or_else(|| options.first().copied())
-    {
-        (index, &run.findings[index])
-    } else {
-        let legacy = run
-            .findings
-            .iter()
-            .enumerate()
-            .find(|(_, finding)| {
-                finding.stage == Stage::Analyze
-                    && finding.data.is_some()
-                    && !matches!(
-                        finding.verification,
-                        Verification::Unsupported | Verification::Rejected
-                    )
-            })
-            .or_else(|| {
-                run.findings.iter().enumerate().find(|(_, finding)| {
-                    finding.data.is_some()
-                        && !matches!(
-                            finding.verification,
-                            Verification::Unsupported | Verification::Rejected
-                        )
-                })
-            });
-        let mut summary = rune::col().gap(8.0).w_full().min_w(0.0);
-        if let Some((index, finding)) = legacy {
-            summary = summary
-                .child(brief::opening(finding, run.lens, kit))
-                .child(quiet(finding.verification.label(), kit))
-                .children(finding_coverage(run.lens, finding).map(|text| quiet(text, kit).wrap()))
-                .children(brief::reading(finding, true, kit));
-            if let Some(FindingData::Table { columns, rows }) = &finding.data {
-                summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
-            }
-            summary = summary
-                .child(brief::closing(finding, run.lens, None, kit))
-                .child(
-                    ActionButton::new("View evidence")
-                        .key("analysis-brief-evidence")
-                        .on_press_tx(move |state: &mut State, tx| {
-                            state.select_analysis_product_evidence(index, tx)
-                        })
-                        .build(kit, preferences, None),
-                );
-        } else {
-            summary =
-                summary.child(quiet("Open Evidence to review the saved findings.", kit).wrap());
-        }
-        if state.analysis.data == Some(DataPage::Profile)
-            && analysis::published(run)
-            && state.analysis_can_run()
-        {
-            summary = summary.child(
-                ActionButton::new("Open analysis setup")
-                    .key("analysis-rebuild-product")
-                    .icon(&icons::ROUTE)
-                    .on_press_tx(State::reopen_analysis_product_setup)
-                    .build(kit, preferences, None),
-            );
-        }
-        return summary;
+    let has_visual_options = !options.is_empty();
+    let Some(index) = product_overview_index(run, modal.finding) else {
+        return quiet("No saved findings for this run.", kit);
     };
+    let finding = &run.findings[index];
 
     let mut summary = rune::col()
         .key("analysis-product-visual")
@@ -1506,22 +1362,15 @@ fn product_overview(
                 .icon(icon)
                 .on_press_tx(move |state: &mut State, tx| {
                     state.select_analysis_product_finding(other);
-                    tx.focus("analysis-product-citations".to_owned(), tx.focus_visible());
+                    tx.focus("analysis-brief-opening", tx.focus_visible());
+                    tx.scroll_into_view("analysis-brief-opening");
                 })
                 .build(kit, preferences, None),
         );
     }
-    if !finding.evidence.is_empty() && state.current_analysis_revision(run).is_some() {
+    if !finding.evidence.is_empty() {
         actions = actions.child(
-            quiet(
-                "The dataset changed. Open Evidence for the saved references.",
-                kit,
-            )
-            .wrap(),
-        );
-    } else if !finding.evidence.is_empty() {
-        actions = actions.child(
-            ActionButton::new("Review source rows")
+            ActionButton::new("View evidence")
                 .key("analysis-product-citations")
                 .icon(&icons::SOURCES)
                 .on_press_tx(move |state: &mut State, tx| {
@@ -1530,6 +1379,15 @@ fn product_overview(
                 .build(kit, preferences, None),
         );
     }
+    let follow_up = state
+        .analysis_finding_assistant_source(run, finding)
+        .map(|_| {
+            ActionButton::new("Ask Assistant about this finding")
+                .key(analysis::ASK_PRODUCT)
+                .icon(&icons::ASSISTANT_EXPLAIN)
+                .on_press_tx(move |state: &mut State, tx| state.open_review_assistant(index, tx))
+                .build(kit, preferences, None)
+        });
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
     if let Some(chart) = &finding.chart {
@@ -1615,23 +1473,39 @@ fn product_overview(
     } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
         summary = summary.child(
             visuals::relationship_graph(nodes, edges, index, chart_width, mark, true, kit)
-                .unwrap_or_else(|| graph(nodes, edges, None, kit)),
+                .unwrap_or_else(|| graph(nodes, edges, mark, Some(index), kit)),
         );
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
     }
-    summary = summary.child(brief::closing(finding, run.lens, mark, kit));
-    if supplement.is_some() || !finding.evidence.is_empty() {
-        summary = summary.child(actions);
+    let has_actions = supplement.is_some() || !finding.evidence.is_empty() || follow_up.is_some();
+    if has_actions {
+        summary = summary.child(actions.children(follow_up));
     }
-    summary = summary.child(crate::studio_workspace::review_action(
-        state,
-        run,
-        finding,
-        preferences,
-        kit,
-    ));
-    summary.children(navigation)
+    summary = summary
+        .children(navigation)
+        .child(brief::closing(finding, run.lens, mark, kit))
+        .child(crate::studio_workspace::review_action(
+            state,
+            run,
+            finding,
+            preferences,
+            kit,
+        ));
+    if !has_visual_options
+        && state.analysis.data == Some(DataPage::Profile)
+        && analysis::published(run)
+        && state.analysis_can_run()
+    {
+        summary = summary.child(
+            ActionButton::new("Open analysis setup")
+                .key("analysis-rebuild-product")
+                .icon(&icons::ROUTE)
+                .on_press_tx(State::reopen_analysis_product_setup)
+                .build(kit, preferences, None),
+        );
+    }
+    summary
 }
 
 fn text_clue(lens: Lens, finding: &Finding) -> bool {
@@ -1732,37 +1606,6 @@ fn comparison_totals(
         );
     }
     Some(summary)
-}
-
-fn ask_product(
-    state: &State,
-    run: &AnalysisRun,
-    title: &str,
-    finding: Option<&Finding>,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> Option<El> {
-    let source = state.analysis_assistant_source(run)?;
-    let title = state
-        .analysis_source_title(run)
-        .unwrap_or_else(|| title.to_owned());
-    let finding = finding.and_then(|finding| Some((finding.id.clone()?, finding.title.clone())));
-    Some(
-        ActionButton::new("Ask Assistant")
-            .key(analysis::ASK_PRODUCT)
-            .icon(&icons::ASSISTANT_EXPLAIN)
-            .on_press_tx(move |state: &mut State, tx| {
-                state.explain_analysis_selection(
-                    &source,
-                    &title,
-                    finding
-                        .as_ref()
-                        .map(|(id, title)| (id.as_str(), title.as_str())),
-                    tx,
-                );
-            })
-            .build(kit, preferences, None),
-    )
 }
 
 fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {
@@ -2289,8 +2132,7 @@ fn lens_page(
                     )
                     .key("analysis-product-published"),
                 )
-                .children(published_coverage(run, kit))
-                .children(ask_product(state, run, title, None, preferences, kit)),
+                .children(published_coverage(run, kit)),
         );
     } else {
         body = body.child(plan_preview(lens, preferences, kit));
@@ -2699,6 +2541,27 @@ fn finding_row(
     if !expanded {
         return item;
     }
+    item.child(finding_details(
+        state,
+        run,
+        index,
+        finding,
+        compact,
+        preferences,
+        kit,
+    ))
+}
+
+fn finding_details(
+    state: &State,
+    run: &AnalysisRun,
+    index: usize,
+    finding: &Finding,
+    compact: bool,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let id = format!("analysis-finding-{index}");
     let mut details = rune::col()
         .key(format!("{id}-details"))
         .w_full()
@@ -2735,13 +2598,11 @@ fn finding_row(
         ));
     }
     if state.analysis_evidence_revision_changed(run) {
-        return item.child(
-            details.child(
-                quiet("Source evidence is unavailable for this revision.", kit)
-                    .key(format!("{id}-evidence-unavailable"))
-                    .role("status")
-                    .wrap(),
-            ),
+        return details.child(
+            quiet("Source evidence is unavailable for this revision.", kit)
+                .key(format!("{id}-evidence-unavailable"))
+                .role("status")
+                .wrap(),
         );
     }
     let selected = state.analysis.product_modal.as_ref().and_then(|modal| {
@@ -2779,7 +2640,7 @@ fn finding_row(
                 },
                 kit,
             ),
-            FindingData::Graph { nodes, edges } => graph(nodes, edges, selected, kit),
+            FindingData::Graph { nodes, edges } => graph(nodes, edges, selected, None, kit),
             _ => quiet("Result format unavailable", kit),
         });
     }
@@ -2909,7 +2770,7 @@ fn finding_row(
         }
         details = details.child(evidence);
     }
-    item.child(details)
+    details
 }
 
 fn evidence_fields(state: &State, run: &AnalysisRun, count: usize) -> Vec<String> {
@@ -2998,7 +2859,13 @@ fn value_table(
     body
 }
 
-fn graph(nodes: &[GraphNode], edges: &[GraphEdge], selected: Option<usize>, kit: &Kit) -> El {
+fn graph(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    selected: Option<usize>,
+    product_finding: Option<usize>,
+    kit: &Kit,
+) -> El {
     let node_name = |id: &str| {
         nodes
             .iter()
@@ -3021,6 +2888,16 @@ fn graph(nodes: &[GraphNode], edges: &[GraphEdge], selected: Option<usize>, kit:
         };
         let from = node_name(&edge.from);
         let to = node_name(&edge.to);
+        if let Some(finding) = product_finding {
+            graph = graph.child(visuals::evidence_table_button(
+                format!("analysis-visual-{finding}-{index}"),
+                visuals::relationship_label(edge.kind, &from, &to),
+                selected == Some(index),
+                move |state, tx| state.select_analysis_product_mark(finding, index, tx),
+                kit,
+            ));
+            continue;
+        }
         let connector = rune::row()
             .h(1.0)
             .w(24.0)

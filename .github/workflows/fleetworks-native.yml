@@ -172,6 +172,7 @@ jobs:
             --scene workstation-settings-assistant --scene workstation-settings-compute-off \
             --scene workstation-settings-assistant-provisioning \
             --scene workstation-settings-assistant-pack-error \
+            --scene workstation-status-healthy --scene workstation-status-priority --scene analysis-data-collections --scene analysis-exploration-ready --scene analysis-exploration-history \
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \
             --scene inbox-drawer --scene inbox-drawer-matte \
             --scene jobs-related-activity --scene inbox-related-activity-limited \

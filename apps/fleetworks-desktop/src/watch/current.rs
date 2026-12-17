@@ -420,7 +420,7 @@ impl View<'_> {
                 row()
                     .children(can_ask.then(|| {
                         self.button(
-                            ActionButton::new("Ask Assistant")
+                            ActionButton::new("Ask about this observation")
                                 .key(ASK_VIGIL)
                                 .disabled(!ready)
                                 .on_press_tx(move |state: &mut State, tx| {
@@ -493,10 +493,6 @@ impl View<'_> {
                     hour.samples,
                     hour.duration_ms as f64 / 1000.0
                 ),
-                self.kit,
-            ))
-            .child(quiet(
-                "Select an exact observation to ask Assistant.",
                 self.kit,
             ))
     }

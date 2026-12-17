@@ -33,22 +33,23 @@ def parse_seeds(raw):
     return tuple(seeds)
 
 
-def fit(trainer, checkpoint, teacher_seed, *, encoder=None, fit_seed=FIT_SEED):
+def fit(trainer, checkpoint, teacher_seed, *, encoder=None, fit_seed=FIT_SEED,
+        games=TRAINING_GAMES, epochs=EPOCHS):
     training = checkpoint.with_suffix(".jsonl")
     with training.open("w", encoding="utf-8") as output:
         subprocess.run(
-            [str(trainer), "neural-training", "--mode-suite", "all", "--games", str(TRAINING_GAMES),
+            [str(trainer), "neural-training", "--mode-suite", "all", "--games", str(games),
              "--seed", str(teacher_seed)], stdout=output, check=True,
         )
     head = "legacy" if encoder is None else "hybrid"
     command = [sys.executable, str(NEURAL / "runner.py"), "train", "--data", str(training),
                "--variant", COMBINED_VARIANT, "--checkpoint", str(checkpoint),
-               "--seed", str(fit_seed), "--epochs", str(EPOCHS)]
+               "--seed", str(fit_seed), "--epochs", str(epochs)]
     if encoder is not None:
         command.extend(("--initialize", str(encoder), "--head", head))
     report = run_report(command, checkpoint.with_suffix(".json"))
     if (report["head"], report["seed"], report["epochs"], report["training_games"]) != (
-        head, fit_seed, EPOCHS, TRAINING_GAMES
+        head, fit_seed, epochs, games
     ):
         raise ValueError(f"{head} fit does not match the workstation recipe")
     if encoder is not None and report["trainable_parameters"] != report["head_parameters"]:

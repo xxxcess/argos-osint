@@ -13,6 +13,7 @@ use crate::search_catalog::ACTOR_SEARCH_INPUT;
 fn runtime(viewport: (f32, f32)) -> Runtime<State> {
     let mut state = crate::tests::registered_fixture();
     assert!(state.seed_analysis_fixture("data-collections"));
+    state.workspace_destination = Some(WorkspaceRoute::Studio);
     let mut search = SearchCapabilities::default();
     search.actors = Some(Default::default());
     state.connection.capabilities.as_mut().unwrap().search = Some(search);
@@ -34,6 +35,8 @@ fn runtime(viewport: (f32, f32)) -> Runtime<State> {
 }
 
 fn press(runtime: &mut Runtime<State>, key: &str, at: f64) {
+    runtime.update(|_, tx| tx.scroll_into_view(key.to_owned()));
+    runtime.frame(at);
     let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("Missing {key}"));
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
@@ -55,17 +58,46 @@ fn focused(runtime: &Runtime<State>, key: &str) -> bool {
 }
 
 #[test]
-fn collections_omits_bbk_and_actors_without_losing_library_search() {
+fn studio_catalog_presents_shortcuts_datasets_and_collections_once() {
     for size in [(640.0, 480.0), (1280.0, 800.0)] {
         let mut runtime = runtime(size);
-        runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Collections, tx));
         runtime.frame(0.1);
         runtime.frame(0.2);
-        assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_none());
-        assert!(runtime
-            .find(crate::bbk_timeline::BBK_COLLECTION_TRIGGER)
-            .is_none());
-        assert!(runtime.find(FILTER).is_some());
+        let elements = runtime.elements();
+        for key in [
+            "studio-sources",
+            "studio-source-datasets",
+            "data-catalog",
+            SCROLL,
+            FILTER,
+            INGEST,
+            "analysis-ingested-datasets",
+            "analysis-dataset-fixture-csv",
+            "data-collections",
+            ACTOR_CATALOG_TRIGGER,
+            crate::bbk_timeline::BBK_COLLECTION_TRIGGER,
+            VIGIL_COLLECTION,
+        ] {
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                    .count(),
+                1,
+                "expected exactly one {key} at {size:?}",
+            );
+        }
+        let y = |key| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                .unwrap()
+                .rect[1]
+        };
+        assert!(y("studio-sources") < y("data-catalog-toolbar"));
+        assert!(y("data-catalog-toolbar") < y("analysis-ingested-datasets"));
+        assert!(y("analysis-ingested-datasets") < y("data-collections"));
+
         runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Actors, tx));
         runtime.frame(0.3);
         assert!(runtime.find(crate::search_catalog::ACTOR_SEARCH).is_some());
@@ -108,6 +140,8 @@ fn filter_matches_only_dataset_names_and_keeps_top_right_ingest_at_both_widths()
             .is_some());
         assert!(runtime.find("analysis-data-collection").is_none());
         assert!(runtime.find(ACTOR_SEARCH_INPUT).is_none());
+        key(&mut runtime, Key::Command('f'), 0.02);
+        assert!(focused(&runtime, FILTER_INPUT));
         let [filter_x, filter_y, filter_w, filter_h] = runtime.presented(FILTER).unwrap().0;
         let [ingest_x, ingest_y, ingest_w, ingest_h] = runtime.presented(INGEST).unwrap().0;
         let [left, _, width, _] = runtime.presented("data-catalog-toolbar").unwrap().0;
@@ -119,16 +153,15 @@ fn filter_matches_only_dataset_names_and_keeps_top_right_ingest_at_both_widths()
         assert!(ingest_x >= filter_x + filter_w - 0.5);
         assert!(((filter_y + filter_h / 2.0) - (ingest_y + ingest_h / 2.0)).abs() < 1.0);
 
-        key(&mut runtime, Key::Command('f'), 0.02);
-        assert!(focused(&runtime, FILTER_INPUT));
         key(&mut runtime, Key::Text("  WAREHOUSE  ".into()), 0.03);
         key(&mut runtime, Key::Enter, 0.30);
         assert!(runtime.find("analysis-dataset-fixture-csv").is_some());
         assert!(runtime.find("analysis-dataset-fixture-notes").is_none());
         assert!(runtime.find("data-collections").is_none());
+        let [filtered_x, _, filtered_w, filtered_h] = runtime.presented(INGEST).unwrap().0;
         assert_eq!(
-            runtime.presented(INGEST).unwrap().0,
-            [ingest_x, ingest_y, ingest_w, ingest_h]
+            [filtered_x, filtered_w, filtered_h],
+            [ingest_x, ingest_w, ingest_h]
         );
 
         press(&mut runtime, "data-name-filter/action", 0.34);
@@ -207,6 +240,12 @@ fn catalog_scroll_and_inventory_bound_survive_returning_from_a_profile() {
     assert!(focused(&runtime, opener));
     assert!((runtime.state.data_catalog.scroll.get() - before).abs() < 0.5);
     assert!(runtime.find("data-catalog-bound").is_some());
+
+    key(&mut runtime, Key::Command('f'), 0.13);
+    assert!(focused(&runtime, FILTER_INPUT));
+    let (_, y) = runtime.find(FILTER).unwrap();
+    let [_, top, _, height] = runtime.presented(SCROLL).unwrap().0;
+    assert!(y >= top && y <= top + height);
 }
 
 #[test]

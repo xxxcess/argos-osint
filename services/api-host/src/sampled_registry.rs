@@ -14,6 +14,7 @@ use argos_osint_core::analysis::deep_sets::DeepSetsPolicy;
 use argos_osint_core::analysis::deep_sets::MAX_ARTIFACT_BYTES;
 use fleetworks_contracts::analysis::ModelActivation;
 use fleetworks_contracts::analysis::ModelActivationStatus;
+use fleetworks_contracts::analysis::ModelArtifactSource as SampledModelProducer;
 use fleetworks_contracts::analysis::ModelRejection;
 use serde::Deserialize;
 use serde::Serialize;
@@ -23,18 +24,6 @@ use sha2::Sha256;
 const BUNDLED: &[u8] = include_bytes!("../models/analysis-sampled.json");
 const MAX_REGISTRY_BYTES: usize = 8 * 1024;
 const MAX_RECEIPT_BYTES: usize = 64 * 1024;
-
-/// Producer that supplied the active sampled policy artifact.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SampledModelProducer {
-    Bundled,
-    Staged,
-    RollbackPrevious,
-    BundledFallback,
-    Unavailable,
-}
 
 /// Specific reason a promoted or staged checkpoint was rejected during activation.
 #[allow(dead_code)]
@@ -81,6 +70,14 @@ impl SampledModelIdentity {
             rejection_reason: None,
             qualification_receipt_sha256: None,
         }
+    }
+
+    fn record_on(&self, policy: &mut DeepSetsPolicy, mut activation: ModelActivation) {
+        activation.bundled_digest = Some(self.bundled_digest.clone());
+        activation.staged_digest.clone_from(&self.staged_digest);
+        activation.fallback_digest.clone_from(&self.fallback_digest);
+        activation.artifact_source = Some(self.actual_producer);
+        policy.record_sampled_activation(activation);
     }
 }
 
@@ -332,13 +329,6 @@ fn install_candidate(
     Ok(candidate.receipt_sha256)
 }
 
-/// Recheck qualification and parity independently of the CLI. Record the
-/// request, rollback, and loaded artifact even when activation recovers to
-/// `previous` or bundled weights.
-pub(super) fn activate(policy: &mut DeepSetsPolicy, root: &Path) -> Result<()> {
-    activate_with_identity(policy, root).map(|_| ())
-}
-
 /// Activate the sampled policy and return the unified bundled/staged/loaded/fallback
 /// identity surface including the actual producer and SHA-256 digests.
 pub(crate) fn activate_with_identity(
@@ -374,10 +364,10 @@ pub(crate) fn activate_with_identity(
                 match install_candidate(policy, &dir, uid, &registry.active, &revoked) {
                     Ok(receipt_sha256) => {
                         activation.status = ModelActivationStatus::Loaded;
-                        policy.record_sampled_activation(activation);
                         identity.actual_producer = SampledModelProducer::Staged;
                         identity.loaded_digest = Some(registry.active);
                         identity.qualification_receipt_sha256 = Some(receipt_sha256);
+                        identity.record_on(policy, activation);
                         return Ok(identity);
                     }
                     Err(rejection) => {
@@ -397,12 +387,12 @@ pub(crate) fn activate_with_identity(
                             {
                                 Ok(receipt_sha256) => {
                                     activation.status = ModelActivationStatus::Loaded;
-                                    policy.record_sampled_activation(activation);
                                     identity.actual_producer =
                                         SampledModelProducer::RollbackPrevious;
                                     identity.loaded_digest = Some(registry.previous.clone());
                                     identity.fallback_digest = Some(registry.previous);
                                     identity.qualification_receipt_sha256 = Some(receipt_sha256);
+                                    identity.record_on(policy, activation);
                                     return Ok(identity);
                                 }
                                 Err(prev_rejection) => {
@@ -450,7 +440,7 @@ pub(crate) fn activate_with_identity(
             identity.rejection_reason = Some(SampledRejectionReason::BundledArtifactInvalid);
         }
     }
-    policy.record_sampled_activation(activation);
+    identity.record_on(policy, activation);
     result.map(|()| identity)
 }
 
@@ -554,6 +544,14 @@ mod tests {
         assert_eq!(activation.status, ModelActivationStatus::BundledRecovery);
         assert_eq!(activation.requested.as_deref(), Some(id.as_str()));
         assert_eq!(activation.rejected.as_deref(), Some(id.as_str()));
+        assert_eq!(activation.staged_digest.as_deref(), Some(id.as_str()));
+        assert_eq!(activation.bundled_digest.as_deref(), Some(bundled.as_str()));
+        assert_eq!(activation.loaded_digest.as_deref(), Some(bundled.as_str()));
+        assert_eq!(activation.fallback_digest, activation.loaded_digest);
+        assert_eq!(
+            activation.artifact_source,
+            Some(SampledModelProducer::BundledFallback)
+        );
         assert_eq!(
             activation.rejection,
             Some(ModelRejection::RequestedArtifact)
@@ -650,6 +648,17 @@ mod tests {
         assert_eq!(
             identity.qualification_receipt_sha256.as_deref(),
             Some(prev_receipt_sha.as_str())
+        );
+        let activation = restarted.sampled_activation();
+        assert_eq!(
+            activation.staged_digest.as_deref(),
+            Some(active_id.as_str())
+        );
+        assert_eq!(activation.loaded_digest.as_deref(), Some(prev_id.as_str()));
+        assert_eq!(activation.fallback_digest, activation.loaded_digest);
+        assert_eq!(
+            activation.artifact_source,
+            Some(SampledModelProducer::RollbackPrevious)
         );
         assert!(restarted
             .sampled_activation()

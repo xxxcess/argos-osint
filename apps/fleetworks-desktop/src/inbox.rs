@@ -873,7 +873,7 @@ impl State {
     }
 
     pub(crate) fn inbox_dock_width(&self) -> Option<f32> {
-        if !self.inbox.open {
+        if !self.inbox.open || self.general_assistant_inline() {
             return None;
         }
         if self.inbox_uses_inline_assistant() {
@@ -924,6 +924,7 @@ impl State {
 
     pub(crate) fn inbox_modal_visible(&self) -> bool {
         self.inbox.open
+            && !self.general_assistant_inline()
             && !self.inbox_is_docked()
             && !self.has_active_confirmation()
             && !self.settings_modal_open()
@@ -973,6 +974,15 @@ impl State {
         self.inbox_qa.reset_transcript_view();
         self.inbox_qa.close_thread_list();
         tx.focus(trigger, tx.focus_visible());
+    }
+
+    pub(crate) fn preserve_suspended_inbox<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> T {
+        let destination = self.inbox.destination_return.take();
+        let result = action(self);
+        if destination.is_some() {
+            self.inbox.destination_return = destination;
+        }
+        result
     }
 
     /// Hide the Inbox for a contextual route while retaining the notification list position.
@@ -1029,7 +1039,6 @@ impl State {
                         .analysis_import_issue()
                         .is_some_and(|(id, _)| id == *revision),
                     (Topic::Job(job), "review") => self.can_review_inbox_analysis_job(job),
-                    (Topic::Job(job), "ask") => self.can_ask_inbox_analysis_job(job),
                     (Topic::Watch(id), "investigate") => self
                         .unreviewed_watch_warnings()
                         .any(|warning| warning.id == *id),
@@ -1133,26 +1142,40 @@ impl State {
         }
     }
 
-    pub(crate) fn dismiss_inbox(&mut self, tx: &mut Tx) {
+    fn dismiss_inbox_detail(&mut self, tx: &mut Tx) -> bool {
         let popout_visible = self.chat_popout_active();
         let transcript_visible = popout_visible || self.inline_inbox_transcript_visible();
         let inline_library_visible = transcript_visible && self.inbox_threads_open();
         if (inline_library_visible || self.shows_assistant_thread_list())
             && self.dismiss_inbox_thread_delete_confirmation(tx)
         {
-            return;
+            return true;
         }
-        if (inline_library_visible && self.dismiss_inbox_threads(tx))
+        (inline_library_visible && self.dismiss_inbox_threads(tx))
             || (transcript_visible
                 && (self.dismiss_inbox_qa_trace(tx) || self.dismiss_inbox_qa_sources(tx)))
-        {
+    }
+
+    pub(crate) fn dismiss_inbox(&mut self, tx: &mut Tx) {
+        if self.dismiss_inbox_detail(tx) {
             return;
         }
-        if popout_visible {
+        if self.chat_popout_active() {
             self.close_inbox_chat_popout(tx);
             return;
         }
         self.close_inbox(tx);
+    }
+
+    pub(crate) fn dismiss_assistant_workspace_detail(
+        &mut self,
+        event: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
+        event.key == Key::Escape
+            && event.mods == rune::Mods::default()
+            && !tx.key_repeat()
+            && self.dismiss_inbox_detail(tx)
     }
 
     pub(crate) fn dismiss_docked_inbox_on_escape(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2732,18 +2755,6 @@ fn contextual_actions(item: &Item, state: &State, kit: &Kit) -> Option<El> {
                     state.review_inbox_analysis_job(&job_id, opener.to_owned(), tx);
                 },
             ));
-            if state.can_ask_inbox_analysis_job(job) {
-                let job_id = job.clone();
-                actions = actions.child(contextual_action(
-                    item,
-                    "ask",
-                    "Ask Assistant",
-                    kit,
-                    move |state, opener, tx| {
-                        state.ask_inbox_analysis_job(&job_id, opener.to_owned(), tx);
-                    },
-                ));
-            }
         }
         _ => return None,
     }
@@ -3867,10 +3878,15 @@ mod tests {
 
             click(&mut runtime, "inbox-toggle", 2.5);
             runtime.frame(2.9);
-            click(&mut runtime, "nav-datasets", 3.0);
+            click(&mut runtime, "nav-studio", 3.0);
             runtime.frame(3.4);
-            assert_eq!(runtime.state.page, Page::Brain);
+            assert_eq!(
+                runtime.state.workspace_route(),
+                crate::workspace_navigation::WorkspaceRoute::Studio
+            );
             assert!(runtime.state.inbox.open);
+            runtime.update(|_, tx| tx.scroll_into_view(crate::data_catalog::FILTER_INPUT));
+            runtime.frame(3.45);
             click(&mut runtime, crate::data_catalog::FILTER_INPUT, 3.5);
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Text("fixture dataset".into()),

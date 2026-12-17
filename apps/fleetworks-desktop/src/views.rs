@@ -218,38 +218,22 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
             state.workspace_destination != Some(WorkspaceRoute::Actors),
         ),
         Page::Brain if route == WorkspaceRoute::Studio => {
+            if state.studio_observation_open() {
+                return crate::studio_workspace::view(state, cx, kit);
+            }
             if let Some(result) =
                 crate::analysis_views::pinned_product_workspace(state, cx, kit, layers)
             {
                 return result;
             }
-            if state.analysis_supported()
-                && state.analysis.data.is_some()
-                && !state.studio_workspace.show_cases
-            {
+            if state.analysis_supported() && state.analysis.data.is_some() {
                 crate::analysis_views::data_page(state, cx, kit, layers)
             } else {
                 crate::studio_workspace::view(state, cx, kit)
             }
         }
-        Page::Brain if route == WorkspaceRoute::Collections => {
-            crate::data_catalog::collections_view(state, preferences, kit)
-        }
-        Page::Brain
-            if state.analysis.data.is_some()
-                && route == WorkspaceRoute::Datasets
-                && !matches!(
-                    state.analysis.data,
-                    Some(crate::analysis::DataPage::Lens(_))
-                ) =>
-        {
-            crate::analysis_views::data_page(state, cx, kit, layers)
-        }
         Page::Brain if route == WorkspaceRoute::Actors => actors_view(state, cx, kit, false),
-        Page::Brain if state.fixture && state.workspace_destination.is_none() => {
-            brain(state, cx, kit)
-        }
-        Page::Brain => crate::data_catalog::datasets_view(state, preferences, kit),
+        Page::Brain => crate::studio_workspace::view(state, cx, kit),
         Page::Bbk => crate::bbk_views::bbk_page(state, cx, kit),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
@@ -1926,16 +1910,6 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
 
 mod actors;
 
-fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
-    if !state.actor_catalog_open {
-        let preferences = state
-            .accessibility
-            .for_view(state.fixture, cx.is_reduced_motion());
-        return crate::data_catalog::view(state, preferences, kit);
-    }
-    actors_view(state, cx, kit, true)
-}
-
 pub(crate) fn actors_view(
     state: &State,
     cx: &mut Cx<State>,
@@ -1946,7 +1920,7 @@ pub(crate) fn actors_view(
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let back = from_collection.then(|| {
-        ActionButton::new("Back to Collections")
+        ActionButton::new("Back to Studio")
             .key("search-back")
             .icon(&icons::CHEVRON_LEFT)
             .finish(MetalFinish::Gunmetal)
@@ -2513,7 +2487,7 @@ mod tests {
             );
 
             let guarded = runtime(Page::Brain, false, size);
-            assert_eq!(guarded.state.workspace_route(), WorkspaceRoute::Datasets);
+            assert_eq!(guarded.state.workspace_route(), WorkspaceRoute::Studio);
             assert!(guarded.find("workspace-unavailable").is_some());
             assert!(guarded.state.intents.is_empty());
 

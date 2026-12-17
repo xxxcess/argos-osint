@@ -141,7 +141,7 @@ class DepotReviewTests(unittest.TestCase):
         self.assertIn("if: fromJSON('false')", disabled)
         enabled = self.render("pack", "arm64", inbox_qa=True, probe_all_models=True)
         self.assertIn("QA_TARGET: ${{ fromJSON('\"aarch64-unknown-linux-gnu\"') }}", enabled)
-        self.assertIn("container: python:3.11-bookworm", enabled)
+        self.assertIn("container: mirror.gcr.io/library/python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149", enabled)
         self.assertIn("if: always() && fromJSON('true')", enabled)
         self.assertIn("timeout-minutes: ${{ fromJSON('true') && 85 || 60 }}", enabled)
         self.assertNotIn("    if: endsWith(", enabled)

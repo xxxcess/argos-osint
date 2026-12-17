@@ -235,6 +235,7 @@ jobs:
             --scene maintenance-partial-seed-progress \
             --scene maintenance-running-seed-progress \
             --scene maintenance-paused-seed-progress \
+            --scene workstation-status-healthy --scene workstation-status-priority \
             --scene workstation-status-checks-mixed \
             --scene workstation-offline \
             --scene atlas-prerequisites \
@@ -580,7 +581,7 @@ jobs:
             --scene analysis-inline-evidence \
             --scene analysis-product-text-review \
             --scene analysis-product-spectrum-projection \
-            --scene analysis-exploration-entry \
+            --scene analysis-exploration-entry --scene analysis-exploration-ready --scene analysis-exploration-history \
             --scene analysis-exploration-initialize \
             --scene analysis-exploration-explore \
             --scene analysis-exploration-verify \
@@ -613,6 +614,9 @@ jobs:
               --script-at 1.2 --scale 1 "$@"
           }
           capture_guided_views wide --size 1364x1024 \
+            --scene analysis-exploration-history \
+            --script "analysis-exploration-history=$scripts/guided-history.json" \
+            --script-expect-key analysis-exploration-history=analysis-guided-current-lens \
             --scene analysis-exploration-entry --scene analysis-exploration-initialize \
             --scene analysis-exploration-explore --scene analysis-exploration-verify \
             --scene analysis-studio-assistant --scene analysis-studio-explore \
@@ -636,7 +640,9 @@ jobs:
             --script "analysis-exploration-publish=$scripts/guided-inspector.json" \
             --script-expect-key analysis-exploration-publish=evidence-inspector
           capture_guided_views sources "${sizes[@]}" \
-            --scene analysis-exploration-numeric \
+            --scene analysis-exploration-numeric --scene analysis-exploration-publish \
+            --script "analysis-exploration-publish=$scripts/guided-lenses.json" \
+            --script-expect-key analysis-exploration-publish=analysis-studio-lens-spectrum \
             --script "analysis-exploration-numeric=$scripts/guided-source-map.json" \
             --script-expect-key analysis-exploration-numeric=source-graph-0-node-3
 

@@ -77,6 +77,8 @@ For a cross-branch preview, the Actions run belongs to the workflow branch. Use 
 
 ## GitHub Actions and Depot build routing
 
+The server Dockerfile and the classifier and Assistant Python jobs pull from `mirror.gcr.io` using SHA-256 image index digests. This avoids dependence on Docker Hub login availability during runner startup. The default server bases and Dockerfile frontend match the inputs from [run 49874563479](https://github.com/xxxcess/argos-osint/actions/runs/49874563479). When updating an image, verify the upstream index digest, confirm the mirror serves that digest and its Linux amd64 and arm64 manifests, and run Buildx Bake checks for both platforms. Keep all three Python jobs on the same reviewed digest.
+
 Scoped checks for same-repository PRs into `nightly` default to Depot CI for selected Linux backend and Intel Web checks and to Depot Container Builds for selected images. Image smoke tests run on the matching GitHub-hosted Linux architecture against the exact loaded image IDs. The GitHub Actions scope and required checks bind the results to the same PR head and base.
 
 Selected Embedded Assistant verification exercises the packaged apps after the branch push. The offline smoke checks the GPT-2 Small default, measured Thinking and Writing inputs against their independent 512-token targets and 928 Thinking / 896 Writing input ceilings on current 1,024-position checkpoints, worker reuse, cancellation and unload. The Linux pack job also runs an isolated streaming workload for FLAN-T5 Base.

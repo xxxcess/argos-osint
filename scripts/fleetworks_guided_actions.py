@@ -22,6 +22,11 @@ GUIDED_ACTIONS = {
         ("analysis-question-fields", "analysis-question-table",
          "analysis-question-verify", "analysis-studio-result"),
     ),
+    ("analysis-exploration-publish", "guided-lenses.json"): (
+        ("analysis-studio-questions", "analysis-studio-next-lens"),
+        ("analysis-studio-lens-spectrum", "analysis-studio-lens-sentinel",
+         "analysis-studio-lens-ensemble", "analysis-studio-lens-back"),
+    ),
     ("analysis-exploration-publish", "guided-inspector.json"): (
         ("analysis-studio-open-evidence",),
         ("analysis-studio-evidence-back", "analysis-studio-source-examples"),

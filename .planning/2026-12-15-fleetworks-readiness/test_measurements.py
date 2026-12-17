@@ -52,7 +52,14 @@ class MeasurementContracts(unittest.TestCase):
         self.assertEqual(report["fixture_sha256"], "26502aab79e900961ae6cd08ec3e0ee1e4c8f0af9766b7f1b0a95abb1d71137d")
         expected = [(dataset, row * (48000 // 51)) for row in range(1, 51) for dataset in range(2)]
         base, candidate = report["baseline"], report["candidate"]
-        for run, revision in ((base, BASELINE), (candidate, "05048439b15c1e7160e4a1f8d16d917dfedb91d6")):
+        integration = report["integration"]
+        for run, revision in (
+            (base, BASELINE),
+            (candidate, "05048439b15c1e7160e4a1f8d16d917dfedb91d6"),
+            (integration, "23f39456b69ed8603478c484b7f3f2fa40b5efdc"),
+        ):
+            for digest in ("companion_sha256", "test_sha256"):
+                self.assertRegex(run[digest], r"^[a-f0-9]{64}$")
             self.assertEqual(run["source_revision"], revision)
             self.assertEqual(run["workload"], "embedded-csv-spectrum-48k-x2-50-refs-v1")
             self.assertEqual(run["target"], "linux-x86_64")
@@ -62,5 +69,6 @@ class MeasurementContracts(unittest.TestCase):
             self.assertEqual([(s["dataset"], s["row"]) for s in samples], expected)
             self.assertEqual(run["p95_ns"], self.p95([s["elapsed_ns"] for s in samples], 100))
         self.assertIsNone(base["baseline_p95_ns"])
-        self.assertEqual(candidate["baseline_p95_ns"], base["p95_ns"])
-        self.assertLessEqual(candidate["p95_ns"] * 10, base["p95_ns"] * 11)
+        for measured in (candidate, integration):
+            self.assertEqual(measured["baseline_p95_ns"], base["p95_ns"])
+            self.assertLessEqual(measured["p95_ns"] * 10, base["p95_ns"] * 11)

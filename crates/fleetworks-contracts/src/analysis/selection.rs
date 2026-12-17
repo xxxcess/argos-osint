@@ -51,6 +51,18 @@ pub enum ModelRejection {
     BundledArtifact,
 }
 
+/// Source of the artifact that the runtime actually loaded.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ModelArtifactSource {
+    Bundled,
+    Staged,
+    RollbackPrevious,
+    BundledFallback,
+    Unavailable,
+}
+
 /// Artifact identities established at activation. Identities contain a schema or
 /// an artifact digest and never include a path, raw input, or error text.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,6 +78,16 @@ pub struct ModelActivation {
     pub rejection: Option<ModelRejection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_source: Option<ModelArtifactSource>,
 }
 
 impl ModelActivation {
@@ -77,6 +99,11 @@ impl ModelActivation {
             rejected: None,
             rejection: None,
             loaded: None,
+            bundled_digest: None,
+            staged_digest: None,
+            loaded_digest: None,
+            fallback_digest: None,
+            artifact_source: None,
         }
     }
 }
@@ -130,6 +157,9 @@ pub struct SelectionReceipt {
     /// Exact identity of the model that actually ran, even if rules won.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_model: Option<String>,
+    /// SHA-256 of the artifact that scored candidates, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_model_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_funnel: Option<SelectionFunnel>,
 }
@@ -143,7 +173,32 @@ impl SelectionReceipt {
             model_stage: None,
             model: None,
             used_model: None,
+            used_model_digest: None,
             model_funnel: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_receipt_keeps_unknown_artifact_provenance() {
+        let serialized = serde_json::json!({
+            "schema_version": 1,
+            "producer": "neural_policy",
+            "model_stage": "selected",
+            "model": {
+                "status": "loaded",
+                "requested": "old-request",
+                "loaded": "old-checkpoint"
+            },
+            "used_model": "old-checkpoint"
+        });
+        let receipt: SelectionReceipt = serde_json::from_value(serialized.clone()).unwrap();
+        assert!(receipt.used_model_digest.is_none());
+        let restored = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(restored, serialized);
     }
 }

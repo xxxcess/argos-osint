@@ -2,8 +2,15 @@
 //! observations from one age range. A GRU processes those sets oldest first,
 //! then the focus event. A score never authorizes a tool or creates a warning.
 
+#[cfg(any(test, feature = "embedded"))]
+mod replay;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) mod summary;
+
+#[cfg(feature = "embedded")]
+pub use replay::verify_model_replay;
+#[cfg(feature = "embedded")]
+pub use replay::ModelReplayReport;
 
 use std::sync::LazyLock;
 
@@ -73,8 +80,8 @@ struct Model {
 }
 
 // Embedded weights only. No file path supplied by the workstation is opened.
-static POLICY: LazyLock<Option<Model>> =
-    LazyLock::new(|| Model::load(include_bytes!("model/v1.json")));
+const BUNDLED_CHECKPOINT: &[u8] = include_bytes!("model/v1.json");
+static POLICY: LazyLock<Option<Model>> = LazyLock::new(|| Model::load(BUNDLED_CHECKPOINT));
 
 fn rate(bytes: u64, seconds: f32) -> f32 {
     if seconds > 0.0 {
@@ -332,34 +339,12 @@ mod tests {
     use super::*;
 
     use std::env;
-    use std::fs::File;
-    use std::io::BufRead;
-    use std::io::BufReader;
-    use std::time::Instant;
 
     #[derive(Deserialize)]
     struct Probe {
         events: Vec<Observation>,
         logits: [f32; ACTIONS.len()],
         selected: Action,
-    }
-
-    #[derive(Deserialize)]
-    struct ReplayManifest {
-        schema: String,
-        cases: usize,
-        legacy_cases: usize,
-        legacy_sha256: String,
-        checkpoint_sha256: String,
-    }
-
-    #[derive(Deserialize)]
-    struct ReplayCase {
-        case_id: String,
-        caller_eligible: Vec<Action>,
-        eligible_mask: u8,
-        #[serde(flatten)]
-        probe: Probe,
     }
 
     fn probes() -> Vec<Probe> {
@@ -370,71 +355,40 @@ mod tests {
     #[ignore = "requires JSONL exported with tools/watch-trainer/train.py --native-replay"]
     fn native_replay_parity() {
         let path = env::var_os("FLEETWORKS_VIGIL_REPLAY").expect("native replay JSONL path");
-        let mut lines = BufReader::new(File::open(path).expect("open replay JSONL")).lines();
-        let header = lines
-            .next()
-            .expect("replay manifest")
-            .expect("read manifest");
-        let manifest: ReplayManifest = serde_json::from_str(&header).expect("parse manifest");
-        let cold_start = Instant::now();
-        let model = POLICY.as_ref().expect("bundled policy");
-        let cold_ns = cold_start.elapsed().as_nanos();
-        assert_eq!(manifest.schema, "watch-native-replay-v1");
-        assert_eq!(manifest.checkpoint_sha256, model.checkpoint_sha256);
-        assert_eq!(manifest.legacy_cases, 1600);
-        assert_eq!(
-            manifest.legacy_sha256,
-            "6345b8c188a4404e555eb4e1f30fff70360deacbc1783f24207fdb7cb07d7648"
-        );
-
-        let mut processed = 0;
-        let mut timings = Vec::new();
-        let mut max_logit_difference = 0.0_f32;
-        for line in lines {
-            let case: ReplayCase = serde_json::from_str(&line.expect("read native replay row"))
-                .expect("parse native replay row");
-            let (focus, prior) = case.probe.events.split_last().expect("focus record");
-            let start = Instant::now();
-            let (ranked, receipt) = rank(prior, focus, &case.caller_eligible);
-            if case.eligible_mask.count_ones() > 1 {
-                timings.push(start.elapsed().as_nanos());
-            }
-            assert_eq!(
-                receipt.eligible_mask, case.eligible_mask,
-                "{}",
-                case.case_id
-            );
-            assert_eq!(ranked[0], case.probe.selected, "{}", case.case_id);
-            for (actual, expected) in model
-                .logits(&retain(prior, focus), focus)
-                .into_iter()
-                .zip(case.probe.logits)
-            {
-                let difference = (actual - expected).abs();
-                assert!(
-                    difference < 0.0001,
-                    "{}: {actual} vs {expected}",
-                    case.case_id
-                );
-                max_logit_difference = max_logit_difference.max(difference);
-            }
-            processed += 1;
-        }
-        assert_eq!(processed, manifest.cases);
-        assert!(processed > manifest.legacy_cases);
-        assert!(!timings.is_empty());
-        timings.sort_unstable();
-        let percentile = |p: usize| timings[(p * timings.len()).div_ceil(100) - 1];
+        let file = std::fs::File::open(path).expect("open replay JSONL");
+        let report =
+            replay::verify_model_replay(std::io::BufReader::new(file)).expect("Vigil model parity");
         println!(
-            "{} {} debug_assertions={} cases={processed} max_logit_difference={max_logit_difference:.8} policy_init_ns={cold_ns} warm_multi_choice_cases={} warm_rank_wall_ns_p50={} p95={} p99={}",
-            env::consts::OS,
-            env::consts::ARCH,
-            cfg!(debug_assertions),
-            timings.len(),
-            percentile(50),
-            percentile(95),
-            percentile(99),
+            "{}",
+            serde_json::to_string(&report).expect("serialize replay report")
         );
+    }
+
+    #[test]
+    fn rejects_incompatible_vigil_checkpoints() {
+        let original: serde_json::Value =
+            serde_json::from_slice(BUNDLED_CHECKPOINT).expect("bundled checkpoint JSON");
+        for (pointer, invalid) in [
+            ("/schema", serde_json::json!("watch-event-gru-v2")),
+            ("/features/0", serde_json::json!("request")),
+            ("/actions/0", serde_json::json!("wait")),
+            ("/training_sha256", serde_json::json!("invalid")),
+            ("/threshold", serde_json::json!(0.49)),
+            ("/weights/out/0/0", serde_json::json!(32.01)),
+            ("/weights/state/0", serde_json::json!([])),
+        ] {
+            let mut artifact = original.clone();
+            *artifact.pointer_mut(pointer).expect("checkpoint field") = invalid;
+            let bytes = serde_json::to_vec(&artifact).expect("serialize invalid checkpoint");
+            assert!(Model::load(&bytes).is_none(), "accepted {pointer}");
+        }
+        let mut missing = original;
+        missing
+            .as_object_mut()
+            .expect("checkpoint object")
+            .remove("weights");
+        let bytes = serde_json::to_vec(&missing).expect("serialize checkpoint without weights");
+        assert!(Model::load(&bytes).is_none(), "accepted missing weights");
     }
 
     #[test]

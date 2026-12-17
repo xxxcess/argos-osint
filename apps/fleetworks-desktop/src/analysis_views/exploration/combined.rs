@@ -2,6 +2,9 @@
 
 use super::*;
 
+// Ordered counts and the original finding positions that share them.
+type Series<'a> = (Vec<u64>, Vec<(usize, &'a str)>);
+
 fn distribution(finding: &Finding) -> Option<(&str, &ChartData)> {
     let field = finding.title.strip_prefix("Distribution of ")?;
     let chart = finding.chart.as_ref()?;
@@ -58,7 +61,7 @@ pub(super) fn view(
     let (_, current) = *candidates.get(selected)?;
     let (_, reference) = distribution(current)?;
     aligned(reference, reference)?;
-    let mut groups: Vec<(Vec<u64>, Vec<(usize, &str)>)> = Vec::new();
+    let mut groups: Vec<Series<'_>> = Vec::new();
     let mut count = 0;
     for (step, (_, finding)) in candidates.iter().enumerate() {
         if current.method != finding.method
@@ -90,24 +93,22 @@ pub(super) fn view(
     } else {
         format!("Compare {count} fields")
     };
-    let mut body = rune::col().w_full().min_w(0.0).gap(8.0).child(
-        ActionButton::new(label)
-            .key("studio-compare-fields")
-            .on_press(|state: &mut State| {
-                if let Some(run) = &mut state.analysis.exploration {
-                    let view = &mut run.studio;
-                    view.combine_fields = !view.combine_fields;
-                    view.evidence_opener = None;
-                    view.selected_mark = None;
-                    view.filter = None;
-                    view.show_filters = false;
-                }
-            })
-            .build(kit, preferences, None)
-            .expanded(studio.combine_fields),
-    );
+    let toggle = ActionButton::new(label)
+        .key("studio-compare-fields")
+        .on_press(|state: &mut State| {
+            if let Some(run) = &mut state.analysis.exploration {
+                let view = &mut run.studio;
+                view.combine_fields = !view.combine_fields;
+                view.evidence_opener = None;
+                view.selected_mark = None;
+                view.filter = None;
+                view.show_filters = false;
+            }
+        })
+        .build(kit, preferences, None)
+        .expanded(studio.combine_fields);
     if !studio.combine_fields {
-        return Some(body);
+        return Some(toggle);
     }
     let max = groups
         .iter()
@@ -115,9 +116,12 @@ pub(super) fn view(
         .copied()
         .max()?
         .max(1);
-    body = body
+    let mut body = rune::col().w_full().min_w(0.0).gap(8.0)
         .key("studio-combined-fields")
-        .child(heading("Distributions on one scale", kit))
+        .child(rune::row().flex_wrap().gap(6.0).center_y()
+            .child(title_label("Compare field distributions", kit)
+                .key("analysis-exploration-heading").grow(1.0))
+            .child(toggle))
         .child(quiet(
             format!(
                 "{count} fields · {} distinct patterns · {}. Matching bars describe displayed counts only. Select a field for its own evidence.",
@@ -125,12 +129,16 @@ pub(super) fn view(
             ),
             kit,
         ).wrap_anywhere());
+    let ink = |series: usize| {
+        use crate::theme;
+        theme::hex([theme::ACCENT, theme::MOLTEN_ACCENT, "#BDA5FF", "#85DAB1"][series % 4])
+    };
     for (series, (_, fields)) in groups.iter().enumerate() {
         let mut names = rune::row()
             .flex_wrap()
             .center_y()
             .gap(6.0)
-            .child(line(format!("Series {}", series + 1), kit));
+            .child(line(format!("Series {}", series + 1), kit).color(ink(series)));
         for &(step, field) in fields {
             names = names.child(
                 ActionButton::new(field)
@@ -159,13 +167,13 @@ pub(super) fn view(
                 .center_y()
                 .flex_wrap()
                 .gap(6.0)
-                .child(quiet(format!("Series {}", series + 1), kit))
+                .child(quiet(format!("Series {}", series + 1), kit).color(ink(series)))
                 .child(
                     rune::el()
                         .w(length)
                         .h(9.0)
                         .radius(4.0)
-                        .fill(crate::theme::hex(crate::theme::ACCENT))
+                        .fill(ink(series))
                         .a11y_hidden(),
                 )
                 .child(line(value.to_string(), kit));

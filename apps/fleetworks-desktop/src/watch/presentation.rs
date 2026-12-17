@@ -626,13 +626,14 @@ impl View<'_> {
         } else {
             "Back to Vigil"
         };
-        let close = self.button(
-            ActionButton::new(label)
-                .key(evidence_inspector::RETURN_KEY)
-                .on_press_tx(State::return_from_vigil_inspector),
-        );
-        let body = stack().child(row().child(close).child(source)).child(evidence);
-        Some(crate::guided::evidence(body, self.kit).key("evidence-inspector"))
+        Some(evidence_inspector::view(
+            label,
+            source,
+            evidence,
+            State::return_from_vigil_inspector,
+            self.preferences,
+            self.kit,
+        ))
     }
 }
 
@@ -692,6 +693,5 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         width: (workspace - 40.0).max(200.0),
     };
     let offset = Rc::clone(&state.watch.scroll);
-    scroll(view.content(), SCROLL)
-        .on_scroll_offset(move |position| offset.set(position.offset[1]))
+    scroll(view.content(), SCROLL).on_scroll_offset(move |position| offset.set(position.offset[1]))
 }

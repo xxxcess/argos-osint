@@ -1206,7 +1206,7 @@ fn step_rail(
         .w_full()
         .min_w(0.0)
         .gap(6.0);
-    if !findings.is_empty() {
+    if findings.len() > 1 {
         let search = rune_kit::TextInput::new(&view.findings_query)
             .label("Search findings")
             .placeholder("Search findings")
@@ -1451,7 +1451,13 @@ fn finding_step(
     }
     if sidebar {
         content = content.child(step_rail(
-            snapshot, phase, candidates, step, view, preferences, kit,
+            snapshot,
+            phase,
+            candidates,
+            step,
+            view,
+            preferences,
+            kit,
         ));
     }
     content = content.child(topline);
@@ -1477,11 +1483,6 @@ fn finding_step(
             kit,
         ));
     }
-    if phase != Phase::Verify {
-        content = content
-            .child(title_label(&finding.title, kit).key("analysis-exploration-heading"))
-            .child(line(counts::detail(finding, run.lens), kit).wrap_anywhere());
-    }
     let source_identity = quiet(
         format!(
             "{} · Revision {} · Run {}",
@@ -1506,6 +1507,11 @@ fn finding_step(
         }
         let comparison = combined::view(candidates, step, phase, view, width, preferences, kit);
         let combined = view.combine_fields && comparison.is_some();
+        if !combined {
+            content = content
+                .child(title_label(&finding.title, kit).key("analysis-exploration-heading"))
+                .child(line(counts::detail(finding, run.lens), kit).wrap_anywhere());
+        }
         content = content.children(comparison);
         if !combined {
             content = content.child(finding_visual(
@@ -1556,10 +1562,6 @@ fn finding_step(
             )
             .children(exploration.details.then_some(source_identity));
     }
-    content = content
-        .child(crate::guided::evidence(support, kit).key("studio-inline-evidence"))
-        .child(review())
-        .child(method());
     let evidence = ActionButton::new("View records")
         .key(EVIDENCE_KEY)
         .icon(&icons::SOURCES)
@@ -1569,11 +1571,15 @@ fn finding_step(
             }
         })
         .build(kit, preferences, None);
-    content.child(if phase == Phase::Publish {
-        lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)
-    } else {
-        evidence
-    })
+    content
+        .child(if phase == Phase::Publish {
+            lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)
+        } else {
+            evidence
+        })
+        .child(crate::guided::evidence(support, kit).key("studio-inline-evidence"))
+        .child(review())
+        .child(method())
 }
 
 fn paired_group(chart: &ChartData) -> Option<&str> {

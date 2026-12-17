@@ -329,7 +329,11 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
 }
 
 pub(crate) fn replay_steps(active: usize, kit: &Kit) -> El {
-    crate::guided::steps(&["Sessions", "Replay", "Decisions", "Laboratory"], active, kit)
+    crate::guided::steps(
+        &["Sessions", "Replay", "Decisions", "Laboratory"],
+        active,
+        kit,
+    )
 }
 
 fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

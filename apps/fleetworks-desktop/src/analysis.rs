@@ -3391,14 +3391,18 @@ mod tests {
             assert!(app.find("studio-combined-fields").is_some());
             assert!(app.find("studio-series-field-3").is_none());
             assert!(app.elements().iter().any(|element| {
-                element.text.as_deref().is_some_and(|text| {
-                    text.starts_with("3 fields · 2 distinct patterns")
-                })
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("3 fields · 2 distinct patterns"))
             }));
             press(&mut app, "studio-series-field-1");
             assert!(app.find("studio-combined-fields").is_none());
             assert!(app.find("analysis-studio-evidence-inspector").is_some());
-            assert_eq!(app.state.analysis.exploration.as_ref().unwrap().review_step, 1);
+            assert_eq!(
+                app.state.analysis.exploration.as_ref().unwrap().review_step,
+                1
+            );
             press(&mut app, EVIDENCE_BACK_KEY);
             press(&mut app, "studio-compare-fields");
             assert!(app.find("studio-combined-fields").is_some());

@@ -7,9 +7,7 @@ use rune_kit::Kit;
 use crate::accessibility::ViewPreferences;
 use crate::app::State;
 use crate::icons;
-use crate::material;
 use crate::ui_components::ActionButton;
-use crate::views;
 
 pub(crate) const RETURN_KEY: &str = "analysis-studio-evidence-back";
 
@@ -28,17 +26,15 @@ pub(crate) fn view(
             .on_press_tx(close)
             .build(kit, preferences, None),
     );
-    material::lesson_panel(
+    crate::guided::evidence(
         rune::col()
-            .key("evidence-inspector")
             .w_full()
             .min_w(0.0)
-            .min_h(0.0)
             .gap(8.0)
-            .padding(10.0)
             .child(controls)
             .child(source)
-            .child(views::scroll(evidence, "evidence-inspector-scroll")),
-        preferences,
+            .child(evidence),
+        kit,
     )
+    .key("evidence-inspector")
 }

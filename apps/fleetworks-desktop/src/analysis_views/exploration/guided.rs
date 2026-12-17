@@ -391,14 +391,16 @@ fn toolbar(
             kit,
             |state, tx| edit(state, |v| v.inspect_evidence("guided-source", tx)),
         ));
-    let mut strip = if compact {
-        rune::col().gap(10.0)
+    let strip = if compact {
+        rune::col().gap(10.0).child(actions)
     } else {
-        rune::row().center_y().child(actions.clone()).child(gap())
+        rune::row()
+            .flex_wrap()
+            .center_y()
+            .child(actions)
+            .child(gap())
     };
-    if compact {
-        strip = strip.child(actions);
-    }
+
     let mut bar = rune::col()
         .w_full()
         .gap(10.0)
@@ -466,7 +468,11 @@ fn evidence(f: &Finding, choice: &(String, String), pos: usize, compact: bool, k
             } else {
                 chart.unit.as_str()
             };
-            value = format!("{diff:+.2}");
+            value = if diff.is_finite() {
+                format!("{diff:+.2}")
+            } else {
+                "Out of range".into()
+            };
             value = format!(
                 "{} {unit}",
                 value.trim_end_matches('0').trim_end_matches('.')
@@ -595,7 +601,7 @@ pub(super) fn render(
     let lens = s.run.lens;
     let view = &e.studio;
     let w = (width - 4.0).clamp(270.0, 1138.0);
-    let compact = w < 760.0;
+    let compact = w < 850.0;
     let pad = if compact { 14.0 } else { 25.0 };
     let plot = w - 2.0 * pad - 2.0;
     let choices = if lens == Lens::EntityLinkReview {

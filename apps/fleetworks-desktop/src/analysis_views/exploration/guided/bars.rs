@@ -104,8 +104,16 @@ pub(super) fn graph(chart: &ChartData, selected: usize, width: f32, kit: &Kit) -
     let inset = if compact { 6.0 } else { 13.0 };
     let pad = if compact { 6.0 } else { 12.0 };
     let inner = width - 2.0 * (inset + pad);
-    let labels = if compact { 108.0 } else { 169.0_f32 }.min(inner * 0.36);
-    let values = if compact { 102.0 } else { 154.0_f32 }.min(inner * 0.34);
+    let labels = if compact && chart.kind == ChartKind::Bars {
+        131.0_f32.min(inner * 0.48)
+    } else {
+        if compact { 108.0 } else { 169.0_f32 }.min(inner * 0.36)
+    };
+    let values = if compact && chart.kind == ChartKind::Bars {
+        58.0
+    } else {
+        if compact { 102.0 } else { 154.0_f32 }.min(inner * 0.34)
+    };
     let plot = (inner - labels - values).max(16.0);
     let bounds = domain(chart);
     let mut body = rune::col()

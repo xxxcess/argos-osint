@@ -2809,10 +2809,14 @@ mod tests {
             ("studio-suppliers", "studio-link-1", 2, "pier.example"),
             ("studio-churn", "analysis-visual-0-2", 2, "Tenure"),
         ] {
-            for size in [(640.0, 480.0), (1360.0, 960.0)] {
+            for size in [(390.0, 1150.0), (640.0, 480.0), (1360.0, 960.0)] {
                 let mut view = runtime(name, size);
                 press(&mut view, "guided-open");
-                assert!(view.find("guided-analysis").is_some());
+                let [left, _, width, _] = view.presented("guided-analysis").unwrap().0;
+                assert!(
+                    left >= 0.0 && left + width <= size.0,
+                    "guided canvas clipped at {size:?}"
+                );
                 press(&mut view, key);
                 assert!(view
                     .elements()

@@ -3618,6 +3618,15 @@ mod tests {
             }
             press(&mut view, "studio-lesson-back");
             assert!(view.find("studio-profile-histogram").is_some());
+            press(&mut view, "studio-profile-map");
+            for key in ["studio-profile-map", "studio-lesson-back"] {
+                assert!(
+                    view.elements().iter().any(|element| {
+                        element.key.as_deref() == Some(key) && element.visible == element.rect
+                    }),
+                    "{key} clipped at {size:?}"
+                );
+            }
             assert!(view.state.analysis.last_request.is_none());
             let mut published = runtime("exploration-publish", size);
             // The keyboard helper scrolls before it presses. Check the initial viewport first.

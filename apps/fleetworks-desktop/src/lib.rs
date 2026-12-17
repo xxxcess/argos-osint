@@ -29,6 +29,7 @@ mod data_catalog;
 mod presentation;
 pub(crate) use presentation::{evidence_inspector, visual_primitives};
 mod github_dataset;
+mod guided;
 pub mod icons;
 pub mod inbox;
 mod inbox_qa;

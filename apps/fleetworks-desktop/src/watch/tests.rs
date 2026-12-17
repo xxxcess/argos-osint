@@ -59,6 +59,9 @@ fn watch_scenes_expose_navigation_in_both_window_sizes() {
             "settings",
         ] {
             let app = runtime(scene, size);
+            if !matches!(scene, "tools" | "settings") {
+                assert!(app.find("watch-guided-steps").is_some());
+            }
             if scene == "studio" {
                 assert!(app.find("watch-check-share-0").is_some());
             }
@@ -235,19 +238,16 @@ fn direct_vigil_timeline_opens_evidence_without_starting_a_conversation() {
     press(&mut app, key);
     assert_eq!(app.state.watch.selected, Some(21));
     assert!(app.find("evidence-inspector").is_some());
-    let (scroll, _) = app
-        .presented("evidence-inspector-scroll")
-        .expect("Evidence scroll body");
-    assert!(
-        scroll[3] >= 200.0,
-        "compact Evidence has room for its source fields: {scroll:?}"
-    );
+    let (timeline, _) = app.presented("watch-overview").unwrap();
+    let (evidence, _) = app.presented("evidence-inspector").unwrap();
+    assert!(evidence[1] >= timeline[1] + timeline[3]);
+    assert!((timeline[2] - evidence[2]).abs() < 2.0);
     app.update(|_, tx| tx.scroll_into_view("watch-inspector-review"));
     app.frame(0.3);
     let (x, y) = app
         .find("watch-inspector-review")
         .expect("source review action");
-    assert!(app.contains("evidence-inspector-scroll", x, y));
+    assert!(app.contains(SCROLL, x, y));
     assert!(app.contains("watch-inspector-review", x, y));
     assert!(app.find("inbox-assistant-tab").is_none());
     assert!(app.state.watch.pending.is_none());
@@ -518,5 +518,14 @@ fn hourly_traffic_pairs_follow_the_sent_then_received_legend() {
                 .any(|e| e.text.as_deref() == Some(label)),
             "{label}"
         );
+    }
+}
+
+#[test]
+fn vigil_formats_local_time_and_decimal_transfer_sizes() {
+    assert_eq!(panels::time(1_000), crate::guided::local_time(1_000));
+    assert_eq!(panels::time(u64::MAX), "Unknown time");
+    for (bytes, suffix) in [(1_000, "KB"), (1_000_000, "MB"), (1_000_000_000, "GB")] {
+        assert!(panels::size(bytes).ends_with(suffix));
     }
 }

@@ -456,6 +456,7 @@ impl State {
             self.read_exact_vigil_observation(id, tx);
         }
         tx.focus(crate::evidence_inspector::RETURN_KEY, tx.focus_visible());
+        tx.scroll_into_view(crate::evidence_inspector::RETURN_KEY);
     }
 
     fn select_vigil_interval(&mut self, start_ms: u64, interface: &str, key: &str, tx: &mut Tx) {
@@ -477,6 +478,7 @@ impl State {
         });
         self.watch.inspector_opener = Some(key.to_owned());
         tx.focus(crate::evidence_inspector::RETURN_KEY, tx.focus_visible());
+        tx.scroll_into_view(crate::evidence_inspector::RETURN_KEY);
     }
 
     fn invalidate_vigil_observation(&mut self, tx: &mut Tx) {
@@ -617,17 +619,18 @@ impl State {
             }
             self.watch = watch;
         }
+        if self.watch.inspector.is_some()
+            && (self.watch.screen != Some(screen)
+                || self.watch.selected != selected
+                || screen == Screen::Replay)
+        {
+            self.close_vigil_inspector(tx);
+        }
         if screen == Screen::Replay {
             self.watch.replay.expanded = false;
-            if self.watch.inspector.is_some() {
-                self.close_vigil_inspector(tx);
-            }
         }
         if self.watch.selected != selected {
             self.watch.reset_exact();
-            if self.watch.inspector.is_some() {
-                self.close_vigil_inspector(tx);
-            }
         }
         self.watch.screen = Some(screen);
         self.watch.graph_origin = (screen == Screen::Graph).then_some(selected).flatten();

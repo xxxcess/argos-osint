@@ -163,7 +163,10 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
         };
         comparison = comparison.child(line(reason, kit));
     }
-    comparison = comparison
+    let outcomes = rune::col()
+        .key("bbk-outcome-evidence")
+        .w_full()
+        .gap(4.0)
         .child(fact(
             "Outcomes",
             format!(
@@ -183,7 +186,9 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
             ),
             kit,
         ));
-    body = body.child(panel(comparison, preferences));
+    body = body
+        .child(panel(comparison, preferences))
+        .child(crate::guided::evidence(outcomes, kit));
     let inference = &report.inference;
     let mut cost = rune::col().child(heading("Elapsed decision time · Lower is faster", kit));
     if let Some(e) = &report.evaluation {
@@ -211,8 +216,28 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
     } else {
         "Mixed rosters"
     };
+    let timings = rune::col()
+        .key("bbk-timing-evidence")
+        .w_full()
+        .gap(4.0)
+        .child(quiet(
+            format!(
+                "Worker round trip across all modes · {} decisions · p50 {} µs · p95 {} µs",
+                inference.decisions, inference.p50_round_trip_us, inference.p95_round_trip_us
+            ),
+            kit,
+        ))
+        .child(quiet(
+            format!(
+                "V4 · Planner v{} · Seed {} · {roster} · {}",
+                report.planner, report.seed, report.provenance
+            ),
+            kit,
+        ))
+        .child(quiet(
+            "Local report · Identity unverified. Results describe this sample only. Transfer to dataset analysis is untested. Deployment unchanged.",
+            kit,
+        ));
     body.child(panel(cost, preferences))
-        .child(quiet(format!("Worker round trip across all modes · {} decisions · p50 {} µs · p95 {} µs", inference.decisions, inference.p50_round_trip_us, inference.p95_round_trip_us), kit))
-        .child(quiet(format!("V4 · Planner v{} · Seed {} · {roster} · {}", report.planner, report.seed, report.provenance), kit))
-        .child(quiet("Local report · Identity unverified. Results describe this sample only. Transfer to dataset analysis is untested. Deployment unchanged.", kit))
+        .child(crate::guided::evidence(timings, kit))
 }

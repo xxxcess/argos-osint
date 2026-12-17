@@ -225,7 +225,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
     let content = match state.analysis.data {
         Some(DataPage::Import) => import_page(state, preferences, kit),
         Some(DataPage::Profile) => {
-            if let Some(journey) = exploration::page(state, cx, preferences, kit, layers) {
+            if let Some(journey) = exploration::page(state, cx, preferences, kit) {
                 return journey;
             }
             profile_page(state, cx, preferences, kit)
@@ -1011,15 +1011,6 @@ fn product_layout(
         .layout_size("page-content")
         .unwrap_or([shell_width, shell_height - 55.0]);
     let has_inspector = modal.view == ProductView::Evidence;
-    let wide = if inline {
-        use crate::workspace_navigation::WorkspacePanes;
-        matches!(
-            WorkspacePanes::measure(shell_width, workspace_width, has_inspector),
-            WorkspacePanes::All | WorkspacePanes::ResultAndInspector
-        )
-    } else {
-        false // A dialog shows one layer at a time, even on a wide screen.
-    };
     let width = if inline {
         (workspace_width - 24.0).max(240.0)
     } else {
@@ -1029,12 +1020,6 @@ fn product_layout(
         (workspace_height - 52.0).max(180.0)
     } else {
         (shell_height - 112.0).clamp(156.0, 660.0)
-    };
-    let inspector_width = 320.0;
-    let product_width = if wide && has_inspector {
-        width - inspector_width - 12.0
-    } else {
-        width
     };
     let mut content = rune::col()
         .key("analysis-product-modal-body")
@@ -1096,11 +1081,11 @@ fn product_layout(
             }
             if run.findings.is_empty() {
                 content = content.child(quiet("No saved findings for this run.", kit));
-            } else if !has_inspector || wide {
+            } else if !has_inspector || inline {
                 content = content.child(product_overview(
                     state,
                     run,
-                    product_width,
+                    width,
                     preferences,
                     kit,
                     &mut pickers,
@@ -1112,6 +1097,7 @@ fn product_layout(
                         state,
                         run,
                         index,
+                        inline,
                         preferences,
                         kit,
                     ));
@@ -1130,18 +1116,12 @@ fn product_layout(
         }
         _ => content = content.child(quiet("Loading saved findings…", kit).role("status")),
     }
-    let scroll =
-        crate::views::scroll_contents(content, "analysis-product-modal-scroll").h(body_height);
     let body = match inspector {
-        Some(inspector) if wide => rune::row()
-            .w_full()
-            .h(body_height)
-            .min_w(0.0)
-            .gap(12.0)
-            .child(scroll.grow(1.0).min_w(0.0))
-            .child(inspector.w(inspector_width).h_full().min_h(0.0)),
-        Some(inspector) => inspector.h(body_height),
-        None => scroll,
+        Some(inspector) if !inline => inspector.h(body_height),
+        evidence => {
+            let body = content.children(evidence);
+            crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height)
+        }
     };
     Some((width, body, pickers))
 }
@@ -1150,6 +1130,7 @@ fn product_evidence_inspector(
     state: &State,
     run: &AnalysisRun,
     index: usize,
+    inline: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -1192,7 +1173,11 @@ fn product_evidence_inspector(
                     })
                     .build(kit, preferences, None),
             )
-            .child(crate::views::scroll(details, "evidence-inspector-scroll")),
+            .child(if inline {
+                crate::guided::evidence(details, kit)
+            } else {
+                crate::views::scroll(details, "evidence-inspector-scroll")
+            }),
         preferences,
     )
 }
@@ -2007,7 +1992,7 @@ fn run_commands(
         }
         detail = detail.child(glyph_label(&icons::DATA, quiet(source, kit).wrap(), kit));
         detail = detail.child(quiet(
-            "Spectrum, Sentinel, Ensemble and Pulse scan all records. Resolve, Nexus and Oracle stop at 4,096 rows or 16 MiB, whichever comes first. Skipped stages include a reason.",
+            "Spectrum, Sentinel, Ensemble and Pulse scan all records. Resolve, Nexus and Oracle stop at 4,096 rows or about 16.78 MB, whichever comes first. Skipped stages include a reason.",
             kit,
         ).wrap());
         return panel.child(

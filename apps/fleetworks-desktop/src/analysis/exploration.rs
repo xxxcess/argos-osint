@@ -156,6 +156,7 @@ pub(crate) struct StudioView {
     pub(crate) focus: bool,
     pub(crate) table: bool,
     pub(crate) compare_counts: bool,
+    pub(crate) combine_fields: bool;
     pub(crate) selected_mark: Option<usize>,
     pub(crate) graph_node: Option<String>,
     pub(crate) graph_origin: Option<String>,
@@ -175,6 +176,7 @@ impl StudioView {
         self.profile_slide = None;
         self.profile_bin = None;
         self.compare_counts = false;
+        self.combine_fields = false;
         self.selected_mark = None;
         self.graph_node = None;
         self.graph_origin = None;
@@ -187,6 +189,7 @@ impl StudioView {
 
     pub(crate) fn inspect_evidence(&mut self, opener: &str, tx: &mut Tx) {
         self.evidence_opener = Some(opener.to_owned());
+        tx.scroll_into_view(EVIDENCE_BACK_KEY);
         tx.focus(EVIDENCE_BACK_KEY, tx.focus_visible());
     }
 

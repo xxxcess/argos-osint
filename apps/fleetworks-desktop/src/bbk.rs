@@ -3819,11 +3819,13 @@ mod tests {
     }
 
     #[test]
-    fn replay_workbench_docks_turn_details_and_keeps_playback_in_focus_mode() {
+    fn replay_keeps_evidence_below_playback_and_restores_it_after_focus() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut replay = runtime("v4-timeline", size);
             let inspector = replay.find("bbk-replay-inspector-heading").unwrap();
             let controls = replay.find("bbk-timeline-controls").unwrap();
+            let evidence = replay.find("bbk-turn-evidence").unwrap();
+            assert!(evidence.1 > controls.1);
             if size.0 >= 1280.0 {
                 assert!(inspector.0 > controls.0 && inspector.1 < controls.1);
             } else {
@@ -3832,11 +3834,13 @@ mod tests {
             let original_turn = text_of(&replay, "bbk-timeline-label");
             press_with_keyboard(&mut replay, "bbk-replay-focus");
             assert!(replay.find("bbk-replay-inspector").is_none());
+            assert!(replay.find("bbk-turn-evidence").is_none());
             assert!(replay.find("bbk-timeline-play").is_some());
             assert!(replay.find("bbk-replay-board-cell-0-0").is_some());
             assert_eq!(text_of(&replay, "bbk-timeline-label"), original_turn);
             press_with_keyboard(&mut replay, "bbk-replay-focus");
             assert!(replay.find("bbk-replay-inspector").is_some());
+            assert!(replay.find("bbk-turn-evidence").is_some());
         }
     }
 

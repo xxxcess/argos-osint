@@ -217,6 +217,33 @@ reduced run with three games and one epoch per fit. The report covers repeated
 fits on the same CPU environment. Installation, activation, and rollback need
 separate runtime evidence.
 
+### Replay packaged BBK inference
+
+Use the pack source revision and `SHA256SUMS` digest from the artifact
+inventory. Supply a frozen JSONL panel of up to 64 synthetic V4 decisions in
+wire order. Use the trainer's observation and action shortlist, omitting any
+`teacher` and `critic_state` fields. Include both singleton and competing
+actions, and a sequence of decisions for the same unit to exercise committed
+history. Pin the panel digest before running the comparison.
+
+```sh
+"$cpu_python" -B scripts/fleetworks_bbk_parity.py \
+  --pack "$unpacked_model_pack" --source "$source_sha" \
+  --pack-sums-sha256 "$pack_sums_sha256" \
+  --cases "$synthetic_decisions" --cases-sha256 "$cases_sha256" > bbk-worker-parity.json
+```
+
+The verifier checks all pinned BBK pack files before loading the checkpoint.
+It runs the unmodified live worker and a second run with inference hooks.
+The reference independently evaluates the network from the packaged weights
+and captured feature tensors in float64. It compares the padded action mask,
+expert choices, and selected action exactly, and checks legal logits and
+expert weights within `1e-5 + 1e-5 * abs(reference)`. The report records both
+artifact and replay identities. This covers CPU BBK worker inference from
+prepared features through its live reply. Engine-side observation encoding,
+native routing to the worker or Planner, and other packaged models require
+separate MOD-2 evidence.
+
 ## Sampled profile training
 
 The offline Rust exporter shares the production checkpoint, bounded row sampler, field sketches, recipe validation, feature encoding and product verification paths. It streams 2,880 synthetic cases from 24 combinations of time and link patterns, including sparse weeks, mix shifts, missing values and disjoint matches. Source sizes include 257, 4,096, 4,097 and 48,000 rows. First fit on 2,160 seeds and set the abstention threshold on 240 independent seeds. Reserve 480 other seeds for scoring. The same pattern families occur in each partition. These results measure synthetic recipe selection within those families.

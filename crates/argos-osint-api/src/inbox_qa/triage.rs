@@ -189,6 +189,7 @@ pub(super) async fn activity(
         let read = analysis::read_run(&state.repo, owner, &source.id);
         fact.reason = match tokio::time::timeout(Duration::from_millis(350), read).await {
             Ok(Ok(Some(run))) if run.job_id == source.id => {
+                super::require_analysis_source_revision(state, owner, &run.scope).await?;
                 let topic = topic.unwrap_or(ProductTopic::Summary);
                 let evidence = if let Some(finding_id) = finding_id {
                     analysis_evidence::finding_explanation(&run, finding_id, topic)

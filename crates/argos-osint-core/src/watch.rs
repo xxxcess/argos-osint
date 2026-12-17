@@ -242,6 +242,7 @@ impl Session {
             feed: self.intelligence.status(),
             model: model::VERSION.into(),
             result,
+            policy_inventory: Some(model::inventory()),
             session_after_id: None,
         })
     }

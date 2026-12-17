@@ -1065,6 +1065,111 @@ impl QaThinkingTrace {
     }
 }
 
+/// Origin of the verified runtime that hosts Assistant inference.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QaWorkerPackSource {
+    Bundled,
+    Installed,
+}
+
+/// Origin of the generator files supplied to that runtime.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QaGeneratorAssetSource {
+    WorkerPack,
+    ProvisionedCache,
+    ProvisionedDownload,
+}
+
+/// Verified artifacts of the worker session that handled Writing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct QaInferenceIdentity {
+    pub target: QaModelTarget,
+    pub pack_source: QaWorkerPackSource,
+    pub asset_source: QaGeneratorAssetSource,
+    /// SHA-256 of the complete worker pack manifest bytes.
+    pub pack_manifest_sha256: String,
+    /// SHA-256 of the verified worker executable.
+    pub worker_sha256: String,
+    /// SHA-256 of the generator revision and pinned file inventory.
+    pub generator_manifest_sha256: String,
+}
+
+impl QaInferenceIdentity {
+    /// Bind a verified worker and generator file inventory to the admitted target.
+    #[must_use]
+    pub fn new(
+        target: QaModelTarget,
+        pack_source: QaWorkerPackSource,
+        asset_source: QaGeneratorAssetSource,
+        pack_manifest_sha256: String,
+        worker_sha256: String,
+        generator_manifest_sha256: String,
+    ) -> Self {
+        Self {
+            target,
+            pack_source,
+            asset_source,
+            pack_manifest_sha256,
+            worker_sha256,
+            generator_manifest_sha256,
+        }
+    }
+
+    /// Check the canonical textual SHA-256 encoding of every identity field.
+    #[must_use]
+    pub fn has_valid_digests(&self) -> bool {
+        [
+            &self.pack_manifest_sha256,
+            &self.worker_sha256,
+            &self.generator_manifest_sha256,
+        ]
+        .into_iter()
+        .all(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+}
+
+/// Producer of the final published reply, independent of the worker that ran.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QaReplyProducer {
+    /// Accepted text from the isolated worker, including constrained replies.
+    Worker,
+    /// Deterministic calculation rendered by the coordinator after Writing.
+    DeterministicCalculation,
+}
+
+/// Model usage and final reply provenance committed with a terminal turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct QaTurnModelReceipt {
+    pub worker: QaInferenceIdentity,
+    /// Absent when the turn did not publish a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_producer: Option<QaReplyProducer>,
+}
+
+impl QaTurnModelReceipt {
+    /// Record the actual worker and the producer of any published reply.
+    #[must_use]
+    pub fn new(worker: QaInferenceIdentity, reply_producer: Option<QaReplyProducer>) -> Self {
+        Self {
+            worker,
+            reply_producer,
+        }
+    }
+}
+
 /// The authoritative exchange and its highest committed event sequence.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -1116,6 +1221,9 @@ pub struct QaTurn {
     /// The generation under which that worker handled this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_generation: Option<u64>,
+    /// Absent on legacy turns and on turns without verified model usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_receipt: Option<QaTurnModelReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1163,6 +1271,7 @@ impl QaTurn {
             writing_duration_ms: None,
             model_target: None,
             model_generation: None,
+            model_receipt: None,
             reply: None,
             provisional_reply: None,
             related_activity: None,
@@ -1617,6 +1726,42 @@ mod tests {
         let decoded: QaEventPage = serde_json::from_value(serialized).unwrap();
         assert_eq!(decoded.turn.stage, Some(QaTurnStage::Thinking));
         assert!(decoded.gap);
+    }
+
+    #[test]
+    fn turn_model_receipt_preserves_legacy_and_separates_reply_producer() {
+        let mut turn = QaTurn::queued("turn".into(), "request".into(), "What is 5 * 5?".into());
+        let legacy = serde_json::to_value(&turn).unwrap();
+        assert!(legacy.get("model_receipt").is_none());
+        assert_eq!(serde_json::from_value::<QaTurn>(legacy).unwrap(), turn);
+
+        let worker = QaInferenceIdentity::new(
+            QaModelTarget::Gpt2Small,
+            QaWorkerPackSource::Installed,
+            QaGeneratorAssetSource::ProvisionedCache,
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+        );
+        assert!(worker.has_valid_digests());
+        turn.state = QaTurnState::Answered;
+        turn.reply = Some("The answer is 25.".into());
+        turn.model_target = Some(worker.target);
+        turn.model_generation = Some(1);
+        turn.model_receipt = Some(QaTurnModelReceipt::new(
+            worker,
+            Some(QaReplyProducer::DeterministicCalculation),
+        ));
+        let current = serde_json::to_value(&turn).unwrap();
+        assert_eq!(
+            current["model_receipt"]["reply_producer"],
+            "deterministic_calculation"
+        );
+        assert_eq!(
+            current["model_receipt"]["worker"]["worker_sha256"],
+            "b".repeat(64)
+        );
+        assert_eq!(serde_json::from_value::<QaTurn>(current).unwrap(), turn);
     }
 
     #[test]

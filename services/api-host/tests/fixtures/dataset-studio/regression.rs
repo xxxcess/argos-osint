@@ -1,6 +1,3 @@
-#[path = "evidence_audit.rs"]
-mod evidence_audit;
-
 use super::*;
 use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRow;

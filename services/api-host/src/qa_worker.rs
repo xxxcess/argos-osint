@@ -29,9 +29,12 @@ use argos_osint_core::hardware;
 #[cfg(test)]
 use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::chat::QaAvailabilityReason;
+use fleetworks_contracts::chat::QaGeneratorAssetSource;
 use fleetworks_contracts::chat::QaGeneratorPreference;
+use fleetworks_contracts::chat::QaInferenceIdentity;
 use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaStartupStage;
+use fleetworks_contracts::chat::QaWorkerPackSource;
 use fleetworks_contracts::qa_worker::qa_frame_len;
 #[cfg(test)]
 use fleetworks_contracts::qa_worker::qa_plain_reason;
@@ -80,6 +83,9 @@ use tokio::sync::watch;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio::time::timeout_at;
+
+use crate::qa_model_assets;
+use crate::qa_model_assets::QaAssetProducer;
 
 const PACK_ROOT_ENV: &str = "FLEETWORKS_QA_PACK_ROOT";
 const PACK_DIGEST_ENV: &str = "FLEETWORKS_QA_MANIFEST_SHA256";
@@ -354,6 +360,7 @@ impl PackCandidate {
 struct VerifiedPack {
     root: PathBuf,
     model_target: Option<QaModelTarget>,
+    worker_sha256: String,
     candidate: PackCandidate,
 }
 
@@ -432,7 +439,7 @@ impl QaWorkerSupervisor {
                     warm_error("pack_state_directory", error.context(invalid_pack()))
                 })?;
             }
-            let (pack, packed_target) = verify_pack(&candidate)
+            let (pack, packed_target, worker_sha256) = verify_pack(&candidate)
                 .map_err(|error| warm_error("pack_verification", error.context(invalid_pack())))?;
             sandbox::protect_state(&state_dir, &pack).map_err(|error| {
                 warm_error("sandbox_state_boundary", error.context(invalid_pack()))
@@ -440,6 +447,7 @@ impl QaWorkerSupervisor {
             Ok::<_, anyhow::Error>(VerifiedPack {
                 root: pack,
                 model_target: packed_target,
+                worker_sha256,
                 candidate,
             })
         });
@@ -462,6 +470,7 @@ impl QaWorkerSupervisor {
         let VerifiedPack {
             root: pack,
             model_target: packed_target,
+            worker_sha256,
             candidate,
         } = self.verify_candidate(candidate, target, progress).await?;
         if packed_target.is_none() {
@@ -472,24 +481,51 @@ impl QaWorkerSupervisor {
             )
             .context(candidate.source));
         }
-        let model = if packed_target == Some(target) {
-            pack.join("model")
+        let (model, asset_source, generator_manifest_sha256) = if packed_target == Some(target) {
+            (
+                pack.join("model"),
+                QaGeneratorAssetSource::WorkerPack,
+                qa_model_assets::pinned_identity(target)?.manifest_sha256,
+            )
         } else {
-            crate::qa_model_assets::provision(&self.state_dir, target, || {
-                progress(QaStartupStage::DownloadingPack);
-            })
-            .await
-            .map_err(|error| {
-                warm_error(
-                    "model_provision",
-                    error.context(WarmFailure(QaAvailabilityReason::ModelProvisionFailed)),
-                )
-            })?
+            let (model, identity) =
+                qa_model_assets::provision_with_identity(&self.state_dir, target, || {
+                    progress(QaStartupStage::DownloadingPack);
+                })
+                .await
+                .map_err(|error| {
+                    warm_error(
+                        "model_provision",
+                        error.context(WarmFailure(QaAvailabilityReason::ModelProvisionFailed)),
+                    )
+                })?;
+            let source = match identity.actual_producer {
+                QaAssetProducer::CachedProvisioned => QaGeneratorAssetSource::ProvisionedCache,
+                QaAssetProducer::DownloadedProvisioned => {
+                    QaGeneratorAssetSource::ProvisionedDownload
+                }
+                _ => return Err(anyhow!("Unexpected provisioned QA asset source")),
+            };
+            (model, source, identity.manifest_sha256)
         };
         let model = tokio::fs::canonicalize(model).await?;
         sandbox::protect_state(&self.state_dir, &model)?;
         progress(QaStartupStage::LoadingModel);
-        let session = WorkerSession::child(&pack, &model, target)?;
+        let session = WorkerSession::child(
+            &pack,
+            &model,
+            QaInferenceIdentity::new(
+                target,
+                match candidate.source {
+                    PackSource::Bundled => QaWorkerPackSource::Bundled,
+                    PackSource::Installed => QaWorkerPackSource::Installed,
+                },
+                asset_source,
+                candidate.pointer.manifest_sha256.clone(),
+                worker_sha256,
+                generator_manifest_sha256,
+            ),
+        )?;
         Ok((session, candidate))
     }
 
@@ -583,6 +619,15 @@ impl QaWorkerSupervisor {
             .as_ref()
             .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
             .map(|session| session.model_target)
+    }
+
+    pub(crate) async fn active_identity(&self) -> Option<QaInferenceIdentity> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .and_then(|session| session.identity.clone())
     }
 
     pub(crate) async fn think(
@@ -742,6 +787,7 @@ impl QaWorkerSupervisor {
     pub(crate) async fn ask(
         &self,
         request: QaWorkerRequest,
+        expected_identity: &QaInferenceIdentity,
         events: mpsc::Sender<QaWorkerEvent>,
         cancel: CancellationToken,
     ) -> Result<()> {
@@ -752,6 +798,10 @@ impl QaWorkerSupervisor {
             .as_mut()
             .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
             .ok_or_else(|| anyhow!("QA worker unavailable"))?;
+        ensure!(
+            session.identity.as_ref() == Some(expected_identity),
+            "QA worker changed before Writing"
+        );
         ensure!(
             (session.response_plan.supports_general_dialogue()
                 || !request
@@ -890,11 +940,13 @@ struct WorkerSession {
     /// The isolated constrained-choice command was negotiated.
     choice: bool,
     model_target: QaModelTarget,
+    identity: Option<QaInferenceIdentity>,
     resident_limit: u64,
 }
 
 impl WorkerSession {
-    fn child(pack: &Path, model: &Path, target: QaModelTarget) -> Result<Self> {
+    fn child(pack: &Path, model: &Path, identity: QaInferenceIdentity) -> Result<Self> {
+        let target = identity.target;
         let limits = WorkerLimits::for_target(target);
         let threads = limits.threads.to_string();
         let mut command = sandbox::command(pack, model, &pack.join(WORKER_BINARY))
@@ -946,6 +998,7 @@ impl WorkerSession {
             response_plan: ResponsePlanSupport::Unavailable,
             choice: false,
             model_target: target,
+            identity: Some(identity),
             resident_limit: limits.resident_bytes,
         })
     }
@@ -1611,7 +1664,7 @@ fn open_pack_file(path: &Path, max_size: u64, source: PackSource) -> Result<fs::
     Ok(file)
 }
 
-fn verify_pack(candidate: &PackCandidate) -> Result<(PathBuf, Option<QaModelTarget>)> {
+fn verify_pack(candidate: &PackCandidate) -> Result<(PathBuf, Option<QaModelTarget>, String)> {
     let PackCandidate {
         pointer,
         source,
@@ -1775,7 +1828,11 @@ fn verify_pack(candidate: &PackCandidate) -> Result<(PathBuf, Option<QaModelTarg
         seen == manifest.files.len() && root.join("lib").is_dir(),
         "QA pack is incomplete"
     );
-    Ok((root, packed_target))
+    let worker_sha256 = manifest
+        .files
+        .get(WORKER_BINARY)
+        .ok_or_else(|| anyhow!("Missing verified QA worker digest"))?;
+    Ok((root, packed_target, worker_sha256.clone()))
 }
 
 fn allowed_pack_file(name: &str) -> bool {
@@ -2165,6 +2222,7 @@ mod tests {
             },
             choice,
             model_target: target,
+            identity: None,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         }
     }
@@ -2175,6 +2233,44 @@ mod tests {
             "Plans:\n1. End turn\n2. Attack\nBest plan number:".into(),
             vec!["1".into(), "2".into()],
         )
+    }
+
+    #[tokio::test]
+    async fn writing_rejects_a_different_worker_identity_before_sending() {
+        let (io, peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        let mut session = choice_session(writer, reader, false);
+        let identity = QaInferenceIdentity::new(
+            QaModelTarget::Gpt2Small,
+            QaWorkerPackSource::Installed,
+            QaGeneratorAssetSource::WorkerPack,
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+        );
+        session.identity = Some(identity.clone());
+        *supervisor.session.lock().await = Some(session);
+        let mut previous = identity.clone();
+        previous.worker_sha256 = "d".repeat(64);
+        let request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "Is the gateway ready?".into(),
+            Vec::new(),
+        );
+        let (events, _) = mpsc::channel(1);
+        let error = supervisor
+            .ask(request, &previous, events, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("worker changed before Writing"));
+        assert_eq!(supervisor.active_identity().await, Some(identity));
+        let mut byte = [0];
+        assert_eq!(
+            peer.try_read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
@@ -2367,6 +2463,7 @@ mod tests {
             response_plan: ResponsePlanSupport::Unavailable,
             choice: false,
             model_target: target,
+            identity: None,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         });
         {
@@ -2429,6 +2526,7 @@ mod tests {
                     response_plan: ResponsePlanSupport::Unavailable,
                     choice: false,
                     model_target: target,
+                    identity: None,
                     resident_limit: WorkerLimits::for_target(target).resident_bytes,
                 };
                 assert!(session.validate_ready(model_ready(legacy)).is_err());
@@ -2516,6 +2614,7 @@ mod tests {
                 response_plan: ResponsePlanSupport::Unavailable,
                 choice: false,
                 model_target: target,
+                identity: None,
                 resident_limit: WorkerLimits::for_target(target).resident_bytes,
             };
             let plan = |window_tokens| QaWorkerReply::ReadyWithResponsePlan {
@@ -2662,6 +2761,7 @@ mod tests {
             response_plan: ResponsePlanSupport::Unavailable,
             choice: false,
             model_target: target,
+            identity: None,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         };
         let (release, next) = oneshot::channel();

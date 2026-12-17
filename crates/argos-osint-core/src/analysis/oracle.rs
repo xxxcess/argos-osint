@@ -5,9 +5,9 @@ use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingProducer;
+use fleetworks_contracts::analysis::OracleEvaluationIdentity;
 use fleetworks_contracts::analysis::Verification;
-use serde::Deserialize;
-use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -17,6 +17,8 @@ use super::number;
 use super::numeric;
 use super::preview;
 use super::qualified_mlp;
+use super::record_computation;
+use super::scope_roles;
 use super::table;
 use super::Source;
 use super::EVIDENCE_LIMIT;
@@ -24,73 +26,20 @@ use super::EVIDENCE_LIMIT;
 const MIN_TRAIN: usize = 24;
 const MIN_EVALUATION: usize = 8;
 const MIN_CLASS: usize = 2;
-const UNKNOWN_ORACLE_IDENTITY: &str = "unknown";
-const RECEIPT_PREFIX: &str = "Oracle receipt identity: ";
+const REGRESSION_MODEL: &str = "oracle-cpu-mlp-v1";
 
-fn unknown_oracle_identity() -> String {
-    UNKNOWN_ORACLE_IDENTITY.to_owned()
-}
-
-/// Separate deterministic identities for an Oracle evaluation's data split and model fit.
-/// Legacy receipts decode with explicit `"unknown"` defaults.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct OracleReceiptIdentity {
-    #[serde(default = "unknown_oracle_identity")]
-    pub fit_id: String,
-    #[serde(default = "unknown_oracle_identity")]
-    pub split_id: String,
-}
-
-impl Default for OracleReceiptIdentity {
-    fn default() -> Self {
-        Self {
-            fit_id: unknown_oracle_identity(),
-            split_id: unknown_oracle_identity(),
-        }
-    }
-}
-
-impl OracleReceiptIdentity {
-    #[must_use]
-    pub(crate) fn new(fit_id: String, split_id: String) -> Self {
-        Self { fit_id, split_id }
-    }
-
-    #[must_use]
-    fn limitation_line(&self) -> String {
-        format!(
-            "{RECEIPT_PREFIX}fit_id={}, split_id={}.",
-            self.fit_id, self.split_id
-        )
-    }
-}
-
-/// Extract the separate Oracle `fit_id` and `split_id` from a finding's limitations,
-/// returning backward-compatible `"unknown"` defaults for legacy findings.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn extract_receipt_identity(finding: &Finding) -> OracleReceiptIdentity {
-    for line in &finding.limitations {
-        let Some(rest) = line.strip_prefix(RECEIPT_PREFIX) else {
-            continue;
-        };
-        let rest = rest.trim_end_matches('.');
-        let mut fit_id = None;
-        let mut split_id = None;
-        for part in rest.split(", ") {
-            if let Some(value) = part.strip_prefix("fit_id=") {
-                fit_id = Some(value.to_owned());
-            } else if let Some(value) = part.strip_prefix("split_id=") {
-                split_id = Some(value.to_owned());
-            }
-        }
-        return OracleReceiptIdentity {
-            fit_id: fit_id.unwrap_or_else(unknown_oracle_identity),
-            split_id: split_id.unwrap_or_else(unknown_oracle_identity),
-        };
-    }
-    OracleReceiptIdentity::default()
+fn record_evaluation(
+    source: &Source<'_>,
+    finding: &mut Finding,
+    identity: OracleEvaluationIdentity,
+    producer: FindingProducer,
+) {
+    finding.limitations.push(format!(
+        "Oracle receipt identity: fit_id={}, split_id={}.",
+        identity.fit_id, identity.split_id
+    ));
+    finding.oracle_evaluation = Some(identity);
+    record_computation(finding, source.scope, scope_roles(source.scope), producer);
 }
 
 fn categorical_split_id(
@@ -270,7 +219,7 @@ pub(super) fn prediction(source: &Source<'_>) -> Result<Vec<Finding>, &'static s
         counts,
         labels[majority],
     );
-    let receipt_identity = OracleReceiptIdentity::new(fit_id, split_id);
+    let receipt_identity = OracleEvaluationIdentity::new(fit_id, split_id);
     let baseline = |_: &Example<'_>| majority;
     let validation = Metrics::calculate(&partitions.validation, baseline);
     let holdout = Metrics::calculate(&partitions.holdout, baseline);
@@ -342,7 +291,12 @@ pub(super) fn prediction(source: &Source<'_>) -> Result<Vec<Finding>, &'static s
     } else {
         "Stable SHA-256 60/20/20 split by selected group or source record ID, salted with fleetworks-oracle-v1. Select a group field when multiple rows represent the same entity.".to_owned()
     });
-    finding.limitations.push(receipt_identity.limitation_line());
+    record_evaluation(
+        source,
+        &mut finding,
+        receipt_identity,
+        FindingProducer::DeterministicAnalysis,
+    );
     Ok(vec![finding])
 }
 
@@ -350,7 +304,7 @@ fn regression(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     let evaluation = qualified_mlp::evaluate(source)?;
     let split_id = format!("oracle-split-v2:{}", evaluation.split_sha256);
     let fit_id = format!("oracle-fit-v1:{}", evaluation.model_sha256);
-    let receipt_identity = OracleReceiptIdentity::new(fit_id, split_id);
+    let receipt_identity = OracleEvaluationIdentity::new(fit_id, split_id);
     let mut finding = source.finding("Held-out numeric evaluation", if evaluation.qualified {
         format!("The {}-parameter CPU network qualified on both evaluation folds. Holdout RMSE {} versus linear {} and mean {}.", evaluation.parameters, number(evaluation.holdout.mlp_rmse), number(evaluation.holdout.linear_rmse), number(evaluation.holdout.mean_rmse))
     } else {
@@ -405,7 +359,16 @@ fn regression(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     finding.limitations.push(format!("{} rows fitted the model and scaling. {} incomplete rows were excluded. Validation and holdout must each improve RMSE by more than 5% relative to the better baseline.", evaluation.training_rows, evaluation.excluded_rows));
     finding.limitations.push(format!("Stable SHA-256 row split 60/20/20. Trial fingerprint {}. This fit does not activate a saved predictor.", evaluation.model_sha256));
     finding.limitations.push("This split assumes independent observations. Declare grouping or chronology when records share a subject or time order.".to_owned());
-    finding.limitations.push(receipt_identity.limitation_line());
+    let producer = FindingProducer::NeuralAnalysis {
+        model: REGRESSION_MODEL.to_owned(),
+        sha256: evaluation.model_sha256,
+    };
+    record_evaluation(
+        source,
+        &mut finding,
+        receipt_identity.clone(),
+        producer.clone(),
+    );
     if !evaluation.qualified {
         return Ok(vec![finding]);
     }
@@ -428,9 +391,7 @@ fn regression(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     sensitivity
         .limitations
         .push("Sensitivity describes this model on the held-out rows.".to_owned());
-    sensitivity
-        .limitations
-        .push(receipt_identity.limitation_line());
+    record_evaluation(source, &mut sensitivity, receipt_identity, producer);
     Ok(vec![finding, sensitivity])
 }
 
@@ -566,7 +527,7 @@ mod tests {
             fields: vec![0, 1, 2],
         };
         let findings = prediction(&source).unwrap();
-        let receipt = extract_receipt_identity(&findings[0]);
+        let receipt = findings[0].oracle_evaluation.as_ref().unwrap();
         assert!(receipt.fit_id.starts_with("oracle-fit-v1:"));
         assert!(receipt.split_id.starts_with("oracle-split-v1:"));
         assert_ne!(receipt.fit_id, receipt.split_id);
@@ -580,8 +541,8 @@ mod tests {
             total_rows: Some(rows.len() as u64),
             fields: vec![0, 1, 2],
         };
-        let repeated = extract_receipt_identity(&prediction(&reordered).unwrap()[0]);
-        assert_eq!(receipt, repeated);
+        let repeated = prediction(&reordered).unwrap();
+        assert_eq!(Some(receipt), repeated[0].oracle_evaluation.as_ref());
 
         // Switching to temporal split changes split_id and fit_id.
         let mut temporal_scope = scope.clone();
@@ -593,7 +554,8 @@ mod tests {
             total_rows: Some(rows.len() as u64),
             fields: vec![0, 1, 2],
         };
-        let temporal_receipt = extract_receipt_identity(&prediction(&temporal).unwrap()[0]);
+        let temporal = prediction(&temporal).unwrap();
+        let temporal_receipt = temporal[0].oracle_evaluation.as_ref().unwrap();
         assert_ne!(temporal_receipt.split_id, receipt.split_id);
         assert_ne!(temporal_receipt.fit_id, receipt.fit_id);
     }
@@ -626,38 +588,92 @@ mod tests {
                 })
             })
             .collect();
-        let source = Source {
-            dataset: &dataset,
-            scope: &scope,
-            rows: &rows,
-            total_rows: Some(rows.len() as u64),
-            fields: vec![0, 1],
+        use fleetworks_contracts::analysis::Lens;
+        use fleetworks_contracts::analysis::Stage;
+        use fleetworks_contracts::analysis::StageStatus;
+
+        let run = |stage, upstream: &[Finding]| {
+            super::super::run_stage(
+                stage,
+                Lens::Oracle,
+                &scope,
+                &dataset,
+                &rows,
+                Some(rows.len() as u64),
+                upstream,
+            )
         };
-        let findings = prediction(&source).unwrap();
-        assert_eq!(findings.len(), 2);
-        let primary = extract_receipt_identity(&findings[0]);
-        let sensitivity = extract_receipt_identity(&findings[1]);
-        assert!(primary.fit_id.starts_with("oracle-fit-v1:"));
-        assert!(primary.split_id.starts_with("oracle-split-v2:"));
-        assert_ne!(primary.fit_id, primary.split_id);
-        assert_eq!(primary, sensitivity);
-    }
+        let result = run(Stage::Analyze, &[]);
+        assert_eq!(result.receipt.status, StageStatus::Complete);
+        assert_eq!(result.findings.len(), 2);
 
-    #[test]
-    fn legacy_receipt_identity_uses_backward_compatible_defaults() {
-        let decoded: OracleReceiptIdentity = serde_json::from_str("{}").unwrap();
-        assert_eq!(decoded.fit_id, UNKNOWN_ORACLE_IDENTITY);
-        assert_eq!(decoded.split_id, UNKNOWN_ORACLE_IDENTITY);
-
-        let legacy_finding = Finding::new(
-            "Legacy".to_owned(),
-            "Detail".to_owned(),
-            "Method".to_owned(),
-            Verification::Observed,
-        );
+        let serialized = serde_json::to_value(&result.findings).unwrap();
+        let findings: Vec<Finding> = serde_json::from_value(serialized.clone()).unwrap();
+        let fit = findings[0].oracle_evaluation.as_ref().unwrap();
+        assert_eq!(serialized[0]["oracle_evaluation"]["fit_id"], fit.fit_id);
+        assert_eq!(serialized[0]["oracle_evaluation"]["split_id"], fit.split_id);
+        assert_eq!(findings[1].oracle_evaluation.as_ref(), Some(fit));
+        let fit_digest = fit.fit_id.strip_prefix("oracle-fit-v1:").unwrap();
+        let split_digest = fit.split_id.strip_prefix("oracle-split-v2:").unwrap();
+        assert_eq!(fit_digest.len(), 64);
+        assert_eq!(split_digest.len(), 64);
+        assert_ne!(fit_digest, split_digest);
+        for finding in &findings {
+            let producer = &finding.provenance.as_ref().unwrap().producer;
+            assert!(matches!(
+                producer,
+                FindingProducer::NeuralAnalysis { model, sha256 }
+                    if model == REGRESSION_MODEL && sha256 == fit_digest
+            ));
+        }
         assert_eq!(
-            extract_receipt_identity(&legacy_finding),
-            OracleReceiptIdentity::default()
+            run(Stage::Verify, &findings).receipt.status,
+            StageStatus::Complete
+        );
+
+        let mut changed_fit = findings.clone();
+        changed_fit[0]
+            .oracle_evaluation
+            .as_mut()
+            .unwrap()
+            .fit_id
+            .push('0');
+        assert_eq!(
+            run(Stage::Verify, &changed_fit).receipt.status,
+            StageStatus::Failed
+        );
+
+        let mut changed_split = findings.clone();
+        changed_split[1]
+            .oracle_evaluation
+            .as_mut()
+            .unwrap()
+            .split_id
+            .push('0');
+        assert_eq!(
+            run(Stage::Verify, &changed_split).receipt.status,
+            StageStatus::Failed
+        );
+
+        let mut missing_identity = findings.clone();
+        missing_identity[0].oracle_evaluation = None;
+        assert_eq!(
+            run(Stage::Verify, &missing_identity).receipt.status,
+            StageStatus::Failed
+        );
+
+        // Older checkpoints only carried the prose identity and the run producer.
+        let mut legacy = findings;
+        for finding in &mut legacy {
+            finding.oracle_evaluation = None;
+            finding.provenance.as_mut().unwrap().producer = FindingProducer::ExplicitRun;
+        }
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized[0].get("oracle_evaluation").is_none());
+        let legacy: Vec<Finding> = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            run(Stage::Verify, &legacy).receipt.status,
+            StageStatus::Complete
         );
     }
 }

@@ -8,6 +8,8 @@ use fleetworks_contracts::analysis::SelectionProducer;
 use fleetworks_contracts::analysis::SelectionReceipt;
 use fleetworks_contracts::analysis::SelectionStage;
 
+use fleetworks_contracts::analysis::OPERATOR_SELECTED_EXPLORATION_POLICY;
+
 use crate::inbox_qa::question::ProductTopic;
 
 pub(in crate::inbox_qa) const UNAVAILABLE: &str =
@@ -24,9 +26,31 @@ pub(in crate::inbox_qa) fn explanation(
         return None;
     }
     let context = &exploration.context;
-    let receipt = context.selection_receipt.as_ref()?;
     let lens = exploration.run.lens;
-    if receipt.schema_version != 1 || !context.eligible_lenses.contains(&lens) {
+    if !context.eligible_lenses.contains(&lens) {
+        return None;
+    }
+    // An explicit continuation records the operator policy and parent job,
+    // without ranking candidates or copying a previous selection receipt.
+    if context.policy_version == OPERATOR_SELECTED_EXPLORATION_POLICY {
+        let parent = context.previous_job_id.as_deref()?.trim();
+        if parent.is_empty()
+            || parent == job_id
+            || context.selection_receipt.is_some()
+            || context.eligible_lenses.first() != Some(&lens)
+        {
+            return None;
+        }
+        let mut text = format!("You chose {} from the eligible lenses.", lens.label());
+        match topic {
+            ProductTopic::Selection => text.push_str(" No model ranked this choice."),
+            ProductTopic::Alternatives => append_alternatives(&mut text, exploration),
+            _ => return None,
+        }
+        return Some(text);
+    }
+    let receipt = context.selection_receipt.as_ref()?;
+    if receipt.schema_version != 1 {
         return None;
     }
     let funnel = validated_funnel(receipt, context.rows_profiled);
@@ -55,25 +79,7 @@ pub(in crate::inbox_qa) fn explanation(
             }
         }
         ProductTopic::Alternatives => {
-            let mut lenses = Vec::new();
-            for alternative in &context.eligible_lenses {
-                let label = alternative.label();
-                if *alternative != lens && !lenses.contains(&label) {
-                    lenses.push(label);
-                }
-                if lenses.len() == 2 {
-                    break;
-                }
-            }
-            if lenses.is_empty() {
-                text.push_str(" The receipt lists no other eligible lenses.");
-            } else {
-                let _ = write!(
-                    text,
-                    " Other eligible lenses include {}.",
-                    lenses.join(" and ")
-                );
-            }
+            append_alternatives(&mut text, exploration);
             if let Some(counts) = funnel.map(|funnel| funnel.counts) {
                 if counts.configurations > 0 {
                     let _ = write!(
@@ -95,6 +101,28 @@ pub(in crate::inbox_qa) fn explanation(
         _ => return None,
     }
     Some(text)
+}
+
+fn append_alternatives(text: &mut String, exploration: &AnalysisExploration) {
+    let mut lenses = Vec::new();
+    for alternative in &exploration.context.eligible_lenses {
+        let label = alternative.label();
+        if *alternative != exploration.run.lens && !lenses.contains(&label) {
+            lenses.push(label);
+        }
+        if lenses.len() == 2 {
+            break;
+        }
+    }
+    if lenses.is_empty() {
+        text.push_str(" The analysis lists no other eligible lenses.");
+    } else {
+        let _ = write!(
+            text,
+            " Other eligible lenses include {}.",
+            lenses.join(" and ")
+        );
+    }
 }
 
 fn validated_funnel(receipt: &SelectionReceipt, rows_profiled: u64) -> Option<&SelectionFunnel> {
@@ -223,5 +251,32 @@ mod tests {
         funnel.counts.scores = 9;
         let answer = explanation(&saved, "selected-job", ProductTopic::Alternatives).unwrap();
         assert!(!answer.contains("scored plans cleared the cutoff"));
+    }
+
+    #[test]
+    fn explicit_selection_requires_matching_saved_continuation() {
+        let mut saved = exploration();
+        saved.context.policy_version = OPERATOR_SELECTED_EXPLORATION_POLICY.into();
+        saved.context.previous_job_id = Some("private-parent".into());
+        let selected =
+            |s: &AnalysisExploration| explanation(s, "selected-job", ProductTopic::Selection);
+        assert!(selected(&saved).is_none());
+        saved.context.selection_receipt = None;
+        assert_eq!(
+            selected(&saved).unwrap(),
+            "You chose Change investigation from the eligible lenses. No model ranked this choice."
+        );
+        let alternatives = explanation(&saved, "selected-job", ProductTopic::Alternatives).unwrap();
+        assert!(alternatives.contains(Lens::Spectrum.label()));
+        assert!(!alternatives.contains("private"));
+        assert!(!alternatives.contains("cutoff"));
+        assert!(explanation(&saved, "other", ProductTopic::Alternatives).is_none());
+        for invalid in [None, Some(" ".into()), Some("selected-job".into())] {
+            saved.context.previous_job_id = invalid;
+            assert!(selected(&saved).is_none());
+        }
+        saved.context.previous_job_id = Some("private-parent".into());
+        saved.context.eligible_lenses.swap(0, 1);
+        assert!(selected(&saved).is_none());
     }
 }

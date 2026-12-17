@@ -782,7 +782,11 @@ fn bind_finding_provenance(run: &mut AnalysisRun, owner: &str, producer: &Findin
         })
         .collect();
     for (finding, coverage) in run.findings.iter_mut().zip(fallback_coverages) {
-        if finding.provenance.is_some() {
+        if let Some(provenance) = &mut finding.provenance {
+            // Computation receipts are written before the authorized owner is available.
+            if provenance.revision == revision && provenance.owner == UNKNOWN_PROVENANCE {
+                provenance.owner = owner.to_owned();
+            }
             continue;
         }
         let method = if finding.method.trim().is_empty() {

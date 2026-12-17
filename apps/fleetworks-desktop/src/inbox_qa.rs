@@ -11,6 +11,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
+use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::chat::is_inbox_notification_question;
 use fleetworks_contracts::chat::ChatInputError;
 use fleetworks_contracts::chat::ChatSourceKind;
@@ -445,6 +446,8 @@ pub(crate) struct InboxQa {
     recovery_outcomes: VecDeque<(String, RecoveryOutcome)>,
     draft: TextEdit,
     scoped_drafts: HashMap<QaThreadScope, TextEdit>,
+    analysis_sources: HashMap<String, AnalysisScope>,
+    retired_analysis_sources: HashSet<String>,
     source: Option<SelectedSource>,
     status: Option<QaStatus>,
     settings_loaded: bool,
@@ -483,6 +486,8 @@ impl Default for InboxQa {
             recovery_outcomes: VecDeque::new(),
             draft: TextEdit::new(""),
             scoped_drafts: HashMap::new(),
+            analysis_sources: HashMap::new(),
+            retired_analysis_sources: HashSet::new(),
             source: None,
             status: None,
             settings_loaded: false,
@@ -658,7 +663,19 @@ impl InboxQa {
                 .is_some_and(|task| task.kind == Kind::Update)
     }
 
+    fn retired_analysis_source(&self, source: &ChatSourceReference) -> bool {
+        source.kind == ChatSourceKind::Job && self.retired_analysis_sources.contains(&source.id)
+    }
+
     fn adopt(&mut self, mut turn: Option<QaTurn>) {
+        if turn
+            .as_ref()
+            .and_then(|turn| turn.thread.as_ref())
+            .and_then(QaThreadScope::source)
+            .is_some_and(|source| self.retired_analysis_source(source))
+        {
+            return;
+        }
         if let (Some(old), Some(next)) = (&self.latest, &turn) {
             if old.turn_id == next.turn_id
                 && (old.thread != next.thread || next.cursor < old.cursor)
@@ -1589,6 +1606,9 @@ impl State {
     }
 
     pub(crate) fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
+        if self.inbox_qa.retired_analysis_source(source) {
+            return false;
+        }
         if source.kind == ChatSourceKind::VigilObservation {
             return self.supports_vigil_assistant()
                 && self.permission(Permission::SubmitInteractive)
@@ -1685,6 +1705,7 @@ impl State {
     pub(crate) fn open_analysis_assistant_route(
         &mut self,
         source: &ChatSourceReference,
+        scope: &AnalysisScope,
         title: &str,
         finding: Option<(&str, &str)>,
         tx: &mut Tx,
@@ -1693,9 +1714,77 @@ impl State {
             if !state.explain_analysis_selection(source, title, finding, tx) {
                 return false;
             }
+            if matches!(
+                scope.dataset,
+                fleetworks_contracts::analysis::DatasetKey::Actors
+                    | fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None }
+            ) {
+                state
+                    .inbox_qa
+                    .analysis_sources
+                    .insert(source.id.clone(), scope.clone());
+            }
             state.show_admitted_assistant_route(tx);
             true
         })
+    }
+
+    pub(crate) fn retire_changed_analysis_assistant_sources(&mut self) {
+        let retired: HashSet<_> = self
+            .inbox_qa
+            .analysis_sources
+            .iter()
+            .filter(|(_, scope)| self.analysis_scope_revision_changed(scope))
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        if retired.is_empty() {
+            return;
+        }
+
+        let qa = &mut self.inbox_qa;
+        let retired_source = |source: &ChatSourceReference| {
+            source.kind == ChatSourceKind::Job && retired.contains(&source.id)
+        };
+        let retired_thread = |scope: &QaThreadScope| scope.source().is_some_and(retired_source);
+        qa.analysis_sources.retain(|job, _| !retired.contains(job));
+        qa.retired_analysis_sources.extend(retired.iter().cloned());
+        qa.scoped_drafts.retain(|scope, _| !retired_thread(scope));
+        qa.threads.retire_sources(retired_thread);
+        qa.history
+            .turns
+            .retain(|turn| !turn.thread.as_ref().is_some_and(retired_thread));
+
+        let active_thread = qa.selected_thread().is_some_and(retired_thread);
+        let stale_turn = qa
+            .latest
+            .as_ref()
+            .and_then(|turn| turn.thread.as_ref())
+            .is_some_and(retired_thread);
+        let stale_pending = qa
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.request.thread.as_ref())
+            .is_some_and(retired_thread);
+        if stale_turn {
+            qa.adopt(None);
+            qa.admitted_question = None;
+            qa.recovery = None;
+        }
+        if stale_pending {
+            qa.pending = None;
+        }
+        if active_thread || stale_turn || stale_pending {
+            // Fence in-flight responses before a fresh request can resume the Assistant.
+            qa.request = None;
+            qa.request_revision = qa.request_revision.wrapping_add(1);
+            qa.request_resume();
+        }
+        if active_thread {
+            // Selecting General would normally save the previous composer for later.
+            qa.draft = TextEdit::new("");
+            self.set_inbox_thread(QaThreadScope::General, None, None, self.clock);
+            self.inbox.clear_chat_popout();
+        }
     }
 
     fn show_admitted_assistant_route(&mut self, tx: &mut Tx) {
@@ -6106,9 +6195,33 @@ mod tests {
         size: (f32, f32),
         writing: bool,
     ) -> (Runtime<State>, QaThreadScope) {
+        leave_running_publication_for(size, writing, None)
+    }
+
+    fn leave_running_publication_for(
+        size: (f32, f32),
+        writing: bool,
+        dataset: Option<fleetworks_contracts::analysis::DatasetKey>,
+    ) -> (Runtime<State>, QaThreadScope) {
         let mut runtime = qa_drawer(size, None);
         runtime.update(|state, _| {
             assert!(state.seed_analysis_fixture("product-change"));
+            if let Some(key) = &dataset {
+                let crate::app::Load::Ready(datasets) = &state.analysis.datasets else {
+                    panic!("expected the fixture catalog");
+                };
+                let dataset = datasets.iter().find(|dataset| &dataset.key == key).unwrap();
+                let scope = fleetworks_contracts::analysis::AnalysisScope::new(
+                    dataset.key.clone(),
+                    dataset.revision.clone(),
+                );
+                state
+                    .analysis
+                    .product_modal
+                    .as_mut()
+                    .unwrap()
+                    .set_fixture_scope(scope);
+            }
             state.inbox.close();
             state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
             state.fixture_enable_guided_inbox();
@@ -9883,6 +9996,115 @@ mod tests {
             let visible = view.accessibility_json().to_string();
             for private in [ROW, DRAFT, FINDING, "First revision draft", FIRST_FINDING] {
                 assert!(!visible.contains(private));
+            }
+        }
+    }
+
+    #[test]
+    fn product_inspector_and_assistant_retire_evidence_together_on_revision_change() {
+        use crate::app::Load;
+        use fleetworks_contracts::analysis::{AnalysisRow, DatasetKey};
+
+        const ROW_ID: &str = "actor-7";
+        const ROW_KEY: &str = "analysis-finding-0-evidence-0-row";
+        const ROW: &str = "Previous revision actor source row";
+        const CITATION: &str = "Previous revision assistant citation";
+        const DRAFT: &str = "Previous revision unsent follow-up";
+        const UNRELATED_DRAFT: &str = "Independent general draft";
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let (mut view, scope) =
+                leave_running_publication_for(size, true, Some(DatasetKey::Actors));
+            press_disclosure(&mut view, crate::analysis::ASK_PRODUCT, 2.0);
+
+            let mut answered = turn(QaTurnState::Answered, 3);
+            answered.thread = Some(scope.clone());
+            answered.reply = Some("Previous revision answer".to_owned());
+            answered.findings = vec![QaFinding::new(
+                scope.source().unwrap().clone(),
+                CITATION.into(),
+                ROW.into(),
+                0,
+                ROW.len() as u32,
+                "2026-01-01T00:00:00Z".into(),
+            )];
+            view.update(|state, _| {
+                state.fixture = false;
+                state.sync_inbox_qa_binding();
+                state.fixture = true;
+                assert!(state.inbox_qa.binding.as_ref().unwrap().matches(state));
+                state.inbox_qa.adopt(Some(answered.clone()));
+                state.inbox_qa.draft = TextEdit::new(DRAFT);
+                state
+                    .inbox_qa
+                    .scoped_drafts
+                    .insert(QaThreadScope::General, TextEdit::new(UNRELATED_DRAFT));
+            });
+            view.frame(2.5);
+            assert_eq!(view.state.inbox_qa.draft.text, DRAFT);
+            press_disclosure(&mut view, SOURCES_TOGGLE, 2.75);
+            assert!(view.find(FIXTURE_CITATION).is_some());
+            assert!(view.accessibility_json().to_string().contains(CITATION));
+            press_disclosure(&mut view, "workspace-route-return", 3.25);
+
+            view.update(|state, tx| {
+                state.select_analysis_product_evidence(0, tx);
+                let modal = state.analysis.product_modal.as_mut().unwrap();
+                let Load::Ready(run) = &mut modal.run else {
+                    panic!("expected the old published run");
+                };
+                run.findings[0].evidence = vec![ROW_ID.into()];
+                state.analysis.evidence.insert(
+                    ROW_ID.into(),
+                    Load::Ready(AnalysisRow::new(ROW_ID.into(), vec![Some(ROW.into())])),
+                );
+            });
+            view.frame(3.75);
+            assert!(view.find(ROW_KEY).is_some());
+            assert!(view.accessibility_json().to_string().contains(ROW));
+            assert_eq!(
+                view.state.inbox_qa.latest.as_ref().unwrap().thread.as_ref(),
+                Some(&scope)
+            );
+
+            view.update(|state, tx| {
+                let stale = Ticket {
+                    epoch: state.connection.epoch,
+                    origin_revision: state.origin_revision,
+                    request_revision: state.inbox_qa.request_revision,
+                };
+                let Load::Ready(datasets) = &state.analysis.datasets else {
+                    panic!("expected the fixture catalog");
+                };
+                let mut datasets = datasets.clone();
+                datasets
+                    .iter_mut()
+                    .find(|dataset| dataset.key == DatasetKey::Actors)
+                    .unwrap()
+                    .revision = "replacement-actor-revision".to_owned();
+                state.accept_analysis_catalog(datasets);
+                state.receive_inbox_qa(stale, Reply::Latest(Ok(Some(answered.clone()))), tx);
+            });
+            view.frame(4.0);
+            assert!(view.find("evidence-inspector").is_some());
+            assert!(view
+                .find("analysis-finding-0-evidence-unavailable")
+                .is_some());
+            assert!(view.find(ROW_KEY).is_none());
+            assert!(!view.accessibility_json().to_string().contains(ROW));
+
+            let qa = &view.state.inbox_qa;
+            assert!(qa.latest.is_none());
+            assert_eq!(qa.draft.text, UNRELATED_DRAFT);
+            assert!(!qa.scoped_drafts.contains_key(&scope));
+            view.update(|state, tx| {
+                state.open_workspace_route(WorkspaceRoute::Assistant, tx);
+            });
+            view.frame(4.25);
+            assert!(view.find(FIXTURE_CITATION).is_none());
+            let visible = view.accessibility_json().to_string();
+            for retired in [CITATION, ROW, DRAFT, "Previous revision answer"] {
+                assert!(!visible.contains(retired));
             }
         }
     }

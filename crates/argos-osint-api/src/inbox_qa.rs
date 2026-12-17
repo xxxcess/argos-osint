@@ -15,7 +15,7 @@ pub(crate) use triage::related_activity_request;
 
 pub use readiness::validated_summary_finding;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -24,10 +24,12 @@ use std::time::Duration;
 use argos_osint_core::nlp;
 use argos_osint_core::nlp::conversation::Context as ConversationContext;
 use argos_osint_core::nlp::conversation::Interval;
+use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::inbox_qa as store;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use axum::http::StatusCode;
+use fleetworks_contracts::analysis::{AnalysisScope, DatasetKey};
 use fleetworks_contracts::chat::is_inbox_notification_question;
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
@@ -922,6 +924,7 @@ pub(crate) async fn submit_request(
         });
     let selected = request.source.as_ref().filter(|_| !ignores_attachment);
     require_evidence_permission(context, intent, selected, general)?;
+    require_thread_analysis_revision(state, context, thread).await?;
     let thread_fence =
         store::threads::prepare_admission(&state.repo, &actor, request.thread.as_ref())
             .await
@@ -1329,6 +1332,69 @@ fn turn_matches_thread(turn: &QaTurn) -> bool {
     });
     approved_clarification
         || thread == &QaThreadScope::General && is_inbox_notification_question(&turn.question)
+}
+
+async fn require_analysis_source_revision(
+    state: &ApiState,
+    owner: &str,
+    scope: &AnalysisScope,
+) -> Result<(), ApiError> {
+    if !matches!(
+        scope.dataset,
+        DatasetKey::Actors | DatasetKey::Bbk { session_id: None }
+    ) {
+        // CSV imports and pinned BBK turn prefixes are immutable.
+        return Ok(());
+    }
+    match analysis::dataset_for_scope(&state.repo, owner, scope).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(crate::missing()),
+        Err(error) if error.downcast_ref::<analysis::ScopeError>().is_some() => {
+            Err(crate::missing())
+        }
+        Err(error) => Err(crate::internal(error)),
+    }
+}
+
+async fn require_thread_analysis_revision(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    thread: Option<&QaThreadScope>,
+) -> Result<(), ApiError> {
+    let Some(thread) = thread.filter(|scope| scope.analysis_finding_id().is_some()) else {
+        return Ok(());
+    };
+    let source = thread.source().ok_or_else(crate::missing)?;
+    let owner = &context.registered()?.workstation_id;
+    let run = analysis::read_run(&state.repo, owner, &source.id)
+        .await
+        .map_err(crate::internal)?
+        .ok_or_else(crate::missing)?;
+    require_analysis_source_revision(state, owner, &run.scope).await
+}
+
+async fn visible_analysis_revision(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    thread: Option<&QaThreadScope>,
+    checked: &mut HashMap<String, bool>,
+) -> Result<bool, ApiError> {
+    let Some(source) = thread
+        .filter(|thread| thread.analysis_finding_id().is_some())
+        .and_then(QaThreadScope::source)
+    else {
+        return Ok(true);
+    };
+    if let Some(visible) = checked.get(&source.id) {
+        return Ok(*visible);
+    }
+    let visible = match require_thread_analysis_revision(state, context, thread).await {
+        Ok(()) => true,
+        Err(ApiError(StatusCode::NOT_FOUND, _)) => false,
+        Err(error) => return Err(error),
+    };
+    checked.insert(source.id.clone(), visible);
+    Ok(visible)
 }
 
 fn require_turn_evidence_permission(
@@ -2777,7 +2843,14 @@ pub(crate) async fn latest_request(
         .filter(|(turn, _)| turn_matches_thread(turn) && (include_vigil || !turn_uses_vigil(turn)))
     {
         require_turn_evidence_permission(context, &turn)?;
-        Ok(Some(turn))
+        match require_thread_analysis_revision(state, context, turn.thread.as_ref()).await {
+            Ok(()) => {
+                context.revalidate(&state.repo).await?;
+                Ok(Some(turn))
+            }
+            Err(ApiError(StatusCode::NOT_FOUND, _)) => Ok(None),
+            Err(error) => Err(error),
+        }
     } else {
         Ok(None)
     }
@@ -2788,14 +2861,21 @@ pub(crate) async fn history_request(
     context: &ResolvedRequest,
 ) -> Result<Vec<QaTurn>, ApiError> {
     let actor = require(context, Permission::ReadWorkstationActivity, None)?;
-    let mut turns = store::history(&state.repo, &actor)
+    let turns = store::history(&state.repo, &actor)
         .await
         .map_err(storage_error)?;
+    let mut visible = Vec::with_capacity(turns.len());
+    let mut checked = HashMap::new();
+    for turn in turns {
+        if turn_uses_vigil(&turn) || require_turn_evidence_permission(context, &turn).is_err() {
+            continue;
+        }
+        if visible_analysis_revision(state, context, turn.thread.as_ref(), &mut checked).await? {
+            visible.push(turn);
+        }
+    }
     context.revalidate(&state.repo).await?;
-    turns.retain(|turn| {
-        !turn_uses_vigil(turn) && require_turn_evidence_permission(context, turn).is_ok()
-    });
-    Ok(turns)
+    Ok(visible)
 }
 
 pub(crate) fn thread_permission(
@@ -2836,15 +2916,20 @@ pub(crate) async fn threads_request(
     let threads = store::threads::list(&state.repo, &actor)
         .await
         .map_err(storage_error)?;
+    let mut visible = Vec::with_capacity(threads.len());
+    let mut checked = HashMap::new();
+    for thread in threads {
+        if (!include_vigil && thread.scope.vigil_observation_id().is_some())
+            || !context.permits(thread_permission(thread.scope.source(), can_read_activity))
+        {
+            continue;
+        }
+        if visible_analysis_revision(state, context, Some(&thread.scope), &mut checked).await? {
+            visible.push(thread_readiness_title(thread));
+        }
+    }
     context.revalidate(&state.repo).await?;
-    Ok(threads
-        .into_iter()
-        .filter(|thread| {
-            (include_vigil || thread.scope.vigil_observation_id().is_none())
-                && context.permits(thread_permission(thread.scope.source(), can_read_activity))
-        })
-        .map(thread_readiness_title)
-        .collect())
+    Ok(visible)
 }
 
 pub(crate) async fn open_thread_request(
@@ -2889,6 +2974,7 @@ pub(crate) async fn thread_history_request(
     let turns = store::threads::history(&state.repo, &actor, &scope)
         .await
         .map_err(storage_error)?;
+    require_thread_analysis_revision(state, context, Some(&scope)).await?;
     context.revalidate(&state.repo).await?;
     Ok(turns
         .into_iter()
@@ -2968,6 +3054,7 @@ pub(crate) async fn events_request(
             return Err(crate::missing());
         };
         require_turn_evidence_permission(context, &turn)?;
+        require_thread_analysis_revision(state, context, turn.thread.as_ref()).await?;
         if turn.thread.as_ref().is_some_and(|thread| {
             events
                 .iter()
@@ -3012,12 +3099,74 @@ pub(crate) async fn cancel_request(
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;
     require_turn_evidence_permission(context, &turn)?;
+    require_thread_analysis_revision(state, context, turn.thread.as_ref()).await?;
+    context.revalidate(&state.repo).await?;
     Ok(turn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn analysis_assistant_revision_guard_rejects_a_mutable_source_change() {
+        let directory = tempfile::tempdir().expect("isolated repository");
+        let repo = Repository::connect(
+            &argos_osint_core::storage::open::Target::Embedded {
+                path: directory.path().join("store"),
+            },
+            "assistant",
+            "analysis_revision_guard",
+        )
+        .await
+        .expect("embedded repository");
+        let state = ApiState::new(repo, "revision-guard-test".into(), 1, Arc::default());
+        let owner = "revision-test-owner";
+        let original = analysis::dataset(&state.repo, owner, &DatasetKey::Actors)
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = AnalysisScope::new(original.key, original.revision);
+        require_analysis_source_revision(&state, owner, &scope)
+            .await
+            .unwrap();
+
+        state
+            .repo
+            .db()
+            .query(
+                "UPSERT brain_actor_seed:catalog SET status='complete',
+                fingerprint='revision-test-fingerprint', processed=1, total=1,
+                owner='fixture', lease_until='fixture', updated_at='fixture' RETURN NONE;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(matches!(
+            require_analysis_source_revision(&state, owner, &scope).await,
+            Err(ApiError(StatusCode::NOT_FOUND, _))
+        ));
+        let updated = analysis::dataset(&state.repo, owner, &DatasetKey::Actors)
+            .await
+            .unwrap()
+            .unwrap();
+        let current = AnalysisScope::new(updated.key, updated.revision);
+        require_analysis_source_revision(&state, owner, &current)
+            .await
+            .unwrap();
+
+        let session = AnalysisScope::new(
+            DatasetKey::Bbk {
+                session_id: Some("turn-prefix-fixture".to_owned()),
+            },
+            "bbk-turns-v1-2".to_owned(),
+        );
+        require_analysis_source_revision(&state, owner, &session)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn vigil_evidence_uses_only_recorded_typed_facts() {

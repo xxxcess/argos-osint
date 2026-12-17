@@ -492,7 +492,7 @@ impl State {
                 state.analysis.catalog_request = None;
                 match result {
                     Ok(AnalysisResponse::Datasets(datasets)) => {
-                        state.analysis.datasets = Load::Ready(datasets);
+                        state.accept_analysis_catalog(datasets);
                     }
                     Err(error) => state.fail_analysis_catalog_refresh(retain, error),
                     _ => state.fail_analysis_catalog_refresh(
@@ -504,6 +504,11 @@ impl State {
         if self.analysis.catalog_request.is_none() {
             self.fail_analysis_catalog_refresh(retain, "Dataset catalog unavailable".to_owned());
         }
+    }
+
+    pub(crate) fn accept_analysis_catalog(&mut self, datasets: Vec<DatasetRef>) {
+        self.analysis.datasets = Load::Ready(datasets);
+        self.retire_changed_analysis_assistant_sources();
     }
 
     fn fail_analysis_catalog_refresh(&mut self, retain: bool, error: String) {
@@ -888,6 +893,7 @@ impl State {
                             state.hide_analysis_exploration();
                         }
                         state.analysis.use_profile(profile);
+                        state.retire_changed_analysis_assistant_sources();
                         state.refresh_dataset_profile();
                     }
                     Err(error) => state.fail_analysis_dataset(retain, error),
@@ -1357,11 +1363,13 @@ impl State {
         };
         let Some(id) = finding.id.clone() else { return };
         let selection = finding.title.clone();
+        let scope = run.scope.clone();
         let title = self
             .analysis_source_title(run)
             .unwrap_or_else(|| modal.title.clone());
         let route = self.workspace_route();
-        if self.open_analysis_assistant_route(&source, &title, Some((&id, &selection)), tx) {
+        if self.open_analysis_assistant_route(&source, &scope, &title, Some((&id, &selection)), tx)
+        {
             self.analysis.product_route = Some(route);
             self.set_workspace_return(route, ASK_PRODUCT.to_owned());
         }
@@ -1421,11 +1429,17 @@ impl State {
     }
 
     pub(crate) fn analysis_evidence_revision_changed(&self, run: &AnalysisRun) -> bool {
+        self.analysis_scope_revision_changed(&run.scope)
+    }
+
+    pub(crate) fn analysis_scope_revision_changed(&self, scope: &AnalysisScope) -> bool {
         // A saved BBK session can still resolve its immutable turn prefix.
         matches!(
-            run.scope.dataset,
+            scope.dataset,
             DatasetKey::Actors | DatasetKey::Bbk { session_id: None }
-        ) && self.current_analysis_revision(run).is_some()
+        ) && matches!(&self.analysis.datasets, Load::Ready(datasets) if datasets.iter().any(
+            |dataset| dataset.key == scope.dataset && dataset.revision != scope.revision
+        ))
     }
 
     pub(crate) fn open_current_analysis_revision(&mut self, dataset: DatasetKey, tx: &mut Tx) {
@@ -1982,6 +1996,15 @@ impl State {
 }
 
 impl ProductModal {
+    #[cfg(test)]
+    pub(crate) fn set_fixture_scope(&mut self, scope: AnalysisScope) {
+        let crate::app::Load::Ready(run) = &mut self.run else {
+            panic!("expected a published product fixture");
+        };
+        run.scope = scope.clone();
+        self.scope = Some(scope);
+    }
+
     fn accepts(&self, run: &AnalysisRun) -> bool {
         run.job_id == self.job_id
             && (!self.require_publication || published(run))

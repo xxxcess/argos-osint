@@ -1,0 +1,216 @@
+{
+  "revision": "1307d85a7d70ec27eb922063ec301bea54c3aea5",
+  "runner": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "binary_sha256": "89f257152df4a068353ccba315f9b12a5141302e77c5e024133a818d37e8cdb3",
+  "scope": "Reviewed Linux development runs. No hosted package, sealed evaluation, or study credit.",
+  "logs": {
+    "ast": {
+      "name": "q1307-ast.log",
+      "sha256": "785551811b80e98fd5719e356eae4cac0f359ad016fdab10042d2e17f98bcd62",
+      "results": [
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 58.13s"
+      ],
+      "observations": [
+        "source=gateway writing=false late=BeforeRetry",
+        "source=gateway writing=false late=DuringRetry",
+        "source=gateway writing=false late=AfterAnswer",
+        "source=gateway writing=true late=BeforeRetry",
+        "source=gateway writing=true late=DuringRetry",
+        "source=gateway writing=true late=AfterAnswer",
+        "source=datastore writing=false late=BeforeRetry",
+        "source=datastore writing=false late=DuringRetry",
+        "source=datastore writing=false late=AfterAnswer",
+        "source=datastore writing=true late=BeforeRetry",
+        "source=datastore writing=true late=DuringRetry",
+        "source=datastore writing=true late=AfterAnswer",
+        "source=jobs writing=false late=BeforeRetry",
+        "source=jobs writing=false late=DuringRetry",
+        "source=jobs writing=false late=AfterAnswer",
+        "source=jobs writing=true late=BeforeRetry",
+        "source=jobs writing=true late=DuringRetry",
+        "source=jobs writing=true late=AfterAnswer",
+        "source=actor_catalog writing=false late=BeforeRetry",
+        "source=actor_catalog writing=false late=DuringRetry",
+        "source=actor_catalog writing=false late=AfterAnswer",
+        "source=actor_catalog writing=true late=BeforeRetry",
+        "source=actor_catalog writing=true late=DuringRetry",
+        "source=actor_catalog writing=true late=AfterAnswer",
+        "source=actor_search writing=false late=BeforeRetry",
+        "source=actor_search writing=false late=DuringRetry",
+        "source=actor_search writing=false late=AfterAnswer",
+        "source=actor_search writing=true late=BeforeRetry",
+        "source=actor_search writing=true late=DuringRetry",
+        "source=actor_search writing=true late=AfterAnswer"
+      ],
+      "failures": [],
+      "command": "cargo test --config 'profile.test.package.argos-osint-core.opt-level=0' --locked -p argos-osint-core --no-default-features --features embedded --test storage_contracts -- qa_interrupted_turns_fence_late_workers_across_30_retries qa_saved_thread_outlives_live_inference_and_keeps_next_scoped --test-threads=1 --nocapture"
+    },
+    "bbk-trainer": {
+      "name": "q1307-bbk-trainer.log",
+      "sha256": "ed62837d5ba41189fc5d1021aad98ab4e278e22b53434d9887384b9899c807cd",
+      "results": [
+        "test result: ok. 163 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.98s"
+      ],
+      "observations": [],
+      "failures": [],
+      "command": "cargo test --locked -p bbk-trainer -- --nocapture --test-threads=2"
+    },
+    "core": {
+      "name": "q1307-core.log",
+      "sha256": "90e4b8589f2ea7e8feedab80b019b18cd87ae33c3281c28a019fe65d9e768155",
+      "results": [
+        "test result: ok. 1153 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 376.37s"
+      ],
+      "observations": [],
+      "failures": [],
+      "command": "cargo test --locked -p argos-osint-core --no-default-features --features embedded --lib -- --test-threads=2"
+    },
+    "desktop": {
+      "name": "q1307-desktop.log",
+      "sha256": "2c7db4a066eeea31cd873edd3af17cf514bb21b13c5f946a21066544543a486b",
+      "results": [
+        "test result: ok. 651 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 263.50s"
+      ],
+      "observations": [],
+      "failures": [],
+      "command": "cargo test --locked -p fleetworks-desktop --lib -- --test-threads=3"
+    },
+    "fleetworks-contracts": {
+      "name": "q1307-fleetworks-contracts.log",
+      "sha256": "8f76d84af6dc0176a4fcbe3609f74f5a8224a5d6d76295839254fbebb15f1e6f",
+      "results": [
+        "test result: ok. 160 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.41s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ],
+      "observations": [],
+      "failures": [],
+      "command": "cargo test --locked -p fleetworks-contracts -- --nocapture --test-threads=2"
+    },
+    "fleetworks-jobs": {
+      "name": "q1307-fleetworks-jobs.log",
+      "sha256": "d8dce4dbb93ad0a01a372306172ac5948b06057eed48b0d0bb8c01aba80b372f",
+      "results": [
+        "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s",
+        "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s",
+        "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 49.06s",
+        "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ],
+      "observations": [
+        "JOB-4 concurrency=8 samples=200 dispatch_p95_us=53748 queue_wait_p95_us=1271889",
+        "JOB-2 workers=10 terminal_requests=1000 publications=1000 duplicate_publications=0 accepted_stale_or_duplicate_leases=0",
+        "JOB-3 boundary=before_claim trials=25 lease_ms=500 max_recovery_us=48477",
+        "JOB-3 boundary=after_claim trials=25 lease_ms=500 max_recovery_us=890466",
+        "JOB-3 boundary=after_outbox_commit trials=25 lease_ms=500 max_recovery_us=43722",
+        "JOB-3 boundary=after_ack trials=25 lease_ms=500 max_recovery_us=39294",
+        "JOB-3 boundary=cancelled trials=25 lease_ms=500 max_recovery_us=36702"
+      ],
+      "failures": [],
+      "command": "cargo test --locked -p fleetworks-jobs -- --nocapture --test-threads=2"
+    },
+    "neural": {
+      "name": "q1307-neural.log",
+      "sha256": "d2ef912f6deba3ce59116e15315a54c5bbc1447f1e77e97d768d2156ee477e1b",
+      "results": [
+        "Ran 42 tests in 0.912s",
+        "OK"
+      ],
+      "observations": [],
+      "failures": [],
+      "command": "PYTHONPATH=scripts python3 -B -m unittest scripts/test_fleetworks_model_qualification.py scripts/test_fleetworks_bbk_recovery.py scripts/test_fleetworks_qa_latency.py scripts/test_fleetworks_bbk_pack.py"
+    },
+    "parity": {
+      "name": "q1307-parity.log",
+      "sha256": "f88c1cdf7937b2f9703c83afd725bc6cab7924d58639710a393b38adfcae15f0",
+      "results": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1163 filtered out; finished in 0.39s"
+      ],
+      "observations": [],
+      "failures": [],
+      "command": "$CORE_TEST_BINARY native_replay_parity --ignored --nocapture",
+      "input_sha256": "93b62743588ce0f359adc8d527447988991eb637e58dda17926cdb3f63d494b8"
+    },
+    "parser": {
+      "name": "q1307-parser.log",
+      "sha256": "873864ef24758a45ce2c7283f25abcde6c0eb634c016f6241e1209d4aa64c1db",
+      "results": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1163 filtered out; finished in 361.08s"
+      ],
+      "observations": [
+        "ING-2 bytes=104857600 input=094a29ebe1f622c238c74a06cffc4feafc3b5c4ed62d8cf091564a34b9a6b357 accepted=0 rejected=1 rows_digest=unpublished",
+        "ING-2 bytes=104857600 input=91310c2dd12921aea7a72cd6cb9745b6af9e1cc9952ea546494a026eb96f495f accepted=14532 rejected=0 rows_digest=5f8d297706d83d4cb2b880e4ae5b3605888c0fad96faead1b74d35a1f1216ead",
+        "ING-2 bytes=1073741824 input=650378f7ae6ec2728254a8d08598e34ba2d57e157855332bcd7c6f2d95bba292 accepted=0 rejected=1 rows_digest=unpublished",
+        "ING-2 bytes=1073741824 input=5890a817d13d9544d6d90fedcc25db5527bf34e1a34a3d23de7052e5e5873a90 accepted=148801 rejected=0 rows_digest=655e4fab53698b9114aa06ecb4439495e6c76ed3ac25a7dcd667d057109d919e"
+      ],
+      "failures": [],
+      "command": "$CORE_TEST_BINARY csv_independent_parser_comparison --ignored --nocapture"
+    },
+    "process": {
+      "name": "q1307-process.log",
+      "sha256": "27102160c507c29bd30b8a90d89a3071b3a2ad50a89483774060886aff7d8f20",
+      "results": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1163 filtered out; finished in 1721.30s"
+      ],
+      "observations": [
+        "JOB-3 profile boundary=before-claim trials=25 max_recovery_ms=6039 limit_ms=10000",
+        "JOB-3 profile boundary=after-claim trials=25 max_recovery_ms=5381 limit_ms=10000",
+        "JOB-3 profile boundary=before-domain-commit trials=25 max_recovery_ms=7012 limit_ms=10000",
+        "JOB-3 profile boundary=after-domain-commit trials=25 max_recovery_ms=6075 limit_ms=10000",
+        "JOB-3 profile boundary=before-ack trials=25 max_recovery_ms=5270 limit_ms=10000",
+        "JOB-3 profile boundary=after-ack trials=25 max_recovery_ms=6051 limit_ms=10000"
+      ],
+      "failures": [],
+      "command": "$CORE_TEST_BINARY profile_delivery_process_loss --ignored --nocapture"
+    },
+    "retention": {
+      "name": "q1307-retention.log",
+      "sha256": "d6e9a84442c20f3b40eb673d5215d561acb44f4ce846be3d8787ceb2b4ed6ce1",
+      "results": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1163 filtered out; finished in 0.11s"
+      ],
+      "observations": [
+        "VIG-3 baseline_omitted=125/200 summary_omitted=0/200 false_links=0/200"
+      ],
+      "failures": [],
+      "command": "$CORE_TEST_BINARY replay_public_retention_chronology --ignored --nocapture",
+      "input_sha256": "76119792221304385293009c623305ace32781244ccd623cbbaf08ad61236233"
+    },
+    "studio": {
+      "name": "q1307-studio.log",
+      "sha256": "b32baea9f4774e6fad2d6be2bfa484678ee88c506dbd71123473015ea1f281d8",
+      "results": [
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.12s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.99s",
+        "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out; finished in 117.09s"
+      ],
+      "observations": [
+        "EVD-3 published_before=5 published_after=5 new_publications=0"
+      ],
+      "failures": [],
+      "command": "cargo test --config 'profile.test.package.argos-osint-core.opt-level=0' --locked -p argos-api-host --no-default-features --features embedded --bin argos-api-host --test dataset_studio -- studio_ --test-threads=1 --nocapture"
+    }
+  },
+  "vigil_replay": {
+    "schema": "watch-native-replay-report-v1",
+    "os": "linux",
+    "arch": "x86_64",
+    "debug_assertions": true,
+    "checkpoint_sha256": "ec42f91af66e82940ade563b378bc36be6580dae858c1c338dee4925f1176fbd",
+    "legacy_sha256": "6345b8c188a4404e555eb4e1f30fff70360deacbc1783f24207fdb7cb07d7648",
+    "cases": 1619,
+    "warm_multi_choice_cases": 1509,
+    "absolute_logit_tolerance": 0.0001,
+    "max_logit_difference": 7.3611736e-06,
+    "policy_init_ns": 739399,
+    "warm_rank_wall_ns_p50": 53181,
+    "warm_rank_wall_ns_p95": 80217,
+    "warm_rank_wall_ns_p99": 146466
+  },
+  "environment": {
+    "ARGOS_SURREAL_MODE": "embedded",
+    "ARGOS_SURREAL_REQUIRED": "1",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0"
+  }
+}

@@ -78,15 +78,20 @@ def inspect_fixture(path: Path) -> dict:
             size += len(chunk)
 
     rows_digest = hashlib.sha256()
-    valid_rows = rejected_rows = 0
+    valid_rows = 0
+    rejected_lines = []
     with path.open(encoding="utf-8", newline="") as fixture:
         reader = csv.reader(fixture, strict=True)
         header = next(reader, None)
         if not header:
             raise ValueError("expected a CSV header")
+        previous_line = reader.line_num
         for number, row in enumerate(reader, 1):
+            # A quoted record may span physical lines. Record where it began.
+            record_line = previous_line + 1
+            previous_line = reader.line_num
             if len(row) != len(header):
-                rejected_rows += 1
+                rejected_lines.append(record_line)
                 continue
             valid_rows += 1
             # Match digest_all_rows using the unpadded public row ID.
@@ -97,9 +102,10 @@ def inspect_fixture(path: Path) -> dict:
         "size_bytes": size,
         "sha256": raw_digest.hexdigest(),
         "valid_rows": valid_rows,
-        "accepted_rows": valid_rows if rejected_rows == 0 else 0,
-        "rejected_rows": rejected_rows,
-        "rows_sha256": rows_digest.hexdigest() if rejected_rows == 0 else None,
+        "accepted_rows": valid_rows if not rejected_lines else 0,
+        "rejected_rows": len(rejected_lines),
+        "rejected_lines": rejected_lines,
+        "rows_sha256": rows_digest.hexdigest() if not rejected_lines else None,
     }
 
 

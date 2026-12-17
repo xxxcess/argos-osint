@@ -126,6 +126,25 @@ pub struct InferenceScores {
     pub threshold_millionths: u32,
 }
 
+/// What produced the selected action. A loaded policy does not necessarily act.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionProducer {
+    GruV1,
+    EligibilityV1,
+    ConfidenceGuardV1,
+    UnavailableWaitV1,
+}
+
+/// Vigil only supports a bundled checkpoint. On success its digest is the
+/// receipt's checkpoint_sha256. Rejected bytes never count as a loaded model.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyActivation {
+    Bundled,
+    RejectedBundle { sha256: String },
+}
+
 /// Bounded diagnostics for a single local selection. The parent decision
 /// records the model schema, final action and deterministic check result.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -134,6 +153,11 @@ pub struct InferenceReceipt {
     pub feature_schema: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_sha256: Option<String>,
+    /// Absent on legacy decisions. Never infer a producer from an installed pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<ActionProducer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<PolicyActivation>,
     pub cutoff_id: u64,
     /// Size of the original deterministic check window before model truncation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +235,16 @@ pub struct Hour {
     pub samples: u64,
 }
 
+/// Live policy inventory, independent of decisions retained from older builds.
+/// A rejected bundle has no loaded digest. Fallback is a rule, never weights.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PolicyInventory {
+    pub bundled_sha256: String,
+    pub loaded_sha256: Option<String>,
+    pub staging_supported: bool,
+    pub unavailable_fallback: ActionProducer,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Snapshot {
     pub hours: Vec<Hour>,
@@ -220,6 +254,8 @@ pub struct Snapshot {
     pub status: String,
     pub feed: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_inventory: Option<PolicyInventory>,
     pub result: Option<String>,
     /// Observations up to this arrival ID predate the active sampler.
     #[serde(default, skip_serializing_if = "Option::is_none")]

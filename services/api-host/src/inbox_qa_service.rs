@@ -21,8 +21,11 @@ use argos_osint_core::storage::tx::TxError;
 use chrono::Utc;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaGeneratorPreference;
+use fleetworks_contracts::chat::QaInferenceIdentity;
 use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaReplyProducer;
 use fleetworks_contracts::chat::QaThreadScope;
+use fleetworks_contracts::chat::QaTurnModelReceipt;
 use fleetworks_contracts::chat::{
     QaAvailabilityReason, QaFinding, QaStartupStage, QaTurnLimitation, QaTurnState,
 };
@@ -835,7 +838,7 @@ impl Executor {
         if stop.is_cancelled() {
             return RunResult::Stopped;
         }
-        let Some(model_target) = self.model.active_model().await else {
+        let Some(identity) = self.model.active_identity().await else {
             return RunResult::Error(None);
         };
         if Instant::now() >= deadline {
@@ -844,7 +847,7 @@ impl Executor {
         if evidence.request.dialogue.is_none() {
             return RunResult::Error(None);
         }
-        let mut publication = Publication::new(model_target);
+        let mut publication = Publication::new(identity.target, Some(identity.clone()));
         publication.history_available = self.history_available;
         publication.thread.clone_from(&turn.thread);
         let started = Instant::now();
@@ -856,7 +859,7 @@ impl Executor {
         let cancel = CancellationToken::new();
         let inference = self
             .model
-            .ask(evidence.request.clone(), sender, cancel.clone());
+            .ask(evidence.request.clone(), &identity, sender, cancel.clone());
         tokio::pin!(inference);
         let mut next_check = Instant::now() + CHECK;
         let mut model_finished = false;
@@ -1423,6 +1426,7 @@ fn defer_findings(evidence: &FrozenEvidence) -> bool {
 
 struct Publication {
     model_target: QaModelTarget,
+    worker_identity: Option<QaInferenceIdentity>,
     sequence: QaWorkerSequence,
     cited: BTreeMap<String, QaFinding>,
     published_findings: BTreeSet<String>,
@@ -1431,9 +1435,10 @@ struct Publication {
 }
 
 impl Publication {
-    fn new(model_target: QaModelTarget) -> Self {
+    fn new(model_target: QaModelTarget, worker_identity: Option<QaInferenceIdentity>) -> Self {
         Self {
             model_target,
+            worker_identity,
             sequence: QaWorkerSequence::default(),
             cited: BTreeMap::new(),
             published_findings: BTreeSet::new(),
@@ -1518,7 +1523,7 @@ impl Publication {
         terminal_buffered: bool,
     ) -> Result<RunResult> {
         self.sequence.accept(&evidence.request, &event)?;
-        let (state, context, reply, findings) = match event {
+        let (state, context, reply, findings, producer) = match event {
             QaWorkerEvent::Delta { text, .. } => {
                 if terminal_buffered
                     || evidence.request.calculated_reply().is_some()
@@ -1572,9 +1577,13 @@ impl Publication {
                 ..
             } => {
                 let now_ms = Utc::now().timestamp_millis();
-                let (state, reply, findings) = if let Some(calculated) =
-                    Self::calculated_reply(evidence, outcome, context)
-                {
+                let calculated = Self::calculated_reply(evidence, outcome, context);
+                let producer = if calculated.is_some() {
+                    QaReplyProducer::DeterministicCalculation
+                } else {
+                    QaReplyProducer::Worker
+                };
+                let (state, reply, findings) = if let Some(calculated) = calculated {
                     (QaTurnState::Answered, Some(calculated), Vec::new())
                 } else {
                     match outcome {
@@ -1619,7 +1628,7 @@ impl Publication {
                         _ => return Err(anyhow!("unsupported Inbox QA outcome")),
                     }
                 };
-                (state, context, reply, findings)
+                (state, context, reply, findings, producer)
             }
             _ => return Err(anyhow!("unsupported Inbox QA event")),
         };
@@ -1631,13 +1640,24 @@ impl Publication {
                 self.thread.as_ref(),
             )
         });
+        let receipt = self
+            .worker_identity
+            .as_ref()
+            .filter(|_| context.is_some_and(|usage| usage.model_windows > 0))
+            .map(|worker| {
+                QaTurnModelReceipt::new(worker.clone(), reply.as_ref().map(|_| producer))
+            });
         let result = store::ModelResult {
             context,
             reply,
             model_target: Some(self.model_target),
             next_routes,
         };
-        if !store::publish_findings_and_complete(repo, lease, state, &findings, result).await? {
+        if !store::publish_findings_and_complete_with_receipt(
+            repo, lease, state, &findings, result, receipt,
+        )
+        .await?
+        {
             return Ok(RunResult::Fenced);
         }
         Ok(if state == QaTurnState::Failed {
@@ -2095,7 +2115,7 @@ mod tests {
         let reply = || {
             Some("The API host memory usage is 12.5%. The previous observation was 10.0%.".into())
         };
-        let mut publication = Publication::new(target);
+        let mut publication = Publication::new(target, None);
         assert!(publication
             .accepted_reply(&evidence, context, reply(), now)
             .is_none());
@@ -2184,7 +2204,7 @@ mod tests {
         };
         assert!(defer_findings(&evidence));
         let target = QaModelTarget::default();
-        let mut publication = Publication::new(target);
+        let mut publication = Publication::new(target, None);
         let text = evidence.request.passages[0].text.clone();
         let end = u32::try_from(text.chars().count()).unwrap();
         let citation = cited_finding(&evidence, "past", 0, end, text.clone(), now)

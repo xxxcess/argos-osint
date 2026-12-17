@@ -16,12 +16,15 @@ use std::sync::LazyLock;
 
 use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Action;
+use fleetworks_contracts::watch::ActionProducer;
 use fleetworks_contracts::watch::InferenceCoverage;
 use fleetworks_contracts::watch::InferenceReason;
 use fleetworks_contracts::watch::InferenceReceipt;
 use fleetworks_contracts::watch::InferenceScores;
 use fleetworks_contracts::watch::Kind;
 use fleetworks_contracts::watch::Observation;
+use fleetworks_contracts::watch::PolicyActivation;
+use fleetworks_contracts::watch::PolicyInventory;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -81,7 +84,18 @@ struct Model {
 
 // Embedded weights only. No file path supplied by the workstation is opened.
 const BUNDLED_CHECKPOINT: &[u8] = include_bytes!("model/v1.json");
+static BUNDLE_SHA256: LazyLock<String> =
+    LazyLock::new(|| format!("{:x}", Sha256::digest(BUNDLED_CHECKPOINT)));
 static POLICY: LazyLock<Option<Model>> = LazyLock::new(|| Model::load(BUNDLED_CHECKPOINT));
+
+pub(super) fn inventory() -> PolicyInventory {
+    PolicyInventory {
+        bundled_sha256: BUNDLE_SHA256.clone(),
+        loaded_sha256: POLICY.as_ref().map(|model| model.checkpoint_sha256.clone()),
+        staging_supported: false,
+        unavailable_fallback: ActionProducer::UnavailableWaitV1,
+    }
+}
 
 fn rate(bytes: u64, seconds: f32) -> f32 {
     if seconds > 0.0 {
@@ -288,6 +302,14 @@ fn rank_with_model(
         version: 1,
         feature_schema: FEATURE_SCHEMA.into(),
         checkpoint_sha256: model.map(|model| model.checkpoint_sha256.clone()),
+        activation: Some(if model.is_some() {
+            PolicyActivation::Bundled
+        } else {
+            PolicyActivation::RejectedBundle {
+                sha256: BUNDLE_SHA256.clone(),
+            }
+        }),
+        producer: Some(ActionProducer::EligibilityV1),
         cutoff_id: focus.id,
         history_rows: u16::try_from(previous.len()).ok(),
         eligible_mask: mask,
@@ -299,6 +321,7 @@ fn rank_with_model(
         return (vec![Action::Wait], receipt);
     }
     let Some(model) = model else {
+        receipt.producer = Some(ActionProducer::UnavailableWaitV1);
         receipt.reason = InferenceReason::ModelUnavailable;
         return (vec![Action::Wait], receipt);
     };
@@ -322,7 +345,9 @@ fn rank_with_model(
         confidence_millionths: (confidence * MILLION).round() as u32,
         threshold_millionths: (model.threshold * MILLION).round() as u32,
     });
+    receipt.producer = Some(ActionProducer::GruV1);
     receipt.reason = if confidence < model.threshold {
+        receipt.producer = Some(ActionProducer::ConfidenceGuardV1);
         ranked.sort_by_key(|(a, _)| *a != Action::Wait);
         InferenceReason::LowConfidence
     } else if top_action == Action::Wait {
@@ -460,6 +485,7 @@ mod tests {
         let (ranked, receipt) = rank_with_model(prior, focus, &focus.eligible(), Some(&model));
         assert_eq!(ranked[0], Action::FileHistory);
         assert_eq!(receipt.reason, InferenceReason::ModelSelected);
+        assert_eq!(receipt.producer, Some(ActionProducer::GruV1));
         let scores = receipt.scores.unwrap();
         assert_eq!(scores.runner_up_margin_millionths, 0);
         assert_eq!(scores.confidence_millionths, scores.threshold_millionths);
@@ -470,6 +496,7 @@ mod tests {
         let (ranked, receipt) = rank_with_model(prior, focus, &focus.eligible(), Some(&model));
         assert_eq!(ranked[0], Action::Wait);
         assert_eq!(receipt.reason, InferenceReason::LowConfidence);
+        assert_eq!(receipt.producer, Some(ActionProducer::ConfidenceGuardV1));
         let scores = receipt.scores.unwrap();
         assert_eq!(scores.top_action, Action::FileHistory);
         assert_eq!(scores.runner_up_margin_millionths, 250_000);
@@ -485,7 +512,37 @@ mod tests {
         assert_eq!(ranked, [Action::Wait]);
         assert_eq!(receipt.reason, InferenceReason::ModelUnavailable);
         assert!(receipt.checkpoint_sha256.is_none());
+        assert_eq!(receipt.producer, Some(ActionProducer::UnavailableWaitV1));
+        assert_eq!(
+            receipt.activation,
+            Some(PolicyActivation::RejectedBundle {
+                sha256: BUNDLE_SHA256.clone()
+            })
+        );
         assert!(receipt.scores.is_none());
+    }
+
+    #[test]
+    fn only_eligible_wait_keeps_loaded_identity_without_model_credit() {
+        let cases = probes();
+        let (focus, prior) = cases[0].events.split_last().unwrap();
+        let (_, receipt) = rank(prior, focus, &[Action::Wait]);
+        assert_eq!(receipt.producer, Some(ActionProducer::EligibilityV1));
+        assert_eq!(receipt.activation, Some(PolicyActivation::Bundled));
+        assert_eq!(
+            receipt.checkpoint_sha256.as_deref(),
+            Some(BUNDLE_SHA256.as_str())
+        );
+        assert!(receipt.scores.is_none());
+        let live = inventory();
+        assert_eq!(live.loaded_sha256, receipt.checkpoint_sha256);
+        assert_eq!(live.bundled_sha256, *BUNDLE_SHA256);
+        assert!(!live.staging_supported);
+        let mut legacy = serde_json::to_value(receipt).unwrap();
+        legacy.as_object_mut().unwrap().remove("activation");
+        legacy.as_object_mut().unwrap().remove("producer");
+        let restored: InferenceReceipt = serde_json::from_value(legacy).unwrap();
+        assert!(restored.activation.is_none() && restored.producer.is_none());
     }
 
     #[test]

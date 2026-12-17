@@ -12,7 +12,17 @@ The [raw samples and executable digests](source-open-results.json) cover one 100
 
 The [audit](../../services/api-host/tests/fixtures/dataset-studio/evidence_audit.rs) recomputed selected findings from three source files. Delivery comparisons, churn coverage and leakage, and supplier pair scores passed. The negative controls rejected a wrong denominator and a confirmed match with conflicting tax IDs. The audit uses exact counts, a 0.000500001 table tolerance and a 1e-9 chart tolerance. Run the Embedded dataset_studio test `dataset_studio_csv_products_survive_restart` with locked dependencies and the profile above.
 
-The 30-brief requirement remains open. This fixture does not cover every published figure.
+The three-source regression alone does not close the 30-brief requirement. Run the [mixed brief audit](../../services/api-host/tests/fixtures/dataset-studio/mixed_briefs.rs) against the exact candidate with no companion override.
+
+```sh
+unset FLEETWORKS_PARITY_COMPANION_PATH FLEETWORKS_PARITY_REQUIRE_COMPANION
+ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
+  python3 -B scripts/agent_cargo.py test --locked -p argos-api-host \
+  --no-default-features --features embedded --test dataset_studio -- \
+  mixed_briefs::audit_thirty_mixed_saved_briefs --exact --ignored --nocapture
+```
+
+The audit publishes ten distinct inputs per lens for Change investigation, Entity link review and Model readiness. It requires 30 distinct run IDs and revisions, checkpoints the companion, then opens every saved result through Latest. It checks unchanged publications and recomputes the expected charts and graphs from the CSVs. An unexpected or missing figure fails the audit. Counts and denominators must match exactly. Absolute tolerances are 0.000500001 for rounded table numbers and 0.000000001 for chart numbers. Retain the revision, binary digests, test result and figure count with the evidence. These generated cases provide development coverage only.
 
 ## Integration replay on 23f3945
 

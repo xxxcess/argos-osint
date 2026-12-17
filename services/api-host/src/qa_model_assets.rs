@@ -226,20 +226,9 @@ async fn all_verified(
     !files.is_empty()
 }
 
-/// Return a private directory with the verified files used by this model.
-/// Complete cached assets survive retries. Dropping the future removes partial downloads.
-/// Notify the caller immediately before the first needed download.
-pub(crate) async fn provision(
-    state_dir: &Path,
-    target: QaModelTarget,
-    on_download: impl Fn(),
-) -> Result<PathBuf> {
-    let (model, _) = provision_with_identity(state_dir, target, on_download).await?;
-    Ok(model)
-}
-
 /// Provision pinned assets and return both the verified directory and the
-/// unified model identity surface recording the actual producer and digests.
+/// identity of the files supplied to the worker. Complete cached assets survive
+/// retries. Notify the caller immediately before the first needed download.
 pub(crate) async fn provision_with_identity(
     state_dir: &Path,
     target: QaModelTarget,

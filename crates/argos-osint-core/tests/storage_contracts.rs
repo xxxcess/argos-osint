@@ -673,10 +673,15 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     let (request, lease) =
         start_qa_fixture(&repo, &actor, &context, enabled, "generated-batch").await;
     let evidence = qa::start(&repo, &lease).await.unwrap().unwrap().evidence;
+    use fleetworks_contracts::chat::QaGeneratorAssetSource;
+    use fleetworks_contracts::chat::QaInferenceIdentity;
     use fleetworks_contracts::chat::QaNextRoute;
+    use fleetworks_contracts::chat::QaReplyProducer;
     use fleetworks_contracts::chat::QaThinkingTrace;
+    use fleetworks_contracts::chat::QaTurnModelReceipt;
     use fleetworks_contracts::chat::QaTurnRequest;
     use fleetworks_contracts::chat::QaTurnStage;
+    use fleetworks_contracts::chat::QaWorkerPackSource;
     use fleetworks_contracts::context::MutationContext;
     use fleetworks_contracts::qa_worker::QaInferenceProfile;
     use fleetworks_contracts::qa_worker::QaWorkerPlan;
@@ -811,6 +816,30 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
         .await,
         Err(TxError::Abort(reason)) if reason == "inbox_qa:invalid_part"
     ));
+    let worker = QaInferenceIdentity::new(
+        QaModelTarget::Gpt2Small,
+        QaWorkerPackSource::Bundled,
+        QaGeneratorAssetSource::WorkerPack,
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64),
+    );
+    let receipt = QaTurnModelReceipt::new(worker, Some(QaReplyProducer::Worker));
+    let mut wrong_target = receipt.clone();
+    wrong_target.worker.target = QaModelTarget::Gpt2Medium;
+    let mut malformed = receipt.clone();
+    malformed.worker.worker_sha256 = "unknown".into();
+    let mut false_calculation = receipt.clone();
+    false_calculation.reply_producer = Some(QaReplyProducer::DeterministicCalculation);
+    for rejected in [wrong_target, malformed, false_calculation] {
+        assert!(matches!(
+            qa::publish_findings_and_complete_with_receipt(
+                &repo, &lease, QaTurnState::Answered, &findings, model_result(), Some(rejected),
+            )
+            .await,
+            Err(TxError::Abort(reason)) if reason == "inbox_qa:invalid_part"
+        ));
+    }
     let (running, _) = qa::latest(&repo, &actor).await.unwrap().unwrap();
     assert_eq!(running.state, QaTurnState::Running);
     assert_eq!(running.cursor, before.cursor);
@@ -820,23 +849,26 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     assert!(running.response_time_ms.is_none());
     assert!(running.findings.is_empty());
     assert!(running.next_routes.is_none());
+    assert!(running.model_receipt.is_none());
     assert_eq!(running.thinking_trace.as_ref(), Some(&expected_trace));
     assert!(
         qa::history(&repo, &actor).await.unwrap().is_empty(),
         "History omits the active exchange",
     );
 
-    assert!(qa::publish_findings_and_complete(
+    assert!(qa::publish_findings_and_complete_with_receipt(
         &repo,
         &lease,
         QaTurnState::Answered,
         &findings,
         model_result(),
+        Some(receipt.clone()),
     )
     .await
     .unwrap());
     let (answered, events) = qa::latest(&repo, &actor).await.unwrap().unwrap();
     assert_eq!(answered.state, QaTurnState::Answered);
+    assert_eq!(answered.model_receipt.as_ref(), Some(&receipt));
     assert_eq!(answered.findings, findings);
     assert_eq!(answered.thinking_trace, Some(expected_trace));
     assert_eq!(answered.writing_output_tokens, Some(11));

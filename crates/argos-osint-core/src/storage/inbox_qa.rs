@@ -22,10 +22,12 @@ use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaNextRoute;
 use fleetworks_contracts::chat::QaNextSelection;
 use fleetworks_contracts::chat::QaRelatedActivity;
+use fleetworks_contracts::chat::QaReplyProducer;
 use fleetworks_contracts::chat::QaThinkingTrace;
 use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurn;
 use fleetworks_contracts::chat::QaTurnLimitation;
+use fleetworks_contracts::chat::QaTurnModelReceipt;
 use fleetworks_contracts::chat::QaTurnNotice;
 use fleetworks_contracts::chat::QaTurnRequest;
 use fleetworks_contracts::chat::QaTurnStage;
@@ -2629,7 +2631,7 @@ pub async fn publish_with_model_result(
     finding: Option<QaFinding>,
     result: ModelResult,
 ) -> Result<bool, TxError> {
-    publish_parts(repo, lease, state, finding, None, result).await
+    publish_parts(repo, lease, state, finding, None, result, None).await
 }
 
 /// Commit generator-selected findings and the terminal state under the live lease.
@@ -2641,10 +2643,22 @@ pub async fn publish_findings_and_complete(
     findings: &[QaFinding],
     result: ModelResult,
 ) -> Result<bool, TxError> {
+    publish_findings_and_complete_with_receipt(repo, lease, state, findings, result, None).await
+}
+
+/// Commit the accepted findings, usage and optional worker receipt in one fenced write.
+pub async fn publish_findings_and_complete_with_receipt(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+    state: QaTurnState,
+    findings: &[QaFinding],
+    result: ModelResult,
+    receipt: Option<QaTurnModelReceipt>,
+) -> Result<bool, TxError> {
     if !state.is_terminal() || (state != QaTurnState::Answered && !findings.is_empty()) {
         return Err(abort("invalid_part"));
     }
-    publish_parts(repo, lease, state, None, Some(findings), result).await
+    publish_parts(repo, lease, state, None, Some(findings), result, receipt).await
 }
 
 async fn publish_parts(
@@ -2654,9 +2668,11 @@ async fn publish_parts(
     finding: Option<QaFinding>,
     terminal_findings: Option<&[QaFinding]>,
     result: ModelResult,
+    receipt: Option<QaTurnModelReceipt>,
 ) -> Result<bool, TxError> {
     Ok(write(repo, |tx| {
         let finding = finding.clone();
+        let mut receipt = receipt.clone();
         let ModelResult {
             context,
             mut reply,
@@ -2680,6 +2696,9 @@ async fn publish_parts(
                 exchange.mark_evidence_expired();
                 state = QaTurnState::InsufficientContext;
                 reply = None;
+                if let Some(receipt) = &mut receipt {
+                    receipt.reply_producer = None;
+                }
             }
             let pending_findings = terminal_findings.filter(|_| !expired).unwrap_or_default();
             if !pending_findings.is_empty() {
@@ -2703,11 +2722,23 @@ async fn publish_parts(
                 .as_ref()
                 .and_then(|evidence| evidence.request.dialogue.as_ref());
             let has_model_usage = context.is_some_and(|usage| usage.model_windows > 0);
+            if receipt.as_ref().is_some_and(|receipt| {
+                !has_model_usage
+                    || model_target != Some(receipt.worker.target)
+                    || !receipt.worker.has_valid_digests()
+                    || receipt.reply_producer.is_some() != reply.is_some()
+            }) {
+                return Err(abort("invalid_part"));
+            }
             if state == QaTurnState::Answered {
+                let calculated = receipt.as_ref().is_some_and(|receipt| {
+                    receipt.reply_producer == Some(QaReplyProducer::DeterministicCalculation)
+                });
                 if dialogue.is_none()
                     || !has_model_usage
                     || model_target.is_none()
                     || !reply.as_deref().is_some_and(valid_dialogue_reply)
+                    || (calculated && exchange.plan.is_none())
                     || (dialogue.is_some_and(|dialogue| dialogue.kind.needs_general_support())
                         && exchange.plan.as_ref().is_none_or(|plan| !plan.negotiated))
                 {
@@ -2735,6 +2766,9 @@ async fn publish_parts(
                         }
                     }
                     let valid = reply.as_deref().is_some_and(|reply| {
+                        if calculated && request.calculated_reply().as_deref() != Some(reply) {
+                            return false;
+                        }
                         if dialogue.is_some_and(|dialogue| dialogue.kind.uses_evidence()) {
                             let passages = if dialogue
                                 .is_some_and(|dialogue| dialogue.kind == QaDialogueKind::Contextual)
@@ -2868,6 +2902,7 @@ async fn publish_parts(
                     exchange.turn.model_target = Some(target);
                     exchange.turn.model_generation =
                         u64::try_from(exchange.generator_generation.unwrap_or(row.generation)).ok();
+                    exchange.turn.model_receipt = receipt;
                 }
             }
             let finding = finding

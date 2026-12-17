@@ -768,7 +768,7 @@ fn progress(
         .children((!published && width >= 690.0).then(|| view_job_action(preferences, kit)))
         .children(
             (!historical)
-                .then(|| guided::entry_control(snapshot, kit))
+                .then(|| guided::entry_control(snapshot, selected, kit))
                 .flatten(),
         )
         .children(primary)

@@ -107,7 +107,7 @@ impl<'a> Trail<'a> {
     }
 }
 
-fn coordinate(cell: Cell) -> String {
+pub(super) fn coordinate(cell: Cell) -> String {
     // The BBK rulesets use a 14×14 board.
     format!("{}{}", char::from(b'A' + cell.x), u16::from(cell.y) + 1)
 }

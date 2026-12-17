@@ -174,7 +174,7 @@ fn fact(label: &str, value: impl Into<String>, kit: &Kit) -> El {
         .child(line(value, kit))
 }
 
-pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences, width: f32) -> El {
     let lab = &state.bbk.lab;
     let back = if state.bbk.timeline.is_some() {
         "Replay"
@@ -277,6 +277,12 @@ pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
             ),
     );
     if lab.results {
+        if let Some(guide) = results::guided(state, width, kit) {
+            if state.bbk.guide.open {
+                return crate::views::scroll(guide, "bbk-lab-scroll");
+            }
+            body = body.child(guide);
+        }
         body = body.child(results::view(lab, state.fixture, kit, preferences));
     } else {
         body = body.child(plan(lab, kit, preferences));

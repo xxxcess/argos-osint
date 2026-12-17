@@ -530,3 +530,23 @@ fn vigil_formats_local_time_and_decimal_transfer_sizes() {
         assert!(panels::size(bytes).ends_with(suffix));
     }
 }
+
+#[test]
+fn guided_vigil_selection_tracks_evidence_without_writing() {
+    for scene in ["files", "graph", "studio", "replay"] {
+        for size in [(390.0, 1150.0), (640.0, 480.0), (1360.0, 960.0)] {
+            let mut app = runtime(scene, size);
+            press(&mut app, "review-open");
+            let [x, _, width, _] = app.presented("guided-review").unwrap().0;
+            assert!(x >= 0.0 && x + width <= size.0, "{scene} {size:?}");
+            press(&mut app, "review-item-1");
+            let selected = app.state.watch.guide.selected.clone().unwrap();
+            press(&mut app, "review-tab-1");
+            press(&mut app, "review-tab-2");
+            assert_eq!(app.state.watch.guide.selected, Some(selected));
+            press(&mut app, "review-close");
+            assert!(app.find("watch-back").is_some());
+            assert!(!app.state.watch.writing());
+        }
+    }
+}

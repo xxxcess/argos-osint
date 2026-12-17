@@ -150,6 +150,7 @@ pub(crate) enum StudioLesson {
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
     pub(crate) full_controls: bool,
+    pub(crate) guide: crate::guided::review::Selection,
     pub(crate) profile_field: usize,
     pub(crate) profile_slide: Option<usize>,
     pub(crate) profile_bin: Option<usize>,
@@ -173,6 +174,7 @@ pub(crate) struct StudioView {
 
 impl StudioView {
     fn reset_finding(&mut self) {
+        self.guide = Default::default();
         self.lesson = StudioLesson::Result;
         self.profile_slide = None;
         self.profile_bin = None;
@@ -792,7 +794,9 @@ impl State {
         exploration.review_phase = Some(phase);
         exploration.review_step = step;
         if previous != step || previous_phase != phase {
+            let guided = exploration.studio.guide.open && previous_phase == phase;
             exploration.studio.reset_finding();
+            exploration.studio.guide.open = guided;
         }
         exploration.studio.show_findings = false;
         exploration.entry_offset = (0.0, if step >= previous { 14.0 } else { -14.0 });

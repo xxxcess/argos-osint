@@ -360,6 +360,7 @@ pub(crate) fn is_classic(view: &SessionView) -> bool {
 /// All Apps and BBK presentation state.
 #[derive(Default)]
 pub(crate) struct BbkState {
+    pub(crate) guide: crate::guided::review::Selection,
     pub(crate) lab: lab::Lab,
     pub(crate) apps: Load<AppsStatus>,
     apps_request: Option<RequestTask>,
@@ -3902,6 +3903,34 @@ mod tests {
             assert!(replay.find("bbk-public-board").is_some());
             assert!(replay.find("P1-B1-avatar").is_some());
             assert!(replay.find("P2-B1-avatar").is_some());
+        }
+    }
+
+    #[test]
+    fn guided_replay_and_lab_only_read_recorded_evidence() {
+        for size in [(390.0, 1150.0), (640.0, 480.0), (1360.0, 960.0)] {
+            for scene in ["studio-results", "studio-replay"] {
+                let mut view = runtime(scene, size);
+                press_with_keyboard(&mut view, "review-open");
+                let [x, _, width, _] = view.presented("guided-review").unwrap().0;
+                assert!(x >= 0.0 && x + width <= size.0, "{scene} {size:?}");
+                press_with_keyboard(&mut view, "review-item-1");
+                press_with_keyboard(&mut view, "review-continue");
+                let expected = if scene == "studio-results" {
+                    "0.81 ms"
+                } else {
+                    "Decision evidence"
+                };
+                assert!(
+                    view.elements().iter().any(|e| e
+                        .text
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(expected))),
+                    "{scene}"
+                );
+                press_with_keyboard(&mut view, "review-close");
+                assert!(view.state.bbk.fixture_sent.is_empty());
+            }
         }
     }
 

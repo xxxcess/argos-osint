@@ -2196,12 +2196,21 @@ def verify_thread_history(request, gateway_scope, empty_scope, expected):
     require(len(threads) == 2 and all(scope in [thread["scope"] for thread in threads]
                                      for scope in (general, gateway_scope)),
             "Deleting a source thread changed the remaining saved conversations")
-    for scope, ids in ((gateway_scope, expected["source"]), (general, expected["general"]), (empty_scope, [])):
+    # A deleted source must be inaccessible. Only a newly opened source returns
+    # a successful empty transcript. Check the same contract after restart.
+    request("thread_history", empty_scope, expected=404)
+    for scope, ids in ((gateway_scope, expected["source"]), (general, expected["general"])):
         turns = request("thread_history", scope)
         require([turn["turn_id"] for turn in turns] == ids
                 and all(turn["thread"] == scope and turn.get("reply") and not turn.get("next_routes")
                         and not turn.get("provisional_reply") for turn in turns),
                 "A saved transcript contained missing, unscoped, or active data")
+
+
+def verify_disabled_threads(request, source_scope):
+    require(request("threads") == [] and request("thread_history", GENERAL_THREAD) == [],
+            "Turning Brain off retained saved conversations")
+    request("thread_history", source_scope, expected=503)
 
 
 def verify_profile_override(binary, state, *, worker_path=None):
@@ -2361,8 +2370,7 @@ def named_default_startup(args, binary, digests):
                     "A stale delete affected the newly opened empty thread")
             settings = request("settings")
             request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})
-            require(request("threads") == [] and request("thread_history", thread_evidence[0]) == [],
-                    "Turning Brain off retained saved conversations")
+            verify_disabled_threads(request, thread_evidence[0])
         return {"missing_pack_recovered": True, "selected_model": "gpt2-small",
                 "grounded_answer": True, "explicit_gpt_worker": True,
                 "legacy_settings_kept_generator": True, "typed_next_routes": True,

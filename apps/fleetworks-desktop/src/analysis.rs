@@ -2803,6 +2803,35 @@ mod tests {
     }
 
     #[test]
+    fn guided_profile_and_change_comparison_preserve_the_selected_group() {
+        for size in [(390.0, 1150.0), (640.0, 480.0), (1360.0, 960.0)] {
+            let mut view = runtime("studio-delivery", size);
+            press(&mut view, "guided-open");
+            press(&mut view, "guided-back");
+            press(&mut view, "review-item-1");
+            press(&mut view, "review-tab-2");
+            press(&mut view, "review-continue");
+            press(&mut view, "analysis-visual-0-1");
+            press(&mut view, "guided-next-stage");
+            assert!(view.find("guided-period-comparison").is_some());
+            for value in ["312000", "324000", "+2 min"] {
+                assert!(
+                    view.elements()
+                        .iter()
+                        .any(|el| el.text.as_deref() == Some(value)),
+                    "{value}"
+                );
+            }
+            press(&mut view, "guided-next-stage");
+            assert!(view
+                .elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("PUBLISHED")));
+            assert!(view.state.analysis.last_request.is_none());
+        }
+    }
+
+    #[test]
     fn guided_charts_keep_the_selected_evidence_across_views() {
         for (name, key, mark, expected) in [
             ("studio-delivery", "analysis-visual-0-1", 1, "+2 min"),
@@ -3430,6 +3459,26 @@ mod tests {
                     && element.visible[3] > 0.0
             }));
         }
+    }
+
+    #[test]
+    fn guided_combined_fields_follow_the_selected_field_to_its_source() {
+        let mut view = runtime("studio-combined-fields", (1360.0, 960.0));
+        press(&mut view, "guided-open");
+        press(&mut view, "studio-compare-fields");
+        assert!(view.find("studio-series-field-3").is_none());
+        press(&mut view, "studio-series-field-1");
+        assert!(view.find("guided-analysis").is_some());
+        assert!(view.find("evidence-inspector").is_some());
+        assert_eq!(
+            view.state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .review_step,
+            1
+        );
     }
 
     #[test]

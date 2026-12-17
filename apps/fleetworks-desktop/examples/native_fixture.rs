@@ -1510,13 +1510,13 @@ mod native {
                     analysis_scene(state, "exploration-publish")
                 }),
                 ("analysis-studio-delivery", |state| {
-                    analysis_scene(state, "studio-delivery")
+                    analysis_scene(state, "guided-studio-delivery")
                 }),
                 ("analysis-studio-combined-fields", |state| {
                     analysis_scene(state, "studio-combined-fields")
                 }),
                 ("analysis-studio-suppliers", |state| {
-                    analysis_scene(state, "studio-suppliers")
+                    analysis_scene(state, "guided-studio-suppliers")
                 }),
                 ("analysis-studio-explore", |state| {
                     analysis_scene(state, "studio-explore")
@@ -1532,7 +1532,7 @@ mod native {
                 }),
                 ("analysis-studio-assistant", analysis_studio_assistant),
                 ("analysis-studio-churn", |state| {
-                    analysis_scene(state, "studio-churn")
+                    analysis_scene(state, "guided-studio-churn")
                 }),
                 ("analysis-exploration-no-finding", |state| {
                     analysis_scene(state, "exploration-no-finding")

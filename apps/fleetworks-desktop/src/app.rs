@@ -1683,7 +1683,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
     }
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
-    let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH;
+    let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
     let workspace_width = cx.layout_size("workspace-shell").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
     let focused_board = state.bbk_canvas_focused();

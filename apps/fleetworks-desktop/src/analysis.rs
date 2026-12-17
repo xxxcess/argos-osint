@@ -2803,6 +2803,44 @@ mod tests {
     }
 
     #[test]
+    fn guided_charts_keep_the_selected_evidence_across_views() {
+        for (name, key, mark, expected) in [
+            ("studio-delivery", "analysis-visual-0-1", 1, "+2 min"),
+            ("studio-suppliers", "studio-link-1", 2, "pier.example"),
+            ("studio-churn", "analysis-visual-0-2", 2, "Tenure"),
+        ] {
+            for size in [(640.0, 480.0), (1360.0, 960.0)] {
+                let mut view = runtime(name, size);
+                press(&mut view, "guided-open");
+                assert!(view.find("guided-analysis").is_some());
+                press(&mut view, key);
+                assert!(view
+                    .elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(expected)));
+                press(&mut view, "analysis-studio-table");
+                assert!(view.find("analysis-studio-table-row-0").is_some());
+                press(&mut view, "guided-source");
+                assert!(view.find("evidence-inspector").is_some());
+                assert_eq!(
+                    view.state
+                        .analysis
+                        .exploration
+                        .as_ref()
+                        .unwrap()
+                        .studio
+                        .selected_mark,
+                    Some(mark)
+                );
+                press(&mut view, crate::analysis::exploration::EVIDENCE_BACK_KEY);
+                press(&mut view, "analysis-studio-visual");
+                assert!(view.find(key).is_some());
+                assert!(view.state.analysis.last_request.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn studio_moves_between_findings_without_changing_the_run_scope() {
         let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
         let source = runtime.state.analysis.scope.clone();
@@ -2816,6 +2854,8 @@ mod tests {
         let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
         assert_eq!(exploration.review_phase, Some(Phase::Verify));
         assert_eq!(exploration.review_step, 0);
+        press(&mut runtime, "guided-menu");
+        press(&mut runtime, "guided-advanced");
         assert!(runtime
             .find("analysis-exploration-receipt-Verify")
             .is_some());
@@ -2934,6 +2974,8 @@ mod tests {
     #[test]
     fn compact_studio_finding_choices_return_focus_to_the_collapsed_list() {
         let mut runtime = runtime("studio-explore", (640.0, 480.0));
+        press(&mut runtime, "guided-menu");
+        press(&mut runtime, "guided-advanced");
         let picker_key = "analysis-studio-findings";
         for (choice, label) in [
             ("analysis-studio-finding-1", "Findings & sources · 2 of 2"),
@@ -3034,6 +3076,8 @@ mod tests {
     #[test]
     fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
         let mut runtime = runtime("studio-explore", (1280.0, 800.0));
+        press(&mut runtime, "guided-menu");
+        press(&mut runtime, "guided-advanced");
         press(&mut runtime, "analysis-studio-compare");
         assert!(
             runtime
@@ -3142,7 +3186,7 @@ mod tests {
     #[test]
     fn studio_shared_edges_keep_the_same_meaning_in_graph_table_and_inspector() {
         let mut runtime = runtime("studio-suppliers", (1280.0, 800.0));
-        let label = "S01 · North Pier Supply ↔ 18 Bay St · Shared attribute";
+        let label = "501 · North Pier Supply ↔ 18 Bay St · Shared attribute";
         assert!(runtime.find("analysis-studio-evidence-inspector").is_none());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("source-visual-0-0")
@@ -3551,6 +3595,8 @@ mod tests {
     fn studio_contains_long_labels_in_compact_and_docked_workspaces() {
         for (size, docked) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
             let mut runtime = runtime("studio-long-text", size);
+            press(&mut runtime, "guided-menu");
+            press(&mut runtime, "guided-advanced");
             assert!(runtime.find("evidence-inspector").is_none());
             if docked {
                 press(&mut runtime, crate::analysis::exploration::EVIDENCE_KEY);

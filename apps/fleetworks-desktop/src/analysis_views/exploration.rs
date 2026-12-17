@@ -1,6 +1,7 @@
 //! Visual stages and evidence for a pinned dataset revision.
 
 mod combined;
+mod guided;
 mod lessons;
 mod profile;
 
@@ -221,9 +222,13 @@ pub(super) fn page(
             .min_w(0.0)
             .min_h(0.0)
             .gap(4.0)
-            .children(snapshot.map(|snapshot| {
-                guided_lens_progress(state, exploration, snapshot, preferences, kit)
-            }))
+            .children(
+                snapshot
+                    .filter(|s| !guided::active(exploration, s))
+                    .map(|snapshot| {
+                        guided_lens_progress(state, exploration, snapshot, preferences, kit)
+                    }),
+            )
             .children(
                 snapshot
                     .filter(|_| exploration.show_guided_history)
@@ -471,6 +476,9 @@ fn progress(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    if guided::active(exploration, snapshot) {
+        return guided::render(state, exploration, snapshot, width, preferences, kit);
+    }
     let run = &snapshot.run;
     let historical = exploration.viewing_guided_history();
     let live = Phase::current(run);
@@ -739,6 +747,11 @@ fn progress(
         )
         .children((!compact_result).then_some(ask.clone()).flatten())
         .children((!published && width >= 690.0).then(|| view_job_action(preferences, kit)))
+        .children(
+            (!historical)
+                .then(|| guided::entry_control(snapshot, kit))
+                .flatten(),
+        )
         .children(primary)
         .child(
             ActionButton::new("More")

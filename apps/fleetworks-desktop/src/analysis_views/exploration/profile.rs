@@ -18,7 +18,7 @@ use crate::visual_primitives::{self, Segment, CYAN, GOLD};
 
 const PAGE: usize = 6;
 
-fn number(count: u64) -> String {
+pub(super) fn number(count: u64) -> String {
     let digits = count.to_string();
     let mut result = String::new();
     for (index, digit) in digits.chars().enumerate() {

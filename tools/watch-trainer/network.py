@@ -26,7 +26,8 @@ def forward(x, w, pooling="sqrt"):
     if pooling != "mean_count":
         denominator = np.sqrt(denominator)
     scale = present / denominator
-    pooled = (encoded * scale).sum(axis=2)
+    # Reduce the slot axis without materializing a second full event tensor.
+    pooled = np.einsum("ntsw,nts->ntw", encoded, scale[..., 0])
     if pooling != "sqrt":
         pooled = np.concatenate((pooled, np.log2(1 + counts[:, :, 0, :]) / np.log2(9)), axis=2)
     hidden = np.zeros((n, WIDTH))

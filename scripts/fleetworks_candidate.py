@@ -1426,6 +1426,10 @@ def _extract_linux_archive(archive, destination, *, version, target, revision,
     exe_name = f"{LINUX_APP}/bin/{NATIVE_BINARY}"
     companion_name = f"{LINUX_APP}/bin/{COMPANION_BINARY}"
     with tarfile.open(archive, "r:gz") as tar:
+        # Hash in archive order while the gzip stream is already at each member.
+        # Keep only the bounded manifest and digests until all checks pass.
+        manifest_bytes = None
+        digests = {}
         members = []
         names = set()
         total_bytes = 0
@@ -1447,11 +1451,20 @@ def _extract_linux_archive(archive, destination, *, version, target, revision,
                 raise ValueError("Native archive directory contains unexpected bytes")
             members.append(member)
             names.add(member.name)
-        if embedded_name not in names or not tar.getmember(embedded_name).isfile() \
-                or tar.getmember(embedded_name).size > 1024 * 1024:
+            if member.isfile():
+                with tar.extractfile(member) as source:
+                    if member.name == embedded_name:
+                        if member.size > 1024 * 1024:
+                            raise ValueError("Native archive has no bounded embedded manifest")
+                        manifest_bytes = source.read()
+                    else:
+                        digest = hashlib.sha256()
+                        for block in iter(lambda: source.read(1024 * 1024), b""):
+                            digest.update(block)
+                        digests[member.name] = digest.hexdigest()
+        if manifest_bytes is None:
             raise ValueError("Native archive has no bounded embedded manifest")
-        with tar.extractfile(tar.getmember(embedded_name)) as manifest_stream:
-            manifest = json.loads(manifest_stream.read())
+        manifest = json.loads(manifest_bytes)
         if not isinstance(manifest, dict) or manifest.get("format") not in SUPPORTED_NATIVE_FORMATS \
                 or manifest.get("platform") != "linux" \
                 or manifest.get("version") != version or manifest.get("revision") != revision \
@@ -1486,11 +1499,7 @@ def _extract_linux_archive(archive, destination, *, version, target, revision,
         for name, expected in hashes.items():
             if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
                 raise ValueError("Native manifest contains an invalid file digest")
-            with tar.extractfile(tar.getmember(f"{LINUX_APP}/{name}")) as source:
-                digest = hashlib.sha256()
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != expected:
+            if digests.get(f"{LINUX_APP}/{name}") != expected:
                 raise ValueError(f"Native bundle file digest mismatch: {name}")
         destination.mkdir(parents=True, exist_ok=True)
         for member in members:

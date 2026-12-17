@@ -67,6 +67,17 @@ class HistoryComparisonTests(unittest.TestCase):
         self.assertLessEqual(result["peak_retained_bytes"]["matched_fifo"], HISTORY_BYTES)
         self.assertLessEqual(result["peak_retained_bytes"]["summary"], HISTORY_BYTES)
 
+    def test_fifo_peak_uses_only_admitted_rows_after_eviction(self):
+        scope = ("workstation-a", 1)
+        small = record("gap", "brief", 100, id=1)
+        oversized = record("gap", "x" * HISTORY_BYTES, 200, id=2)
+        focus = record("request", "sync", 300, id=3)
+        before = compare([(scope, small), (scope, focus)])
+        after = compare([(scope, small), (scope, oversized), (scope, focus)])
+        self.assertEqual(after["arms"]["matched_fifo"]["gaps"], 0)
+        self.assertEqual(after["peak_retained_bytes"]["matched_fifo"],
+                         before["peak_retained_bytes"]["matched_fifo"])
+
     def test_report_compares_the_frozen_panel_at_the_same_retained_byte_ceiling(self):
         receipt = report()
         self.assertEqual(receipt["panel_sha256"],

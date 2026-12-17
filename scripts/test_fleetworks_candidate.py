@@ -1102,6 +1102,28 @@ class LinuxNativeCandidateTests(unittest.TestCase):
             self.assertEqual(Path(result["manifest"]).read_bytes(), last_manifest)
             self.assertFalse(list(self.destination.glob(".fleetworks-stage-*")))
 
+    def test_linux_digest_mismatch_rejects_members_on_either_side_of_manifest(self):
+        result = self.pack(archive=True)
+        archive = Path(result["archive"])
+        original = archive.read_bytes()
+        destination = self.root / "rejected"
+        for suffix in (f"/bin/{NATIVE_BINARY}", "/fleetworks.svg"):
+            with self.subTest(suffix=suffix):
+                with tarfile.open(fileobj=io.BytesIO(original), mode="r:gz") as source, \
+                        tarfile.open(archive, "w:gz") as changed:
+                    for member in source:
+                        data = source.extractfile(member).read() if member.isfile() else b""
+                        if member.name.endswith(suffix):
+                            data = data[:-1] + bytes([data[-1] ^ 1])
+                        changed.addfile(member, io.BytesIO(data))
+                digest = sha256(archive)
+                archive.with_name(archive.name + ".sha256").write_text(checksum_line(archive, digest))
+                with self.assertRaisesRegex(ValueError, "Native bundle file digest mismatch"):
+                    extract_native(archive, destination, expected_digest=digest, version="0.2.1",
+                                   target="x86_64-unknown-linux-gnu", revision="1" * 40,
+                                   rune_revision="2" * 40, runner=self.runner)
+                self.assertFalse(destination.exists())
+
     def test_rejects_disallowed_linux_shared_libraries_and_unsafe_tar_members(self):
         def bad_lib(command, **_kwargs):
             return subprocess.CompletedProcess(

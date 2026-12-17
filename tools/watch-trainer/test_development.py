@@ -74,6 +74,19 @@ class DevelopmentTests(unittest.TestCase):
         self.assertEqual(result["rate"], 1)
         self.assertAlmostEqual(result["any_group_failure_upper_95_if_zero"], 1 - .025**(1 / 40))
 
+    def test_pooling_preserves_slot_weights_and_empty_frames(self):
+        rng = np.random.default_rng(21)
+        x = rng.normal(size=(5, 4, 8, 7))
+        x[0, 1] = 0
+        x[:, 2, 1:] = 0
+        allowed = np.ones((len(x), 7), dtype=bool)
+        for mode in ("sqrt", "mean_count", "sqrt_count"):
+            weights = fit(x, allowed, np.zeros(len(x)), 123, epochs=0, pooling=mode)
+            _, (_, encoded, scale, trace, _) = forward(x, weights, mode)
+            expected = (encoded * scale).sum(axis=2)
+            for t, (inputs, *_) in enumerate(trace):
+                np.testing.assert_allclose(inputs[:, :expected.shape[-1]], expected[:, t], atol=1e-14)
+
     def test_count_pooling_gradients_through_encoder_and_count_weights(self):
         rng = np.random.default_rng(101)
         x = rng.normal(size=(3, 5, 8, 7))

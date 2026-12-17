@@ -86,9 +86,11 @@ def compare(scoped_events, budget_bytes=HISTORY_BYTES):
         if peaks["summary"] > budget_bytes:
             raise ValueError("Vigil summary exceeded the matched retained-state byte budget")
         fifo.append(row)
-        while fifo and retained_bytes(fifo) > budget_bytes:
+        fifo_bytes = retained_bytes(fifo)
+        while fifo and fifo_bytes > budget_bytes:
             fifo.popleft()
-        peaks["matched_fifo"] = max(peaks["matched_fifo"], retained_bytes(fifo))
+            fifo_bytes = retained_bytes(fifo)
+        peaks["matched_fifo"] = max(peaks["matched_fifo"], fifo_bytes)
 
     summary.expire(focus["at_ms"])
     _, metadata = summary.features_for(focus)

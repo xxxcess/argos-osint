@@ -1683,7 +1683,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
     }
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
-    let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH;
+    let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
     let workspace_width = cx.layout_size("workspace-shell").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
     let focused_board = state.bbk_canvas_focused();
@@ -1724,7 +1724,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         (None, Some(controls))
     };
-    let toolbar = workstation_toolbar(state, &kit, preferences, inline, compact_shell);
+    let toolbar = workstation_toolbar(
+        state,
+        &kit,
+        preferences,
+        inline,
+        compact_shell,
+        shell_width < 490.0 && state.guided_canvas(),
+    );
     let route = state.workspace_route();
     if state.connected() && !gateway_page {
         let scope = match route {
@@ -2041,6 +2048,7 @@ fn workstation_toolbar(
     preferences: ViewPreferences,
     controls: Option<El>,
     compact: bool,
+    narrow_guide: bool,
 ) -> Toolbar {
     let mut leading = rune::row()
         .gap(6.0)
@@ -2078,14 +2086,22 @@ fn workstation_toolbar(
                 .key(crate::seed_wizard::TRIGGER),
         );
     }
-    let search = Button::new(if compact {
-        "Search…"
+    let search = if narrow_guide {
+        rune_kit::IconButton::new(&icons::COMMAND)
+            .label("Search or jump")
+            .on_press_tx(State::open_command_panel_from)
+            .build(kit)
+            .help("Search or jump")
     } else {
-        "Search or jump…"
-    })
-    .variant(ButtonVariant::Ghost)
-    .on_press_tx(State::open_command_panel_from)
-    .build(kit)
+        Button::new(if compact {
+            "Search…"
+        } else {
+            "Search or jump…"
+        })
+        .variant(ButtonVariant::Ghost)
+        .on_press_tx(State::open_command_panel_from)
+        .build(kit)
+    }
     .key("workspace-command-trigger")
     .shortcut_hint(if cfg!(target_os = "macos") {
         "⌘K"
@@ -2117,7 +2133,8 @@ fn workstation_toolbar(
             .help("Settings")
             .key("open-workstation-settings"),
     );
-    if state.workspace_can_inspect() && !state.bbk_canvas_focused() {
+    // Narrow walkthroughs already expose the inspector through Source and Method & records.
+    if state.workspace_can_inspect() && !state.bbk_canvas_focused() && !narrow_guide {
         trailing = trailing.child(
             Button::new(if compact { "Inspect" } else { "Inspector" })
                 .variant(ButtonVariant::Ghost)

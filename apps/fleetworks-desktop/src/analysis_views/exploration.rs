@@ -1,6 +1,7 @@
 //! Visual stages and evidence for a pinned dataset revision.
 
 mod combined;
+mod guided;
 mod lessons;
 mod profile;
 
@@ -196,7 +197,12 @@ pub(super) fn page(
             exploration,
             snapshot,
             show_navigator,
-            width - WINDOW_PADDING,
+            width
+                - if guided::active(exploration, snapshot) {
+                    8.0
+                } else {
+                    WINDOW_PADDING
+                },
             preferences,
             kit,
         ))
@@ -213,6 +219,20 @@ pub(super) fn page(
         .children(automatic_action(state, exploration, preferences, kit))
     };
     let scroll_y = exploration.scroll_y.clone();
+    let scroll = if snapshot.is_some_and(|s| guided::active(exploration, s)) {
+        rune::col()
+            .key(EXPLORE_SCROLL)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_anchor()
+            .child(body.px(4.0).py(if width < 600.0 { 4.0 } else { 20.0 }))
+    } else {
+        crate::views::scroll(body, EXPLORE_SCROLL)
+    };
     Some(
         rune::col()
             .key("analysis-studio-shell")
@@ -221,16 +241,20 @@ pub(super) fn page(
             .min_w(0.0)
             .min_h(0.0)
             .gap(4.0)
-            .children(snapshot.map(|snapshot| {
-                guided_lens_progress(state, exploration, snapshot, preferences, kit)
-            }))
+            .children(
+                snapshot
+                    .filter(|s| !guided::active(exploration, s))
+                    .map(|snapshot| {
+                        guided_lens_progress(state, exploration, snapshot, preferences, kit)
+                    }),
+            )
             .children(
                 snapshot
                     .filter(|_| exploration.show_guided_history)
                     .map(|snapshot| guided_history(exploration, snapshot, preferences, kit)),
             )
             .child(
-                crate::views::scroll(body, EXPLORE_SCROLL)
+                scroll
                     .on_scroll_offset(move |position| scroll_y.set(position.offset[1]))
                     .min_w(0.0),
             ),
@@ -471,6 +495,9 @@ fn progress(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    if guided::active(exploration, snapshot) {
+        return guided::render(state, exploration, snapshot, width, preferences, kit);
+    }
     let run = &snapshot.run;
     let historical = exploration.viewing_guided_history();
     let live = Phase::current(run);
@@ -739,6 +766,11 @@ fn progress(
         )
         .children((!compact_result).then_some(ask.clone()).flatten())
         .children((!published && width >= 690.0).then(|| view_job_action(preferences, kit)))
+        .children(
+            (!historical)
+                .then(|| guided::entry_control(snapshot, kit))
+                .flatten(),
+        )
         .children(primary)
         .child(
             ActionButton::new("More")

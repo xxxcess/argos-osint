@@ -524,7 +524,7 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         ),
         "studio-churn" => (
             "churn.csv",
-            &["customer_id", "snapshot_date", "tenure_months", "usage_30d", "cancellation_date", "churn_next_30d"][..],
+            &["customer_id", "snapshot_date", "tenure_months", "plan_type", "region", "cancellation_date", "churn_next_30d"][..],
             1_200,
             Lens::ModelReadiness,
             "A labeled outcome and prediction date support a check for features that arrive too late.",
@@ -551,7 +551,7 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
             let mut overall = Finding::new(
                 "North deliveries took 18 minutes longer".into(),
                 "The North mean rose from 54 to 72 minutes. Other regions changed by at most two minutes.".into(),
-                "Weekly mean duration by region".into(),
+                "Weekly mean across 6,000 deliveries in each period.".into(),
                 Verification::Observed,
             ).with_stage(Stage::Analyze);
             let mut chart = ChartData::new(
@@ -594,7 +594,7 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
             ]));
             overall
                 .limitations
-                .push("Duration records cannot establish the cause of the increase.".into());
+                .push("Duration alone cannot explain the increase.".into());
             let mut carriers = Finding::new(
                 "Change in mean delivery minutes within North".into(),
                 "Carrier B rose from 58 to 84 minutes and contributed 13 of the 18 extra minutes. Each carrier handled half of the region’s deliveries.".into(),
@@ -650,17 +650,17 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         }
         Lens::EntityLinkReview => {
             let mut graph = Finding::new(
-                "Two supplier records share an address and domain".into(),
-                "S01 and S02 share an address and a contact domain. Their tax IDs conflict.".into(),
-                "Shared attributes across unique source records".into(),
+                "Check the link between suppliers 501 and 502".into(),
+                "501 and 502 share an address and a contact domain. Their tax IDs conflict.".into(),
+                "Check matching attributes against both original records.".into(),
                 Verification::Inferred,
             )
             .with_stage(Stage::Analyze);
             graph.denominator = Some(8);
             graph.data = Some(FindingData::Graph {
                 nodes: vec![
-                    GraphNode::new("s01".to_owned(), "S01 · North Pier Supply".to_owned()),
-                    GraphNode::new("s02".to_owned(), "S02 · North Pier Supplies".to_owned()),
+                    GraphNode::new("s01".to_owned(), "501 · North Pier Supply".to_owned()),
+                    GraphNode::new("s02".to_owned(), "502 · North Pier Ltd".to_owned()),
                     GraphNode::new("address".to_owned(), "18 Bay St".to_owned()),
                     GraphNode::new("domain".to_owned(), "pier.example".to_owned()),
                 ],
@@ -739,21 +739,25 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         }
         Lens::ModelReadiness => {
             let mut cutoff = Finding::new(
-                "Features unavailable at prediction time".into(),
+                "Cancellation date reveals the outcome".into(),
                 "Cancellation date is populated for 240 of 240 customers who churned and 0 of 960 who stayed. All 240 dates follow the September 1 cutoff.".into(),
-                "Compare populated dates to the selected prediction cutoff".into(),
+                "Compare each populated timestamp with its prediction cutoff.".into(),
                 Verification::Observed,
             ).with_stage(Stage::Analyze);
             cutoff.denominator = Some(1_200);
             cutoff.chart = Some(ChartData::new(
                 ChartKind::Bars,
-                "percent populated",
+                "Values recorded after cutoff",
                 vec![
-                    ChartMark::new("Churned", 100.into()),
-                    ChartMark::new("Stayed", 0.into()),
+                    ChartMark::new("Cancellation date", 240.into()),
+                    ChartMark::new("Plan type", 0.into()),
+                    ChartMark::new("Tenure", 0.into()),
+                    ChartMark::new("Region", 0.into()),
                 ],
             ));
-            cutoff.limitations.push("Exclude cancellation_date from predictors. Check other features independently against the cutoff.".into());
+            cutoff
+                .limitations
+                .push("Exclude cancellation date and repeat verification before training.".into());
             vec![cutoff]
         }
         _ => return None,
@@ -1056,6 +1060,19 @@ impl State {
             }
         }
 
+        if let Some(name) = scene.strip_prefix("guided-") {
+            if !self.seed_exploration_fixture(name) {
+                return false;
+            }
+            if let Some(e) = &mut self.analysis.exploration {
+                e.review_phase = Some(if name == "studio-delivery" {
+                    Phase::Explore
+                } else {
+                    Phase::Verify
+                });
+            }
+            return true;
+        }
         if scene.starts_with("studio-") {
             return self.seed_exploration_fixture(scene);
         }

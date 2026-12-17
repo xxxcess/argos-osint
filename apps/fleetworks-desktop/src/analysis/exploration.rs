@@ -149,6 +149,7 @@ pub(crate) enum StudioLesson {
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) full_controls: bool,
     pub(crate) profile_field: usize,
     pub(crate) profile_slide: Option<usize>,
     pub(crate) profile_bin: Option<usize>,

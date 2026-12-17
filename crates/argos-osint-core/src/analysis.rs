@@ -648,9 +648,23 @@ fn reproduces_finding(
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
         return false;
     }
-    // A fitted lens never had a legacy form. Do not let a missing receipt,
-    // chart or substituted selection policy bypass fit verification.
-    if recomputed.is_learned_analysis() {
+    // Existing Oracle checkpoints recorded a prose identity with the run producer.
+    let legacy_oracle = recomputed.oracle_evaluation.is_some()
+        && saved.oracle_evaluation.is_none()
+        && saved.provenance.as_ref().is_none_or(|bound| {
+            matches!(
+                bound.producer,
+                FindingProducer::Unknown
+                    | FindingProducer::ExplicitRun
+                    | FindingProducer::DeterministicRule { .. }
+                    | FindingProducer::NeuralPolicy { .. }
+                    | FindingProducer::FindingsContinuation { .. }
+            )
+        });
+    // A typed fit receipt, chart and computation producer must reproduce exactly.
+    if !legacy_oracle
+        && (recomputed.is_learned_analysis() || recomputed.oracle_evaluation.is_some())
+    {
         let Some(bound) = &saved.provenance else {
             return false;
         };
@@ -700,6 +714,9 @@ fn reproduces_finding(
     let mut expected = recomputed.clone();
     expected.id.clone_from(&saved.id);
     expected.provenance.clone_from(&saved.provenance);
+    if legacy_oracle {
+        expected.oracle_evaluation = None;
+    }
     if saved.coverage.is_none() {
         // Older group and history summaries used the examined population.
         if matches!(

@@ -155,6 +155,7 @@ fn sample() -> Snapshot {
             .into(),
         feed: "No downloaded ranges in this session.".into(),
         result: None,
+        policy_inventory: None,
         session_after_id: Some(0),
     }
 }

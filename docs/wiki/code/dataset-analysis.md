@@ -102,9 +102,9 @@ Verify checks candidate findings and cited row IDs against the pinned revision a
 
 ## CPU model qualification
 
-Oracle can fit a small numeric regression network on an eligible CSV with an explicit numeric target and one to eight selected numeric features. It requires complete coverage within the analysis window and rejects repeated feature vectors and direct or affine target copies. It keeps deterministic training, validation, and test partitions, and learns scaling on the training partition. A model must beat both the training-mean and fitted linear baselines by at least five percent RMSE on validation and test. The receipt records the method version, parameter hash, held-out errors, and source evidence. Training runs inside the Oracle job without a GPU or a model download.
+Oracle can fit a small numeric regression network on an eligible CSV with an explicit numeric target and one to eight selected numeric features. It requires complete coverage within the analysis window and rejects repeated feature vectors and direct or affine target copies. It keeps deterministic training, validation, and test partitions, and learns scaling on the training partition. A model must beat both the training-mean and fitted linear baselines by at least five percent RMSE on validation and test. The finding records separate `oracle_evaluation.fit_id` and `oracle_evaluation.split_id` identities for the actual fit and fold membership, together with the producing model, held-out errors, and source evidence. Training runs inside the Oracle job without a GPU or a model download.
 
-Oracle uses a separate held-out majority baseline for eligible categorical targets. It preserves group and time boundaries when selected and uses completed session-level observations for BBK. Pulse evaluates temporal baselines against later observations when its ordered field and history qualify. Actor catalog rows provide static records.
+Oracle uses a held-out majority baseline for eligible categorical targets and records its fit and split identities with deterministic computation provenance. It preserves group and time boundaries when selected and uses completed session-level observations for BBK. Pulse evaluates temporal baselines against later observations when its ordered field and history qualify. Actor catalog rows provide static records.
 
 ## Verification
 

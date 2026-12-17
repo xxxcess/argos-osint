@@ -34,6 +34,7 @@ pub use provenance::EvidenceUnavailableReason;
 pub use provenance::FindingProducer;
 pub use provenance::FindingProvenance;
 pub use provenance::FindingRole;
+pub use provenance::OracleEvaluationIdentity;
 pub use provenance::UNKNOWN_PROVENANCE;
 pub use selection::ModelActivation;
 pub use selection::ModelActivationStatus;
@@ -569,6 +570,9 @@ pub struct Finding {
     /// Durable provenance bound when saved. Absent on legacy receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<FindingProvenance>,
+    /// Exact fit and split identities on a completed Oracle evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_evaluation: Option<OracleEvaluationIdentity>,
 }
 
 impl Finding {
@@ -597,6 +601,7 @@ impl Finding {
             data: None,
             chart: None,
             provenance: None,
+            oracle_evaluation: None,
         }
     }
 

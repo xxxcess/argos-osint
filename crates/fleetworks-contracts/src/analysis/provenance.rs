@@ -86,6 +86,24 @@ impl FindingProducer {
     }
 }
 
+/// Versioned identities for the fitted Oracle computation and its evaluation split.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct OracleEvaluationIdentity {
+    /// Identity of the numeric network fit or categorical majority-rule fit.
+    pub fit_id: String,
+    /// Identity of the actual training, validation, and holdout membership.
+    pub split_id: String,
+}
+
+impl OracleEvaluationIdentity {
+    #[must_use]
+    pub fn new(fit_id: String, split_id: String) -> Self {
+        Self { fit_id, split_id }
+    }
+}
+
 /// Durable provenance bound to a finding at save/publication time.
 ///
 /// Legacy receipts lacking provenance fields decode with explicit `unknown`

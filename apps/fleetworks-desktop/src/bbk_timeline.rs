@@ -670,6 +670,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             .gap(6.0)
             .flex_wrap(),
     );
+    let can_guide = timeline.current().is_some()
+        && state.bbk.timeline_error.is_none()
+        && timeline.unavailable_turn.is_none();
     let tools = rune::row()
         .key("bbk-replay-view-tools")
         .w_full()
@@ -735,6 +738,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             })
             .build(kit, preferences, None)
         }));
+    // Compact playback needs the whole first viewport for the board and clock.
+    // Its tools follow the board, while wide replay keeps the same tools above it.
+    let tools = tools.children(can_guide.then(|| crate::guided::review::Surface::Bbk.enter(kit)));
     let tools_before_board =
         !compact || timeline.details_only || timeline.board_focused || timeline.current().is_none();
     let (top_tools, footer_tools) = if tools_before_board {
@@ -796,13 +802,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         return notice.child(replay_actions);
     };
     let turn = chapter.selected;
-    if state.bbk.timeline_error.is_none() && timeline.unavailable_turn.is_none() {
-        if state.bbk.guide.open {
-            if let Some(guide) = guide::replay(state, timeline, turn, width, preferences, kit) {
-                return guide;
-            }
-        } else {
-            body = body.child(crate::guided::review::Surface::Bbk.enter(kit));
+    if can_guide && state.bbk.guide.open {
+        if let Some(guide) = guide::replay(state, timeline, turn, width, preferences, kit) {
+            return guide;
         }
     }
     let review = interpretation::Review::new(turn, timeline);

@@ -145,6 +145,23 @@
       "failures": [],
       "command": "$CORE_TEST_BINARY csv_independent_parser_comparison --ignored --nocapture"
     },
+    "process": {
+      "name": "q1307-process.log",
+      "sha256": "27102160c507c29bd30b8a90d89a3071b3a2ad50a89483774060886aff7d8f20",
+      "results": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1163 filtered out; finished in 1721.30s"
+      ],
+      "observations": [
+        "JOB-3 profile boundary=before-claim trials=25 max_recovery_ms=6039 limit_ms=10000",
+        "JOB-3 profile boundary=after-claim trials=25 max_recovery_ms=5381 limit_ms=10000",
+        "JOB-3 profile boundary=before-domain-commit trials=25 max_recovery_ms=7012 limit_ms=10000",
+        "JOB-3 profile boundary=after-domain-commit trials=25 max_recovery_ms=6075 limit_ms=10000",
+        "JOB-3 profile boundary=before-ack trials=25 max_recovery_ms=5270 limit_ms=10000",
+        "JOB-3 profile boundary=after-ack trials=25 max_recovery_ms=6051 limit_ms=10000"
+      ],
+      "failures": [],
+      "command": "$CORE_TEST_BINARY profile_delivery_process_loss --ignored --nocapture"
+    },
     "retention": {
       "name": "q1307-retention.log",
       "sha256": "d6e9a84442c20f3b40eb673d5215d561acb44f4ce846be3d8787ceb2b4ed6ce1",

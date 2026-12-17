@@ -4,30 +4,32 @@ Development snapshot [1307d85a](https://github.com/xxxcess/argos-osint/commit/13
 
 **Verified** means a specific development check passed on this revision. **Partial** links to work that still needs proof. **Open** needs implementation or a run. **External** needs an evaluator, participants or platform access. Only reviewed ledger entries earn points. Each component needs all five mandatory gates and at least 90 points. Extension work cannot replace mandatory gates.
 
-**9 of 55 mandatory gates passed.** Task counts below exclude extensions. The sections include all tasks.
+**49 of 156 mandatory tasks verified (31%).** This percentage counts tasks equally. It measures verification coverage only.
+
+**10 of 55 mandatory gates passed.** Task counts below exclude extensions. The sections include all tasks.
 
 ## Component progress
 
 |Component|Mandatory gates|Evidence points|Verified tasks|Partial|Open|External|
 |---|---:|---:|---:|---:|---:|---:|
-|[Real-world validation](#val)|0/5|Unassessed|0/13|0|1|12|
-|[Jobs and scheduling](#job)|1/5|20/100|7/13|4|2|0|
-|[Dataset ingestion](#ing)|2/5|45/100|6/11|3|0|2|
-|[Dataset Studio](#stu)|1/5|25/100|6/15|5|1|3|
-|[Evidence and provenance](#evd)|1/5|20/100|7/15|4|4|0|
-|[Vigil](#vig)|1/5|20/100|6/15|4|1|4|
-|[Neural model reliability](#mod)|0/5|0/100|3/19|8|6|2|
-|[Assistant](#ast)|1/5|20/100|6/15|3|0|6|
-|[BBK simulation](#bbk)|0/5|Unassessed|1/12|4|6|1|
-|[Native UI and navigation](#ui)|2/5|45/100|6/13|2|1|4|
-|[Packaging and distribution](#pkg)|0/5|Unassessed|0/15|1|4|10|
+|[Real-world validation](#val)|0/5|Unassessed|0/13 (0%)|0|1|12|
+|[Jobs and scheduling](#job)|2/5|40/100|8/13 (62%)|3|2|0|
+|[Dataset ingestion](#ing)|2/5|45/100|6/11 (55%)|3|0|2|
+|[Dataset Studio](#stu)|1/5|25/100|6/15 (40%)|5|1|3|
+|[Evidence and provenance](#evd)|1/5|20/100|7/15 (47%)|4|4|0|
+|[Vigil](#vig)|1/5|20/100|6/15 (40%)|4|1|4|
+|[Neural model reliability](#mod)|0/5|0/100|3/19 (16%)|8|6|2|
+|[Assistant](#ast)|1/5|20/100|6/15 (40%)|3|0|6|
+|[BBK simulation](#bbk)|0/5|Unassessed|1/12 (8%)|4|6|1|
+|[Native UI and navigation](#ui)|2/5|45/100|6/13 (46%)|2|1|4|
+|[Packaging and distribution](#pkg)|0/5|Unassessed|0/15 (0%)|1|4|10|
 
 ## Work by responsibility
 
 |Section|Verified|Partial|Open|External|
 |---|---:|---:|---:|---:|
 |Engineering|0|19|4|0|
-|Regression and replay|47|12|11|0|
+|Regression and replay|48|11|11|0|
 |Performance|1|4|10|5|
 |Platform verification|0|3|0|19|
 |Independent evaluation|0|0|1|18|
@@ -126,13 +128,15 @@ Replay 1,000 jobs with 10 workers and duplicate submissions. Require one termina
 |`publication` · Audit outbox publication and stale writes|Regression and replay|Exactly 1,000 publications, zero duplicates and zero accepted stale or repeated leases|[Verified](replay-receipts.json) · fleetworks-jobs|
 |`submissions` · Replay duplicate SQLite submissions|Regression and replay|Ten workers submit 3,000 requests with exactly 1,000 distinct terminal records|[Verified](replay-receipts.json) · fleetworks-jobs|
 
-### JOB-3 · mandatory · 20 points · unknown
+### JOB-3 · mandatory · 20 points · pass
 
 Inject process loss before and after claim, domain commit and acknowledgement, 25 trials per boundary. Recover within two configured lease intervals. Reject expired or cancelled writes.
 
+> Embedded profile recovery passed 25 trials at each of six process loss boundaries within two leases. Expired and cancelled writes rejected.
+
 |Task|Work|Proof needed|State|
 |---|---|---|---|
-|`boundaries` · Kill the Embedded profile worker at each boundary|Regression and replay|25 trials before and after claim, domain commit and acknowledgement recover within two leases|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/argos-osint-core/src/storage/analysis/tests/jobs_recovery.rs)|
+|`boundaries` · Kill the Embedded profile worker at each boundary|Regression and replay|25 trials before and after claim, domain commit and acknowledgement recover within two leases|[Verified](replay-receipts.json) · process|
 |`stale` · Reject expired and cancelled profile deliveries|Regression and replay|Neither invalid delivery can advance a profile checkpoint|[Verified](replay-receipts.json) · core|
 
 ### JOB-4 · mandatory · 15 points · unknown

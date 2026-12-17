@@ -65,7 +65,7 @@ JOB-1,dashboard,engineering,Cut over dashboard and retention,Dashboard and reten
 JOB-1,shadow,engineering,Compare scheduler reads in shadow mode,"Read-only comparisons reconcile ownership, generation and state before cutover",open,,
 JOB-2,publication,replay,Audit outbox publication and stale writes,"Exactly 1,000 publications, zero duplicates and zero accepted stale or repeated leases",verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 JOB-2,submissions,replay,Replay duplicate SQLite submissions,"Ten workers submit 3,000 requests with exactly 1,000 distinct terminal records",verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
-JOB-3,boundaries,replay,Kill the Embedded profile worker at each boundary,"25 trials before and after claim, domain commit and acknowledgement recover within two leases",partial,crates/argos-osint-core/src/storage/analysis/tests/jobs_recovery.rs,
+JOB-3,boundaries,replay,Kill the Embedded profile worker at each boundary,"25 trials before and after claim, domain commit and acknowledgement recover within two leases",verified,q1307-process.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 JOB-3,stale,replay,Reject expired and cancelled profile deliveries,Neither invalid delivery can advance a profile checkpoint,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 JOB-4,compare,performance,Compare both latencies against the live backend,Both p95 values are at most 110% of the matched baseline,partial,crates/fleetworks-jobs/tests/reliability.rs,
 JOB-4,reconcile,replay,Walk terminal records after restart,SQLite pagination reproduces all terminal states after reopening,verified,q1307-fleetworks-jobs.log,1307d85a7d70ec27eb922063ec301bea54c3aea5

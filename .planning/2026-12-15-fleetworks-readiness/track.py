@@ -83,6 +83,9 @@ def board(gates, ledger, receipts, tasks):
     checks = ledger["checks"]
     mandatory = {k for c in gates.values() for k, v in c["checks"].items() if v["required"]}
     passed = {k for k, v in checks.items() if v["status"] == "pass"}
+    total = sum(i["gate"] in mandatory for i in tasks)
+    done = sum(i["state"] == "verified" and i["gate"] in mandatory for i in tasks)
+    yield f"**{done} of {total} mandatory tasks verified ({done/total:.0%}).** This percentage counts tasks equally. It measures verification coverage only."
     yield f"**{len(passed & mandatory)} of {len(mandatory)} mandatory gates passed.** Task counts below exclude extensions. The sections include all tasks."
     yield "## Component progress"
     yield "|Component|Mandatory gates|Evidence points|Verified tasks|Partial|Open|External|\n|---|---:|---:|---:|---:|---:|---:|"
@@ -92,7 +95,7 @@ def board(gates, ledger, receipts, tasks):
         points = sum(rules[k]["points"] for k in passed & rules.keys())
         label = f"{points}/100" if any(checks[k]["status"] != "unknown" for k in rules) else "Unassessed"
         yield (f"|[{component['name']}](#{code.lower()})|{len(passed & mandatory & rules.keys())}/5|{label}|"
-               f"{counts['verified']}/{counts.total()}|{counts['partial']}|{counts['open']}|{counts['external']}|")
+               f"{counts['verified']}/{counts.total()} ({counts['verified']/counts.total():.0%})|{counts['partial']}|{counts['open']}|{counts['external']}|")
     yield "## Work by responsibility"
     yield "|Section|Verified|Partial|Open|External|\n|---|---:|---:|---:|---:|"
     for lane, title in LANES.items():

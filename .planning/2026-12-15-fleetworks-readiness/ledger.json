@@ -64,11 +64,11 @@
       "actual": "SQLite replay of 3,000 submissions on 10 workers yielded 1,000 terminal jobs and 1,000 unique outbox publications, rejecting stale leases."
     },
     "JOB-3": {
-      "status": "unknown",
-      "revision": "",
-      "reviewer": "",
-      "evidence": "",
-      "actual": ""
+      "status": "pass",
+      "revision": "1307d85a7d70ec27eb922063ec301bea54c3aea5",
+      "reviewer": "Codex development review",
+      "evidence": "replay-receipts.json Linux logs core process",
+      "actual": "Embedded profile recovery passed 25 trials at each of six process loss boundaries within two leases. Expired and cancelled writes rejected."
     },
     "JOB-4": {
       "status": "unknown",

@@ -70,14 +70,26 @@ pub(super) fn traffic(review: &Review<'_>, times: &[u64], w: f32, kit: &Kit) -> 
                 || "Unknown".into(),
                 |t| t.with_timezone(&chrono::Local).format("%-I %p").to_string(),
             );
+        let display = if column < 85.0 {
+            let value = r.display.split_once(' ');
+            value.map_or_else(|| r.display.clone(), |(v, unit)| format!("{v}\n{unit}"))
+        } else {
+            r.display.clone()
+        };
         let node = rune::col()
             .size(column, 218.0)
             .absolute(i as f32 * column, 0.0)
             .child(
-                label(&r.display, 13.0, 550.0, "#EFF5FF", kit)
-                    .absolute(0.0, y - 29.0)
-                    .w(column)
-                    .align(rune::Align::Center),
+                label(
+                    display,
+                    if column < 85.0 { 11.5 } else { 13.0 },
+                    550.0,
+                    "#EFF5FF",
+                    kit,
+                )
+                .absolute(0.0, y - if column < 85.0 { 40.0 } else { 29.0 })
+                .w(column)
+                .align(rune::Align::Center),
             )
             .child(
                 label(stamp, 13.0, 550.0, ACCENT, kit)
@@ -91,6 +103,34 @@ pub(super) fn traffic(review: &Review<'_>, times: &[u64], w: f32, kit: &Kit) -> 
 }
 
 pub(super) fn graph(review: &Review<'_>, root: &str, w: f32, kit: &Kit) -> El {
+    if w < 530.0 {
+        let mut col = rune::col()
+            .w_full()
+            .gap(5.0)
+            .child(label(root, 15.0, 550.0, "#EFF5FF", kit).align(rune::Align::Center));
+        for (i, item) in review.rows.iter().enumerate() {
+            let active = i == review.index();
+            let row = rune::row()
+                .w_full()
+                .min_h(43.0)
+                .radius(6.0)
+                .px(8.0)
+                .center()
+                .fill(hex(if active { "#252A49" } else { "#0A121D" }))
+                .child(
+                    label(
+                        format!("↳   {}   ·   {}", item.name, item.display),
+                        13.0,
+                        550.0,
+                        if active { ACCENT } else { "#EFF5FF" },
+                        kit,
+                    )
+                    .wrap_anywhere(),
+                );
+            col = col.child(target(row, review, i, kit));
+        }
+        return col;
+    }
     let h = (review.rows.len() as f32 * 66.0 + 32.0).max(210.0);
     let mid = h / 2.0;
     let bw = w * 0.25;

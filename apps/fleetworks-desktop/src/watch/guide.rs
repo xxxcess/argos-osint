@@ -64,7 +64,17 @@ impl View<'_> {
                     times.push(h.start_ms);
                     items.push(Item {
                         id: format!("{}-{}", h.subject, h.start_ms),
-                        name: time(h.start_ms),
+                        name: i64::try_from(h.start_ms)
+                            .ok()
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                            .map_or_else(
+                                || "Unknown time".into(),
+                                |t| {
+                                    t.with_timezone(&chrono::Local)
+                                        .format("%b %-d · %-I %p")
+                                        .to_string()
+                                },
+                            ),
                         value: h.received as f64,
                         display: size(h.received),
                         note: format!("Received on {}", h.subject),
@@ -210,9 +220,9 @@ impl View<'_> {
         );
         let width = (self.width - 4.0).min(1138.0);
         let plot = width - if width < 800.0 { 45.0 } else { 85.0 };
-        let visual = if !root.is_empty() && plot >= 530.0 {
+        let visual = if !root.is_empty() {
             Some(super::guide_charts::graph(&review, &root, plot, self.kit))
-        } else if !times.is_empty() && plot >= times.len() as f32 * 85.0 {
+        } else if !times.is_empty() && plot >= times.len() as f32 * 38.0 {
             Some(super::guide_charts::traffic(
                 &review, &times, plot, self.kit,
             ))

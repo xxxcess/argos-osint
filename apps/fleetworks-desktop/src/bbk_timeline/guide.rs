@@ -172,7 +172,11 @@ pub(super) fn replay(
         }
     }
     let plot = if width < 720.0 {
-        rune::col().center().child(board).child(choices.w_full())
+        rune::col()
+            .center()
+            .gap(14.0)
+            .child(board)
+            .child(choices.w_full())
     } else {
         rune::row()
             .center()

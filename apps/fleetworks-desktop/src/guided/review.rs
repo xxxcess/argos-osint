@@ -326,7 +326,11 @@ impl Review<'_> {
                     kit,
                     move |s, _| surface.edit(s, |g| g.choices = !g.choices),
                 )
-                .max_w(204.0)
+                .max_w(if compact {
+                    (w - 165.0).clamp(95.0, 204.0)
+                } else {
+                    204.0
+                })
                 .expanded(v.choices),
             )
             .child(label(

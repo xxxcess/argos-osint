@@ -378,18 +378,20 @@ class WorkflowAndGuiContractTests(unittest.TestCase):
                 if "native-ui" not in expanded:
                     continue
                 scenes = re.findall(r"(?:^|\s)--scene(?:\s+|=)(\S+)", expanded)
+                scripts = re.findall(r"(?:^|\s)--script(?:\s+|=)(\S+)", expanded)
                 sizes = re.findall(r"(?:^|\s)--size(?:\s+|=)(\S+)", expanded)
                 scales = re.findall(r"(?:^|\s)--scale(?:\s+|=)(\S+)", expanded)
                 if not scenes:
                     continue
                 checked += 1
-                total = len(scenes) * len(sizes) * max(len(scales), 1)
+                total = (len(scenes) + len(scripts)) * len(sizes) * max(len(scales), 1)
                 with self.subTest(workflow=workflow.name, line=lineno):
                     self.assertGreater(len(sizes), 0)
                     self.assertLessEqual(
-                        total, 128,
+                        total, native.MAX_CASES,
                         f"{workflow.name}:{lineno} requests {total} captures "
-                        f"({len(scenes)} scenes x {len(sizes)} sizes x {max(len(scales), 1)} scales > 128)",
+                        f"({len(scenes)} scenes + {len(scripts)} scripts) x {len(sizes)} sizes "
+                        f"x {max(len(scales), 1)} scales > {native.MAX_CASES}",
                     )
         self.assertGreater(checked, 0, "Expected to verify at least one native-ui workflow invocation")
 

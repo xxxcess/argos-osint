@@ -2,7 +2,7 @@
   "events": [
     { "t": 0.05, "focus": true },
     { "t": 0.1, "type": "click", "key": "search-back" },
-    { "t": 0.25, "type": "click", "key": "search-category-actors" },
+    { "t": 0.25, "type": "click", "key": "studio-source-actors" },
     { "t": 0.4, "type": "click", "key": "actor-search/value/input" },
     { "t": 0.54, "type": "key", "name": "a", "cmd": true },
     { "t": 0.6, "type": "key", "name": "Backspace" },

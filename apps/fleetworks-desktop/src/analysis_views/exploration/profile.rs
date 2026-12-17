@@ -205,7 +205,12 @@ pub(super) fn view(
         .min_w(0.0)
         .gap(if wide { 18.0 } else { 10.0 });
     if slide == map {
-        detail = detail.child(lesson_heading("Which fields belong to this source?", kit));
+        let question = "Which fields belong to this source?";
+        detail = detail.child(if wide {
+            lesson_heading(question, kit)
+        } else {
+            title_label(question, kit)
+        });
         if let Some(graph) = visuals::graph_with_selection(
             &nodes,
             &edges,

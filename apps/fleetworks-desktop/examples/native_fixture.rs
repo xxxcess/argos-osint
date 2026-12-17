@@ -1042,6 +1042,8 @@ mod native {
         detail.activity_actions_available = true;
         let row = detail.job.clone();
         jobs_scenes::install(state, vec![row]);
+        // Keep background reads from replacing the synthetic triage connection during replay.
+        state.fixture_effect = None;
     }
 
     fn inbox_notice_actions(state: &mut State, phase: QaPhase) {
@@ -1074,6 +1076,8 @@ mod native {
         previous.response_time_ms = Some(3_420);
         state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(previous));
         state.fixture_show_triage_job_notice();
+        // Keep background reads from replacing the synthetic triage connection during replay.
+        state.fixture_effect = None;
     }
 
     fn inbox_qa_busy_retry(state: &mut State) {

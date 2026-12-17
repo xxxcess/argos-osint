@@ -28,7 +28,6 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 use crate::views::scroll;
-use crate::workspace_navigation::WorkspacePanes;
 
 pub(super) fn row() -> El {
     rune::row()
@@ -147,12 +146,7 @@ impl View<'_> {
     }
 
     pub(super) fn plot_width(&self) -> f32 {
-        let width = if self.width >= 800.0 {
-            self.width - 318.0
-        } else {
-            self.width
-        };
-        (width - 32.0).min(1000.0)
+        (self.width - 32.0).min(1000.0)
     }
 
     pub(super) fn columns(&self, left: El, right: El) -> El {
@@ -551,6 +545,25 @@ impl View<'_> {
         {
             body = body.child(quiet("Learning a baseline for this interface.", self.kit));
         }
+        let stage = match self.screen {
+            Screen::Warnings | Screen::Files | Screen::Network => Some(0),
+            Screen::Studio => Some(1),
+            Screen::Investigation | Screen::Graph => Some(2),
+            Screen::Replay => Some(3),
+            Screen::Tools | Screen::Settings => None,
+        };
+        if let Some(stage) = stage {
+            body = body.child(
+                crate::guided::steps(
+                    &["Observe", "Patterns", "Investigate", "Replay"],
+                    stage,
+                    self.kit,
+                )
+                .key("watch-guided-steps"),
+            );
+        } else {
+            body = body.children(self.inspector());
+        }
         if self.screen == Screen::Warnings && self.state.watch.workspace {
             return body.child(self.current_workspace());
         }
@@ -566,7 +579,7 @@ impl View<'_> {
             Screen::Settings => self.settings(),
         })
     }
-    fn inspector(&self) -> Option<El> {
+    pub(super) fn inspector(&self) -> Option<El> {
         if !self.state.vigil_inspector_open() {
             return None;
         }
@@ -608,18 +621,18 @@ impl View<'_> {
             }
         };
         let source = quiet(source, self.kit).wrap_anywhere();
-        Some(evidence_inspector::view(
-            if self.state.vigil_inspector_returns_to_inbox() {
-                "Back to Inbox"
-            } else {
-                "Back to Vigil"
-            },
-            source,
-            evidence,
-            State::return_from_vigil_inspector,
-            self.preferences,
-            self.kit,
-        ))
+        let label = if self.state.vigil_inspector_returns_to_inbox() {
+            "Back to Inbox"
+        } else {
+            "Back to Vigil"
+        };
+        let close = self.button(
+            ActionButton::new(label)
+                .key(evidence_inspector::RETURN_KEY)
+                .on_press_tx(State::return_from_vigil_inspector),
+        );
+        let body = stack().child(row().child(close).child(source)).child(evidence);
+        Some(crate::guided::evidence(body, self.kit).key("evidence-inspector"))
     }
 }
 
@@ -668,15 +681,6 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let empty = Snapshot::default();
     let window = cx.layout_size("app-shell").map_or(1180.0, |size| size[0]);
     let workspace = cx.layout_size("main-area").map_or(window, |size| size[0]);
-    let panes = WorkspacePanes::measure(window, workspace, state.vigil_inspector_open());
-    let width = if matches!(
-        panes,
-        WorkspacePanes::All | WorkspacePanes::ResultAndInspector
-    ) {
-        workspace - crate::workspace_navigation::INSPECTOR_WIDTH
-    } else {
-        workspace
-    };
     let view = View {
         state,
         kit,
@@ -685,29 +689,9 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         preferences: state
             .accessibility
             .for_view(state.fixture, cx.is_reduced_motion()),
-        width: (width - 40.0).max(200.0),
-    };
-    let inspector = view.inspector();
-    let inspector = if panes == WorkspacePanes::FocusedInspector {
-        match inspector {
-            Some(inspector) => return inspector.grow(1.0).h_full(),
-            None => None,
-        }
-    } else {
-        inspector
+        width: (workspace - 40.0).max(200.0),
     };
     let offset = Rc::clone(&state.watch.scroll);
-    let content = scroll(view.content(), SCROLL)
-        .on_scroll_offset(move |position| offset.set(position.offset[1]));
-    if let Some(inspector) = inspector {
-        rune::row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(8.0)
-            .child(content.grow(1.0).min_w(0.0))
-            .child(inspector.w(crate::workspace_navigation::INSPECTOR_WIDTH))
-    } else {
-        content
-    }
+    scroll(view.content(), SCROLL)
+        .on_scroll_offset(move |position| offset.set(position.offset[1]))
 }

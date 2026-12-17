@@ -328,6 +328,10 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     crate::views::scroll(body, "bbk-data-scroll")
 }
 
+pub(crate) fn replay_steps(active: usize, kit: &Kit) -> El {
+    crate::guided::steps(&["Sessions", "Replay", "Decisions", "Laboratory"], active, kit)
+}
+
 fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let destination = state.page == Page::Bbk;
     let mut body = rune::col()
@@ -362,7 +366,8 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     )
                 })),
         )
-        .children(destination.then(|| bbk_views::classic_actions(state, preferences, kit)));
+        .children(destination.then(|| bbk_views::classic_actions(state, preferences, kit)))
+        .children((!destination).then(|| replay_steps(0, kit)));
     match &state.bbk.sessions {
         Load::Idle | Load::Pending | Load::Loading => {
             body = body.child(quiet("Loading games…", kit).key("bbk-sessions-loading"));
@@ -406,11 +411,9 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 } else {
                     String::new()
                 };
-                let date = row
-                    .created_at
-                    .get(..16)
-                    .unwrap_or(&row.created_at)
-                    .replace('T', " ");
+                let date = chrono::DateTime::parse_from_rfc3339(&row.created_at)
+                    .map(|date| crate::guided::local_time(date.timestamp_millis()))
+                    .unwrap_or_else(|_| "Date unavailable".into());
                 list = list.child(
                     rune::col()
                         .key(format!("bbk-session-{}", row.session))
@@ -723,11 +726,17 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let footer_jump = timeline
         .jumping
         .then(|| jump_picker(timeline, compact, preferences, kit));
+    let reviewing = timeline.details_only
+        || timeline.preview_route.is_some()
+        || timeline.decision_revision.is_some();
+    let step = 1 + usize::from(reviewing);
+    let show_steps = !compact && !timeline.board_focused;
     let mut body = rune::col()
         .key("bbk-timeline")
         .w_full()
         .gap(if compact { 8.0 } else { 12.0 })
         .child(header)
+        .children(show_steps.then(|| replay_steps(step, kit)))
         .children(top_tools)
         .children(timeline.unavailable_turn.map(|turn| {
             quiet(format!("Turn {turn} is unavailable in this view."), kit)
@@ -1183,7 +1192,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         };
         log = log.child(quiet(empty, kit));
     }
-    let inspector = material::glass_panel(
+    let decision = material::glass_panel(
         rune::col()
             .key("bbk-replay-inspector")
             .role("region")
@@ -1192,9 +1201,28 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             .min_w(0.0)
             .padding(10.0)
             .radius(10.0)
+            .child(review.card(preferences, kit)),
+        preferences,
+    );
+    // The decision preview can change the board. Anchor outcomes and events
+    // to the recorded frame, never to a projected alternative.
+    let evidence = crate::guided::evidence(
+        rune::col()
+            .key("bbk-turn-evidence")
+            .w_full()
+            .min_w(0.0)
             .gap(8.0)
-            .child(review.card(preferences, kit))
             .child(heading("Recorded outcome", kit).role("heading"))
+            .child(quiet(
+                format!("Turn {} · {}", turn.turn, turn_source(turn)),
+                kit,
+            ))
+            .children(preview.is_some().then(|| {
+                quiet(
+                    "These events belong to the saved turn. Alternative moves have no recorded outcome.",
+                    kit,
+                )
+            }))
             .children(
                 turn.unit
                     .as_deref()
@@ -1202,29 +1230,34 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     .map(|unit| bbk_narration::profile(&scope, unit, frame.autopilot.available)),
             )
             .child(log),
-        preferences,
+        kit,
     );
     if docked {
-        return body.child(
-            rune::row()
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(playback.child(replay_actions).children(footer_jump))
-                .child(
-                    rune::col()
-                        .w(sidecar_width)
-                        .gap(8.0)
-                        .child(overview)
-                        .child(inspector),
-                ),
-        );
+        let visual = rune::row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(playback)
+            .child(
+                rune::col()
+                    .w(sidecar_width)
+                    .gap(8.0)
+                    .child(overview)
+                    .child(decision),
+            );
+        return body
+            .child(visual)
+            .child(replay_actions)
+            .children(footer_jump)
+            .child(evidence);
     }
     if timeline.details_only {
         return body
+            .child(replay_steps(step, kit))
+            .child(decision)
+            .child(evidence)
             .child(replay_actions)
-            .children(footer_jump)
-            .child(inspector);
+            .children(footer_jump);
     }
     let body = if compact_sidecar {
         body.child(
@@ -1239,7 +1272,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         body.child(playback).child(overview)
     };
     body.children(footer_tools)
+        .child(replay_steps(step, kit))
+        .child(decision)
+        .child(evidence)
         .child(replay_actions)
         .children(footer_jump)
-        .child(inspector)
 }

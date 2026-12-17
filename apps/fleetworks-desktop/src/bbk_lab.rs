@@ -232,7 +232,11 @@ pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .build(kit, preferences, None),
     );
 
-    let mut body = rune::col().key("bbk-laboratory").child(header);
+    let mut body = rune::col()
+        .key("bbk-laboratory")
+        .gap(8.0)
+        .child(header)
+        .child(crate::bbk_timeline::replay_steps(3, kit));
     if let Some(error) = lab.error {
         body = body.child(line(error, kit).color(StatusTone::Warn.fg()).role("alert"));
         if lab.report.is_some() {

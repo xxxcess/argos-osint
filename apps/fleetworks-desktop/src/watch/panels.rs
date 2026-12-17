@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use chrono::DateTime;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
@@ -35,20 +34,20 @@ use crate::views::line;
 use crate::views::quiet;
 
 pub(super) fn time(ms: u64) -> String {
-    i64::try_from(ms)
-        .ok()
-        .and_then(DateTime::from_timestamp_millis)
-        .map_or_else(
-            || "Unknown time".into(),
-            |date| date.format("%b %d, %Y %H:%M:%S UTC").to_string(),
-        )
+    i64::try_from(ms).map_or_else(|_| "Unknown time".into(), crate::guided::local_time)
 }
 
 pub(super) fn size(bytes: u64) -> String {
-    match bytes {
-        0..=999 => format!("{bytes} B"),
-        1000..=999_999 => format!("{:.1} KB", bytes as f64 / 1000.0),
-        _ => format!("{:.2} MB", bytes as f64 / 1_000_000.0),
+    crate::guided::size(bytes)
+}
+
+// Keep one scale across a chart so each mark remains comparable.
+fn traffic_scale(peak: u64) -> (&'static str, f64) {
+    match peak {
+        0..=999 => ("B", 1.0),
+        1000..=999_999 => ("KB", 1_000.0),
+        1_000_000..=999_999_999 => ("MB", 1_000_000.0),
+        _ => ("GB", 1_000_000_000.0),
     }
 }
 
@@ -258,7 +257,10 @@ impl View<'_> {
                     ActionButton::new(label)
                         .key(format!("watch-page-{label}"))
                         .disabled(disabled)
-                        .on_press(move |state: &mut State| {
+                        .on_press_tx(move |state: &mut State, tx| {
+                            if let Some(InspectorTarget::Interval { .. }) = state.watch.inspector {
+                                state.close_vigil_inspector(tx);
+                            }
                             if replay {
                                 state.watch.replay.offset = offset;
                             } else {
@@ -365,13 +367,16 @@ impl View<'_> {
                     .filter(|r| r.kind == Kind::Interface && r.subject == latest.subject)
                     .take(6)
                     .collect();
+                let peak = observations.iter().map(|r| r.sent).max().unwrap_or(0);
+                let (unit, scale) = traffic_scale(peak);
                 let marks = observations
                     .iter()
                     .map(|record| {
-                        ChartMark::new(
+                        ChartMark::numeric(
                             format!("#{} · {}s", record.id, record.duration_ms / 1000),
-                            record.sent.into(),
+                            record.sent as f64 / scale,
                         )
+                        .expect("scaled u64 traffic is finite")
                     })
                     .collect();
                 let ids: Vec<_> = observations.iter().map(|record| record.id).collect();
@@ -380,7 +385,7 @@ impl View<'_> {
                     .position(|id| Some(*id) == self.state.watch.selected);
                 let data = ChartData::new(
                     ChartKind::Bars,
-                    "Bytes sent per observed interval · newest first",
+                    format!("{unit} sent per observed interval · newest first"),
                     marks,
                 );
                 left = left
@@ -445,8 +450,12 @@ impl View<'_> {
             Screen::Replay,
             None,
         ));
-        left = left.child(self.records(title, &records, Screen::Investigation));
-        self.columns(self.panel(left), self.panel(right))
+        left = left
+            .children(self.inspector())
+            .child(self.records(title, &records, Screen::Investigation));
+        stack()
+            .child(self.panel(left))
+            .child(crate::guided::evidence(right, kit))
     }
 
     fn coverage(&self) -> El {
@@ -828,7 +837,9 @@ impl View<'_> {
         };
         let related = self.related(record);
         let mut left = if self.screen == Screen::Graph {
-            self.graph(record, &related)
+            self.graph(record, &related).children(self.inspector())
+        } else if let Some(evidence) = self.inspector() {
+            stack().child(evidence)
         } else {
             self.evidence(record)
         };
@@ -870,7 +881,9 @@ impl View<'_> {
         if record.eligible().len() > 1 {
             right = right.child(self.checks(record));
         }
-        self.columns(self.panel(left), self.panel(right))
+        stack()
+            .child(self.panel(left))
+            .child(crate::guided::evidence(right, self.kit))
     }
 
     pub(super) fn record_unavailable(&self) -> El {
@@ -943,7 +956,7 @@ impl View<'_> {
             .or_else(|| hours.last().map(|h| h.subject.as_str()));
         let mut left = stack()
             .child(heading("Traffic by hour", kit))
-            .child(quiet("UTC · Gaps indicate unobserved time.", kit));
+            .child(quiet("Local time · Gaps indicate unobserved time.", kit));
         left = left.child(quiet(TRAFFIC_SCOPE, kit));
         if let Some(subject) = focus {
             let mut subjects = Vec::new();
@@ -963,9 +976,13 @@ impl View<'_> {
                                 } else {
                                     MetalFinish::Gunmetal
                                 })
-                                .on_press(move |s: &mut State| {
+                                .on_press_tx(move |s: &mut State, tx| {
+                                    if let Some(InspectorTarget::Interval { .. }) = s.watch.inspector
+                                    {
+                                        s.close_vigil_inspector(tx);
+                                    }
                                     s.watch.offset = 0;
-                                    s.watch.interface = Some(name.clone())
+                                    s.watch.interface = Some(name.clone());
                                 }),
                         )
                     },
@@ -979,24 +996,27 @@ impl View<'_> {
             let (body, start) = self.paginate(left, history.len(), 8);
             left = body;
             let samples = &history[start..(start + 8).min(history.len())];
+            let peak = samples
+                .iter()
+                .map(|h| h.received.max(h.sent))
+                .max()
+                .unwrap_or(0);
+            let (unit, scale) = traffic_scale(peak);
             let marks = samples
                 .iter()
                 .rev()
                 .map(|hour| {
-                    let label = i64::try_from(hour.start_ms)
-                        .ok()
-                        .and_then(DateTime::from_timestamp_millis)
-                        .map_or_else(
-                            || "Unknown time".into(),
-                            |date| date.format("%b %d %H:%M").to_string(),
-                        );
-                    // Paired charts draw the comparison first (open circle).
-                    let mut mark = ChartMark::new(label, hour.received.into());
-                    mark.comparison = Some(hour.sent.into());
+                    let label = time(hour.start_ms);
+                    let value = |bytes: u64| {
+                        serde_json::Number::from_f64(bytes as f64 / scale)
+                            .expect("scaled u64 traffic is finite")
+                    };
+                    let mut mark = ChartMark::new(label, value(hour.received));
+                    mark.comparison = Some(value(hour.sent));
                     mark
                 })
                 .collect();
-            let mut data = ChartData::new(ChartKind::Paired, "Measured bytes", marks);
+            let mut data = ChartData::new(ChartKind::Paired, unit, marks);
             data.comparison_labels = Some(["Sent".into(), "Received".into()]);
             let intervals: Vec<_> = samples
                 .iter()
@@ -1024,6 +1044,7 @@ impl View<'_> {
                     kit,
                 ),
             );
+            left = left.children(self.inspector());
             for hour in samples {
                 let start_ms = hour.start_ms;
                 let interface = hour.subject.clone();
@@ -1058,7 +1079,9 @@ impl View<'_> {
                     ));
             }
         } else {
-            left = left.child(quiet("Waiting for the first measured interval.", kit));
+            left = left
+                .child(quiet("Waiting for the first measured interval.", kit))
+                .children(self.inspector());
         }
         let mut hosts = BTreeMap::new();
         let mut digests = BTreeMap::new();
@@ -1124,7 +1147,8 @@ impl View<'_> {
         }
         right = right.child(self.link("watch-studio-files", "Inspect files", Screen::Files, None));
         let patterns = stack()
-            .child(self.columns(self.panel(left), self.panel(right)))
+            .child(self.panel(left))
+            .child(crate::guided::evidence(right, kit))
             .children(finding.is_none().then(|| {
                 self.link(
                     "watch-history-decision",
@@ -1138,7 +1162,7 @@ impl View<'_> {
                 let related = self.related(record);
                 let history = stack()
                     .child(heading("Observation history", kit))
-                    .child(self.evidence(record))
+                    .children((!self.state.vigil_inspector_open()).then(|| self.evidence(record)))
                     .children(self.request_history(record))
                     .children(self.missing_related(record, related.len()));
                 let decisions = stack().child(self.decision(record)).child(self.link(
@@ -1148,7 +1172,8 @@ impl View<'_> {
                     Some(record.id),
                 ));
                 stack()
-                    .child(self.columns(self.panel(history), self.panel(decisions)))
+                    .child(self.panel(history))
+                    .child(crate::guided::evidence(decisions, kit))
                     .child(patterns)
             }
             None if finding.is_some() => stack().child(self.record_unavailable()).child(patterns),

@@ -66,7 +66,9 @@ impl View<'_> {
                     }),
                 ),
             );
-        let mut result = stack().child(self.observation_timeline(&records).key("watch-overview"));
+        let mut result = stack()
+            .child(self.observation_timeline(&records).key("watch-overview"))
+            .children(self.inspector());
         if !self.state.vigil_inspector_open() && !records.is_empty() {
             let preview = self.warning_preview(&records);
             let activity = self.current_measurements();

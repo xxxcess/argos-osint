@@ -646,8 +646,8 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
 }
 
 fn observation_timestamp(at_ms: u64) -> Option<String> {
-    let timestamp = chrono::DateTime::from_timestamp_millis(i64::try_from(at_ms).ok()?)?;
-    Some(timestamp.to_rfc3339())
+    let timestamp = i64::try_from(at_ms).ok()?;
+    Some(crate::guided::local_time(timestamp))
 }
 
 impl State {

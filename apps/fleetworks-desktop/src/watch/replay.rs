@@ -228,6 +228,7 @@ impl View<'_> {
                 None => self.record_unavailable(),
             });
         }
+        body = body.children(self.inspector());
         let mut filters = row()
             .child(
                 rune_kit::TextInput::new(&replay.search)

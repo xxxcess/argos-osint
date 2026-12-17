@@ -1,5 +1,6 @@
 //! Visual stages and evidence for a pinned dataset revision.
 
+mod combined;
 mod lessons;
 mod profile;
 
@@ -46,7 +47,7 @@ use crate::views::count_with_total;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
-use crate::workspace_navigation::{WorkspacePanes, NAVIGATOR_WIDTH, WINDOW_PADDING};
+use crate::workspace_navigation::{WorkspacePanes, WINDOW_PADDING};
 
 use super::counts;
 use super::visuals;
@@ -99,7 +100,6 @@ pub(super) fn page(
     cx: &Cx<State>,
     preferences: ViewPreferences,
     kit: &Kit,
-    layers: &mut Vec<El>,
 ) -> Option<El> {
     let exploration = state
         .analysis
@@ -190,77 +190,6 @@ pub(super) fn page(
             layout,
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
         );
-    let inspector = snapshot.and_then(|snapshot| {
-        if !state.studio_inspector_open() || state.analysis.product_modal.is_some() {
-            return None;
-        }
-        let phase = exploration
-            .review_phase
-            .unwrap_or_else(|| Phase::current(&snapshot.run));
-        let candidates = stage_findings(snapshot, phase);
-        let &(index, finding) = candidates.get(exploration.review_step)?;
-        let (evidence, saved) = evidence_content(
-            snapshot,
-            index,
-            finding,
-            &exploration.studio,
-            preferences,
-            kit,
-        );
-        let source = quiet(
-            format!(
-                "{} · Revision {} · Run {}",
-                snapshot.context.source_title, snapshot.run.scope.revision, snapshot.run.job_id
-            ),
-            kit,
-        )
-        .key("analysis-studio-evidence-source")
-        .wrap_anywhere();
-        let height = cx
-            .layout_size("native-canvas")
-            .map_or(480.0, |size| size[1]);
-        Some(
-            rune::col()
-                .key("evidence-inspector")
-                .padding(14.0)
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(source)
-                .child(
-                    crate::views::scroll_contents(evidence, "evidence-inspector-scroll")
-                        .h((height - 244.0).clamp(100.0, 480.0)),
-                )
-                .child(
-                    rune::row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(
-                            ActionButton::new("Back to analysis")
-                                .key(evidence_inspector::RETURN_KEY)
-                                .icon(&icons::CHEVRON_LEFT)
-                                .on_press_tx(State::close_studio_inspector)
-                                .build(kit, preferences, None),
-                        )
-                        .children(saved),
-                ),
-        )
-    });
-    if let Some(body) = inspector {
-        layers.extend(ui_components::dialog_layers(
-            "analysis-evidence",
-            "Evidence",
-            680.0,
-            body,
-            true,
-            State::close_studio_inspector,
-            preferences,
-            kit,
-            ui_components::DialogStyle::Lesson,
-        ));
-    }
     let body = if let Some(snapshot) = snapshot {
         body.child(progress(
             state,
@@ -624,8 +553,7 @@ fn progress(
     let chosen = candidates.get(step).copied();
     let compact_result = width < 690.0 && chosen.is_some();
     let sidebar = sidebar && !candidates.is_empty();
-    let navigator_space = if sidebar { NAVIGATOR_WIDTH + 8.0 } else { 0.0 };
-    let visual_width = (width - navigator_space - 12.0).clamp(220.0, 1024.0);
+    let visual_width = (width - 12.0).clamp(220.0, 1024.0);
     let profile_view =
         matches!(selected, Phase::Initialize | Phase::Explore) && candidates.is_empty();
     let lens_focus = (selected == Phase::Publish && has_next_lens)
@@ -760,24 +688,11 @@ fn progress(
     .key(format!("analysis-studio-stage-{}-{step}", selected.key()))
     .animated_changes()
     .transition(transition);
-    let workspace = rune::row()
+    let workspace = rune::col()
         .key("analysis-studio-workspace")
-        .gap(8.0)
         .w_full()
         .min_w(0.0)
-        .children(sidebar.then(|| {
-            step_rail(
-                snapshot,
-                selected,
-                &candidates,
-                step,
-                &exploration.studio,
-                preferences,
-                kit,
-            )
-            .w(NAVIGATOR_WIDTH)
-        }))
-        .child(stage.grow(1.0));
+        .child(stage);
     let title = rune::col()
         .min_w(146.0)
         .grow(1.0)
@@ -890,7 +805,7 @@ fn progress(
     let show_run_navigation =
         !compact_result || exploration.studio.show_menu || exploration.retrying_start();
     let focus_action = ActionButton::new(if exploration.studio.focus {
-        "Show panels"
+        "Show findings"
     } else {
         "Focus"
     })
@@ -1148,7 +1063,7 @@ fn finding_key(step: usize) -> String {
 fn select_step(phase: Phase, step: usize, sidebar: bool) -> impl Fn(&mut State, &mut Tx) + Copy {
     move |state, tx| {
         state.select_studio_finding(phase, step, tx);
-        // The compact list closes on selection, while the rail stays visible.
+        // The compact list closes on selection, while the wide controls stay visible.
         if sidebar {
             focus_control(tx, &finding_key(step));
         } else {
@@ -1194,7 +1109,12 @@ fn step_links(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let mut list = rune::col()
+    let layout = if sidebar {
+        rune::row().flex_wrap().center_y()
+    } else {
+        rune::col()
+    };
+    let mut list = layout
         .w_full()
         .min_w(0.0)
         .gap(5.0)
@@ -1212,7 +1132,7 @@ fn step_links(
         {
             continue;
         }
-        // The narrow rail otherwise clips every "Distribution of …" before the field name.
+        // Bounded finding buttons otherwise clip every "Distribution of …" before the field name.
         let label = if sidebar && finding.stage == Stage::Extract {
             title
                 .strip_prefix("Distribution of ")
@@ -1221,27 +1141,29 @@ fn step_links(
         } else {
             &title
         };
-        list = list.child(
-            finding_button(
-                ActionButton::new(label)
-                    .key(finding_key(step))
-                    .icon(&icons::OBSERVE)
-                    .truncate_label()
-                    .finish(if step == selected {
-                        MetalFinish::Gunmetal
-                    } else {
-                        MetalFinish::ObsidianPill
-                    }),
-                select_step(phase, step, sidebar),
-                !sidebar,
-                preferences,
-                kit,
-            )
-            .label(title)
-            .checked(step == selected)
-            .w_full()
-            .help(finding.title.clone()),
-        );
+        let button = finding_button(
+            ActionButton::new(label)
+                .key(finding_key(step))
+                .icon(&icons::OBSERVE)
+                .truncate_label()
+                .finish(if step == selected {
+                    MetalFinish::Gunmetal
+                } else {
+                    MetalFinish::ObsidianPill
+                }),
+            select_step(phase, step, sidebar),
+            !sidebar,
+            preferences,
+            kit,
+        )
+        .label(title)
+        .checked(step == selected)
+        .help(finding.title.clone());
+        list = list.child(if sidebar {
+            button.max_w(FIELD_ACTION_MAX_WIDTH)
+        } else {
+            button.w_full()
+        });
     }
     list.children((query.is_empty() && findings.len() > 1).then(|| {
         let can_go_back = selected > 0;
@@ -1281,8 +1203,9 @@ fn step_rail(
 ) -> El {
     let mut rail = rune::col()
         .key("analysis-studio-step-rail")
+        .w_full()
         .min_w(0.0)
-        .gap(10.0);
+        .gap(6.0);
     if !findings.is_empty() {
         let search = rune_kit::TextInput::new(&view.findings_query)
             .label("Search findings")
@@ -1301,8 +1224,13 @@ fn step_rail(
             .key("analysis-studio-findings-search");
         let query = view.findings_query.text.trim().to_lowercase();
         rail = rail
-            .child(section_name("Findings & sources", kit))
-            .child(search)
+            .child(
+                rune::row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(section_name("Findings & sources", kit))
+                    .child(search.grow(1.0).min_w(0.0)),
+            )
             .child(step_links(
                 phase,
                 findings,
@@ -1313,8 +1241,10 @@ fn step_rail(
                 kit,
             ));
     }
-    rail = rail
-        .child(section_name("Dataset", kit))
+    let mut sources = rune::row()
+        .flex_wrap()
+        .center_y()
+        .gap(6.0)
         .child(
             ActionButton::new("Source details")
                 .key("analysis-studio-source")
@@ -1331,20 +1261,8 @@ fn step_rail(
                 })
                 .build(kit, preferences, None),
         );
-    if phase == Phase::Explore {
-        rail = rail.child(section_name("Fields", kit)).child(
-            snapshot
-                .context
-                .observed_fields
-                .iter()
-                .take(8)
-                .fold(rune::col().gap(6.0), |fields, field| {
-                    fields.child(quiet(&field.name, kit).wrap_anywhere())
-                }),
-        );
-    }
     if snapshot.publication.is_some() {
-        rail = rail
+        sources = sources
             .child(
                 ActionButton::new("Evidence path")
                     .key("analysis-studio-provenance")
@@ -1361,7 +1279,7 @@ fn step_rail(
                 kit,
             ));
     }
-    super::panel(rail, preferences)
+    rail.child(sources)
 }
 
 fn evidence_block(label: &str, value: String, note: String, accent: bool, kit: &Kit) -> El {
@@ -1531,6 +1449,11 @@ fn finding_step(
             .expanded(view.show_findings),
         );
     }
+    if sidebar {
+        content = content.child(step_rail(
+            snapshot, phase, candidates, step, view, preferences, kit,
+        ));
+    }
     content = content.child(topline);
     if view.show_findings && !sidebar {
         content = content.child(step_links(
@@ -1568,18 +1491,7 @@ fn finding_step(
     )
     .wrap_anywhere();
     let review = || crate::studio_workspace::review_action(state, run, finding, preferences, kit);
-    let method = || {
-        rune::col()
-            .gap(6.0)
-            .min_w(0.0)
-            .w_full()
-            .child(details(exploration, snapshot, kit))
-            .children(
-                exploration
-                    .details
-                    .then(|| quiet(&finding.method, kit).wrap_anywhere()),
-            )
-    };
+    let method = || details(exploration, snapshot, kit);
 
     if phase == Phase::Verify {
         content = content.child(lessons::verification(snapshot, finding, width, kit));
@@ -1592,25 +1504,63 @@ fn finding_step(
                     .and_then(|chart| period_summary(chart, width, kit)),
             );
         }
-        content = content.child(finding_visual(
-            snapshot,
-            phase,
-            candidates,
-            step,
-            index,
-            finding,
-            width,
-            sidebar,
-            view,
-            preferences,
-            kit,
-        ));
+        let comparison = combined::view(candidates, step, phase, view, width, preferences, kit);
+        let combined = view.combine_fields && comparison.is_some();
+        content = content.children(comparison);
+        if !combined {
+            content = content.child(finding_visual(
+                snapshot,
+                phase,
+                candidates,
+                step,
+                index,
+                finding,
+                width,
+                sidebar,
+                view,
+                preferences,
+                kit,
+            ));
+        }
+    }
+    let expanded = state.studio_inspector_open() && state.analysis.product_modal.is_none();
+    let mut support = rune::col().w_full().min_w(0.0).gap(6.0);
+    if expanded {
+        let (details, saved) = evidence_content(snapshot, index, finding, view, preferences, kit);
+        support = support
+            .key("evidence-inspector")
+            .child(
+                rune::row()
+                    .center_y()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .child(
+                        ActionButton::new("Back to analysis")
+                            .key(evidence_inspector::RETURN_KEY)
+                            .icon(&icons::CHEVRON_LEFT)
+                            .on_press_tx(State::close_studio_inspector)
+                            .build(kit, preferences, None),
+                    )
+                    .children(saved),
+            )
+            .child(source_identity.key("analysis-studio-evidence-source"))
+            .child(details);
+    } else {
+        support = support
+            .child(line(&finding.method, kit).wrap_anywhere())
+            .children(
+                finding
+                    .limitations
+                    .iter()
+                    .map(|limit| quiet(limit, kit).wrap_anywhere()),
+            )
+            .children(exploration.details.then_some(source_identity));
     }
     content = content
-        .children(exploration.details.then_some(source_identity))
+        .child(crate::guided::evidence(support, kit).key("studio-inline-evidence"))
         .child(review())
         .child(method());
-    let evidence = ActionButton::new("Evidence")
+    let evidence = ActionButton::new("View records")
         .key(EVIDENCE_KEY)
         .icon(&icons::SOURCES)
         .on_press_tx(|state: &mut State, tx| {
@@ -1619,18 +1569,11 @@ fn finding_step(
             }
         })
         .build(kit, preferences, None);
-    content
-        .child(if phase == Phase::Publish {
-            lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)
-        } else {
-            evidence
-        })
-        .children(
-            finding
-                .limitations
-                .iter()
-                .map(|limit| quiet(limit, kit).wrap_anywhere()),
-        )
+    content.child(if phase == Phase::Publish {
+        lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)
+    } else {
+        evidence
+    })
 }
 
 fn paired_group(chart: &ChartData) -> Option<&str> {

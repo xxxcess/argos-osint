@@ -3240,14 +3240,16 @@ mod tests {
         let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
         assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
         assert!(runtime.find("analysis-studio-workspace").is_some());
-        assert!(runtime.find("analysis-evidence-dialog").is_some());
+        assert!(runtime.find("analysis-evidence-dialog").is_none());
+        assert!(runtime.find("studio-inline-evidence").is_some());
+        assert!(runtime.find("analysis-chart-0").is_some());
         assert!(runtime.find("evidence-inspector-evidence").is_none());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some("analysis-studio-evidence-source")
                 && element.text.as_deref().is_some_and(|text| {
                     text.starts_with("delivery_events.csv · Revision fixture-03 · Run ")
                 })
-                && element.rect == element.visible
+                && element.rect[2] > 0.0
         }));
         for distinct_period in [
             "Aug 17 · 324000 minutes total · 6000 eligible rows",
@@ -3261,7 +3263,7 @@ mod tests {
                 "{distinct_period}"
             );
         }
-        press(&mut runtime, "analysis-studio-evidence-back");
+        press(&mut runtime, EVIDENCE_BACK_KEY);
         assert!(runtime.find("analysis-studio-workspace").is_some());
         assert_eq!(
             runtime
@@ -3356,6 +3358,27 @@ mod tests {
                     && element.focused
                     && element.visible[3] > 0.0
             }));
+        }
+    }
+
+    #[test]
+    fn combined_fields_keep_separate_evidence_and_skip_mismatched_categories() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut app = runtime("studio-combined-fields", size);
+            assert!(app.find("studio-combined-fields").is_some());
+            assert!(app.find("studio-series-field-3").is_none());
+            assert!(app.elements().iter().any(|element| {
+                element.text.as_deref().is_some_and(|text| {
+                    text.starts_with("3 fields · 2 distinct patterns")
+                })
+            }));
+            press(&mut app, "studio-series-field-1");
+            assert!(app.find("studio-combined-fields").is_none());
+            assert!(app.find("analysis-studio-evidence-inspector").is_some());
+            assert_eq!(app.state.analysis.exploration.as_ref().unwrap().review_step, 1);
+            press(&mut app, EVIDENCE_BACK_KEY);
+            press(&mut app, "studio-compare-fields");
+            assert!(app.find("studio-combined-fields").is_some());
         }
     }
 

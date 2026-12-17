@@ -1,10 +1,8 @@
 //! Time gaps and unrecorded relationships are never inferred from nearby marks.
-use crate::guided::review::{label, Review};
+use crate::guided::review::{label, Review, ACCENT, INK, SELECTED};
 use crate::theme::hex;
 use rune::{El, LineCap, Path, Shape};
 use rune_kit::Kit;
-
-const ACCENT: &str = "#ABB3FF";
 
 fn target(node: El, review: &Review<'_>, i: usize, kit: &Kit) -> El {
     let r = &review.rows[i];
@@ -43,7 +41,7 @@ pub(super) fn traffic(review: &Review<'_>, times: &[u64], w: f32, kit: &Kit) -> 
                     .size(column - 6.0, 215.0)
                     .absolute(x - column / 2.0 + 3.0, 0.0)
                     .radius(8.0)
-                    .fill(hex("#20283E")),
+                    .fill(hex(SELECTED)),
             );
         }
         shape = shape.line(
@@ -84,7 +82,7 @@ pub(super) fn traffic(review: &Review<'_>, times: &[u64], w: f32, kit: &Kit) -> 
                     display,
                     if column < 85.0 { 11.5 } else { 13.0 },
                     550.0,
-                    "#EFF5FF",
+                    INK,
                     kit,
                 )
                 .absolute(0.0, y - if column < 85.0 { 40.0 } else { 29.0 })
@@ -107,7 +105,7 @@ pub(super) fn graph(review: &Review<'_>, root: &str, w: f32, kit: &Kit) -> El {
         let mut col = rune::col()
             .w_full()
             .gap(5.0)
-            .child(label(root, 15.0, 550.0, "#EFF5FF", kit).align(rune::Align::Center));
+            .child(label(root, 15.0, 550.0, INK, kit).align(rune::Align::Center));
         for (i, item) in review.rows.iter().enumerate() {
             let active = i == review.index();
             let row = rune::row()
@@ -116,13 +114,13 @@ pub(super) fn graph(review: &Review<'_>, root: &str, w: f32, kit: &Kit) -> El {
                 .radius(6.0)
                 .px(8.0)
                 .center()
-                .fill(hex(if active { "#252A49" } else { "#0A121D" }))
+                .fill(hex(if active { SELECTED } else { "#0A121D" }))
                 .child(
                     label(
                         format!("↳   {}   ·   {}", item.name, item.display),
                         13.0,
                         550.0,
-                        if active { ACCENT } else { "#EFF5FF" },
+                        if active { ACCENT } else { INK },
                         kit,
                     )
                     .wrap_anywhere(),
@@ -143,7 +141,7 @@ pub(super) fn graph(review: &Review<'_>, root: &str, w: f32, kit: &Kit) -> El {
             .border(1.0, hex(if active { ACCENT } else { "#617CA0" }))
             .fill(hex("#142536"))
             .center()
-            .child(label(name, 14.0, 500.0, "#E4EDFF", kit).max_lines(1))
+            .child(label(name, 14.0, 500.0, INK, kit).max_lines(1))
     };
     let mut shape = Shape::new();
     let mut plot = rune::row().size(w, h);

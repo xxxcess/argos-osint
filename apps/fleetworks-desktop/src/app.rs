@@ -1944,10 +1944,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let shell = rune_kit::root(base, layers).on_layout_tx(|state: &mut State, rect, tx| {
         state.track_inbox_popout_room(rect, tx);
     });
-    let analysis = matches!(
-        route,
-        WorkspaceRoute::Vigil | WorkspaceRoute::Bbk | WorkspaceRoute::Assistant
-    );
+    let analysis = matches!(route, WorkspaceRoute::Assistant);
     native_canvas(
         shell,
         cx,

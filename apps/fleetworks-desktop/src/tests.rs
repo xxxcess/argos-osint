@@ -103,6 +103,8 @@ fn one_backdrop_spans_setup_and_the_native_shell() {
     for route in [
         crate::workspace_navigation::WorkspaceRoute::Today,
         crate::workspace_navigation::WorkspaceRoute::Inbox,
+        crate::workspace_navigation::WorkspaceRoute::Vigil,
+        crate::workspace_navigation::WorkspaceRoute::Bbk,
     ] {
         runtime.update(|state, tx| state.open_workspace_route(route, tx));
         runtime.frame(0.5);

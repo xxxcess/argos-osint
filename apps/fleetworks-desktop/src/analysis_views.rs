@@ -159,7 +159,7 @@ fn lens_row(
                     .on_press_tx(move |state: &mut State, tx| {
                         state.open_analysis_product(lens, false, tx)
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             ),
         preferences,
     )
@@ -175,7 +175,7 @@ pub(crate) fn source_analyze(
         .key(id)
         .icon(&icons::OBSERVE)
         .on_press_tx(move |state: &mut State, tx| state.open_analysis_profile(key.clone(), tx))
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn status_retry(
@@ -200,7 +200,7 @@ fn status_retry(
                 .icon(&icons::REFRESH)
                 .key(format!("{id}-retry"))
                 .on_press(retry)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
 }
 
@@ -215,7 +215,7 @@ fn back_button(
         .key(key)
         .icon(&icons::CHEVRON_LEFT)
         .on_press_tx(action)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -323,7 +323,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     .icon(&icons::PAPERCLIP)
                     .disabled(csv.uploading)
                     .on_press_tx(State::choose_analysis_csv)
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
                 )
                 .children(name.map(|name| {
                     line(name, kit)
@@ -374,7 +374,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .busy(csv.uploading)
         .disabled(csv.path.is_none())
         .on_press(State::submit_analysis_csv)
-        .build(kit, preferences, None),
+        .build(kit, preferences),
     );
     if csv.uploading {
         options = options.child(
@@ -395,7 +395,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         .key("analysis-import-cancel")
                         .finish(MetalFinish::Gunmetal)
                         .on_press_tx(State::cancel_analysis_csv)
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
         );
     }
@@ -562,7 +562,7 @@ fn product_row(
                             state.open_analysis_product(lens, !resuming, tx);
                         }
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
     }
@@ -691,7 +691,7 @@ fn profile_progress(
                         .key("analysis-profile-job")
                         .icon(&icons::JOBS)
                         .on_press(move |state: &mut State| state.open_job(&id))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
         );
     if profile.status == RunStatus::Running {
@@ -783,7 +783,7 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                         .busy(refreshing)
                         .disabled(refreshing)
                         .on_press(State::refresh_actor_dataset)
-                        .build(kit, preferences, None)
+                        .build(kit, preferences)
                 }),
             ),
         )
@@ -981,7 +981,7 @@ pub(crate) fn pinned_product_workspace(
                             .key("studio-pinned-result-back")
                             .icon(&icons::CHEVRON_LEFT)
                             .on_press(State::close_analysis_output)
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     )
                     .child(
                         heading("Analysis result", kit)
@@ -1075,7 +1075,7 @@ fn product_layout(
                                 .on_press_tx(move |state: &mut State, tx| {
                                     state.open_current_analysis_revision(dataset.clone(), tx);
                                 })
-                                .build(kit, preferences, None),
+                                .build(kit, preferences),
                         ),
                 );
             }
@@ -1171,7 +1171,7 @@ fn product_evidence_inspector(
                     .on_press_tx(|state: &mut State, tx| {
                         state.select_analysis_product_view(ProductView::Overview, tx)
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             )
             .child(if inline {
                 crate::guided::evidence(details, kit)
@@ -1350,7 +1350,7 @@ fn product_overview(
                     tx.focus("analysis-brief-opening", tx.focus_visible());
                     tx.scroll_into_view("analysis-brief-opening");
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     if !finding.evidence.is_empty() {
@@ -1361,7 +1361,7 @@ fn product_overview(
                 .on_press_tx(move |state: &mut State, tx| {
                     state.select_analysis_product_evidence(index, tx);
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     let follow_up = state
@@ -1371,7 +1371,7 @@ fn product_overview(
                 .key(analysis::ASK_PRODUCT)
                 .icon(&icons::ASSISTANT_EXPLAIN)
                 .on_press_tx(move |state: &mut State, tx| state.open_review_assistant(index, tx))
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         });
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
@@ -1396,7 +1396,7 @@ fn product_overview(
                                 modal.table = table;
                             }
                         })
-                        .build(kit, preferences, None)
+                        .build(kit, preferences)
                         .checked(modal.table == table),
                 )
             },
@@ -1412,7 +1412,7 @@ fn product_overview(
                             modal.compare_finding = (!showing).then_some(index);
                         }
                     })
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .checked(showing),
             );
             if showing {
@@ -1487,7 +1487,7 @@ fn product_overview(
                 .key("analysis-rebuild-product")
                 .icon(&icons::ROUTE)
                 .on_press_tx(State::reopen_analysis_product_setup)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     summary
@@ -1937,7 +1937,7 @@ fn run_commands(
                         .key("analysis-view-job")
                         .icon(&icons::JOBS)
                         .on_press(move |state: &mut State| state.open_job(&job))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 )
                 .child(
                     ActionButton::new("Cancel analysis")
@@ -1947,7 +1947,7 @@ fn run_commands(
                             state.analysis.submitting || !state.analysis_can_cancel(active.status),
                         )
                         .on_press(State::cancel_analysis_run)
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
         );
     }
@@ -2007,14 +2007,14 @@ fn run_commands(
                             .finish(MetalFinish::FracturedConfirm)
                             .disabled(busy || !ready)
                             .on_press(|state: &mut State| state.submit_analysis_run(RunMode::Full))
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     )
                     .child(
                         ActionButton::new("Cancel")
                             .key("analysis-full-cancel")
                             .icon(&icons::CHEVRON_LEFT)
                             .on_press(|state: &mut State| state.analysis.confirmation = false)
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     ),
             ),
         );
@@ -2034,7 +2034,7 @@ fn run_commands(
                 .finish(MetalFinish::GoldCta)
                 .disabled(!ready || busy || missing.is_some())
                 .on_press(|state: &mut State| state.submit_analysis_run(RunMode::Continue))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new("Run stage")
@@ -2042,7 +2042,7 @@ fn run_commands(
                 .icon(identity(lens).0)
                 .disabled(!ready || busy || missing.is_some())
                 .on_press(move |state: &mut State| state.submit_analysis_run(RunMode::Stage(stage)))
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .description(stage_help.clone())
                 .help(stage_help),
         );
@@ -2053,7 +2053,7 @@ fn run_commands(
                 .icon(&icons::APPS)
                 .disabled(!ready || busy)
                 .on_press(|state: &mut State| state.submit_analysis_run(RunMode::Full))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     if let Some(run) = run {
@@ -2063,7 +2063,7 @@ fn run_commands(
                 .key("analysis-view-job")
                 .icon(&icons::JOBS)
                 .on_press(move |state: &mut State| state.open_job(&id))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
         if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
             let mode = run.mode;
@@ -2073,7 +2073,7 @@ fn run_commands(
                     .icon(&icons::REFRESH)
                     .disabled(!ready || busy)
                     .on_press(move |state: &mut State| state.submit_analysis_run(mode))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
     }
@@ -2749,7 +2749,7 @@ fn finding_details(
                         &icons::SOURCES
                     })
                     .on_press(move |state: &mut State| state.read_analysis_evidence(read.clone()))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
                 );
             }
         }

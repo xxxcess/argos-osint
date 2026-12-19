@@ -476,7 +476,7 @@ pub(crate) fn review_action(
             .child(
                 ActionButton::new("Retry review")
                     .on_press(move |state: &mut State| state.send_studio_review(request.clone()))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             )
             .child(
                 ActionButton::new("Check review state")
@@ -485,7 +485,7 @@ pub(crate) fn review_action(
                         state.studio_workspace.review_read = None;
                         state.read_studio_review(check.clone());
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
     }
     if let Some(review) = state
@@ -513,7 +513,7 @@ pub(crate) fn review_action(
                 .on_press(move |state: &mut State| {
                     state.review_studio_finding(reference.clone(), !reviewed)
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
             }));
     }
     rune::row().gap(6.0).flex_wrap().children(error).child(
@@ -524,7 +524,7 @@ pub(crate) fn review_action(
                 state.studio_workspace.review_read = None;
                 state.read_studio_review(reference.clone());
             })
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     )
 }
 
@@ -702,7 +702,7 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
                 .key("studio-observation-jump-back")
                 .icon(&icons::CHEVRON_LEFT)
                 .on_press_tx(State::close_studio_observation)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             views::heading(&observation.subject, kit)
@@ -734,7 +734,7 @@ fn observation_view(observation: &Observation, preferences: ViewPreferences, kit
                 .on_press_tx(move |state: &mut State, tx| {
                     state.open_retained_watch_observation(id, SOURCE_LAUNCH_KEY, tx);
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     views::scroll(body, "studio-observation-scroll")
 }

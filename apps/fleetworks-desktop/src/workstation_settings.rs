@@ -193,8 +193,7 @@ fn setting_group(title: &str, body: El, preferences: ViewPreferences, kit: &Kit)
         ))
 }
 
-fn readiness_action(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
+fn readiness_action(preferences: ViewPreferences, kit: &Kit) -> El {
     ActionButton::new("Open")
         .key("settings-readiness-open")
         .finish(MetalFinish::ObsidianPill)
@@ -202,7 +201,7 @@ fn readiness_action(state: &State, preferences: ViewPreferences, kit: &Kit) -> E
             state.close_workstation_settings();
             state.navigate(Page::Workstation);
         })
-        .build(kit, preferences, pointer)
+        .build(kit, preferences)
 }
 
 fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -346,7 +345,7 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
                 .key("settings-resources-retry")
                 .finish(MetalFinish::Gunmetal)
                 .on_press(State::read_resource_settings)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     body
@@ -446,7 +445,7 @@ fn section_content(
                     .child(setting_row(
                         "Readiness checks",
                         "Inspect data, index, classifier, and backend readiness.",
-                        Some(readiness_action(state, preferences, kit)),
+                        Some(readiness_action(preferences, kit)),
                         kit,
                     )),
                 preferences,

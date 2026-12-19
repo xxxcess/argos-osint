@@ -171,7 +171,7 @@ pub(crate) fn studio_catalog(
                 .key(INGEST)
                 .icon(&icons::PAPERCLIP)
                 .on_press_tx(State::open_analysis_import)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }));
     let mut catalog = rune::col()
         .w_full()
@@ -239,7 +239,7 @@ pub(crate) fn studio_catalog(
                             .key("analysis-catalog-error-retry")
                             .icon(&icons::REFRESH)
                             .on_press(State::refresh_analysis_catalog)
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     ),
             );
         }

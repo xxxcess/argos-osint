@@ -154,7 +154,7 @@ pub(super) fn recommendation(
                         .on_press_tx(move |state: &mut State, tx| {
                             state.open_analysis_product(target, true, tx)
                         })
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
             );
     }
@@ -247,7 +247,7 @@ pub(super) fn button(
             })
             .disabled(disabled)
             .on_press_tx(move |state: &mut State, tx| state.activate_product_build(action, tx))
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     );
     if let Some(detail) = detail {
         control = control.child(
@@ -439,7 +439,7 @@ pub(crate) fn dialog(
             ActionButton::new("Cancel")
                 .key("product-build-cancel")
                 .on_press_tx(State::dismiss_product_build)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new("Confirm and build")
@@ -448,7 +448,7 @@ pub(crate) fn dialog(
                 .finish(MetalFinish::GoldCta)
                 .disabled(invalid)
                 .on_press_tx(State::confirm_product_build)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     let body = rune::col()
         .w_full()
@@ -504,7 +504,7 @@ fn role_control(
                         draft.choosing_role = (draft.choosing_role != Some(role)).then_some(role);
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     if draft.choosing_role == Some(role) {
         let mut options = rune::col()
@@ -517,7 +517,7 @@ fn role_control(
                 ActionButton::new("Clear field")
                     .key(format!("product-build-{id}-clear"))
                     .on_press(move |state: &mut State| state.edit_build_role(role, None))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         for (index, field) in dataset.fields.iter().cloned().enumerate() {
             options = options.child(
@@ -526,7 +526,7 @@ fn role_control(
                     .on_press(move |state: &mut State| {
                         state.edit_build_role(role, Some(field.clone()))
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
         control = control.child(
@@ -560,7 +560,7 @@ fn field_control(
                     draft.choosing_role = None;
                 }
             })
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     );
     if !chosen.is_empty() {
         control = control.child(super::field_chips(chosen, kit));
@@ -570,7 +570,7 @@ fn field_control(
             ActionButton::new("Use all profile fields")
                 .key("product-build-fields-all")
                 .on_press(|state: &mut State| state.edit_build_fields(None))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
         for (index, field) in dataset.fields.iter().cloned().enumerate() {
             let selected = chosen.is_empty() || chosen.contains(&field);

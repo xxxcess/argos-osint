@@ -207,7 +207,7 @@ pub(super) fn navigation(
                     tx.focus("analysis-brief-opening", tx.focus_visible());
                 }
             })
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     };
     Some(
         rune::row()

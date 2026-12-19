@@ -164,7 +164,7 @@ pub(super) fn view(
                 MetalFinish::Gunmetal
             })
             .on_press_tx(choose(index))
-            .build(kit, preferences, None)
+            .build(kit, preferences)
             .checked(active)
             .min_w(0.0);
         options = options.child(if wide {
@@ -183,7 +183,7 @@ pub(super) fn view(
                         .key("studio-profile-prev")
                         .disabled(start == 0)
                         .on_press_tx(choose(start.saturating_sub(PAGE)))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 )
                 .child(quiet(
                     format!("{}–{} / {}", start + 1, end, fields.len()),
@@ -194,7 +194,7 @@ pub(super) fn view(
                         .key("studio-profile-next")
                         .disabled(end == fields.len())
                         .on_press_tx(choose(end))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
         );
     }
@@ -256,7 +256,7 @@ pub(super) fn view(
         ActionButton::new("Source map")
             .key("studio-profile-map")
             .on_press_tx(go_to(selected, map, "studio-lesson-back"))
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     );
     let fields_panel = rune::col()
         .gap(8.0)
@@ -406,7 +406,7 @@ fn navigation(
                     NEXT
                 },
             ))
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     };
     rune::row()
         .w_full()
@@ -422,7 +422,7 @@ fn navigation(
                     slide.saturating_sub(1),
                     if slide <= 1 { NEXT } else { BACK },
                 ))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(rune::spacer())
         .child(dots(slide, count, kit))

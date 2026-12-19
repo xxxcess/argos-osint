@@ -554,7 +554,7 @@ impl<'a> DetailScope<'a> {
                 ActionButton::new("Copy raw value")
                     .key(format!("{id}-copy"))
                     .on_press_tx(move |_state: &mut State, tx| tx.copy(raw.clone()))
-                    .build(self.kit, self.preferences, None),
+                    .build(self.kit, self.preferences),
             )
     }
 
@@ -1363,7 +1363,7 @@ fn pagination(
                         state.bbk_select_narration_turn(turn);
                     }
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         };
     let mut dots = rune::row()
         .key("bbk-turn-dots")
@@ -1771,7 +1771,7 @@ pub(crate) fn panel(
                             .on_press(move |state: &mut State| {
                                 state.bbk_select_narration_turn(view_turn)
                             })
-                            .build(kit, preferences, None)
+                            .build(kit, preferences)
                     })),
             ),
         preferences,

@@ -548,8 +548,6 @@ fn local_backend_setup_card(
     compact: bool,
     preferences: crate::accessibility::ViewPreferences,
     kit: &Kit,
-    pointer_ref: Option<&rune::Live<[f32; 2]>>,
-    _shadow_ref: Option<&rune::Live<[f32; 2]>>,
 ) -> El {
     let mut body = rune::col()
         .padding(16.0)
@@ -649,7 +647,7 @@ fn local_backend_setup_card(
             .finish(MetalFinish::Gunmetal)
             .disabled(state.local_backend.stopping)
             .on_press(|state: &mut State| state.stop_local_backend())
-            .build(kit, preferences, pointer_ref);
+            .build(kit, preferences);
         let mut actions = if narrow {
             rune::col().w_full().gap(8.0)
         } else {
@@ -662,7 +660,7 @@ fn local_backend_setup_card(
                     .icon(&icons::SHIELD_CHECK)
                     .finish(MetalFinish::GoldCta)
                     .on_press_tx(State::finish_gateway_setup)
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             );
         }
         actions = actions
@@ -683,7 +681,7 @@ fn local_backend_setup_card(
         .busy(connecting || saving_resources)
         .disabled(connecting || saving_resources)
         .on_press(|state: &mut State| state.connect_local())
-        .build(kit, preferences, pointer_ref);
+        .build(kit, preferences);
         let actions = if narrow {
             rune::col().w_full().gap(8.0)
         } else {
@@ -903,7 +901,7 @@ fn switch_to_distributed(state: &State, preferences: ViewPreferences, kit: &Kit)
             state.connection.status == ConnectionStatus::Connecting || state.local_backend.stopping,
         )
         .on_press_tx(State::open_distributed_setup)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn setup_gateway_content(
@@ -913,8 +911,6 @@ fn setup_gateway_content(
     size: Option<[f32; 2]>,
     in_dialog: bool,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
     let narrow = size.is_some_and(|size| size[0] < 520.0);
     // A short window also takes the compact group edge so every setup control stays reachable.
     let compact = narrow || size.is_some_and(|size| size[1] < 560.0);
@@ -1012,8 +1008,6 @@ fn setup_gateway_content(
             compact,
             preferences,
             kit,
-            pointer_ref,
-            shadow_ref,
         ));
     } else {
         let pairing_first =
@@ -1088,7 +1082,6 @@ fn pairing_status(
     preferences: crate::accessibility::ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let mut body = rune::col()
         .padding(24.0)
         .radius(20.0)
@@ -1133,7 +1126,7 @@ fn pairing_status(
                     .icon(&icons::SHIELD_CHECK)
                     .finish(MetalFinish::GoldCta)
                     .on_press_tx(State::finish_gateway_setup)
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             );
         }
     } else {
@@ -1161,7 +1154,7 @@ fn pairing_status(
                             state.connect();
                             reveal_compact_pairing(compact, state, tx);
                         })
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 ),
             PairingStage::Working(message) => body.child(ui_components::async_status_strip(
                 "pairing-progress",
@@ -1215,7 +1208,7 @@ fn pairing_status(
                                 state.restart_pairing();
                                 reveal_compact_pairing(compact, state, tx);
                             })
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     ),
                 ),
             PairingStage::Failed(failure) => {
@@ -1256,7 +1249,7 @@ fn pairing_status(
                             }
                             reveal_compact_pairing(compact, state, tx);
                         })
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 );
                 if offer_session_only {
                     actions = actions.child(
@@ -1269,7 +1262,7 @@ fn pairing_status(
                                 state.use_session_only_pairing();
                                 reveal_compact_pairing(compact, state, tx);
                             })
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     );
                 }
                 body.child(
@@ -1313,7 +1306,7 @@ fn pairing_status(
                     tx.wake_after(Duration::ZERO);
                     tx.focus("gateway-origin", tx.by_keys());
                 })
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     }
     distributed_setup_surface(body, preferences)
@@ -1465,10 +1458,8 @@ fn workstation_button(
     kit: &Kit,
     activate: impl Fn(&mut State, &mut rune::Tx) + Copy + 'static,
 ) -> El {
-    button
-        .on_press_tx(activate)
-        .build(kit, preferences, None)
-        .on_key(move |state: &mut State, event, tx| {
+    button.on_press_tx(activate).build(kit, preferences).on_key(
+        move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != Mods::default() {
                 return false;
             }
@@ -1476,7 +1467,8 @@ fn workstation_button(
                 activate(state, tx);
             }
             true
-        })
+        },
+    )
 }
 
 pub(crate) fn workstation_switcher(
@@ -1688,7 +1680,7 @@ pub(crate) fn workstation_connection_diagnostics(
                     .key("workstation-register")
                     .finish(MetalFinish::Gunmetal)
                     .on_press(State::ensure_registration)
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
     }
@@ -1925,7 +1917,7 @@ pub(crate) fn actors_view(
             .icon(&icons::CHEVRON_LEFT)
             .finish(MetalFinish::Gunmetal)
             .on_press_tx(State::return_from_actor_catalog)
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     });
     let browsing = matches!(state.brain.results, Load::Idle);
     let width = cx.layout_size("page-content").map_or(440.0, |size| size[0]);
@@ -1945,7 +1937,7 @@ pub(crate) fn actors_view(
                 .busy(state.actor_catalog.busy && state.actor_catalog.refreshing)
                 .disabled(state.actor_catalog.busy)
                 .on_press_tx(State::refresh_actor_catalog)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }))
         .children(state.analysis_supported().then(|| {
             crate::analysis_views::source_analyze(
@@ -1964,7 +1956,7 @@ pub(crate) fn actors_view(
                         state.navigate_destination(Page::Seed, tx);
                     }
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }));
     let search = TextInput::new(&state.brain.query)
         .label("Search actors")
@@ -2084,7 +2076,7 @@ pub(crate) fn actor_seed_notice(
                     .key("actor-seed-jobs")
                     .finish(MetalFinish::Gunmetal)
                     .on_press_tx(|state: &mut State, tx| state.navigate_destination(Page::Jobs, tx))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             ),
     )
 }
@@ -2095,7 +2087,6 @@ fn actor_search_results(
     kit: &Kit,
     compact: Option<f32>,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let mut list = rune::col().w_full().gap(8.0);
     match &state.brain.results {
         Load::Idle => {}
@@ -2120,7 +2111,7 @@ fn actor_search_results(
                                     || state.brain.query.text.trim().is_empty(),
                             )
                             .on_press(|state: &mut State| state.search_now())
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     ),
             );
         }
@@ -2169,21 +2160,33 @@ fn actor_search_results(
     list
 }
 
-fn actor_record(
-    state: &State,
+#[derive(Hash)]
+struct ActorRecordMemoKey<'a> {
+    actor_id: &'a str,
+    label: &'a str,
+    actor_type: Option<&'a str>,
+    countries: &'a [String],
+    index: Option<usize>,
+    expanded: bool,
+    selected: bool,
+    directory: bool,
+    reduced_motion: bool,
+    reduced_transparency: bool,
+    matte_fallback: bool,
+}
+
+fn build_actor_tile(
     hit: &fleetworks_contracts::search::ActorSearchHit,
     index: Option<usize>,
+    expanded: bool,
+    selected: bool,
+    directory: bool,
     preferences: ViewPreferences,
     kit: &Kit,
-    compact: Option<f32>,
 ) -> El {
-    let expanded = state.brain.showing_detail
-        && state.brain.selected_actor.as_deref() == Some(hit.actor_id.as_str());
-    let selected = expanded || (index.is_some() && state.brain.highlighted == index);
     let id = hit.actor_id.clone();
     let key_id = id.clone();
-    let directory = compact.is_none() && !state.brain.showing_detail;
-    let tile = rune::row()
+    rune::row()
         .w_full()
         .padding(8.0)
         .gap(8.0)
@@ -2252,16 +2255,69 @@ fn actor_record(
             } else {
                 false
             }
-        });
-    let mut record = rune::col()
-        .key(format!("actor-record-{}", hit.actor_id))
-        .w_full()
-        .gap(8.0)
-        .child(tile);
+        })
+}
+
+fn actor_record(
+    state: &State,
+    hit: &fleetworks_contracts::search::ActorSearchHit,
+    index: Option<usize>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    compact: Option<f32>,
+) -> El {
+    let expanded = state.brain.showing_detail
+        && state.brain.selected_actor.as_deref() == Some(hit.actor_id.as_str());
+    let selected = expanded || (index.is_some() && state.brain.highlighted == index);
+    let directory = compact.is_none() && !state.brain.showing_detail;
     if let Some(width) = compact.filter(|_| expanded) {
-        record = record.child(dossier(state, preferences, kit, width));
+        return rune::col()
+            .key(format!("actor-record-{}", hit.actor_id))
+            .w_full()
+            .gap(8.0)
+            .child(build_actor_tile(
+                hit,
+                index,
+                expanded,
+                selected,
+                directory,
+                preferences,
+                kit,
+            ))
+            .child(dossier(state, preferences, kit, width));
     }
-    record
+    let memo_key = ActorRecordMemoKey {
+        actor_id: &hit.actor_id,
+        label: &hit.label,
+        actor_type: hit.actor_type.as_deref(),
+        countries: &hit.countries,
+        index,
+        expanded,
+        selected,
+        directory,
+        reduced_motion: preferences.reduced_motion,
+        reduced_transparency: preferences.reduced_transparency,
+        matte_fallback: preferences.matte_fallback,
+    };
+    rune::memo(
+        format!("actor-record-{}", hit.actor_id),
+        memo_key,
+        move || {
+            rune::col()
+                .key(format!("actor-record-{}", hit.actor_id))
+                .w_full()
+                .gap(8.0)
+                .child(build_actor_tile(
+                    hit,
+                    index,
+                    expanded,
+                    selected,
+                    directory,
+                    preferences,
+                    kit,
+                ))
+        },
+    )
 }
 
 fn actor_catalog_records(
@@ -2312,14 +2368,13 @@ fn actor_catalog_records(
             .busy(catalog.busy)
             .disabled(catalog.busy)
             .on_press(State::load_actor_catalog)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
         );
     }
     list
 }
 
 fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let body = match &state.brain.dossier {
         Load::Idle => quiet("Select an actor to open their dossier.", kit).role("status"),
         Load::Pending | Load::Loading => ui_components::skeleton_dossier(preferences, kit),
@@ -2333,7 +2388,7 @@ fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -
                     .on_press(|state: &mut State| {
                         state.retry_dossier();
                     })
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             ),
         Load::Ready(actor) => {
             actors::detail(state, actor, (width - 112.0).max(0.0), preferences, kit)
@@ -3533,5 +3588,101 @@ mod tests {
         assert!(setup_rt.find("workstation-runtime-card").is_some());
         assert!(setup_rt.find("local-pressure-paused-alert").is_some());
         assert!(setup_rt.find("local-capability-warnings").is_some());
+    }
+
+    #[test]
+    fn memoized_actor_catalog_records_stay_mounted_offscreen_and_update_on_changes() {
+        use fleetworks_contracts::search::ActorBrowsePage;
+        use fleetworks_contracts::search::ActorSearchHit;
+
+        let mut state = crate::tests::registered_fixture();
+        state.fixture_show_actor_search();
+        for batch in 0..4 {
+            state.load_actor_catalog();
+            let start = batch * 10;
+            let rows: Vec<ActorSearchHit> = (start..start + 10)
+                .map(|index| {
+                    let mut hit = ActorSearchHit::new(
+                        format!("memo-actor-{index}"),
+                        format!("Memo Actor {index}"),
+                        1,
+                        "gen-1".into(),
+                    );
+                    hit.actor_type = Some("organization".into());
+                    hit.countries = vec!["DE".into()];
+                    hit
+                })
+                .collect();
+            let next = (batch < 3).then(|| format!("memo-actor-{}", start + 9));
+            state.fixture_actor_catalog(ActorBrowsePage::new(rows, next));
+        }
+        assert_eq!(state.actor_catalog.rows.len(), 40);
+
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        // Off-screen row must stay mounted in the scroll column.
+        assert!(runtime.find("actor-hit-memo-actor-39").is_some());
+
+        // Idle frame preserves identical accessibility tree.
+        let initial_tree = runtime.accessibility_json().to_string();
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.accessibility_json().to_string(), initial_tree);
+
+        // Label mutation invalidates memoized row.
+        runtime.update(|state, _| {
+            state.actor_catalog.rows[0].label = "Updated Memo Actor".into();
+        });
+        runtime.frame(2.0 / 60.0);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Updated Memo Actor"));
+
+        // Matte preference change updates memoized rows.
+        runtime.update(|state, _| {
+            state.accessibility.fixture_override =
+                Some(crate::accessibility::FixtureAccessibility {
+                    matte_fallback: true,
+                    ..Default::default()
+                });
+        });
+        runtime.frame(3.0 / 60.0);
+        assert!(runtime.find("actor-hit-memo-actor-39").is_some());
+
+        // Clicking row 0 in compact view expands inline dossier.
+        let mut clock = 4.0 / 60.0;
+        click_within(
+            &mut runtime,
+            "actor-hit-memo-actor-0",
+            (640.0, 480.0),
+            &mut clock,
+        );
+        assert!(runtime.state.brain.showing_detail);
+        assert_eq!(
+            runtime.state.brain.selected_actor.as_deref(),
+            Some("memo-actor-0")
+        );
+        assert!(runtime.find("actor-dossier").is_some());
+
+        // Scrolling off-screen row 39 into view and clicking switches selection cleanly.
+        click_within(
+            &mut runtime,
+            "actor-hit-memo-actor-39",
+            (640.0, 480.0),
+            &mut clock,
+        );
+        assert_eq!(
+            runtime.state.brain.selected_actor.as_deref(),
+            Some("memo-actor-39")
+        );
     }
 }

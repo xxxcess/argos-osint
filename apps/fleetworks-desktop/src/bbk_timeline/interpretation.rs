@@ -406,7 +406,7 @@ impl<'a> Review<'a> {
                                 timeline.preview_route = None;
                             }
                         })
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 );
             }
             card = card.child(picks);
@@ -431,7 +431,7 @@ impl<'a> Review<'a> {
                 timeline.details_only = false;
             }
         })
-        .build(kit, preferences, None);
+        .build(kit, preferences);
         let evidence_link = ActionButton::new("View record")
             .key("bbk-why-record")
             .on_press_tx(move |state: &mut State, tx| {
@@ -445,7 +445,7 @@ impl<'a> Review<'a> {
                     }
                 }
             })
-            .build(kit, preferences, None);
+            .build(kit, preferences);
         let controls = rune::row()
             .gap(6.0)
             .flex_wrap()
@@ -494,7 +494,7 @@ impl<'a> Review<'a> {
                                         timeline.playing = false;
                                     }
                                 })
-                                .build(kit, preferences, None),
+                                .build(kit, preferences),
                         )
                         .child(quiet(option.description(), kit)),
                 );

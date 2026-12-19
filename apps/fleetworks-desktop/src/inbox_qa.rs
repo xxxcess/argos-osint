@@ -4906,7 +4906,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                 .finish(MetalFinish::Gunmetal)
                 .disabled(qa.mutation_in_flight())
                 .on_press(move |state: &mut State| state.stop_inbox_question(&turn_id))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
     } else {
         (ready && state.can_type_inbox_question()).then(|| {
@@ -4919,7 +4919,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                 .finish(MetalFinish::Fractured)
                 .disabled(!state.can_send_inbox_qa() || qa.draft.text.trim().is_empty())
                 .on_press_tx(State::send_inbox_question)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         })
     };
     let message_row = rune::row()
@@ -4943,7 +4943,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                     .on_press_tx(move |state: &mut State, tx| {
                         state.activate_starter_question(id, prompt, tx)
                     })
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .description(prompt)
             });
             return footer_layer(
@@ -5132,7 +5132,7 @@ fn settings_action(state: &State, kit: &Kit, preferences: ViewPreferences) -> Op
             }
             state.inbox_qa.next_settings_at = 0.0;
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
     })
 }
 

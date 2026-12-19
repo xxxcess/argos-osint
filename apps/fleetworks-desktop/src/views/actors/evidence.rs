@@ -215,7 +215,7 @@ pub(super) fn view(
                     .finish(MetalFinish::Gunmetal)
                     .disabled(next.is_none())
                     .on_press(move |state: &mut State| state.brain.studio.evidence = next)
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
     }
@@ -342,7 +342,7 @@ fn inspector(row: &Record<'_>, timeline: bool, preferences: ViewPreferences, kit
                     tx.scroll_into_view(key.clone());
                     tx.focus(key, tx.focus_visible());
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
 }
 

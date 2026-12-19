@@ -76,7 +76,7 @@ fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Ki
                             state.analysis.guide_step = 1;
                             state.reveal_control("analysis-guide-next");
                         })
-                        .build(kit, state_preferences, None)
+                        .build(kit, state_preferences)
                         .w_full(),
                 );
             if let Some(present) = rows.checked_sub(field.missing) {
@@ -214,7 +214,7 @@ pub(super) fn view(
                         "analysis-guide-next"
                     });
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     if step == 0 {
@@ -287,7 +287,7 @@ pub(super) fn view(
                     .on_press(move |state: &mut State| {
                         state.analysis.guide_field = (index + 1) % count
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
     } else {
@@ -326,7 +326,7 @@ pub(super) fn view(
                             .on_press_tx(move |state: &mut State, tx| {
                                 state.open_analysis_product(lens, !resume, tx)
                             })
-                            .build(kit, preferences, None)
+                            .build(kit, preferences)
                             .label(format!("Review {}", product.title)),
                     ),
             );
@@ -346,7 +346,7 @@ pub(super) fn view(
                     state.analysis.guide_step = 2;
                     state.reveal_control("analysis-guide-back");
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     controls = controls
@@ -371,7 +371,7 @@ pub(super) fn view(
                         "analysis-guide-next"
                     });
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     super::panel(

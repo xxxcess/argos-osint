@@ -146,7 +146,7 @@ pub(super) fn open_lenses(
         .key(key)
         .icon(&icons::CHEVRON_RIGHT)
         .on_press_tx(switch(StudioLesson::NextLens, focus.to_owned()))
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 pub(super) fn result_footer(
@@ -161,7 +161,7 @@ pub(super) fn result_footer(
         .key(QUESTIONS)
         .icon(&icons::CHEVRON_RIGHT)
         .on_press_tx(switch(StudioLesson::Questions, RESULT))
-        .build(kit, preferences, None);
+        .build(kit, preferences);
     let nav = rune::row().center_y().w_full().py(6.0);
     if width >= 690.0 {
         return nav
@@ -357,7 +357,7 @@ pub(super) fn next_lens(
                         } else {
                             switch(StudioLesson::Result, GUIDED_NEXT)
                         })
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 )
                 .children(has_questions.then(|| dots(2, 3, kit)))
                 .children(start_label.map(|label| {
@@ -367,7 +367,7 @@ pub(super) fn next_lens(
                         .busy(exploration.starting())
                         .disabled(exploration.reading() || exploration.changing())
                         .on_press_tx(State::start_analysis_exploration)
-                        .build(kit, preferences, None)
+                        .build(kit, preferences)
                 })),
         )
 }
@@ -402,7 +402,7 @@ pub(super) fn questions(
                         exploration.studio.profile_slide = Some(0);
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     let table = finding
@@ -430,7 +430,7 @@ pub(super) fn questions(
                         focus_control(tx, "analysis-studio-table");
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     if let Some(step) = stage_findings(snapshot, Phase::Verify)
@@ -446,7 +446,7 @@ pub(super) fn questions(
                     tx.scroll_to_y("analysis-exploration-scroll", 0.0);
                     tx.focus(Phase::Verify.key(), tx.focus_visible());
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     let source = node("Saved result".into(), theme::ACCENT, &icons::ROUTE, kit);
@@ -467,7 +467,7 @@ pub(super) fn questions(
                         .key(RESULT)
                         .icon(&icons::CHEVRON_LEFT)
                         .on_press_tx(switch(StudioLesson::Result, QUESTIONS))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 )
                 .child(rune::spacer())
                 .child(dots(1, 2 + usize::from(lens_focus.is_some()), kit))

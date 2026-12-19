@@ -70,6 +70,13 @@ impl State {
         }
     }
 
+    fn workstation_folder_size_visible(&self) -> bool {
+        !self.startup.active()
+            && crate::views::shows_workstation_status(self)
+            && self.workstation_status_checks_open
+            && self.scoped_logs.window_focused
+    }
+
     pub(crate) fn poll_workstation_folder_size(&mut self, now: f64, tx: &mut Tx) -> bool {
         if self.fixture {
             return false;
@@ -77,10 +84,7 @@ impl State {
         let selected = self.selected_workstation_folder();
         let new_folder = (self.workstation_status.folder_size.folder.as_deref() != selected)
             .then(|| selected.map(Path::to_path_buf));
-        let visible = !self.startup.active()
-            && crate::views::shows_workstation_status(self)
-            && self.workstation_status_checks_open
-            && self.scoped_logs.window_focused;
+        let visible = self.workstation_folder_size_visible();
         let size = &mut self.workstation_status.folder_size;
         let changed = new_folder.is_some();
         if let Some(folder) = new_folder {
@@ -136,6 +140,7 @@ impl State {
         tx: &mut Tx,
     ) {
         let still_selected = self.selected_workstation_folder() == Some(folder);
+        let visible = self.workstation_folder_size_visible();
         let size = &mut self.workstation_status.folder_size;
         if !size
             .measuring
@@ -147,7 +152,9 @@ impl State {
         size.measuring = None;
         if !still_selected || canceled.load(Ordering::Relaxed) {
             size.next_read_at = 0.0;
-            tx.wake_after(Duration::ZERO);
+            if visible {
+                tx.wake_after(Duration::ZERO);
+            }
             return;
         }
         if let Some(bytes) = bytes {
@@ -155,7 +162,9 @@ impl State {
         }
         size.read_failed = bytes.is_none();
         size.next_read_at = self.clock + REFRESH_SECONDS;
-        tx.wake_after(Duration::from_secs_f64(REFRESH_SECONDS));
+        if visible {
+            tx.wake_after(Duration::from_secs_f64(REFRESH_SECONDS));
+        }
     }
 }
 
@@ -204,5 +213,148 @@ mod tests {
         state.local_backend.state_dir = Some("/fixture/selected-datastore".into());
         state.backend_kind = BackendKind::Remote;
         assert!(state.workstation_folder_size().is_none());
+    }
+
+    #[test]
+    fn canceled_scan_gates_wake_on_visibility_and_reselection() {
+        let complete = |window_focused: bool,
+                        checks_open: bool,
+                        page: crate::Page,
+                        selected_dir: &Path,
+                        scanned_dir: &Path,
+                        canceled_flag: bool,
+                        bytes: Option<u64>| {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture = false;
+            state.backend_kind = BackendKind::Local;
+            state.page = page;
+            state.workstation_status_checks_open = checks_open;
+            state.scoped_logs.window_focused = window_focused;
+            state.local_backend.state_dir = Some(selected_dir.to_path_buf());
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::app::view,
+                (1180.0, 780.0),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+
+            let canceled = Arc::new(AtomicBool::new(canceled_flag));
+            let scanned = scanned_dir.to_path_buf();
+            runtime.update({
+                let canceled = Arc::clone(&canceled);
+                move |state, tx| {
+                    state.workstation_status.folder_size.measuring = Some(Arc::clone(&canceled));
+                    state.workstation_status.folder_size.next_read_at = 42.0;
+                    state.complete_workstation_folder_size(&scanned, &canceled, bytes, tx);
+                }
+            });
+            runtime.frame(0.0);
+            (
+                runtime
+                    .state
+                    .workstation_status
+                    .folder_size
+                    .measuring
+                    .is_none(),
+                runtime.state.workstation_status.folder_size.bytes,
+                runtime.state.workstation_status.folder_size.next_read_at,
+                runtime.wake_deadline(),
+            )
+        };
+
+        let old_dir = PathBuf::from("/fixture/old-datastore");
+        let new_dir = PathBuf::from("/fixture/new-datastore");
+
+        // Unfocused or hidden canceled scan suppresses Duration::ZERO wake.
+        assert_eq!(
+            complete(
+                false,
+                true,
+                crate::Page::Workstation,
+                &old_dir,
+                &old_dir,
+                true,
+                None
+            ),
+            (true, None, 0.0, None)
+        );
+        assert_eq!(
+            complete(
+                false,
+                true,
+                crate::Page::Workstation,
+                &new_dir,
+                &old_dir,
+                true,
+                None
+            ),
+            (true, None, 0.0, None)
+        );
+        assert_eq!(
+            complete(
+                true,
+                false,
+                crate::Page::Workstation,
+                &new_dir,
+                &old_dir,
+                true,
+                None
+            ),
+            (true, None, 0.0, None)
+        );
+        assert_eq!(
+            complete(
+                true,
+                true,
+                crate::Page::Jobs,
+                &new_dir,
+                &old_dir,
+                true,
+                None
+            ),
+            (true, None, 0.0, None)
+        );
+
+        // Switched folder/backend while visible and focused preserves Duration::ZERO wake.
+        assert_eq!(
+            complete(
+                true,
+                true,
+                crate::Page::Workstation,
+                &new_dir,
+                &old_dir,
+                true,
+                None
+            ),
+            (true, None, 0.0, Some(0.0))
+        );
+
+        // Uncanceled completion skips refresh wake when hidden/unfocused and keeps 60s wake when visible.
+        assert_eq!(
+            complete(
+                false,
+                true,
+                crate::Page::Workstation,
+                &old_dir,
+                &old_dir,
+                false,
+                Some(1024)
+            ),
+            (true, Some(1024), REFRESH_SECONDS, None)
+        );
+        assert_eq!(
+            complete(
+                true,
+                true,
+                crate::Page::Workstation,
+                &old_dir,
+                &old_dir,
+                false,
+                Some(2048)
+            ),
+            (true, Some(2048), REFRESH_SECONDS, Some(REFRESH_SECONDS))
+        );
     }
 }

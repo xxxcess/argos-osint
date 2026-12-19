@@ -86,7 +86,7 @@ pub(crate) fn view(
                 .icon(&icons::CHEVRON_LEFT)
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(State::back_to_actor_seed_source)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }))
         .child(rune::spacer())
         .child(
@@ -94,7 +94,7 @@ pub(crate) fn view(
                 .key(CANCEL)
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(State::dismiss_actor_seed_wizard)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .children((reviewed && !submitted).then(|| {
             ActionButton::new("Seed actors")
@@ -103,7 +103,7 @@ pub(crate) fn view(
                 .finish(MetalFinish::FracturedConfirm)
                 .disabled(blocked.is_some() || state.maintenance.busy())
                 .on_press_tx(State::confirm_actor_seed_wizard)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }));
     let panel = rune::col()
         .key("actor-seed-wizard-dialog")
@@ -201,7 +201,7 @@ fn sources(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 .on_press_tx(|state: &mut State, tx| {
                     state.choose_dataset(DatasetKind::ActorCatalog, tx)
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .autofocus(),
         )
         .child(
@@ -210,7 +210,7 @@ fn sources(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 .finish(MetalFinish::Gunmetal)
                 .disabled(blocked.is_some())
                 .on_press_tx(State::enter_actor_seed_csv_path)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new("Bundled CSV")
@@ -218,7 +218,7 @@ fn sources(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 .finish(MetalFinish::Gunmetal)
                 .disabled(blocked.is_some())
                 .on_press(State::stage_bundled_actor_csv)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     if cfg!(any(test, feature = "native-github-dataset")) {
         actions = actions.child(
@@ -227,7 +227,7 @@ fn sources(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 .finish(MetalFinish::Gunmetal)
                 .disabled(blocked.is_some())
                 .on_press_tx(State::open_github_actor_csv)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     let error = if let Load::Failed(error) = &state.maintenance.upload {
@@ -251,7 +251,7 @@ fn sources(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 .maintenance
                 .csv_path_prompt
                 .as_ref()
-                .map(|prompt| backend_views::csv_path_prompt(prompt, preferences, kit, None)),
+                .map(|prompt| backend_views::csv_path_prompt(prompt, preferences, kit)),
         )
         .children(backend_views::github_actor_csv_form(
             state,
@@ -363,7 +363,7 @@ fn refresh_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El 
         .busy(refreshing)
         .disabled(!state.connected() || refreshing)
         .on_press(State::refresh_actor_seed_checks)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn message(text: &str, role: &'static str, kit: &Kit) -> El {

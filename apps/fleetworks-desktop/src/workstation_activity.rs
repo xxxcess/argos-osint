@@ -741,7 +741,7 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
                 .key("workstation-activity-return-live")
                 .finish(material::MetalFinish::ObsidianPill)
                 .on_press_tx(return_to_live)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .on_key(move |state: &mut State, event, tx| {
                     if !is_activation(event) {
                         return false;
@@ -816,7 +816,7 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
                         .key("workstation-activity-retry")
                         .finish(material::MetalFinish::ObsidianPill)
                         .on_press(retry)
-                        .build(kit, preferences, None)
+                        .build(kit, preferences)
                         .on_key(move |state: &mut State, event, tx| {
                             if !is_activation(event) {
                                 return false;
@@ -913,7 +913,7 @@ fn older_button(
         .key(SHOW_OLDER)
         .finish(material::MetalFinish::ObsidianPill)
         .on_press_tx(show)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
         .on_key(move |state: &mut State, event, tx| {
             if !is_activation(event) {
                 return false;

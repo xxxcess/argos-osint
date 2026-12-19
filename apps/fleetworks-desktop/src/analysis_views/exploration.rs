@@ -90,7 +90,7 @@ pub(super) fn entry(preferences: ViewPreferences, kit: &Kit) -> El {
                     .icon(&icons::OBSERVE)
                     .finish(MetalFinish::GoldCta)
                     .on_press_tx(State::open_analysis_exploration)
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             ),
         preferences,
     )
@@ -166,7 +166,7 @@ pub(super) fn page(
                                 .icon(&icons::REFRESH)
                                 .disabled(exploration.reading() || exploration.changing())
                                 .on_press(State::read_analysis_exploration)
-                                .build(kit, preferences, None),
+                                .build(kit, preferences),
                         )
                 }),
         )
@@ -321,7 +321,7 @@ fn guided_lens_progress(
                 .key(GUIDED_HISTORY)
                 .icon(&icons::CHEVRON_DOWN)
                 .on_press(toggle_guided_history)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .expanded(exploration.show_guided_history)
         }))
         .children(historical.then(|| {
@@ -329,7 +329,7 @@ fn guided_lens_progress(
                 .key(GUIDED_CURRENT)
                 .icon(&icons::CHEVRON_RIGHT)
                 .on_press_tx(State::return_to_analysis_live)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }))
         .children(preview_next.then(|| {
             let focus = lessons::lens_focus(
@@ -365,7 +365,7 @@ fn guided_history(
                 .key(format!("analysis-guided-history-{job}"))
                 .icon(&icons::SOURCES)
                 .on_press_tx(move |state: &mut State, tx| state.open_guided_history_job(&job, tx))
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .checked(selected)
         }))
         .children(
@@ -390,7 +390,7 @@ fn guided_history(
                         .key("analysis-guided-history-retry")
                         .icon(&icons::REFRESH)
                         .on_press(State::refresh_guided_history)
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 )
         }))
 }
@@ -421,7 +421,7 @@ fn start_action(
             .busy(exploration.starting())
             .disabled(exploration.reading() || exploration.changing())
             .on_press_tx(State::start_analysis_exploration)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     )
 }
 
@@ -436,7 +436,7 @@ fn automatic_action(
             ActionButton::new("Stop automatic follow-ups")
                 .key("analysis-exploration-stop-automatic")
                 .on_press(State::stop_automatic_analysis_exploration)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     if !exploration.checked
@@ -453,7 +453,7 @@ fn automatic_action(
         ActionButton::new("Explore up to 3 lenses")
             .key("analysis-exploration-start-automatic")
             .on_press_tx(State::start_automatic_analysis_exploration)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     )
 }
 
@@ -483,7 +483,7 @@ fn next_stage_action(phase: Phase, preferences: ViewPreferences, kit: &Kit) -> E
                 focus_control(tx, "analysis-exploration-live");
             }
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn progress(
@@ -526,7 +526,7 @@ fn progress(
                     .on_press_tx(move |state: &mut State, tx| {
                         state.select_analysis_stage(phase, tx);
                     })
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .checked(selected == phase),
             )
         },
@@ -556,7 +556,7 @@ fn progress(
                 .key(PRODUCT_KEY)
                 .icon(&icons::SOURCES)
                 .on_press_tx(State::open_analysis_exploration_product)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     if published || width < 690.0 {
@@ -750,7 +750,7 @@ fn progress(
                 .key(crate::analysis::ASK_PRODUCT)
                 .icon(&icons::ASSISTANT)
                 .on_press_tx(State::open_studio_assistant)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         });
     let header_actions = rune::row()
         .gap(6.0)
@@ -781,7 +781,7 @@ fn progress(
                         exploration.studio.show_menu = !exploration.studio.show_menu;
                     }
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .expanded(exploration.studio.show_menu),
         );
     let show_aux = exploration.studio.show_menu
@@ -850,7 +850,7 @@ fn progress(
             state.close_studio_inspector(tx);
         }
     })
-    .build(kit, preferences, None);
+    .build(kit, preferences);
     rune::col()
         .w_full()
         .min_w(0.0)
@@ -925,7 +925,7 @@ fn return_action(
     .key("analysis-exploration-live")
     .icon(&icons::CHEVRON_RIGHT)
     .on_press_tx(State::return_to_analysis_live)
-    .build(kit, preferences, None)
+    .build(kit, preferences)
 }
 
 fn cancel_action(exploration: &Exploration, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -933,7 +933,7 @@ fn cancel_action(exploration: &Exploration, preferences: ViewPreferences, kit: &
         .key("analysis-exploration-cancel")
         .disabled(exploration.reading() || exploration.changing())
         .on_press(State::cancel_analysis_exploration)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn save_action(
@@ -948,7 +948,7 @@ fn save_action(
         .disabled(!state.can_save_analysis_position())
         .busy(exploration.bookmark_loading)
         .on_press(State::save_analysis_position)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn view_job_action(preferences: ViewPreferences, kit: &Kit) -> El {
@@ -956,14 +956,14 @@ fn view_job_action(preferences: ViewPreferences, kit: &Kit) -> El {
         .key("analysis-exploration-job")
         .icon(&icons::JOBS)
         .on_press_tx(State::open_analysis_exploration_job)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn back_action(preferences: ViewPreferences, kit: &Kit) -> El {
     ActionButton::icon_only("Back to overview", &icons::CHEVRON_LEFT)
         .key(BACK_KEY)
         .on_press_tx(State::close_analysis_exploration)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn bookmark_controls(
@@ -989,7 +989,7 @@ fn resume_action(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .key("analysis-studio-resume-position")
         .disabled(!state.can_save_analysis_position())
         .on_press_tx(State::restore_analysis_position)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn stage_receipts(snapshot: &AnalysisExploration, phase: Phase, kit: &Kit) -> El {
@@ -1111,7 +1111,7 @@ fn finding_button(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let button = button.on_press_tx(activate).build(kit, preferences, None);
+    let button = button.on_press_tx(activate).build(kit, preferences);
     if !handle_return {
         return button;
     }
@@ -1282,7 +1282,7 @@ fn step_rail(
                 .key("analysis-studio-source")
                 .icon(&icons::DATA)
                 .on_press_tx(|state: &mut State, tx| state.select_analysis_stage(Phase::Ingest, tx))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new("Field profile")
@@ -1291,7 +1291,7 @@ fn step_rail(
                 .on_press_tx(|state: &mut State, tx| {
                     state.select_analysis_stage(Phase::Initialize, tx)
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     if snapshot.publication.is_some() {
         sources = sources
@@ -1302,7 +1302,7 @@ fn step_rail(
                     .on_press_tx(|state: &mut State, tx| {
                         state.select_analysis_stage(Phase::Verify, tx)
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             )
             .child(ui_components::status_pill(
                 "Published",
@@ -1577,7 +1577,7 @@ fn finding_step(
                             .key(evidence_inspector::RETURN_KEY)
                             .icon(&icons::CHEVRON_LEFT)
                             .on_press_tx(State::close_studio_inspector)
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     )
                     .children(saved),
             )
@@ -1602,7 +1602,7 @@ fn finding_step(
                 exploration.studio.inspect_evidence(EVIDENCE_KEY, tx);
             }
         })
-        .build(kit, preferences, None);
+        .build(kit, preferences);
     content
         .child(if phase == Phase::Publish {
             lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)
@@ -1675,7 +1675,7 @@ fn finding_visual(
                                 .key(format!("analysis-studio-group-{position}"))
                                 .truncate_label()
                                 .on_press_tx(select_step(phase, position, sidebar))
-                                .build(kit, preferences, None)
+                                .build(kit, preferences)
                                 .max_w(FIELD_ACTION_MAX_WIDTH)
                                 .help(label),
                         )
@@ -1706,7 +1706,7 @@ fn finding_visual(
                                 exploration.studio.show_filters = !exploration.studio.show_filters;
                             }
                         })
-                        .build(kit, preferences, None)
+                        .build(kit, preferences)
                         .max_w(FIELD_ACTION_MAX_WIDTH)
                         .help(label)
                         .expanded(view.show_filters),
@@ -1746,7 +1746,7 @@ fn finding_visual(
                             exploration.studio.table = is_table;
                         }
                     })
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .checked(view.table == is_table),
             );
         }
@@ -1778,7 +1778,7 @@ fn finding_visual(
                                 focus_control(tx, FILTER_KEY);
                             }
                         })
-                        .build(kit, preferences, None)
+                        .build(kit, preferences)
                         .max_w(FIELD_ACTION_MAX_WIDTH)
                         .help(label),
                 );
@@ -1843,7 +1843,7 @@ fn finding_visual(
                                     exploration.studio.compare_counts = show_counts;
                                 }
                             })
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     ),
             )
             .child(visual)
@@ -1896,7 +1896,7 @@ fn studio_relationships(
                         exploration.studio.graph_kind = kind;
                     }
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .checked(view.graph_kind == kind),
         );
     }
@@ -1914,7 +1914,7 @@ fn studio_relationships(
                         exploration.studio.graph_extended = false;
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     let origin = view
@@ -1964,7 +1964,7 @@ fn studio_relationships(
                     exploration.studio.graph_extended = !exploration.studio.graph_extended;
                 }
             })
-            .build(kit, preferences, None),
+            .build(kit, preferences),
         );
     }
     let selected_node = view
@@ -2019,7 +2019,7 @@ fn studio_relationships(
                     .on_press_tx(move |state: &mut State, tx| {
                         state.select_studio_node(index, &id, &key, tx)
                     })
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .checked(view.graph_node.as_ref() == Some(&node.id))
             }))
             .children(edge_indices.iter().map(|&edge| {
@@ -2280,7 +2280,7 @@ fn evidence_content(
             .on_press_tx(move |state: &mut State, tx| {
                 state.open_studio_source_examples(index, source_mark, tx)
             })
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     });
     (content, saved)
 }
@@ -2330,7 +2330,7 @@ fn evidence_path(
                     .on_press_tx(move |state: &mut State, tx| {
                         state.select_analysis_stage(phase, tx);
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
         view = view.child(path).child(

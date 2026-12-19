@@ -21,7 +21,6 @@ use rune::Cx;
 use rune::El;
 use rune::Key;
 use rune::KeyEvent;
-use rune::Live;
 use rune::Spring;
 use rune::SpringPair;
 use rune::TextEdit;
@@ -294,8 +293,6 @@ pub struct State {
     pub selected_readiness: Option<String>,
     pub(crate) expanded_readiness: BTreeSet<ReadinessCheckId>,
     pub confirm_maintenance_dialog: bool,
-    pub pointer_offset: Live<[f32; 2]>,
-    pub shadow_offset: Live<[f32; 2]>,
     pub host_metrics: Load<crate::workstation_dashboard::HostMetrics>,
     pub(crate) host_metrics_request: Option<RequestTask>,
     /// UI clock reading when `host_metrics` last succeeded.
@@ -396,8 +393,6 @@ impl Default for State {
             selected_readiness: None,
             expanded_readiness: BTreeSet::new(),
             confirm_maintenance_dialog: false,
-            pointer_offset: Live::new([0.0, 0.0]),
-            shadow_offset: Live::new([0.0, 0.0]),
             host_metrics: Load::Idle,
             host_metrics_request: None,
             host_metrics_observed_at: None,
@@ -1680,7 +1675,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::material::configure_kit(&mut kit, preferences);
     if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
-        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
+        return native_canvas(
+            mark_fixture(state, &kit, startup),
+            cx,
+            preferences,
+            false,
+            animate_backdrop(state, preferences),
+        );
     }
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
     let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
@@ -1947,10 +1948,26 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         route,
         WorkspaceRoute::Vigil | WorkspaceRoute::Bbk | WorkspaceRoute::Assistant
     );
-    native_canvas(shell, cx, preferences, analysis)
+    native_canvas(
+        shell,
+        cx,
+        preferences,
+        analysis,
+        animate_backdrop(state, preferences),
+    )
 }
 
-fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences, analysis: bool) -> El {
+fn animate_backdrop(state: &State, preferences: ViewPreferences) -> bool {
+    !preferences.reduced_motion && (state.scoped_logs.window_focused || state.fixture)
+}
+
+fn native_canvas(
+    content: El,
+    cx: &Cx<State>,
+    preferences: ViewPreferences,
+    analysis: bool,
+    animate_backdrop: bool,
+) -> El {
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
     rune::el()
         .key("native-canvas")
@@ -1959,7 +1976,7 @@ fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences, anal
         .fill(theme::hex(theme::BACKGROUND))
         .transition(Transition::none())
         .child(crate::orbit::workspace_backdrop(
-            !preferences.reduced_motion,
+            animate_backdrop,
             width,
             height,
             analysis && !preferences.matte(),
@@ -2518,5 +2535,129 @@ pub(crate) fn sidebar_row_badge(state: &State, page: Page) -> Option<String> {
             .filter(|&count| count > 0)
             .map(|count| count.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::Env;
+    use rune::Runtime;
+
+    use super::*;
+
+    #[test]
+    fn backdrop_animation_gates_on_focus_fixture_and_reduced_motion() {
+        let mut state = State::default();
+        let normal = ViewPreferences::default();
+        let reduced = ViewPreferences {
+            reduced_motion: true,
+            ..ViewPreferences::default()
+        };
+
+        assert!(!animate_backdrop(&state, normal));
+        assert!(!animate_backdrop(&state, reduced));
+
+        state.scoped_logs.window_focused = true;
+        assert!(animate_backdrop(&state, normal));
+        assert!(!animate_backdrop(&state, reduced));
+
+        state.scoped_logs.window_focused = false;
+        state.fixture = true;
+        assert!(animate_backdrop(&state, normal));
+        assert!(!animate_backdrop(&state, reduced));
+    }
+
+    #[test]
+    fn unfocused_production_canvas_renders_static_backdrop_and_resumes_on_focus() {
+        let mut runtime =
+            Runtime::new(State::default(), view, (1180.0, 780.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        assert!(!runtime.animating);
+        assert_eq!(runtime.wake_deadline(), None);
+
+        let before = runtime
+            .presented("space-comet-head-0")
+            .expect("static distant comet");
+        assert!(!runtime.frame(7.0));
+        assert_eq!(runtime.presented("space-comet-head-0"), Some(before));
+        assert_eq!(runtime.wake_deadline(), None);
+
+        runtime.window_focus(true);
+        assert!(runtime.frame(0.0));
+        assert!(runtime.state.scoped_logs.window_focused);
+        let focused_before = runtime
+            .presented("space-comet-head-0")
+            .expect("focused distant comet");
+        assert!(runtime.frame(7.0));
+        assert_ne!(
+            runtime.presented("space-comet-head-0"),
+            Some(focused_before)
+        );
+
+        runtime.window_focus(false);
+        runtime.frame(0.0);
+        runtime.frame(2.0);
+        assert!(!runtime.state.scoped_logs.window_focused);
+        assert!(!runtime.animating);
+        assert_eq!(runtime.wake_deadline(), None);
+        let unfocused_after = runtime
+            .presented("space-comet-head-0")
+            .expect("re-settled distant comet");
+        assert!(!runtime.frame(7.0));
+        assert_eq!(
+            runtime.presented("space-comet-head-0"),
+            Some(unfocused_after)
+        );
+    }
+
+    #[test]
+    fn startup_and_fixture_backdrops_follow_focus_and_reduced_motion() {
+        let startup_state = State {
+            startup: crate::startup::Startup::cold_launch(),
+            ..Default::default()
+        };
+        let mut startup = Runtime::new(startup_state, view, (1180.0, 780.0), Env::new(true, 1.0));
+        startup.frame(0.0);
+        startup.frame(1.0);
+        assert!(!startup.animating);
+        assert_eq!(startup.wake_deadline(), None);
+        let still_comet = startup
+            .presented("space-comet-head-0")
+            .expect("startup comet");
+        assert!(!startup.frame(7.0));
+        assert_eq!(startup.presented("space-comet-head-0"), Some(still_comet));
+
+        startup.window_focus(true);
+        startup.frame(0.0);
+        startup.frame(1.0);
+        assert!(startup.animating);
+
+        let mut fixture =
+            Runtime::new(State::fixture(), view, (1180.0, 780.0), Env::new(true, 1.0));
+        fixture.frame(0.0);
+        fixture.frame(1.0);
+        assert!(fixture.animating);
+        let fixture_before = fixture
+            .presented("space-comet-head-0")
+            .expect("fixture comet");
+        assert!(fixture.frame(7.0));
+        assert_ne!(
+            fixture.presented("space-comet-head-0"),
+            Some(fixture_before)
+        );
+
+        fixture.set_system_reduced_motion(true);
+        fixture.frame(0.0);
+        fixture.frame(1.0);
+        assert!(!fixture.animating);
+        let reduced_before = fixture
+            .presented("space-comet-head-0")
+            .expect("reduced comet");
+        assert!(!fixture.frame(7.0));
+        assert_eq!(
+            fixture.presented("space-comet-head-0"),
+            Some(reduced_before)
+        );
     }
 }

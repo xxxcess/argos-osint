@@ -51,7 +51,6 @@ fn model_choice(
 /// Current backend choices only; account binding remains part of each route.
 pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) -> El {
     let preferences = state.accessibility.for_view(state.fixture, false);
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let Load::Ready(defaults) = &state.backend.models else {
         return quiet("Model choices unavailable", kit);
     };
@@ -160,7 +159,7 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
                                     .on_press(move |state: &mut State| {
                                         state.reorder_model_fallback(index, -1)
                                     })
-                                    .build(kit, preferences, pointer_ref),
+                                    .build(kit, preferences),
                             )
                             .child(
                                 ActionButton::new("Move down")
@@ -170,7 +169,7 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
                                     .on_press(move |state: &mut State| {
                                         state.reorder_model_fallback(index, 1)
                                     })
-                                    .build(kit, preferences, pointer_ref),
+                                    .build(kit, preferences),
                             )
                             .child(
                                 ActionButton::new("Remove")
@@ -180,7 +179,7 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
                                     .on_press(move |state: &mut State| {
                                         state.reorder_model_fallback(index, 0)
                                     })
-                                    .build(kit, preferences, pointer_ref),
+                                    .build(kit, preferences),
                             ),
                     ),
             );
@@ -204,6 +203,6 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
             .busy(matches!(state.configuration.result, Load::Loading))
             .disabled(duplicate_routes || !state.permission(Permission::ManageConfiguration))
             .on_press(|state: &mut State| state.preview_model_role(false))
-            .build(kit, preferences, pointer_ref),
+            .build(kit, preferences),
     )
 }

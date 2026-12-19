@@ -290,14 +290,55 @@ pub async fn next_rebuild(
     if status.protocol != ACTOR_INDEX_PROTOCOL {
         return Err(invalid("actor_index_protocol_mismatch"));
     }
+    #[derive(SurrealValue)]
+    struct ExistingRebuild {
+        phase: String,
+        job_id: String,
+        reason_code: String,
+    }
     let mut existing = repo
         .db()
-        .query("SELECT VALUE phase FROM ONLY actor_search_rebuild:catalog")
+        .query("SELECT phase, job_id, reason_code FROM ONLY actor_search_rebuild:catalog")
         .await?
         .check()?;
-    let current_phase: Option<String> = existing.take(0)?;
-    if current_phase.is_none() || current_phase.as_deref() == Some("completed") {
+    let Some(existing) = existing.take::<Option<ExistingRebuild>>(0)? else {
         return Ok(None);
+    };
+    if existing.phase == "completed" {
+        return Ok(None);
+    }
+    if existing.reason_code == "reindex_job_not_active" && !existing.job_id.is_empty() {
+        #[derive(SurrealValue)]
+        struct BoundSource {
+            deployment_id: String,
+            source_epoch: String,
+        }
+        let mut check = repo
+            .db()
+            .query(
+                "SELECT VALUE instance_id FROM ONLY storage_meta:identity;
+                 SELECT deployment_id, source_epoch FROM ONLY actor_search_control:catalog;
+                 RETURN record::exists($job);
+                 RETURN (SELECT VALUE (state IN ['queued','running','reconciling'] AND !cancel_requested AND !stopped AND !array::any(ancestors.cancel_requested)) FROM ONLY $job) ?? false;",
+            )
+            .bind(("job", jobs::rid("job", &existing.job_id)))
+            .await?
+            .check()?;
+        let instance: Option<String> = check.take(0)?;
+        let bound: Option<BoundSource> = check.take(1)?;
+        let job_exists: Option<bool> = check.take(2)?;
+        let job_active: Option<bool> = check.take(3)?;
+        if instance.as_deref() == Some(status.deployment_id.as_str())
+            && bound.is_some_and(|bound| {
+                !bound.deployment_id.is_empty()
+                    && bound.deployment_id == status.deployment_id
+                    && bound.source_epoch == status.source_epoch
+            })
+            && job_exists == Some(true)
+            && job_active == Some(false)
+        {
+            return Ok(Some(RebuildAction::Waiting));
+        }
     }
     let owner = owner.to_owned();
     let status = status.clone();
@@ -657,4 +698,177 @@ pub async fn rebuild_promoted(
         super::finish_causes_in(&tx,accepted.visible_checkpoint,now).await?;Ok(())
     }).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "embedded")]
+    use super::*;
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn inactive_rebuild_with_reindex_job_not_active_produces_zero_revisions() {
+        use fleetworks_contracts::actor_index::ActorIndexLimits;
+        use fleetworks_contracts::actor_index::ActorIndexPressure;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_ANALYZER;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_SCHEMA;
+
+        use crate::storage::bootstrap;
+        use crate::storage::open::Target;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "fixture",
+            "fixture",
+        )
+        .await
+        .expect("embedded repository");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+
+        let mut resp = repo
+            .db()
+            .query("SELECT VALUE instance_id FROM ONLY storage_meta:identity")
+            .await
+            .expect("identity query")
+            .check()
+            .expect("identity check");
+        let deployment_id: String = resp
+            .take::<Option<String>>(0)
+            .expect("decode identity")
+            .expect("deployment_id");
+
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+        let status = ActorIndexStatus {
+            protocol: ACTOR_INDEX_PROTOCOL,
+            deployment_id,
+            source_epoch: "fixture-source".into(),
+            schema_version: ACTOR_INDEX_SCHEMA,
+            analyzer_version: ACTOR_INDEX_ANALYZER,
+            tantivy_version: "0.27.0".into(),
+            index_format_version: 7,
+            active: Some(ActorIndexGeneration {
+                generation: "g1".into(),
+                committed_checkpoint: 0,
+                visible_checkpoint: 0,
+                source_complete: true,
+                writer_epoch: 0,
+            }),
+            visible_documents: None,
+            rebuilding: None,
+            retained_generations: 0,
+            retained_generation_ids: Vec::new(),
+            manifest_checksum: None,
+            recovery_available: false,
+            limits: ActorIndexLimits::default(),
+            pressure: Some(ActorIndexPressure {
+                resident_bytes: Some(64 * 1024 * 1024),
+                disk_free_bytes: Some(1024 * 1024 * 1024),
+                query_ewma_ms: 1,
+                commit_ewma_ms: 1,
+                paused: false,
+                reason_code: None,
+                observed_at_unix_ms: 0,
+            }),
+            state: "ready".into(),
+            reason_code: None,
+        };
+
+        let ttl = std::time::Duration::from_secs(3600);
+        let lease = super::super::claim_with_lease_ttl(&repo, "embedded-owner", t0, ttl)
+            .await
+            .expect("claim")
+            .expect("lease");
+        super::super::prepare_with_lease_ttl(
+            &repo,
+            "embedded-owner",
+            &status,
+            t0,
+            true,
+            false,
+            ttl,
+        )
+        .await
+        .expect("prepare");
+        super::super::observe_resources_holding(&repo, &lease, &status, t0, false)
+            .await
+            .expect("observe");
+
+        jobs::create_job(
+            repo.db(),
+            &jobs::NewJob {
+                id: "cancelled-reindex",
+                kind: "maintenance",
+                operation: "reindex_actors",
+                parent: None,
+                created_at: t0,
+            },
+            &[],
+        )
+        .await
+        .expect("create cancelled job");
+        repo.db()
+            .query(
+                "UPDATE type::record('job', 'cancelled-reindex') SET state='cancelled',cancel_requested=true RETURN NONE;
+                 UPSERT actor_search_rebuild:catalog SET job_id='cancelled-reindex',original_job_id='cancelled-reindex',request_id='req-1',phase='scanning',reason_code='' RETURN NONE;",
+            )
+            .await
+            .expect("seed cancelled rebuild")
+            .check()
+            .expect("seed cancelled rebuild check");
+
+        // First call detects inactive job and persists reason_code = 'reindex_job_not_active'.
+        let first = next_rebuild(&repo, "embedded-owner", &status, t0 + Duration::seconds(1))
+            .await
+            .expect("first next_rebuild");
+        assert!(matches!(first, Some(RebuildAction::Waiting)));
+        let observed = observe_rebuild(&repo, "cancelled-reindex")
+            .await
+            .expect("observe rebuild")
+            .expect("rebuild row");
+        assert_eq!(observed.reason_code, "reindex_job_not_active");
+
+        let mut rev_resp = repo
+            .db()
+            .query("SELECT VALUE revision FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("rev query")
+            .check()
+            .expect("rev check");
+        let rev_steady = rev_resp
+            .take::<Option<i64>>(0)
+            .expect("decode rev")
+            .expect("rev");
+
+        // Subsequent calls must return Waiting with zero SurrealDB revisions.
+        for offset in [2, 15, 60, 600] {
+            let at = t0 + Duration::seconds(offset);
+            let next = next_rebuild(&repo, "embedded-owner", &status, at)
+                .await
+                .expect("idle next_rebuild");
+            assert!(matches!(next, Some(RebuildAction::Waiting)));
+            super::super::observe_resources_holding(&repo, &lease, &status, at, false)
+                .await
+                .expect("idle observe_resources_holding");
+            let mut check = repo
+                .db()
+                .query("SELECT VALUE revision FROM ONLY actor_search_control:catalog")
+                .await
+                .expect("rev query")
+                .check()
+                .expect("rev check");
+            let rev = check
+                .take::<Option<i64>>(0)
+                .expect("decode rev")
+                .expect("rev");
+            assert_eq!(
+                rev, rev_steady,
+                "inactive rebuild at +{offset}s must produce zero SurrealDB revisions"
+            );
+        }
+    }
 }

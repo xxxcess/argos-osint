@@ -226,10 +226,12 @@ impl LocalGateway {
         let qa =
             crate::inbox_qa::QaTarget::new(services.readiness.clone(), services.search.clone())
                 .with_metrics(host_sampler.clone());
+        let qa_availability =
+            crate::inbox_qa::QaRuntimeAvailability::default().with_wake(qa.wake_handle());
         Ok(Self {
             state,
             qa,
-            qa_availability: crate::inbox_qa::QaRuntimeAvailability::default(),
+            qa_availability,
             context: None,
             services,
             capability_config,
@@ -564,7 +566,7 @@ impl LocalGateway {
         match request {
             ResourceAdmissionRequest::SettingsStatus => json_payload(settings.status().await),
             ResourceAdmissionRequest::RefreshSettings => {
-                settings.refresh().await;
+                settings.force_refresh().await;
                 json_payload(settings.status().await)
             }
             ResourceAdmissionRequest::JobStatus { job_id } => {
@@ -657,6 +659,7 @@ impl LocalGateway {
                     Some(&self.qa_availability),
                 )
                 .await?;
+                self.qa.wake_refresh();
                 if !settings.enabled {
                     if let (Some(observer), Ok(generation)) =
                         (&self.context, i64::try_from(settings.generation))
@@ -666,16 +669,18 @@ impl LocalGateway {
                 }
                 json_payload(settings)
             }
-            IpcOperation::QaTurnSubmit(request) => json_payload(
-                inbox_qa::submit_request(
+            IpcOperation::QaTurnSubmit(request) => {
+                let turn = inbox_qa::submit_request(
                     &self.state,
                     &context,
                     &self.qa,
                     &self.qa_availability,
                     request,
                 )
-                .await?,
-            ),
+                .await?;
+                self.qa.wake_refresh();
+                json_payload(turn)
+            }
             IpcOperation::QaRelatedActivity(request) => json_payload(
                 inbox_qa::related_activity_request(&self.state, &context, &self.qa, request)
                     .await?,
@@ -705,7 +710,9 @@ impl LocalGateway {
                 inbox_qa::events_request(&self.state, &context, &self.qa, query).await?,
             ),
             IpcOperation::QaCancel(request) => {
-                json_payload(inbox_qa::cancel_request(&self.state, &context, request).await?)
+                let turn = inbox_qa::cancel_request(&self.state, &context, request).await?;
+                self.qa.wake_refresh();
+                json_payload(turn)
             }
             _ => Err(DispatchError::bad_request("Invalid Inbox operation")),
         }
@@ -3084,5 +3091,150 @@ mod tests {
             !disconnected_part.exists(),
             "disconnect drops bounded partial uploads"
         );
+    }
+
+    #[cfg(all(unix, feature = "embedded"))]
+    #[tokio::test]
+    async fn refresh_settings_forces_reload_and_qa_settings_update_wakes_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use fleetworks_contracts::chat::QaSettings;
+        use fleetworks_contracts::chat::QaSettingsUpdate;
+        use fleetworks_contracts::embedded_resources::EmbeddedResourcePreferences;
+        use fleetworks_contracts::embedded_resources::ResourcePreset;
+        use fleetworks_contracts::embedded_resources::FILE_NAME;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("0700");
+        let test_repo = open_test_repo(&root, "local_dispatch", "m4_wake").await;
+        let repo = test_repo.repo;
+        let deployment = storage::connect_registry::deployment_state(&repo)
+            .await
+            .expect("deployment");
+
+        let resource_settings = Arc::new(
+            EmbeddedResourceSettings::open(root.clone(), "host".into(), 0, Vec::new())
+                .await
+                .expect("resource settings"),
+        );
+        let readiness = workstation::ReadinessOwners::embedded(deployment.deployment_id, false)
+            .expect("owners");
+        let state = ApiState::new(repo.clone(), "inst-m4".into(), 0, Arc::new(Vec::new()))
+            .with_workspace_root(root.clone());
+        let services = PrivateServices::default().with_workstation(
+            readiness,
+            datasets::DatasetStore::open(root.join("staged")).expect("dataset store"),
+        );
+        let gateway = LocalGateway::new(
+            state,
+            services,
+            LocalCapabilityConfig {
+                nlp_enabled: false,
+                classifier_enabled: false,
+                search_enabled: false,
+                jobs_enabled: false,
+            },
+        )
+        .expect("gateway")
+        .with_resource_settings(Arc::clone(&resource_settings));
+
+        let mut perms = full_ipc_permissions();
+        perms.push(Permission::ManageInboxQa);
+        let principal =
+            AuthenticatedPrincipal::for_local_ipc("local-client-m4", "scope-m4", "epoch-m4", perms)
+                .expect("principal");
+        let ensured = gateway
+            .dispatch(
+                &principal,
+                None,
+                IpcOperation::RegistrationEnsure(RegistrationEnsureRequest::new(
+                    "ensure-m4".into(),
+                    None,
+                    "install-m4".into(),
+                )),
+            )
+            .await;
+        let IpcOutcome::Ok(IpcPayload::Json(ensured_json)) = ensured else {
+            panic!("expected ensure ok, got {ensured:?}");
+        };
+        let ctx_req: fleetworks_contracts::ipc::RegistrationContextRequest =
+            serde_json::from_value(json!({
+                "registration_id": ensured_json["registration_id"].as_str().unwrap(),
+                "expected_revision": ensured_json["revision"].as_u64().unwrap(),
+            }))
+            .expect("ctx request");
+        let IpcOutcome::Ok(IpcPayload::Json(ctx_json)) = gateway
+            .dispatch(&principal, None, IpcOperation::RegistrationContext(ctx_req))
+            .await
+        else {
+            panic!("expected context ok");
+        };
+        let registration: RegisteredContext =
+            serde_json::from_value(ctx_json["context"].clone()).expect("registered context");
+
+        // Write updated preferences immediately after open (within the 250ms throttle window)
+        // and verify RefreshSettings bypasses both throttle and metadata cache.
+        let desired = EmbeddedResourcePreferences {
+            cpu: ResourcePreset::Eighty,
+            ..EmbeddedResourcePreferences::default()
+        };
+        storage::home::write_json(&root.join(FILE_NAME), &desired).expect("write prefs");
+        let outcome = gateway
+            .dispatch(
+                &principal,
+                Some(&registration),
+                IpcOperation::ResourceAdmission(ResourceAdmissionRequest::RefreshSettings),
+            )
+            .await;
+        let IpcOutcome::Ok(IpcPayload::Json(status_json)) = outcome else {
+            panic!("expected ResourceAdmission RefreshSettings ok, got {outcome:?}");
+        };
+        let status: fleetworks_contracts::resource_admission::ResourceSettingsStatus =
+            serde_json::from_value(status_json).expect("decode status");
+        assert_eq!(status.desired, desired);
+
+        // Start QaTarget::refresh disabled and confirm QaSettingsUpdate wakes it immediately.
+        let stop = crate::inbox_qa::CancellationToken::new();
+        let refresh_task = tokio::spawn({
+            let gateway = gateway.clone();
+            let stop = stop.clone();
+            async move {
+                gateway.run_qa_health_refresh(&stop).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(gateway.qa.refresher_count(), 0);
+        let mutation = fleetworks_contracts::context::MutationContext::new(&registration);
+        let update = QaSettingsUpdate::new(mutation, 0, true);
+        let update_outcome = gateway
+            .dispatch(
+                &principal,
+                Some(&registration),
+                IpcOperation::QaSettingsUpdate(update),
+            )
+            .await;
+        let IpcOutcome::Ok(IpcPayload::Json(qa_json)) = update_outcome else {
+            panic!("expected QaSettingsUpdate ok, got {update_outcome:?}");
+        };
+        let qa_settings: QaSettings = serde_json::from_value(qa_json).expect("decode QaSettings");
+        assert!(qa_settings.enabled);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if gateway.qa.refresher_count() == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "QaSettingsUpdate did not wake QaTarget::refresh within 1s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(1), refresh_task)
+            .await
+            .expect("qa refresh stopped")
+            .expect("qa refresh ok");
     }
 }

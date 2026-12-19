@@ -845,6 +845,7 @@ pub(super) async fn complete_delivery_in(
     jobs::complete_in(tx, task, result_ref, now).await?;
     jobs::settle_finished_job_in(tx, &task.job_id).await?;
     super::setup_jobs::record_completed_input_in(tx, task).await?;
+    super::setup_jobs::release_dataset_pin_in(tx, &task.job_id).await?;
     jobs::run(
         tx,
         tx.query(
@@ -1375,6 +1376,7 @@ pub(super) async fn cancel_checkpointed_actor_seed_in(
         .bind(("now", jobs::ts(now))),
     )
     .await?;
+    setup_jobs::release_dataset_pin_in(tx, job_id).await?;
     Ok(true)
 }
 

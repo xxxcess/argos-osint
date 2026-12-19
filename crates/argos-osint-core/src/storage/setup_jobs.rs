@@ -5,6 +5,7 @@
 //! SurrealDB transaction. No app lifetime, shell process or in-memory queue is
 //! an acceptance guarantee. Operation enablement is explicit and defaults off.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::DateTime;
@@ -293,21 +294,107 @@ pub struct ExpiredUpload {
 /// Claim a bounded expired/unpinned set. Dataset-row writes fence simultaneous
 /// admission pinning; accepted inputs are retained independently of upload TTL.
 pub async fn claim_expired_uploads(repo: &Repository) -> Result<Vec<ExpiredUpload>, TxError> {
-    let result=run_tx(repo.db(),RetryPolicy::default(),|tx|async move {
-        let mut result=jobs::run(&tx,tx.query("SELECT dataset_id, record::exists(type::record('setup_dataset',dataset_id)) AS registered FROM setup_upload WHERE expires_at<=time::now() AND state IN ['partial','validated','cleanup_pending'] ORDER BY dataset_id LIMIT 32")).await?;
-        let candidates:Vec<ExpiredUpload>=jobs::take(&mut result,0)?;
-        let mut selected=Vec::new();
-        for candidate in candidates {
-            let dataset=jobs::rid("setup_dataset",&candidate.dataset_id);
-            jobs::run(&tx,tx.query("UPDATE $row SET pin_revision+=1 RETURN NONE").bind(("row",dataset.clone()))).await?;
-            let mut pins=jobs::run(&tx,tx.query("SELECT VALUE job_id FROM setup_dataset_pin WHERE dataset_id=$id LIMIT 1").bind(("id",candidate.dataset_id.clone()))).await?;
-            if !jobs::take::<Vec<String>>(&mut pins,0)?.is_empty(){continue;}
-            jobs::run(&tx,tx.query("UPDATE $dataset SET validated=false RETURN NONE; UPDATE $upload SET state='cleanup_pending' RETURN NONE")
-                .bind(("dataset",dataset)).bind(("upload",jobs::rid("setup_upload",&candidate.dataset_id)))).await?;
-            selected.push(candidate);
+    // Prune a bounded batch of pins whose owning job is missing or in a
+    // terminal non-retryable state first, preserving completed inputs before
+    // resetting pinned uploads back to validated.
+    let mut stale_response = repo
+        .db()
+        .query(
+            "SELECT VALUE job_id FROM setup_dataset_pin
+             WHERE (IF job_id = '' { '' } ELSE { type::record('job', job_id).state ?? '' })
+                   IN ['', 'completed', 'cancelled', 'superseded', 'stopped', 'skipped']
+             LIMIT 32",
+        )
+        .await?
+        .check()?;
+    let stale_jobs: Vec<String> = stale_response.take(0)?;
+    if !stale_jobs.is_empty() {
+        let unique_jobs: BTreeSet<String> = stale_jobs.into_iter().collect();
+        run_tx(repo.db(), RetryPolicy::default(), |tx| {
+            let unique_jobs = unique_jobs.clone();
+            async move {
+                for job_id in unique_jobs {
+                    release_dataset_pin_in(&tx, &job_id).await?;
+                }
+                Ok(())
+            }
+        })
+        .await?;
+    }
+
+    // Read-only candidate scan and pin pre-check avoid pin_revision+=1 writes
+    // while active or retryable jobs still hold a pin on the dataset.
+    let mut candidate_response = repo
+        .db()
+        .query(
+            "SELECT dataset_id, record::exists(type::record('setup_dataset',dataset_id)) AS registered
+             FROM setup_upload
+             WHERE expires_at<=time::now() AND state IN ['partial','validated','cleanup_pending']
+             ORDER BY dataset_id LIMIT 32",
+        )
+        .await?
+        .check()?;
+    let candidates: Vec<ExpiredUpload> = candidate_response.take(0)?;
+    let mut unpinned_candidates = Vec::new();
+    for candidate in candidates {
+        let mut pin_check = repo
+            .db()
+            .query("SELECT VALUE job_id FROM setup_dataset_pin WHERE dataset_id=$id LIMIT 1")
+            .bind(("id", candidate.dataset_id.clone()))
+            .await?
+            .check()?;
+        if pin_check.take::<Vec<String>>(0)?.is_empty() {
+            unpinned_candidates.push(candidate);
         }
-        Ok(selected)
-    }).await?;
+    }
+    if unpinned_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let result = run_tx(repo.db(), RetryPolicy::default(), |tx| {
+        let unpinned_candidates = unpinned_candidates.clone();
+        async move {
+            let mut selected = Vec::new();
+            for candidate in unpinned_candidates {
+                let dataset = jobs::rid("setup_dataset", &candidate.dataset_id);
+                let upload = jobs::rid("setup_upload", &candidate.dataset_id);
+                jobs::run(
+                    &tx,
+                    tx.query("UPDATE $row SET pin_revision+=1 RETURN NONE")
+                        .bind(("row", dataset.clone())),
+                )
+                .await?;
+                let mut check = jobs::run(
+                    &tx,
+                    tx.query(
+                        "SELECT VALUE job_id FROM setup_dataset_pin WHERE dataset_id=$id LIMIT 1;
+                         SELECT VALUE (expires_at <= time::now() AND state IN ['partial','validated','cleanup_pending']) FROM ONLY $upload;",
+                    )
+                    .bind(("id", candidate.dataset_id.clone()))
+                    .bind(("upload", upload.clone())),
+                )
+                .await?;
+                let pinned = !jobs::take::<Vec<String>>(&mut check, 0)?.is_empty();
+                let still_eligible = jobs::take::<Option<bool>>(&mut check, 1)? == Some(true);
+                if pinned || !still_eligible {
+                    continue;
+                }
+                jobs::run(
+                    &tx,
+                    tx.query(
+                        "UPDATE $dataset SET validated=false RETURN NONE;
+                         UPDATE $upload SET state='cleanup_pending' RETURN NONE",
+                    )
+                    .bind(("dataset", dataset))
+                    .bind(("upload", upload)),
+                )
+                .await?;
+                selected.push(candidate);
+            }
+            Ok(selected)
+        }
+    })
+    .await?;
     Ok(result.value)
 }
 
@@ -814,6 +901,107 @@ pub(super) async fn record_completed_input_in(
     Ok(())
 }
 
+async fn persist_completed_input_for_job_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
+    #[derive(SurrealValue)]
+    struct CompletedOperation {
+        operation: String,
+        payload_json: String,
+        result_json: String,
+    }
+    let mut response = jobs::run(
+        tx,
+        tx.query(
+            "SELECT operation, payload_json, result_json FROM ONLY $op
+             WHERE operation IN $setup_pools AND result_json != ''",
+        )
+        .bind(("op", jobs::rid("setup_operation", job_id)))
+        .bind(("setup_pools", vec![SEED_POOL, TRAIN_POOL])),
+    )
+    .await?;
+    let Some(stored) = jobs::take::<Option<CompletedOperation>>(&mut response, 0)? else {
+        return Ok(());
+    };
+    let Some(dataset) = successful_dataset(
+        &stored.operation,
+        &StoredResult {
+            payload_json: stored.payload_json,
+            result_json: stored.result_json,
+        },
+    ) else {
+        return Ok(());
+    };
+    let key = completed_input_key(&stored.operation, &dataset.sha256);
+    let mut exists = jobs::run(
+        tx,
+        tx.query("RETURN record::exists($record)")
+            .bind(("record", key)),
+    )
+    .await?;
+    if jobs::take::<Option<bool>>(&mut exists, 0)? != Some(true) {
+        remember_completed_input(tx, &stored.operation, &dataset).await?;
+    }
+    Ok(())
+}
+
+/// Release dataset pins owned by `job_id` once its owning job is missing or in
+/// a terminal non-retryable state, persisting completed-input history first when
+/// needed and resetting unpinned uploads from `'pinned'` back to `'validated'`.
+pub(super) async fn release_dataset_pin_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
+    let mut pin_response = jobs::run(
+        tx,
+        tx.query("SELECT VALUE dataset_id FROM setup_dataset_pin WHERE job_id = $job")
+            .bind(("job", job_id.to_owned())),
+    )
+    .await?;
+    let dataset_ids: Vec<String> = jobs::take(&mut pin_response, 0)?;
+    if dataset_ids.is_empty() {
+        return Ok(());
+    }
+    let job_state = if job_id.is_empty() {
+        None
+    } else {
+        let mut state_response = jobs::run(
+            tx,
+            tx.query("SELECT VALUE state FROM ONLY $job_record")
+                .bind(("job_record", jobs::rid("job", job_id))),
+        )
+        .await?;
+        jobs::take::<Option<String>>(&mut state_response, 0)?
+    };
+    let terminal_non_retryable = matches!(
+        job_state.as_deref(),
+        None | Some("completed" | "cancelled" | "superseded" | "stopped" | "skipped")
+    );
+    if !terminal_non_retryable {
+        return Ok(());
+    }
+    if job_state.as_deref() == Some("completed") && !job_id.is_empty() {
+        persist_completed_input_for_job_in(tx, job_id).await?;
+    }
+    jobs::run(
+        tx,
+        tx.query("DELETE setup_dataset_pin WHERE job_id = $job RETURN NONE")
+            .bind(("job", job_id.to_owned())),
+    )
+    .await?;
+    let unique_datasets: BTreeSet<String> = dataset_ids.into_iter().collect();
+    for dataset_id in unique_datasets {
+        jobs::run(
+            tx,
+            tx.query(
+                "UPDATE $upload SET state = 'validated'
+                 WHERE state = 'pinned'
+                   AND array::len((SELECT VALUE job_id FROM setup_dataset_pin WHERE dataset_id = $target_dataset LIMIT 1)) = 0
+                 RETURN NONE",
+            )
+            .bind(("upload", jobs::rid("setup_upload", &dataset_id)))
+            .bind(("target_dataset", dataset_id)),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Retain verified legacy input completion before its job history is removed.
 pub(super) async fn retain_completed_inputs_in(tx: &Tx, job_ids: &[String]) -> Result<(), TxError> {
     #[derive(SurrealValue)]
@@ -955,7 +1143,8 @@ async fn completed_dataset_in(
         return Ok(true);
     }
 
-    // Legacy setup operations have durable results and pins but no content receipt.
+    // Legacy setup operations have durable results and pins (or already-released
+    // completed operations bound to validated datasets) without content receipts.
     // Read only results bound to the same validated SHA and successful job state.
     let mut response = jobs::run(
         tx,
@@ -964,7 +1153,13 @@ async fn completed_dataset_in(
                 WHERE kind=$kind AND sha256=$sha AND size_bytes=$size AND validated=true;
              LET $jobs=SELECT VALUE type::record('setup_operation', job_id) FROM setup_dataset_pin
                 WHERE dataset_id IN $datasets AND type::record('job',job_id).state='completed';
-             SELECT payload_json, result_json FROM $jobs WHERE operation=$operation AND result_json!='';",
+             RETURN $datasets;
+             SELECT payload_json, result_json FROM $jobs WHERE operation=$operation AND result_json!='';
+             SELECT payload_json, result_json FROM setup_operation
+                WHERE operation=$operation AND result_json!=''
+                  AND type::record('job', record::id(id)).state='completed'
+                  AND string::contains(string::lowercase(result_json), $sha)
+                LIMIT 32;",
         )
         .bind(("kind", dataset_kind(dataset.kind)))
         .bind(("sha", dataset.sha256.to_ascii_lowercase()))
@@ -972,10 +1167,16 @@ async fn completed_dataset_in(
         .bind(("operation", operation.to_owned())),
     )
     .await?;
-    let results: Vec<StoredResult> = jobs::take(&mut response, 2)?;
-    if results.iter().any(|stored| {
+    let datasets: Vec<String> = jobs::take(&mut response, 2)?;
+    let pinned_results: Vec<StoredResult> = jobs::take(&mut response, 3)?;
+    let unpinned_results: Vec<StoredResult> = jobs::take(&mut response, 4)?;
+    if pinned_results.iter().any(|stored| {
         successful_dataset(operation, stored)
             .is_some_and(|previous| same_content(&previous, dataset))
+    }) || unpinned_results.iter().any(|stored| {
+        successful_dataset(operation, stored).is_some_and(|previous| {
+            same_content(&previous, dataset) && datasets.contains(&previous.id)
+        })
     }) {
         remember_completed_input(tx, operation, dataset).await?;
         return Ok(true);
@@ -1609,4 +1810,707 @@ pub async fn record_progress_unknown_total(
         Ok(())
     }).await?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "embedded"))]
+mod pin_lifecycle_tests {
+    use chrono::Utc;
+    use fleetworks_contracts::connect::RegistrationEnsureRequest;
+    use fleetworks_contracts::context::JobOrigin;
+    use fleetworks_contracts::context::MutationContext;
+    use fleetworks_contracts::context::OriginSource;
+    use fleetworks_contracts::context::RegisteredContext;
+    use fleetworks_contracts::readiness::DatasetKind;
+    use fleetworks_contracts::readiness::DatasetRef;
+    use fleetworks_contracts::readiness::MaintenanceOperation;
+    use fleetworks_contracts::readiness::MaintenanceRequest;
+    use serde_json::json;
+
+    use super::super::bootstrap;
+    use super::super::connect_registry;
+    use super::super::connect_registry::RegistryAuthority;
+    use super::super::job_actions;
+    use super::super::job_actions::Action;
+    use super::super::job_context::InteractiveAdmission;
+    use super::super::job_dispatch;
+    use super::super::job_dispatch::DeliveryClaim;
+    use super::super::job_dispatch::DeliveryFinish;
+    use super::super::job_dispatch::DeliveryOutcome;
+    use super::super::jobs;
+    use super::super::open::Target;
+    use super::super::repo::Repository;
+    use super::super::tx::run_tx;
+    use super::super::tx::RetryPolicy;
+    use super::*;
+
+    fn test_authority() -> RegistryAuthority {
+        RegistryAuthority::new("pin-scope", "pin-native", "pin-epoch")
+            .expect("synthetic pin authority")
+    }
+
+    async fn setup_repo(name: &str) -> (tempfile::TempDir, Repository, RegisteredContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "argos",
+            name,
+        )
+        .await
+        .expect("embedded repo");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        connect_registry::initialize_control(repo.db())
+            .await
+            .expect("registry control");
+        job_dispatch::ensure_queue_transport(repo.db(), SEED_POOL)
+            .await
+            .expect("seed queue transport");
+        job_dispatch::enable_pool(repo.db(), SEED_POOL)
+            .await
+            .expect("seed pool");
+        enable_operation(repo.db(), MaintenanceOperation::SeedActors, true)
+            .await
+            .expect("seed operation");
+        let authority = test_authority();
+        let ensure = connect_registry::ensure(
+            &repo,
+            &authority,
+            &RegistrationEnsureRequest::new(
+                "ensure-pin-test".into(),
+                Some("192.0.2.91".parse().expect("synthetic ip")),
+                "pin-install".into(),
+            ),
+        )
+        .await
+        .expect("registration")
+        .receipt;
+        let context = connect_registry::registration_context(
+            &repo,
+            &authority,
+            &ensure.registration_id,
+            ensure.revision,
+        )
+        .await
+        .expect("context");
+        (dir, repo, context)
+    }
+
+    fn make_dataset(id: &str, ch: char) -> DatasetRef {
+        DatasetRef::new(
+            id.into(),
+            DatasetKind::ActorCatalog,
+            ch.to_string().repeat(64),
+            128,
+        )
+        .expect("dataset ref")
+    }
+
+    async fn register_uploaded(repo: &Repository, dataset: &DatasetRef) {
+        let authority = test_authority();
+        begin_upload(repo, &authority, &dataset.id, dataset.kind)
+            .await
+            .expect("begin upload");
+        register_dataset(repo, &authority, dataset, DATASET_TTL)
+            .await
+            .expect("register dataset");
+    }
+
+    async fn admit_seed(
+        repo: &Repository,
+        context: &RegisteredContext,
+        request_id: &str,
+        dataset: &DatasetRef,
+        embedded: bool,
+    ) -> MaintenanceReceipt {
+        let authority = test_authority();
+        let request = MaintenanceRequest::for_seed(
+            request_id.into(),
+            MutationContext::new(context),
+            dataset.clone(),
+        )
+        .expect("seed request");
+        let origin = JobOrigin::new(
+            context,
+            OriginSource::Native,
+            request_id.into(),
+            "2026-01-01T00:00:00Z".into(),
+            1,
+            Vec::new(),
+        );
+        run_tx(repo.db(), RetryPolicy::default(), |tx| {
+            let authority = authority.clone();
+            let context = context.clone();
+            let origin = origin.clone();
+            let request = request.clone();
+            async move {
+                if embedded {
+                    admit_embedded_in(
+                        &tx,
+                        &authority,
+                        &context,
+                        &origin,
+                        MaintenanceOperation::SeedActors,
+                        &request,
+                        None,
+                    )
+                    .await
+                } else {
+                    admit_in(
+                        &tx,
+                        &authority,
+                        &context,
+                        &origin,
+                        MaintenanceOperation::SeedActors,
+                        &request,
+                    )
+                    .await
+                }
+            }
+        })
+        .await
+        .expect("admit seed")
+        .value
+    }
+
+    async fn claim_seed_lease(repo: &Repository, label: &str) -> job_dispatch::DeliveryLease {
+        let relay = job_dispatch::claim_ready(repo.db(), SEED_POOL, "pin-relay", Utc::now())
+            .await
+            .expect("claim ready")
+            .expect("outbox row");
+        job_dispatch::mark_published(repo.db(), &relay, Utc::now())
+            .await
+            .expect("mark published");
+        match job_dispatch::claim_delivery(
+            repo.db(),
+            &relay.envelope,
+            "pin-worker",
+            300,
+            Utc::now(),
+            &format!("claim-{label}"),
+        )
+        .await
+        .expect("claim delivery")
+        {
+            DeliveryClaim::Claimed(lease) => *lease,
+            other => panic!("expected claimed delivery, got {other:?}"),
+        }
+    }
+
+    async fn pin_revision(repo: &Repository, dataset_id: &str) -> Option<i64> {
+        let mut res = repo
+            .db()
+            .query("SELECT VALUE pin_revision FROM ONLY $row")
+            .bind(("row", jobs::rid("setup_dataset", dataset_id)))
+            .await
+            .expect("query pin_revision")
+            .check()
+            .expect("pin_revision check");
+        res.take(0).expect("take pin_revision")
+    }
+
+    async fn upload_state(repo: &Repository, dataset_id: &str) -> Option<String> {
+        let mut res = repo
+            .db()
+            .query("SELECT VALUE state FROM ONLY $row")
+            .bind(("row", jobs::rid("setup_upload", dataset_id)))
+            .await
+            .expect("query upload state")
+            .check()
+            .expect("upload state check");
+        res.take(0).expect("take upload state")
+    }
+
+    async fn dataset_validated(repo: &Repository, dataset_id: &str) -> Option<bool> {
+        let mut res = repo
+            .db()
+            .query("SELECT VALUE validated FROM ONLY $row")
+            .bind(("row", jobs::rid("setup_dataset", dataset_id)))
+            .await
+            .expect("query dataset validated")
+            .check()
+            .expect("dataset validated check");
+        res.take(0).expect("take dataset validated")
+    }
+
+    async fn pin_jobs_for(repo: &Repository, dataset_id: &str) -> Vec<String> {
+        let mut res = repo
+            .db()
+            .query("SELECT VALUE job_id FROM setup_dataset_pin WHERE dataset_id = $id")
+            .bind(("id", dataset_id.to_owned()))
+            .await
+            .expect("query pins")
+            .check()
+            .expect("pins check");
+        res.take(0).expect("take pins")
+    }
+
+    #[tokio::test]
+    async fn active_and_failed_pins_survive_expiry_with_zero_pin_revision_writes() {
+        let (_dir, repo, context) = setup_repo("active_failed_survival").await;
+        let ds_queued = make_dataset("ds-queued", 'a');
+        let ds_failed = make_dataset("ds-failed", 'b');
+        register_uploaded(&repo, &ds_queued).await;
+        register_uploaded(&repo, &ds_failed).await;
+
+        let failed_receipt = admit_seed(&repo, &context, "req-failed", &ds_failed, false).await;
+        let lease = claim_seed_lease(&repo, "fail").await;
+        assert_eq!(lease.task.job_id, failed_receipt.job_id);
+        assert_eq!(
+            job_dispatch::finish_delivery(
+                repo.db(),
+                &lease,
+                DeliveryOutcome::Failed {
+                    reason: "offline_fixture"
+                },
+                Utc::now(),
+            )
+            .await
+            .expect("fail delivery"),
+            DeliveryFinish::Failed
+        );
+
+        let queued_receipt = admit_seed(&repo, &context, "req-queued", &ds_queued, false).await;
+
+        let rev_queued_before = pin_revision(&repo, &ds_queued.id).await;
+        let rev_failed_before = pin_revision(&repo, &ds_failed.id).await;
+
+        repo.db()
+            .query(
+                "UPDATE setup_dataset SET expires_at = time::now() - 1s RETURN NONE;
+                 UPDATE setup_upload SET expires_at = time::now() - 1s RETURN NONE;",
+            )
+            .await
+            .expect("expire datasets")
+            .check()
+            .expect("expire check");
+
+        assert!(claim_expired_uploads(&repo)
+            .await
+            .expect("claim expired")
+            .is_empty());
+        assert_eq!(pin_revision(&repo, &ds_queued.id).await, rev_queued_before);
+        assert_eq!(pin_revision(&repo, &ds_failed.id).await, rev_failed_before);
+        assert_eq!(
+            upload_state(&repo, &ds_queued.id).await.as_deref(),
+            Some("pinned")
+        );
+        assert_eq!(
+            upload_state(&repo, &ds_failed.id).await.as_deref(),
+            Some("pinned")
+        );
+        assert_eq!(
+            pin_jobs_for(&repo, &ds_queued.id).await,
+            [queued_receipt.job_id]
+        );
+        assert_eq!(
+            pin_jobs_for(&repo, &ds_failed.id).await,
+            [failed_receipt.job_id]
+        );
+
+        // Even if an upload state is 'validated' while a pin exists, the pre-check
+        // skips before opening run_tx, producing zero pin_revision writes.
+        repo.db()
+            .query("UPDATE $upload SET state = 'validated' RETURN NONE")
+            .bind(("upload", jobs::rid("setup_upload", &ds_queued.id)))
+            .await
+            .expect("reset upload state")
+            .check()
+            .expect("reset check");
+        assert!(claim_expired_uploads(&repo)
+            .await
+            .expect("claim with precheck")
+            .is_empty());
+        assert_eq!(pin_revision(&repo, &ds_queued.id).await, rev_queued_before);
+        assert_eq!(dataset_validated(&repo, &ds_queued.id).await, Some(true));
+        assert_eq!(pin_jobs_for(&repo, &ds_queued.id).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_delivery_persists_non_reuse_input_releases_pin_and_allows_reclamation() {
+        let (_dir, repo, context) = setup_repo("complete_non_reuse").await;
+        let ds = make_dataset("ds-complete", 'c');
+        register_uploaded(&repo, &ds).await;
+
+        // Standard admission leaves content_reuse unset; completion must still
+        // persist setup_completed_input before deleting setup_dataset_pin.
+        let receipt = admit_seed(&repo, &context, "req-complete", &ds, false).await;
+        assert_eq!(upload_state(&repo, &ds.id).await.as_deref(), Some("pinned"));
+        assert_eq!(pin_jobs_for(&repo, &ds.id).await, [receipt.job_id.clone()]);
+
+        let lease = claim_seed_lease(&repo, "complete").await;
+        record_result(
+            &repo,
+            &lease.task,
+            &json!({
+                "operation": "actor_seed",
+                "dataset_sha256": ds.sha256,
+                "processed": 3,
+                "total": 3,
+                "database_seeded": true,
+            }),
+        )
+        .await
+        .expect("record result");
+        assert_eq!(
+            job_dispatch::finish_delivery(
+                repo.db(),
+                &lease,
+                DeliveryOutcome::Complete {
+                    result_ref: "seed-ok"
+                },
+                Utc::now(),
+            )
+            .await
+            .expect("finish delivery"),
+            DeliveryFinish::Completed
+        );
+
+        assert!(pin_jobs_for(&repo, &ds.id).await.is_empty());
+        assert_eq!(
+            upload_state(&repo, &ds.id).await.as_deref(),
+            Some("validated")
+        );
+        let mut completed_res = repo
+            .db()
+            .query("RETURN record::exists($record)")
+            .bind(("record", completed_input_key(SEED_POOL, &ds.sha256)))
+            .await
+            .expect("check completed input")
+            .check()
+            .expect("completed input check");
+        assert_eq!(completed_res.take::<Option<bool>>(0).unwrap(), Some(true));
+
+        repo.db()
+            .query(
+                "UPDATE setup_dataset SET expires_at = time::now() - 1s RETURN NONE;
+                 UPDATE setup_upload SET expires_at = time::now() - 1s RETURN NONE;",
+            )
+            .await
+            .expect("expire completed dataset")
+            .check()
+            .expect("expire check");
+        let rev_before = pin_revision(&repo, &ds.id).await.unwrap_or(0);
+        let claimed = claim_expired_uploads(&repo)
+            .await
+            .expect("reclaim unpinned upload");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].dataset_id, ds.id);
+        assert!(claimed[0].registered);
+        assert_eq!(pin_revision(&repo, &ds.id).await, Some(rev_before + 1));
+        assert_eq!(dataset_validated(&repo, &ds.id).await, Some(false));
+        assert_eq!(
+            upload_state(&repo, &ds.id).await.as_deref(),
+            Some("cleanup_pending")
+        );
+
+        finish_upload_cleanup(&repo, &ds.id)
+            .await
+            .expect("finish cleanup");
+        assert_eq!(
+            upload_state(&repo, &ds.id).await.as_deref(),
+            Some("cleaned")
+        );
+
+        // New upload with same content sha256 still reuses the retained completed input.
+        let ds_repeat = make_dataset("ds-repeat", 'c');
+        register_uploaded(&repo, &ds_repeat).await;
+        let repeat_receipt = admit_seed(&repo, &context, "req-repeat", &ds_repeat, true).await;
+        assert!(repeat_receipt.already_completed && repeat_receipt.job_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_terminal_and_missing_pins_are_pruned_and_checkpoint_cancel_releases_pin() {
+        let (_dir, repo, context) = setup_repo("legacy_and_cancel").await;
+
+        // 1. Legacy completed job still holding pin with no setup_completed_input.
+        let ds_legacy = make_dataset("ds-legacy", 'd');
+        register_uploaded(&repo, &ds_legacy).await;
+        let legacy_job = "legacy-completed-job";
+        let legacy_payload = serde_json::to_string(&SetupPayload {
+            operation: MaintenanceOperation::SeedActors,
+            dataset: Some(ds_legacy.clone()),
+        })
+        .unwrap();
+        let legacy_result = json!({
+            "operation": "actor_seed",
+            "dataset_sha256": ds_legacy.sha256,
+            "processed": 4,
+            "total": 4,
+            "database_seeded": true,
+        })
+        .to_string();
+        repo.db()
+            .query(
+                "CREATE $job SET kind='maintenance',operation='actor_seed',root=$job,state='completed',
+                   created_at=time::now(),updated_at=time::now(),finished_at=time::now() RETURN NONE;
+                 CREATE $op SET operation='actor_seed',payload_json=$payload,payload_hash='h',
+                   scope_id='pin-scope',result_json=$result,updated_at=time::now() RETURN NONE;
+                 CREATE $pin SET dataset_id=$ds,job_id=$job_id RETURN NONE;
+                 UPDATE $upload SET state='pinned',expires_at=time::now()-1s RETURN NONE;
+                 UPDATE $dataset SET expires_at=time::now()-1s RETURN NONE;",
+            )
+            .bind(("job", jobs::rid("job", legacy_job)))
+            .bind(("op", jobs::rid("setup_operation", legacy_job)))
+            .bind(("pin", jobs::rid("setup_dataset_pin", &digest(&[&ds_legacy.id, legacy_job]))))
+            .bind(("upload", jobs::rid("setup_upload", &ds_legacy.id)))
+            .bind(("dataset", jobs::rid("setup_dataset", &ds_legacy.id)))
+            .bind(("payload", legacy_payload))
+            .bind(("result", legacy_result))
+            .bind(("ds", ds_legacy.id.clone()))
+            .bind(("job_id", legacy_job.to_owned()))
+            .await
+            .expect("seed legacy pin")
+            .check()
+            .expect("legacy seed check");
+
+        // 2. Orphaned pin whose job record is missing.
+        let ds_orphan = make_dataset("ds-orphan", 'e');
+        register_uploaded(&repo, &ds_orphan).await;
+        repo.db()
+            .query(
+                "CREATE $pin SET dataset_id=$ds,job_id='missing-job' RETURN NONE;
+                 UPDATE $upload SET state='pinned',expires_at=time::now()-1s RETURN NONE;
+                 UPDATE $dataset SET expires_at=time::now()-1s RETURN NONE;",
+            )
+            .bind((
+                "pin",
+                jobs::rid(
+                    "setup_dataset_pin",
+                    &digest(&[&ds_orphan.id, "missing-job"]),
+                ),
+            ))
+            .bind(("upload", jobs::rid("setup_upload", &ds_orphan.id)))
+            .bind(("dataset", jobs::rid("setup_dataset", &ds_orphan.id)))
+            .bind(("ds", ds_orphan.id.clone()))
+            .await
+            .expect("seed orphan pin")
+            .check()
+            .expect("orphan seed check");
+
+        // 3. Shared dataset pinned by both a cancelled job and an active queued job.
+        let ds_shared = make_dataset("ds-shared", 'f');
+        register_uploaded(&repo, &ds_shared).await;
+        repo.db()
+            .query(
+                "CREATE $done_job SET kind='maintenance',operation='actor_seed',root=$done_job,state='cancelled',
+                   created_at=time::now(),updated_at=time::now(),finished_at=time::now() RETURN NONE;
+                 CREATE $active_job SET kind='maintenance',operation='actor_seed',root=$active_job,state='queued',
+                   created_at=time::now(),updated_at=time::now() RETURN NONE;
+                 CREATE $done_pin SET dataset_id=$ds,job_id='shared-cancelled' RETURN NONE;
+                 CREATE $active_pin SET dataset_id=$ds,job_id='shared-queued' RETURN NONE;
+                 UPDATE $upload SET state='pinned',expires_at=time::now()-1s RETURN NONE;
+                 UPDATE $dataset SET expires_at=time::now()-1s RETURN NONE;",
+            )
+            .bind(("done_job", jobs::rid("job", "shared-cancelled")))
+            .bind(("active_job", jobs::rid("job", "shared-queued")))
+            .bind((
+                "done_pin",
+                jobs::rid("setup_dataset_pin", &digest(&[&ds_shared.id, "shared-cancelled"])),
+            ))
+            .bind((
+                "active_pin",
+                jobs::rid("setup_dataset_pin", &digest(&[&ds_shared.id, "shared-queued"])),
+            ))
+            .bind(("upload", jobs::rid("setup_upload", &ds_shared.id)))
+            .bind(("dataset", jobs::rid("setup_dataset", &ds_shared.id)))
+            .bind(("ds", ds_shared.id.clone()))
+            .await
+            .expect("seed shared pins")
+            .check()
+            .expect("shared seed check");
+
+        let reclaimed = claim_expired_uploads(&repo)
+            .await
+            .expect("prune legacy and reclaim");
+        let reclaimed_ids: BTreeSet<String> =
+            reclaimed.into_iter().map(|item| item.dataset_id).collect();
+        assert_eq!(
+            reclaimed_ids,
+            BTreeSet::from([ds_legacy.id.clone(), ds_orphan.id.clone()])
+        );
+
+        let mut completed_res = repo
+            .db()
+            .query("RETURN record::exists($record)")
+            .bind(("record", completed_input_key(SEED_POOL, &ds_legacy.sha256)))
+            .await
+            .expect("check legacy completed input")
+            .check()
+            .expect("legacy completed input check");
+        assert_eq!(completed_res.take::<Option<bool>>(0).unwrap(), Some(true));
+        assert!(pin_jobs_for(&repo, &ds_legacy.id).await.is_empty());
+        assert!(pin_jobs_for(&repo, &ds_orphan.id).await.is_empty());
+        assert_eq!(pin_jobs_for(&repo, &ds_shared.id).await, ["shared-queued"]);
+        assert_eq!(
+            upload_state(&repo, &ds_shared.id).await.as_deref(),
+            Some("pinned")
+        );
+
+        // 4. Cancelling a paused checkpointed actor seed releases its pin immediately.
+        let ds_cancel = make_dataset("ds-cancel", '1');
+        register_uploaded(&repo, &ds_cancel).await;
+        let cancel_receipt = admit_seed(&repo, &context, "req-cancel", &ds_cancel, true).await;
+        let lease = claim_seed_lease(&repo, "cancel").await;
+        let owner = format!(
+            "{}{}:1",
+            super::super::actor_catalog::job_owner_prefix(&cancel_receipt.job_id),
+            lease.task.lease_epoch
+        );
+        repo.db()
+            .query(
+                "UPSERT brain_actor_seed:catalog SET status='failed',fingerprint=$fp,owner=$owner,
+                   processed=1,total=2,aliases=0,lease_until='',updated_at=$now RETURN NONE;",
+            )
+            .bind(("fp", ds_cancel.sha256.clone()))
+            .bind(("owner", owner))
+            .bind(("now", Utc::now().to_rfc3339()))
+            .await
+            .expect("seed checkpoint")
+            .check()
+            .expect("checkpoint check");
+        let authority = test_authority();
+        let stop_origin = JobOrigin::new(
+            &context,
+            OriginSource::Native,
+            "stop-for-cancel".into(),
+            "2026-01-01T00:00:00Z".into(),
+            1,
+            Vec::new(),
+        );
+        let stop_admission =
+            InteractiveAdmission::native(authority.clone(), context.clone(), stop_origin)
+                .expect("stop admission");
+        let paused =
+            job_actions::perform(&repo, &stop_admission, Action::Stop, &cancel_receipt.job_id)
+                .await
+                .expect("pause seed");
+        assert_eq!(paused.state, "paused");
+        assert_eq!(
+            pin_jobs_for(&repo, &ds_cancel.id).await,
+            [cancel_receipt.job_id.clone()]
+        );
+
+        let cancel_origin = JobOrigin::new(
+            &context,
+            OriginSource::Native,
+            "cancel-paused-seed".into(),
+            "2026-01-01T00:00:00Z".into(),
+            1,
+            Vec::new(),
+        );
+        let cancel_admission = InteractiveAdmission::native(authority, context, cancel_origin)
+            .expect("cancel admission");
+        let cancelled = job_actions::perform(
+            &repo,
+            &cancel_admission,
+            Action::Cancel,
+            &cancel_receipt.job_id,
+        )
+        .await
+        .expect("cancel paused seed");
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(pin_jobs_for(&repo, &ds_cancel.id).await.is_empty());
+        assert_eq!(
+            upload_state(&repo, &ds_cancel.id).await.as_deref(),
+            Some("validated")
+        );
+    }
+
+    #[tokio::test]
+    async fn release_dataset_pin_in_respects_all_active_retryable_and_terminal_states() {
+        let (_dir, repo, _context) = setup_repo("state_matrix").await;
+        let active_or_retryable = [
+            "queued",
+            "running",
+            "waiting",
+            "reconciling",
+            "paused",
+            "failed",
+        ];
+        let terminal_non_retryable = ["completed", "cancelled", "superseded", "stopped", "skipped"];
+
+        for (index, state) in active_or_retryable.iter().enumerate() {
+            let ds = make_dataset(&format!("ds-keep-{index}"), '2');
+            let job_id = format!("job-keep-{index}");
+            register_uploaded(&repo, &ds).await;
+            repo.db()
+                .query(
+                    "CREATE $job SET kind='maintenance',operation='actor_seed',root=$job,state=$state,
+                       created_at=time::now(),updated_at=time::now() RETURN NONE;
+                     CREATE $pin SET dataset_id=$ds,job_id=$job_id RETURN NONE;
+                     UPDATE $upload SET state='pinned' RETURN NONE;",
+                )
+                .bind(("job", jobs::rid("job", &job_id)))
+                .bind(("state", (*state).to_owned()))
+                .bind(("pin", jobs::rid("setup_dataset_pin", &digest(&[&ds.id, &job_id]))))
+                .bind(("upload", jobs::rid("setup_upload", &ds.id)))
+                .bind(("ds", ds.id.clone()))
+                .bind(("job_id", job_id.clone()))
+                .await
+                .expect("seed active job")
+                .check()
+                .expect("seed check");
+
+            run_tx(repo.db(), RetryPolicy::default(), |tx| {
+                let job_id = job_id.clone();
+                async move { release_dataset_pin_in(&tx, &job_id).await }
+            })
+            .await
+            .expect("release check");
+
+            assert_eq!(
+                pin_jobs_for(&repo, &ds.id).await,
+                [job_id],
+                "state {state} must retain pin"
+            );
+            assert_eq!(
+                upload_state(&repo, &ds.id).await.as_deref(),
+                Some("pinned"),
+                "state {state} must keep upload pinned"
+            );
+        }
+
+        for (index, state) in terminal_non_retryable.iter().enumerate() {
+            let ds = make_dataset(&format!("ds-drop-{index}"), '3');
+            let job_id = format!("job-drop-{index}");
+            register_uploaded(&repo, &ds).await;
+            repo.db()
+                .query(
+                    "CREATE $job SET kind='maintenance',operation='actor_seed',root=$job,state=$state,
+                       created_at=time::now(),updated_at=time::now(),finished_at=time::now() RETURN NONE;
+                     CREATE $pin SET dataset_id=$ds,job_id=$job_id RETURN NONE;
+                     UPDATE $upload SET state='pinned' RETURN NONE;",
+                )
+                .bind(("job", jobs::rid("job", &job_id)))
+                .bind(("state", (*state).to_owned()))
+                .bind(("pin", jobs::rid("setup_dataset_pin", &digest(&[&ds.id, &job_id]))))
+                .bind(("upload", jobs::rid("setup_upload", &ds.id)))
+                .bind(("ds", ds.id.clone()))
+                .bind(("job_id", job_id.clone()))
+                .await
+                .expect("seed terminal job")
+                .check()
+                .expect("seed check");
+
+            run_tx(repo.db(), RetryPolicy::default(), |tx| {
+                let job_id = job_id.clone();
+                async move { release_dataset_pin_in(&tx, &job_id).await }
+            })
+            .await
+            .expect("release terminal");
+
+            assert!(
+                pin_jobs_for(&repo, &ds.id).await.is_empty(),
+                "state {state} must release pin"
+            );
+            assert_eq!(
+                upload_state(&repo, &ds.id).await.as_deref(),
+                Some("validated"),
+                "state {state} must reset upload to validated"
+            );
+        }
+    }
 }

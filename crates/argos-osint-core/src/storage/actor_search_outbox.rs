@@ -581,7 +581,17 @@ struct Event {
 }
 
 const CONTROL_SELECT_SURQL: &str = "SELECT next_sequence,acknowledged_sequence,deployment_id,source_epoch,index_generation,lease_owner,lease_epoch,<string>lease_until AS lease_until,<string>next_start_at AS next_start_at,<string>retry_at AS retry_at,failures,last_error,blocked,pending_json,backfill_after,backfill_complete,effective_limits_json,pressure_paused,pressure_reason,pressure_observed_at,backlog_paused,tail_since,upstream_priority_since FROM ONLY actor_search_control:catalog";
+const LEASE_SECS: u64 = 45;
 const LEASE_RENEW_WINDOW_SECS: i64 = 15;
+
+fn lease_duration(lease_ttl: std::time::Duration) -> Result<Duration, TxError> {
+    let ttl =
+        Duration::from_std(lease_ttl).map_err(|_| invalid("actor_index_lease_ttl_invalid"))?;
+    if ttl <= Duration::zero() {
+        return Err(invalid("actor_index_lease_ttl_invalid"));
+    }
+    Ok(ttl)
+}
 
 fn validate_control(control: Control) -> Result<Control, TxError> {
     if control.acknowledged_sequence < 0
@@ -673,17 +683,54 @@ pub async fn claim(
     owner: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<Lease>, TxError> {
+    claim_with_lease_ttl(repo, owner, now, std::time::Duration::from_secs(LEASE_SECS)).await
+}
+
+/// Elect a coordinator lease using an explicit lease TTL (used by single-owner
+/// embedded coordinators to avoid idle renewal writes while preserving fencing).
+pub async fn claim_with_lease_ttl(
+    repo: &Repository,
+    owner: &str,
+    now: DateTime<Utc>,
+    lease_ttl: std::time::Duration,
+) -> Result<Option<Lease>, TxError> {
+    claim_with_lease_ttl_inner(repo, owner, now, lease_ttl, false).await
+}
+
+/// Single-owner embedded claim that can take over an unexpired prior embedded
+/// process lease on startup (advancing `lease_epoch`) because the embedded home
+/// already holds an exclusive single-writer directory lock.
+pub async fn claim_embedded_single_owner_with_lease_ttl(
+    repo: &Repository,
+    owner: &str,
+    now: DateTime<Utc>,
+    lease_ttl: std::time::Duration,
+    takeover_embedded: bool,
+) -> Result<Option<Lease>, TxError> {
+    claim_with_lease_ttl_inner(repo, owner, now, lease_ttl, takeover_embedded).await
+}
+
+async fn claim_with_lease_ttl_inner(
+    repo: &Repository,
+    owner: &str,
+    now: DateTime<Utc>,
+    lease_ttl: std::time::Duration,
+    takeover_embedded: bool,
+) -> Result<Option<Lease>, TxError> {
     if !valid(owner) {
         return Err(invalid("actor_index_owner_invalid"));
     }
+    let lease_ttl = lease_duration(lease_ttl)?;
     if let Some(current) = control_read_opt(repo).await? {
         if current.blocked
             || instant(&current.retry_at)? > now
-            || (instant(&current.lease_until)? > now && current.lease_owner != owner)
+            || (!takeover_embedded
+                && instant(&current.lease_until)? > now
+                && current.lease_owner != owner)
         {
             return Ok(None);
         }
-        // Avoid an empty write transaction every 1s poll while our 45s lease still has margin.
+        // Avoid an empty write transaction while the held lease still has margin.
         if current.lease_owner == owner
             && instant(&current.lease_until)? > now + Duration::seconds(LEASE_RENEW_WINDOW_SECS)
         {
@@ -694,14 +741,45 @@ pub async fn claim(
         }
     }
     let owner = owner.to_owned();
-    Ok(run_tx(repo.db(),RetryPolicy::default(),|tx| {let owner=owner.clone();async move {
-        guard(&tx).await?;let control=control_in(&tx).await?;
-        if control.blocked || instant(&control.retry_at)?>now || (instant(&control.lease_until)?>now && control.lease_owner!=owner) {return Ok(None);}
-        let epoch=if control.lease_owner==owner && instant(&control.lease_until)?>now {control.lease_epoch} else {control.lease_epoch.checked_add(1).ok_or_else(||invalid("actor_index_epoch_exhausted"))?};
-        jobs::run(&tx,tx.query("UPDATE actor_search_control:catalog SET lease_owner=$owner,lease_epoch=$epoch,lease_until=<datetime>$until RETURN NONE")
-            .bind(("owner",owner.clone())).bind(("epoch",epoch)).bind(("until",(now+Duration::seconds(45)).to_rfc3339()))).await?;
-        Ok(Some(Lease {owner,epoch:epoch as u64}))
-    }}).await?.value)
+    Ok(run_tx(repo.db(), RetryPolicy::default(), |tx| {
+        let owner = owner.clone();
+        async move {
+            guard(&tx).await?;
+            let control = control_in(&tx).await?;
+            if control.blocked
+                || instant(&control.retry_at)? > now
+                || (!takeover_embedded
+                    && instant(&control.lease_until)? > now
+                    && control.lease_owner != owner)
+            {
+                return Ok(None);
+            }
+            let epoch = if control.lease_owner == owner && instant(&control.lease_until)? > now {
+                control.lease_epoch
+            } else {
+                control
+                    .lease_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("actor_index_epoch_exhausted"))?
+            };
+            jobs::run(
+                &tx,
+                tx.query(
+                    "UPDATE actor_search_control:catalog SET lease_owner=$owner,lease_epoch=$epoch,lease_until=<datetime>$until RETURN NONE",
+                )
+                .bind(("owner", owner.clone()))
+                .bind(("epoch", epoch))
+                .bind(("until", (now + lease_ttl).to_rfc3339())),
+            )
+            .await?;
+            Ok(Some(Lease {
+                owner,
+                epoch: epoch as u64,
+            }))
+        }
+    })
+    .await?
+    .value)
 }
 
 /// A bounded HTTP operation renews its fencing lease without a detached task.
@@ -819,7 +897,30 @@ pub async fn prepare_with_upstream_hold(
     embedded: bool,
     hold_upstream: bool,
 ) -> Result<Preparation, TxError> {
-    delivery::prepare(repo, owner, status, now, embedded, hold_upstream).await
+    prepare_with_lease_ttl(
+        repo,
+        owner,
+        status,
+        now,
+        embedded,
+        hold_upstream,
+        std::time::Duration::from_secs(LEASE_SECS),
+    )
+    .await
+}
+
+/// Prepare a page using an explicit coordinator lease TTL.
+pub async fn prepare_with_lease_ttl(
+    repo: &Repository,
+    owner: &str,
+    status: &ActorIndexStatus,
+    now: DateTime<Utc>,
+    embedded: bool,
+    hold_upstream: bool,
+    lease_ttl: std::time::Duration,
+) -> Result<Preparation, TxError> {
+    let lease_ttl = lease_duration(lease_ttl)?;
+    delivery::prepare(repo, owner, status, now, embedded, hold_upstream, lease_ttl).await
 }
 
 /// Acknowledge only the exact persisted batch's reader-visible receipt.
@@ -978,4 +1079,216 @@ pub async fn defer(
         Ok(())
     }}).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "embedded")]
+    use super::*;
+
+    #[cfg(feature = "embedded")]
+    async fn embedded_repo() -> (tempfile::TempDir, Repository) {
+        use crate::storage::bootstrap;
+        use crate::storage::open::Target;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "fixture",
+            "fixture",
+        )
+        .await
+        .expect("embedded repository");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        (dir, repo)
+    }
+
+    #[cfg(feature = "embedded")]
+    async fn control_revision_and_lease_until(repo: &Repository) -> (i64, DateTime<Utc>) {
+        #[derive(SurrealValue)]
+        struct ControlSnapshot {
+            revision: i64,
+            lease_until: String,
+        }
+        let mut response = repo
+            .db()
+            .query(
+                "SELECT revision, <string>lease_until AS lease_until FROM ONLY actor_search_control:catalog",
+            )
+            .await
+            .expect("control query")
+            .check()
+            .expect("control check");
+        let snapshot: ControlSnapshot = response
+            .take::<Option<ControlSnapshot>>(0)
+            .expect("decode snapshot")
+            .expect("control row");
+        let lease_until = instant(&snapshot.lease_until).expect("valid lease_until");
+        (snapshot.revision, lease_until)
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn distributed_claim_preserves_45s_lease_and_leader_election() {
+        let (_dir, repo) = embedded_repo().await;
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+
+        let lease_a = claim(&repo, "leader-a", t0)
+            .await
+            .expect("claim a")
+            .expect("leader a elected");
+        assert_eq!(lease_a.owner, "leader-a");
+        assert_eq!(lease_a.epoch, 1);
+
+        let (rev_initial, until_initial) = control_revision_and_lease_until(&repo).await;
+        assert_eq!(until_initial, t0 + Duration::seconds(45));
+
+        assert!(claim(&repo, "leader-b", t0 + Duration::seconds(44))
+            .await
+            .expect("contender within 45s")
+            .is_none());
+
+        let same_lease = claim(&repo, "leader-a", t0 + Duration::seconds(20))
+            .await
+            .expect("fast-path renew check")
+            .expect("still held");
+        assert_eq!(same_lease.epoch, lease_a.epoch);
+        let (rev_fast, _) = control_revision_and_lease_until(&repo).await;
+        assert_eq!(
+            rev_fast, rev_initial,
+            "claim inside margin must not write a revision"
+        );
+
+        let t_renew = t0 + Duration::seconds(31);
+        let renewed = claim(&repo, "leader-a", t_renew)
+            .await
+            .expect("renew within 15s window")
+            .expect("renewed lease");
+        assert_eq!(renewed.epoch, lease_a.epoch);
+        let (rev_renew, until_renew) = control_revision_and_lease_until(&repo).await;
+        assert!(rev_renew > rev_initial);
+        assert_eq!(until_renew, t_renew + Duration::seconds(45));
+
+        let lease_b = claim(&repo, "leader-b", t_renew + Duration::seconds(46))
+            .await
+            .expect("takeover after 45s expiry")
+            .expect("leader b elected");
+        assert_eq!(lease_b.owner, "leader-b");
+        assert_eq!(lease_b.epoch, 2);
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn embedded_claim_with_lease_ttl_skips_idle_writes_and_rejects_invalid_ttl() {
+        let (_dir, repo) = embedded_repo().await;
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+        let ttl = std::time::Duration::from_secs(3600);
+
+        assert!(matches!(
+            claim_with_lease_ttl(&repo, "embedded-owner", t0, std::time::Duration::ZERO).await,
+            Err(TxError::Abort(reason)) if reason == "actor_index_lease_ttl_invalid"
+        ));
+
+        let lease = claim_with_lease_ttl(&repo, "embedded-owner", t0, ttl)
+            .await
+            .expect("embedded claim")
+            .expect("elected");
+        assert_eq!(lease.epoch, 1);
+
+        let (rev0, until0) = control_revision_and_lease_until(&repo).await;
+        assert_eq!(until0, t0 + Duration::seconds(3600));
+
+        for offset_secs in [10, 60, 600, 1800, 3584] {
+            let repeated = claim_with_lease_ttl(
+                &repo,
+                "embedded-owner",
+                t0 + Duration::seconds(offset_secs),
+                ttl,
+            )
+            .await
+            .expect("idle claim check")
+            .expect("still leased");
+            assert_eq!(repeated.epoch, lease.epoch);
+            let (rev, _) = control_revision_and_lease_until(&repo).await;
+            assert_eq!(
+                rev, rev0,
+                "idle embedded claim at +{offset_secs}s must perform zero writes"
+            );
+        }
+
+        assert!(
+            claim_with_lease_ttl(&repo, "other-owner", t0 + Duration::seconds(100), ttl)
+                .await
+                .expect("contender check")
+                .is_none()
+        );
+
+        let t_window = t0 + Duration::seconds(3586);
+        let renewed = claim_with_lease_ttl(&repo, "embedded-owner", t_window, ttl)
+            .await
+            .expect("renew in 15s window")
+            .expect("renewed");
+        assert_eq!(renewed.epoch, lease.epoch);
+        let (rev_renew, until_renew) = control_revision_and_lease_until(&repo).await;
+        assert!(rev_renew > rev0);
+        assert_eq!(until_renew, t_window + Duration::seconds(3600));
+
+        assert!(release_lease(&repo, "embedded-owner")
+            .await
+            .expect("clean release"));
+        let next = claim_with_lease_ttl(&repo, "restarted-owner", t_window, ttl)
+            .await
+            .expect("post-release claim")
+            .expect("restarted owner elected");
+        assert_eq!(next.epoch, lease.epoch + 1);
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn embedded_single_owner_takes_over_unexpired_lease_after_unclean_shutdown() {
+        let (_dir, repo) = embedded_repo().await;
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+        let ttl = std::time::Duration::from_secs(3600);
+
+        let prior = claim_embedded_single_owner_with_lease_ttl(&repo, "owner-a", t0, ttl, true)
+            .await
+            .expect("initial embedded claim")
+            .expect("owner-a elected");
+        assert_eq!(prior.epoch, 1);
+
+        // Simulate unclean shutdown (no release_lease): owner-b restarts 2s later
+        // with takeover_embedded=true and immediately takes over with epoch + 1.
+        let t_restart = t0 + Duration::seconds(2);
+        let restarted =
+            claim_embedded_single_owner_with_lease_ttl(&repo, "owner-b", t_restart, ttl, true)
+                .await
+                .expect("embedded startup takeover")
+                .expect("owner-b elected");
+        assert_eq!(restarted.owner, "owner-b");
+        assert_eq!(restarted.epoch, prior.epoch + 1);
+
+        // Without takeover_embedded, a different owner is still fenced while lease is live.
+        assert!(claim_embedded_single_owner_with_lease_ttl(
+            &repo,
+            "owner-c",
+            t_restart + Duration::seconds(5),
+            ttl,
+            false,
+        )
+        .await
+        .expect("non-takeover contention")
+        .is_none());
+
+        // Distributed claim() also stays fenced while the lease is unexpired.
+        assert!(
+            claim(&repo, "dist-contender", t_restart + Duration::seconds(5))
+                .await
+                .expect("distributed claim remains fenced")
+                .is_none()
+        );
+    }
 }

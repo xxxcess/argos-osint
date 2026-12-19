@@ -38,6 +38,7 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
 use crate::actor_index_worker::ActorIndexWorker;
+use crate::actor_index_worker::TickReport;
 use crate::queue_client::Client;
 use crate::queue_client::Disposition;
 use crate::queue_client::Received;
@@ -45,6 +46,45 @@ use crate::queue_client::Received;
 const LEASE_SECONDS: i64 = 45;
 const PRESSURE_RETRY_BASE_SECS: i64 = 60;
 const PRESSURE_RETRY_MAX_SECS: i64 = 5 * 60;
+const INDEX_ACTIVE_EMBEDDED: Duration = Duration::from_millis(250);
+const INDEX_ACTIVE_DISTRIBUTED: Duration = Duration::from_secs(1);
+const INDEX_IDLE_MAX: Duration = Duration::from_secs(3);
+const RELAY_ACTIVE_DELAY: Duration = Duration::from_millis(500);
+const RELAY_IDLE_MAX: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AdaptiveBackoff {
+    active: Duration,
+    max: Duration,
+    current: Duration,
+}
+
+impl AdaptiveBackoff {
+    fn new(active: Duration, max: Duration) -> Self {
+        Self {
+            active,
+            max: max.max(active),
+            current: active,
+        }
+    }
+
+    fn delay(self) -> Duration {
+        self.current
+    }
+
+    fn record(&mut self, active_work: bool) -> Duration {
+        if active_work {
+            self.current = self.active;
+        } else {
+            self.current = if self.current < self.active {
+                self.active
+            } else {
+                self.current.saturating_mul(2).min(self.max)
+            };
+        }
+        self.current
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum PressureRetry {
@@ -268,6 +308,34 @@ pub(crate) async fn run_with_config(
     result.map(|()| relinquished.load(Ordering::Acquire))
 }
 
+async fn index_work_pending(repo: &Repository) -> bool {
+    let Ok(reply) = repo
+        .db()
+        .query(
+            "RETURN (SELECT VALUE (blocked OR retry_at > time::now()) FROM ONLY actor_search_control:catalog) ?? false;
+             RETURN (SELECT VALUE (next_sequence > acknowledged_sequence OR pending_json != '' OR !backfill_complete) FROM ONLY actor_search_control:catalog) ?? false;
+             RETURN (SELECT VALUE (phase != 'completed' AND reason_code != 'reindex_job_not_active') FROM ONLY actor_search_rebuild:catalog) ?? false;
+             RETURN ((SELECT VALUE status FROM ONLY brain_actor_seed:catalog) = 'running');",
+        )
+        .await
+    else {
+        return false;
+    };
+    let Ok(mut reply) = reply.check() else {
+        return false;
+    };
+    let cooling_or_blocked: Option<bool> = reply.take(0).ok().flatten();
+    if cooling_or_blocked.unwrap_or(false) {
+        return false;
+    }
+    let outbox_pending: Option<bool> = reply.take(1).ok().flatten();
+    let rebuild_active: Option<bool> = reply.take(2).ok().flatten();
+    let seed_running: Option<bool> = reply.take(3).ok().flatten();
+    outbox_pending.unwrap_or(false)
+        || rebuild_active.unwrap_or(false)
+        || seed_running.unwrap_or(false)
+}
+
 async fn index_loop(
     repo: Repository,
     mut index: Option<ActorIndexWorker>,
@@ -275,19 +343,24 @@ async fn index_loop(
     embedded: bool,
     allocator: Option<Arc<Allocator>>,
 ) -> Result<()> {
-    let interval = if embedded {
+    if index.is_none() {
+        wait_stop(&mut stop).await;
+        return Ok(());
+    }
+    let base = if embedded {
         // Poll between writer admission windows without changing write pacing.
-        Duration::from_millis(250)
+        INDEX_ACTIVE_EMBEDDED
     } else {
-        Duration::from_secs(1)
+        INDEX_ACTIVE_DISTRIBUTED
     };
-    let mut tick = tokio::time::interval(interval);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut backoff = AdaptiveBackoff::new(base, INDEX_IDLE_MAX);
+    let poll_sleep = tokio::time::sleep(backoff.delay());
+    tokio::pin!(poll_sleep);
     loop {
         tokio::select! {
             biased;
             _ = wait_stop(&mut stop) => break,
-            _ = tick.tick() => {
+            _ = &mut poll_sleep => {
                 if let Some(index) = index.as_mut() {
                     let work = index.tick(&repo, allocator.as_ref());
                     let result = if embedded && allocator.is_none() {
@@ -300,9 +373,22 @@ async fn index_loop(
                     } else {
                         work.await
                     };
-                    if result.is_err() {
-                        tracing::warn!(code = "actor_index_tick_failed", "Actor index coordinator will reconcile durable state");
-                    }
+                    let active_work = match result {
+                        Ok(TickReport::Visible { .. }) => true,
+                        Ok(TickReport::Waiting) => index_work_pending(&repo).await,
+                        Ok(TickReport::Deferred { .. }) => false,
+                        Err(_) => {
+                            tracing::warn!(
+                                code = "actor_index_tick_failed",
+                                "Actor index coordinator will reconcile durable state"
+                            );
+                            false
+                        }
+                    };
+                    let delay = backoff.record(active_work);
+                    poll_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + delay);
                 }
             }
         }
@@ -338,52 +424,78 @@ async fn relay(
     let owner = format!("native-worker-{}", argos_osint_core::store::new_id());
     let mut turn = 0;
     let mut last_recovery = Option::<std::time::Instant>::None;
-    let mut poll = tokio::time::interval(Duration::from_millis(500));
-    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut backoff = AdaptiveBackoff::new(RELAY_ACTIVE_DELAY, RELAY_IDLE_MAX);
+    let poll_sleep = tokio::time::sleep(backoff.delay());
+    tokio::pin!(poll_sleep);
     let mut housekeeping = tokio::time::interval(Duration::from_secs(60));
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
-            _=stop.changed()=>return Ok(()),
-            _=housekeeping.tick()=>{if store.expire_abandoned(repo).await.is_err(){tracing::warn!(code="dataset_expiry_pending","Dataset expiry cleanup remains pending");}},
-            _=poll.tick()=>{
+            _ = wait_stop(&mut stop) => return Ok(()),
+            _ = housekeeping.tick() => {
+                if store.expire_abandoned(repo).await.is_err() {
+                    tracing::warn!(code = "dataset_expiry_pending", "Dataset expiry cleanup remains pending");
+                }
+            }
+            _ = &mut poll_sleep => {
                 let run_recovery = last_recovery.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
-                let result=async {
+                let result = async {
+                    let mut did_work = false;
                     // Publishing and routing remain independent of every long
                     // operation. Rotate the first pool; one source item per pool.
                     for offset in 0..pools.len() {
-                        let pool=pools[(turn+offset)%pools.len()];
+                        let pool = pools[(turn + offset) % pools.len()];
                         if run_recovery {
-                            job_dispatch::recover_expired(repo.db(),pool,Utc::now()).await?;
+                            job_dispatch::recover_expired(repo.db(), pool, Utc::now()).await?;
                         }
-                        if let Some(claim)=job_dispatch::claim_ready(repo.db(),pool,&owner,Utc::now()).await? {
-                            let envelope=&claim.envelope;
-                            let identity=serde_json::to_vec(&(&envelope.workspace_generation,&envelope.task_id,envelope.revision))?;
-                            broker.publish(format!("{:x}",Sha256::digest(identity)),serde_json::to_vec(envelope)?).await?;
-                            job_dispatch::mark_published(repo.db(),&claim,Utc::now()).await?;
+                        if let Some(claim) = job_dispatch::claim_ready(repo.db(), pool, &owner, Utc::now()).await? {
+                            did_work = true;
+                            let envelope = &claim.envelope;
+                            let identity = serde_json::to_vec(&(&envelope.workspace_generation, &envelope.task_id, envelope.revision))?;
+                            broker.publish(format!("{:x}", Sha256::digest(identity)), serde_json::to_vec(envelope)?).await?;
+                            job_dispatch::mark_published(repo.db(), &claim, Utc::now()).await?;
                         }
                     }
                     if run_recovery {
                         last_recovery = Some(std::time::Instant::now());
                     }
-                    turn=(turn+1)%pools.len();
-                    if let Some(received)=broker.claim(&owner).await? {
-                        let pool=match Envelope::decode(received.payload()) {Ok(envelope)=>envelope.pool,Err(_)=>{received.settle(Disposition::DeadLetter).await?;return Ok::<_,anyhow::Error>(());}};
-                        match routes.try_send(&pool,received) {
-                            Ok(())=>(),
-                            Err(lanes::RouteError::Full(received))=>received.settle(Disposition::Requeue).await?,
-                            Err(lanes::RouteError::Unknown(received))=>{
+                    if !pools.is_empty() {
+                        turn = (turn + 1) % pools.len();
+                    }
+                    if let Some(received) = broker.claim(&owner).await? {
+                        did_work = true;
+                        let pool = match Envelope::decode(received.payload()) {
+                            Ok(envelope) => envelope.pool,
+                            Err(_) => {
+                                received.settle(Disposition::DeadLetter).await?;
+                                return Ok::<_, anyhow::Error>(did_work);
+                            }
+                        };
+                        match routes.try_send(&pool, received) {
+                            Ok(()) => (),
+                            Err(lanes::RouteError::Full(received)) => received.settle(Disposition::Requeue).await?,
+                            Err(lanes::RouteError::Unknown(received)) => {
                                 // A replica without configured search must not
                                 // destroy a Reindex delivery for another replica.
-                                let known=lanes::Lane::ALL.iter().any(|lane|lane.pool()==pool);
-                                received.settle(if known {Disposition::Requeue} else {Disposition::DeadLetter}).await?;
-                            },
+                                let known = lanes::Lane::ALL.iter().any(|lane| lane.pool() == pool);
+                                received.settle(if known { Disposition::Requeue } else { Disposition::DeadLetter }).await?;
+                            }
                         }
                     }
-                    Ok::<_,anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(did_work)
                 }.await;
-                if result.is_err(){tracing::warn!(code="native_dispatch_retry","Durable native dispatch will reconcile after service interruption");}
+                let did_work = match result {
+                    Ok(did_work) => did_work,
+                    Err(_) => {
+                        tracing::warn!(code = "native_dispatch_retry", "Durable native dispatch will reconcile after service interruption");
+                        false
+                    }
+                };
+                let delay = backoff.record(did_work);
+                poll_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + delay);
             }
         }
         if *stop.borrow() {
@@ -1091,9 +1203,146 @@ mod pressure_retry_tests {
     }
 }
 
+#[cfg(test)]
+mod adaptive_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_index_backoff_scales_to_3s_cap_and_resets_immediately_on_work() {
+        let mut backoff = AdaptiveBackoff::new(INDEX_ACTIVE_EMBEDDED, INDEX_IDLE_MAX);
+        assert_eq!(backoff.delay(), Duration::from_millis(250));
+        assert_eq!(backoff.record(true), Duration::from_millis(250));
+        assert_eq!(backoff.record(false), Duration::from_millis(500));
+        assert_eq!(backoff.record(false), Duration::from_secs(1));
+        assert_eq!(backoff.record(false), Duration::from_secs(2));
+        assert_eq!(backoff.record(false), Duration::from_secs(3));
+        assert_eq!(backoff.record(false), Duration::from_secs(3));
+        assert_eq!(backoff.record(true), Duration::from_millis(250));
+        assert_eq!(backoff.delay(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn distributed_index_and_relay_backoffs_respect_active_and_max_bounds() {
+        let mut distributed = AdaptiveBackoff::new(INDEX_ACTIVE_DISTRIBUTED, INDEX_IDLE_MAX);
+        assert_eq!(distributed.delay(), Duration::from_secs(1));
+        assert_eq!(distributed.record(false), Duration::from_secs(2));
+        assert_eq!(distributed.record(false), Duration::from_secs(3));
+        assert_eq!(distributed.record(false), Duration::from_secs(3));
+        assert_eq!(distributed.record(true), Duration::from_secs(1));
+
+        let mut relay = AdaptiveBackoff::new(RELAY_ACTIVE_DELAY, RELAY_IDLE_MAX);
+        assert_eq!(relay.delay(), Duration::from_millis(500));
+        assert_eq!(relay.record(false), Duration::from_secs(1));
+        assert_eq!(relay.record(false), Duration::from_secs(1));
+        assert_eq!(relay.record(true), Duration::from_millis(500));
+    }
+}
+
 #[cfg(all(test, feature = "embedded"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn index_work_pending_tracks_outbox_rebuild_seed_and_cooldown_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &argos_osint_core::storage::open::Target::Embedded {
+                path: dir.path().join("store"),
+            },
+            "native_worker",
+            "index_pending",
+        )
+        .await
+        .expect("embedded repo");
+
+        repo.db()
+            .query(
+                "UPSERT actor_search_control:catalog SET next_sequence=0, acknowledged_sequence=0,
+                 pending_json='', backfill_complete=true, blocked=false,
+                 retry_at=<datetime>'1970-01-01T00:00:00Z' RETURN NONE;",
+            )
+            .await
+            .expect("init control")
+            .check()
+            .expect("check init control");
+        assert!(!index_work_pending(&repo).await);
+
+        // Pending outbox events keep fast 250ms cadence unless blocked or cooling down.
+        repo.db()
+            .query("UPDATE actor_search_control:catalog SET next_sequence=3 RETURN NONE;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(index_work_pending(&repo).await);
+
+        repo.db()
+            .query("UPDATE actor_search_control:catalog SET blocked=true RETURN NONE;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!index_work_pending(&repo).await);
+
+        repo.db()
+            .query(
+                "UPDATE actor_search_control:catalog SET blocked=false, next_sequence=0 RETURN NONE;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!index_work_pending(&repo).await);
+
+        // Active rebuild keeps 250ms cadence until inactive or completed.
+        repo.db()
+            .query(
+                "UPSERT actor_search_rebuild:catalog SET job_id='j1', original_job_id='j1',
+                 request_id='r1', phase='scanning', reason_code='' RETURN NONE;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(index_work_pending(&repo).await);
+
+        repo.db()
+            .query("UPDATE actor_search_rebuild:catalog SET reason_code='reindex_job_not_active' RETURN NONE;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!index_work_pending(&repo).await);
+
+        repo.db()
+            .query("UPDATE actor_search_rebuild:catalog SET phase='completed', reason_code='' RETURN NONE;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!index_work_pending(&repo).await);
+
+        // Active running seed keeps 250ms cadence; completed seed returns to idle backoff.
+        repo.db()
+            .query(
+                "UPSERT brain_actor_seed:catalog SET status='running', fingerprint='fp',
+                 processed=1, total=10, owner='seed', lease_until='2099-01-01T00:00:00Z',
+                 updated_at='2026-01-01T00:00:00Z' RETURN NONE;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(index_work_pending(&repo).await);
+
+        repo.db()
+            .query("UPDATE brain_actor_seed:catalog SET status='complete' RETURN NONE;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!index_work_pending(&repo).await);
+    }
 
     #[tokio::test]
     async fn embedded_index_tick_yields_to_shutdown_before_the_write_returns() {

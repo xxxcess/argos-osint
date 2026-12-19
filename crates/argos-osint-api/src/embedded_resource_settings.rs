@@ -26,12 +26,44 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const MINIMUM_FILE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const SHARED_CPU_RESERVE: u64 = 100;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreferencesStamp {
+    Missing,
+    Present {
+        dev: u64,
+        ino: u64,
+        modified: std::time::SystemTime,
+        len: u64,
+    },
+}
+
+enum RefreshOutcome {
+    Unchanged(PreferencesStamp),
+    KeepDesired {
+        stamp: Option<PreferencesStamp>,
+    },
+    Apply {
+        desired: ResourceGeneration,
+        capacity: CapacitySnapshot,
+        stamp: Option<PreferencesStamp>,
+    },
+    Unavailable,
+}
+
+struct RefreshCheck {
+    outcome: RefreshOutcome,
+    read_performed: bool,
+}
+
 struct State {
     desired: ResourceGeneration,
     effective: ResourceGeneration,
     effective_capacity: CapacitySnapshot,
     preferences_available: bool,
     last_file_check: Instant,
+    preferences_stamp: Option<PreferencesStamp>,
+    #[cfg(test)]
+    preferences_reads: u64,
 }
 
 /// Resolve changes from the state directory already locked and validated by the companion.
@@ -58,7 +90,9 @@ impl EmbeddedResourceSettings {
                 current_private_directory(&root, &directory),
                 "Embedded resource state directory changed during startup"
             );
+            let stamp_before = preferences_file_stamp(&root);
             let saved = read_preferences(&root);
+            let stamp_after = preferences_file_stamp(&root);
             let previous = ResourceGeneration::read(&root).ok().flatten();
             let desired = saved.as_ref().copied().unwrap_or_default();
             let generation = match previous {
@@ -72,6 +106,9 @@ impl EmbeddedResourceSettings {
             };
             let preferences_available = saved.is_ok()
                 && (previous == Some(desired) || persist_generation(&root, &directory, desired));
+            let preferences_stamp = (preferences_available && stamp_before == stamp_after)
+                .then_some(stamp_after)
+                .flatten();
             let process_baseline = hardware::process_resident_bytes().unwrap_or_default();
             let baseline = process_baseline
                 .saturating_add(helper_memory(&helper_ids))
@@ -97,6 +134,9 @@ impl EmbeddedResourceSettings {
                     effective_capacity: capacity,
                     preferences_available,
                     last_file_check: Instant::now(),
+                    preferences_stamp,
+                    #[cfg(test)]
+                    preferences_reads: 1,
                 }),
             })
         })
@@ -130,8 +170,17 @@ impl EmbeddedResourceSettings {
 
     /// Read only the watched private file, keeping the last valid budget on failure.
     pub async fn refresh(&self) {
+        self.refresh_with_mode(false).await;
+    }
+
+    /// Bypass the metadata cache and minimum-interval throttle for an explicit settings refresh.
+    pub async fn force_refresh(&self) {
+        self.refresh_with_mode(true).await;
+    }
+
+    async fn refresh_with_mode(&self, force: bool) {
         let mut state = self.state.lock().await;
-        if state.last_file_check.elapsed() < MINIMUM_FILE_CHECK_INTERVAL {
+        if !force && state.last_file_check.elapsed() < MINIMUM_FILE_CHECK_INTERVAL {
             return;
         }
         state.last_file_check = Instant::now();
@@ -142,21 +191,59 @@ impl EmbeddedResourceSettings {
         let process_baseline = self.process_baseline;
         let index_memory_reserve = self.index_memory_reserve;
         let preferences_available = state.preferences_available;
+        let cached_stamp = (!force).then_some(state.preferences_stamp).flatten();
         let refresh = tokio::task::spawn_blocking(move || {
             if !current_private_directory(&root, &directory) {
-                return None;
+                return RefreshCheck {
+                    outcome: RefreshOutcome::Unavailable,
+                    read_performed: false,
+                };
             }
-            let preferences = read_preferences(&root).ok()?;
+            let stamp_before = preferences_file_stamp(&root);
+            if !force
+                && preferences_available
+                && previous.memory_measured
+                && previous.disk_measured
+                && previous.logical_cpu_count == logical_cpus()
+            {
+                if let (Some(previous_stamp), Some(current_stamp)) = (cached_stamp, stamp_before) {
+                    if previous_stamp == current_stamp {
+                        return RefreshCheck {
+                            outcome: RefreshOutcome::Unchanged(current_stamp),
+                            read_performed: false,
+                        };
+                    }
+                }
+            }
+            let Ok(preferences) = read_preferences(&root) else {
+                return RefreshCheck {
+                    outcome: RefreshOutcome::Unavailable,
+                    read_performed: true,
+                };
+            };
             if !current_private_directory(&root, &directory) {
-                return None;
+                return RefreshCheck {
+                    outcome: RefreshOutcome::Unavailable,
+                    read_performed: true,
+                };
             }
+            let stamp_after = preferences_file_stamp(&root);
+            let next_stamp = stamp_before.filter(|before| Some(*before) == stamp_after);
             if preferences == desired.desired
                 && previous.memory_measured
                 && previous.disk_measured
                 && previous.logical_cpu_count == logical_cpus()
             {
-                return (preferences_available || persist_generation(&root, &directory, desired))
-                    .then_some(None);
+                let outcome =
+                    if preferences_available || persist_generation(&root, &directory, desired) {
+                        RefreshOutcome::KeepDesired { stamp: next_stamp }
+                    } else {
+                        RefreshOutcome::Unavailable
+                    };
+                return RefreshCheck {
+                    outcome,
+                    read_performed: true,
+                };
             }
             let observation = measure(
                 &root,
@@ -166,7 +253,12 @@ impl EmbeddedResourceSettings {
                 &previous,
                 committed,
             );
-            let generation = desired.generation.checked_add(1)?;
+            let Some(generation) = desired.generation.checked_add(1) else {
+                return RefreshCheck {
+                    outcome: RefreshOutcome::Unavailable,
+                    read_performed: true,
+                };
+            };
             let mut capacity =
                 CapacitySnapshot::new(previous.host_id, generation, observation, preferences);
             if preferences == desired.desired
@@ -174,8 +266,16 @@ impl EmbeddedResourceSettings {
                 && capacity.memory_measured == previous.memory_measured
                 && capacity.disk_measured == previous.disk_measured
             {
-                return (preferences_available || persist_generation(&root, &directory, desired))
-                    .then_some(None);
+                let outcome =
+                    if preferences_available || persist_generation(&root, &directory, desired) {
+                        RefreshOutcome::KeepDesired { stamp: next_stamp }
+                    } else {
+                        RefreshOutcome::Unavailable
+                    };
+                return RefreshCheck {
+                    outcome,
+                    read_performed: true,
+                };
             }
             // Already-written bytes stay occupied. During active growth the old reference
             // retains the reserve, and the fresh pressure check bounds remaining growth.
@@ -189,18 +289,63 @@ impl EmbeddedResourceSettings {
                 desired: preferences,
                 generation,
             };
-            persist_generation(&root, &directory, desired).then_some(Some((desired, capacity)))
+            let outcome = if persist_generation(&root, &directory, desired) {
+                RefreshOutcome::Apply {
+                    desired,
+                    capacity,
+                    stamp: next_stamp,
+                }
+            } else {
+                RefreshOutcome::Unavailable
+            };
+            RefreshCheck {
+                outcome,
+                read_performed: true,
+            }
         })
         .await;
         match refresh {
-            Ok(Some(Some((desired, capacity)))) => {
-                state.preferences_available = self.allocator.apply(capacity);
-                if state.preferences_available {
-                    state.desired = desired;
+            Ok(RefreshCheck {
+                outcome,
+                read_performed,
+            }) => {
+                #[cfg(test)]
+                if read_performed {
+                    state.preferences_reads += 1;
+                }
+                let _ = read_performed;
+                match outcome {
+                    RefreshOutcome::Unchanged(stamp) => {
+                        state.preferences_available = true;
+                        state.preferences_stamp = Some(stamp);
+                    }
+                    RefreshOutcome::KeepDesired { stamp } => {
+                        state.preferences_available = true;
+                        state.preferences_stamp = stamp;
+                    }
+                    RefreshOutcome::Apply {
+                        desired,
+                        capacity,
+                        stamp,
+                    } => {
+                        state.preferences_available = self.allocator.apply(capacity);
+                        if state.preferences_available {
+                            state.desired = desired;
+                            state.preferences_stamp = stamp;
+                        } else {
+                            state.preferences_stamp = None;
+                        }
+                    }
+                    RefreshOutcome::Unavailable => {
+                        state.preferences_available = false;
+                        state.preferences_stamp = None;
+                    }
                 }
             }
-            Ok(Some(None)) => state.preferences_available = true,
-            _ => state.preferences_available = false,
+            Err(_) => {
+                state.preferences_available = false;
+                state.preferences_stamp = None;
+            }
         }
     }
 
@@ -217,6 +362,33 @@ impl EmbeddedResourceSettings {
                 _ = interval.tick() => self.refresh().await,
             }
         }
+    }
+}
+
+fn preferences_file_stamp(root: &Path) -> Option<PreferencesStamp> {
+    let path = root.join(fleetworks_contracts::embedded_resources::FILE_NAME);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            // SAFETY: geteuid takes no arguments and returns the caller's effective UID.
+            let owner = unsafe { libc::geteuid() };
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.uid() != owner
+                || meta.mode() & 0o077 != 0
+            {
+                return None;
+            }
+            Some(PreferencesStamp::Present {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                modified: meta.modified().ok()?,
+                len: meta.len(),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(PreferencesStamp::Missing)
+        }
+        Err(_) => None,
     }
 }
 
@@ -394,6 +566,8 @@ mod tests {
                 effective_capacity: old_capacity,
                 preferences_available: true,
                 last_file_check: Instant::now(),
+                preferences_stamp: None,
+                preferences_reads: 0,
             }),
         };
         let pending = settings.status().await;
@@ -435,5 +609,85 @@ mod tests {
         let status = settings.status().await;
         assert_eq!(status.desired, EmbeddedResourcePreferences::default());
         assert!(!status.preferences_available);
+    }
+
+    #[tokio::test]
+    async fn metadata_cache_skips_unchanged_reloads_detects_equal_length_renames_and_allows_force_refresh(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings =
+            EmbeddedResourceSettings::open(root.path().to_owned(), "host".into(), 0, Vec::new())
+                .await
+                .unwrap();
+        assert_eq!(settings.state.lock().await.preferences_reads, 1);
+
+        // Missing preferences file stays cached as Missing across idle refresh ticks.
+        settings.state.lock().await.last_file_check -= MINIMUM_FILE_CHECK_INTERVAL;
+        settings.refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 1);
+
+        // Creating the file invalidates Missing -> Present and parses once.
+        let path = root.path().join(FILE_NAME);
+        let forty = EmbeddedResourcePreferences {
+            cpu: ResourcePreset::Forty,
+            ..EmbeddedResourcePreferences::default()
+        };
+        home::write_json(&path, &forty).unwrap();
+        let forty_meta = std::fs::symlink_metadata(&path).unwrap();
+        let fixed_mtime = forty_meta.modified().unwrap();
+        settings.state.lock().await.last_file_check -= MINIMUM_FILE_CHECK_INTERVAL;
+        settings.refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 2);
+        assert_eq!(settings.status().await.desired, forty);
+
+        // Unchanged file skips file read & JSON deserialization.
+        settings.state.lock().await.last_file_check -= MINIMUM_FILE_CHECK_INTERVAL;
+        settings.refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 2);
+
+        // Equal-length atomic rename ("40" -> "60") with identical mtime & len must still reload
+        // because `(dev, ino)` changed via `home::write_json`.
+        let sixty = EmbeddedResourcePreferences {
+            cpu: ResourcePreset::Sixty,
+            ..EmbeddedResourcePreferences::default()
+        };
+        home::write_json(&path, &sixty).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        let sixty_meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(sixty_meta.len(), forty_meta.len());
+        assert_eq!(sixty_meta.modified().unwrap(), fixed_mtime);
+        assert_ne!(
+            (sixty_meta.dev(), sixty_meta.ino()),
+            (forty_meta.dev(), forty_meta.ino())
+        );
+
+        settings.state.lock().await.last_file_check -= MINIMUM_FILE_CHECK_INTERVAL;
+        settings.refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 3);
+        assert_eq!(settings.status().await.desired, sixty);
+
+        // Explicit force_refresh bypasses both MINIMUM_FILE_CHECK_INTERVAL and metadata cache.
+        settings.force_refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 4);
+
+        // Removing the file invalidates Present -> Missing and caches Missing again.
+        std::fs::remove_file(&path).unwrap();
+        settings.state.lock().await.last_file_check -= MINIMUM_FILE_CHECK_INTERVAL;
+        settings.refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 5);
+        assert_eq!(
+            settings.status().await.desired,
+            EmbeddedResourcePreferences::default()
+        );
+
+        settings.state.lock().await.last_file_check -= MINIMUM_FILE_CHECK_INTERVAL;
+        settings.refresh().await;
+        assert_eq!(settings.state.lock().await.preferences_reads, 5);
     }
 }

@@ -204,7 +204,7 @@ pub(crate) fn view(
                                         .key("startup-open-workstation")
                                         .finish(MetalFinish::Fractured)
                                         .on_press_tx(State::finish_startup)
-                                        .build(kit, preferences, None)
+                                        .build(kit, preferences)
                                 }),
                             ),
                     )
@@ -279,7 +279,7 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
             .finish(MetalFinish::Gunmetal)
             .disabled(disabled)
             .on_press_tx(State::leave_folder_chooser)
-            .build(kit, preferences, None)
+            .build(kit, preferences)
             .on_key(|state: &mut State, event, tx| {
                 activate_on_return(state, event, tx, State::leave_folder_chooser)
             })
@@ -444,7 +444,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
                 ActionButton::new("Retry folder access")
                     .key("startup-workspaces-retry")
                     .on_press(State::retry_workspace_access)
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             ),
         ),
         Load::Pending | Load::Loading => Some(ui_components::skeleton_text_value(
@@ -459,7 +459,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
                     ActionButton::new("Reload saved folders")
                         .key("startup-folders-retry")
                         .on_press(State::reload_embedded_targets)
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
             ),
             _ if state.connection_profiles.busy => Some(ui_components::skeleton_text_value(
@@ -484,7 +484,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     .finish(MetalFinish::Fractured)
     .disabled(!can_start)
     .on_press_tx(State::start_selected_startup_folder)
-    .build(kit, preferences, None)
+    .build(kit, preferences)
     .on_key(|state: &mut State, event, tx| {
         activate_on_return(state, event, tx, State::start_selected_startup_folder)
     });
@@ -494,7 +494,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
         .finish(MetalFinish::Gunmetal)
         .disabled(!can_select)
         .on_press_tx(State::open_distributed_setup)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
         .on_key(|state: &mut State, event, tx| {
             activate_on_return(state, event, tx, State::open_distributed_setup)
         });
@@ -626,7 +626,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .finish(MetalFinish::Gunmetal)
                 .disabled(form.saving)
                 .on_press_tx(State::choose_embedded_folder)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(rune::spacer())
         .child(
@@ -635,7 +635,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .finish(MetalFinish::Gunmetal)
                 .disabled(form.saving)
                 .on_press_tx(State::close_embedded_folder)
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     actions = actions.child(
         ActionButton::new("Save folder")
@@ -644,7 +644,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             .disabled(state.connection_profiles.busy || !ready || form.path.text.trim().is_empty())
             .finish(MetalFinish::Fractured)
             .on_press_tx(State::save_embedded_folder)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     );
     material::glass(
         rune::col()
@@ -675,7 +675,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         ActionButton::new("Reload saved folders")
                             .key("startup-folders-retry")
                             .on_press(State::reload_embedded_targets)
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     ),
                 ),
                 _ if !ready && state.connection_profiles.busy => {
@@ -710,7 +710,7 @@ fn back_button(disabled: bool, preferences: ViewPreferences, kit: &Kit) -> El {
         .finish(MetalFinish::Gunmetal)
         .disabled(disabled)
         .on_press_tx(State::return_to_startup_choice)
-        .build(kit, preferences, None)
+        .build(kit, preferences)
         .on_key(|state: &mut State, event, tx| {
             activate_on_return(state, event, tx, State::return_to_startup_choice)
         })
@@ -774,7 +774,7 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
                 .key(ENTER_WORKSTATION)
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(State::finish_startup)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .on_key(|state: &mut State, event, tx| {
                     activate_on_return(state, event, tx, State::finish_startup)
                 }),
@@ -922,7 +922,7 @@ fn connection_actions(
             .disabled(state.local_backend.stopping || state.resource_save_pending())
             .finish(MetalFinish::Fractured)
             .on_press(State::connect_local)
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     };
     match &state.connection.status {
         ConnectionStatus::Disconnected => (
@@ -962,7 +962,7 @@ fn registration_actions(
                     .key("workstation-register")
                     .finish(MetalFinish::Fractured)
                     .on_press(State::ensure_registration)
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
             }),
         ),
     }

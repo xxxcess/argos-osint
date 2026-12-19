@@ -1368,7 +1368,7 @@ fn delete_confirmation_card(
         .on_press_tx(|state: &mut State, tx| {
             state.dismiss_inbox_thread_delete_confirmation(tx);
         })
-        .build(kit, preferences, None);
+        .build(kit, preferences);
     let ink = if disabled {
         theme::hex(theme::TEXT_DISABLED)
     } else {
@@ -1392,7 +1392,6 @@ fn delete_confirmation_card(
         disabled,
         false,
         preferences,
-        None,
         tiles,
     )
     .key(confirm_key);

@@ -54,7 +54,7 @@ pub(crate) fn tools_entry(preferences: ViewPreferences, kit: &Kit) -> El {
         .on_press_tx(|s: &mut State, tx| {
             s.open_watch(Screen::Tools, None, "watch-device-tools", tx)
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 pub(super) struct View<'a> {
@@ -68,7 +68,7 @@ pub(super) struct View<'a> {
 
 impl View<'_> {
     pub(super) fn button(&self, action: ActionButton) -> El {
-        action.build(self.kit, self.preferences, None)
+        action.build(self.kit, self.preferences)
     }
 
     pub(super) fn locked(&self) -> bool {
@@ -683,7 +683,6 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                         state
                             .accessibility
                             .for_view(state.fixture, cx.is_reduced_motion()),
-                        None,
                     ),
             );
     }

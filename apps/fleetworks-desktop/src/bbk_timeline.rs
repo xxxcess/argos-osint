@@ -291,7 +291,7 @@ fn back(label: &str, key: &str, kit: &Kit, preferences: ViewPreferences) -> El {
                 tx,
             );
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 /// Data → BBK view: the sessions list, or one session's timeline.
@@ -399,7 +399,7 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) 
                         .key("bbk-sessions-retry")
                         .icon(&icons::REFRESH)
                         .on_press(|state: &mut State| state.open_bbk_data())
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 );
         }
         Load::Ready(rows) if rows.is_empty() => {
@@ -469,7 +469,7 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) 
                     ActionButton::new("Load more")
                         .key("bbk-sessions-more")
                         .on_press(|state: &mut State| state.bbk_load_sessions())
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 );
             }
         }
@@ -493,7 +493,7 @@ fn jump_picker(timeline: &Timeline, compact: bool, preferences: ViewPreferences,
                     }
                 }
             })
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     };
     let mut saved = rune::row().center_y().gap(6.0).flex_wrap();
     let mut all = rune::row().gap(6.0).flex_wrap();
@@ -586,7 +586,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     }
                 }
             })
-            .build(kit, preferences, None)
+            .build(kit, preferences)
         }))
         .children(timeline.current().map(|_| {
             ActionButton::new(if timeline.jumping {
@@ -604,7 +604,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     }
                 }
             })
-            .build(kit, preferences, None)
+            .build(kit, preferences)
         }))
         .child(crate::bbk::lab::open_button(kit, preferences))
         .children(timeline.can_resume().then(|| {
@@ -612,7 +612,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .key("bbk-timeline-resume")
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(|state: &mut State, tx| state.bbk_resume_from_timeline(tx))
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         }))
         .children(state.analysis_supported().then(|| {
             crate::analysis_views::source_analyze(
@@ -629,7 +629,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .key("bbk-replay-back-to-apps")
         .icon(&icons::CHEVRON_LEFT)
         .on_press_tx(State::bbk_replay_back_to_apps)
-        .build(kit, preferences, None);
+        .build(kit, preferences);
     let row = rune::row().w_full().gap(8.0).center_y();
     let header = if compact {
         row.key("bbk-replay-header")
@@ -711,7 +711,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         tx.focus(target, tx.focus_visible());
                     }
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
             }),
         )
         .children(timeline.current().map(|_| {
@@ -736,7 +736,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     }
                 }
             })
-            .build(kit, preferences, None)
+            .build(kit, preferences)
         }));
     // Compact playback needs the whole first viewport for the board and clock.
     // Its tools follow the board, while wide replay keeps the same tools above it.
@@ -785,7 +785,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         .key("bbk-timeline-retry")
                         .icon(&icons::REFRESH)
                         .on_press(move |state: &mut State| state.bbk_load_history(after_turn))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
         );
         if timeline.current().is_none() {
@@ -906,7 +906,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         timeline.step(-1);
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new(if timeline.playing { "Pause" } else { "Play" })
@@ -919,7 +919,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         timeline.next_step_at = now;
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new(if docked { "Next turn" } else { "Later" })
@@ -931,7 +931,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         timeline.step(1);
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     let with_advanced_playback = |row: El| {
         row.child(
@@ -946,7 +946,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                         };
                     }
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .children(
             (!unit_observed && !frame.public_view)
@@ -963,7 +963,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                                     timeline.step_event(direction);
                                 }
                             })
-                            .build(kit, preferences, None)
+                            .build(kit, preferences)
                     })
                 })
                 .into_iter()

@@ -43,6 +43,10 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 const MAX_RESPONSE: usize = 64 * 1024;
+#[cfg(feature = "embedded")]
+const EMBEDDED_IDLE_LEASE_TTL: Duration = Duration::from_secs(3600);
+#[cfg(feature = "embedded")]
+const EMBEDDED_ACTIVE_LEASE_TTL: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TickReport {
@@ -111,6 +115,10 @@ pub struct ActorIndexWorker {
     upstream_hold: UpstreamHold,
     upstream_hold_logged: bool,
     upstream_hold_failed: bool,
+    #[cfg(feature = "embedded")]
+    idle_lease_eligible: bool,
+    #[cfg(feature = "embedded")]
+    embedded_lease_claimed: bool,
 }
 
 fn validate_owner(owner: &str) -> anyhow::Result<()> {
@@ -155,6 +163,10 @@ impl ActorIndexWorker {
             upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
             upstream_hold_logged: false,
             upstream_hold_failed: false,
+            #[cfg(feature = "embedded")]
+            idle_lease_eligible: false,
+            #[cfg(feature = "embedded")]
+            embedded_lease_claimed: false,
         })
     }
 
@@ -170,6 +182,8 @@ impl ActorIndexWorker {
             upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
             upstream_hold_logged: false,
             upstream_hold_failed: false,
+            idle_lease_eligible: true,
+            embedded_lease_claimed: false,
         })
     }
 
@@ -274,13 +288,42 @@ impl ActorIndexWorker {
         repo: &Repository,
         allocator: Option<&Arc<Allocator>>,
     ) -> anyhow::Result<TickReport> {
-        let Some(claim) = actor_search_outbox::claim(repo, &self.owner, Utc::now()).await? else {
+        let Some(claim) = (match &self.transport {
+            IndexTransport::Http { .. } => {
+                actor_search_outbox::claim(repo, &self.owner, Utc::now()).await?
+            }
+            #[cfg(feature = "embedded")]
+            IndexTransport::Local(_) => {
+                let lease_ttl = if self.idle_lease_eligible {
+                    EMBEDDED_IDLE_LEASE_TTL
+                } else {
+                    EMBEDDED_ACTIVE_LEASE_TTL
+                };
+                let takeover_embedded = !self.embedded_lease_claimed;
+                let claimed = actor_search_outbox::claim_embedded_single_owner_with_lease_ttl(
+                    repo,
+                    &self.owner,
+                    Utc::now(),
+                    lease_ttl,
+                    takeover_embedded,
+                )
+                .await?;
+                if claimed.is_some() {
+                    self.embedded_lease_claimed = true;
+                }
+                claimed
+            }
+        }) else {
             return Ok(TickReport::Waiting);
         };
         let status = match self.status().await {
             Ok(status) => status,
             Err(error) => {
                 self.status = None;
+                #[cfg(feature = "embedded")]
+                {
+                    self.idle_lease_eligible = false;
+                }
                 actor_search_outbox::defer(
                     repo,
                     &claim,
@@ -348,6 +391,10 @@ impl ActorIndexWorker {
                 .as_ref()
                 .is_some_and(|pressure| pressure.paused)
         {
+            #[cfg(feature = "embedded")]
+            {
+                self.idle_lease_eligible = false;
+            }
             // Preserve any pending receipt and avoid allocating a new projection
             // while the co-located writer is waiting for resources.
             return Ok(TickReport::Waiting);
@@ -376,16 +423,43 @@ impl ActorIndexWorker {
                 );
             }
             self.deferred_initial_seed = true;
+            #[cfg(feature = "embedded")]
+            {
+                self.idle_lease_eligible = false;
+            }
             return Ok(TickReport::Waiting);
         }
         self.deferred_initial_seed = false;
         match actor_search_outbox::next_rebuild(repo, &self.owner, &status, Utc::now()).await {
-            Ok(Some(action)) => return self.rebuild_tick(repo, action).await,
+            Ok(Some(action)) => {
+                if matches!(action, actor_search_outbox::RebuildAction::Waiting) {
+                    #[cfg(feature = "embedded")]
+                    if self.transport.is_local() && !self.idle_lease_eligible {
+                        if let Ok(Some(observed)) = actor_search_outbox::observe(repo).await {
+                            if observed.rebuild_reason_code == "reindex_job_not_active"
+                                && !hold_upstream
+                            {
+                                self.idle_lease_eligible = true;
+                            }
+                        }
+                    }
+                } else {
+                    #[cfg(feature = "embedded")]
+                    {
+                        self.idle_lease_eligible = false;
+                    }
+                }
+                return self.rebuild_tick(repo, action).await;
+            }
             Ok(None) => (),
             Err(TxError::Abort(reason)) => {
                 tracing::warn!(stage="rebuild_prepare",code=%safe_code(&reason).unwrap_or("actor_index_abort"),"Actor index rebuild preparation failed");
                 let permanent = reason != "actor_index_service_unavailable";
                 self.status = None;
+                #[cfg(feature = "embedded")]
+                {
+                    self.idle_lease_eligible = false;
+                }
                 actor_search_outbox::defer(repo, &claim, None, permanent, Utc::now()).await?;
                 return Ok(TickReport::Deferred {
                     correction_required: permanent,
@@ -394,22 +468,48 @@ impl ActorIndexWorker {
             Err(error) => return Err(error.into()),
         }
         let prepare_started = Instant::now();
-        let preparation = match actor_search_outbox::prepare_with_upstream_hold(
-            repo,
-            &self.owner,
-            &status,
-            Utc::now(),
-            embedded,
-            hold_upstream,
-        )
-        .await
-        {
+        let preparation = match match &self.transport {
+            IndexTransport::Http { .. } => {
+                actor_search_outbox::prepare_with_upstream_hold(
+                    repo,
+                    &self.owner,
+                    &status,
+                    Utc::now(),
+                    embedded,
+                    hold_upstream,
+                )
+                .await
+            }
+            #[cfg(feature = "embedded")]
+            IndexTransport::Local(_) => {
+                let lease_ttl =
+                    if self.idle_lease_eligible && !hold_upstream && status.rebuilding.is_none() {
+                        EMBEDDED_IDLE_LEASE_TTL
+                    } else {
+                        EMBEDDED_ACTIVE_LEASE_TTL
+                    };
+                actor_search_outbox::prepare_with_lease_ttl(
+                    repo,
+                    &self.owner,
+                    &status,
+                    Utc::now(),
+                    embedded,
+                    hold_upstream,
+                    lease_ttl,
+                )
+                .await
+            }
+        } {
             Ok(preparation) => preparation,
             Err(TxError::Abort(reason)) => {
                 // Known source/schema/generation/oversize conflicts require a
                 // reviewed correction. Unavailable service state is retried.
                 let permanent = reason != "actor_index_service_unavailable";
                 self.status = None;
+                #[cfg(feature = "embedded")]
+                {
+                    self.idle_lease_eligible = false;
+                }
                 actor_search_outbox::defer(repo, &claim, None, permanent, Utc::now()).await?;
                 return Ok(TickReport::Deferred {
                     correction_required: permanent,
@@ -418,8 +518,16 @@ impl ActorIndexWorker {
             Err(error) => return Err(error.into()),
         };
         let Preparation::Batch { lease, prepared } = preparation else {
+            #[cfg(feature = "embedded")]
+            {
+                self.idle_lease_eligible = !hold_upstream && status.rebuilding.is_none();
+            }
             return Ok(TickReport::Waiting);
         };
+        #[cfg(feature = "embedded")]
+        {
+            self.idle_lease_eligible = false;
+        }
         let _drain = if let Some(allocator) = allocator {
             actor_search_outbox::seed_drain_causes(repo, &prepared)
                 .await?
@@ -726,6 +834,391 @@ mod tests {
         assert_eq!(
             conflict.code.as_deref(),
             Some("checkpoint_gap_or_expired_receipt")
+        );
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn local_worker_uses_long_idle_lease_and_performs_zero_idle_revisions() {
+        let _lifecycle_guard = crate::tests::EMBEDDED_LIFECYCLE_TEST_LOCK.lock().await;
+        use argos_osint_core::storage::bootstrap;
+        use argos_osint_core::storage::connect_registry;
+        use argos_osint_core::storage::open::Target;
+        use argos_osint_core::storage::server;
+        use fleetworks_contracts::actor_index::ActorIndexLimits;
+        use fleetworks_search_index::config::LocalEngineConfig;
+        use fleetworks_search_index::engine::Engine;
+        use fleetworks_search_index::service::EngineSlot;
+        use fleetworks_search_index::service::SearchService;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonical tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: base.join("surreal"),
+            },
+            server::NS,
+            server::DB,
+        )
+        .await
+        .expect("embedded repo");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        connect_registry::initialize_control(repo.db())
+            .await
+            .expect("control init");
+        let deployment = connect_registry::deployment_state(&repo)
+            .await
+            .expect("deployment state");
+
+        let search_dir = base.join("search");
+        std::fs::create_dir_all(&search_dir).expect("search dir");
+        let limits = ActorIndexLimits {
+            memory_resume_bytes: 2 * 1024 * 1024 * 1024,
+            memory_pause_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let engine_config = LocalEngineConfig::for_identity(
+            search_dir,
+            deployment.deployment_id,
+            "source-epoch-idle".into(),
+            limits,
+        )
+        .expect("engine config");
+        let engine = Engine::open(engine_config.engine.clone()).expect("open tantivy engine");
+        let search = Arc::new(
+            SearchService::new(
+                engine_config,
+                Arc::new(EngineSlot::new(Some(Arc::new(engine)))),
+                "idle_worker_test",
+            )
+            .expect("search service"),
+        );
+
+        let mut worker =
+            ActorIndexWorker::local(search, "embedded-idle-worker".into()).expect("local worker");
+        let first = worker.tick(&repo, None).await.expect("initial idle tick");
+        assert_eq!(first, TickReport::Waiting);
+
+        let mut resp = repo
+            .db()
+            .query(
+                "SELECT VALUE revision FROM ONLY actor_search_control:catalog;
+                 SELECT VALUE <string>lease_until FROM ONLY actor_search_control:catalog;
+                 SELECT VALUE lease_owner FROM ONLY actor_search_control:catalog;",
+            )
+            .await
+            .expect("control query")
+            .check()
+            .expect("control check");
+        let rev_after_first = resp
+            .take::<Option<i64>>(0)
+            .expect("decode revision")
+            .expect("revision");
+        let lease_until_str = resp
+            .take::<Option<String>>(1)
+            .expect("decode lease_until")
+            .expect("lease_until");
+        let lease_owner = resp
+            .take::<Option<String>>(2)
+            .expect("decode lease_owner")
+            .expect("lease_owner");
+        assert_eq!(lease_owner, "embedded-idle-worker");
+        let lease_until = chrono::DateTime::parse_from_rfc3339(&lease_until_str)
+            .expect("parse lease_until")
+            .with_timezone(&Utc);
+        let remaining_secs = (lease_until - Utc::now()).num_seconds();
+        assert!(
+            remaining_secs > 3000,
+            "expected ~3600s embedded idle lease, got {remaining_secs}s"
+        );
+
+        for _ in 0..3 {
+            let report = worker.tick(&repo, None).await.expect("steady idle tick");
+            assert_eq!(report, TickReport::Waiting);
+        }
+
+        let mut check_rev = repo
+            .db()
+            .query("SELECT VALUE revision FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("revision query")
+            .check()
+            .expect("revision check");
+        let rev_after_idle = check_rev
+            .take::<Option<i64>>(0)
+            .expect("decode revision")
+            .expect("revision");
+        assert_eq!(
+            rev_after_idle, rev_after_first,
+            "repeated idle local worker ticks must not write SurrealDB revisions"
+        );
+
+        assert!(worker.release(&repo).await.expect("clean release"));
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn local_worker_takes_over_stranded_embedded_lease_on_startup() {
+        let _lifecycle_guard = crate::tests::EMBEDDED_LIFECYCLE_TEST_LOCK.lock().await;
+        use argos_osint_core::storage::bootstrap;
+        use argos_osint_core::storage::connect_registry;
+        use argos_osint_core::storage::open::Target;
+        use argos_osint_core::storage::server;
+        use fleetworks_contracts::actor_index::ActorIndexLimits;
+        use fleetworks_search_index::config::LocalEngineConfig;
+        use fleetworks_search_index::engine::Engine;
+        use fleetworks_search_index::service::EngineSlot;
+        use fleetworks_search_index::service::SearchService;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonical tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: base.join("surreal"),
+            },
+            server::NS,
+            server::DB,
+        )
+        .await
+        .expect("embedded repo");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        connect_registry::initialize_control(repo.db())
+            .await
+            .expect("control init");
+        let deployment = connect_registry::deployment_state(&repo)
+            .await
+            .expect("deployment state");
+
+        let search_dir = base.join("search");
+        std::fs::create_dir_all(&search_dir).expect("search dir");
+        let limits = ActorIndexLimits {
+            memory_resume_bytes: 2 * 1024 * 1024 * 1024,
+            memory_pause_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let engine_config = LocalEngineConfig::for_identity(
+            search_dir,
+            deployment.deployment_id,
+            "source-epoch-crash".into(),
+            limits,
+        )
+        .expect("engine config");
+        let engine = Engine::open(engine_config.engine.clone()).expect("open tantivy engine");
+        let search = Arc::new(
+            SearchService::new(
+                engine_config,
+                Arc::new(EngineSlot::new(Some(Arc::new(engine)))),
+                "crash_takeover_test",
+            )
+            .expect("search service"),
+        );
+
+        let mut worker1 =
+            ActorIndexWorker::local(Arc::clone(&search), "embedded-crash-owner-1".into())
+                .expect("worker1");
+        assert_eq!(
+            worker1.tick(&repo, None).await.expect("worker1 tick"),
+            TickReport::Waiting
+        );
+        // Drop worker1 without release() to simulate SIGKILL / unclean shutdown.
+        drop(worker1);
+
+        let mut resp = repo
+            .db()
+            .query("SELECT VALUE lease_epoch FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("epoch query")
+            .check()
+            .expect("epoch check");
+        let epoch1 = resp
+            .take::<Option<i64>>(0)
+            .expect("decode epoch1")
+            .expect("epoch1");
+
+        let mut worker2 =
+            ActorIndexWorker::local(search, "embedded-crash-owner-2".into()).expect("worker2");
+        assert_eq!(
+            worker2.tick(&repo, None).await.expect("worker2 tick"),
+            TickReport::Waiting
+        );
+
+        let mut resp2 = repo
+            .db()
+            .query(
+                "SELECT VALUE lease_owner FROM ONLY actor_search_control:catalog;
+                 SELECT VALUE lease_epoch FROM ONLY actor_search_control:catalog;
+                 SELECT VALUE revision FROM ONLY actor_search_control:catalog;",
+            )
+            .await
+            .expect("takeover query")
+            .check()
+            .expect("takeover check");
+        let owner2 = resp2.take::<Option<String>>(0).expect("owner2");
+        let epoch2 = resp2
+            .take::<Option<i64>>(1)
+            .expect("epoch2")
+            .expect("epoch2");
+        let rev_steady = resp2.take::<Option<i64>>(2).expect("rev").expect("rev");
+        assert_eq!(owner2.as_deref(), Some("embedded-crash-owner-2"));
+        assert_eq!(epoch2, epoch1 + 1);
+
+        for _ in 0..3 {
+            assert_eq!(
+                worker2.tick(&repo, None).await.expect("steady tick"),
+                TickReport::Waiting
+            );
+        }
+        let mut check_rev = repo
+            .db()
+            .query("SELECT VALUE revision FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("rev query")
+            .check()
+            .expect("rev check");
+        assert_eq!(
+            check_rev.take::<Option<i64>>(0).expect("rev").expect("rev"),
+            rev_steady
+        );
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn local_worker_with_cancelled_reindex_performs_zero_idle_revisions() {
+        let _lifecycle_guard = crate::tests::EMBEDDED_LIFECYCLE_TEST_LOCK.lock().await;
+        use argos_osint_core::storage::bootstrap;
+        use argos_osint_core::storage::connect_registry;
+        use argos_osint_core::storage::jobs;
+        use argos_osint_core::storage::open::Target;
+        use argos_osint_core::storage::server;
+        use fleetworks_contracts::actor_index::ActorIndexLimits;
+        use fleetworks_search_index::config::LocalEngineConfig;
+        use fleetworks_search_index::engine::Engine;
+        use fleetworks_search_index::service::EngineSlot;
+        use fleetworks_search_index::service::SearchService;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonical tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: base.join("surreal"),
+            },
+            server::NS,
+            server::DB,
+        )
+        .await
+        .expect("embedded repo");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        connect_registry::initialize_control(repo.db())
+            .await
+            .expect("control init");
+        let deployment = connect_registry::deployment_state(&repo)
+            .await
+            .expect("deployment state");
+
+        let search_dir = base.join("search");
+        std::fs::create_dir_all(&search_dir).expect("search dir");
+        let limits = ActorIndexLimits {
+            memory_resume_bytes: 2 * 1024 * 1024 * 1024,
+            memory_pause_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let engine_config = LocalEngineConfig::for_identity(
+            search_dir,
+            deployment.deployment_id,
+            "source-epoch-cancelled-reindex".into(),
+            limits,
+        )
+        .expect("engine config");
+        let engine = Engine::open(engine_config.engine.clone()).expect("open tantivy engine");
+        let search = Arc::new(
+            SearchService::new(
+                engine_config,
+                Arc::new(EngineSlot::new(Some(Arc::new(engine)))),
+                "cancelled_reindex_test",
+            )
+            .expect("search service"),
+        );
+
+        let mut worker =
+            ActorIndexWorker::local(search, "embedded-reindex-worker".into()).expect("worker");
+        assert_eq!(
+            worker.tick(&repo, None).await.expect("initial idle tick"),
+            TickReport::Waiting
+        );
+
+        jobs::create_job(
+            repo.db(),
+            &jobs::NewJob {
+                id: "cancelled-reindex-worker",
+                kind: "maintenance",
+                operation: "reindex_actors",
+                parent: None,
+                created_at: Utc::now(),
+            },
+            &[],
+        )
+        .await
+        .expect("create job");
+        repo.db()
+            .query(
+                "UPDATE type::record('job', 'cancelled-reindex-worker') SET state='cancelled',cancel_requested=true RETURN NONE;
+                 UPSERT actor_search_rebuild:catalog SET job_id='cancelled-reindex-worker',original_job_id='cancelled-reindex-worker',request_id='req-1',phase='scanning',reason_code='' RETURN NONE;",
+            )
+            .await
+            .expect("seed cancelled rebuild")
+            .check()
+            .expect("seed cancelled rebuild check");
+
+        // First tick detects the cancelled job and persists reason_code='reindex_job_not_active'.
+        assert_eq!(
+            worker
+                .tick(&repo, None)
+                .await
+                .expect("detect cancelled rebuild"),
+            TickReport::Waiting
+        );
+
+        let mut resp = repo
+            .db()
+            .query(
+                "SELECT VALUE revision FROM ONLY actor_search_control:catalog;
+                 SELECT VALUE reason_code FROM ONLY actor_search_rebuild:catalog;",
+            )
+            .await
+            .expect("snapshot query")
+            .check()
+            .expect("snapshot check");
+        let rev_steady = resp.take::<Option<i64>>(0).expect("rev").expect("rev");
+        let reason_code = resp.take::<Option<String>>(1).expect("reason");
+        assert_eq!(reason_code.as_deref(), Some("reindex_job_not_active"));
+
+        for _ in 0..4 {
+            assert_eq!(
+                worker
+                    .tick(&repo, None)
+                    .await
+                    .expect("idle tick with cancelled rebuild"),
+                TickReport::Waiting
+            );
+        }
+
+        let mut check_rev = repo
+            .db()
+            .query("SELECT VALUE revision FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("rev query")
+            .check()
+            .expect("rev check");
+        assert_eq!(
+            check_rev.take::<Option<i64>>(0).expect("rev").expect("rev"),
+            rev_steady,
+            "cancelled ReindexActors must produce zero SurrealDB revisions while idle"
         );
     }
 }

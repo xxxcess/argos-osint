@@ -1194,7 +1194,7 @@ fn refresh_button(key: &str, state: &State, preferences: ViewPreferences, kit: &
         .busy(state.readiness_pending())
         .disabled(state.readiness_pending())
         .on_press(|state: &mut State| state.refresh_readiness())
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 /// Keep the highest-priority observed blocker and a safe next action visible during setup.
@@ -1245,7 +1245,7 @@ pub(crate) fn setup_primary_issue(
                 .key("readiness-critical-action")
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(move |state: &mut State, tx| state.reveal_readiness_check(id, tx))
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         });
     Some(
         rune::row()
@@ -1302,11 +1302,7 @@ fn maintenance_button(
             MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
             _ => {}
         })
-        .build(
-            kit,
-            preferences,
-            (!preferences.matte()).then_some(&state.pointer_offset),
-        );
+        .build(kit, preferences);
     Some((button, reason))
 }
 

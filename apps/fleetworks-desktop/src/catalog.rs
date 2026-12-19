@@ -65,7 +65,7 @@ fn buttons(kit: &Kit, preferences: ViewPreferences) -> El {
             button
                 .key(format!("catalog-button-{name}-{state}"))
                 .finish(finish)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
         };
         rows = rows.child(
             row()
@@ -117,8 +117,6 @@ fn tiles(kit: &Kit, preferences: ViewPreferences) -> El {
             selected,
             StatusTone::Accent,
             preferences,
-            None,
-            None,
         )
     };
     row()
@@ -150,8 +148,6 @@ fn panels(kit: &Kit, preferences: ViewPreferences) -> El {
         StatusTone::Neutral,
         false,
         preferences,
-        None,
-        None,
     );
     col().w_full().gap(10.0).child(panel).child(section_header(
         &icons::ASSISTANT,

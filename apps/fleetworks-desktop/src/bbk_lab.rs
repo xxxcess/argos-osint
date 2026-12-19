@@ -149,7 +149,7 @@ pub(crate) fn open_button(kit: &Kit, preferences: ViewPreferences) -> El {
             state.bbk.lab.results = false;
             tx.focus("bbk-lab-back", tx.focus_visible());
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn row() -> El {
@@ -195,7 +195,7 @@ pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences, width
                     lab.error = None;
                     tx.focus("bbk-lab-open", tx.focus_visible());
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         )
         .child(
             SegmentedControl::new(&["Laboratory", "Results"], Some(usize::from(lab.results)))
@@ -213,7 +213,7 @@ pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences, width
                     tx.copy(state.bbk.lab.command());
                     state.bbk.lab.copied = true;
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     header = header.child(
@@ -229,7 +229,7 @@ pub(crate) fn view(state: &State, kit: &Kit, preferences: ViewPreferences, width
         .finish(MetalFinish::GoldCta)
         .disabled(state.fixture || lab.request.is_some())
         .on_press_tx(choose)
-        .build(kit, preferences, None),
+        .build(kit, preferences),
     );
 
     let mut body = rune::col()

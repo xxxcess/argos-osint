@@ -29,6 +29,8 @@ use super::TxError;
 pub const UPSTREAM_PRIORITY: &str = "upstream_priority";
 /// A pressure sample older than this no longer describes the process.
 const PRESSURE_STALE_SECS: i64 = 30;
+/// Minimum interval between steady active-work `pressure_observed_at` writes.
+const PRESSURE_REWRITE_INTERVAL_SECS: i64 = 10;
 
 /// The resource that is still above its resume line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,6 +192,7 @@ pub async fn observe_resources_holding(
     struct ObservedControl {
         deployment_id: String,
         source_epoch: String,
+        index_generation: String,
         lease_owner: String,
         lease_epoch: i64,
         lease_until: String,
@@ -198,13 +201,37 @@ pub async fn observe_resources_holding(
         pressure_reason: String,
         pressure_observed_at: String,
         backlog_paused: bool,
+        backfill_complete: bool,
+        pending_json: String,
+        next_sequence: i64,
+        acknowledged_sequence: i64,
+        blocked: bool,
+    }
+    #[derive(SurrealValue)]
+    struct ObservedRebuild {
+        phase: String,
+        reason_code: String,
     }
     let mut current = repo
         .db()
-        .query("SELECT deployment_id, source_epoch, lease_owner, lease_epoch, <string>lease_until AS lease_until, effective_limits_json, pressure_paused, pressure_reason, pressure_observed_at, backlog_paused FROM ONLY actor_search_control:catalog")
+        .query(
+            "SELECT deployment_id, source_epoch, index_generation, lease_owner, lease_epoch,
+                <string>lease_until AS lease_until, effective_limits_json, pressure_paused,
+                pressure_reason, pressure_observed_at, backlog_paused, backfill_complete,
+                pending_json, next_sequence, acknowledged_sequence, blocked
+             FROM ONLY actor_search_control:catalog;
+             SELECT phase, reason_code FROM ONLY actor_search_rebuild:catalog;
+             SELECT VALUE status FROM ONLY brain_actor_seed:catalog;
+             RETURN array::len((SELECT VALUE id FROM actor_search_event LIMIT 1)) > 0;
+             RETURN array::len((SELECT VALUE id FROM actor_search_cause WHERE done = false LIMIT 1)) > 0;",
+        )
         .await?
         .check()?;
     let observed = current.take::<Option<ObservedControl>>(0)?;
+    let rebuild = current.take::<Option<ObservedRebuild>>(1)?;
+    let seed_status = current.take::<Option<String>>(2)?;
+    let has_outbox_events = current.take::<Option<bool>>(3)?.unwrap_or(true);
+    let has_incomplete_causes = current.take::<Option<bool>>(4)?.unwrap_or(true);
     // The upstream seed goes first: while it is incomplete and the process is
     // tight, the index throttles to its floor whatever the service itself saw.
     // A seed blocked on a full backlog needs the index to drain, so it never yields then.
@@ -216,7 +243,8 @@ pub async fn observe_resources_holding(
             .as_ref()
             .is_some_and(|observed| observed.backlog_paused)
         && (hold_upstream
-            || (pressure.is_some_and(|value| tight_resource(&status.limits, value).is_some())
+            || (has_incomplete_causes
+                && pressure.is_some_and(|value| tight_resource(&status.limits, value).is_some())
                 && upstream_incomplete(repo).await?));
     let reason = if throttle {
         UPSTREAM_PRIORITY.to_owned()
@@ -224,23 +252,58 @@ pub async fn observe_resources_holding(
         reason
     };
     if let Some(observed) = observed {
-        if observed.lease_owner == lease.owner
+        let lease_matches = observed.lease_owner == lease.owner
             && observed.lease_epoch == lease.epoch as i64
-            && instant(&observed.lease_until)? > now
-            && (observed.deployment_id.is_empty()
-                || (observed.deployment_id == status.deployment_id
-                    && observed.source_epoch == status.source_epoch))
-            && observed.effective_limits_json == limits
+            && instant(&observed.lease_until)? > now;
+        let identity_matches_or_unset = observed.deployment_id.is_empty()
+            || (observed.deployment_id == status.deployment_id
+                && observed.source_epoch == status.source_epoch);
+        let generation_matches = status.active.as_ref().is_some_and(|active| {
+            !observed.index_generation.is_empty() && observed.index_generation == active.generation
+        });
+        let policy_matches = observed.effective_limits_json == limits
             && observed.pressure_paused == !reason.is_empty()
             && observed.pressure_reason == reason
-            && !observed.pressure_observed_at.is_empty()
+            && !observed.pressure_observed_at.is_empty();
+        let active_rebuild = rebuild.as_ref().is_some_and(|rebuild| {
+            !matches!(
+                rebuild.phase.as_str(),
+                "" | "idle" | "complete" | "completed" | "failed"
+            ) && rebuild.reason_code != "reindex_job_not_active"
+        });
+        let active_seed = matches!(seed_status.as_deref(), Some("running" | "paused"));
+        let outbox_idle = observed.backfill_complete
+            && observed.pending_json.is_empty()
+            && observed.acknowledged_sequence == observed.next_sequence
+            && !observed.backlog_paused
+            && !observed.blocked
+            && !has_outbox_events
+            && !has_incomplete_causes;
+        if reason.is_empty()
+            && lease_matches
+            && !observed.deployment_id.is_empty()
+            && observed.deployment_id == status.deployment_id
+            && observed.source_epoch == status.source_epoch
+            && generation_matches
+            && policy_matches
+            && instant(&observed.pressure_observed_at).is_ok()
+            && outbox_idle
+            && !active_rebuild
+            && !active_seed
         {
+            // Healthy idle steady-state: skip WAL writes until pressure, seed,
+            // rebuild, outbox, or lease ownership state changes.
+            return Ok(());
+        }
+        if lease_matches && identity_matches_or_unset && policy_matches {
             // Coalesce samples with the same admission decision. Changing
             // timestamps and numeric readings do not require another write
             // under the source's coordinator guard within this window.
             if let Ok(observed_at) = instant(&observed.pressure_observed_at) {
                 let age = now - observed_at;
-                if age >= Duration::zero() && age < Duration::seconds(10) {
+                if age >= Duration::zero()
+                    && age < Duration::seconds(PRESSURE_REWRITE_INTERVAL_SECS)
+                {
                     return Ok(());
                 }
             }
@@ -452,4 +515,344 @@ pub(super) async fn prune_in_bounded(tx: &Tx, through: i64, limit: i64) -> Resul
     jobs::run(tx,tx.query("LET $expired=(SELECT VALUE id FROM actor_search_event WITH INDEX actor_search_event_sequence WHERE sequence<=$through ORDER BY sequence LIMIT $limit); DELETE $expired RETURN NONE;")
         .bind(("through",through)).bind(("limit",limit))).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "embedded")]
+    use super::*;
+
+    #[cfg(feature = "embedded")]
+    async fn embedded_repo_and_status() -> (tempfile::TempDir, Repository, ActorIndexStatus) {
+        use fleetworks_contracts::actor_index::ActorIndexGeneration;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_ANALYZER;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_PROTOCOL;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_SCHEMA;
+
+        use crate::storage::bootstrap;
+        use crate::storage::open::Target;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "fixture",
+            "fixture",
+        )
+        .await
+        .expect("embedded repository");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        let mut resp = repo
+            .db()
+            .query("SELECT VALUE instance_id FROM ONLY storage_meta:identity")
+            .await
+            .expect("identity query")
+            .check()
+            .expect("identity check");
+        let deployment_id: String = resp
+            .take::<Option<String>>(0)
+            .expect("decode identity")
+            .expect("deployment_id");
+        let status = ActorIndexStatus {
+            protocol: ACTOR_INDEX_PROTOCOL,
+            deployment_id,
+            source_epoch: "fixture-source".into(),
+            schema_version: ACTOR_INDEX_SCHEMA,
+            analyzer_version: ACTOR_INDEX_ANALYZER,
+            tantivy_version: "0.27.0".into(),
+            index_format_version: 7,
+            active: Some(ActorIndexGeneration {
+                generation: "g1".into(),
+                committed_checkpoint: 0,
+                visible_checkpoint: 0,
+                source_complete: true,
+                writer_epoch: 0,
+            }),
+            visible_documents: None,
+            rebuilding: None,
+            retained_generations: 0,
+            retained_generation_ids: Vec::new(),
+            manifest_checksum: None,
+            recovery_available: false,
+            limits: ActorIndexLimits::default(),
+            pressure: Some(ActorIndexPressure {
+                resident_bytes: Some(64 * 1024 * 1024),
+                disk_free_bytes: Some(1024 * 1024 * 1024),
+                query_ewma_ms: 1,
+                commit_ewma_ms: 1,
+                paused: false,
+                reason_code: None,
+                observed_at_unix_ms: 0,
+            }),
+            state: "ready".into(),
+            reason_code: None,
+        };
+        (dir, repo, status)
+    }
+
+    #[cfg(feature = "embedded")]
+    async fn control_revision(repo: &Repository) -> i64 {
+        let mut resp = repo
+            .db()
+            .query("SELECT VALUE revision FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("revision query")
+            .check()
+            .expect("revision check");
+        resp.take::<Option<i64>>(0)
+            .expect("decode revision")
+            .expect("control revision")
+    }
+
+    #[cfg(feature = "embedded")]
+    async fn pressure_snapshot(repo: &Repository) -> (bool, String, String) {
+        #[derive(SurrealValue)]
+        struct Snapshot {
+            pressure_paused: bool,
+            pressure_reason: String,
+            pressure_observed_at: String,
+        }
+        let mut resp = repo
+            .db()
+            .query("SELECT pressure_paused, pressure_reason, pressure_observed_at FROM ONLY actor_search_control:catalog")
+            .await
+            .expect("pressure query")
+            .check()
+            .expect("pressure check");
+        let s: Snapshot = resp
+            .take::<Option<Snapshot>>(0)
+            .expect("decode pressure")
+            .expect("control row");
+        (s.pressure_paused, s.pressure_reason, s.pressure_observed_at)
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn idle_observe_resources_skips_writes_and_resumes_on_seed_rebuild_outbox_and_pressure() {
+        let (_dir, repo, mut status) = embedded_repo_and_status().await;
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+        let lease_ttl = std::time::Duration::from_secs(3600);
+        let lease = super::super::claim_with_lease_ttl(&repo, "embedded-owner", t0, lease_ttl)
+            .await
+            .expect("claim")
+            .expect("lease");
+        super::super::prepare_with_lease_ttl(
+            &repo,
+            "embedded-owner",
+            &status,
+            t0,
+            true,
+            false,
+            lease_ttl,
+        )
+        .await
+        .expect("initial prepare establishes idle control state");
+
+        observe_resources_holding(&repo, &lease, &status, t0, false)
+            .await
+            .expect("initial healthy observation");
+        let rev_idle = control_revision(&repo).await;
+        assert_eq!(
+            pressure_snapshot(&repo).await,
+            (false, String::new(), t0.to_rfc3339())
+        );
+
+        // Repeated healthy idle calls past 10s and 30s must perform zero SurrealDB writes.
+        for offset in [11, 35, 120, 600] {
+            let at = t0 + Duration::seconds(offset);
+            observe_resources_holding(&repo, &lease, &status, at, false)
+                .await
+                .expect("idle observe");
+            assert_eq!(
+                control_revision(&repo).await,
+                rev_idle,
+                "healthy idle observation at +{offset}s must not increment revision"
+            );
+            assert_eq!(pressure_snapshot(&repo).await.2, t0.to_rfc3339());
+        }
+
+        // Seed starts after >30s idle: bulk capacity sees stale sample until observe_resources_holding runs.
+        let t_seed = t0 + Duration::seconds(600);
+        repo.db()
+            .query(
+                "UPSERT brain_actor_seed:catalog SET status='running',fingerprint='fp',processed=0,total=10,aliases=0,owner='seed-owner',lease_until=$until,updated_at=$now RETURN NONE",
+            )
+            .bind(("until", (t_seed + Duration::minutes(5)).to_rfc3339()))
+            .bind(("now", t_seed.to_rfc3339()))
+            .await
+            .expect("start seed")
+            .check()
+            .expect("start seed check");
+        let stale_before_refresh = run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+            check_bulk_capacity_in(&tx, "seed-owner", t_seed).await
+        })
+        .await
+        .expect("capacity check while stale")
+        .value;
+        assert!(!stale_before_refresh);
+
+        // Next worker observation detects active seed and immediately refreshes pressure_observed_at.
+        observe_resources_holding(&repo, &lease, &status, t_seed, false)
+            .await
+            .expect("refresh on active seed");
+        assert_eq!(pressure_snapshot(&repo).await.2, t_seed.to_rfc3339());
+        let fresh_after_refresh = run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+            check_bulk_capacity_in(&tx, "seed-owner", t_seed).await
+        })
+        .await
+        .expect("capacity check after refresh")
+        .value;
+        assert!(fresh_after_refresh);
+
+        // 10s throttle holds during active seed (`running` and `paused`).
+        let rev_seed = control_revision(&repo).await;
+        observe_resources_holding(&repo, &lease, &status, t_seed + Duration::seconds(5), false)
+            .await
+            .expect("throttled inside 10s");
+        assert_eq!(control_revision(&repo).await, rev_seed);
+        observe_resources_holding(
+            &repo,
+            &lease,
+            &status,
+            t_seed + Duration::seconds(11),
+            false,
+        )
+        .await
+        .expect("refreshed past 10s while running");
+        assert!(control_revision(&repo).await > rev_seed);
+
+        repo.db()
+            .query("UPDATE brain_actor_seed:catalog SET status='paused' RETURN NONE")
+            .await
+            .expect("pause seed")
+            .check()
+            .expect("pause seed check");
+        let t_paused_seed = t_seed + Duration::seconds(22);
+        observe_resources_holding(&repo, &lease, &status, t_paused_seed, false)
+            .await
+            .expect("refreshed past 10s while seed paused");
+        assert_eq!(pressure_snapshot(&repo).await.2, t_paused_seed.to_rfc3339());
+
+        // Seed completes -> returns to zero-revision idle.
+        repo.db()
+            .query("UPDATE brain_actor_seed:catalog SET status='complete' RETURN NONE")
+            .await
+            .expect("complete seed")
+            .check()
+            .expect("complete seed check");
+        let rev_after_seed = control_revision(&repo).await;
+        observe_resources_holding(
+            &repo,
+            &lease,
+            &status,
+            t_paused_seed + Duration::seconds(30),
+            false,
+        )
+        .await
+        .expect("idle after seed complete");
+        assert_eq!(control_revision(&repo).await, rev_after_seed);
+
+        // Active rebuild resumes 10s writes; inactive/cancelled (`reindex_job_not_active`)
+        // and completed rebuilds restore idle zero-revision behavior.
+        repo.db()
+            .query("UPSERT actor_search_rebuild:catalog SET job_id='j1',original_job_id='j1',request_id='r1',phase='scanning',reason_code='' RETURN NONE")
+            .await
+            .expect("start rebuild")
+            .check()
+            .expect("start rebuild check");
+        let t_rebuild = t_paused_seed + Duration::seconds(35);
+        observe_resources_holding(&repo, &lease, &status, t_rebuild, false)
+            .await
+            .expect("refresh during active rebuild");
+        assert_eq!(pressure_snapshot(&repo).await.2, t_rebuild.to_rfc3339());
+        repo.db()
+            .query("UPDATE actor_search_rebuild:catalog SET reason_code='reindex_job_not_active' RETURN NONE")
+            .await
+            .expect("mark rebuild inactive")
+            .check()
+            .expect("mark rebuild inactive check");
+        let rev_inactive_rebuild = control_revision(&repo).await;
+        observe_resources_holding(
+            &repo,
+            &lease,
+            &status,
+            t_rebuild + Duration::seconds(15),
+            false,
+        )
+        .await
+        .expect("idle when rebuild job is inactive");
+        assert_eq!(control_revision(&repo).await, rev_inactive_rebuild);
+        repo.db()
+            .query("UPDATE actor_search_rebuild:catalog SET phase='completed',reason_code='' RETURN NONE")
+            .await
+            .expect("complete rebuild")
+            .check()
+            .expect("complete rebuild check");
+        let rev_after_rebuild = control_revision(&repo).await;
+        observe_resources_holding(
+            &repo,
+            &lease,
+            &status,
+            t_rebuild + Duration::seconds(20),
+            false,
+        )
+        .await
+        .expect("idle after rebuild completed");
+        assert_eq!(control_revision(&repo).await, rev_after_rebuild);
+
+        // Pending outbox event resumes 10s writes; deleting restores idle zero-revision.
+        repo.db()
+            .query("CREATE actor_search_event:1 SET sequence=1,actor_id='a1',revision=1,cause_job=NONE,created_at=<datetime>$now RETURN NONE")
+            .bind(("now", t_rebuild.to_rfc3339()))
+            .await
+            .expect("insert outbox event")
+            .check()
+            .expect("insert outbox event check");
+        let t_outbox = t_rebuild + Duration::seconds(25);
+        observe_resources_holding(&repo, &lease, &status, t_outbox, false)
+            .await
+            .expect("refresh while outbox non-empty");
+        assert_eq!(pressure_snapshot(&repo).await.2, t_outbox.to_rfc3339());
+        repo.db()
+            .query("DELETE actor_search_event:1 RETURN NONE")
+            .await
+            .expect("clear outbox event")
+            .check()
+            .expect("clear outbox event check");
+        let rev_after_outbox = control_revision(&repo).await;
+        observe_resources_holding(
+            &repo,
+            &lease,
+            &status,
+            t_outbox + Duration::seconds(20),
+            false,
+        )
+        .await
+        .expect("idle after outbox cleared");
+        assert_eq!(control_revision(&repo).await, rev_after_outbox);
+
+        // Pressure transition (paused == true) succeeds under long embedded lease without actor_index_lease_lost.
+        let t_pressure = t_outbox + Duration::seconds(60);
+        let pressure = status.pressure.as_mut().expect("pressure");
+        pressure.paused = true;
+        pressure.reason_code = Some("memory_high_water".into());
+        observe_resources_holding(&repo, &lease, &status, t_pressure, false)
+            .await
+            .expect("pressure transition succeeds under valid long lease");
+        assert_eq!(
+            pressure_snapshot(&repo).await,
+            (true, "memory_high_water".into(), t_pressure.to_rfc3339())
+        );
+
+        // Stale epoch is still strictly rejected with actor_index_lease_lost.
+        let mut stale_lease = lease.clone();
+        stale_lease.epoch += 1;
+        assert!(matches!(
+            observe_resources_holding(&repo, &stale_lease, &status, t_pressure, false).await,
+            Err(TxError::Abort(reason)) if reason == "actor_index_lease_lost"
+        ));
+    }
 }

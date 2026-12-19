@@ -55,7 +55,7 @@ pub(crate) fn contextual_header(state: &State, kit: &Kit, preferences: ViewPrefe
                 .key(inbox::CLOSE_TOGGLE)
                 .icon(&icons::CHEVRON_LEFT)
                 .on_press_tx(State::close_inbox)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .autofocus(),
         );
     }

@@ -883,8 +883,44 @@ impl SettingsWindowState {
     }
 }
 
+impl Snapshot {
+    fn has_active_async_work(&self) -> bool {
+        self.switch_pending
+            || self.resources_saving
+            || matches!(
+                self.appearance_status,
+                AppearanceStatus::Loading | AppearanceStatus::Saving
+            )
+            || (matches!(
+                self.pairing,
+                PairingStage::Working(_) | PairingStage::Waiting(_)
+            ) && !self.pairing_paused)
+            || matches!(
+                self.assistant,
+                Some(
+                    AssistantHealth::Checking
+                        | AssistantHealth::Starting
+                        | AssistantHealth::Startup(_)
+                        | AssistantHealth::Waiting
+                        | AssistantHealth::Busy
+                        | AssistantHealth::Stopping
+                )
+            )
+            || self.connection == "Connecting"
+            || self.registration == "Registering"
+    }
+}
+
+fn should_poll_main(state: &SettingsWindowState) -> bool {
+    state.visible && state.focused && state.snapshot.has_active_async_work()
+}
+
+fn should_animate_backdrop(state: &SettingsWindowState, preferences: ViewPreferences) -> bool {
+    !preferences.reduced_motion && state.visible && state.focused
+}
+
 fn poll(state: &mut SettingsWindowState, _: f64, tx: &mut Tx) -> bool {
-    if state.visible && state.focused {
+    if should_poll_main(state) {
         if let Some(main) = &state.main {
             main.wake();
             tx.wake_after(REFRESH);
@@ -939,7 +975,7 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
                 .on_press(|state: &mut SettingsWindowState| {
                     state.display_open = !state.display_open
                 })
-                .build(&kit, preferences, None)
+                .build(&kit, preferences)
                 .border(0.0, rune::Color::TRANSPARENT)
                 .box_shadow(rune::Shadow::default())
                 .self_start()
@@ -958,7 +994,7 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
         .h_full()
         .fill(theme::hex(theme::BACKGROUND))
         .child(crate::orbit::space_backdrop(
-            !preferences.reduced_motion,
+            should_animate_backdrop(state, preferences),
             width,
             height,
         ))
@@ -1035,7 +1071,7 @@ fn general(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences)
                 .key("settings-copy-diagnostics")
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(copy_report)
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .border(0.0, rune::Color::TRANSPARENT)
                 .box_shadow(rune::Shadow::default())
                 .self_start(),
@@ -1207,7 +1243,7 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
                     .disabled(!snapshot.can_pair && !snapshot.owns_pairing)
                     .finish(MetalFinish::Gunmetal)
                     .on_press_tx(SettingsWindowState::open_pairing)
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .border(0.0, rune::Color::TRANSPARENT)
                     .box_shadow(rune::Shadow::default())
                     .self_start(),
@@ -1542,7 +1578,7 @@ fn pairing_sheet(
             .key("settings-pairing-cancel")
             .finish(MetalFinish::Gunmetal)
             .on_press_tx(SettingsWindowState::close_pairing)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     );
     if editing {
         actions = actions.child(
@@ -1559,7 +1595,7 @@ fn pairing_sheet(
             .disabled(!snapshot.can_pair)
             .finish(MetalFinish::GoldCta)
             .on_press_tx(SettingsWindowState::request_pairing)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
         );
     } else if terminal_failure {
         actions = actions.child(
@@ -1571,7 +1607,7 @@ fn pairing_sheet(
                         Some(PairingDraft::new(&state.snapshot.pair_origin, false));
                     tx.focus(PAIR_ORIGIN, tx.by_keys() || tx.focus_visible());
                 })
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     body.child(actions)
@@ -1668,7 +1704,7 @@ fn toggle_details(expanded: bool, label: &str, kit: &Kit, preferences: ViewPrefe
     .key("settings-secondary-diagnostics")
     .finish(MetalFinish::Gunmetal)
     .on_press(|state: &mut SettingsWindowState| state.diagnostics_open = !state.diagnostics_open)
-    .build(kit, preferences, None)
+    .build(kit, preferences)
     .border(0.0, rune::Color::TRANSPARENT)
     .box_shadow(rune::Shadow::default())
     .self_start()
@@ -1680,7 +1716,7 @@ fn action(label: &str, key: &str, command: Command, kit: &Kit, preferences: View
         .key(key)
         .finish(MetalFinish::Gunmetal)
         .on_press(move |state: &mut SettingsWindowState| state.send(command.clone()))
-        .build(kit, preferences, None)
+        .build(kit, preferences)
         .border(0.0, rune::Color::TRANSPARENT)
         .box_shadow(rune::Shadow::default())
         .self_start()
@@ -1848,5 +1884,166 @@ mod tests {
         state.open_inbox_from("inbox-toggle");
         assert!(!state.settings_modal_open());
         assert!(state.inbox_modal_visible());
+    }
+
+    #[test]
+    fn backdrop_animation_requires_visible_focused_and_motion_enabled() {
+        let run = |visible, focused, reduced| {
+            let mut runtime = Runtime::new(
+                SettingsWindowState {
+                    fixture: true,
+                    visible,
+                    focused,
+                    ..SettingsWindowState::default()
+                },
+                view,
+                (640.0, 480.0),
+                Env::new(true, 1.0),
+            );
+            runtime.set_system_reduced_motion(reduced);
+            runtime.frame(0.0);
+            runtime.frame(1.0);
+            let before = runtime
+                .presented("space-comet-head-0")
+                .expect("settings backdrop comet");
+            let animating = runtime.frame(7.0);
+            let after = runtime
+                .presented("space-comet-head-0")
+                .expect("settings backdrop comet after advance");
+            (animating, before != after, runtime.wake_deadline())
+        };
+
+        assert_eq!(run(false, false, false), (false, false, None));
+        assert_eq!(run(true, false, false), (false, false, None));
+        assert_eq!(run(false, true, false), (false, false, None));
+        assert_eq!(run(true, true, true), (false, false, None));
+        let (animating, moved, _) = run(true, true, false);
+        assert!(animating && moved);
+    }
+
+    #[test]
+    fn poll_gates_400ms_main_wake_on_visible_focused_and_active_async_state() {
+        use fleetworks_contracts::chat::QaAvailabilityReason;
+        use fleetworks_contracts::chat::QaStartupStage;
+        use fleetworks_contracts::pairing::PairingChallenge;
+
+        let app = App::new(crate::app::spec());
+        let main = app.handle();
+        let poll_wake = |visible, focused, snapshot: Snapshot| {
+            let mut runtime = Runtime::new(
+                SettingsWindowState {
+                    main: Some(main.clone()),
+                    fixture: true,
+                    visible,
+                    focused,
+                    snapshot,
+                    ..SettingsWindowState::default()
+                },
+                view,
+                (640.0, 480.0),
+                Env::new(true, 1.0),
+            );
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            runtime.update(|state, tx| {
+                assert!(!poll(state, 0.0, tx));
+            });
+            runtime.frame(0.0);
+            runtime.wake_deadline()
+        };
+
+        let idle_snapshots = [
+            Snapshot::default(),
+            Snapshot {
+                embedded: true,
+                embedded_active: true,
+                connection: "Connected",
+                registration: "Registered",
+                appearance_status: AppearanceStatus::Ready,
+                assistant: Some(AssistantHealth::Ready),
+                pairing: PairingStage::Connected,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                appearance_status: AppearanceStatus::ReadFailed,
+                assistant: Some(AssistantHealth::Off),
+                pairing: PairingStage::Failed(PairingFailure::Expired),
+                ..Snapshot::default()
+            },
+            Snapshot {
+                appearance_status: AppearanceStatus::SaveFailed,
+                assistant: Some(AssistantHealth::Failed(QaAvailabilityReason::PackMissing)),
+                pairing: PairingStage::Working("paused".into()),
+                pairing_paused: true,
+                ..Snapshot::default()
+            },
+        ];
+        for snapshot in idle_snapshots {
+            assert_eq!(poll_wake(true, true, snapshot), None);
+        }
+
+        let active_snapshots = [
+            Snapshot {
+                switch_pending: true,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                resources_saving: true,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                appearance_status: AppearanceStatus::Loading,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                appearance_status: AppearanceStatus::Saving,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                pairing: PairingStage::Working("req-1".into()),
+                pairing_paused: false,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                pairing: PairingStage::Waiting(PairingChallenge {
+                    pairing_id: "pair-1".into(),
+                    approval_code: "123456".into(),
+                    expires_at_ms: 9999,
+                    poll_after_ms: 1000,
+                }),
+                pairing_paused: false,
+                ..Snapshot::default()
+            },
+            Snapshot {
+                assistant: Some(AssistantHealth::Starting),
+                ..Snapshot::default()
+            },
+            Snapshot {
+                assistant: Some(AssistantHealth::Startup(QaStartupStage::LoadingModel)),
+                ..Snapshot::default()
+            },
+            Snapshot {
+                assistant: Some(AssistantHealth::Stopping),
+                ..Snapshot::default()
+            },
+        ];
+
+        for snapshot in active_snapshots {
+            assert_eq!(
+                poll_wake(false, true, snapshot.clone()),
+                None,
+                "hidden settings window must not poll main"
+            );
+            assert_eq!(
+                poll_wake(true, false, snapshot.clone()),
+                None,
+                "unfocused settings window must not poll main"
+            );
+            assert_eq!(
+                poll_wake(true, true, snapshot),
+                Some(REFRESH.as_secs_f64()),
+                "visible focused active settings window must schedule 400ms refresh"
+            );
+        }
     }
 }

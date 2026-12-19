@@ -9,7 +9,6 @@ use rune::el;
 use rune::Color;
 use rune::Easing;
 use rune::El;
-use rune::Live;
 use rune::LoopSpec;
 use rune::Shadow;
 use rune_kit::Elevation;
@@ -326,8 +325,6 @@ pub(crate) fn luminous_card(
     _tone: StatusTone,
     selected: bool,
     preferences: ViewPreferences,
-    _pointer_offset: Option<&Live<[f32; 2]>>,
-    _shadow_offset: Option<&Live<[f32; 2]>>,
 ) -> El {
     let card = glass_panel(group_shape(content, false), preferences);
     if selected {
@@ -356,8 +353,6 @@ pub(crate) fn interactive_tile(
     selected: bool,
     _tone: StatusTone,
     preferences: ViewPreferences,
-    _pointer_offset: Option<&Live<[f32; 2]>>,
-    _shadow_offset: Option<&Live<[f32; 2]>>,
 ) -> El {
     let tile = group_shape(content, true);
     if selected {
@@ -474,7 +469,6 @@ pub(crate) fn apply_liquid_metal(
     disabled: bool,
     shimmer: bool,
     preferences: ViewPreferences,
-    _pointer_offset: Option<&Live<[f32; 2]>>,
     tiles: usize,
 ) -> El {
     let radius = match finish {

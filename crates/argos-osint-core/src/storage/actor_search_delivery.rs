@@ -42,6 +42,7 @@ pub(super) async fn prepare(
     now: DateTime<Utc>,
     embedded: bool,
     hold_upstream: bool,
+    lease_ttl: Duration,
 ) -> Result<Preparation, TxError> {
     if !valid(owner) || status.protocol != ACTOR_INDEX_PROTOCOL {
         return Err(invalid("actor_index_worker_contract"));
@@ -141,7 +142,7 @@ pub(super) async fn prepare(
         let epoch=if control.lease_owner==owner&&instant(&control.lease_until)?>now&&control.lease_epoch>=remote {control.lease_epoch}
             else {control.lease_epoch.max(remote).checked_add(1).ok_or_else(||invalid("actor_index_epoch_exhausted"))?};
         jobs::run(&tx,tx.query("UPDATE actor_search_control:catalog SET lease_owner=$owner,lease_epoch=$epoch,lease_until=<datetime>$until,effective_limits_json=$limits RETURN NONE")
-            .bind(("owner",owner.clone())).bind(("epoch",epoch)).bind(("until",(now+Duration::seconds(45)).to_rfc3339()))
+            .bind(("owner",owner.clone())).bind(("epoch",epoch)).bind(("until",(now+lease_ttl).to_rfc3339()))
             .bind(("limits",limits_json))).await?;
         let lease=Lease {owner:owner.clone(),epoch:epoch as u64};
         let mut prepared=if !control.pending_json.is_empty() {
@@ -283,4 +284,194 @@ pub(super) async fn prepare(
         }
         Ok(Preparation::Batch {lease,prepared:Box::new(prepared)})
     }}).await?.value)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "embedded")]
+    use super::*;
+    #[cfg(feature = "embedded")]
+    use surrealdb::types::SurrealValue;
+
+    #[cfg(feature = "embedded")]
+    async fn embedded_repo_and_status() -> (tempfile::TempDir, Repository, ActorIndexStatus) {
+        use fleetworks_contracts::actor_index::ActorIndexGeneration;
+        use fleetworks_contracts::actor_index::ActorIndexLimits;
+        use fleetworks_contracts::actor_index::ActorIndexPressure;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_ANALYZER;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_PROTOCOL;
+        use fleetworks_contracts::actor_index::ACTOR_INDEX_SCHEMA;
+
+        use crate::storage::bootstrap;
+        use crate::storage::open::Target;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "fixture",
+            "fixture",
+        )
+        .await
+        .expect("embedded repository");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        let mut resp = repo
+            .db()
+            .query("SELECT VALUE instance_id FROM ONLY storage_meta:identity")
+            .await
+            .expect("identity query")
+            .check()
+            .expect("identity check");
+        let deployment_id: String = resp
+            .take::<Option<String>>(0)
+            .expect("decode identity")
+            .expect("deployment_id");
+        let status = ActorIndexStatus {
+            protocol: ACTOR_INDEX_PROTOCOL,
+            deployment_id,
+            source_epoch: "fixture-source".into(),
+            schema_version: ACTOR_INDEX_SCHEMA,
+            analyzer_version: ACTOR_INDEX_ANALYZER,
+            tantivy_version: "0.27.0".into(),
+            index_format_version: 7,
+            active: Some(ActorIndexGeneration {
+                generation: "g1".into(),
+                committed_checkpoint: 0,
+                visible_checkpoint: 0,
+                source_complete: false,
+                writer_epoch: 0,
+            }),
+            visible_documents: None,
+            rebuilding: None,
+            retained_generations: 0,
+            retained_generation_ids: Vec::new(),
+            manifest_checksum: None,
+            recovery_available: false,
+            limits: ActorIndexLimits::default(),
+            pressure: Some(ActorIndexPressure {
+                resident_bytes: Some(64 * 1024 * 1024),
+                disk_free_bytes: Some(1024 * 1024 * 1024),
+                query_ewma_ms: 1,
+                commit_ewma_ms: 1,
+                paused: false,
+                reason_code: None,
+                observed_at_unix_ms: 0,
+            }),
+            state: "ready".into(),
+            reason_code: None,
+        };
+        (dir, repo, status)
+    }
+
+    #[cfg(feature = "embedded")]
+    async fn control_revision_and_lease_until(repo: &Repository) -> (i64, DateTime<Utc>) {
+        #[derive(SurrealValue)]
+        struct Snapshot {
+            revision: i64,
+            lease_until: String,
+        }
+        let mut resp = repo
+            .db()
+            .query(
+                "SELECT revision, <string>lease_until AS lease_until FROM ONLY actor_search_control:catalog",
+            )
+            .await
+            .expect("control query")
+            .check()
+            .expect("control check");
+        let snapshot: Snapshot = resp
+            .take::<Option<Snapshot>>(0)
+            .expect("decode snapshot")
+            .expect("control row");
+        (
+            snapshot.revision,
+            instant(&snapshot.lease_until).expect("lease_until"),
+        )
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn embedded_idle_claim_and_prepare_with_lease_ttl_produce_zero_revisions() {
+        let (_dir, repo, status) = embedded_repo_and_status().await;
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+        let ttl = std::time::Duration::from_secs(3600);
+
+        let lease = super::super::claim_with_lease_ttl(&repo, "embedded-owner", t0, ttl)
+            .await
+            .expect("claim")
+            .expect("lease");
+        resources::observe_resources_holding(&repo, &lease, &status, t0, false)
+            .await
+            .expect("initial pressure observation");
+        assert!(matches!(
+            super::super::prepare_with_lease_ttl(
+                &repo,
+                "embedded-owner",
+                &status,
+                t0,
+                true,
+                false,
+                ttl,
+            )
+            .await
+            .expect("initial prepare"),
+            Preparation::Waiting
+        ));
+
+        let (rev_steady, until_steady) = control_revision_and_lease_until(&repo).await;
+        assert_eq!(until_steady, t0 + Duration::seconds(3600));
+
+        for offset_secs in [11, 25, 40, 120, 600, 1800, 3580] {
+            let at = t0 + Duration::seconds(offset_secs);
+            let lease = super::super::claim_with_lease_ttl(&repo, "embedded-owner", at, ttl)
+                .await
+                .expect("idle claim")
+                .expect("held lease");
+            resources::observe_resources_holding(&repo, &lease, &status, at, false)
+                .await
+                .expect("idle observe");
+            assert!(matches!(
+                super::super::prepare_with_lease_ttl(
+                    &repo,
+                    "embedded-owner",
+                    &status,
+                    at,
+                    true,
+                    false,
+                    ttl,
+                )
+                .await
+                .expect("idle prepare"),
+                Preparation::Waiting
+            ));
+            let (rev, _) = control_revision_and_lease_until(&repo).await;
+            assert_eq!(
+                rev, rev_steady,
+                "idle tick at +{offset_secs}s must produce zero SurrealDB revisions"
+            );
+        }
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn distributed_prepare_retains_45s_lease_ttl() {
+        let (_dir, repo, status) = embedded_repo_and_status().await;
+        let t0: DateTime<Utc> = "2026-12-01T00:00:00Z".parse().expect("fixture time");
+
+        assert!(super::super::claim(&repo, "dist-owner", t0)
+            .await
+            .expect("claim")
+            .is_some());
+        assert!(matches!(
+            super::super::prepare(&repo, "dist-owner", &status, t0)
+                .await
+                .expect("prepare"),
+            Preparation::Waiting
+        ));
+        let (_, until) = control_revision_and_lease_until(&repo).await;
+        assert_eq!(until, t0 + Duration::seconds(45));
+    }
 }

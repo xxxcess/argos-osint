@@ -105,7 +105,7 @@ pub(super) fn view(
                 view.show_filters = false;
             }
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
         .expanded(studio.combine_fields);
     if !studio.combine_fields {
         return Some(toggle);
@@ -151,7 +151,7 @@ pub(super) fn view(
                             run.studio.inspect_evidence("studio-compare-fields", tx);
                         }
                     })
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
                     .max_w(FIELD_ACTION_MAX_WIDTH)
                     .help(field.to_owned()),
             );

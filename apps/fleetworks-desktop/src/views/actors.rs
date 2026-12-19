@@ -43,7 +43,7 @@ pub(super) fn browse(preferences: ViewPreferences, kit: &Kit) -> El {
                 state.load_actor_catalog();
             }
         })
-        .build(kit, preferences, None)
+        .build(kit, preferences)
 }
 
 fn panel(kit: &Kit) -> El {
@@ -545,7 +545,7 @@ fn compare(
                     .on_press(move |state: &mut State| {
                         state.brain.studio.compare = Some(id.clone())
                     })
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         }
     }

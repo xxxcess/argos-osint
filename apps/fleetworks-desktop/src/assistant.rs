@@ -483,7 +483,7 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
                     .key("assistant-switch-context")
                     .finish(MetalFinish::Gunmetal)
                     .on_press(move |state: &mut State| state.assistant.switch_to(target.clone()))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
     }
 
@@ -566,7 +566,7 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .busy(assistant.sending.is_some())
         .disabled(!chat_available(state) || assistant.draft.text.trim().is_empty())
         .on_press(|state: &mut State| state.assistant_send())
-        .build(kit, preferences, None);
+        .build(kit, preferences);
 
     let footer = rune::row()
         .w_full()

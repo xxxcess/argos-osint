@@ -614,7 +614,7 @@ fn launch_button(
 ) -> El {
     button
         .on_press_tx(activate.clone())
-        .build(kit, preferences, None)
+        .build(kit, preferences)
         .on_key(move |state: &mut State, event, tx| {
             if event.mods != rune::Mods::default()
                 || !(event.key == Key::Enter
@@ -760,21 +760,21 @@ fn roster_panel(
                     .key(format!("{key}-up"))
                     .disabled(busy || index == 0)
                     .on_press(move |state: &mut State| state.bbk_move_unit(team, index, true))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             )
             .child(
                 ActionButton::icon_only("Move down", &icons::CHEVRON_RIGHT)
                     .key(format!("{key}-down"))
                     .disabled(busy || index + 1 >= len)
                     .on_press(move |state: &mut State| state.bbk_move_unit(team, index, false))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             )
             .child(
                 ActionButton::icon_only("Remove", &icons::TRASH)
                     .key(format!("{key}-remove"))
                     .disabled(busy || len <= 1)
                     .on_press(move |state: &mut State| state.bbk_remove_unit(team, index))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
         let autopilot = autopilot_available && entry.autopilot;
         let identity = rune::row()
@@ -864,7 +864,7 @@ fn roster_panel(
                 .finish(MetalFinish::ObsidianPill)
                 .disabled(busy || roster.len() >= max)
                 .on_press(move |state: &mut State| state.bbk_add_unit(team, kind))
-                .build(kit, preferences, None),
+                .build(kit, preferences),
         );
     }
     material::glass_panel(
@@ -1185,7 +1185,7 @@ fn action_buttons(
                     state.bbk_board_escape();
                     tx.focus(BOARD, tx.focus_visible());
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .help("Move · click or drag the board, or use arrow keys and Enter"),
         );
     for kind in kinds {
@@ -1213,7 +1213,7 @@ fn action_buttons(
                     state.bbk_choose_action(kind);
                     reveal_confirmation(state, tx);
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .help(label),
         );
     }
@@ -1234,7 +1234,7 @@ fn action_buttons(
                     state.bbk_board_escape();
                     tx.focus(BOARD, tx.focus_visible());
                 })
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .help("Cancel current input")
         }))
         .child(
@@ -1246,7 +1246,7 @@ fn action_buttons(
                     MetalFinish::Fractured
                 })
                 .on_press(|state: &mut State| state.bbk_end_turn())
-                .build(kit, preferences, None)
+                .build(kit, preferences)
                 .help("End turn"),
         )
 }
@@ -1383,7 +1383,7 @@ fn stage_detail(
                     ActionButton::new("Copy prompt")
                         .key(format!("{key}-copy"))
                         .on_press_tx(move |_state: &mut State, tx| tx.copy(prompt.clone()))
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 );
         }
         None => {
@@ -1718,7 +1718,7 @@ fn confirm_controls(
                             state.bbk_cancel_spend();
                             tx.focus(BOARD, tx.focus_visible());
                         })
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 )
                 .child(
                     ActionButton::new("Confirm")
@@ -1733,7 +1733,7 @@ fn confirm_controls(
                             state.bbk_confirm_spend();
                             tx.focus(BOARD, tx.focus_visible());
                         })
-                        .build(kit, preferences, None),
+                        .build(kit, preferences),
                 ),
         )
 }
@@ -1872,7 +1872,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
                 ActionButton::new(if paused { "Resume" } else { "Pause" })
                     .key("bbk-pause")
                     .on_press(move |state: &mut State| state.bbk_pause(!paused))
-                    .build(kit, preferences, None)
+                    .build(kit, preferences)
             }),
         );
     let display_view = state.bbk.progress_frame.as_ref().unwrap_or(view);
@@ -1954,7 +1954,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
                     .key("bbk-retry")
                     .icon(&icons::REFRESH)
                     .on_press(move |state: &mut State| state.bbk_load_session(session.clone()))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences),
             );
     }
     let narration = bbk_narration::panel(
@@ -1988,7 +1988,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
             .key("bbk-active-view")
             .icon(&icons::OBSERVE)
             .on_press(move |state: &mut State| state.bbk_set_perspective(team))
-            .build(kit, preferences, None)
+            .build(kit, preferences)
     });
     let side = rune::col()
         .key("bbk-side-column")

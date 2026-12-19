@@ -302,12 +302,10 @@ impl JobsQueryState {
     }
     /// Iterates head rows followed by appended tail rows, without duplicates, at most [`MAX_ROWS`].
     pub(crate) fn iter_rows(&self) -> impl Iterator<Item = &ActivityJob> {
-        let mut seen = std::collections::HashSet::new();
         self.page
             .iter()
             .flat_map(|page| page.rows.iter())
             .chain(self.more.iter())
-            .filter(move |row| seen.insert(row.id.as_str()))
             .take(MAX_ROWS)
     }
     /// Finds a loaded row by ID across both the head page and appended tail pages.
@@ -342,7 +340,8 @@ impl JobsQueryState {
     }
     /// How many rows [`rows`](Self::rows) holds, without copying them.
     pub fn row_count(&self) -> usize {
-        self.iter_rows().count()
+        let head = self.page.as_ref().map_or(0, |page| page.rows.len());
+        head.saturating_add(self.more.len()).min(MAX_ROWS)
     }
     /// Pages loaded for the applied query: the head plus the tail.
     pub fn loaded_pages(&self) -> usize {
@@ -625,13 +624,31 @@ impl JobsQueryState {
             Ok(page) if self.valid_page(&page, ticket) && ticket.is_tail => {
                 // Append at the tail; the head page and its totals stay as observed.
                 let room = MAX_ROWS.saturating_sub(self.row_count());
-                self.more.extend(page.rows.into_iter().take(room));
+                if room > 0 {
+                    let mut seen: std::collections::HashSet<String> = self
+                        .page
+                        .iter()
+                        .flat_map(|head| head.rows.iter())
+                        .chain(self.more.iter())
+                        .map(|row| row.id.clone())
+                        .collect();
+                    let mut added = 0;
+                    for row in page.rows {
+                        if added >= room {
+                            break;
+                        }
+                        if seen.insert(row.id.clone()) {
+                            self.more.push(row);
+                            added += 1;
+                        }
+                    }
+                }
                 self.tail_cursor = page.next_cursor;
                 self.tail_pages += 1;
                 self.tail_error = None;
                 self.advance_observation();
             }
-            Ok(page) if self.valid_page(&page, ticket) => {
+            Ok(mut page) if self.valid_page(&page, ticket) => {
                 // Ignore an older poll observation so newer head state is never regressed.
                 if ticket.is_poll
                     && self.page.as_ref().is_some_and(|current| {
@@ -640,14 +657,17 @@ impl JobsQueryState {
                 {
                     return false;
                 }
+                dedup_rows_in_place(&mut page.rows);
                 // A head refresh keeps appended rows and reconciles overlapping IDs without
                 // resetting the tail cursor. Before any tail exists it also refreshes the cursor.
                 if self.tail_pages == 0 {
                     self.tail_cursor = page.next_cursor.clone();
-                } else if !self.more.is_empty() {
+                }
+                if !self.more.is_empty() {
                     let head_ids: std::collections::HashSet<&str> =
                         page.rows.iter().map(|row| row.id.as_str()).collect();
                     self.more.retain(|row| !head_ids.contains(row.id.as_str()));
+                    self.more.truncate(MAX_ROWS.saturating_sub(page.rows.len()));
                 }
                 self.page = Some(page);
                 self.status = JobsLoad::Ready;
@@ -744,6 +764,14 @@ impl JobsQueryState {
     }
 }
 
+fn dedup_rows_in_place(rows: &mut Vec<ActivityJob>) {
+    if rows.len() <= 1 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.retain(|row| seen.insert(row.id.clone()));
+}
+
 fn observed_older_than(candidate: &str, current: &str) -> bool {
     DateTime::parse_from_rfc3339(candidate)
         .ok()
@@ -766,3 +794,350 @@ pub async fn read(client: &Client, ticket: &JobsTicket) -> Result<JobsPage, Clie
 #[cfg(test)]
 #[path = "jobs_query_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dedup_tests {
+    use fleetworks_contracts::connect::RegistrationReceipt;
+    use fleetworks_contracts::context::ActivityScope;
+    use fleetworks_contracts::context::RegisteredContext;
+
+    use super::*;
+
+    fn test_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-12T12:00:00Z")
+            .expect("fixed fixture clock")
+            .with_timezone(&Utc)
+    }
+
+    fn test_binding() -> JobsBinding {
+        let receipt = RegistrationReceipt::new(
+            "fixture-deployment".into(),
+            "fixture-node-dedup".into(),
+            "fixture-registration-dedup".into(),
+            Some("192.0.2.42".parse().expect("synthetic IP")),
+            1,
+        );
+        JobsBinding {
+            context: RegisteredContext::new(
+                receipt,
+                1,
+                1,
+                "fixture-config".into(),
+                "fixture-access".into(),
+            )
+            .expect("synthetic registered context"),
+            connection_epoch: 1,
+            origin_revision: 1,
+        }
+    }
+
+    fn test_row(id: &str, state: &str) -> ActivityJob {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "app": "tools",
+            "operation": "manual_tool",
+            "title": format!("Job {id}"),
+            "state": state,
+            "phase": state,
+            "progress_done": null,
+            "progress_total": null,
+            "error_summary": "",
+            "private_details_available": true,
+            "activity_actions_available": false,
+            "status_only": false
+        }))
+        .expect("synthetic activity row")
+    }
+
+    fn test_page(
+        binding: &JobsBinding,
+        number: usize,
+        rows: Vec<ActivityJob>,
+        next: Option<usize>,
+        observed_at: &str,
+    ) -> JobsPage {
+        JobsPage {
+            rows,
+            activity_scope: ActivityScope::for_workstation(&binding.context),
+            relation_counts_available: false,
+            activity_actions_available: false,
+            counts: None,
+            dashboard_counts_scope: "unfiltered_top_level_workstation_activity".into(),
+            matched_total: None,
+            observed_at: observed_at.into(),
+            apps: vec!["tools".into()],
+            apps_complete: false,
+            has_more: next.is_some(),
+            page_cursor: format!("{number:064x}"),
+            next_cursor: next.map(|value| format!("{value:064x}")),
+        }
+    }
+
+    #[test]
+    fn head_and_tail_dedup_on_mutation_preserves_first_seen_order_and_bound() {
+        let mut jobs = JobsQueryState::default();
+        let binding = test_binding();
+        jobs.bind(Some(binding.clone()), true);
+
+        let head = jobs
+            .handle(JobsEvent::Apply, test_now())
+            .read
+            .expect("head");
+        let head_rows = vec![
+            test_row("job-a", "running"),
+            test_row("job-b", "queued"),
+            test_row("job-a", "completed"),
+        ];
+        assert!(jobs.complete(
+            &head,
+            Ok(test_page(
+                &binding,
+                1,
+                head_rows,
+                Some(2),
+                "2026-11-12T12:00:00Z"
+            ))
+        ));
+        assert_eq!(jobs.row_count(), 2);
+        let ids: Vec<(&str, &str)> = jobs
+            .iter_rows()
+            .map(|row| (row.id.as_str(), row.state.as_str()))
+            .collect();
+        assert_eq!(ids, vec![("job-a", "running"), ("job-b", "queued")]);
+
+        // Tail repeats head rows and duplicates within itself.
+        let tail = jobs.handle(JobsEvent::More, test_now()).read.expect("tail");
+        let tail_rows = vec![
+            test_row("job-b", "completed"),
+            test_row("job-c", "queued"),
+            test_row("job-d", "failed"),
+            test_row("job-c", "running"),
+        ];
+        assert!(jobs.complete(
+            &tail,
+            Ok(test_page(
+                &binding,
+                2,
+                tail_rows,
+                Some(3),
+                "2026-11-12T12:00:05Z"
+            ))
+        ));
+        assert_eq!(jobs.row_count(), 4);
+        let ids: Vec<&str> = jobs.iter_rows().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["job-a", "job-b", "job-c", "job-d"]);
+
+        // Head poll moves job-c into head and drops it from more while preserving job-d.
+        let poll = jobs.handle(JobsEvent::Poll, test_now()).read.expect("poll");
+        let refreshed = vec![
+            test_row("job-x", "running"),
+            test_row("job-c", "completed"),
+            test_row("job-x", "queued"),
+        ];
+        assert!(jobs.complete(
+            &poll,
+            Ok(test_page(
+                &binding,
+                1,
+                refreshed,
+                Some(9),
+                "2026-11-12T12:00:10Z"
+            ))
+        ));
+        assert_eq!(jobs.row_count(), 3);
+        let ids: Vec<(&str, &str)> = jobs
+            .iter_rows()
+            .map(|row| (row.id.as_str(), row.state.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("job-x", "running"),
+                ("job-c", "completed"),
+                ("job-d", "failed"),
+            ]
+        );
+
+        let updated = test_row("job-d", "completed");
+        jobs.update_row(&updated);
+        assert_eq!(
+            jobs.iter_rows()
+                .map(|row| (row.id.as_str(), row.state.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("job-x", "running"),
+                ("job-c", "completed"),
+                ("job-d", "completed"),
+            ]
+        );
+
+        jobs.remove_deleted_job("job-c");
+        assert_eq!(jobs.row_count(), 2);
+        assert_eq!(
+            jobs.iter_rows()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["job-x", "job-d"]
+        );
+    }
+
+    #[test]
+    fn tail_append_skips_duplicates_before_taking_remaining_room() {
+        let mut jobs = JobsQueryState::default();
+        let binding = test_binding();
+        jobs.bind(Some(binding.clone()), true);
+
+        let first = jobs
+            .handle(JobsEvent::Apply, test_now())
+            .read
+            .expect("first");
+        let head_rows: Vec<ActivityJob> = (0..usize::from(PAGE_SIZE))
+            .map(|idx| test_row(&format!("head-{idx}"), "completed"))
+            .collect();
+        assert!(jobs.complete(
+            &first,
+            Ok(test_page(
+                &binding,
+                1,
+                head_rows,
+                Some(2),
+                "2026-11-12T12:00:00Z"
+            ))
+        ));
+
+        // Fill up to MAX_ROWS - 1 (499 rows).
+        let pages = MAX_ROWS / usize::from(PAGE_SIZE);
+        for number in 2..=pages {
+            let tail = jobs.handle(JobsEvent::More, test_now()).read.expect("tail");
+            let count = if number == pages {
+                usize::from(PAGE_SIZE) - 1
+            } else {
+                usize::from(PAGE_SIZE)
+            };
+            let rows = (0..count)
+                .map(|idx| test_row(&format!("tail-{number}-{idx}"), "completed"))
+                .collect();
+            assert!(jobs.complete(
+                &tail,
+                Ok(test_page(
+                    &binding,
+                    number,
+                    rows,
+                    Some(number + 1),
+                    "2026-11-12T12:00:00Z"
+                ))
+            ));
+        }
+        assert_eq!(jobs.row_count(), MAX_ROWS - 1);
+
+        // Next tail page starts with a duplicate head row, followed by a new row;
+        // room == 1 must skip the duplicate and take the new row.
+        let last = jobs.handle(JobsEvent::More, test_now()).read.expect("last");
+        let tail_rows = vec![
+            test_row("head-0", "completed"),
+            test_row("tail-final-unique", "completed"),
+            test_row("tail-overflow", "completed"),
+        ];
+        assert!(jobs.complete(
+            &last,
+            Ok(test_page(
+                &binding,
+                pages + 1,
+                tail_rows,
+                Some(pages + 2),
+                "2026-11-12T12:00:00Z"
+            ))
+        ));
+        assert_eq!(jobs.row_count(), MAX_ROWS);
+        let rows = jobs.rows();
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(
+            rows.last().map(|r| r.id.as_str()),
+            Some("tail-final-unique")
+        );
+    }
+
+    #[test]
+    fn head_poll_growth_truncates_more_within_max_rows_with_no_phantom_rows() {
+        let mut jobs = JobsQueryState::default();
+        let binding = test_binding();
+        jobs.bind(Some(binding.clone()), true);
+
+        let first = jobs
+            .handle(JobsEvent::Apply, test_now())
+            .read
+            .expect("first");
+        let head_rows: Vec<ActivityJob> = (0..25)
+            .map(|idx| test_row(&format!("initial-head-{idx}"), "completed"))
+            .collect();
+        assert!(jobs.complete(
+            &first,
+            Ok(test_page(
+                &binding,
+                1,
+                head_rows,
+                Some(2),
+                "2026-11-12T12:00:00Z"
+            ))
+        ));
+
+        // Append 475 unique tail rows (9 pages of 50 + 1 page of 25) to reach MAX_ROWS (500).
+        for number in 2..=11 {
+            let tail = jobs.handle(JobsEvent::More, test_now()).read.expect("tail");
+            let count = if number == 11 {
+                25
+            } else {
+                usize::from(PAGE_SIZE)
+            };
+            let rows = (0..count)
+                .map(|idx| test_row(&format!("tail-{number}-{idx}"), "completed"))
+                .collect();
+            assert!(jobs.complete(
+                &tail,
+                Ok(test_page(
+                    &binding,
+                    number,
+                    rows,
+                    Some(number + 1),
+                    "2026-11-12T12:00:00Z"
+                ))
+            ));
+        }
+        assert_eq!(jobs.row_count(), MAX_ROWS);
+        assert_eq!(jobs.more.len(), MAX_ROWS - 25);
+        assert!(jobs.find_row("tail-11-24").is_some());
+
+        // Head poll grows from 25 to 50 new rows; `more` must truncate from 475 to 450.
+        let poll = jobs.handle(JobsEvent::Poll, test_now()).read.expect("poll");
+        let grown_head: Vec<ActivityJob> = (0..usize::from(PAGE_SIZE))
+            .map(|idx| test_row(&format!("poll-head-{idx}"), "running"))
+            .collect();
+        assert!(jobs.complete(
+            &poll,
+            Ok(test_page(
+                &binding,
+                1,
+                grown_head,
+                Some(99),
+                "2026-11-12T12:00:10Z"
+            ))
+        ));
+
+        assert_eq!(jobs.row_count(), MAX_ROWS);
+        assert_eq!(jobs.more.len(), MAX_ROWS - usize::from(PAGE_SIZE));
+        assert!(jobs.find_row("poll-head-0").is_some());
+        assert!(jobs.find_row("tail-10-49").is_some());
+        assert!(
+            jobs.find_row("tail-11-0").is_none(),
+            "overflow tail rows pushed past MAX_ROWS must be truncated"
+        );
+        assert!(jobs.find_row("tail-11-24").is_none());
+
+        // Updating or removing a truncated ID must not observe or resurrect phantom entries.
+        let before_rev = jobs.observation_revision();
+        jobs.update_row(&test_row("tail-11-24", "failed"));
+        assert_eq!(jobs.observation_revision(), before_rev);
+        assert!(jobs.find_row("tail-11-24").is_none());
+        assert_eq!(jobs.row_count(), MAX_ROWS);
+    }
+}

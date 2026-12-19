@@ -55,16 +55,12 @@ const VAULT_TILE_WIDTH: f32 = 138.0;
 const ROLE_TILE_WIDTH: f32 = 168.0;
 const AVATAR_DESCRIPTION_LIMIT: usize = 96;
 
-fn card(state: &State, preferences: ViewPreferences, tone: StatusTone, body: El) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
+fn card(preferences: ViewPreferences, tone: StatusTone, body: El) -> El {
     material::luminous_card(
         body.padding(12.0).gap(8.0).w_full(),
         tone,
         false,
         preferences,
-        pointer_ref,
-        shadow_ref,
     )
 }
 
@@ -108,11 +104,7 @@ fn catalog_read_error<T>(
                 state.backend_read(request.clone());
             }
         })
-        .build(
-            kit,
-            preferences,
-            (!preferences.matte()).then_some(&state.pointer_offset),
-        );
+        .build(kit, preferences);
     Some(
         rune::col()
             .key("catalog-read-recovery")
@@ -588,7 +580,6 @@ fn tool_key_dialog(state: &State, preferences: ViewPreferences, kit: &Kit, layer
 }
 
 fn tool_key_editor(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     rune::col().gap(12.0).child(quiet(
                 "Keys remain masked and are sent only after confirmation. Blank fields preserve saved keys; clearing a slot requires its explicit toggle.",
                 kit,
@@ -648,7 +639,7 @@ fn tool_key_editor(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                             || !matches!(state.backend.profile, Load::Ready(_)),
                     )
                     .on_press(|state: &mut State| state.preview_tool_credentials())
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             )
 }
 
@@ -707,11 +698,7 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
                     .icon(&icons::CHEVRON_LEFT)
                     .finish(MetalFinish::Gunmetal)
                     .on_press_tx(back_to_roles)
-                    .build(
-                        kit,
-                        preferences,
-                        (!preferences.matte()).then_some(&state.pointer_offset),
-                    )
+                    .build(kit, preferences)
                     .on_key(|state: &mut State, event, tx| {
                         press_on_return(state, event, tx, back_to_roles)
                     }),
@@ -932,7 +919,6 @@ fn configuration_status(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let mut body = rune::col().gap(8.0);
     if let Some(confirmation) = state
         .configuration
@@ -957,14 +943,14 @@ fn configuration_status(
                             .icon(&icons::SHIELD_CHECK)
                             .finish(MetalFinish::FracturedConfirm)
                             .on_press(|state: &mut State| state.confirm_configuration())
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     )
                     .child(
                         ActionButton::new("Keep current configuration")
                             .key("configuration-cancel")
                             .finish(MetalFinish::Gunmetal)
                             .on_press(|state: &mut State| state.configuration.confirmation = None)
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     ),
             );
     }
@@ -1068,14 +1054,13 @@ fn loaded_status_button(
     if selected {
         action = action.icon(&icons::CHECK);
     }
-    action.build(kit, preferences, None).label(format!(
+    action.build(kit, preferences).label(format!(
         "{label}, {count} loaded{}",
         if selected { ", selected" } else { "" }
     ))
 }
 
 fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let header_count = match (&state.scoped_jobs.page, state.scoped_jobs.status) {
         (Some(page), crate::jobs_query::JobsLoad::Ready) => {
             if let Some(total) = page.matched_total {
@@ -1185,7 +1170,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         state.request_jobs(crate::jobs_query::JobsEvent::Apply);
                     }
                 })
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     }
     if state.scoped_jobs.can_retry_head() {
@@ -1200,7 +1185,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         state.request_jobs(crate::jobs_query::JobsEvent::Poll);
                     }
                 })
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     }
     if state
@@ -1215,7 +1200,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     state.navigate_destination(Page::Workstation, tx);
                     tx.focus("workspace-areas", tx.focus_visible());
                 })
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     }
     if let Load::Ready(jobs) = &state.backend.jobs {
@@ -1309,13 +1294,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 body = body.child(quiet("No loaded jobs match these filters.", kit).role("status"));
             }
         }
-        body = body.child(jobs_tail(
-            state,
-            jobs.rows.len(),
-            kit,
-            preferences,
-            pointer_ref,
-        ));
+        body = body.child(jobs_tail(state, jobs.rows.len(), kit, preferences));
     }
     scroll(body, "jobs-body")
 }
@@ -1358,156 +1337,196 @@ fn job_timestamp(label: &str, value: &str) -> Option<String> {
     Some(format!("{label} {}", at.format("%b %-d, %Y · %-I:%M %p")))
 }
 
+#[derive(Hash)]
+struct JobRowMemoKey<'a> {
+    id: &'a str,
+    app: &'a str,
+    title: &'a str,
+    operation: &'a str,
+    state: &'a str,
+    phase: &'a str,
+    active_since: &'a str,
+    finished_at: &'a str,
+    progress_done: Option<i64>,
+    progress_total: Option<i64>,
+    private_details_available: bool,
+    status_only: bool,
+    expanded: bool,
+    reduced_motion: bool,
+    reduced_transparency: bool,
+    matte_fallback: bool,
+}
+
 fn job_row(
     state: &State,
     job: &crate::backend::ActivityJob,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let id = job.id.clone();
-    let hovered_id = id.clone();
-    let open_id = id.clone();
-    let tone = if job.resource_wait().is_some() || job.resource_draining() {
-        StatusTone::Warn
-    } else {
-        state_tone(&job.state)
-    };
-    let activity = job_activity_label(job);
-    let title = job.display_name();
-    let visibility = if job.status_only {
-        " · status only"
-    } else {
-        ""
-    };
-    let metadata = format!("{} · {}{visibility}", job.app, truncate_id(&job.id, 24));
-    let private = job.private_details_available && !job.status_only;
     let expanded = state.backend.focused_job_row.as_deref() == Some(job.id.as_str())
         || state.backend.hovered_job_row.as_deref() == Some(job.id.as_str());
-    let phase = job.visible_phase().trim();
-    let timeline = if private {
-        let at = job_timestamp("Finished", &job.finished_at)
-            .or_else(|| job_timestamp("Active since", &job.active_since));
-        match (phase.is_empty() || phase.eq_ignore_ascii_case(activity), at) {
-            (true, at) => at,
-            (false, Some(at)) => Some(format!("{phase} · {at}")),
-            (false, None) => Some(phase.to_owned()),
-        }
-    } else {
-        None
+    let memo_key = JobRowMemoKey {
+        id: &job.id,
+        app: &job.app,
+        title: &job.title,
+        operation: &job.operation,
+        state: &job.state,
+        phase: &job.phase,
+        active_since: &job.active_since,
+        finished_at: &job.finished_at,
+        progress_done: job.progress_done,
+        progress_total: job.progress_total,
+        private_details_available: job.private_details_available,
+        status_only: job.status_only,
+        expanded,
+        reduced_motion: preferences.reduced_motion,
+        reduced_transparency: preferences.reduced_transparency,
+        matte_fallback: preferences.matte_fallback,
     };
-    let duration = private
-        .then(|| {
-            let started = DateTime::parse_from_rfc3339(&job.active_since).ok()?;
-            let finished = DateTime::parse_from_rfc3339(&job.finished_at).ok()?;
-            let seconds = (finished - started).num_seconds();
-            (seconds >= 0).then(|| format!("{}m {:02}s", seconds / 60, seconds % 60))
-        })
-        .flatten();
-    let progress = if private && crate::backend::job_is_active(&job.state) {
-        job.progress_done
-            .zip(job.progress_total)
-            .and_then(|(done, total)| {
-                progress_percentage(u64::try_from(done).ok()?, u64::try_from(total).ok()?)
+    rune::memo(activity_job_key(&job.id), memo_key, move || {
+        let id = job.id.clone();
+        let hovered_id = id.clone();
+        let open_id = id.clone();
+        let tone = if job.resource_wait().is_some() || job.resource_draining() {
+            StatusTone::Warn
+        } else {
+            state_tone(&job.state)
+        };
+        let activity = job_activity_label(job);
+        let title = job.display_name();
+        let visibility = if job.status_only {
+            " · status only"
+        } else {
+            ""
+        };
+        let metadata = format!("{} · {}{visibility}", job.app, truncate_id(&job.id, 24));
+        let private = job.private_details_available && !job.status_only;
+        let phase = job.visible_phase().trim();
+        let timeline = if private {
+            let at = job_timestamp("Finished", &job.finished_at)
+                .or_else(|| job_timestamp("Active since", &job.active_since));
+            match (phase.is_empty() || phase.eq_ignore_ascii_case(activity), at) {
+                (true, at) => at,
+                (false, Some(at)) => Some(format!("{phase} · {at}")),
+                (false, None) => Some(phase.to_owned()),
+            }
+        } else {
+            None
+        };
+        let duration = private
+            .then(|| {
+                let started = DateTime::parse_from_rfc3339(&job.active_since).ok()?;
+                let finished = DateTime::parse_from_rfc3339(&job.finished_at).ok()?;
+                let seconds = (finished - started).num_seconds();
+                (seconds >= 0).then(|| format!("{}m {:02}s", seconds / 60, seconds % 60))
             })
-    } else {
-        None
-    };
-    let row = rune::row()
-        .w_full()
-        .padding(7.0)
-        .gap(8.0)
-        .center_y()
-        .child(ui_components::status_dot(tone, preferences))
-        .child(
-            rune::row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    rune::text(title.clone())
-                        .font(kit.ty.ui_medium)
-                        .color(theme::hex(theme::TEXT_PRIMARY))
-                        .wrap_anywhere(),
-                )
-                .child(quiet(format!("{}{visibility}", job.app), kit).wrap()),
-        )
-        .children(duration.map(|duration| quiet(duration, kit)))
-        .children(progress.map(|percent| {
-            rune::row()
-                .key(format!("job-progress-{}", job.id))
-                .center_y()
-                .gap(4.0)
-                .role("progressbar")
-                .label("Recorded progress")
-                .a11y_value(format!("{percent}%"))
-                .child(
-                    rune::row()
-                        .size(36.0, 4.0)
-                        .radius(2.0)
-                        .fill(kit.c.layer_03)
-                        .child(
-                            rune::el()
-                                .w_frac(f32::from(percent) / 100.0)
-                                .h_full()
-                                .radius(2.0)
-                                .fill(tone.fg()),
-                        ),
-                )
-                .child(quiet(format!("{percent}%"), kit).a11y_hidden())
-        }))
-        .child(ui_components::status_pill(activity, None, tone, kit))
-        .child(
-            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(kit.c.text_muted)
-                .a11y_hidden(),
-        );
-    let mut tile_content = rune::col().w_full().child(row);
-    if private && expanded {
-        tile_content = tile_content.child(
-            rune::col()
-                .w_full()
-                .gap(5.0)
-                .px(8.0)
-                .pb(8.0)
-                .child(quiet(timeline.unwrap_or(metadata), kit).wrap_anywhere()),
-        );
-    }
-    tile_content
-        .radius(6.0)
-        .hover(kit.c.hover)
-        .key(activity_job_key(&job.id))
-        .role("button")
-        .label(format!("{title} · {activity}{visibility}"))
-        .expanded(expanded)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .on_hover_change(move |state: &mut State, hovered, _| {
-            if hovered {
-                state.backend.hovered_job_row = Some(hovered_id.clone());
-            } else if state.backend.hovered_job_row.as_deref() == Some(hovered_id.as_str()) {
-                state.backend.hovered_job_row = None;
-            }
-        })
-        .on_press_tx(move |state: &mut State, tx| {
-            state.select_job(&id);
-            if state.backend.selected_job.as_deref() == Some(id.as_str()) {
-                tx.focus("jobs-back-to-list", tx.focus_visible());
-            }
-        })
-        .on_key(move |state: &mut State, event, tx| {
-            if event.key != Key::Enter || event.mods != rune::Mods::default() {
-                return false;
-            }
-            if !tx.key_repeat() {
-                state.select_job(&open_id);
-                if state.backend.selected_job.as_deref() == Some(open_id.as_str()) {
+            .flatten();
+        let progress = if private && crate::backend::job_is_active(&job.state) {
+            job.progress_done
+                .zip(job.progress_total)
+                .and_then(|(done, total)| {
+                    progress_percentage(u64::try_from(done).ok()?, u64::try_from(total).ok()?)
+                })
+        } else {
+            None
+        };
+        let row = rune::row()
+            .w_full()
+            .padding(7.0)
+            .gap(8.0)
+            .center_y()
+            .child(ui_components::status_dot(tone, preferences))
+            .child(
+                rune::row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        rune::text(title.clone())
+                            .font(kit.ty.ui_medium)
+                            .color(theme::hex(theme::TEXT_PRIMARY))
+                            .wrap_anywhere(),
+                    )
+                    .child(quiet(format!("{}{visibility}", job.app), kit).wrap()),
+            )
+            .children(duration.map(|duration| quiet(duration, kit)))
+            .children(progress.map(|percent| {
+                rune::row()
+                    .key(format!("job-progress-{}", job.id))
+                    .center_y()
+                    .gap(4.0)
+                    .role("progressbar")
+                    .label("Recorded progress")
+                    .a11y_value(format!("{percent}%"))
+                    .child(
+                        rune::row()
+                            .size(36.0, 4.0)
+                            .radius(2.0)
+                            .fill(kit.c.layer_03)
+                            .child(
+                                rune::el()
+                                    .w_frac(f32::from(percent) / 100.0)
+                                    .h_full()
+                                    .radius(2.0)
+                                    .fill(tone.fg()),
+                            ),
+                    )
+                    .child(quiet(format!("{percent}%"), kit).a11y_hidden())
+            }))
+            .child(ui_components::status_pill(activity, None, tone, kit))
+            .child(
+                rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                    .color(kit.c.text_muted)
+                    .a11y_hidden(),
+            );
+        let mut tile_content = rune::col().w_full().child(row);
+        if private && expanded {
+            tile_content = tile_content.child(
+                rune::col()
+                    .w_full()
+                    .gap(5.0)
+                    .px(8.0)
+                    .pb(8.0)
+                    .child(quiet(timeline.unwrap_or(metadata), kit).wrap_anywhere()),
+            );
+        }
+        tile_content
+            .radius(6.0)
+            .hover(kit.c.hover)
+            .key(activity_job_key(&job.id))
+            .role("button")
+            .label(format!("{title} · {activity}{visibility}"))
+            .expanded(expanded)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .on_hover_change(move |state: &mut State, hovered, _| {
+                if hovered {
+                    state.backend.hovered_job_row = Some(hovered_id.clone());
+                } else if state.backend.hovered_job_row.as_deref() == Some(hovered_id.as_str()) {
+                    state.backend.hovered_job_row = None;
+                }
+            })
+            .on_press_tx(move |state: &mut State, tx| {
+                state.select_job(&id);
+                if state.backend.selected_job.as_deref() == Some(id.as_str()) {
                     tx.focus("jobs-back-to-list", tx.focus_visible());
                 }
-            }
-            true
-        })
+            })
+            .on_key(move |state: &mut State, event, tx| {
+                if event.key != Key::Enter || event.mods != rune::Mods::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    state.select_job(&open_id);
+                    if state.backend.selected_job.as_deref() == Some(open_id.as_str()) {
+                        tx.focus("jobs-back-to-list", tx.focus_visible());
+                    }
+                }
+                true
+            })
+    })
 }
 
 const JOB_RETRY_KEY: &str = "job-retry-preview";
@@ -1543,21 +1562,20 @@ fn actor_seed_retry_confirmation(
             .as_deref()
             .unwrap_or("The failed task resumes from its saved checkpoint.")
     };
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let confirm = ActionButton::icon_only("Confirm retry", kit.glyph.check)
         .key(JOB_RETRY_CONFIRM_KEY)
         .finish(MetalFinish::FracturedConfirm)
         .busy(pending)
         .disabled(disabled_reason.is_some())
         .on_press(State::confirm_job_action)
-        .build(kit, preferences, pointer_ref)
+        .build(kit, preferences)
         .help("Confirm retry");
     let cancel = ActionButton::icon_only("Cancel retry", kit.glyph.close)
         .key("job-action-cancel")
         .finish(MetalFinish::Fractured)
         .disabled(pending)
         .on_press_tx(dismiss_actor_seed_retry)
-        .build(kit, preferences, pointer_ref)
+        .build(kit, preferences)
         .help("Cancel retry");
     rune::row()
         .key("job-action-confirmation")
@@ -1663,7 +1681,7 @@ impl LogJobAction {
         tx.focus(return_key, tx.focus_visible());
     }
 
-    fn button(self, state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    fn button(self, kit: &Kit, preferences: ViewPreferences) -> El {
         ActionButton::new(format!("{} job", self.verb))
             .key(self.key)
             .finish(if self.action == JobAction::Resume {
@@ -1677,11 +1695,7 @@ impl LogJobAction {
                     tx.focus(KEEP_JOB_KEY, tx.focus_visible());
                 }
             })
-            .build(
-                kit,
-                preferences,
-                (!preferences.matte()).then_some(&state.pointer_offset),
-            )
+            .build(kit, preferences)
     }
 }
 
@@ -1706,14 +1720,13 @@ fn log_job_confirmation(
     } else {
         &confirmation.title
     };
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let resuming = action.action == JobAction::Resume;
     let keep = ActionButton::new(if resuming { "Stay paused" } else { "Keep job" })
         .key(KEEP_JOB_KEY)
         .finish(MetalFinish::Gunmetal)
         .disabled(pending)
         .on_press_tx(move |state: &mut State, tx| action.dismiss(state, tx))
-        .build(kit, preferences, pointer_ref);
+        .build(kit, preferences);
     let confirm = ActionButton::new(action.confirm)
         .key(CONFIRM_JOB_ACTION_KEY)
         .finish(if resuming {
@@ -1727,10 +1740,9 @@ fn log_job_confirmation(
             state.confirm_job_action();
             state.restore_deleted_job_focus(tx);
         })
-        .build(kit, preferences, pointer_ref);
+        .build(kit, preferences);
     let buttons = rune::row().w_full().center_y().flex_wrap().justify_end();
     card(
-        state,
         preferences,
         if resuming {
             StatusTone::Accent
@@ -1818,11 +1830,7 @@ fn run_monitor(
                 tx.scroll_into_view(crate::logs::SECTION_KEY);
                 tx.focus(crate::logs::SECTION_KEY, tx.focus_visible());
             })
-            .build(
-                kit,
-                preferences,
-                (!preferences.matte()).then_some(&state.pointer_offset),
-            )
+            .build(kit, preferences)
     });
     rune::col()
         .key("run-monitor")
@@ -1871,7 +1879,6 @@ fn run_monitor(
 }
 
 fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width: f32) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let back = ActionButton::new("Back to jobs")
         .key("jobs-back-to-list")
         .icon(&icons::CHEVRON_LEFT)
@@ -1889,7 +1896,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 }
             }
         })
-        .build(kit, preferences, pointer_ref);
+        .build(kit, preferences);
     let mut actions = rune::row()
         .key("job-logs-actions")
         .min_w(0.0)
@@ -1996,7 +2003,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                             .on_press_tx(move |state: &mut State, tx| {
                                 state.return_to_analysis_runbook(&id, tx)
                             })
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     );
                 }
                 let id = detail.job.id.clone();
@@ -2016,7 +2023,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                             state.open_analysis_job(id.clone(), tx);
                         }
                     })
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
                 );
                 if detail.stages.is_empty() {
                     if let Some(run) = state
@@ -2068,7 +2075,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                                 tx.focus(JOB_RETRY_CONFIRM_KEY, tx.focus_visible());
                             }
                         })
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 );
                 if let Some(reason) = retry_reason {
                     action_feedback.push(quiet(reason, kit));
@@ -2082,13 +2089,13 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .finish(MetalFinish::FracturedConfirm)
                     .busy(confirming)
                     .on_press(|state: &mut State| state.confirm_job_action())
-                    .build(kit, preferences, pointer_ref);
+                    .build(kit, preferences);
                 let cancel_button = ActionButton::new("Keep current job state")
                     .finish(MetalFinish::Gunmetal)
                     .on_press(|state: &mut State| {
                         state.job_actions.confirmation = None;
                     })
-                    .build(kit, preferences, pointer_ref);
+                    .build(kit, preferences);
                 let action_buttons = rune::row()
                     .w_full()
                     .center_y()
@@ -2098,7 +2105,6 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .child(confirm_button)
                     .child(cancel_button);
                 action_feedback.push(card(
-                    state,
                     preferences,
                     StatusTone::Accent,
                     rune::col()
@@ -2180,7 +2186,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                                 state.retry_exact_job_action();
                                 state.restore_deleted_job_focus(tx);
                             })
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     );
                 }
                 Load::Failed(error) if state.job_actions.attempt.is_none() => {
@@ -2202,7 +2208,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     confirmation.is_none() && state.job_action_disabled_reason(*action).is_none()
                 })
                 .filter_map(|action| LogJobAction::from_action(action, &detail.job))
-                .map(|action| action.button(state, kit, preferences));
+                .map(|action| action.button(kit, preferences));
             actions =
                 actions
                     .children(log_actions)
@@ -2298,7 +2304,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         ActionButton::new("Refresh logs")
                             .finish(MetalFinish::ObsidianPill)
                             .on_press(|state: &mut State| state.refresh_operational_logs())
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     );
                 }
             }
@@ -2332,13 +2338,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     LogStatus::Ready | LogStatus::DisplayLimit
                 )
             {
-                logs_body = logs_body.child(safe_log_table(
-                    state,
-                    kit,
-                    detail_width,
-                    preferences,
-                    pointer_ref,
-                ));
+                logs_body = logs_body.child(safe_log_table(state, kit, detail_width, preferences));
                 if state.scoped_logs.can_load_older() {
                     logs_body = logs_body.child(
                         ActionButton::new("Load older summaries")
@@ -2347,7 +2347,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                             .on_press_tx(|state: &mut State, tx| {
                                 state.log_event(crate::logs::LogEvent::Older, tx)
                             })
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     );
                     if state.scoped_logs.auto_load_older() {
                         // A one-pixel sentinel, new for every loaded count: coming on screen
@@ -2383,14 +2383,14 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                             state.reveal_operational_logs();
                         }
                     })
-                    .build(kit, preferences, pointer_ref)
+                    .build(kit, preferences)
                     .expanded(logs_open),
             );
             if logs_open {
                 details = details.child(logs_body);
             }
         }
-        detail_col = detail_col.child(card(state, preferences, tone, details));
+        detail_col = detail_col.child(card(preferences, tone, details));
     }
     rune::col()
         .w_full()
@@ -2427,7 +2427,6 @@ fn safe_log_table(
     kit: &Kit,
     available_width: f32,
     preferences: ViewPreferences,
-    pointer_ref: Option<&rune::Live<[f32; 2]>>,
 ) -> El {
     let style = rune_kit::TableStyle::from_kit(kit);
     let table_rect = rune::Live::new([0.0_f32; 4]);
@@ -2541,7 +2540,7 @@ fn safe_log_table(
                             tx.scroll_into_view_in(crate::logs::TABLE_KEY, id);
                         }
                     })
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             );
     }
     body = body.child(marker);
@@ -2609,7 +2608,6 @@ fn operation_job_card_status(
     operation: MaintenanceOperation,
     preferences: ViewPreferences,
     kit: &Kit,
-    pointer_ref: Option<&rune::Live<[f32; 2]>>,
 ) -> Option<El> {
     let record = state.maintenance.operation_job(operation)?;
     let job_id = record.job_id.clone();
@@ -2793,7 +2791,7 @@ fn operation_job_card_status(
             .icon(&icons::JOBS)
             .finish(MetalFinish::ObsidianPill)
             .on_press(move |state: &mut State| state.open_job(&job_id))
-            .build(kit, preferences, pointer_ref),
+            .build(kit, preferences),
     );
     Some(strip)
 }
@@ -2804,9 +2802,6 @@ pub(crate) fn maintenance(
     kit: &Kit,
     layers: &mut Vec<El>,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
-
     let active_step = match state.seed_stage {
         SeedStage::Seed => 0,
         SeedStage::Maintenance => 1,
@@ -2831,7 +2826,7 @@ pub(crate) fn maintenance(
         .busy(checking_readiness)
         .disabled(!state.connected())
         .on_press(|state: &mut State| state.refresh_page())
-        .build(kit, preferences, pointer_ref);
+        .build(kit, preferences);
 
     let stage_picker =
         SegmentedControl::new(&["1. Seed Actors", "2. Search Index"], Some(active_step))
@@ -2950,7 +2945,7 @@ pub(crate) fn maintenance(
                         state.preview_maintenance(operation);
                     }
                 })
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
         if dataset.is_some() {
             actions = actions.child(
@@ -2962,7 +2957,7 @@ pub(crate) fn maintenance(
                         state.seed_stage = SeedStage::Seed;
                         state.stage_bundled_actor_csv();
                     })
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             );
             if cfg!(any(test, feature = "native-github-dataset")) {
                 actions = actions.child(
@@ -2974,7 +2969,7 @@ pub(crate) fn maintenance(
                             state.seed_stage = SeedStage::Seed;
                             state.open_github_actor_csv(tx);
                         })
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 );
             }
         }
@@ -3011,9 +3006,7 @@ pub(crate) fn maintenance(
         } else if focused {
             operation_card = operation_card.child(quiet(explanation, kit));
         }
-        if let Some(job_status) =
-            operation_job_card_status(state, operation, preferences, kit, pointer_ref)
-        {
+        if let Some(job_status) = operation_job_card_status(state, operation, preferences, kit) {
             operation_card = operation_card.child(job_status);
         }
         if let Some(prompt) = &state.maintenance.csv_path_prompt {
@@ -3022,8 +3015,7 @@ pub(crate) fn maintenance(
                 (MaintenanceOperation::SeedActors, DatasetKind::ActorCatalog)
             );
             if matches_card {
-                operation_card =
-                    operation_card.child(csv_path_prompt(prompt, preferences, kit, pointer_ref));
+                operation_card = operation_card.child(csv_path_prompt(prompt, preferences, kit));
             }
         }
         body = body.child(material::interactive_tile(
@@ -3035,14 +3027,11 @@ pub(crate) fn maintenance(
                 StatusTone::Neutral
             },
             preferences,
-            pointer_ref,
-            shadow_ref,
         ));
     }
 
     if let Some(confirmation) = &state.maintenance.confirmation {
         body = body.child(card(
-            state,
             preferences,
             StatusTone::Accent,
             maintenance_confirmation_content(state, confirmation, true, preferences, kit),
@@ -3121,7 +3110,7 @@ pub(crate) fn github_actor_csv_form(
                                     );
                                 }
                             })
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     )
                     .child(
                         ActionButton::new("Close")
@@ -3132,7 +3121,7 @@ pub(crate) fn github_actor_csv_form(
                                 tx.focus(maintenance::GITHUB_CSV_KEY, tx.focus_visible());
                                 tx.scroll_into_view(maintenance::GITHUB_CSV_KEY);
                             })
-                            .build(kit, preferences, None),
+                            .build(kit, preferences),
                     ),
             ),
     )
@@ -3142,7 +3131,6 @@ pub(crate) fn csv_path_prompt(
     prompt: &crate::maintenance::CsvPathPrompt,
     preferences: ViewPreferences,
     kit: &Kit,
-    pointer_ref: Option<&rune::Live<[f32; 2]>>,
 ) -> El {
     let field = TextInput::new(&prompt.input)
         .label("Local CSV path")
@@ -3186,14 +3174,14 @@ pub(crate) fn csv_path_prompt(
                 .key("maintenance-csv-path-submit")
                 .finish(MetalFinish::Fractured)
                 .on_press(|state: &mut State| state.submit_csv_path())
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         )
         .child(
             ActionButton::new("Cancel")
                 .key("maintenance-csv-path-cancel")
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(State::cancel_csv_path_prompt)
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     if cfg!(target_os = "linux") {
         let kind = prompt.kind;
@@ -3202,7 +3190,7 @@ pub(crate) fn csv_path_prompt(
                 .key("maintenance-csv-path-browse")
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(move |state: &mut State, tx| state.choose_dataset(kind, tx))
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     }
     column.child(actions)
@@ -3215,7 +3203,6 @@ pub(crate) fn maintenance_confirmation_content(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let busy = state.maintenance.busy() || matches!(state.maintenance.receipt, Load::Loading);
     let current = state.maintenance_confirmation_matches(confirmation);
     let blocked = if current {
@@ -3293,7 +3280,7 @@ pub(crate) fn maintenance_confirmation_content(
                 .busy(refreshing)
                 .disabled(!state.connected() || refreshing)
                 .on_press(|state: &mut State| state.refresh_page())
-                .build(kit, preferences, pointer_ref),
+                .build(kit, preferences),
         );
     }
     content.child(
@@ -3323,14 +3310,14 @@ pub(crate) fn maintenance_confirmation_content(
                     .busy(busy)
                     .disabled(busy || blocked.is_some())
                     .on_press(|state: &mut State| state.confirm_maintenance())
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             )
             .child(
                 ActionButton::new(cancel_label)
                     .key("maintenance-cancel")
                     .finish(MetalFinish::Gunmetal)
                     .on_press_tx(State::dismiss_maintenance_confirmation)
-                    .build(kit, preferences, pointer_ref),
+                    .build(kit, preferences),
             ),
     )
 }
@@ -3340,7 +3327,6 @@ pub(crate) fn actor_index_receipt_banner(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> Option<El> {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     if let Some(record) = state
         .maintenance
         .operation_job(MaintenanceOperation::ReindexActors)
@@ -3402,7 +3388,7 @@ pub(crate) fn actor_index_receipt_banner(
                         .icon(&icons::JOBS)
                         .finish(MetalFinish::ObsidianPill)
                         .on_press(move |state: &mut State| state.open_job(&job_id))
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 ),
         );
     }
@@ -3450,7 +3436,7 @@ pub(crate) fn actor_index_receipt_banner(
                         .icon(&icons::JOBS)
                         .finish(MetalFinish::ObsidianPill)
                         .on_press(move |state: &mut State| state.open_job(&job_id))
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 ),
         );
     }
@@ -3482,7 +3468,7 @@ pub(crate) fn actor_index_receipt_banner(
                         .icon(&icons::JOBS)
                         .finish(MetalFinish::ObsidianPill)
                         .on_press(move |state: &mut State| state.open_job(&job_id))
-                        .build(kit, preferences, pointer_ref),
+                        .build(kit, preferences),
                 ),
         );
     }
@@ -3495,10 +3481,8 @@ pub(crate) fn unresolved_actor_reindex_banner(
     kit: &Kit,
 ) -> Option<El> {
     let pending = state.maintenance.pending_reindex.as_ref()?;
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let can_replay = state.pending_actor_reindex_matches_current() && !state.maintenance.busy();
     Some(card(
-        state,
         preferences,
         StatusTone::Warn,
         rune::col()
@@ -3528,7 +3512,7 @@ pub(crate) fn unresolved_actor_reindex_banner(
                             .finish(MetalFinish::GoldCta)
                             .disabled(state.maintenance.busy())
                             .on_press(|state: &mut State| state.reconcile_actor_reindex())
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     )
                     .child(
                         ActionButton::new("Retry exact request")
@@ -3536,7 +3520,7 @@ pub(crate) fn unresolved_actor_reindex_banner(
                             .finish(MetalFinish::Gunmetal)
                             .disabled(!can_replay)
                             .on_press(|state: &mut State| state.retry_pending_actor_reindex())
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     )
                     .child(
                         ActionButton::new("Clear stale attempt")
@@ -3544,7 +3528,7 @@ pub(crate) fn unresolved_actor_reindex_banner(
                             .finish(MetalFinish::ObsidianPill)
                             .disabled(state.maintenance.busy())
                             .on_press(|state: &mut State| state.clear_pending_actor_reindex())
-                            .build(kit, preferences, pointer_ref),
+                            .build(kit, preferences),
                     ),
             ),
     ))
@@ -3552,13 +3536,7 @@ pub(crate) fn unresolved_actor_reindex_banner(
 
 /// The one footer under the Jobs list: a count, then a single local control for continuous
 /// loading. Rows, selection and scroll position stay put while it changes.
-fn jobs_tail(
-    state: &State,
-    loaded: usize,
-    kit: &Kit,
-    preferences: ViewPreferences,
-    pointer_ref: Option<&rune::Live<[f32; 2]>>,
-) -> El {
+fn jobs_tail(state: &State, loaded: usize, kit: &Kit, preferences: ViewPreferences) -> El {
     let jobs = &state.scoped_jobs;
     let more = |label: &'static str| {
         ActionButton::new(label)
@@ -3583,11 +3561,7 @@ fn jobs_tail(
             kit,
         ));
     if jobs.loading_more() {
-        footer = footer.child(
-            more("Loading more")
-                .busy(true)
-                .build(kit, preferences, pointer_ref),
-        );
+        footer = footer.child(more("Loading more").busy(true).build(kit, preferences));
     } else if let Some(reason) = jobs.tail_error() {
         footer = footer
             .child(ui_components::status_pill(
@@ -3596,10 +3570,10 @@ fn jobs_tail(
                 StatusTone::Warn,
                 kit,
             ))
-            .child(more("Retry").build(kit, preferences, pointer_ref))
+            .child(more("Retry").build(kit, preferences))
             .child(quiet(reason.to_owned(), kit));
     } else if jobs.can_load_more() {
-        footer = footer.child(more("Load more").build(kit, preferences, pointer_ref));
+        footer = footer.child(more("Load more").build(kit, preferences));
         // A narrow local search must not silently walk every server page.
         if state.backend.jobs_filter.active() {
             return footer;
@@ -4236,5 +4210,88 @@ mod workflow_tests {
         assert_eq!(configuration_writes(&runtime, action), 0);
         runtime.state.confirm_configuration();
         assert_eq!(configuration_writes(&runtime, action), 1);
+    }
+
+    #[test]
+    fn memoized_job_rows_stay_mounted_offscreen_and_invalidate_on_state_focus_and_matte() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Jobs;
+        let rows: Vec<crate::backend::ActivityJob> = (0..40)
+            .map(|index| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("memo-job-{index}"),
+                    "app": "tools",
+                    "title": format!("Memo job {index}"),
+                    "operation": "manual_tool",
+                    "state": if index == 0 { "running" } else { "completed" },
+                    "phase": if index == 0 { "step-1" } else { "done" },
+                    "progress_done": if index == 0 { Some(1) } else { None::<i64> },
+                    "progress_total": if index == 0 { Some(4) } else { None::<i64> },
+                    "error_summary": "",
+                    "private_details_available": true,
+                    "activity_actions_available": false,
+                    "status_only": false
+                }))
+                .unwrap()
+            })
+            .collect();
+        state.backend.jobs = Load::Ready(crate::backend::ActivityJobs {
+            rows,
+            activity_scope: fleetworks_contracts::context::ActivityScope::for_workstation(
+                state.registration.context.as_ref().unwrap(),
+            ),
+            relation_counts_available: false,
+            activity_actions_available: false,
+        });
+
+        let mut runtime = render(state, (640.0, 480.0));
+        // Off-screen row must remain mounted in the scroll column and reachable.
+        assert!(runtime.find("activity-job-memo-job-39").is_some());
+
+        // Idle clock tick keeps identical tree.
+        let initial_tree = runtime.accessibility_json().to_string();
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.accessibility_json().to_string(), initial_tree);
+
+        // Progress mutation invalidates only the updated row.
+        runtime.update(|state, _| {
+            if let Load::Ready(jobs) = &mut state.backend.jobs {
+                jobs.rows[0].progress_done = Some(3);
+            }
+        });
+        runtime.frame(2.0 / 60.0);
+        assert!(runtime.find("job-progress-memo-job-0").is_some());
+        assert!(runtime.accessibility_json().to_string().contains("75%"));
+
+        // Focus/hover expansion invalidates memo key for that row.
+        runtime.update(|state, _| {
+            state.backend.hovered_job_row = Some("memo-job-1".into());
+        });
+        runtime.frame(3.0 / 60.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("activity-job-memo-job-1")
+                && el.expanded == Some(true)));
+
+        // Matte preference change updates memoized rows.
+        runtime.update(|state, _| {
+            state.accessibility.fixture_override =
+                Some(crate::accessibility::FixtureAccessibility {
+                    matte_fallback: true,
+                    ..Default::default()
+                });
+        });
+        runtime.frame(4.0 / 60.0);
+        assert!(runtime.find("activity-job-memo-job-39").is_some());
+
+        // Scroll off-screen row into view and press it; captured handler selects exact job ID.
+        runtime.update(|_, tx| tx.scroll_into_view("activity-job-memo-job-39"));
+        runtime.frame(5.0 / 60.0);
+        click(&mut runtime, "activity-job-memo-job-39");
+        assert_eq!(
+            runtime.state.backend.selected_job.as_deref(),
+            Some("memo-job-39")
+        );
     }
 }

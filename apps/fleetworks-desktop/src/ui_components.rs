@@ -10,7 +10,6 @@ use rune::spacer;
 use rune::text;
 use rune::El;
 use rune::Icon;
-use rune::Live;
 use rune::Shadow;
 use rune::TextStyle;
 use rune::Transition;
@@ -115,12 +114,7 @@ impl ActionButton {
         self
     }
 
-    pub(crate) fn build(
-        self,
-        kit: &Kit,
-        preferences: ViewPreferences,
-        pointer_offset: Option<&Live<[f32; 2]>>,
-    ) -> El {
+    pub(crate) fn build(self, kit: &Kit, preferences: ViewPreferences) -> El {
         let ink = if self.disabled {
             theme::hex(theme::TEXT_DISABLED)
         } else {
@@ -217,7 +211,6 @@ impl ActionButton {
             disabled,
             active_shimmer,
             preferences,
-            pointer_offset,
             tiles,
         );
         if let Some(key) = self.key {

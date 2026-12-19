@@ -74,6 +74,7 @@ use fleetworks_contracts::qa_worker::QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use futures_util::StreamExt;
 use tokio::sync::watch;
+use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
@@ -95,6 +96,7 @@ const ADMISSION_FRESHNESS_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_REUSED_HEALTH_AGE_MS: i64 = 250;
 const MAX_SUMMARY_PASSAGES: usize = 6;
 const JOB_LOG_TAIL_DEADLINE: Duration = Duration::from_secs(1);
+const DISABLED_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Cancellation remains observable to subscribers that join after it was raised.
 #[derive(Clone)]
@@ -131,6 +133,7 @@ impl Default for CancellationToken {
 pub struct QaRuntimeAvailability(
     watch::Sender<Option<GenerationAvailability>>,
     Option<Arc<context::Observer>>,
+    Option<Arc<Notify>>,
 );
 
 #[derive(Clone, Copy)]
@@ -148,7 +151,7 @@ enum StartupObservation {
 
 impl Default for QaRuntimeAvailability {
     fn default() -> Self {
-        Self(watch::channel(None).0, None)
+        Self(watch::channel(None).0, None, None)
     }
 }
 
@@ -168,6 +171,17 @@ impl QaRuntimeAvailability {
     pub(crate) fn with_context(mut self, observer: Arc<context::Observer>) -> Self {
         self.1 = Some(observer);
         self
+    }
+
+    pub(crate) fn with_wake(mut self, wake: Arc<Notify>) -> Self {
+        self.2 = Some(wake);
+        self
+    }
+
+    fn notify_refresh(&self) {
+        if let Some(wake) = &self.2 {
+            wake.notify_one();
+        }
     }
 
     /// Record a generator whose lease and ready handshake were confirmed.
@@ -196,6 +210,7 @@ impl QaRuntimeAvailability {
         if let Some(observer) = &self.1 {
             observer.record_generator(generation, state, reason);
         }
+        self.notify_refresh();
     }
 
     /// Report progress of the current supervised worker startup attempt.
@@ -205,15 +220,20 @@ impl QaRuntimeAvailability {
 
     /// Clear abandoned progress while preserving the latest startup diagnosis.
     pub fn clear_stage(&self, generation: i64) {
+        let mut changed = false;
         self.0.send_modify(|current| {
             if let Some(current) = current.as_mut() {
                 if current.generation == generation
                     && matches!(current.observation, Some(StartupObservation::Progress(_)))
                 {
                     current.observation = None;
+                    changed = true;
                 }
             }
         });
+        if changed {
+            self.notify_refresh();
+        }
     }
 
     /// Report the automatically selected model for the current generation.
@@ -249,6 +269,7 @@ impl QaRuntimeAvailability {
     }
 
     fn update(&self, generation: i64, update: impl FnOnce(&mut GenerationAvailability)) {
+        let mut updated = false;
         self.0.send_modify(|current| {
             if current.is_some_and(|previous| previous.generation > generation) {
                 return;
@@ -262,8 +283,12 @@ impl QaRuntimeAvailability {
             }
             if let Some(state) = current.as_mut() {
                 update(state);
+                updated = true;
             }
         });
+        if updated {
+            self.notify_refresh();
+        }
     }
 
     fn observe(&self, generation: i64) -> Option<StartupObservation> {
@@ -423,6 +448,7 @@ pub(crate) struct QaTarget {
     events: Arc<EventWake>,
     probes: Arc<Semaphore>,
     context: Option<Arc<context::Observer>>,
+    refresh_wake: Arc<Notify>,
 }
 
 impl QaTarget {
@@ -435,7 +461,21 @@ impl QaTarget {
             events: Arc::new(EventWake::new()),
             probes: Arc::new(Semaphore::new(4)),
             context: None,
+            refresh_wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub(crate) fn wake_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.refresh_wake)
+    }
+
+    pub(crate) fn wake_refresh(&self) {
+        self.refresh_wake.notify_one();
+    }
+
+    #[cfg(all(test, unix, feature = "embedded"))]
+    pub(crate) fn refresher_count(&self) -> usize {
+        self.events.waiters.borrow().refreshers
     }
 
     pub(crate) fn with_context(mut self, observer: Arc<context::Observer>) -> Self {
@@ -535,26 +575,48 @@ impl QaTarget {
         if self.readiness.is_none() {
             return;
         }
-        let mut events = self.events.subscribe(&state.repo, EventWaitKind::Refresh);
+        let mut events: Option<EventWaiter<'_>> = None;
         loop {
-            let refresh = async {
-                if let Ok(setting) = store::setting(&state.repo).await {
-                    if setting.enabled {
-                        let _ = self.observe(state, setting.generation, 0, false).await;
+            let active = tokio::select! {
+                () = stop.cancelled() => break,
+                active = tokio::time::timeout(Duration::from_secs(4), async {
+                    match store::setting(&state.repo).await {
+                        Ok(setting) if setting.enabled => {
+                            if events.is_none() {
+                                events = Some(
+                                    self.events.subscribe(&state.repo, EventWaitKind::Refresh),
+                                );
+                            }
+                            let _ = self.observe(state, setting.generation, 0, false).await;
+                            true
+                        }
+                        Ok(_) => {
+                            store::replica_stopping(&state.repo).await.unwrap_or(false)
+                                || self.events.waiters.borrow().polls > 0
+                        }
+                        Err(_) => events.is_some(),
                     }
-                }
+                }) => active.unwrap_or_else(|_| events.is_some()),
             };
-            tokio::select! {
-                () = stop.cancelled() => break,
-                _ = tokio::time::timeout(Duration::from_secs(4), refresh) => {}
+            if !active {
+                drop(events.take());
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = self.refresh_wake.notified() => {}
+                    () = tokio::time::sleep(DISABLED_REFRESH_INTERVAL) => {}
+                }
+                continue;
             }
+            let waiter = events
+                .get_or_insert_with(|| self.events.subscribe(&state.repo, EventWaitKind::Refresh));
             tokio::select! {
                 () = stop.cancelled() => break,
-                _ = async {
+                () = self.refresh_wake.notified() => {}
+                () = async {
                     // Coalesce provisional deltas. Terminal events invalidate the durable
                     // cache; the fallback also retries a failed refresh on a quiet backend.
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(4), events.revision.changed()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(4), waiter.revision.changed()).await;
                 } => {}
             }
         }
@@ -3645,5 +3707,154 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(16 * 60))
             .unwrap();
         assert_eq!(read_pack_progress(root), None);
+    }
+
+    #[tokio::test]
+    async fn event_waiter_drop_clears_refreshers_and_lifecycle_wakes_notify() {
+        let target = QaTarget::new(None, None);
+        let availability = QaRuntimeAvailability::default().with_wake(target.wake_handle());
+        assert_eq!(target.events.waiters.borrow().refreshers, 0);
+        assert!(!target.events.waiters.borrow().active());
+
+        let revision = target.events.revision.subscribe();
+        target
+            .events
+            .waiters
+            .send_modify(|counts| *counts.counter(EventWaitKind::Refresh) += 1);
+        let waiter = EventWaiter {
+            wake: &target.events,
+            revision,
+            kind: EventWaitKind::Refresh,
+        };
+        assert_eq!(target.events.waiters.borrow().refreshers, 1);
+        assert!(target.events.waiters.borrow().active());
+        drop(waiter);
+        assert_eq!(target.events.waiters.borrow().refreshers, 0);
+        assert!(!target.events.waiters.borrow().active());
+
+        let wake = target.wake_handle();
+        let wait_task = tokio::spawn(async move {
+            wake.notified().await;
+        });
+        tokio::task::yield_now().await;
+        availability.record_stage(1, QaStartupStage::LoadingModel);
+        tokio::time::timeout(Duration::from_millis(500), wait_task)
+            .await
+            .expect("availability update must wake refresh notify promptly")
+            .expect("wake task ok");
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn qa_refresh_drops_event_waiter_when_disabled_and_wakes_immediately_on_notify() {
+        use argos_osint_core::storage::bootstrap;
+        use argos_osint_core::storage::connect_registry;
+        use argos_osint_core::storage::connect_registry::RegistryAuthority;
+        use fleetworks_contracts::connect::RegistrationEnsureRequest;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &argos_osint_core::storage::open::Target::Embedded {
+                path: dir.path().join("store"),
+            },
+            "assistant",
+            "qa_refresh_idle",
+        )
+        .await
+        .expect("embedded repo");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        connect_registry::initialize_control(repo.db())
+            .await
+            .expect("connect control");
+        let deployment = connect_registry::deployment_state(&repo)
+            .await
+            .expect("deployment");
+
+        let authority = RegistryAuthority::new("scope-qa", "cred-qa", "epoch-qa").expect("auth");
+        let ensured = connect_registry::ensure(
+            &repo,
+            &authority,
+            &RegistrationEnsureRequest::new("reg-qa-1".into(), None, "install-qa-1".into()),
+        )
+        .await
+        .expect("ensure");
+        let registered = connect_registry::registration_context(
+            &repo,
+            &authority,
+            &ensured.receipt.registration_id,
+            ensured.receipt.revision,
+        )
+        .await
+        .expect("registered context");
+        let actor = store::Actor::new(
+            "scope-qa".into(),
+            "cred-qa".into(),
+            "epoch-qa".into(),
+            registered,
+        );
+
+        let readiness = ReadinessOwners::embedded(deployment.deployment_id, false).expect("owners");
+        let target = QaTarget::new(Some(readiness), None);
+        let state = ApiState::new(repo.clone(), "inst-qa".into(), 0, Arc::new(Vec::new()));
+        let stop = CancellationToken::new();
+
+        let refresh_handle = tokio::spawn({
+            let target = target.clone();
+            let state = state.clone();
+            let stop = stop.clone();
+            async move {
+                target.refresh(&state, &stop).await;
+            }
+        });
+
+        // Allow the initial disabled setting check to settle into disabled sleep.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            target.events.waiters.borrow().refreshers,
+            0,
+            "disabled QaTarget must not retain an EventWaiter refresher"
+        );
+
+        // Enabling QA + Notify must wake refresh well before the 20s disabled interval.
+        store::set(&repo, &actor, 0, true).await.expect("enable qa");
+        target.wake_refresh();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if target.events.waiters.borrow().refreshers == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "QaTarget::refresh did not wake and re-subscribe within 1s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Disabling QA + Notify must wake refresh and drop EventWaiter refresher back to 0.
+        store::set(&repo, &actor, 1, false)
+            .await
+            .expect("disable qa");
+        target.wake_refresh();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if target.events.waiters.borrow().refreshers == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "QaTarget::refresh did not drop EventWaiter refresher within 1s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(1), refresh_handle)
+            .await
+            .expect("refresh task stopped promptly")
+            .expect("refresh task ok");
     }
 }

@@ -24,7 +24,7 @@ pub(crate) fn view(
             .key(RETURN_KEY)
             .icon(&icons::CHEVRON_LEFT)
             .on_press_tx(close)
-            .build(kit, preferences, None),
+            .build(kit, preferences),
     );
     crate::guided::evidence(
         rune::col()

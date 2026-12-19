@@ -142,11 +142,7 @@ pub(crate) fn explain_job_button(
                 }
             }
         })
-        .build(
-            kit,
-            preferences,
-            (!preferences.matte()).then_some(&state.pointer_offset),
-        )
+        .build(kit, preferences)
         .help(if guided {
             "Start a new conversation about this job"
         } else {

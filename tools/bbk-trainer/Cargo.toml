@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+fleetworks-bbk-engine = { path = "../../crates/fleetworks-bbk-engine" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

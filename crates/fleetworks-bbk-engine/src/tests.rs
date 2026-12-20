@@ -1,21 +1,21 @@
 //! Rule boundaries, timing, visibility, replay and planning determinism.
 
-use fleetworks_contracts::bbk::AutopilotAvailability;
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::Controller;
-use fleetworks_contracts::bbk::DecisionSource;
-use fleetworks_contracts::bbk::EventKind;
-use fleetworks_contracts::bbk::ExplosionCause;
-use fleetworks_contracts::bbk::GhostTrigger;
-use fleetworks_contracts::bbk::Outcome;
-use fleetworks_contracts::bbk::RejectionCode;
-use fleetworks_contracts::bbk::RosterEntry;
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::SessionStatus;
-use fleetworks_contracts::bbk::Team;
-use fleetworks_contracts::bbk::UnitControl;
-use fleetworks_contracts::bbk::UnitKind;
+use fleetworks_bbk_contracts::AutopilotAvailability;
+use fleetworks_bbk_contracts::Cell;
+use fleetworks_bbk_contracts::Command;
+use fleetworks_bbk_contracts::Controller;
+use fleetworks_bbk_contracts::DecisionSource;
+use fleetworks_bbk_contracts::EventKind;
+use fleetworks_bbk_contracts::ExplosionCause;
+use fleetworks_bbk_contracts::GhostTrigger;
+use fleetworks_bbk_contracts::Outcome;
+use fleetworks_bbk_contracts::RejectionCode;
+use fleetworks_bbk_contracts::RosterEntry;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::SessionStatus;
+use fleetworks_bbk_contracts::Team;
+use fleetworks_bbk_contracts::UnitControl;
+use fleetworks_bbk_contracts::UnitKind;
 
 use super::autopilot;
 use super::graph;
@@ -136,7 +136,7 @@ fn seed_with_roll(success: bool) -> Rng {
 }
 
 fn count(
-    events: &[fleetworks_contracts::bbk::EventRecord],
+    events: &[fleetworks_bbk_contracts::EventRecord],
     pred: impl Fn(&EventKind) -> bool,
 ) -> usize {
     events.iter().filter(|event| pred(&event.kind)).count()
@@ -1788,7 +1788,7 @@ fn route_end(route: &planner::Plan, start: Cell) -> Cell {
 
 #[test]
 fn each_posture_offers_three_or_more_distinct_routes_and_end_turn_stays_separate() {
-    use fleetworks_contracts::bbk::Posture;
+    use fleetworks_bbk_contracts::Posture;
     let mut state = game_v2(&[Knight], &[Knight]);
     place(&mut state, "P1-K1", 6, 5);
     place(&mut state, "P2-K1", 6, 10);
@@ -1847,7 +1847,7 @@ fn each_posture_offers_three_or_more_distinct_routes_and_end_turn_stays_separate
 
 #[test]
 fn boxed_in_units_get_fewer_routes_and_the_reason() {
-    use fleetworks_contracts::bbk::Posture;
+    use fleetworks_bbk_contracts::Posture;
     let mut state = game_v2(&[Knight, Bomber, Banner], &[Knight]);
     place(&mut state, "P1-K1", 0, 0);
     place(&mut state, "P1-B1", 1, 0);
@@ -1874,7 +1874,7 @@ fn boxed_in_units_get_fewer_routes_and_the_reason() {
 
 #[test]
 fn an_advance_never_ends_at_expected_lethal_risk() {
-    use fleetworks_contracts::bbk::Posture;
+    use fleetworks_bbk_contracts::Posture;
     let mut state = game_v2(&[Bomber], &[Knight]);
     place(&mut state, "P1-B1", 6, 6);
     place(&mut state, "P2-K1", 6, 9);

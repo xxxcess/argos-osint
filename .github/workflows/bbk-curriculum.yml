@@ -6,7 +6,8 @@ on:
       - '.github/workflows/bbk-curriculum.yml'
       - '.github/scripts/bbk_curriculum_trainer.sh'
       - 'tools/bbk-trainer/**'
-      - 'crates/argos-osint-core/src/bbk/**'
+      - 'crates/fleetworks-bbk-engine/**'
+      - 'crates/fleetworks-bbk-contracts/**'
       - 'crates/fleetworks-contracts/src/bbk.rs'
   workflow_dispatch:
 
@@ -60,6 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
+          python3 scripts/agent_cargo.py test --locked --release -p fleetworks-bbk-contracts -p fleetworks-bbk-engine
           "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
             -s tools/bbk-trainer/neural -p 'test_*.py'
           python3 scripts/agent_cargo.py test --locked --release -p bbk-trainer -p fleetworks-contracts --lib --bins

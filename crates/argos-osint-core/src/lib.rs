@@ -45,7 +45,6 @@ pub mod atlas_recall_tests;
 pub mod atlas_store;
 pub mod atlas_taxonomy;
 pub mod atlas_work;
-pub mod bbk;
 pub mod brain;
 pub mod brain_actor_dedup;
 pub mod brain_actors;
@@ -125,3 +124,6 @@ pub(crate) mod test_clock;
 pub(crate) mod test_diag;
 #[cfg(feature = "surreal")]
 pub mod watch;
+
+/// Preserve existing Embedded storage and API imports.
+pub use fleetworks_bbk_engine as bbk;

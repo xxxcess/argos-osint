@@ -9,7 +9,7 @@
 //! - [`graph`]: entity and relation projection stored with each closed turn.
 //!
 //! The engine has no I/O. Storage lives in `storage::bbk`; the numbers live in the
-//! versioned [`fleetworks_contracts::bbk::Ruleset`].
+//! versioned [`fleetworks_bbk_contracts::Ruleset`].
 
 pub mod autopilot;
 mod environment;

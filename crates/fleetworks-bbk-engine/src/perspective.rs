@@ -7,20 +7,20 @@
 
 use std::collections::BTreeMap;
 
-use fleetworks_contracts::bbk::AutopilotAvailability;
-use fleetworks_contracts::bbk::BoardEnvironment;
-use fleetworks_contracts::bbk::BombView;
-use fleetworks_contracts::bbk::EventKind;
-use fleetworks_contracts::bbk::EventRecord;
-use fleetworks_contracts::bbk::FieldView;
-use fleetworks_contracts::bbk::Fright;
-use fleetworks_contracts::bbk::GhostView;
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::SessionView;
-use fleetworks_contracts::bbk::Team;
-use fleetworks_contracts::bbk::UnitKind;
-use fleetworks_contracts::bbk::UnitView;
-use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
+use fleetworks_bbk_contracts::AutopilotAvailability;
+use fleetworks_bbk_contracts::BoardEnvironment;
+use fleetworks_bbk_contracts::BombView;
+use fleetworks_bbk_contracts::EventKind;
+use fleetworks_bbk_contracts::EventRecord;
+use fleetworks_bbk_contracts::FieldView;
+use fleetworks_bbk_contracts::Fright;
+use fleetworks_bbk_contracts::GhostView;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::SessionView;
+use fleetworks_bbk_contracts::Team;
+use fleetworks_bbk_contracts::UnitKind;
+use fleetworks_bbk_contracts::UnitView;
+use fleetworks_bbk_contracts::BBK_PROTOCOL_VERSION;
 use serde::Serialize;
 
 use super::rules::Bomb;
@@ -351,9 +351,9 @@ pub fn belief_state(state: &GameState, viewer: Team) -> GameState {
 
 #[cfg(test)]
 mod public_tests {
-    use fleetworks_contracts::bbk::Cell;
-    use fleetworks_contracts::bbk::RosterEntry;
-    use fleetworks_contracts::bbk::SimulationConfig;
+    use fleetworks_bbk_contracts::Cell;
+    use fleetworks_bbk_contracts::RosterEntry;
+    use fleetworks_bbk_contracts::SimulationConfig;
 
     use super::project_public;
     use super::AutopilotAvailability;

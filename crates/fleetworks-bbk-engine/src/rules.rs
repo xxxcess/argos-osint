@@ -6,25 +6,25 @@
 //! returns before the state is cloned for mutation, so it spends no AP and
 //! draws no RNG.
 
-use fleetworks_contracts::bbk::ActionKind;
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::Controller;
-use fleetworks_contracts::bbk::DecisionSource;
-use fleetworks_contracts::bbk::EventKind;
-use fleetworks_contracts::bbk::EventRecord;
-use fleetworks_contracts::bbk::ExplosionCause;
-use fleetworks_contracts::bbk::GhostTrigger;
-use fleetworks_contracts::bbk::Outcome;
-use fleetworks_contracts::bbk::RejectionCode;
-use fleetworks_contracts::bbk::RosterEntry;
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::SessionStatus;
-use fleetworks_contracts::bbk::SimulationConfig;
-use fleetworks_contracts::bbk::Team;
-use fleetworks_contracts::bbk::UnitControl;
-use fleetworks_contracts::bbk::UnitKind;
-use fleetworks_contracts::bbk::RULESET_V4;
+use fleetworks_bbk_contracts::ActionKind;
+use fleetworks_bbk_contracts::Cell;
+use fleetworks_bbk_contracts::Command;
+use fleetworks_bbk_contracts::Controller;
+use fleetworks_bbk_contracts::DecisionSource;
+use fleetworks_bbk_contracts::EventKind;
+use fleetworks_bbk_contracts::EventRecord;
+use fleetworks_bbk_contracts::ExplosionCause;
+use fleetworks_bbk_contracts::GhostTrigger;
+use fleetworks_bbk_contracts::Outcome;
+use fleetworks_bbk_contracts::RejectionCode;
+use fleetworks_bbk_contracts::RosterEntry;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::SessionStatus;
+use fleetworks_bbk_contracts::SimulationConfig;
+use fleetworks_bbk_contracts::Team;
+use fleetworks_bbk_contracts::UnitControl;
+use fleetworks_bbk_contracts::UnitKind;
+use fleetworks_bbk_contracts::RULESET_V4;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;

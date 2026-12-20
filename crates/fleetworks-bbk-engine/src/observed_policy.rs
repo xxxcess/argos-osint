@@ -6,14 +6,14 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::GameMode;
-use fleetworks_contracts::bbk::Posture;
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::UnitKind;
-use fleetworks_contracts::bbk::UnitView;
-use fleetworks_contracts::bbk::MAX_AUTOPILOT_PLANS;
+use fleetworks_bbk_contracts::Cell;
+use fleetworks_bbk_contracts::Command;
+use fleetworks_bbk_contracts::GameMode;
+use fleetworks_bbk_contracts::Posture;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::UnitKind;
+use fleetworks_bbk_contracts::UnitView;
+use fleetworks_bbk_contracts::MAX_AUTOPILOT_PLANS;
 use serde::Serialize;
 
 use super::perspective::UnitObservation;

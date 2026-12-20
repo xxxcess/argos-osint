@@ -7,16 +7,16 @@
 
 use std::collections::BTreeSet;
 
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::DecisionSource;
-use fleetworks_contracts::bbk::Outcome;
-use fleetworks_contracts::bbk::PlanView;
-use fleetworks_contracts::bbk::Posture;
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::SessionStatus;
-use fleetworks_contracts::bbk::Team;
-use fleetworks_contracts::bbk::UnitKind;
+use fleetworks_bbk_contracts::Cell;
+use fleetworks_bbk_contracts::Command;
+use fleetworks_bbk_contracts::DecisionSource;
+use fleetworks_bbk_contracts::Outcome;
+use fleetworks_bbk_contracts::PlanView;
+use fleetworks_bbk_contracts::Posture;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::SessionStatus;
+use fleetworks_bbk_contracts::Team;
+use fleetworks_bbk_contracts::UnitKind;
 
 use super::rules::Actor;
 use super::rules::GameState;

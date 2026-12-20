@@ -8,6 +8,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fleetworks-bbk-contracts = { path = "../fleetworks-bbk-contracts" }
 csv.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true

@@ -24,6 +24,27 @@ env:
   MKL_NUM_THREADS: '1'
 
 jobs:
+  player:
+    name: BBK player rules and replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Check standalone game dependencies and run offline tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          cargo tree --locked -p fleetworks-bbk-engine --edges normal --prefix none > "$RUNNER_TEMP/player.txt"
+          if grep -E '^(argos-|bbk-trainer |fleetworks-(contracts|desktop|jobs|workstation) |reqwest |rune |surrealdb)' "$RUNNER_TEMP/player.txt"; then
+            echo "::error::Unexpected workstation or training dependency in the BBK engine"
+            exit 1
+          fi
+          python3 scripts/agent_cargo.py test --locked -p fleetworks-bbk-contracts -p fleetworks-bbk-engine
+
   train:
     name: Train and evaluate ${{ matrix.suite }}
     runs-on: ubuntu-24.04
@@ -61,7 +82,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          python3 scripts/agent_cargo.py test --locked --release -p fleetworks-bbk-contracts -p fleetworks-bbk-engine
           "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
             -s tools/bbk-trainer/neural -p 'test_*.py'
           python3 scripts/agent_cargo.py test --locked --release -p bbk-trainer -p fleetworks-contracts --lib --bins

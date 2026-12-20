@@ -165,8 +165,21 @@ jobs:
         run: |
           set -euo pipefail
           # Keep the server feature graph: a Jobs-only selection rebuilds RocksDB's C++ archive.
-          python3 scripts/agent_cargo.py test --locked -p argos-api-host -p fleetworks-jobs \
-            --no-default-features --features server,nlp,classifier
+          queue_tests=(python3 scripts/agent_cargo.py test --locked -p argos-api-host -p fleetworks-jobs
+            --no-default-features --features server,nlp,classifier)
+          # Flush compiler writeback before timing FULL-sync SQLite recovery.
+          # Use the runner's separate local disk when available. Keep WAL on disk.
+          "${queue_tests[@]}" --no-run
+          sync -f target/agents
+          (
+            if mountpoint -q /mnt && [[ -w /mnt ]] && [[ $(findmnt -n -o FSTYPE /mnt) =~ ^(ext4|xfs)$ ]]; then
+              fixture_dir="$(mktemp -d /mnt/fleetworks-jobs.XXXXXXXX)"
+              trap 'rm -rf -- "$fixture_dir"' EXIT
+              export TMPDIR="$fixture_dir"
+            fi
+            df -T "${TMPDIR:-/tmp}"
+            "${queue_tests[@]}"
+          )
           python3 scripts/fleetworks_verify.py timed --phase queue-smoke -- \
             python3 scripts/fleetworks_atlas_smoke.py \
               --host target/agents/debug/argos-api-host --surreal "$SURREAL_BIN"

@@ -1,5 +1,7 @@
 //! Venture writes only validated switches. Neither preferences nor Inbox notices grant permission.
 
+use std::path::PathBuf;
+
 use fleetworks_launch::{self as launch, Product};
 use fleetworks_updater::Operation;
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,10 @@ pub(crate) struct Preferences {
     values: [Option<Value>; 2],
     pub(crate) busy: bool,
     pub(crate) error: bool,
+    pub(crate) install_root: Option<PathBuf>,
+    pub(crate) channel: Option<String>,
+    pub(crate) package_note: Option<&'static str>,
+    pub(super) package_change: bool,
     pub(super) notices: Vec<Notice>,
     pub(super) notice_error: bool,
 }
@@ -103,6 +109,12 @@ impl Preferences {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum PackageChange {
+    Folder(PathBuf),
+    Preview(bool),
+}
+
 impl State {
     pub(crate) fn load_suite_preferences(&mut self) {
         if self.fixture || self.venture.preferences.busy {
@@ -117,6 +129,8 @@ impl State {
         let workspace = self.suite_workspace();
         self.venture.preferences.busy = true;
         services.runtime.spawn_blocking(move || {
+            let install_root = launch::install_root().ok();
+            let channel = fleetworks_updater::channel().ok();
             let values = PRODUCTS.map(|product| launch::preferences(product, &workspace).ok());
             let notices = launch::preferences(Product::Venture, &workspace).and_then(|v| {
                 Ok(serde_json::from_value::<Vec<Notice>>(
@@ -130,6 +144,9 @@ impl State {
                 let prefs = &mut state.venture.preferences;
                 prefs.busy = false;
                 prefs.error = values.iter().any(Option::is_none);
+                prefs.install_root = install_root;
+                prefs.channel = channel;
+                prefs.package_note = None;
                 prefs.values = values;
                 if let Ok(mut saved) = notices {
                     saved.truncate(64);
@@ -142,6 +159,67 @@ impl State {
                 } else {
                     prefs.notice_error = true;
                 }
+            });
+        });
+    }
+
+    /// A folder choice changes software placement only. A channel switch always
+    /// invalidates old candidates before any new operation can be offered.
+    pub(crate) fn change_package_settings(&mut self, change: PackageChange) {
+        if self.fixture || self.venture.preferences.busy {
+            return;
+        }
+        if self
+            .venture
+            .products
+            .iter()
+            .any(|app| app.busy.is_some() || app.opening || app.paused)
+        {
+            self.venture.preferences.package_note =
+                Some("Finish or cancel current downloads and launches first.");
+            return;
+        }
+        let Some(services) = &self.services else {
+            return;
+        };
+        let Some(ui) = services.ui.get().cloned() else {
+            return;
+        };
+        let workspace = self.suite_workspace();
+        let prefs = &mut self.venture.preferences;
+        prefs.busy = true;
+        prefs.package_change = true;
+        prefs.package_note = None;
+        services.runtime.spawn_blocking(move || {
+            let (saved, message) = match change {
+                PackageChange::Folder(path) => (
+                    launch::set_install_root(&path).is_ok(),
+                    "Choose a folder you own that others cannot write to. Close and remove installed optional apps before changing folders.",
+                ),
+                PackageChange::Preview(enabled) => (
+                    fleetworks_updater::set_channel(if enabled { "dev" } else { "stable" }).is_ok(),
+                    "Cannot change channels. Check that this build trusts the selected channel and that settings are writable.",
+                ),
+            };
+            let root = launch::install_root().ok();
+            let channel = fleetworks_updater::channel().ok();
+            ui.update(move |state, _| {
+                if state.venture.workspace != workspace { return; }
+                let prefs = &mut state.venture.preferences;
+                prefs.busy = false;
+                prefs.package_change = false;
+                prefs.install_root = root;
+                prefs.channel = channel;
+                prefs.package_note = Some(if saved { "Settings saved." } else { message });
+                if saved {
+                    for app in &mut state.venture.products {
+                        app.status = Default::default();
+                        app.failed = None;
+                        app.remedy = None;
+                    }
+                    if state.venture.open { state.refresh_venture_catalog(); }
+                }
+                state.publish_settings_window();
             });
         });
     }

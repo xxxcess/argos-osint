@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod ipc;
+mod location;
 pub use ipc::{bridge_socket, launch, Instance};
+pub use location::{install_root, set_install_root, settings_lock, software, suite_config};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -165,16 +167,6 @@ pub fn data_dir(product: Product, workspace: &str) -> Result<PathBuf> {
     ensure!(identifier(workspace), "Invalid workspace");
     private_dir(root()?.join(product.name()).join(workspace))
 }
-pub fn software(product: Product) -> Result<PathBuf> {
-    let base = if cfg!(target_os = "macos") {
-        dirs::home_dir()
-            .context("No home directory")?
-            .join("Applications/Fleetworks")
-    } else {
-        root()?.join("applications")
-    };
-    private_dir(base.join(product.name()))
-}
 fn config(product: Product, workspace: &str) -> Result<PathBuf> {
     ensure!(identifier(workspace), "Invalid workspace");
     Ok(private_dir(
@@ -325,6 +317,20 @@ pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Reports an existing window without opening it or sending an intent.
+pub fn running(product: Product, workspace: &str) -> bool {
+    let Ok(path) = data_dir(product, workspace) else {
+        return false;
+    };
+    let Ok(lock) = File::open(path.join("instance.lock")) else {
+        return false;
+    };
+    matches!(
+        lock.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Action, Intent, Product};
@@ -354,18 +360,4 @@ mod tests {
         assert!(Intent::new(Product::Bbk, "..", Action::Open, None).is_err());
         Ok(())
     }
-}
-
-/// Reports an existing window without opening it or sending an intent.
-pub fn running(product: Product, workspace: &str) -> bool {
-    let Ok(path) = data_dir(product, workspace) else {
-        return false;
-    };
-    let Ok(lock) = File::open(path.join("instance.lock")) else {
-        return false;
-    };
-    matches!(
-        lock.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    )
 }

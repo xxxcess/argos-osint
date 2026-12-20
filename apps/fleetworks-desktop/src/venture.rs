@@ -13,7 +13,7 @@ use crate::app::State;
 use crate::workspace_navigation::WorkspaceRoute;
 
 pub(crate) use library::view;
-pub(crate) use preferences::{Preferences, OPTIONS};
+pub(crate) use preferences::{PackageChange, Preferences, OPTIONS};
 
 const PRODUCTS: [Product; 2] = [Product::Vigil, Product::Bbk];
 
@@ -110,11 +110,11 @@ impl State {
                 workspace: workspace.clone(),
                 ..Venture::default()
             };
-            if !self
+            if self
                 .venture
                 .primary
                 .as_ref()
-                .is_some_and(|instance| instance.workspace() == workspace)
+                .is_none_or(|instance| instance.workspace() != workspace)
             {
                 self.venture.listener = Instance::listen(Product::Venture, &workspace).ok();
             }
@@ -343,7 +343,7 @@ impl State {
     }
 
     fn app_operation(&mut self, product: Product, op: Operation) {
-        if self.fixture {
+        if self.fixture || self.venture.preferences.package_change {
             return;
         }
         let Some(services) = &self.services else {

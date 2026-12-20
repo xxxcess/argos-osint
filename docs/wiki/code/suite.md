@@ -26,7 +26,9 @@ python3 scripts/agent_cargo.py test --locked -p fleetworks-updater signed_lifecy
 
 ## Trust and recovery
 
-The default build channel is stable. Use a separate build with `FLEETWORKS_CHANNEL=dev` or `nightly` for testing. Supply the approved public root for that channel under `crates/fleetworks-updater/trust` before building. On macOS pin `FLEETWORKS_TEAM_ID` at compile time. Missing trust blocks new installation, updates and rollback. Existing verified executables remain usable offline.
+Venture can select an existing user-owned parent directory before optional applications are installed. It creates a new private Fleetworks subdirectory and leaves workspace history in place. Close optional apps, remove installed software and cancel partial downloads before changing location.
+
+The default build channel is stable. Development previews require opt-in and an embedded dev root. Nightly builds stay isolated. Use a separate build with `FLEETWORKS_CHANNEL=dev` or `nightly` for testing. Supply the approved public root for that channel under `crates/fleetworks-updater/trust` before building. On macOS pin `FLEETWORKS_TEAM_ID` at compile time. Missing trust blocks new installation, updates and rollback. Existing verified executables remain usable offline.
 
 The protected release owner verifies source revision, platform receipts and the full inventory digest. The offline signer in `scripts/fleetworks_sign.py` consumes the approved inventory and independent private role keys. Store keys outside source control and CI. Carry each consecutive root rotation forward. Retain a rollback target only with explicit approval and prior signed targets metadata. Publish immutable packages before the signed metadata and keep the combined format-2 channel intact. The Noziro mirror revalidates the feed separately.
 

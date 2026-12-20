@@ -123,7 +123,7 @@ pub(crate) struct SummaryFeatures {
 impl SummaryFeatures {
     /// Return the fixed 8-element feature vector in `SUMMARY_FEATURES` order.
     #[must_use]
-    pub(crate) fn as_array(&self) -> [f32; 8] {
+    pub(crate) fn as_array(&self) -> [f32; SUMMARY_FEATURES.len()] {
         [
             self.same_tool_host_requests_15s,
             self.same_tool_host_requests_60s,
@@ -403,7 +403,7 @@ impl BoundedPastSummary {
             active_file_hosts: self.file_hosts.len(),
             active_job_hosts: self.job_hosts.len(),
             observed_gaps: u16::try_from(gap_count).unwrap_or(u16::MAX),
-            evicted_keys: self.evicted_keys,
+            evicted_keys: self.evicted_keys(),
             has_matching_host_link: !cross_kind_ages.is_empty(),
             has_same_job_retry: !same_ages.is_empty(),
         };

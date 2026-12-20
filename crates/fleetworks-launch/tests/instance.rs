@@ -25,7 +25,22 @@ fn private_instance() -> anyhow::Result<()> {
         intent.request_id
     );
     assert!(window.poll().is_none());
+    let chooser = tempfile::tempdir()?;
+    assert!(launch::set_install_root(chooser.path()).is_err());
     drop(window);
+    let before = launch::data_dir(product, "isolated")?;
+    let guard = launch::settings_lock(false)?;
+    assert!(launch::set_install_root(chooser.path()).is_err());
+    drop(guard);
+    launch::set_install_root(chooser.path())?;
+    assert_eq!(
+        launch::software(product)?,
+        chooser.path().canonicalize()?.join("Fleetworks/bbk")
+    );
+    assert_eq!(launch::data_dir(product, "isolated")?, before);
+    let occupied = tempfile::tempdir()?;
+    std::fs::create_dir(occupied.path().join("Fleetworks"))?;
+    assert!(launch::set_install_root(occupied.path()).is_err());
     let _reopened = Instance::listen(product, "isolated")?;
     let switches = serde_json::json!({"labels":true});
     launch::save_preferences(product, "isolated", &switches)?;

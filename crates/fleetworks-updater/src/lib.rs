@@ -121,6 +121,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         product != Product::Venture,
         "Venture is managed by the platform installer"
     );
+    let _settings = launch::settings_lock(false)?;
     let base = launch::software(product)?;
     let lock = File::create(base.join("operation.lock"))?;
     let mut status = Status::default();
@@ -164,7 +165,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let channel = option_env!("FLEETWORKS_CHANNEL").unwrap_or("stable");
+    let channel = channel()?;
     #[cfg(test)]
     let fixture = std::env::var_os("FLEETWORKS_SIGNED_FIXTURE").map(PathBuf::from);
     #[cfg(not(test))]
@@ -177,7 +178,11 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
                 .map_err(|_| anyhow::anyhow!("Invalid test feed"))?;
             runtime.block_on(catalog::load(product, "stable", &base, &root, url))?
         }
-        _ => runtime.block_on(catalog::refresh(product, channel, &base))?,
+        _ => runtime.block_on(catalog::refresh(
+            product,
+            &channel,
+            &launch::suite_config()?,
+        ))?,
     };
     ensure!(p.schema >= old.highest_schema, "Storage downgrade refused");
     status.refreshed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -285,6 +290,40 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     status.fraction = 1.;
     status.message = "Ready to launch".into();
     Ok(status)
+}
+
+/// A nightly build never shares stable or preview trust.
+pub fn channel() -> Result<String> {
+    let build = option_env!("FLEETWORKS_CHANNEL").unwrap_or("stable");
+    if build == "nightly" {
+        return Ok(build.to_owned());
+    }
+    ensure!(matches!(build, "stable" | "dev"), "Unknown build channel");
+    let file = launch::suite_config()?.join("channel.json");
+    if !file.try_exists()? {
+        return Ok(build.to_owned());
+    }
+    let selected: String = serde_json::from_reader(File::open(file)?)?;
+    ensure!(
+        matches!(selected.as_str(), "stable" | "dev"),
+        "Unsupported channel"
+    );
+    Ok(selected)
+}
+
+pub fn set_channel(selected: &str) -> Result<()> {
+    let _settings = launch::settings_lock(true)?;
+    ensure!(
+        channel()? != "nightly" && matches!(selected, "stable" | "dev"),
+        "Nightly updates require a separate build"
+    );
+    if selected == "dev" {
+        ensure!(
+            !include_bytes!(concat!(env!("OUT_DIR"), "/dev.root.json")).is_empty(),
+            "No trusted preview root in this build"
+        );
+    }
+    launch::atomic_json(&launch::suite_config()?.join("channel.json"), &selected)
 }
 
 #[cfg(all(test, target_os = "linux"))]

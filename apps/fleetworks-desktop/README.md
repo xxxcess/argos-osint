@@ -16,6 +16,8 @@ The launcher keeps the existing desktop executable and workstation identity. A n
 
 **BBK → Details → Save management** requests transfer from an authorized Embedded owner. Close the player first. The workstation keeps its combined BBK route until the migration marker exists. After cutover, missing software opens the product hub with the pending request retained in memory. Removal of software keeps local records. Review any newer progress before returning ownership.
 
+**Settings → General → Updates and storage** displays the current channel and install location. Before installing optional software, you can choose a parent directory you own without group or world write access. Venture creates a new private Fleetworks directory there. Close optional apps, remove their software and cancel partial downloads before changing the location. The development preview requires an explicit opt-in and a trusted preview root. Nightly builds keep a separate channel.
+
 New installs require a compatible signed target and a build with a pinned trust root. An unavailable catalog blocks installation. Previously installed applications can launch offline. Public preview graphics and the combined download catalog provide no release authority.
 
 For isolated native review, use the `venture-applications`, `venture-vigil`, `venture-bbk`, `venture-inbox`, `venture-downloads`, `venture-loading`, `venture-unavailable`, `venture-installed`, `venture-running`, `venture-cancelled`, `venture-stale` and `venture-update` scenes at 640×480 and 1280×800. These use synthetic values and disable package operations.

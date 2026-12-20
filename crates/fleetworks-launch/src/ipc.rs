@@ -116,6 +116,7 @@ impl Instance {
     }
     pub fn listen(product: Product, workspace: &str) -> Result<Self> {
         let dir = data_dir(product, workspace)?;
+        let _settings = super::settings_lock(false)?;
         let running = File::options()
             .read(true)
             .write(true)
@@ -245,6 +246,7 @@ pub fn launch(intent: Intent) -> Result<()> {
         product != Product::Venture,
         "Open Venture for this workspace and retry"
     );
+    let _settings = super::settings_lock(false)?;
     let lock = File::create(software(product)?.join("launch.lock"))?;
     lock.lock()?;
     if let Ok(stream) = UnixStream::connect(&socket) {

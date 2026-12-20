@@ -549,12 +549,58 @@ fn comet(index: usize, path: &Comet, width: f32, height: f32, animated: bool) ->
     flight.child(trail).child(head)
 }
 
+// Rune's window events do not expose the chosen GPU. On Linux, avoid a
+// permanent paint loop when there is no render node or Vulkan is explicitly
+// restricted to a software driver. No new device is opened for this check.
+#[cfg(target_os = "linux")]
+fn ambient_acceleration() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let render_node = std::path::Path::new("/dev/nvidia0").exists()
+            || std::fs::read_dir("/dev/dri").is_ok_and(|mut devices| {
+                devices.any(|entry| {
+                    entry.is_ok_and(|e| e.file_name().as_encoded_bytes().starts_with(b"renderD"))
+                })
+            });
+        let drivers =
+            std::env::var_os("VK_DRIVER_FILES").or_else(|| std::env::var_os("VK_ICD_FILENAMES"));
+        hardware_possible(render_node, drivers.as_deref())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_possible(render_node: bool, drivers: Option<&std::ffi::OsStr>) -> bool {
+    render_node
+        && drivers.is_none_or(|list| {
+            std::env::split_paths(list).any(|path| {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                !name.starts_with("lvp")
+                    && !name.contains("lavapipe")
+                    && !name.contains("swiftshader")
+            })
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ambient_acceleration() -> bool {
+    true
+}
+
 /// The fixed nebula and sparse comets share one retained, paint-only backdrop.
 pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
     workspace_backdrop(animated, width, height, false)
 }
 
 pub(crate) fn workspace_backdrop(animated: bool, width: f32, height: f32, analysis: bool) -> El {
+    backdrop(animated, ambient_acceleration(), width, height, analysis)
+}
+
+fn backdrop(requested: bool, accelerated: bool, width: f32, height: f32, analysis: bool) -> El {
+    let animated = requested && accelerated;
     let w = width.max(1.0);
     let h = height.max(1.0);
     rune::memo(
@@ -739,23 +785,52 @@ mod tests {
         assert_eq!(crate::theme::BACKGROUND, "#060709");
     }
 
-    fn backdrop_runtime(reduced: bool) -> rune::Runtime<bool> {
-        fn view(reduced: &bool, cx: &mut rune::Cx<bool>) -> El {
-            cx.reduced_motion(*reduced);
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn software_renderers_skip_continuous_ambient_paint() {
+        use std::ffi::OsStr;
+        assert!(!hardware_possible(false, None));
+        assert!(hardware_possible(true, None));
+        for drivers in [
+            "/etc/vulkan/icd.d/lvp_icd.x86_64.json",
+            "vk_swiftshader_icd.json",
+            "lavapipe.json:lvp.json",
+        ] {
+            assert!(!hardware_possible(true, Some(OsStr::new(drivers))));
+        }
+        assert!(hardware_possible(
+            true,
+            Some(OsStr::new("lvp.json:radeon_icd.json"))
+        ));
+    }
+
+    fn backdrop_runtime(reduced: bool, accelerated: bool) -> rune::Runtime<(bool, bool)> {
+        fn view(&(reduced, accelerated): &(bool, bool), cx: &mut rune::Cx<(bool, bool)>) -> El {
+            cx.reduced_motion(reduced);
             rune::col()
-                .child(space_backdrop(!reduced, 640.0, 480.0))
+                // Exercise both paint modes independent of the test host's GPU.
+                .child(backdrop(!reduced, accelerated, 640.0, 480.0, false))
                 .child(static_mark("brand-mark", 72.0))
         }
-        let mut runtime =
-            rune::Runtime::new(reduced, view, (640.0, 480.0), rune::Env::new(true, 1.0));
+        let mut runtime = rune::Runtime::new(
+            (reduced, accelerated),
+            view,
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
         runtime.frame(0.0);
         runtime
     }
 
     #[test]
     fn only_distant_comets_animate_without_committing_the_view() {
-        for reduced in [false, true] {
-            let mut runtime = backdrop_runtime(reduced);
+        for (reduced, accelerated, stationary) in [
+            (false, true, false),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let mut runtime = backdrop_runtime(reduced, accelerated);
             let still = ["brand-mark", "orbit-core-front", "space-backdrop-nebula"];
             let artwork = still.map(|key| runtime.presented(key).expect("static artwork"));
             let head = "space-comet-head-0";
@@ -768,18 +843,19 @@ mod tests {
                 "ambient frames must not rerender the view"
             );
             let later = runtime.presented(head).unwrap();
-            assert_eq!(before.0 == later.0, reduced);
-            assert_eq!(before.1 == later.1, reduced);
+            assert_eq!(before.0 == later.0, stationary);
+            assert_eq!(before.1 == later.1, stationary);
         }
     }
 
     #[test]
     fn slow_comets_fade_in_motion_and_fast_comets_wrap_offscreen() {
-        let mut runtime = backdrop_runtime(false);
+        let mut runtime = backdrop_runtime(false, true);
         let crossing =
-            |runtime: &rune::Runtime<bool>| runtime.presented("space-comet-4").unwrap().0;
-        let burning =
-            |runtime: &rune::Runtime<bool>| runtime.presented("space-comet-head-0").unwrap();
+            |runtime: &rune::Runtime<(bool, bool)>| runtime.presented("space-comet-4").unwrap().0;
+        let burning = |runtime: &rune::Runtime<(bool, bool)>| {
+            runtime.presented("space-comet-head-0").unwrap()
+        };
         let start = crossing(&runtime);
         assert!(start[0] + start[2] < 0.0);
 

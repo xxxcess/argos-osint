@@ -61,7 +61,7 @@ DISALLOWED_LINUX_LIBRARIES = ("libssl", "libcrypto", "librocksdb", "libsurreal",
 LOCAL_ACTOR_SEARCH_CRATES = {"fleetworks-search-index", "tantivy"}
 FORBIDDEN_CLIENT_ENGINE_CRATES = {"surrealdb", "rocksdb", "rusqlite", "lancedb", "argos-osint-core"} | LOCAL_ACTOR_SEARCH_CRATES
 CLIENT_ENGINE_FREE_PACKAGES = ("fleetworks-desktop", "fleetworks-contracts", "fleetworks-workstation")
-ALLOWED_RUSQLITE_PARENTS = ("fleetworks-jobs",)
+ALLOWED_RUSQLITE_PARENTS = ("fleetworks-jobs", "fleetworks-migration")
 MAX_NATIVE_UNPACKED_BYTES = 1024 * 1024 * 1024
 MAX_NATIVE_ARCHIVE_BYTES = 512 * 1024 * 1024
 INBOX_PACK_DIRECTORY = "inbox-qa-pack"
@@ -345,7 +345,7 @@ def verify_engine_free(root=ROOT, *, runner=None):
     disallowed_parents = sorted(p for p in direct_rusqlite_parents if p not in ALLOWED_RUSQLITE_PARENTS)
     if disallowed_parents:
         raise ValueError(
-            f"Companion backend must only pull rusqlite via fleetworks-jobs, found: {', '.join(disallowed_parents)}"
+            f"Companion backend must only pull rusqlite via fleetworks-jobs or fleetworks-migration, found: {', '.join(disallowed_parents)}"
         )
     return {
         "client_packages": list(CLIENT_ENGINE_FREE_PACKAGES),

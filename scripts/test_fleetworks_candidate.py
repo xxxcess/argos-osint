@@ -1342,7 +1342,7 @@ class LinuxNativeCandidateTests(unittest.TestCase):
 
         def clean_runner(command, **_kw):
             if "--invert" in command:
-                return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1fleetworks-jobs v0.2.1\n", "")
+                return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1fleetworks-jobs v0.2.1\n1fleetworks-migration v1.0.0\n", "")
             output = "fleetworks-contracts v0.2.1\ntokio v1.53.3\n"
             if COMPANION_PACKAGE in command:
                 output += "fleetworks-search-index v0.2.1\ntantivy v0.27.0\n"
@@ -1350,7 +1350,7 @@ class LinuxNativeCandidateTests(unittest.TestCase):
 
         summary = verify_engine_free(self.root, runner=clean_runner)
         self.assertTrue(summary["client_engine_free"])
-        self.assertEqual(summary["rusqlite_parents"], ["fleetworks-jobs"])
+        self.assertEqual(summary["rusqlite_parents"], ["fleetworks-jobs", "fleetworks-migration"])
 
         def leaky_client_runner(command, **_kw):
             return subprocess.CompletedProcess(command, 0, "fleetworks-desktop v0.2.1\nsurrealdb v3.3.4\n", "")

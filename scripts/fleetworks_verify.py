@@ -73,6 +73,7 @@ HOSTED_PYTHON_TEST_DIRS = {
 SERVER_STORAGE_PATHS = {
     "services/api-host/Cargo.toml",
     "services/api-host/src/main.rs",
+    "crates/argos-osint-core/src/watch.rs",
     "services/api-host/src/fleetworks.rs",
     "services/api-host/src/actor_seed.rs",
     "services/api-host/src/atlas_worker.rs",
@@ -275,7 +276,7 @@ def raw_path_scopes(path):
         return scopes | {"server", "compose"}
     if path in SERVER_STORAGE_PATHS or path.startswith((
         "crates/fleetworks-jobs/",
-        "crates/argos-osint-core/src/storage/", "crates/argos-osint-core/tests/storage_",
+        "crates/argos-osint-core/src/storage/", "crates/fleetworks-vigil-runtime/", "crates/argos-osint-core/tests/storage_",
         "crates/argos-osint-core/src/intel_recon/brief_",
         # The seed parser's unit tests run only in the embedded storage lane.
         "crates/argos-osint-core/src/actor_catalog",

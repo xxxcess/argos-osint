@@ -78,7 +78,7 @@ jobs:
           workspaces: . -> target/agents
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
-      - name: Restrict SQLite to Jobs persistence and forbid LanceDB
+      - name: Restrict SQLite to Jobs, BBK and migration and forbid LanceDB
         if: ${{ !contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) }}
         shell: bash
         run: |
@@ -95,7 +95,12 @@ jobs:
           )
           metadata = json.loads(result.stdout)
           packages = {package["id"]: package for package in metadata["packages"]}
-          jobs_manifest = Path(metadata["workspace_root"]) / "crates/fleetworks-jobs/Cargo.toml"
+          root = Path(metadata["workspace_root"])
+          sqlite_owners = {
+              root / "crates/fleetworks-jobs/Cargo.toml",
+              root / "apps/fleetworks-bbk/Cargo.toml",
+              root / "crates/fleetworks-migration/Cargo.toml",
+          }
           errors = []
           for package in packages.values():
               if package["name"] == "lancedb":
@@ -105,8 +110,8 @@ jobs:
               for dependency in node["deps"]:
                   if packages[dependency["pkg"]]["name"] != "rusqlite":
                       continue
-                  if Path(owner["manifest_path"]) != jobs_manifest:
-                      errors.append(f'{owner["name"]} directly depends on rusqlite; only fleetworks-jobs may do so')
+                  if Path(owner["manifest_path"]) not in sqlite_owners:
+                      errors.append(f'{owner["name"]} is not authorized to persist SQLite records')
           for error in errors:
               print(f"::error::{error}")
           sys.exit(bool(errors))

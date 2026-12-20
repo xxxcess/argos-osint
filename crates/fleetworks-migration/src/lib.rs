@@ -171,8 +171,18 @@ impl Lease {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.recursive(true).create(dir)?;
-        private(dir)?;
+        // SQLite NOFOLLOW rejects any symlink in its absolute path, including
+        // macOS /var -> /private/var. Resolve only the trusted storage parent.
+        // Keep the managed directory and all its children subject to link checks.
+        let name = dir.file_name().context("Missing workspace directory")?;
+        let parent = dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        builder.recursive(true).create(parent)?;
+        let dir = parent.canonicalize()?.join(name);
+        builder.create(&dir)?;
+        private(&dir)?;
         let lock_path = dir.join("instance.lock");
         let mut options = File::options();
         #[cfg(unix)]
@@ -191,10 +201,7 @@ impl Lease {
         );
         lock.try_lock()
             .context("Close the product before migrating")?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            _lock: lock,
-        })
+        Ok(Self { dir, _lock: lock })
     }
 
     fn store(&self, product: Product) -> Result<Connection> {

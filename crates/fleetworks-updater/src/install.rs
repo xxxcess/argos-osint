@@ -85,6 +85,72 @@ pub fn exclusive(base: &Path) -> Result<File> {
         .context("Close the application before changing its installation")?;
     Ok(lock)
 }
+#[cfg(target_os = "linux")]
+fn desktop_command(entry: &Path) -> Result<String> {
+    let path = entry.to_str().context("Invalid application path")?;
+    ensure!(
+        entry.is_absolute() && !path.chars().any(char::is_control),
+        "Invalid application path"
+    );
+    // Desktop Entry strings are unescaped once before parsing Exec's quoted
+    // arguments. Literal percent signs must also survive field expansion.
+    let mut command = String::from("Exec=\"");
+    for ch in path.chars() {
+        match ch {
+            '\\' => command.push_str(r"\\\\"),
+            '"' | '$' | '`' => {
+                command.push_str(r"\\");
+                command.push(ch);
+            }
+            '%' => command.push_str("%%"),
+            _ => command.push(ch),
+        }
+    }
+    command.push('"');
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn stage_desktop(product: Product, release: &Path, current: &Path) -> Result<()> {
+    use std::io::Write;
+    let exe = product.executable();
+    let file = format!("{exe}.desktop");
+    let template = release.join("share/applications").join(&file);
+    let icon = release.join(format!("share/icons/hicolor/scalable/apps/{exe}.svg"));
+    ensure!(
+        icon.symlink_metadata()?.is_file() && template.symlink_metadata()?.is_file(),
+        "Missing desktop assets"
+    );
+    let text = fs::read_to_string(template)?;
+    let mut commands = text.lines().filter(|line| line.starts_with("Exec="));
+    let expected = format!("Exec={exe}");
+    ensure!(
+        commands.next() == Some(expected.as_str()) && commands.next().is_none(),
+        "Invalid desktop command"
+    );
+    let command = desktop_command(&current.join(product.entry()))?;
+    let mut generated = String::new();
+    for line in text.lines() {
+        generated.push_str(if line == expected { &command } else { line });
+        generated.push('\n');
+    }
+    // Keep the signed template intact. Rollback reuses the generated entry,
+    // which lives beside the local receipt under the same atomic selector.
+    let target = release.join(file);
+    if let Ok(meta) = target.symlink_metadata() {
+        ensure!(
+            meta.is_file() && fs::read_to_string(&target)? == generated,
+            "Conflicting desktop entry"
+        );
+        return Ok(());
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(release)?;
+    staged.write_all(generated.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(target)?;
+    Ok(())
+}
+
 fn links(product: Product, base: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     let current = base.join("current");
     #[cfg(target_os = "linux")]
@@ -115,41 +181,64 @@ fn links(product: Product, base: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
                 .join(exe),
             current.join(product.entry()),
         )];
-        for rel in [
-            format!("applications/{exe}.desktop"),
-            format!("icons/hicolor/scalable/apps/{exe}.svg"),
-        ] {
-            paths.push((data.join(&rel), current.join("share").join(rel)));
-        }
+        let desktop = format!("{exe}.desktop");
+        paths.push((
+            data.join("applications").join(&desktop),
+            current.join(desktop),
+        ));
+        let icon = format!("icons/hicolor/scalable/apps/{exe}.svg");
+        paths.push((data.join(&icon), current.join("share").join(icon)));
         Ok(paths)
     }
 }
+// Only replace an older shortcut when it points at this installation's
+// original packaged desktop entry. A regular file or foreign link is never ours.
+fn owned_link(path: &Path, target: &Path) -> Result<Option<PathBuf>> {
+    let existing = match path.read_link() {
+        Ok(link) => link,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => anyhow::bail!("Another installation owns {}", path.display()),
+    };
+    if existing != target {
+        ensure!(
+            target.extension().is_some_and(|ext| ext == "desktop")
+                && existing
+                    == target
+                        .with_file_name("share")
+                        .join("applications")
+                        .join(target.file_name().context("Missing shortcut name")?),
+            "Another installation owns {}",
+            path.display()
+        );
+    }
+    Ok(Some(existing))
+}
+
 fn switch(product: Product, base: &Path, active: Option<&Release>) -> Result<()> {
     let current = base.join("current");
     let links = links(product, base)?;
     for (path, target) in &links {
-        if path.symlink_metadata().is_ok() {
-            ensure!(
-                path.read_link().ok().as_ref() == Some(target),
-                "Another installation owns {}",
-                path.display()
-            )
-        }
+        owned_link(path, target)?;
     }
     if let Some(release) = active {
+        #[cfg(target_os = "linux")]
+        stage_desktop(product, &base.join(&release.directory), &current)?;
         let temp = tempfile::tempdir_in(base)?;
         let link = temp.path().join("candidate");
         unix::symlink(base.join(&release.directory), &link)?;
         for (path, target) in links {
             fs::create_dir_all(path.parent().context("Missing shortcut directory")?)?;
-            if path.symlink_metadata().is_err() {
-                unix::symlink(target, path)?;
+            match owned_link(&path, &target)? {
+                Some(existing) if existing == target => continue,
+                Some(_) => fs::remove_file(&path)?,
+                None => {}
             }
+            unix::symlink(target, path)?;
         }
         fs::rename(link, current)?;
     } else {
-        for (path, _) in links {
-            if path.is_symlink() {
+        for (path, target) in links {
+            if owned_link(&path, &target)?.is_some() {
                 fs::remove_file(path)?;
             }
         }
@@ -208,6 +297,68 @@ mod tests {
     use std::path::Path;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shortcut_quotes_exec_and_preserves_packaged_assets() -> anyhow::Result<()> {
+        use super::{desktop_command, stage_desktop, Product};
+        let root = tempfile::tempdir()?;
+        let release = root.path();
+        let file = "fleetworks-bbk.desktop";
+        let template = release.join("share/applications").join(file);
+        let icon = release.join("share/icons/hicolor/scalable/apps/fleetworks-bbk.svg");
+        fs::create_dir_all(release.join("share/applications"))?;
+        fs::create_dir_all(release.join("share/icons/hicolor/scalable/apps"))?;
+        let original = "[Desktop Entry]\nExec=fleetworks-bbk\nTerminal=false\n";
+        fs::write(&template, original)?;
+        let current = Path::new(r#"/Apps "odd" 50% $HOME `test` \\current"#);
+        let stage = || stage_desktop(Product::Bbk, release, current);
+        assert!(stage().is_err());
+        fs::write(&icon, "<svg/>")?;
+        stage()?;
+        stage()?;
+        let expected =
+            r#"Exec="/Apps \\"odd\\" 50%% \\$HOME \\`test\\` \\\\\\\\current/bin/fleetworks-bbk""#;
+        assert_eq!(
+            fs::read_to_string(release.join(file))?,
+            original.replace("Exec=fleetworks-bbk", expected)
+        );
+        assert_eq!(fs::read_to_string(&template)?, original);
+        assert!(desktop_command(Path::new("/Apps\nExec=other")).is_err());
+        assert!(desktop_command(Path::new("relative")).is_err());
+        fs::write(release.join(file), "another installation")?;
+        assert!(stage().is_err());
+        assert_eq!(
+            fs::read_to_string(release.join(file))?,
+            "another installation"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shortcuts_recognize_only_this_installations_links() -> anyhow::Result<()> {
+        use super::{owned_link, unix};
+        let root = tempfile::tempdir()?;
+        let shortcut = root.path().join("app.desktop");
+        let target = root.path().join("current/app.desktop");
+        assert!(owned_link(&shortcut, &target)?.is_none());
+        for path in [
+            target.clone(),
+            root.path().join("current/share/applications/app.desktop"),
+        ] {
+            unix::symlink(&path, &shortcut)?;
+            assert_eq!(owned_link(&shortcut, &target)?, Some(path));
+            fs::remove_file(&shortcut)?;
+        }
+        unix::symlink("/elsewhere/app.desktop", &shortcut)?;
+        assert!(owned_link(&shortcut, &target).is_err());
+        fs::remove_file(&shortcut)?;
+        fs::write(&shortcut, "another installation")?;
+        assert!(owned_link(&shortcut, &target).is_err());
+        assert_eq!(fs::read_to_string(shortcut)?, "another installation");
+        Ok(())
+    }
 
     #[test]
     fn staged_extraction_is_bounded_and_link_free() -> anyhow::Result<()> {

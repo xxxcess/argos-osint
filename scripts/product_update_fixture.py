@@ -24,17 +24,24 @@ def fixture(base, release):
         binary = f"#!/bin/sh\n# {version}\nexit {status}\n".encode()
         with ZipFile(base / name, "w") as archive:
             archive.writestr("bin/fleetworks-bbk", binary)
+            if system == "linux":
+                archive.writestr("share/applications/fleetworks-bbk.desktop",
+                                 "[Desktop Entry]\nType=Application\nName=BBK\nExec=fleetworks-bbk\n"
+                                 "Icon=fleetworks-bbk\nTerminal=false\nCategories=Game;\n")
+                archive.writestr("share/icons/hicolor/scalable/apps/fleetworks-bbk.svg", "<svg/>")
+            expanded = sum(item.file_size for item in archive.infolist())
         data = (base / name).read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         upstream = "https://github.com/xxxcess/argos-osint/releases/"
         packages.append(dict(product="bbk", version=version, channel="stable", revision="a"*40,
                              os=system, arch=arch, format="zip", signature=name, bytes=len(data),
-                             sha256=digest, unpacked_bytes=len(binary), staging_bytes=len(binary),
-                             minimum_os="glibc 2.17", launcher_min="1.0.0", launcher_max="1.1.0",
+                             sha256=digest, unpacked_bytes=expanded, staging_bytes=expanded,
+                             minimum_os="glibc 2.17" if system == "linux" else "14.0",
+                             launcher_min="1.0.0", launcher_max="1.1.0",
                              protocol_min=1, protocol_max=1, schema=1, dependencies=[], rollout="active",
                              url=upstream+f"download/v{version}/{name}", notes=upstream+f"tag/v{version}"))
         if system == "linux":
-            (base / "partial").mkdir(exist_ok=True)
+            (base / "partial").mkdir(mode=0o700, exist_ok=True)
             (base / "partial" / digest).write_bytes(data[:8])
     inventory = json.dumps(dict(format=3, packages=packages)).encode()
     (base / "products.json").write_bytes(inventory)

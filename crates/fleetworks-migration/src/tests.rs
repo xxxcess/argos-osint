@@ -301,3 +301,33 @@ fn rollback_rechecks_backup_and_player_even_when_changed_flag_is_lost() -> Resul
     assert_eq!(lease.active(Product::Bbk)?, Some(receipt.revision));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn trusted_parent_alias_works_but_managed_links_are_rejected() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir()?;
+    let physical = root.path().join("physical");
+    fs::create_dir(&physical)?;
+    let alias = root.path().join("alias");
+    symlink(&physical, &alias)?;
+    let dir = alias.join("workspace");
+    let source = game();
+    let lease = Lease::acquire(&dir)?;
+    let receipt = lease.backup(&source)?;
+    lease.publish(&source, &receipt)?;
+    assert_eq!(lease.active(Product::Bbk)?, Some(receipt.revision));
+    let linked = alias.join("linked-workspace");
+    symlink(&dir, &linked)?;
+    drop(lease);
+    assert!(Lease::acquire(&linked).is_err());
+
+    let db = dir.join("classic.sqlite3");
+    let saved = dir.join("original.sqlite3");
+    fs::rename(&db, &saved)?;
+    symlink(&saved, &db)?;
+    let lease = Lease::acquire(&dir)?;
+    assert!(lease.active(Product::Bbk).is_err());
+    Ok(())
+}

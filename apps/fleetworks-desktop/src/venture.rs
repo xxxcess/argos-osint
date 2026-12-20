@@ -506,6 +506,12 @@ mod tests {
             for i in 0..4 {
                 runtime.frame(i as f64 / 60.0);
             }
+            if width == 1280.0 {
+                let (x, y) = runtime.find("venture-check").expect("Downloads panel");
+                assert!(x > 950.0 && x < width && y > 0.0 && y < height);
+                let (rect, _) = runtime.presented("venture-activity").unwrap();
+                assert_eq!(rect[2], 320.0);
+            }
             let (x, y) = runtime.find("quick-Vigil").expect("Vigil quick launch");
             assert!(x > 0.0 && x < width && y > 0.0 && y < height);
             runtime.pointer_down(x, y);

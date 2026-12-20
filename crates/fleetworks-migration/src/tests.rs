@@ -100,7 +100,8 @@ fn interrupted_backup_retries_and_rollback_keeps_original() -> Result<()> {
         serde_json::from_str::<GameState>(&state)?.canonical_hash(),
         hash
     );
-    lease.rollback_bbk(&receipt.revision)?;
+    lease.rollback_bbk(&snapshot)?;
+    lease.finish_rollback()?;
     assert_eq!(lease.active(Product::Bbk)?, None);
     assert!(!dir.join(".bbk-migrated").exists());
     assert_eq!(
@@ -121,7 +122,7 @@ fn newer_progress_blocks_rollback_even_after_retries() -> Result<()> {
     let db = lease.store(Product::Bbk)?;
     db.execute("UPDATE matches SET head=head+1 WHERE id='S1'", [])?;
     lease.publish(&source, &receipt)?;
-    assert!(lease.rollback_bbk(&receipt.revision).is_err());
+    assert!(lease.rollback_bbk(&source).is_err());
     assert_eq!(lease.active(Product::Bbk)?, Some(receipt.revision));
     Ok(())
 }
@@ -154,7 +155,8 @@ fn empty_store_corrupt_backup_and_foreign_owner_fail_safely() -> Result<()> {
     let source = empty(Product::Bbk);
     let receipt = lease.backup(&source)?;
     lease.publish(&source, &receipt)?;
-    lease.rollback_bbk(&receipt.revision)?;
+    lease.rollback_bbk(&source)?;
+    lease.finish_rollback()?;
     fs::write(
         lease
             .dir
@@ -227,5 +229,75 @@ fn recorded_versions_survive_and_control_is_read_only() -> Result<()> {
         assert_eq!(view, 3);
         assert_eq!(serde_json::from_str::<GameState>(&state)?.ruleset, version);
     }
+    Ok(())
+}
+
+#[test]
+fn damaged_journal_cannot_redirect_rollback_to_an_unrelated_match() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let lease = Lease::acquire(&root.path().join("private"))?;
+    let db = lease.store(Product::Bbk)?;
+    db.execute_batch(include_str!("../../fleetworks-bbk-contracts/schema.sql"))?;
+    db.execute(
+        "INSERT INTO matches(id,head,resumable,perspectives) VALUES('other',8,1,3)",
+        [],
+    )?;
+    let source = game();
+    let receipt = lease.backup(&source)?;
+    lease.publish(&source, &receipt)?;
+    db.execute(
+        "UPDATE legacy_record SET id='other' WHERE kind='bbk_session'",
+        [],
+    )?;
+    assert!(lease.rollback_bbk(&source).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM matches", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(lease.active(Product::Bbk)?, Some(receipt.revision));
+    Ok(())
+}
+
+#[test]
+fn interruption_after_projection_removal_can_resume_without_deleting_new_games() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let lease = Lease::acquire(&root.path().join("private"))?;
+    let source = game();
+    let receipt = lease.backup(&source)?;
+    lease.publish(&source, &receipt)?;
+    lease.rollback_bbk(&source)?;
+    assert!(lease.dir.join(".bbk-migrated").exists());
+    let db = lease.store(Product::Bbk)?;
+    db.execute(
+        "INSERT INTO matches(id,head,resumable,perspectives) VALUES('S1',29,1,3)",
+        [],
+    )?;
+    lease.rollback_bbk(&source)?;
+    lease.finish_rollback()?;
+    assert_eq!(
+        db.query_row("SELECT head FROM matches WHERE id='S1'", [], |row| row
+            .get::<_, i64>(0))?,
+        29
+    );
+    Ok(())
+}
+
+#[test]
+fn rollback_rechecks_backup_and_player_even_when_changed_flag_is_lost() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let lease = Lease::acquire(&root.path().join("private"))?;
+    let source = game();
+    let receipt = lease.backup(&source)?;
+    lease.publish(&source, &receipt)?;
+    let backup = lease.backup_path(&receipt.revision);
+    let bytes = fs::read(&backup)?;
+    fs::write(&backup, b"truncated")?;
+    assert!(lease.rollback_bbk(&source).is_err());
+    assert_eq!(fs::read(&backup)?, b"truncated");
+    fs::write(&backup, bytes)?;
+    let db = lease.store(Product::Bbk)?;
+    db.execute_batch("UPDATE matches SET perspectives=0; UPDATE migration SET changed=0;")?;
+    assert!(lease.rollback_bbk(&source).is_err());
+    assert_eq!(lease.active(Product::Bbk)?, Some(receipt.revision));
     Ok(())
 }

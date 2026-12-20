@@ -109,6 +109,7 @@ pub fn write(directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Confirm;
+    use std::time::Instant;
 
     #[test]
     fn opening_and_reviewing_recorded_decisions_does_not_start_monitoring() {
@@ -152,12 +153,23 @@ mod tests {
         state.retain_history = true;
         let mut reply = state.reply.take().unwrap();
         reply.maintenance = false;
-        state.accept(reply);
+        state.accept(Instant::now(), reply);
         assert!(state.confirmation.is_none());
         assert!(!state.can_confirm());
         state.disconnect();
         assert!(state.record(21).is_none());
         assert!(state.failed);
+    }
+
+    #[test]
+    fn delayed_reply_cannot_restore_expired_evidence_or_consent() {
+        let mut state = fixture(Screen::Current);
+        state.confirmation = Some(Confirm::Scope);
+        let reply = state.reply.take().unwrap();
+        state.accept(Instant::now() - crate::MAX_AGE, reply);
+        assert!(state.failed);
+        assert!(state.record(21).is_none());
+        assert!(state.confirmation.is_none());
     }
 
     #[test]
@@ -171,7 +183,7 @@ mod tests {
         });
         let mut reply = state.reply.take().unwrap();
         reply.snapshot.observations[0].sha256 = Some("b".repeat(64));
-        state.accept(reply);
+        state.accept(Instant::now(), reply);
         assert!(state.confirmation.is_none());
     }
 }

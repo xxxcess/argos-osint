@@ -334,7 +334,8 @@ def affected_products(paths):
         if (path in SHARED_PRIMARY_PATHS or path.startswith(SUITE_SHARED)
                 or path.startswith(("apps/fleetworks-desktop/resources/", "crates/fleetworks-contracts/",
                                     "crates/fleetworks-bbk-contracts/", "crates/fleetworks-migration/"))
-                or path in {"scripts/fleetworks_candidate.py", ".github/workflows/fleetworks-native-linux.yml"}
+                or path in {"scripts/fleetworks_candidate.py", "scripts/fleetworks_native_verify.py",
+                            ".github/workflows/fleetworks-native-linux.yml"}
                 or path_scopes(path) == ALL_SCOPES):
             return set(PRODUCT_PREFIXES)
         for product, prefixes in PRODUCT_PREFIXES.items():
@@ -816,6 +817,9 @@ def main():
     import fleetworks_native_verify
 
     fleetworks_native_verify.add_parser(commands)
+    captures = commands.add_parser("product-captures", help="validate standalone Rune evidence")
+    captures.add_argument("product", choices=fleetworks_native_verify.PRODUCT_SCENES)
+    captures.add_argument("directory", type=Path)
     host = commands.add_parser("platform", help="report physical host targets without building or starting services")
     host.add_argument("--format", choices=("rust", "docker", "json"), default="json")
     for name, help_text, default_event in (
@@ -853,6 +857,9 @@ def main():
     args = parser.parse_args()
 
     try:
+        if args.command == "product-captures":
+            fleetworks_native_verify.validate_product_captures(args.product, args.directory)
+            return 0
         if args.command == "native-ui":
             return fleetworks_native_verify.execute(args)
         if args.command == "platform":

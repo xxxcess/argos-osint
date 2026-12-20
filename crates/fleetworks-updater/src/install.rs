@@ -87,6 +87,7 @@ pub fn exclusive(base: &Path) -> Result<File> {
 }
 fn links(product: Product, base: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     let current = base.join("current");
+    #[cfg(target_os = "linux")]
     let exe = product.executable();
     #[cfg(target_os = "macos")]
     {
@@ -159,11 +160,25 @@ fn switch(product: Product, base: &Path, active: Option<&Release>) -> Result<()>
     Ok(())
 }
 pub fn commit(product: Product, base: &Path, old: &Registry, next: &Registry) -> Result<()> {
+    // Stage the receipt in the inactive directory. A single rename then
+    // publishes both the shortcut target and the corresponding launch state.
+    // With no selector the root receipt retains the schema high-water mark.
+    let receipt = if let Some(release) = &next.active {
+        ensure!(
+            release.directory.starts_with("release-")
+                && release
+                    .directory
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            "Invalid staging name"
+        );
+        base.join(&release.directory).join("registry.json")
+    } else {
+        base.join("registry.json")
+    };
+    launch::atomic_json(&receipt, next)?;
     switch(product, base, next.active.as_ref())?;
-    if let Err(error) = launch::atomic_json(&base.join("registry.json"), next) {
-        switch(product, base, old.active.as_ref())?;
-        return Err(error);
-    }
+    File::open(base)?.sync_all()?;
     for release in old.active.iter().chain(&old.previous) {
         if !next
             .active

@@ -403,7 +403,7 @@ async fn writer(tx: &super::tx::Tx, owner: &str) -> Result<(), TxError> {
         .bind(("row", jobs::rid("bbk_owner", owner))),
     )
     .await?;
-    if !jobs::take::<String>(&mut result, 1)?.is_empty() {
+    if jobs::take::<Option<String>>(&mut result, 1)?.as_deref() != Some("") {
         return Err(abort("bbk:migrated"));
     }
     Ok(())

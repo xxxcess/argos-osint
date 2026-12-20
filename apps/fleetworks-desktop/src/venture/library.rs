@@ -577,14 +577,14 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferen
         .child(views::scroll(main, "venture-main").w(0.0).min_w(0.0));
     if !compact {
         body = body.child(
-            views::scroll(
+            views::scroll_contents(
                 rune::col()
                     .child(inbox(state, kit, prefs))
                     .child(downloads(state, kit, prefs)),
                 "venture-activity",
             )
             .w(aside)
-            .grow(0.0),
+            .min_w(aside),
         );
     }
     rune::col()

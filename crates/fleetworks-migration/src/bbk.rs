@@ -165,14 +165,60 @@ pub(super) fn import(db: &Connection, snapshot: &Snapshot) -> Result<()> {
                 ],
             )?;
         }
-        let loaded: String = db.query_row(
-            "SELECT state FROM frames WHERE game=?1 AND revision=?2",
-            params![id, i64::try_from(head.revision)?],
-            |r| r.get(0),
+    }
+    verify_projection(db, snapshot)
+}
+
+/// Re-read the actual player projection, independently of the retained source
+/// rows. A missing snapshot, altered grant or newer head blocks deletion.
+pub(super) fn verify_projection(db: &Connection, snapshot: &Snapshot) -> Result<()> {
+    let mut turns = BTreeMap::<&str, BTreeMap<u64, &Value>>::new();
+    for row in &snapshot.tables["bbk_turn"] {
+        turns
+            .entry(field(row, "session")?)
+            .or_default()
+            .insert(number(row, "revision")?, row);
+    }
+    let mut frame_rows = db
+        .prepare("SELECT revision,state,hash,closed FROM frames WHERE game=?1 ORDER BY revision")?;
+    for session in &snapshot.tables["bbk_session"] {
+        let id = field(session, "id")?;
+        let head = state(session)?;
+        let (current, created, resumable, views): (i64, String, bool, i64) = db.query_row(
+            "SELECT head,created,resumable,perspectives FROM matches WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         ensure!(
-            serde_json::from_str::<GameState>(&loaded)? == head,
-            "Head verification failed"
+            u64::try_from(current)? == head.revision
+                && created == field(session, "created_at")?
+                && resumable == (head.is_classic() && head.status != SessionStatus::Finished)
+                && views == 3,
+            "Match progress or permissions changed"
+        );
+        let mut recorded = turns.remove(id).unwrap_or_default();
+        let mut frames = frame_rows.query([id])?;
+        let mut found_head = false;
+        while let Some(row) = frames.next()? {
+            let revision = u64::try_from(row.get::<_, i64>(0)?)?;
+            let closed = recorded.remove(&revision);
+            let source = if revision == head.revision {
+                found_head = true;
+                session
+            } else {
+                closed.context("Unrecognized player revision")?
+            };
+            ensure!(
+                row.get::<_, String>(1)? == field(source, "state_json")?
+                    && row.get::<_, String>(2)? == state(source)?.canonical_hash()
+                    && row.get::<_, Option<String>>(3)?.as_deref()
+                        == closed.map(|r| field(r, "state_json")).transpose()?,
+                "Changed player snapshot"
+            );
+        }
+        ensure!(
+            found_head && recorded.is_empty(),
+            "Incomplete player history"
         );
     }
     Ok(())

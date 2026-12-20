@@ -33,6 +33,13 @@ async fn confirm(
     if !context.same_request_context(&current) || context.workstation_id != current.workstation_id {
         return Err(TxError::Abort("Registration changed".into()));
     }
+    super::configuration_reset::check_user_epoch_in(
+        tx,
+        authority.scope_id(),
+        authority.access_epoch(),
+        None,
+    )
+    .await?;
     super::native_pairing::check_installation_in(
         tx,
         authority.scope_id(),
@@ -196,44 +203,70 @@ async fn transfer(
     .await?
     .value;
     let count = snapshot.tables["bbk_session"].len();
-    let (lease, snapshot) = tokio::task::spawn_blocking(move || {
+    let (lease, snapshot, active, revision) = tokio::task::spawn_blocking(move || {
         snapshot.validate()?;
         let lease = Lease::acquire(&directory)?;
-        if let Some(revision) = lease.active(Product::Bbk)? {
-            ensure!(
-                revision == snapshot.revision()?,
-                "Target belongs to another transfer"
-            );
+        let active = lease.active(Product::Bbk)?;
+        let revision = snapshot.revision()?;
+        if let Some(existing) = &active {
+            ensure!(existing == &revision, "Target belongs to another transfer");
         }
-        anyhow::Ok((lease, snapshot))
+        anyhow::Ok((lease, snapshot, active, revision))
     })
     .await??;
+
+    // A plain digest means publication completed. Only an explicitly pending
+    // transfer may retry the first import with no target journal.
+    let pending = format!("pending:{revision}");
+    if let Some(value) = &current.frozen {
+        ensure!(
+            value == &revision || value == &pending,
+            "Source changed since handoff"
+        );
+    }
     if rollback {
-        let revision = current.frozen.context("No active migration")?;
-        let _lease = tokio::task::spawn_blocking(move || {
-            ensure!(snapshot.revision()? == revision, "Source changed");
-            lease.rollback_bbk(&revision)?;
+        // A crash between restoring Embedded writes and deleting the routing
+        // hint needs only the last step. Never touch the player's rows again.
+        if current.frozen.is_none() {
+            ensure!(active.is_none(), "Another owner is active");
+            tokio::task::spawn_blocking(move || lease.finish_rollback()).await??;
+            return Ok(count);
+        }
+        // Recheck permission and generation while holding the product lease.
+        freeze(
+            repo,
+            authority,
+            context,
+            current.rev,
+            current.frozen.as_deref(),
+        )
+        .await?;
+        let lease = tokio::task::spawn_blocking(move || {
+            lease.rollback_bbk(&snapshot)?;
             anyhow::Ok(lease)
         })
         .await??;
-        freeze(repo, authority, context, current.rev, None).await?;
+        freeze(repo, authority, context, current.rev + 1, None).await?;
+        tokio::task::spawn_blocking(move || lease.finish_rollback()).await??;
         return Ok(count);
     }
+
+    let complete = current.frozen.as_ref() == Some(&revision);
+    ensure!(
+        !complete || active.is_some(),
+        "Missing committed player store"
+    );
     let (lease, snapshot, receipt) = tokio::task::spawn_blocking(move || {
         let receipt = lease.backup(&snapshot)?;
         anyhow::Ok((lease, snapshot, receipt))
     })
     .await??;
-    if let Some(ref active) = current.frozen {
-        ensure!(active == &receipt.revision, "Inconsistent migration");
-    }
-    // Compare the write generation again on retries, including a concurrent rollback.
     freeze(
         repo,
         authority,
         context,
         current.rev,
-        Some(&receipt.revision),
+        Some(if complete { &revision } else { &pending }),
     )
     .await?;
     let (result, active, _lease) = tokio::task::spawn_blocking(move || {
@@ -242,10 +275,13 @@ async fn transfer(
         (result, active, lease)
     })
     .await?;
-    if result.is_err() && active?.is_none() {
+    if result.is_err() && !complete && active?.is_none() {
         freeze(repo, authority, context, current.rev + 1, None).await?;
     }
     result?;
+    if !complete {
+        freeze(repo, authority, context, current.rev + 1, Some(&revision)).await?;
+    }
     Ok(count)
 }
 

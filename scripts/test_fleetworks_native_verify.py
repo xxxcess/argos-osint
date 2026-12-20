@@ -32,6 +32,30 @@ def png(width, height):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + b"\x80\x80\x80\xff" * width) * height)) + chunk(b"IEND", b"")
 
 
+class ProductCaptureTests(unittest.TestCase):
+    def test_requires_all_views_and_rejects_live_replay_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for width, height in ((640, 480), (1280, 800)):
+                image = png(width, height)
+                for scene, keys in native.PRODUCT_SCENES["bbk"].items():
+                    stem = directory / f"bbk-{scene}-{width}"
+                    tree = {"bounds": [0, 0, width, height], "children": [{"key": key} for key in keys],
+                            "name": {"noon": "12:00", "midnight": "00:00"}.get(scene)}
+                    stem.with_suffix(".json").write_text(json.dumps(tree))
+                    stem.with_suffix(".png").write_bytes(image)
+            native.validate_product_captures("bbk", directory)
+            replay = directory / "bbk-replay-1280.json"
+            tree = json.loads(replay.read_text())
+            tree["children"].append({"key": "End turn"})
+            replay.write_text(json.dumps(tree))
+            with self.assertRaisesRegex(ValueError, "cannot advance"):
+                native.validate_product_captures("bbk", directory)
+            (directory / "bbk-setup-640.png").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                native.validate_product_captures("bbk", directory)
+
+
 class NativeSelectionTests(unittest.TestCase):
     def test_studio_assistant_defaults_to_settled_layout_with_first_frame_override(self):
         scenes = ("--scene", "analysis-studio-assistant", "--scene", "analysis-studio-delivery")

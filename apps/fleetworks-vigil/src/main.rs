@@ -12,6 +12,8 @@ use fleetworks_contracts::watch::{Observation, WindowFrame, WindowReply, WindowR
 use fleetworks_launch::{launch, preferences, Action, Instance, Intent, Product};
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Tx};
 
+const MAX_AGE: Duration = Duration::from_secs(6);
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Screen {
     #[default]
@@ -104,7 +106,14 @@ impl WatchState {
         self.providers = settings["providers"].as_bool().unwrap_or(false);
     }
 
+    fn stale(&self) -> bool {
+        self.read_at.is_some_and(|time| time.elapsed() >= MAX_AGE)
+    }
+
     fn record(&self, id: u64) -> Option<&Observation> {
+        if self.stale() {
+            return None;
+        }
         let reply = self.reply.as_ref()?;
         reply
             .snapshot
@@ -135,7 +144,10 @@ impl WatchState {
             }
             return;
         }
-        if !matches!(request, WindowRequest::Status) && self.reply.is_none() {
+        if matches!(request, WindowRequest::Status) {
+            self.next_refresh = None;
+        } else if !matches!(request, WindowRequest::Stop) && (self.reply.is_none() || self.stale())
+        {
             return;
         }
         let Some(connection) = &self.connection else {
@@ -154,13 +166,19 @@ impl WatchState {
         self.failed = false;
     }
 
-    fn accept(&mut self, mut reply: WindowReply) {
+    fn accept(&mut self, received: Instant, mut reply: WindowReply) {
+        // A reply may have sat in the queue while the window was suspended.
+        if received.elapsed() >= MAX_AGE {
+            self.disconnect();
+            return;
+        }
         self.pending = false;
         self.failed = false;
-        self.read_at = Some(Instant::now());
+        self.read_at = Some(received);
         let matches = self.pending_id.take() == self.selected;
-        self.next_refresh = matches
-            .then(|| Instant::now() + Duration::from_millis(if reply.owned { 1400 } else { 4000 }));
+        // Activity such as reviewing several warnings must not postpone renewal.
+        let next = received + Duration::from_millis(if reply.owned { 1400 } else { 4000 });
+        self.next_refresh = matches.then_some(self.next_refresh.unwrap_or(next).min(next));
         if let Some(result) = reply.snapshot.result.take().filter(|_| matches) {
             if let Some(id) = self.selected {
                 self.result = Some((id, result));
@@ -182,7 +200,7 @@ impl WatchState {
         let Some(reply) = &self.reply else {
             return false;
         };
-        if !reply.maintenance {
+        if !reply.maintenance || self.stale() {
             return false;
         }
         match &self.confirmation {
@@ -311,9 +329,9 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::from_millis(if state.pending { 80 } else { 300 }));
     if let Some(connection) = &state.connection {
         match connection.replies.try_recv() {
-            Ok(Some(reply)) => {
+            Ok(Some((received, reply))) => {
                 state.reload_settings();
-                state.accept(reply);
+                state.accept(received, reply);
                 changed = true;
             }
             Ok(None) | Err(TryRecvError::Disconnected) => {
@@ -324,10 +342,7 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
         }
     }
     let now = Instant::now();
-    if state
-        .read_at
-        .is_some_and(|time| time.elapsed() > Duration::from_secs(6))
-    {
+    if state.stale() {
         state.reply = None;
         state.confirmation = None;
         state.result = None;

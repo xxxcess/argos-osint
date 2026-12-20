@@ -247,11 +247,37 @@ pub struct Registry {
     pub highest_schema: u32,
 }
 pub fn registry(product: Product) -> Result<Registry> {
-    let file = software(product)?.join("registry.json");
-    if !file.try_exists()? {
+    // Read one snapshot of the atomic selector. Never mix versions if an
+    // installer switches the symlink while this window is refreshing.
+    let base = software(product)?;
+    let selector = base.join("current");
+    let selected = match selector.read_link() {
+        Ok(dir) => {
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("Invalid version path")?;
+            ensure!(
+                dir.parent() == Some(base.as_path())
+                    && name.starts_with("release-")
+                    && identifier(name),
+                "Invalid version selector"
+            );
+            Some(dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let file = selected.as_ref().unwrap_or(&base).join("registry.json");
+    if selected.is_none() && !file.try_exists()? {
         return Ok(Registry::default());
     }
-    Ok(serde_json::from_reader(File::open(file)?.take(65536))?)
+    let registry: Registry = serde_json::from_reader(File::open(file)?.take(65536))?;
+    ensure!(
+        registry.active.as_ref().map(|r| base.join(&r.directory)) == selected,
+        "Inconsistent install receipt"
+    );
+    Ok(registry)
 }
 pub fn file_digest(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();

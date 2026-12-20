@@ -97,7 +97,7 @@ jobs:
               --scene venture-cancelled --scene venture-stale --scene venture-update --scene workstation-settings
           else
             "target/agents/debug/fleetworks-$PRODUCT" --capture "$ui"
-            test -n "$(find "$ui" -name '*.png' -print -quit)"
+            python3 scripts/fleetworks_verify.py product-captures "$PRODUCT" "$ui"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

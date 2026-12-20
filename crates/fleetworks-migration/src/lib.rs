@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -68,7 +69,16 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn revision(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, self)?;
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    fn counts(&self) -> BTreeMap<String, usize> {
+        self.tables
+            .iter()
+            .map(|(name, rows)| (name.clone(), rows.len()))
+            .collect()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -130,11 +140,27 @@ fn private(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            metadata.mode() & 0o077 == 0 && (metadata.is_dir() || metadata.nlink() == 1),
+            metadata.mode() & 0o077 == 0
+                && (metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1)),
             "Storage must be private"
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ByteCount(u128);
+
+#[cfg(unix)]
+impl Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u128;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Lease {
@@ -189,38 +215,55 @@ impl Lease {
         Ok(db)
     }
 
+    fn backup_path(&self, revision: &str) -> PathBuf {
+        self.dir.join(format!("backup-v1-{revision}.json"))
+    }
+
+    fn verify_backup(&self, revision: &str) -> Result<()> {
+        let path = self.backup_path(revision);
+        private(&path)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut File::open(path)?, &mut hash)?;
+        ensure!(
+            format!("{:x}", hash.finalize()) == revision,
+            "Backup verification failed"
+        );
+        Ok(())
+    }
+
     /// Persist and independently read back the source before freezing its owner.
+    /// Serialize to a file to avoid holding several complete backups in RAM.
     pub fn backup(&self, snapshot: &Snapshot) -> Result<Receipt> {
         snapshot.validate()?;
-        let bytes = serde_json::to_vec(snapshot)?;
-        let revision = format!("{:x}", Sha256::digest(&bytes));
-        let path = self.dir.join(format!("backup-v1-{revision}.json"));
-        #[cfg(unix)]
-        {
-            let space = rustix::fs::statvfs(&self.dir)?;
-            let available = (space.f_bavail as u128) * (space.f_frsize as u128);
-            ensure!(
-                available >= (bytes.len() as u128) * 5 + 1024 * 1024,
-                "Insufficient migration space"
-            );
-        }
+        let revision = snapshot.revision()?;
+        let path = self.backup_path(&revision);
         if !path.try_exists()? {
+            #[cfg(unix)]
+            {
+                let mut counter = ByteCount::default();
+                serde_json::to_writer(&mut counter, snapshot)?;
+                let space = rustix::fs::statvfs(&self.dir)?;
+                let available = u128::from(space.f_bavail) * u128::from(space.f_frsize);
+                ensure!(
+                    available >= counter.0 * 5 + 1024 * 1024,
+                    "Insufficient migration space"
+                );
+            }
             let mut file = NamedTempFile::new_in(&self.dir)?;
-            std::io::Write::write_all(&mut file, &bytes)?;
+            {
+                let mut writer = BufWriter::new(file.as_file_mut());
+                serde_json::to_writer(&mut writer, snapshot)?;
+                writer.flush()?;
+            }
             file.as_file().sync_all()?;
             file.persist_noclobber(&path)?;
             File::open(&self.dir)?.sync_all()?;
         }
-        private(&path)?;
-        ensure!(fs::read(path)? == bytes, "Backup verification failed");
+        self.verify_backup(&revision)?;
         Ok(Receipt {
             version: 1,
             revision,
-            counts: snapshot
-                .tables
-                .iter()
-                .map(|(name, rows)| (name.clone(), rows.len()))
-                .collect(),
+            counts: snapshot.counts(),
         })
     }
 
@@ -231,13 +274,10 @@ impl Lease {
             snapshot.revision()? == receipt.revision && receipt.version == 1,
             "Stale receipt"
         );
-        let path = self
-            .dir
-            .join(format!("backup-v1-{}.json", receipt.revision));
-        private(&path)?;
+        self.verify_backup(&receipt.revision)?;
         ensure!(
-            fs::read(path)? == serde_json::to_vec(snapshot)?,
-            "Backup unavailable"
+            snapshot.counts() == receipt.counts,
+            "Migration count mismatch"
         );
         snapshot.validate()?;
         let mut db = self.store(snapshot.product)?;
@@ -280,28 +320,7 @@ impl Lease {
                 [snapshot.product == Product::Bbk],
             )?;
         }
-        for (name, rows) in &snapshot.tables {
-            let mut select = tx.prepare(
-                "SELECT id,body FROM legacy_record WHERE revision=?1 AND kind=?2 ORDER BY id",
-            )?;
-            let mut result = select.query(params![receipt.revision, name])?;
-            for row in rows {
-                let saved = result.next()?.context("Missing migration row")?;
-                ensure!(
-                    saved.get::<_, String>(0)? == field(row, "id")?
-                        && saved.get::<_, String>(1)? == serde_json::to_string(row)?,
-                    "Migration verification failed"
-                );
-            }
-            ensure!(
-                result.next()?.is_none() && receipt.counts.get(name) == Some(&rows.len()),
-                "Migration count mismatch"
-            );
-        }
-        ensure!(
-            tx.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? == "ok",
-            "Integrity check failed"
-        );
+        verify_records(&tx, snapshot, &receipt.revision)?;
         tx.commit()?;
         if snapshot.product == Product::Bbk {
             let marker = self.dir.join(".bbk-migrated");
@@ -330,28 +349,66 @@ impl Lease {
             .optional()?)
     }
 
-    /// Remove only the projection of a verified, unchanged handoff. The private
-    /// backup, original Embedded rows, journal and unrelated games all survive.
-    pub fn rollback_bbk(&self, revision: &str) -> Result<()> {
-        if let Some(current) = self.active(Product::Bbk)? {
-            ensure!(current == revision, "Wrong migration");
-            let mut db = self.store(Product::Bbk)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-            let changed: bool = tx.query_row(
-                "SELECT changed FROM migration WHERE active=1 AND revision=?1",
-                [revision],
-                |row| row.get(0),
-            )?;
-            ensure!(!changed, "Reconcile newer progress before rollback");
+    /// Validate the source backup and the *complete* retained inventory again
+    /// under the delete transaction. Never derive deletion targets from mutable
+    /// SQLite rows. A committed rollback can be retried after an interruption.
+    pub fn rollback_bbk(&self, snapshot: &Snapshot) -> Result<()> {
+        ensure!(snapshot.product == Product::Bbk, "Wrong product");
+        snapshot.validate()?;
+        let revision = snapshot.revision()?;
+        self.verify_backup(&revision)?;
+        ensure!(
+            self.dir.join(Product::Bbk.file()).try_exists()?,
+            "Missing player store"
+        );
+        let mut db = self.store(Product::Bbk)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let (active, changed): (bool, bool) = tx.query_row(
+            "SELECT active,changed FROM migration WHERE revision=?1 AND workspace=?2 AND source=?3
+             AND product=?4 AND version=1",
+            params![
+                revision,
+                snapshot.workspace,
+                snapshot.source,
+                snapshot.product.file()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(!changed, "Reconcile newer progress before rollback");
+        verify_records(&tx, snapshot, &revision)?;
+        if active {
+            bbk::verify_projection(&tx, snapshot)?;
             tx.execute(
                 "UPDATE migration SET active=0 WHERE revision=?1",
-                [revision],
+                [&revision],
             )?;
-            tx.execute("DELETE FROM frames WHERE game IN (SELECT id FROM legacy_record WHERE revision=?1 AND kind='bbk_session')",[revision])?;
-            tx.execute("DELETE FROM matches WHERE id IN (SELECT id FROM legacy_record WHERE revision=?1 AND kind='bbk_session')",[revision])?;
-            tx.execute("DELETE FROM migrated_link WHERE revision=?1", [revision])?;
-            tx.commit()?;
+            for row in &snapshot.tables["bbk_session"] {
+                let id = field(row, "id")?;
+                tx.execute("DELETE FROM frames WHERE game=?1", [id])?;
+                ensure!(
+                    tx.execute("DELETE FROM matches WHERE id=?1", [id])? == 1,
+                    "Missing imported match"
+                );
+            }
+            tx.execute("DELETE FROM migrated_link WHERE revision=?1", [&revision])?;
+        } else {
+            ensure!(
+                tx.query_row("SELECT count(*) FROM migration WHERE active=1", [], |row| {
+                    row.get::<_, i64>(0)
+                })? == 0,
+                "Another owner is active"
+            );
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The routing hint stays in place until Embedded has acknowledged rollback.
+    pub fn finish_rollback(&self) -> Result<()> {
+        ensure!(
+            self.active(Product::Bbk)?.is_none(),
+            "Player still owns this workspace"
+        );
         let marker = self.dir.join(".bbk-migrated");
         if marker.try_exists()? {
             fs::remove_file(marker)?;
@@ -359,4 +416,36 @@ impl Lease {
         File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
+}
+
+fn verify_records(tx: &Connection, snapshot: &Snapshot, revision: &str) -> Result<()> {
+    let total = tx.query_row(
+        "SELECT count(*) FROM legacy_record WHERE revision=?1",
+        [revision],
+        |row| row.get::<_, i64>(0),
+    )?;
+    ensure!(
+        usize::try_from(total)? == snapshot.tables.values().map(Vec::len).sum::<usize>(),
+        "Unexpected source inventory"
+    );
+    for (name, rows) in &snapshot.tables {
+        let mut select = tx.prepare(
+            "SELECT id,body FROM legacy_record WHERE revision=?1 AND kind=?2 ORDER BY id",
+        )?;
+        let mut result = select.query(params![revision, name])?;
+        for row in rows {
+            let saved = result.next()?.context("Missing migration row")?;
+            ensure!(
+                saved.get::<_, String>(0)? == field(row, "id")?
+                    && saved.get::<_, String>(1)? == serde_json::to_string(row)?,
+                "Migration verification failed"
+            );
+        }
+        ensure!(result.next()?.is_none(), "Migration count mismatch");
+    }
+    ensure!(
+        tx.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? == "ok",
+        "Integrity check failed"
+    );
+    Ok(())
 }

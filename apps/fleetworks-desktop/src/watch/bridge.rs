@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use fleetworks_contracts::context::RegisteredContext;
-use fleetworks_contracts::watch::{Command, WindowFrame, WindowReply, WindowRequest};
-use fleetworks_contracts::Client;
+use fleetworks_contracts::watch::{Command, Observation, WindowFrame, WindowReply, WindowRequest};
+use fleetworks_contracts::{Client, ClientError};
 use fleetworks_launch::{bridge_socket, preferences, registry, verified_entry, Product};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -188,12 +188,26 @@ impl State {
             return;
         };
         let epoch = self.connection.epoch;
+        let revision = self.watch.revision;
         let task = services.runtime.spawn(async move {
-            let Ok(row) = client.watch_observation(id).await else {
+            // Never refresh the age or the scope of a previously cached snapshot
+            // based solely on a successful read of one observation.
+            let Ok(snapshot) = client.watch(&Command::Status).await else {
                 return;
             };
+            let exact = if snapshot.observations.iter().any(|row| row.id == id) {
+                None
+            } else {
+                let Ok(row) = client.watch_observation(id).await else {
+                    return;
+                };
+                Some(row)
+            };
+            let received = std::time::Instant::now();
             ui.update(move |state, tx| {
                 if state.connection.epoch != epoch
+                    || received.elapsed() >= Duration::from_secs_f64(super::STALE_SECONDS)
+                    || state.watch.revision != revision
                     || state.registration.context.as_ref() != Some(&context)
                     || !state.watch_supported()
                     || !state.supports_vigil_assistant()
@@ -206,7 +220,8 @@ impl State {
                     state.open_workspace_route(WorkspaceRoute::Assistant, tx);
                     state.watch.reset_exact();
                     state.watch.scope = Some(context.clone());
-                    state.watch.exact_observation = Some(row);
+                    state.watch.snapshot = Some(snapshot);
+                    state.watch.exact_observation = exact;
                     state.watch.received_at = Some(state.clock);
                     state.watch.error = None;
                     if state.ask_vigil_assistant(id, tx) {
@@ -284,7 +299,7 @@ impl Session<'_> {
         *owned &= snapshot.enabled && !matches!(command, Command::WindowStop { .. });
         let exact = match selected {
             Some(id) if !snapshot.observations.iter().any(|row| row.id == id) => {
-                self.client.watch_observation(id).await.ok()
+                retained_record(self.client.watch_observation(id).await)?
             }
             _ => None,
         };
@@ -304,4 +319,30 @@ impl Session<'_> {
 
 fn allowed(prefs: &serde_json::Value, key: &str) -> bool {
     prefs.get(key).is_none_or(|setting| setting == true)
+}
+
+/// Only an expired record is a coverage gap. A transport or permission
+/// failure after fetching the snapshot invalidates that whole reply.
+fn retained_record(
+    record: Result<Observation, ClientError>,
+) -> Result<Option<Observation>, ClientError> {
+    match record {
+        Ok(record) => Ok(Some(record)),
+        Err(ClientError::Status(404)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn permission_loss_is_not_a_missing_observation() {
+        assert!(matches!(
+            retained_record(Err(ClientError::Status(404))),
+            Ok(None)
+        ));
+        assert!(retained_record(Err(ClientError::Status(403))).is_err());
+        assert!(retained_record(Err(ClientError::Timeout)).is_err());
+    }
 }

@@ -2,7 +2,7 @@
 //! Disconnects never replay a pending write or restart an observation session.
 use std::os::unix::fs::MetadataExt;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use fleetworks_contracts::watch::{WindowFrame, WindowReply};
@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 pub struct Connection {
     pub requests: SyncSender<WindowFrame>,
-    pub replies: Receiver<Option<WindowReply>>,
+    pub replies: Receiver<Option<(Instant, WindowReply)>>,
 }
 
 impl Connection {
@@ -40,7 +40,10 @@ impl Connection {
                     if reply.is_none() {
                         stream = None;
                     }
-                    if output.send(reply).is_err() {
+                    if output
+                        .send(reply.map(|value| (Instant::now(), value)))
+                        .is_err()
+                    {
                         break;
                     }
                 }

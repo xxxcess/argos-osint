@@ -59,7 +59,7 @@ function contrast(foreground: string, background: string): number {
 describe("Fleetworks palette compositing contracts (rendered verification remains separate)", () => {
   it("shares native logo anchors without making either build run the other toolchain", () => {
     const native = readFileSync(
-      new URL("../../../apps/fleetworks-desktop/src/theme.rs", import.meta.url),
+      new URL("../../../crates/fleetworks-ui/src/theme.rs", import.meta.url),
       "utf8",
     );
     const anchors = {

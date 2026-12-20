@@ -129,7 +129,7 @@ The complete reproducible palette, smoked/frosted glass tiers, liquid-metal rim 
 
 ### Existing implementation to adapt
 
-The audited [`theme.rs`](../../../apps/fleetworks-desktop/src/theme.rs) still contains warm ivory/gold tokens; [`material.rs`](../../../apps/fleetworks-desktop/src/material.rs) implements reflective `MetalFinish` variants, `luminous_card`, `interactive_tile`, `apply_liquid_metal`, `configure_kit`, `skeleton_block` and `compact_toolbar`. `ActionButton` and status/metric/skeleton helpers live in [`ui_components.rs`](../../../apps/fleetworks-desktop/src/ui_components.rs). Reuse these shared ownership points; their names are not exceptions to the target.
+The audited [`theme.rs`](../../../crates/fleetworks-ui/src/theme.rs) still contains warm ivory/gold tokens; [`material.rs`](../../../apps/fleetworks-desktop/src/material.rs) implements reflective `MetalFinish` variants, `luminous_card`, `interactive_tile`, `apply_liquid_metal`, `configure_kit`, `skeleton_block` and `compact_toolbar`. `ActionButton` and status/metric/skeleton helpers live in [`ui_components.rs`](../../../apps/fleetworks-desktop/src/ui_components.rs). Reuse these shared ownership points; their names are not exceptions to the target.
 
 Baseline `app.rs` updates `State::pointer_offset` and `shadow_offset` using a fixed `1180×780` reference. Material layers include specular/pointer glow, cursor shadows, hover sheen, spring/press effects and `LoopSpec::slide` loading bands. These are source facts to replace or remove in implementation, not recipes to reproduce. Do not retain a fixed-pixel pointer-lighting system under the new theme.
 
@@ -143,7 +143,7 @@ Source status, not visual or runtime approval. Items below not listed here remai
 
 | Area | Implemented in code | Still target work |
 | --- | --- | --- |
-| Tokens | [`theme.rs`](../../../apps/fleetworks-desktop/src/theme.rs) carries the exact [theme.md](../../design/matte-canvas/theme.md) values; web `colors` and `intelColors` mirror them and `palette-contrast.test.ts` checks the pair. | Disabled-text role in web, extra chart series. |
+| Tokens | [`theme.rs`](../../../crates/fleetworks-ui/src/theme.rs) carries the exact [theme.md](../../design/matte-canvas/theme.md) values; web `colors` and `intelColors` mirror them and `palette-contrast.test.ts` checks the pair. | Disabled-text role in web, extra chart series. |
 | Materials | `GlassSurface` sets the tint and static rim for chrome, grouped panels, routine controls, the Assistant composer and overlays. Repeated cards use translucent paint within the surrounding layer. Web `Panel` and `Frame` use the shared glass attributes and CSS material recipes. Opaque preferences keep functional borders and the same bounds. | Renderer support determines where same-window backdrop blur is available. |
 | Action texture | `MetalFinish::{Fractured, FracturedConfirm, FracturedDanger}` (cyan Submit/Create/Connect, mint Confirm, rose Delete) paint the committed crescent-rock tile (`assets/brand/rock/`, loaded by `rock.rs`; see [theme](../../design/matte-canvas/theme.md#the-committed-crescent-tile-implemented)) as a clipped child layer over the action's tinted glass fill. The default texture opacity is 0.12 and disabled opacity is 0.04. | Rune applies pressed shading to the button fill. |
 | Loading | `skeleton_block` and busy buttons use the steady `#27313B` base and one `#A9C8D9` band (alpha 0.06, 20 % width) on a 1.6 s cycle; web `Skeleton` no longer pulses. | Pause when hidden or unfocused. |

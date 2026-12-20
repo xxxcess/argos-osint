@@ -10,6 +10,8 @@ Vigil is the product name; `watch` remains the implementation identifier.
 
 Start the Embedded companion and register the workstation. Open **Vigil** from the app launcher, review coverage, then choose **Start Vigil** and confirm. Opening the app or the collection never turns collection on. The registered native client uses [private IPC](../../../crates/argos-osint-api/src/watch_dispatch.rs). Reading requires workstation activity access. Starting, stopping, reviewing warnings and changing provider access require backend maintenance permission. Collection ends when stopped, the companion shuts down, or the registration fails revalidation. Restarting requires a new opt-in.
 
+The combined workstation view uses the same scope and retention settings. Confirmation applies only to the scope shown. Leaving that view ends lease renewal. Changing the scope requires a new confirmation. To use provider checks, enable them in Venture settings and approve the individual request.
+
 ## Standalone window
 
 The optional [Vigil executable](../../../apps/fleetworks-vigil/src/main.rs) has its own Current, Files, Network, Tools and Studio views. From **Venture → Applications**, open Vigil in the same registered Embedded workspace. The [Venture broker](../../../apps/fleetworks-desktop/src/watch/bridge.rs) checks the local account and installed executable before forwarding typed requests. Direct launches without an active registered connection offer **Retry**. Connecting or opening a record never starts observation.

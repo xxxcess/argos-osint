@@ -317,7 +317,7 @@ impl Session<'_> {
     }
 }
 
-fn allowed(prefs: &serde_json::Value, key: &str) -> bool {
+pub(super) fn allowed(prefs: &serde_json::Value, key: &str) -> bool {
     prefs.get(key).is_none_or(|setting| setting == true)
 }
 

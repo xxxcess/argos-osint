@@ -369,7 +369,17 @@ pub fn resolve_companion_binary(explicit_cli: Option<&Path>) -> Result<PathBuf, 
             "cannot resolve current desktop executable location: {error}"
         ))
     })?;
-    resolve_companion_near_exe(&current_exe)
+    // Keep combined installations paired with their own sibling. A minimal
+    // Venture build can discover its exact approved offline pack instead.
+    resolve_companion_near_exe(&current_exe).or_else(|missing| {
+        match fleetworks_updater::packs::installed() {
+            Ok(Some(path)) => validate_companion_executable(&path),
+            Ok(None) => Err(missing),
+            Err(_) => Err(LocalBackendError::BinaryUnavailable(
+                "Embedded pack unavailable or damaged. Reinstall it from Applications.".into(),
+            )),
+        }
+    })
 }
 
 pub(crate) fn resolve_companion_near_exe(current_exe: &Path) -> Result<PathBuf, LocalBackendError> {

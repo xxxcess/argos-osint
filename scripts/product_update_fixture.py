@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 from zipfile import ZipFile
 
-from test_fleetworks_sign import SigningTests
-from fleetworks_sign import prepare
+from test_fleetworks_sign import SigningTests, pack_fixture
+from fleetworks_sign import prepare, pack_targets
 
 
 def fixture(base, release):
@@ -48,8 +48,16 @@ def fixture(base, release):
     output = base / f"release-{release}"
     prior = base / "release-1/metadata/targets.json" if release == 2 else None
     retain = ["bbk-1.0.1-x86_64-unknown-linux-gnu.zip"] if prior else []
+    extra = {}
+    if release == 1:
+        folders = pack_fixture(base, version, "a" * 40)
+        approved, _ = pack_targets("stable", folders)
+        for folder in folders:
+            for archive in folder.glob("*.zip"):
+                (base / archive.name).write_bytes(archive.read_bytes())
+        extra = dict(pack_dirs=folders, approved_packs_digest=hashlib.sha256(approved).hexdigest())
     prepare("stable", base, hashlib.sha256(inventory).hexdigest(), base, release, output,
-            trust=base, previous=prior, retain=retain)
+            trust=base, previous=prior, retain=retain, **extra)
     current = base / "repo"
     current.unlink(missing_ok=True)
     current.symlink_to(output, target_is_directory=True)

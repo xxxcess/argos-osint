@@ -34,6 +34,14 @@ The protected release owner verifies source revision, platform receipts and the 
 
 Pause keeps partial bytes by signed digest. Cancel discards partial downloads. Replacement needs the exclusive running lock across workspaces. The updater stages beside the current release, validates size, paths and digest, and runs the non-mutating health check before switching. Repair uses an authenticated download. A rollback needs the previous package to remain signed and compatible with the storage high-water mark. Uninstall removes managed software and preserves data. Never replace newer records with backups.
 
+## Optional Embedded and Assistant installation
+
+In a minimal Venture release, open **Applications → Downloads → Review packs**. Confirm both downloads to add local analytics and the Assistant model. This does not start Embedded, enable collection or submit a request. Restart Venture and choose **Start Embedded Backend** when ready. A workstation that already has a bundled companion keeps using that companion. The standalone player needs neither download.
+
+The [pack installer](../../../crates/fleetworks-updater/src/packs.rs) checks the signed channel inventory against Venture’s exact build and target, then validates the companion, model and dataset files in a new private directory. A single receipt switches future launches after both archives pass. A failed staging attempt leaves the previous receipt intact. Keep the old directory while a previous companion may still be running. Use the [release procedure](../../../scripts/PRODUCTS.md) for approval and signing.
+
+On Linux the desktop uses a static space backdrop when no GPU render device is visible or the selected Vulkan driver list contains only recognized software renderers. This avoids continuous background rendering. Reduced Motion still takes precedence.
+
 ## Qualification still required
 
 Validate the full workstation, authorization revocation, offline play, migration recovery and native shortcuts on clean Linux x86_64, Apple silicon and Intel Mac hosts. Record platform signing and first-launch evidence, package inventories, resource measurements, five comparable cold and warm builds, and independently verified downloads before enabling a public release. See [native verification](native-verification.md).

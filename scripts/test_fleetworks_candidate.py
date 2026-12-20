@@ -435,6 +435,29 @@ class NativeAppTests(unittest.TestCase):
                            version="0.2.1", target=target, revision="1" * 40, rune_revision="2" * 40,
                            runner=self.command_runner)
 
+    def test_macos_assistant_pack_carries_the_original_native_pins(self):
+        for target, cpu in (("x86_64-apple-darwin", 0x01000007), ("aarch64-apple-darwin", 0x0100000C)):
+            with self.subTest(target=target):
+                self.binary.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 3, 2, 0, 0, 0, 0) + b"native fixture")
+                pack, digests, _ = fixture_inbox_pack(self, target)
+                result = self.pack(target=target, companion_binary=self.binary,
+                                   inbox_pack_archive=pack, inbox_pack_digests=digests)
+                bundle = Path(result["app"])
+                output = self.root / target
+                path = "Contents/Resources/fleetworks-manifest.json"
+                receipt = fleetworks_packs.split(bundle, target, "1" * 40,
+                                                 sha256(bundle / path), output, archives=True)
+                with zipfile.ZipFile(output / receipt["archives"]["assistant"]["file"]) as archive:
+                    self.assertEqual(archive.read(path), (bundle / path).read_bytes())
+                    manifest = json.loads(archive.read(path))
+                    prefix = "Contents/Resources/inbox-qa-pack/"
+                    self.assertEqual(manifest["inbox_qa_pack"]["manifest_sha256"],
+                                     hashlib.sha256(archive.read(prefix + "manifest.json")).hexdigest())
+                    self.assertIn(prefix + qa_pack.WORKER, archive.namelist())
+                with zipfile.ZipFile(output / receipt["archives"]["embedded"]["file"]) as archive:
+                    self.assertNotIn(path, archive.namelist())
+                    self.assertIn("Contents/MacOS/argos-api-host", archive.namelist())
+
     def test_desktop_refresh_retains_the_hosted_companion_and_assistant(self):
         target = "x86_64-apple-darwin"
         pack, digests, _ = fixture_inbox_pack(self, target)
@@ -1015,11 +1038,31 @@ class LinuxNativeCandidateTests(unittest.TestCase):
                     self.assertEqual(archive.read(name), (bundle / name).read_bytes())
         self.assertTrue(names["assistant"].isdisjoint(names["embedded"]))
         self.assertIn("bin/argos-api-host", names["embedded"])
+        self.assertIn("share/fleetworks/fleetworks-manifest.json", names["assistant"])
+        self.assertEqual(receipt["files"]["share/fleetworks/fleetworks-manifest.json"]["sha256"],
+                         sha256(manifest))
         self.assertTrue(any(name.endswith("bin/fleetworks-assistant-bert") for name in names["assistant"]))
         (bundle / "bin/argos-api-host").write_bytes(b"damaged")
         with self.assertRaisesRegex(ValueError, "digest differs"):
             fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest), self.root / "bad", archives=True)
         self.assertFalse((self.root / "bad").exists())
+
+    def test_split_rejects_a_manifest_without_the_pinned_worker(self):
+        target = "x86_64-unknown-linux-gnu"
+        pack, digests, _ = fixture_inbox_pack(self, target)
+        result = self.pack(companion_binary=self.binary, inbox_pack_archive=pack,
+                           inbox_pack_digests=digests)
+        bundle = Path(result["app"])
+        manifest = bundle / "share/fleetworks/fleetworks-manifest.json"
+        data = json.loads(manifest.read_bytes())
+        worker = data["inbox_qa_pack"]["relative_path"] + "/" + qa_pack.WORKER
+        del data["files"][worker]
+        (bundle / worker).unlink()
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "declared Inbox pack inventory"):
+            fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest),
+                                   self.root / "empty", archives=True)
+        self.assertFalse((self.root / "empty").exists())
 
     def test_compiled_model_inventory_matches_the_companion_inputs(self):
         pack, digests, _ = fixture_inbox_pack(self, "x86_64-unknown-linux-gnu")

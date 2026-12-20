@@ -2,6 +2,7 @@
 //! No URI, executable path, environment credential or free-form command crosses this boundary.
 
 mod library;
+mod packs;
 mod preferences;
 
 use fleetworks_launch::{self as launch, Action, Instance, Intent, Product};
@@ -39,6 +40,8 @@ pub(crate) struct Venture {
     hub: Option<Product>,
     drawer: Option<Drawer>,
     confirm: Option<Operation>,
+    packs: packs::Packs,
+    review_packs: bool,
     restore: Option<String>,
     return_to: Option<Product>,
     workspace: String,
@@ -107,6 +110,7 @@ impl State {
             self.venture = Venture {
                 open,
                 primary: self.venture.primary.take(),
+                packs: std::mem::take(&mut self.venture.packs),
                 workspace: workspace.clone(),
                 ..Venture::default()
             };
@@ -146,6 +150,7 @@ impl State {
                 intent.action == Action::Open
                     || (intent.workspace == workspace
                         && PRODUCTS.contains(&intent.return_to)
+                        && !self.venture.review_packs
                         && !self.has_active_confirmation()
                         && (intent.action == Action::Settings
                             || (intent.action == Action::Assistant
@@ -238,6 +243,7 @@ impl State {
         self.venture.hub = None;
         self.venture.drawer = None;
         self.venture.confirm = None;
+        self.venture.review_packs = false;
         self.refresh_venture_catalog();
         tx.focus("venture-workstation", tx.by_keys() || tx.focus_visible());
     }
@@ -245,6 +251,7 @@ impl State {
     fn return_to_workstation(&mut self, tx: &mut Tx) {
         self.venture.open = false;
         self.venture.confirm = None;
+        self.venture.review_packs = false;
         let restore = self
             .venture
             .restore
@@ -260,7 +267,9 @@ impl State {
         if tx.key_repeat() {
             return true;
         }
-        if self.venture.confirm.take().is_some() {
+        if self.venture.review_packs {
+            self.cancel_pack_review(tx);
+        } else if self.venture.confirm.take().is_some() {
             tx.focus("venture-remove", true);
         } else if let Some(drawer) = self.venture.drawer.take() {
             tx.focus(
@@ -489,6 +498,13 @@ impl State {
 // Never pass untrusted network responses, paths, or verification diagnostics to Inbox.
 fn update_remedy(message: &str) -> Option<&'static str> {
     Some(match message {
+        "Install an approved Venture release first" | "Missing Developer ID team" => "Install an approved Venture release to enable workstation packs.",
+        "Embedded resources unavailable on this platform" => "No workstation packs are available for this OS and architecture.",
+        "Resource installation in progress" => "Another installation is in progress. Wait for it to finish, then retry.",
+        "Insufficient free space for both packs" => "Free disk space for both workstation packs, then retry.",
+        "Resource verification failed" | "Installed resources failed validation" | "Missing paired runtime" | "Missing resource directory" => "Resource verification failed. Check for a new release before retrying.",
+        "Incompatible resource inventory. Update Venture first." | "A matched Embedded and Assistant release is required" => "These packs do not match this Venture release. Check for a Venture update.",
+        "No approved resources" | "Wrong pack channel" => "No approved workstation packs are available on this channel. Check your release channel and retry.",
         "No previous version" => "There is no previous version to restore.",
         "Close the application before changing its installation" => "Close the app, then retry the change.",
         "Insufficient space for staged installation" => "Free disk space for the staged installation and retry.",

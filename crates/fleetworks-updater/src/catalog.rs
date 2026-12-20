@@ -139,7 +139,7 @@ fn check_os(min: &str) -> Result<()> {
     );
     Ok(())
 }
-fn target(repo: &Repository, name: &str) -> Result<tough::schema::Target> {
+pub(super) fn target(repo: &Repository, name: &str) -> Result<tough::schema::Target> {
     let key = TargetName::new(name)?;
     Ok(repo
         .targets()
@@ -158,6 +158,11 @@ pub async fn refresh(
     channel: &str,
     base: &Path,
 ) -> Result<(Repository, Package)> {
+    let (root, url) = source(channel)?;
+    load(product, channel, base, root, url).await
+}
+
+pub(super) fn source(channel: &str) -> Result<(&'static [u8], url::Url)> {
     let root: &[u8] = match channel {
         "stable" => include_bytes!(concat!(env!("OUT_DIR"), "/stable.root.json")),
         "dev" => include_bytes!(concat!(env!("OUT_DIR"), "/dev.root.json")),
@@ -165,7 +170,7 @@ pub async fn refresh(
         _ => anyhow::bail!("Unknown channel"),
     };
     let url = url::Url::parse(&format!("https://xxxcess.github.io/noziro/tuf/{channel}/"))?;
-    load(product, channel, base, root, url).await
+    Ok((root, url))
 }
 
 pub(super) async fn load(
@@ -175,17 +180,7 @@ pub(super) async fn load(
     root: &[u8],
     url: url::Url,
 ) -> Result<(Repository, Package)> {
-    ensure!(
-        !root.is_empty(),
-        "No trusted release root for {channel}. Installed apps remain available."
-    );
-    let cache = launch::private_dir(base.join("metadata").join(channel))?;
-    let guard = File::create(cache.join("refresh.lock"))?;
-    guard.lock()?;
-    let repo = RepositoryLoader::new(&root, url.join("metadata/")?, url.join("targets/")?)
-        .datastore(cache)
-        .load()
-        .await?;
+    let (repo, _lock) = repository(channel, base, root, url).await?;
     let name = "products.json";
     ensure!(
         target(&repo, name)?.length <= 4_194_304,
@@ -214,4 +209,24 @@ pub(super) async fn load(
         "Product metadata disagrees with signed target"
     );
     Ok((repo, package))
+}
+
+pub(super) async fn repository(
+    channel: &str,
+    base: &Path,
+    root: &[u8],
+    url: url::Url,
+) -> Result<(Repository, File)> {
+    ensure!(
+        !root.is_empty(),
+        "No trusted release root for {channel}. Installed apps remain available."
+    );
+    let cache = launch::private_dir(base.join("metadata").join(channel))?;
+    let guard = File::create(cache.join("refresh.lock"))?;
+    guard.lock()?;
+    let repo = RepositoryLoader::new(&root, url.join("metadata/")?, url.join("targets/")?)
+        .datastore(cache)
+        .load()
+        .await?;
+    Ok((repo, guard))
 }

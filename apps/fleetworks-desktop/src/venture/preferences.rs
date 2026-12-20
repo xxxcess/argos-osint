@@ -169,11 +169,13 @@ impl State {
         if self.fixture || self.venture.preferences.busy {
             return;
         }
-        if self
-            .venture
-            .products
-            .iter()
-            .any(|app| app.busy.is_some() || app.opening || app.paused)
+        if self.venture.packs.busy()
+            || self.venture.review_packs
+            || self
+                .venture
+                .products
+                .iter()
+                .any(|app| app.busy.is_some() || app.opening || app.paused)
         {
             self.venture.preferences.package_note =
                 Some("Finish or cancel current downloads and launches first.");

@@ -221,7 +221,11 @@ def main():
     verify_dependencies(args.product, listing)
     command = candidate.cargo_native_command(target, "release" if release else "debug", product=args.product,
                                              agent=True, implicit_host=True)
-    binary = candidate.cargo_executable(candidate._run_cargo(command, timeout=10800), name=name, package=name)
+    environment = os.environ.copy()
+    if args.product == "venture" and release:
+        environment.update(FLEETWORKS_PACK_REVISION=revision, FLEETWORKS_PACK_VERSION=version)
+    binary = candidate.cargo_executable(candidate._run_cargo(command, environment=environment,
+                                                            timeout=10800), name=name, package=name)
     package(args.output, binary, args.product, target, version, revision, release=release)
     (args.output / "dependencies.txt").write_text(listing)
 

@@ -2,6 +2,7 @@
 //! Run on a blocking worker. Launching installed software never needs a catalog.
 mod catalog;
 mod install;
+pub mod packs;
 use anyhow::{ensure, Context, Result};
 use fleetworks_launch::{self as launch, Product, Registry, Release};
 use futures_util::StreamExt;
@@ -50,20 +51,27 @@ fn remove_partial(base: &Path) -> Result<()> {
 }
 async fn download(
     base: &Path,
-    p: &catalog::Package,
+    signature: &str,
+    hash: &str,
+    bytes: u64,
+    url: String,
     mut report: impl FnMut(f32),
 ) -> Result<PathBuf> {
+    ensure!(
+        signature.ends_with(".zip") && !signature.contains(['/', '\\']),
+        "Invalid ZIP target"
+    );
     let dir = launch::private_dir(base.join("partial"))?;
-    let path = dir.join(&p.sha256);
+    let path = dir.join(hash);
     let mut out = File::options().create(true).append(true).open(&path)?;
     let offset = out.metadata()?.len();
-    ensure!(offset <= p.bytes, "Invalid partial archive");
-    if offset == p.bytes {
+    ensure!(offset <= bytes, "Invalid partial archive");
+    if offset == bytes {
         return Ok(path);
     }
     #[cfg(test)]
     if let Some(source) = std::env::var_os("FLEETWORKS_SIGNED_FIXTURE") {
-        let mut archive = File::open(PathBuf::from(source).join(&p.signature))?;
+        let mut archive = File::open(PathBuf::from(source).join(signature))?;
         use std::io::Seek;
         archive.seek(std::io::SeekFrom::Start(offset))?;
         std::io::copy(&mut archive, &mut out)?;
@@ -74,7 +82,7 @@ async fn download(
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .build()?;
-    let mut request = client.get(p.mirror());
+    let mut request = client.get(url);
     if offset > 0 {
         request = request.header("Range", format!("bytes={offset}-"));
     }
@@ -87,7 +95,7 @@ async fn download(
             .context("Missing range")?
             .to_str()?;
         ensure!(
-            range == format!("bytes {offset}-{}/{}", p.bytes - 1, p.bytes),
+            range == format!("bytes {offset}-{}/{}", bytes - 1, bytes),
             "Wrong range"
         );
     } else {
@@ -104,15 +112,15 @@ async fn download(
         control(base)?;
         let chunk = chunk?;
         total += chunk.len() as u64;
-        ensure!(total <= p.bytes, "Download too large");
+        ensure!(total <= bytes, "Download too large");
         out.write_all(&chunk)?;
         if tick.elapsed() >= Duration::from_millis(100) {
-            report(total as f32 / p.bytes as f32);
+            report(total as f32 / bytes as f32);
             tick = std::time::Instant::now();
         }
     }
     out.sync_all()?;
-    ensure!(total == p.bytes, "Download interrupted");
+    ensure!(total == bytes, "Download interrupted");
     Ok(path)
 }
 
@@ -235,10 +243,17 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     control(&base)?;
     status.message = "Downloading".into();
     progress(status.clone());
-    let archive = runtime.block_on(download(&base, &p, |fraction| {
-        status.fraction = fraction;
-        progress(status.clone());
-    }))?;
+    let archive = runtime.block_on(download(
+        &base,
+        &p.signature,
+        &p.sha256,
+        p.bytes,
+        p.mirror(),
+        |fraction| {
+            status.fraction = fraction;
+            progress(status.clone());
+        },
+    ))?;
     control(&base)?;
     status.message = "Verifying".into();
     progress(status.clone());
@@ -366,6 +381,7 @@ mod tests {
         let history = launch::data_dir(product, "local")?.join("history");
         fs::write(&history, b"saved")?;
         publish("1")?;
+        super::packs::test_offline_install(&base)?;
         assert_eq!(run(Operation::Install)?.installed.as_deref(), Some("1.0.1"));
         publish("2")?;
         assert_eq!(run(Operation::Update)?.installed.as_deref(), Some("1.0.2"));

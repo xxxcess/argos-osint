@@ -28,6 +28,7 @@ fn summary(product: Product) -> &'static str {
 }
 
 fn open_hub(state: &mut State, product: Product, tx: &mut Tx) {
+    state.venture.review_packs = false;
     state.venture.hub = Some(product);
     state.venture.drawer = None;
     state.venture.confirm = None;
@@ -290,6 +291,7 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
                     "Remove",
                     kit,
                     |state, tx| {
+                        state.venture.review_packs = false;
                         state.venture.confirm = Some(Operation::Uninstall);
                         tx.focus("venture-keep", true);
                         tx.scroll_into_view("venture-removal");
@@ -387,7 +389,8 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
             "Check for updates",
             kit,
             |state, _| state.refresh_venture_catalog(),
-        )),
+        ))
+        .child(super::packs::panel(state, kit)),
         prefs,
     )
 }
@@ -490,6 +493,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferen
                 state.venture.hub = None;
                 state.venture.confirm = None;
                 state.venture.drawer = None;
+                state.venture.review_packs = false;
                 tx.scroll_to("venture-main", 0.0, 0.0);
             })
             .border(1.0, theme::hex(theme::ACCENT)),
@@ -529,6 +533,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferen
                 ]
                 .map(|(drawer, key, label)| {
                     button::<State>(key, label, kit, move |state, _| {
+                        state.venture.review_packs = false;
                         state.venture.drawer =
                             (state.venture.drawer != Some(drawer)).then_some(drawer);
                     })

@@ -118,6 +118,83 @@ class PublicationTests(unittest.TestCase):
                 native_archive_sha256=native_digest,
             )))
 
+    def pack_payload(self, directory, plan):
+        packages = []
+        for target in release.INBOX_QA_TARGETS:
+            folder = directory / target
+            folder.mkdir()
+            for product in ("assistant", "embedded"):
+                path = folder / f"{product}-{plan['version']}-{target}.zip"
+                path.write_bytes(path.name.encode())
+                packages.append(dict(signature=path.name, version=plan["version"], revision=plan["head"],
+                                     target=target, product=product, bytes=path.stat().st_size,
+                                     sha256=release.sha256(path)))
+        path = directory / "packs.json"
+        path.write_text(json.dumps(dict(format=1, channel=plan["channel"], packages=packages)))
+        plan["pack_inventory_sha256"] = release.sha256(path)
+        return path
+
+    def test_pack_publication_requires_exact_set_and_review(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            plan = self.plan("dev")
+            path = self.pack_payload(directory, plan)
+            self.assertEqual(release.pack_payload(self.plan("dev"), directory), {})
+            self.assertEqual(len(release.pack_payload(plan, directory)), 7)
+            data = json.loads(path.read_bytes())
+            for changes in ({"pack_inventory_sha256": "b" * 64}, {"head": "c" * 40},
+                            {"channel": "stable"}, {"version": "1.2.4"}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    release.pack_payload({**plan, **changes}, directory)
+            first = next(directory.rglob("assistant-*.zip"))
+            extra = directory / "embedded-extra.zip"
+            extra.write_bytes(b"extra")
+            with self.assertRaises(ValueError):
+                release.pack_payload(plan, directory)
+            extra.unlink()
+            original = first.read_bytes()
+            first.write_bytes(b"!" * len(original))
+            with self.assertRaises(ValueError):
+                release.pack_payload(plan, directory)
+            first.unlink()
+            with self.assertRaises(ValueError):
+                release.pack_payload(plan, directory)
+            first.write_bytes(original)
+            data["packages"][-1] = data["packages"][0]
+            path.write_text(json.dumps(data))
+            plan["pack_inventory_sha256"] = release.sha256(path)
+            with self.assertRaises(ValueError):
+                release.pack_payload(plan, directory)
+
+    def test_pack_draft_repairs_only_missing_approved_zip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            plan = dict(self.plan(), image_targets=[])
+            self.pack_payload(directory, plan)
+            original = {name: path.read_bytes() for name, path in release.pack_payload(plan, directory).items()}
+            hashes = {name: release.hashlib.sha256(data).hexdigest() for name, data in original.items()}
+            original["release.json"] = json.dumps(dict(format=2, plan=plan, assets=hashes)).encode()
+            missing = next(name for name in original if name.startswith("embedded-"))
+            del original[missing]
+            info = dict(isDraft=True, targetCommitish=plan["head"], assets=[{"name": name} for name in original])
+            uploads = []
+
+            def run(*args, **kwargs):
+                if args[:3] == ("gh", "release", "download"):
+                    name = args[args.index("--pattern") + 1]
+                    (Path(args[-1]) / name).write_bytes(original[name])
+                if args[:3] == ("gh", "release", "upload"):
+                    uploads.extend(Path(name).name for name in args[4:])
+
+            with mock.patch.object(release, "run", side_effect=run), \
+                    mock.patch.object(release, "lookup_release", return_value=info), \
+                    mock.patch.object(release, "advance_channel", return_value=False):
+                with self.assertRaisesRegex(ValueError, "another source or selection"):
+                    release.load_existing(dict(plan, pack_inventory_sha256="b" * 64), info, directory)
+                release.publish(plan, directory)
+            self.assertEqual(uploads, [missing])
+            self.assertEqual(release.sha256(directory / "assets" / missing), hashes[missing])
+
     def test_failed_or_untrusted_plan_cannot_call_publish_tools(self):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(release, "run") as run:
             plan = self.plan()

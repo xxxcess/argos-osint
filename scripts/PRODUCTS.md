@@ -20,7 +20,21 @@ python3 scripts/fleetworks_packs.py --bundle "$BUNDLE" --target "$TARGET" \
   --revision "$SHA" --manifest-sha256 "$MANIFEST_SHA256" --output "$NEW_DIR" --archives
 ```
 
-Each file has one owner. These candidates still require separate authorization, installation support and platform qualification. Keep the recorded companion and Assistant worker versions paired.
+Each file has one owner. Each split preserves the checked native manifest alongside the Assistant worker. That manifest pins the worker and model files. Venture installs both archives together after separate approval and verifies their shared source, target and version. The optional packs require the same release version and exact revision as the installed Venture binary. The protected build sets these values when building Venture with `--release-version`. Debug builds cannot provision a pack. Keep combined releases available for offline deployment.
+
+## Optional resource approval
+
+Prepare both archives from each of the three verified, clean release bundles. Retain ownership.json beside each pair. Generate a review inventory in a fresh location with the offline signer.
+
+```sh
+python3 scripts/fleetworks_sign.py --channel "$CHANNEL" \
+  --pack-dir "$LINUX_PACKS" --pack-dir "$INTEL_PACKS" --pack-dir "$ARM_PACKS" \
+  --write-pack-inventory packs.json
+```
+
+Check the output against all three verified source receipts. Confirm the Developer ID and notarization of Mac executables on native hosts. Publish all six exact ZIPs as immutable assets of the matching engineering release before advertising the signed inventory. Pass the three identical `--pack-dir` options and `--approved-packs-digest` with the independently reviewed SHA-256 to the signing command below. Omitting both options omits pack authorization from the new metadata.
+
+Noziro checks the engineering release identity and each signed target before mirroring packs.json. The large archives stay on engineering Releases. A previous known-good installation can start offline even when new installations are unavailable. Test a damaged second archive and confirm the original active.json remains unchanged before qualification.
 
 ## Approval and signing
 
@@ -46,3 +60,7 @@ python3 scripts/fleetworks_sign.py --channel "$CHANNEL" --assets "$STAGED" \
 Use increasing metadata versions. Supply `--previous-targets` with the prior signed targets role for version checking. Add `--retain` once per explicitly approved rollback ZIP basename if previous binaries should remain eligible. Omit withdrawn targets. Root rotation accepts repeated `--rotation` inputs in consecutive order with old and new threshold signatures. To retain older packages across a targets key rotation, first renew the prior targets metadata under the new authorized keys.
 
 After independent release approval, deploy the fresh directory under `tuf/<channel>/` on engineering Pages. Keep prior versioned metadata and historical roots available. Publish timestamp last and renew before its 24-hour expiry. Follow the Noziro operations guide for mirroring and recovery. CI previews never receive production signing material or promote releases.
+
+### Optional offline pack publication
+
+Set `pack_inventory_sha256` in the trusted push plan to the independently reviewed digest of `packs.json`. Stage this file and its six ZIPs. The publisher checks the channel, version, revision and exact archive bytes again during draft recovery. Omit the field to leave pack publication disabled.

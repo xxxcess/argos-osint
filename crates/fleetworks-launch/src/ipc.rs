@@ -10,7 +10,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
@@ -61,19 +61,23 @@ fn deliver(mut stream: UnixStream, intent: &Intent) -> Result<()> {
     authenticate(&stream)?;
     serde_json::to_writer(&stream, intent)?;
     stream.shutdown(Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut ack = [0; 32];
-    stream.read_exact(&mut ack)?;
+    stream
+        .read_exact(&mut ack)
+        .context("Application unavailable. Retry or open Diagnostics")?;
     ensure!(
         ack == intent.request_id.as_bytes(),
         "Product did not acknowledge the launch request"
     );
     Ok(())
 }
+type Pending = (Intent, mpsc::Sender<bool>);
 fn receive(
     mut stream: UnixStream,
     product: Product,
     workspace: &str,
-    queue: &Mutex<VecDeque<Intent>>,
+    queue: &Mutex<VecDeque<Pending>>,
     seen: &mut VecDeque<String>,
 ) -> Result<()> {
     authenticate(&stream)?;
@@ -88,7 +92,15 @@ fn receive(
             .lock()
             .map_err(|_| anyhow::anyhow!("Listener unavailable"))?;
         ensure!(pending.len() < 32, "Application is busy");
-        pending.push_back(intent);
+        // Binding the socket alone is insufficient. Wait for the application
+        // event loop to accept this request before acknowledging readiness.
+        let (send, ready) = mpsc::channel();
+        pending.push_back((intent, send));
+        drop(pending);
+        ensure!(
+            ready.recv_timeout(Duration::from_secs(4))?,
+            "Request declined"
+        );
         if seen.len() >= 128 {
             seen.pop_front();
         }
@@ -100,7 +112,7 @@ fn receive(
 /// Held for the lifetime of a product window.
 pub struct Instance {
     workspace: String,
-    queue: Arc<Mutex<VecDeque<Intent>>>,
+    queue: Arc<Mutex<VecDeque<Pending>>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     socket: PathBuf,
@@ -112,7 +124,16 @@ impl Instance {
         &self.workspace
     }
     pub fn poll(&self) -> Option<Intent> {
-        self.queue.lock().ok()?.pop_front()
+        self.poll_if(|_| true)
+    }
+    pub fn poll_if(&self, accept: impl Fn(&Intent) -> bool) -> Option<Intent> {
+        loop {
+            let (intent, ready) = self.queue.lock().ok()?.pop_front()?;
+            let allowed = accept(&intent);
+            if ready.send(allowed).is_ok() && allowed {
+                return Some(intent);
+            }
+        }
     }
     pub fn listen(product: Product, workspace: &str) -> Result<Self> {
         let dir = data_dir(product, workspace)?;
@@ -194,6 +215,9 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.clear();
+        }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();

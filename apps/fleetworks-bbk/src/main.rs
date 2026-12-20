@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use fleetworks_bbk_contracts::{Cell, Command, Controller, SessionStatus};
-use fleetworks_launch::{Action, Instance, Product};
+use fleetworks_launch::{Action, Instance, Intent, Product};
 use rune::{App, AppHandle, AppSpec, Key, Tx};
 
 use game::{Input, Setup};
@@ -130,9 +130,10 @@ impl State {
 
     fn show(&mut self, id: &str, revision: Option<u64>, replay: bool) -> Result<()> {
         let mut position = self.store()?.load(id, revision)?;
-        if !replay && position.frame.state.status != SessionStatus::Finished {
+        if !replay {
             ensure!(
                 revision.is_none()
+                    && position.frame.state.status != SessionStatus::Finished
                     && position.summary.resumable
                     && position.summary.perspectives == 3
                     && position.frame.state.is_classic(),
@@ -144,13 +145,19 @@ impl State {
                 position = self.store()?.load(id, None)?;
             }
         }
+        self.present(position, replay);
+        Ok(())
+    }
+
+    fn present(&mut self, position: Position, replay: bool) {
+        let id = &position.summary.id;
         let game = &position.frame.state;
         self.selected = None;
         self.pending = None;
         self.explain = false;
         if replay {
             if self.screen != Screen::Replay
-                || self.position.as_ref().is_none_or(|p| p.summary.id != id)
+                || self.position.as_ref().is_none_or(|p| &p.summary.id != id)
             {
                 self.observer = None;
             }
@@ -160,7 +167,18 @@ impl State {
             self.screen = Screen::Live;
         }
         self.position = Some(position);
-        Ok(())
+    }
+
+    fn handle_intent(&mut self, intent: &Intent, workspace: &str) -> Result<()> {
+        // Validate again after queueing, before a paused session can be resumed.
+        intent.validate(Product::Bbk, workspace)?;
+        match (intent.action, intent.record.as_deref()) {
+            (Action::Resume, Some(id)) => self.show(id, None, false),
+            (Action::Review | Action::Studio, Some(id)) => self.show(id, None, true),
+            (Action::Studio, None) => self.history(0, false),
+            (Action::Open, None) => Ok(()),
+            _ => anyhow::bail!("Unsupported BBK request"),
+        }
     }
 
     fn submit(&mut self, id: &str, revision: u64, input: Input) -> Result<()> {
@@ -170,7 +188,9 @@ impl State {
             "Open a live match before playing"
         );
         self.store()?.submit(id, revision, input)?;
-        self.show(id, None, false)?;
+        // The final command may have just made this match read-only.
+        let latest = self.store()?.load(id, None)?;
+        self.present(latest, false);
         if self.audio
             && self.instance.is_some()
             && self
@@ -203,11 +223,20 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             if let Some(handle) = &state.handle {
                 handle.focus();
             }
-            if matches!(intent.action, Action::Review | Action::Studio) {
-                state.run(|s| match intent.record {
-                    Some(id) => s.show(&id, None, true),
-                    None => s.history(0, false),
-                });
+            if intent.action != Action::Open {
+                let workspace = instance.workspace().to_owned();
+                state.run(|s| s.handle_intent(&intent, &workspace));
+                if state.error.is_none() {
+                    tx.scroll_to_y("bbk-scroll", 0.);
+                    tx.focus(
+                        if state.position.is_some() {
+                            "board"
+                        } else {
+                            "studio"
+                        },
+                        true,
+                    );
+                }
             }
             return true;
         }

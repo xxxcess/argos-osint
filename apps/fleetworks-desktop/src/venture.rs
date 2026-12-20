@@ -141,12 +141,29 @@ impl State {
                 app.ready = ready;
             }
         }
+        let receive = |instance: &Instance| {
+            instance.poll_if(|intent| {
+                intent.action == Action::Open
+                    || (intent.workspace == workspace
+                        && PRODUCTS.contains(&intent.return_to)
+                        && !self.has_active_confirmation()
+                        && (intent.action == Action::Settings
+                            || (intent.action == Action::Assistant
+                                && intent.return_to == Product::Vigil
+                                && self.connected()
+                                && intent
+                                    .record
+                                    .as_deref()
+                                    .and_then(|id| id.parse::<u64>().ok())
+                                    .is_some_and(|id| id > 0))))
+            })
+        };
         let Some(intent) = self
             .venture
             .listener
             .as_ref()
-            .and_then(Instance::poll)
-            .or_else(|| self.venture.primary.as_ref().and_then(Instance::poll))
+            .and_then(receive)
+            .or_else(|| self.venture.primary.as_ref().and_then(receive))
         else {
             return changed;
         };
@@ -155,13 +172,6 @@ impl State {
                 ui.focus();
             }
             return true;
-        }
-        if intent.workspace != workspace
-            || intent.product != Product::Venture
-            || !PRODUCTS.contains(&intent.return_to)
-            || self.has_active_confirmation()
-        {
-            return false;
         }
         if let Some(ui) = self.services.as_ref().and_then(|s| s.ui.get()) {
             ui.focus();
@@ -282,6 +292,19 @@ impl State {
             Action::Open
         };
         self.launch_app(product, action, record);
+        true
+    }
+
+    pub(crate) fn handoff_bbk_play(&mut self, session: Option<String>) -> bool {
+        if !self.venture.app(Product::Bbk).migrated {
+            return false;
+        }
+        let action = if session.is_some() {
+            Action::Resume
+        } else {
+            Action::Open
+        };
+        self.launch_app(Product::Bbk, action, session);
         true
     }
 

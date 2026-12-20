@@ -57,6 +57,8 @@ pub enum Action {
     Open,
     Studio,
     Review,
+    /// Open the current live BBK head, never a recorded revision.
+    Resume,
     Settings,
     Assistant,
 }
@@ -137,6 +139,11 @@ impl Intent {
             Action::Open => self.record.is_none(),
             Action::Studio => product != Product::Venture,
             Action::Review => product != Product::Venture && self.record.is_some(),
+            Action::Resume => {
+                product == Product::Bbk
+                    && self.record.is_some()
+                    && self.return_to == Product::Venture
+            }
             Action::Settings => product == Product::Venture,
             Action::Assistant => product == Product::Venture && self.record.is_some(),
         };
@@ -334,6 +341,21 @@ pub fn running(product: Product, workspace: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Action, Intent, Product};
+    #[test]
+    fn resume_requires_a_bbk_record_in_the_same_workspace() -> anyhow::Result<()> {
+        let resume = Intent::new(Product::Bbk, "work", Action::Resume, Some("game-1".into()))?;
+        let wire = serde_json::to_vec(&resume)?;
+        let received: Intent = serde_json::from_slice(&wire)?;
+        assert_eq!(received.action, Action::Resume);
+        received.validate(Product::Bbk, "work")?;
+        assert!(received.validate(Product::Bbk, "other").is_err());
+        assert!(Intent::new(Product::Bbk, "work", Action::Resume, None).is_err());
+        for product in [Product::Vigil, Product::Venture] {
+            assert!(Intent::new(product, "work", Action::Resume, Some("game-1".into())).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_stale_wrong_scope_and_arbitrary_paths() -> anyhow::Result<()> {
         let mut intent = Intent::new(

@@ -808,16 +808,13 @@ impl State {
 
     /// Open a new game or resume a saved session.
     pub(crate) fn open_bbk(&mut self, resume: Option<String>, tx: &mut rune::Tx) {
+        if self.handoff_bbk_play(resume.clone()) {
+            return;
+        }
         let launchable = listed_apps(&self.bbk.apps)
             .iter()
             .any(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID);
         if !launchable {
-            return;
-        }
-        if self.handoff_app(
-            crate::workspace_navigation::WorkspaceRoute::Bbk,
-            resume.clone(),
-        ) {
             return;
         }
         self.bbk.launched_from_resume = resume.is_some();
@@ -1022,10 +1019,7 @@ impl State {
     }
 
     pub(crate) fn bbk_load_session(&mut self, session: String) {
-        if self.handoff_app(
-            crate::workspace_navigation::WorkspaceRoute::Bbk,
-            Some(session.clone()),
-        ) {
+        if self.handoff_bbk_play(Some(session.clone())) {
             return;
         }
         let viewer = self.bbk.viewer();

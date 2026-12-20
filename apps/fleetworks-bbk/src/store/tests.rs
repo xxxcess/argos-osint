@@ -188,3 +188,44 @@ fn legacy_rules_stay_versioned_and_control_is_read_only() -> Result<()> {
     assert!(game::transition(&state, 1, Input::Play(Command::EndTurn)).is_err());
     Ok(())
 }
+
+#[test]
+fn resume_handoff_restores_only_the_authorized_live_head() -> Result<()> {
+    use fleetworks_launch::{Action, Intent, Product};
+
+    let mut state = State::empty();
+    state.db = Some(memory()?);
+    let mut frame = state.setup.start(42)?;
+    (frame.state, frame.events) = frame.state.pause().unwrap();
+    let paused = frame.state.revision;
+    state.store()?.insert("game-1", &frame)?;
+    let resume = Intent::new(Product::Bbk, "local", Action::Resume, Some("game-1".into()))?;
+    let review = Intent::new(Product::Bbk, "local", Action::Review, Some("game-1".into()))?;
+    state.handle_intent(&review, "local")?;
+    assert!(state.screen == Screen::Replay);
+    assert!(state.handle_intent(&resume, "other").is_err());
+    assert_eq!(state.store()?.load("game-1", None)?.summary.head, paused);
+    state.handle_intent(&resume, "local")?;
+    assert!(state.screen == Screen::Live);
+    let head = state.position.as_ref().unwrap();
+    assert_eq!(head.frame.state.status, SessionStatus::Active);
+    assert_eq!(head.summary.head, paused + 1);
+    state.show("game-1", Some(paused), true)?;
+    state.handle_intent(&resume, "local")?;
+    assert_eq!(
+        state.position.as_ref().unwrap().frame.state.revision,
+        paused + 1
+    );
+    state.history(0, false)?;
+    state
+        .store()?
+        .0
+        .execute("UPDATE matches SET perspectives=1", [])?;
+    assert!(state.handle_intent(&resume, "local").is_err());
+    assert!(state.screen == Screen::History);
+    assert_eq!(
+        state.store()?.load("game-1", None)?.summary.head,
+        paused + 1
+    );
+    Ok(())
+}

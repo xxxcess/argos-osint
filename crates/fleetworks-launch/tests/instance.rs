@@ -18,12 +18,33 @@ fn private_instance() -> anyhow::Result<()> {
     let window = Instance::listen(product, "isolated")?;
     assert!(Instance::listen(product, "isolated").is_err());
     let intent = Intent::new(product, "isolated", Action::Studio, None)?;
-    launch::launch(intent.clone())?;
-    launch::launch(intent.clone())?;
+    let request = intent.clone();
+    let launch = std::thread::spawn(move || launch::launch(request));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !launch.is_finished(),
+        "listener acknowledged before polling"
+    );
+    let received = (0..100).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        window.poll()
+    });
     assert_eq!(
-        window.poll().expect("first intent").request_id,
+        received.expect("first intent").request_id,
         intent.request_id
     );
+    launch.join().unwrap()?;
+    launch::launch(intent.clone())?;
+    let denied = Intent::new(product, "isolated", Action::Open, None)?;
+    let sender = std::thread::spawn(move || launch::launch(denied));
+    for _ in 0..100 {
+        if sender.is_finished() {
+            break;
+        }
+        assert!(window.poll_if(|_| false).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(sender.join().unwrap().is_err());
     assert!(window.poll().is_none());
     let chooser = tempfile::tempdir()?;
     assert!(launch::set_install_root(chooser.path()).is_err());

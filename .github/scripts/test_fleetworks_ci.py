@@ -302,6 +302,14 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIn("REVIEW_PROVIDER:", scope)
         self.assertIn("REVIEW_IMAGE_BUILDER:", scope)
 
+    def test_linux_candidate_upload_preserves_the_precompressed_bundle_and_sidecars(self):
+        job = self.job("fleetworks-native-linux.yml", "native_linux")
+        upload = job.split("- name: Upload Linux native candidate archive", 1)[1].split("- name:", 1)[0]
+        self.assertIn("compression-level: 0", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        for suffix in ("tar.gz", "tar.gz.sha256", "manifest.json"):
+            self.assertIn(f"/linux-native-dist/Fleetworks-*.{suffix}\n", upload)
+
     def test_mac_artifacts_still_gate_packaged_qa_and_required_checks(self):
         mac_qa = self.job("fleetworks.yml", "inbox_qa_embedded_macos")
         self.assertIn("needs: [scope, gsd_ui_macos]", mac_qa)

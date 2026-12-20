@@ -55,6 +55,16 @@ class SourceQuickStartTest(unittest.TestCase):
         (output / launcher.native.NATIVE_MANIFEST).write_text(json.dumps(self.receipt))
         return app
 
+    def test_bundle_size_counts_nested_files_without_following_links(self):
+        nested = self.app / "Contents" / "Resources"
+        nested.mkdir(parents=True)
+        (nested / ".hidden").write_bytes(b"tiny")
+        (nested / "empty").touch()
+        (nested / "cycle").symlink_to(self.app, target_is_directory=True)
+        (nested / "alias").symlink_to(self.app / "fixture")
+        (nested / "missing").symlink_to(self.app / "absent")
+        self.assertEqual(launcher._directory_bytes(self.app), len(b"oldtiny"))
+
     def prepare_source(self):
         return launcher.prepare_source(self.target, self.output, self.app, self.receipt,
                                        launcher.REPOSITORY, "debug", self.profile, self.run)

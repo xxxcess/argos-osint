@@ -778,7 +778,18 @@ def exchange_bundles(staged, output):
 
 
 def _directory_bytes(directory):
-    return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file() and not path.is_symlink())
+    # Only count regular files. Keep one directory handle open at a time.
+    pending = [directory]
+    total = 0
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+    return total
 
 
 def backup_bundle(output, backup_dir, target):

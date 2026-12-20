@@ -3,11 +3,39 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
+
 from encode_policy import matches, sampled
-from train_policy import evaluate, gates, read, training_targets, validate
+from train_policy import batch, forward, evaluate, gates, read, training_targets, validate
 
 
 class TrainingTests(unittest.TestCase):
+    def test_sampled_gradients_ignore_padding_in_unequal_sets(self):
+        rng = np.random.default_rng(42)
+        examples = []
+        for count in (1, 3):
+            fields = dict(lens="entity_link_review", columns=rng.random((count, 12)),
+                          pairs=rng.random((4 - count, 4)))
+            examples.append(dict(useful=count == 1, input=dict(fields=fields, context=[0.] * 5)))
+        data = batch([dict(examples=examples)])
+        params = {}
+        for key, size, width in (("columns", 12, 16), ("pairs", 4, 16),
+                                 ("hidden", 39, 16), ("scorer", 16, 1)):
+            params[key] = rng.uniform(.01, .05, (size, width))
+            params[key + "_bias"] = np.full(width, .05)
+        scores, grads = forward(params, data, train=True)
+        for i, example in enumerate(examples):
+            single = batch([dict(examples=[example])])
+            np.testing.assert_allclose(forward(params, single), scores[i:i+1], rtol=1e-12)
+        for key, weights in params.items():
+            values = []
+            for shift in (1e-5, -1e-5):
+                changed = weights.copy()
+                changed.flat[0] += shift
+                logits = forward({**params, key: changed}, data)
+                values.append(np.mean(np.logaddexp(0, logits) - data[-1] * logits))
+            self.assertAlmostEqual(grads[key].flat[0], (values[0] - values[1]) / 2e-5, places=7)
+
     def test_guarded_splits(self):
         case = sampled(0)
         row = dict(seed=0, split=case.split, rows=case.size, examples=[])

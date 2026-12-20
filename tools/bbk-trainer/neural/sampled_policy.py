@@ -102,7 +102,9 @@ def forward(params, data, train=False):
 
     branches = {"columns": columns, "pairs": pairs}
     enc = {key: np.maximum(0, layer(key, x)) for key, (x, _) in branches.items()}
-    pooled = [(enc[key] * weights).sum(axis=1) for key, (_, weights) in branches.items()]
+    # Contract the set axis directly instead of allocating a weighted copy.
+    pooled = [np.einsum("bsw,bs->bw", enc[key], weights[..., 0])
+              for key, (_, weights) in branches.items()]
     inputs = np.concatenate([*pooled, aux], axis=1)
     hidden = np.maximum(0, layer("hidden", inputs))
     scores = layer("scorer", hidden).ravel()
@@ -110,18 +112,20 @@ def forward(params, data, train=False):
         return scores
 
     grads = {}
-    def backward(key, x, delta):
+    def backward(key, x, delta, *, propagate=True):
         d = delta.reshape(-1, delta.shape[-1])
         grads[key] = x.reshape(-1, x.shape[-1]).T @ d
         grads[key + "_bias"] = d.sum(axis=0)
-        return delta @ params[key].T
+        if propagate:
+            return delta @ params[key].T
 
     delta = (1 / (1 + np.exp(-scores)) - labels)[:, None] / len(scores)
     d_hidden = backward("scorer", hidden, delta) * (hidden > 0)
     d_inputs = backward("hidden", inputs, d_hidden)
     for i, (key, (x, weights)) in enumerate(branches.items()):
         dx = d_inputs[:, None, i * WIDTH:(i + 1) * WIDTH] * weights
-        backward(key, x, dx * (enc[key] > 0))
+        # Columns and pairs are fixed inputs, so only parameter gradients are needed.
+        backward(key, x, dx * (enc[key] > 0), propagate=False)
     return scores, grads
 
 

@@ -83,6 +83,10 @@ impl Controller {
         }
     }
 
+    fn window_lease(&self) -> Option<&WindowLease> {
+        self.worker.as_ref()?.lease.as_deref()
+    }
+
     fn active(&self) -> bool {
         self.worker.as_ref().is_some_and(|worker| {
             !worker.task.is_finished() && worker.lease.as_ref().is_none_or(|lease| lease.alive())
@@ -243,28 +247,22 @@ impl LocalGateway {
                     )
                     .await;
             }
-            Command::WindowPulse { lease } => {
+            Command::WindowPulse { lease }
                 if !current.active()
                     || !current
-                        .worker
-                        .as_ref()
-                        .and_then(|worker| worker.lease.as_ref())
-                        .is_some_and(|owner| owner.pulse(*lease))
-                {
-                    return Err(DispatchError::bad_request(
-                        "Vigil session ended. Confirm scope again.",
-                    ));
-                }
+                        .window_lease()
+                        .is_some_and(|owner| owner.pulse(*lease)) =>
+            {
+                return Err(DispatchError::bad_request(
+                    "Vigil session ended. Confirm scope again.",
+                ));
             }
-            Command::WindowStop { lease } => {
+            Command::WindowStop { lease }
                 if current
-                    .worker
-                    .as_ref()
-                    .and_then(|worker| worker.lease.as_ref())
-                    .is_some_and(|owner| owner.id == *lease)
-                {
-                    current.stop().await;
-                }
+                    .window_lease()
+                    .is_some_and(|owner| owner.id == *lease) =>
+            {
+                current.stop().await;
             }
             Command::Stop => current.stop().await,
             _ => {}

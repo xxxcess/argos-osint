@@ -1,0 +1,52 @@
+"""Create a temporary offline Linux updater fixture with disposable keys."""
+import hashlib
+import json
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+from test_fleetworks_sign import SigningTests
+from fleetworks_sign import prepare
+
+
+def fixture(base, release):
+    version = f"1.0.{release}"
+    root = base / "stable.root.json"
+    if not root.exists():
+        helper = SigningTests()
+        helper.base = base
+        helper.make_root(root, 1)
+    packages = []
+    for system, arch in (("linux", "x86_64"), ("macos", "x86_64"), ("macos", "aarch64")):
+        suffix = "unknown-linux-gnu" if system == "linux" else "apple-darwin"
+        name = f"bbk-{version}-{arch}-{suffix}.zip"
+        status = 1 if release == 3 else 0
+        binary = f"#!/bin/sh\n# {version}\nexit {status}\n".encode()
+        with ZipFile(base / name, "w") as archive:
+            archive.writestr("bin/fleetworks-bbk", binary)
+        data = (base / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        upstream = "https://github.com/xxxcess/argos-osint/releases/"
+        packages.append(dict(product="bbk", version=version, channel="stable", revision="a"*40,
+                             os=system, arch=arch, format="zip", signature=name, bytes=len(data),
+                             sha256=digest, unpacked_bytes=len(binary), staging_bytes=len(binary),
+                             minimum_os="glibc 2.17", launcher_min="1.0.0", launcher_max="1.1.0",
+                             protocol_min=1, protocol_max=1, schema=1, dependencies=[], rollout="active",
+                             url=upstream+f"download/v{version}/{name}", notes=upstream+f"tag/v{version}"))
+        if system == "linux":
+            (base / "partial").mkdir(exist_ok=True)
+            (base / "partial" / digest).write_bytes(data[:8])
+    inventory = json.dumps(dict(format=3, packages=packages)).encode()
+    (base / "products.json").write_bytes(inventory)
+    output = base / f"release-{release}"
+    prior = base / "release-1/metadata/targets.json" if release == 2 else None
+    retain = ["bbk-1.0.1-x86_64-unknown-linux-gnu.zip"] if prior else []
+    prepare("stable", base, hashlib.sha256(inventory).hexdigest(), base, release, output,
+            trust=base, previous=prior, retain=retain)
+    current = base / "repo"
+    current.unlink(missing_ok=True)
+    current.symlink_to(output, target_is_directory=True)
+
+
+if __name__ == "__main__":
+    fixture(Path(sys.argv[1]), int(sys.argv[2]))

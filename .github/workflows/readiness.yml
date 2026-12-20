@@ -6,7 +6,7 @@ on:
       - '.planning/2026-12-15-fleetworks-readiness/**'
       - 'tools/watch-trainer/**'
       - 'crates/argos-osint-core/src/watch.rs'
-      - 'crates/argos-osint-core/src/watch/**'
+      - 'crates/fleetworks-vigil-runtime/**'
       - 'crates/fleetworks-contracts/src/watch.rs'
       - 'crates/fleetworks-contracts/src/watch/**'
   workflow_dispatch:

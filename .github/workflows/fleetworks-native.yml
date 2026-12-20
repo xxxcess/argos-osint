@@ -395,6 +395,12 @@ jobs:
               "--directory", os.environ["EXTRACT_DIR"],
               "--require-clean",
           ], check=True)
+          from fleetworks_candidate import native_bundle_name, native_manifest_name
+          from fleetworks_packs import split
+          target = os.environ["NATIVE_TARGET"]
+          split(Path(os.environ["EXTRACT_DIR"]) / native_bundle_name(target),
+                target, os.environ["FLEETWORKS_HEAD"], sha256(dist / native_manifest_name(target)),
+                Path(os.environ["SIZES_OUT"]).parent / f"offline-{target}")
           PY
           python3 scripts/fleetworks_local_backend_smoke.py \
             --app "$extracted/Fleetworks.app" \

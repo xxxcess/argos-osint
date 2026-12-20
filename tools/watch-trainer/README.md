@@ -14,7 +14,7 @@ python -B tools/watch-trainer/test_watch.py -v
 python -B tools/watch-trainer/train.py --check
 ```
 
-The first command exports four independent JSONL files. The second checks the corpus digests, source and time separation, gradient numerics and frozen holdout scores. The third refits both models and checks exact artifact reproduction in the authoring environment. Floating-point libraries can affect byte parity. Run the trainer without flags only to deliberately replace the [checkpoint](../../crates/argos-osint-core/src/watch/model/v1.json), development probes and [evaluation](evaluation.json). Treat subsequent work on these cases as development and reserve a new holdout before making further claims. A new binary must be built to deploy any changed weights.
+The first command exports four independent JSONL files. The second checks the corpus digests, source and time separation, gradient numerics and frozen holdout scores. The third refits both models and checks exact artifact reproduction in the authoring environment. Floating-point libraries can affect byte parity. Run the trainer without flags only to deliberately replace the [checkpoint](../../crates/fleetworks-vigil-runtime/src/watch/model/v1.json), development probes and [evaluation](evaluation.json). Treat subsequent work on these cases as development and reserve a new holdout before making further claims. A new binary must be built to deploy any changed weights.
 
 ### Compiled v1 replay
 
@@ -22,7 +22,7 @@ The first command exports four independent JSONL files. The second checks the co
 mkdir -p .agent-scratch
 python -B tools/watch-trainer/train.py --native-replay .agent-scratch/vigil-native-v1.jsonl
 FLEETWORKS_VIGIL_REPLAY="$PWD/.agent-scratch/vigil-native-v1.jsonl" \
-  python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features embedded \
+  python3 scripts/agent_cargo.py test --locked -p fleetworks-vigil-runtime --features embedded \
   watch::model::tests::native_replay_parity -- --ignored --exact --nocapture
 ```
 
@@ -66,7 +66,7 @@ Synthetic labels specify the preferred next investigation step. A request near a
 
 Workstation keys and time windows are disjoint. Each row uses a reserved host or documentation IP when a destination is present. Workload labels and filenames may repeat across episodes. The holdout contains 800 decisions in eight scenario families absent from the earlier partitions. The remaining 800 test familiar scenarios on shifted sources. Episodes are synthetic and independently generated. They do not model the true frequency of incidents on customer devices.
 
-[The Rust runtime](../../crates/argos-osint-core/src/watch/model.rs) encodes up to 32 preceding observations. It excludes later wall-clock evidence and uses up to eight rows per age range ending at 15 seconds, one minute, ten minutes and one hour. The shared 21-to-12 event encoder sums each set and normalizes by the square root of its size. The 12-unit GRU processes the four sets from oldest to newest, followed by the focus row, with no state carried between owners. The output has seven scores. This gives 1,255 learned parameters. Invalid weights or insufficient confidence select Wait.
+[The Rust runtime](../../crates/fleetworks-vigil-runtime/src/watch/model.rs) encodes up to 32 preceding observations. It excludes later wall-clock evidence and uses up to eight rows per age range ending at 15 seconds, one minute, ten minutes and one hour. The shared 21-to-12 event encoder sums each set and normalizes by the square root of its size. The 12-unit GRU processes the four sets from oldest to newest, followed by the focus row, with no state carried between owners. The output has seven scores. This gives 1,255 learned parameters. Invalid weights or insufficient confidence select Wait.
 
 ## Results and limits
 

@@ -10,7 +10,15 @@ Vigil is the product name; `watch` remains the implementation identifier.
 
 Start the Embedded companion and register the workstation. Open **Vigil** from the app launcher, review coverage, then choose **Start Vigil** and confirm. Opening the app or the collection never turns collection on. The registered native client uses [private IPC](../../../crates/argos-osint-api/src/watch_dispatch.rs). Reading requires workstation activity access. Starting, stopping, reviewing warnings and changing provider access require backend maintenance permission. Collection ends when stopped, the companion shuts down, or the registration fails revalidation. Restarting requires a new opt-in.
 
-## Investigating a warning
+## Standalone window
+
+The optional [Vigil executable](../../../apps/fleetworks-vigil/src/main.rs) has its own Current, Files, Network, Tools and Studio views. From **Venture → Applications**, open Vigil in the same registered Embedded workspace. The [Venture broker](../../../apps/fleetworks-desktop/src/watch/bridge.rs) checks the local account and installed executable before forwarding typed requests. Direct launches without an active registered connection offer **Retry**. Connecting or opening a record never starts observation.
+
+Choose files, network or both in Venture settings. Review the scope in **Start Vigil** before confirming. The [runtime](../../../crates/fleetworks-vigil-runtime/src/watch.rs) creates a job subscription only when network observation is enabled. The registered service still owns collection and retained records during the migration. Closing Vigil drops the observation stream and requests a stop. Lost connections have a five-second lease bound, checked again before persistence. A connection failure clears the window's evidence. Reopening requires a new confirmation. Provider requests require the Venture preference and a separate one-time confirmation.
+
+Under **Vigil Studio**, select **Patterns**, then **Investigate** a record. **Threat graph** links earlier observations to their original decision. **Replay** shows the receipt when available. **Recheck retained evidence** keeps the new result separate from the original. **Ask Assistant** sends the record reference to Venture for a fresh authorized read. Linux and macOS coverage limits below apply to both windows.
+
+## Investigating a warning in the combined workstation
 
 1. In **Current**, select a timeline mark or inspect an observation. The highlighted mark, selected row and Evidence share the same observation ID and UTC time. **Files**, **Network** and **History** narrow the view. **Tools** includes scope and provider settings. Review the warnings, files and network observations in Vigil. An alert asks for review. A file may have changed again since an observation.
 2. Select **Investigate** to inspect the warning rule and the policy-selected local check. Registered sends show the retained attempts, timestamps and available job reference. The job link resolves through the current authorized job view. The records establish attempts and leave their outcomes unknown. The graph shows recorded associations and candidate connections.

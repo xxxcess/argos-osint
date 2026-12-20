@@ -10,12 +10,10 @@ use fleetworks_contracts::watch::{Kind, Observation};
 use sha2::{Digest, Sha256};
 use sysinfo::{IpNetwork, Networks};
 
-use crate::storage::repo::Repository;
-
 #[cfg(target_os = "linux")]
 mod linux;
 mod requests;
-pub(crate) use requests::{attempt, ToolEvents};
+pub use requests::{attempt, ToolEvents};
 
 const MAX_INTERFACES: usize = 8;
 const MAX_INTERVAL_MS: u64 = 30_000;
@@ -35,9 +33,9 @@ impl Collector {
     /// Start a fresh session for a registered workstation. Dropping the
     /// collector also drops its queue and detaches ongoing requests.
     #[must_use]
-    pub fn subscribe(repo: &Repository, owner: &str) -> Self {
+    pub fn subscribe(events: &ToolEvents, owner: &str) -> Self {
         Self {
-            inbox: Some(repo.watch_requests().subscribe(owner)),
+            inbox: Some(events.subscribe(owner)),
             ..Self::default()
         }
     }

@@ -1,0 +1,310 @@
+//! A standalone Classic player. The native window owns all session UI and history.
+mod capture;
+mod game;
+mod sound;
+mod store;
+mod view;
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use fleetworks_bbk_contracts::{Cell, Command, Controller, SessionStatus};
+use fleetworks_launch::{Action, Instance, Product};
+use rune::{App, AppHandle, AppSpec, Key, Tx};
+
+use game::{Input, Setup};
+use store::{Position, Store, Summary};
+
+#[derive(PartialEq, Eq)]
+enum Screen {
+    Setup,
+    History,
+    Live,
+    Replay,
+}
+
+struct State {
+    instance: Option<Instance>,
+    handle: Option<AppHandle<Self>>,
+    db: Option<Store>,
+    error: Option<String>,
+    screen: Screen,
+    setup: Setup,
+    position: Option<Position>,
+    history: Vec<Summary>,
+    offset: usize,
+    resume_only: bool,
+    selected: Option<Cell>,
+    observer: Option<String>,
+    pending: Option<Command>,
+    explain: bool,
+    drawer: bool,
+    confirm: bool,
+    labels: bool,
+    reduced_motion: bool,
+    sound: sound::Cue,
+    audio: bool,
+    planner_due: f64,
+}
+
+impl State {
+    fn empty() -> Self {
+        Self {
+            instance: None,
+            handle: None,
+            db: None,
+            error: None,
+            screen: Screen::Setup,
+            setup: Setup::new(false),
+            position: None,
+            history: Vec::new(),
+            offset: 0,
+            resume_only: false,
+            selected: None,
+            observer: None,
+            pending: None,
+            explain: false,
+            drawer: false,
+            confirm: true,
+            labels: true,
+            reduced_motion: false,
+            sound: sound::Cue::default(),
+            audio: false,
+            planner_due: 0.0,
+        }
+    }
+
+    fn open(&mut self) -> Result<()> {
+        let instance = self.instance.as_ref().context("Workspace unavailable")?;
+        let path = fleetworks_launch::data_dir(Product::Bbk, instance.workspace())?
+            .join("classic.sqlite3");
+        self.db = Some(
+            Store::open(&path)
+                .context("Unable to open saves. Keep the original database for recovery.")?,
+        );
+        self.refresh_preferences(true);
+        Ok(())
+    }
+
+    fn refresh_preferences(&mut self, setup: bool) {
+        if let Some(instance) = &self.instance {
+            let prefs = fleetworks_launch::preferences(Product::Bbk, instance.workspace())
+                .unwrap_or_default();
+            self.reduced_motion = prefs["reduced_motion"].as_bool().unwrap_or(false);
+            self.audio = prefs["audio"].as_bool().unwrap_or(true);
+            self.confirm = prefs["confirm"].as_bool().unwrap_or(true);
+            self.labels = prefs["labels"].as_bool().unwrap_or(true);
+            if setup {
+                self.setup = Setup::new(prefs["planner"].as_bool().unwrap_or(false));
+            }
+        }
+    }
+
+    fn run(&mut self, action: impl FnOnce(&mut Self) -> Result<()>) {
+        self.error = action(self).err().map(|err| format!("{err:#}"));
+    }
+
+    fn store(&mut self) -> Result<&mut Store> {
+        self.db.as_mut().context("Saves unavailable")
+    }
+
+    fn history(&mut self, offset: usize, resume_only: bool) -> Result<()> {
+        self.history = self.store()?.history(offset, resume_only)?;
+        self.offset = offset;
+        self.resume_only = resume_only;
+        self.position = None;
+        self.screen = Screen::History;
+        self.pending = None;
+        Ok(())
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let id = self
+            .db
+            .as_mut()
+            .context("Saves unavailable")?
+            .start(&self.setup)?;
+        self.show(&id, None, false)
+    }
+
+    fn show(&mut self, id: &str, revision: Option<u64>, replay: bool) -> Result<()> {
+        let mut position = self.store()?.load(id, revision)?;
+        if !replay && position.frame.state.status != SessionStatus::Finished {
+            ensure!(
+                revision.is_none()
+                    && position.summary.resumable
+                    && position.summary.perspectives == 3
+                    && position.frame.state.is_classic(),
+                "Read-only recording"
+            );
+            if position.frame.state.status == SessionStatus::Paused {
+                self.store()?
+                    .submit(id, position.summary.head, Input::Resume)?;
+                position = self.store()?.load(id, None)?;
+            }
+        }
+        let game = &position.frame.state;
+        self.selected = None;
+        self.pending = None;
+        self.explain = false;
+        if replay {
+            if self.screen != Screen::Replay
+                || self.position.as_ref().is_none_or(|p| p.summary.id != id)
+            {
+                self.observer = None;
+            }
+            self.screen = Screen::Replay;
+        } else {
+            self.observer = game.active_unit.clone();
+            self.screen = Screen::Live;
+        }
+        self.position = Some(position);
+        Ok(())
+    }
+
+    fn submit(&mut self, id: &str, revision: u64, input: Input) -> Result<()> {
+        ensure!(
+            self.screen == Screen::Live
+                && self.position.as_ref().is_some_and(|p| p.summary.id == id),
+            "Open a live match before playing"
+        );
+        self.store()?.submit(id, revision, input)?;
+        self.show(id, None, false)?;
+        if self.audio
+            && self.instance.is_some()
+            && self
+                .position
+                .as_ref()
+                .is_some_and(|p| p.frame.closed.is_some())
+        {
+            self.sound.play();
+        }
+        Ok(())
+    }
+
+    fn planner(&self) -> Option<&Position> {
+        self.position.as_ref().filter(|p| {
+            self.screen == Screen::Live
+                && p.frame.state.status == SessionStatus::Active
+                && p.frame
+                    .state
+                    .active()
+                    .is_some_and(|u| u.controller == Controller::Autopilot)
+        })
+    }
+}
+
+fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    state.sound.poll();
+    if let Some(instance) = &state.instance {
+        tx.wake_after(Duration::from_millis(250));
+        if let Some(intent) = instance.poll() {
+            if let Some(handle) = &state.handle {
+                handle.focus();
+            }
+            if matches!(intent.action, Action::Review | Action::Studio) {
+                state.run(|s| match intent.record {
+                    Some(id) => s.show(&id, None, true),
+                    None => s.history(0, false),
+                });
+            }
+            return true;
+        }
+    }
+    if state.error.is_none() && state.instance.is_some() && now >= state.planner_due {
+        if let Some(position) = state.planner() {
+            let id = position.summary.id.clone();
+            let revision = position.summary.head;
+            state.planner_due = now + 0.45;
+            state.run(|s| s.submit(&id, revision, Input::Plan));
+            return true;
+        }
+    }
+    false
+}
+
+fn spec() -> AppSpec<State> {
+    AppSpec {
+        min_size: Some((640.0, 480.0)),
+        poll: Some(poll),
+        on_key: Some(|s, event, tx| {
+            if event.key != Key::Escape || tx.key_repeat() {
+                return false;
+            }
+            if s.db.is_none() {
+                return false;
+            }
+            if s.error.take().is_some() {
+                return true;
+            }
+            if s.pending.take().is_some() {
+                tx.focus("board", true);
+            } else if s.drawer {
+                s.drawer = false;
+                tx.focus("drawer", true);
+            } else if s.screen == Screen::Replay {
+                s.run(|s| s.history(s.offset, false));
+                tx.focus("studio", true);
+            } else {
+                s.screen = Screen::Setup;
+                s.position = None;
+                tx.focus("new", true);
+            }
+            true
+        }),
+        ..AppSpec::new(
+            "BBK · Bombs, Banners & Knights",
+            (1280.0, 800.0),
+            State::empty,
+            view::render,
+        )
+    }
+}
+
+fn health_check() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"))?;
+    let id = store.start(&Setup::new(false))?;
+    let opening = store.load(&id, None)?;
+    store.submit(&id, opening.summary.head, Input::Play(Command::EndTurn))?;
+    let next = store.load(&id, None)?;
+    ensure!(
+        next.frame.state.turn == 2 && next.frame.closed.is_some(),
+        "Turn commit failed"
+    );
+    let replay = store.load(&id, Some(opening.summary.head))?;
+    ensure!(replay.frame.state == opening.frame.state, "Replay changed");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--health-check")])
+    {
+        return health_check();
+    }
+    if let [option, dir] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        if option == "--capture" {
+            return capture::run(Path::new(dir));
+        }
+    }
+    let Some(instance) = Instance::start(Product::Bbk)? else {
+        return Ok(());
+    };
+    let app = App::new(spec())
+        .tab_visits_controls(true)
+        .on_focus(|s, focused, _| {
+            if focused {
+                s.refresh_preferences(false);
+            }
+        });
+    let mut state = State::empty();
+    state.instance = Some(instance);
+    state.handle = Some(app.handle());
+    state.run(State::open);
+    app.init(move || state)
+        .args(Vec::new())
+        .try_run()
+        .map_err(anyhow::Error::msg)
+}

@@ -12,7 +12,7 @@ const LIMIT: usize = 16;
 
 /// Kept on the repository shared between the Embedded worker and Watch.
 #[derive(Default)]
-pub(crate) struct ToolEvents(Mutex<Vec<Weak<Inbox>>>);
+pub struct ToolEvents(Mutex<Vec<Weak<Inbox>>>);
 
 pub(super) struct Inbox {
     owner: String,
@@ -47,12 +47,7 @@ impl ToolEvents {
     }
 
     /// Bind only the captured job origin. No manual parameters supply ownership.
-    pub(crate) async fn scope<T>(
-        &self,
-        owner: &str,
-        job_id: &str,
-        run: impl Future<Output = T>,
-    ) -> T {
+    pub async fn scope<T>(&self, owner: &str, job_id: &str, run: impl Future<Output = T>) -> T {
         let matching = self.0.lock().ok().and_then(|list| {
             list.iter()
                 .find(|item| item.upgrade().is_some_and(|active| active.owner == owner))
@@ -73,7 +68,7 @@ impl ToolEvents {
 
 /// Called at the executor's send boundary, after cache, quota and dedup checks.
 /// The URL path, query, credentials, request body and response never enter Watch.
-pub(crate) fn attempt(tool: &str, url: &Url) {
+pub fn attempt(tool: &str, url: &Url) {
     let _ = TOOL.try_with(|invocation| {
         let Some(inbox) = invocation.inbox.upgrade() else {
             return;

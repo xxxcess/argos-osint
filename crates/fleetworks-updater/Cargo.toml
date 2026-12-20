@@ -1,0 +1,24 @@
+[package]
+name = "fleetworks-updater"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+fleetworks-launch = { path = "../fleetworks-launch" }
+futures-util.workspace = true
+reqwest.workspace = true
+semver = "1"
+tokio.workspace = true
+tough = { version = "0.24.1", features = ["http"] }
+url.workspace = true
+zip = { version = "6", default-features = false, features = ["deflate"] }
+rustix = { version = "1", features = ["fs"] }

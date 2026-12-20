@@ -18,7 +18,7 @@ pub const SURFACE_ELEVATED: &str = "#1B2336";
 pub const SURFACE_INSET: &str = "#060709";
 /// Decorative framing; essential controls use BORDER_CONTROL.
 pub const BORDER_SUBTLE: &str = "#2B343F";
-pub(crate) fn divider() -> Color {
+pub fn divider() -> Color {
     hex(BORDER_SUBTLE).alpha(0.32)
 }
 
@@ -88,7 +88,7 @@ pub const ENTITY_CLUSTER: &str = "#CAD9F0";
 pub const ENTITY_GRAPH: &str = "#B48EFF";
 
 /// Parse a static theme hex color into a `rune::Color`.
-pub(crate) fn hex(value: &str) -> Color {
+pub fn hex(value: &str) -> Color {
     color::hex(value).expect("the static brand palette contains valid hexadecimal colors")
 }
 

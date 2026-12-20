@@ -1,0 +1,48 @@
+# Native product packages
+
+The combined format-2 desktop stays available during cutover. Product previews are separate CI artifacts. Each preview runs the selected consumer tests on Linux x86_64, Intel Mac and Apple silicon and uploads the archive, native scenes, dependency listing and per-file inventory. The passwordless Linux installer is a Python zipapp with a Tk dialog. It requires Python 3 and Tk, Linux x86_64, glibc 2.39 and the runtime libraries listed in the package receipt. A user may need to allow execution in the file manager. System Venture installations use the Debian package manager.
+
+## Build and review
+
+For a clean release build, use the checked-out engineering revision on each native host. Use the selected product name `venture`, `bbk` or `vigil` and the matching SemVer from the approved channel release plan. A preview omits `--release-version` and cannot enter the public payload. Write outputs to a fresh directory outside the checkout.
+
+```sh
+python3 scripts/fleetworks_products.py --head "$SHA" --product "$PRODUCT" \
+  --release-version "$VERSION" --output "$ARTIFACTS"
+```
+
+On macOS configure a Developer ID Application identity in the signing keychain. Set `DEVELOPER_ID_APPLICATION`, `FLEETWORKS_TEAM_ID` and the keychain profile name `NOTARY_PROFILE` on the protected build host. The release path signs the executable and then its container with hardened runtime and timestamps. It submits the app to Apple, staples and validates it, and repeats notarization for the Venture DMG. Preserve the original `dev.fleetworks.desktop` identity and verify Keychain upgrade access on a real host.
+
+For the existing offline distribution, run `verify-native` first. Pass its extracted bundle and the authenticated SHA-256 of the matching sidecar manifest to the pack helper. The combined jobs generate the ownership report. The following command also writes independent Embedded and Assistant ZIP candidates.
+
+```sh
+python3 scripts/fleetworks_packs.py --bundle "$BUNDLE" --target "$TARGET" \
+  --revision "$SHA" --manifest-sha256 "$MANIFEST_SHA256" --output "$NEW_DIR" --archives
+```
+
+Each file has one owner. These candidates still require separate authorization, installation support and platform qualification. Keep the recorded companion and Assistant worker versions paired.
+
+## Approval and signing
+
+The release publisher accepts an explicit extension to a trusted push plan. Leave these fields absent for normal combined publication.
+
+| Field | Source |
+| --- | --- |
+| `products` | List of independently approved products for this release |
+| `product_receipts` | Complete map from target-prefixed inventory basenames to reviewed SHA-256 digests |
+| `team` | Expected ten-character Apple team ID |
+| `previous_products` | Authenticated prior channel inventory, or `{"format":3,"packages":[]}` for initial setup |
+
+Stage each receipt beside the listed archive or installers. Missing targets, altered bytes, preview profiles and unexpected signing teams fail verification. The publisher retains the combined manifest and adds `products.json` with changed products paused. Obtain approval for the exact final channel inventory and rollout state separately. Keep unchanged entries and their original versions. Only package bytes already published at their immutable URLs are eligible.
+
+Use a separate offline signer with Python 3.12 and `scripts/requirements-products.txt`. Review the root out of band. Pin identical public bytes at `crates/fleetworks-updater/trust/<channel>.root.json` and in Noziro. Keep root signing keys offline and separate. The signer needs owner-only PKCS#8 PEM files named `<keyid>.pem` for the targets, snapshot and timestamp thresholds. Keep this directory outside the checkout and deployment tree. Stage all current release bytes, including retained products, beside the approved inventory.
+
+```sh
+python3 scripts/fleetworks_sign.py --channel "$CHANNEL" --assets "$STAGED" \
+  --approved-digest "$REVIEWED_INVENTORY_SHA256" --keys "$ROLE_DIRECTORY" \
+  --version "$NEXT_METADATA_VERSION" --output "$NEW_DIR"
+```
+
+Use increasing metadata versions. Supply `--previous-targets` with the prior signed targets role for version checking. Add `--retain` once per explicitly approved rollback ZIP basename if previous binaries should remain eligible. Omit withdrawn targets. Root rotation accepts repeated `--rotation` inputs in consecutive order with old and new threshold signatures. To retain older packages across a targets key rotation, first renew the prior targets metadata under the new authorized keys.
+
+After independent release approval, deploy the fresh directory under `tuf/<channel>/` on engineering Pages. Keep prior versioned metadata and historical roots available. Publish timestamp last and renew before its 24-hour expiry. Follow the Noziro operations guide for mirroring and recovery. CI previews never receive production signing material or promote releases.

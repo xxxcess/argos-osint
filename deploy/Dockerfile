@@ -77,6 +77,15 @@ COPY crates/fleetworks-jobs ./crates/fleetworks-jobs
 COPY services/api-host ./services/api-host
 # Preserve locked workspace resolution. Reject any build that selects one
 # of these members in the Distributed runtime graph.
+COPY apps/fleetworks-bbk/Cargo.toml ./apps/fleetworks-bbk/Cargo.toml
+COPY apps/fleetworks-vigil/Cargo.toml ./apps/fleetworks-vigil/Cargo.toml
+COPY crates/fleetworks-launch/Cargo.toml ./crates/fleetworks-launch/Cargo.toml
+COPY crates/fleetworks-ui/Cargo.toml ./crates/fleetworks-ui/Cargo.toml
+COPY crates/fleetworks-updater/Cargo.toml ./crates/fleetworks-updater/Cargo.toml
+COPY crates/fleetworks-migration ./crates/fleetworks-migration
+COPY crates/fleetworks-vigil-runtime ./crates/fleetworks-vigil-runtime
+RUN for member in apps/fleetworks-bbk apps/fleetworks-vigil; do mkdir -p "$member/src"; echo 'compile_error!("Native package outside server graph");' > "$member/src/main.rs"; done
+RUN for member in crates/fleetworks-launch crates/fleetworks-ui crates/fleetworks-updater; do mkdir -p "$member/src"; echo 'compile_error!("Native package outside server graph");' > "$member/src/lib.rs"; done
 COPY apps/fleetworks-desktop/Cargo.toml ./apps/fleetworks-desktop/Cargo.toml
 COPY crates/fleetworks-broker/Cargo.toml ./crates/fleetworks-broker/Cargo.toml
 COPY crates/fleetworks-workstation/Cargo.toml ./crates/fleetworks-workstation/Cargo.toml
@@ -126,6 +135,15 @@ COPY crates/argos-osint-api/Cargo.toml ./crates/argos-osint-api/Cargo.toml
 COPY crates/fleetworks-workstation/Cargo.toml ./crates/fleetworks-workstation/Cargo.toml
 COPY crates/fleetworks-broker/Cargo.toml ./crates/fleetworks-broker/Cargo.toml
 COPY crates/fleetworks-jobs/Cargo.toml ./crates/fleetworks-jobs/Cargo.toml
+COPY apps/fleetworks-bbk/Cargo.toml ./apps/fleetworks-bbk/Cargo.toml
+COPY apps/fleetworks-vigil/Cargo.toml ./apps/fleetworks-vigil/Cargo.toml
+COPY crates/fleetworks-launch/Cargo.toml ./crates/fleetworks-launch/Cargo.toml
+COPY crates/fleetworks-ui/Cargo.toml ./crates/fleetworks-ui/Cargo.toml
+COPY crates/fleetworks-updater/Cargo.toml ./crates/fleetworks-updater/Cargo.toml
+COPY crates/fleetworks-migration ./crates/fleetworks-migration
+COPY crates/fleetworks-vigil-runtime ./crates/fleetworks-vigil-runtime
+RUN for member in apps/fleetworks-bbk apps/fleetworks-vigil; do mkdir -p "$member/src"; echo 'compile_error!("Native package outside server graph");' > "$member/src/main.rs"; done
+RUN for member in crates/fleetworks-launch crates/fleetworks-ui crates/fleetworks-updater; do mkdir -p "$member/src"; echo 'compile_error!("Native package outside server graph");' > "$member/src/lib.rs"; done
 COPY apps/fleetworks-desktop/Cargo.toml ./apps/fleetworks-desktop/Cargo.toml
 COPY services/api-host/Cargo.toml ./services/api-host/Cargo.toml
 COPY tools/bbk-trainer/Cargo.toml ./tools/bbk-trainer/Cargo.toml

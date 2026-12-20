@@ -794,9 +794,20 @@ pub enum IpcOperation {
     BbkAutopilotProgress(AutopilotProgressQuery),
     BbkPause(ControlRequest),
     BbkResume(ControlRequest),
+    BbkMigration(BbkMigration),
     Analysis(AnalysisRequest),
     Studio(crate::studio::StudioRequest),
     ResourceAdmission(ResourceAdmissionRequest),
+}
+
+pub const BBK_MIGRATION_PATH: &str = "/api/v1/apps/bbk/migration";
+
+/// No caller-supplied paths, owner ids, game data or evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BbkMigration {
+    Migrate,
+    Rollback,
 }
 
 impl fmt::Debug for IpcOperation {
@@ -920,6 +931,7 @@ impl fmt::Debug for IpcOperation {
             }
             Self::BbkPause(_) => f.write_str("BbkPause(..)"),
             Self::BbkResume(_) => f.write_str("BbkResume(..)"),
+            Self::BbkMigration(_) => f.write_str("BbkMigration(..)"),
             Self::Analysis(_) => f.write_str("Analysis(..)"),
             Self::Studio(_) => f.write_str("Studio(..)"),
             Self::ResourceAdmission(_) => f.write_str("ResourceAdmission(..)"),
@@ -1009,6 +1021,7 @@ impl IpcOperation {
         "bbk_autopilot_progress",
         "bbk_pause",
         "bbk_resume",
+        "bbk_migration",
         "analysis",
         "resource_admission",
     ];
@@ -1136,6 +1149,7 @@ impl IpcOperation {
             Self::BbkAutopilotProgress(_) => "bbk_autopilot_progress",
             Self::BbkPause(_) => "bbk_pause",
             Self::BbkResume(_) => "bbk_resume",
+            Self::BbkMigration(_) => "bbk_migration",
             Self::Analysis(_) => "analysis",
             Self::Studio(_) => "studio",
             Self::ResourceAdmission(_) => "resource_admission",
@@ -1227,6 +1241,7 @@ impl IpcOperation {
             Self::BbkAutopilotProgress(_) => (IpcMethod::Post, BBK_AUTOPILOT_PROGRESS_PATH),
             Self::BbkPause(_) => (IpcMethod::Post, BBK_PAUSE_PATH),
             Self::BbkResume(_) => (IpcMethod::Post, BBK_RESUME_PATH),
+            Self::BbkMigration(_) => (IpcMethod::Post, BBK_MIGRATION_PATH),
             Self::Analysis(_) => (IpcMethod::Post, ANALYSIS_ROUTE_LABEL),
             Self::Studio(_) => (IpcMethod::Post, crate::studio::STUDIO_PATH),
             Self::ResourceAdmission(_) => (IpcMethod::Post, RESOURCE_ADMISSION_PATH),
@@ -1343,6 +1358,7 @@ impl IpcOperation {
             BBK_AUTOPILOT_PROGRESS_PATH => decode_body(body_bytes).map(Self::BbkAutopilotProgress),
             BBK_PAUSE_PATH => decode_body(body_bytes).map(Self::BbkPause),
             BBK_RESUME_PATH => decode_body(body_bytes).map(Self::BbkResume),
+            BBK_MIGRATION_PATH => decode_body(body_bytes).map(Self::BbkMigration),
             PROFILE_EXPORT_PATH => {
                 let req: ConfigurationExportRequest = decode_body(body_bytes)?;
                 Ok(Self::ConfigurationExport {
@@ -3399,6 +3415,7 @@ mod tests {
             }),
             IpcOperation::BbkPause(control.clone()),
             IpcOperation::BbkResume(control),
+            IpcOperation::BbkMigration(crate::ipc::BbkMigration::Migrate),
         ];
         for operation in operations {
             assert!(IpcOperation::ALL_OPERATION_NAMES.contains(&operation.operation_name()));

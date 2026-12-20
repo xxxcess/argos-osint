@@ -273,11 +273,72 @@ pub enum Command {
     Status,
     Start,
     Stop,
-    Configure { access: Access },
+    /// The private broker assigns an ephemeral owner to each native window.
+    /// A heartbeat can extend a live sampler, never start one.
+    WindowStart {
+        lease: u64,
+        files: bool,
+        network: bool,
+    },
+    WindowPulse {
+        lease: u64,
+    },
+    WindowStop {
+        lease: u64,
+    },
+    /// One-shot provider actions do not change the legacy session's access.
+    WindowRefresh,
+    WindowLookup {
+        id: u64,
+        sha256: String,
+    },
+    Configure {
+        access: Access,
+    },
     Refresh,
-    Lookup { id: u64, sha256: String },
+    Lookup {
+        id: u64,
+        sha256: String,
+    },
+    Review {
+        id: u64,
+        reviewed: bool,
+    },
+    Run {
+        id: u64,
+        action: Action,
+    },
+}
+
+/// Narrow native IPC. There is no generic command, URL, root path or
+/// registration input. The broker obtains all of these from Venture.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "vigil_v1", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WindowRequest {
+    Status,
+    ConfirmStart { files: bool, network: bool },
+    Stop,
     Review { id: u64, reviewed: bool },
-    Run { id: u64, action: Action },
+    Check { id: u64, action: Action },
+    ConfirmRefresh,
+    ConfirmLookup { id: u64, sha256: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowReply {
+    pub snapshot: Snapshot,
+    pub maintenance: bool,
+    pub owned: bool,
+    pub exact: Option<Observation>,
+}
+
+/// At most one exact retained record per round trip, beyond the rolling view.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFrame {
+    pub request: WindowRequest,
+    pub selected: Option<u64>,
 }
 
 #[cfg(test)]

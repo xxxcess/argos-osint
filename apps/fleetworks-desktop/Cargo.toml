@@ -34,6 +34,9 @@ libc = "0.2"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rune.workspace = true
 rune-kit.workspace = true
+fleetworks-ui = { path = "../../crates/fleetworks-ui" }
+fleetworks-launch = { path = "../../crates/fleetworks-launch" }
+fleetworks-updater = { path = "../../crates/fleetworks-updater" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }

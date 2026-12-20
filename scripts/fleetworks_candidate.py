@@ -159,11 +159,23 @@ def _run_cargo(command, *, root=ROOT, environment=None, timeout=DEFAULT_CARGO_BU
             return stdout
 
 
-def native_bundle_name(target):
+PRODUCT_BINARIES = {"venture": NATIVE_BINARY, "bbk": "fleetworks-bbk", "vigil": "fleetworks-vigil"}
+PRODUCT_NAMES = {"venture": "Venture", "bbk": "BBK", "vigil": "Vigil"}
+
+
+def native_bundle_name(target, *, product=None):
+    if product is not None:
+        if product not in PRODUCT_NAMES or target not in NATIVE_TARGETS:
+            raise ValueError("Unsupported native product or target")
+        if target in DARWIN_NATIVE_TARGETS:
+            return PRODUCT_NAMES[product] + ".app"
+        return PRODUCT_BINARIES[product]
     return LINUX_APP if target in LINUX_NATIVE_TARGETS else NATIVE_APP
 
 
-def native_manifest_name(target):
+def native_manifest_name(target, *, product=None):
+    if product is not None:
+        return native_bundle_name(target, product=product) + ".inventory.json"
     return LINUX_MANIFEST if target in LINUX_NATIVE_TARGETS else NATIVE_MANIFEST
 
 
@@ -215,11 +227,14 @@ def artifact_version(override=None, *, root=ROOT):
     return version
 
 
-def cargo_native_command(target, profile, *, agent=False, root=ROOT, implicit_host=False):
+def cargo_native_command(target, profile, *, agent=False, root=ROOT, implicit_host=False, product="venture"):
+    if product not in PRODUCT_BINARIES:
+        raise ValueError("Unsupported native product")
+    binary = PRODUCT_BINARIES[product]
     if target not in NATIVE_TARGETS or profile not in ("debug", "release"):
         raise ValueError("Unsupported native target or profile")
     command = ([sys.executable, str(root / "scripts/agent_cargo.py")] if agent else ["cargo"])
-    command += ["build", "--locked", "-p", NATIVE_BINARY, "--bin", NATIVE_BINARY,
+    command += ["build", "--locked", "-p", binary, "--bin", binary,
                 "--message-format=json-render-diagnostics"]
     if not implicit_host:
         command += ["--target", target]
@@ -635,7 +650,7 @@ MODEL_RESOURCES = {
 # infer provenance for externally packaged or retained companions.
 COMPILED_MODELS = {
     "dense": ROOT / "services/api-host/models/analysis-deep-sets.json",
-    "vigil": ROOT / "crates/argos-osint-core/src/watch/model/v1.json",
+    "vigil": ROOT / "crates/fleetworks-vigil-runtime/src/watch/model/v1.json",
 }
 
 
@@ -652,10 +667,13 @@ def _validate_resource_tree(resources):
                 raise ValueError(f"Unexpected native resource type: {path.name}")
 
 
-def _zip_app(app, archive):
+def _zip_app(app, archive, *, include_root=True):
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
-        for path in [app, *sorted(app.rglob("*"))]:
-            relative = path.relative_to(app.parent).as_posix()
+        paths = sorted(app.rglob("*"))
+        if include_root:
+            paths.insert(0, app)
+        for path in paths:
+            relative = path.relative_to(app.parent if include_root else app).as_posix()
             directory = path.is_dir()
             entry = zipfile.ZipInfo(relative + ("/" if directory else ""), date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3

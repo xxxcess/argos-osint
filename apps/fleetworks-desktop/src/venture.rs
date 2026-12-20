@@ -1,0 +1,546 @@
+//! Venture keeps optional native apps independent of the workstation session.
+//! No URI, executable path, environment credential or free-form command crosses this boundary.
+
+mod library;
+mod preferences;
+
+use fleetworks_launch::{self as launch, Action, Instance, Intent, Product};
+use fleetworks_updater::{Operation, Status};
+use rune::{Key, KeyEvent, Tx};
+use sha2::{Digest, Sha256};
+
+use crate::app::State;
+use crate::workspace_navigation::WorkspaceRoute;
+
+pub(crate) use library::view;
+pub(crate) use preferences::{Preferences, OPTIONS};
+
+const PRODUCTS: [Product; 2] = [Product::Vigil, Product::Bbk];
+
+fn index(product: Product) -> usize {
+    match product {
+        Product::Vigil => 0,
+        Product::Bbk => 1,
+        Product::Venture => unreachable!("Venture is managed by its platform installer"),
+    }
+}
+
+pub(crate) fn name(product: Product) -> &'static str {
+    match product {
+        Product::Vigil => "Vigil",
+        Product::Bbk => "BBK",
+        Product::Venture => "Venture",
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Venture {
+    pub(crate) open: bool,
+    hub: Option<Product>,
+    drawer: Option<Drawer>,
+    confirm: Option<Operation>,
+    restore: Option<String>,
+    return_to: Option<Product>,
+    workspace: String,
+    pub(crate) primary: Option<Instance>,
+    listener: Option<Instance>,
+    check_running_at: f64,
+    products: [App; 2],
+    pub(crate) preferences: Preferences,
+    pub(crate) migration_request: Option<crate::connection::RequestTask>,
+    pub(crate) migration_status: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drawer {
+    Inbox,
+    Downloads,
+}
+
+#[derive(Default)]
+struct App {
+    status: Status,
+    installed: bool,
+    busy: Option<Operation>,
+    failed: Option<Operation>,
+    remedy: Option<&'static str>,
+    paused: bool,
+    ready: bool,
+    opening: bool,
+    launch_error: bool,
+    intent: Option<(Action, Option<String>)>,
+    generation: u64,
+    migrated: bool,
+}
+
+impl Venture {
+    fn app(&self, product: Product) -> &App {
+        &self.products[index(product)]
+    }
+
+    fn app_mut(&mut self, product: Product) -> &mut App {
+        &mut self.products[index(product)]
+    }
+}
+
+impl State {
+    /// Scope matches registered workstation ownership. Direct offline shortcuts share
+    /// only the offline profile and can never address a registered record.
+    pub(crate) fn suite_workspace(&self) -> String {
+        let Some(context) = &self.registration.context else {
+            return "default".into();
+        };
+        let mut hash = Sha256::new();
+        hash.update(context.deployment_id.as_bytes());
+        hash.update([0]);
+        hash.update(context.workstation_id.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(crate) fn poll_venture(&mut self, tx: &mut Tx) -> bool {
+        if self.fixture || self.services.as_ref().is_none_or(|s| s.ui.get().is_none()) {
+            return false;
+        }
+        let workspace = self.suite_workspace();
+        if self.venture.workspace != workspace {
+            let open = self.venture.open;
+            self.venture = Venture {
+                open,
+                primary: self.venture.primary.take(),
+                workspace: workspace.clone(),
+                ..Venture::default()
+            };
+            if !self
+                .venture
+                .primary
+                .as_ref()
+                .is_some_and(|instance| instance.workspace() == workspace)
+            {
+                self.venture.listener = Instance::listen(Product::Venture, &workspace).ok();
+            }
+            self.load_suite_preferences();
+            for product in PRODUCTS {
+                self.venture.app_mut(product).installed = launch::installed(product);
+            }
+            self.refresh_migration_marker();
+            if open {
+                self.refresh_venture_catalog();
+            }
+            return true;
+        }
+        if self.venture.listener.is_some() || self.venture.primary.is_some() {
+            tx.wake_after(std::time::Duration::from_millis(250));
+        }
+        let mut changed = false;
+        if self.venture.open && self.clock >= self.venture.check_running_at {
+            self.venture.check_running_at = self.clock + 1.0;
+            for product in PRODUCTS {
+                let app = self.venture.app_mut(product);
+                let ready = app.installed && launch::running(product, &workspace);
+                changed |= app.ready != ready;
+                app.ready = ready;
+            }
+        }
+        let Some(intent) = self
+            .venture
+            .listener
+            .as_ref()
+            .and_then(Instance::poll)
+            .or_else(|| self.venture.primary.as_ref().and_then(Instance::poll))
+        else {
+            return changed;
+        };
+        if intent.product == Product::Venture && intent.action == Action::Open {
+            if let Some(ui) = self.services.as_ref().and_then(|s| s.ui.get()) {
+                ui.focus();
+            }
+            return true;
+        }
+        if intent.workspace != workspace
+            || intent.product != Product::Venture
+            || !PRODUCTS.contains(&intent.return_to)
+            || self.has_active_confirmation()
+        {
+            return false;
+        }
+        if let Some(ui) = self.services.as_ref().and_then(|s| s.ui.get()) {
+            ui.focus();
+        }
+        match intent.action {
+            Action::Settings => {
+                self.venture.return_to = Some(intent.return_to);
+                self.open_product_settings(intent.return_to);
+            }
+            Action::Assistant if intent.return_to == Product::Vigil && self.connected() => {
+                if let Some(id) = intent
+                    .record
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .filter(|id| *id > 0)
+                {
+                    self.venture.open = false;
+                    self.open_vigil_handoff(id, tx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn refresh_migration_marker(&mut self) {
+        self.venture.app_mut(Product::Bbk).migrated = !self.fixture
+            && launch::data_dir(Product::Bbk, &self.suite_workspace())
+                .is_ok_and(|dir| dir.join(".bbk-migrated").is_file());
+    }
+
+    pub(crate) fn open_product_settings(&mut self, product: Product) {
+        self.settings_section = crate::workstation_settings::SettingsSection::General;
+        self.open_workstation_settings();
+        self.settings_window.open_product(product);
+    }
+
+    pub(crate) fn return_from_product_settings(&mut self) {
+        if let Some(product) = self.venture.return_to.take() {
+            if launch::running(product, &self.suite_workspace()) {
+                self.launch_app(product, Action::Open, None);
+            }
+        }
+    }
+
+    fn refresh_venture_catalog(&mut self) {
+        for product in PRODUCTS {
+            if !self.venture.app(product).paused {
+                self.app_operation(product, Operation::Refresh);
+            }
+        }
+    }
+
+    pub(crate) fn show_applications(&mut self, tx: &mut Tx) {
+        self.workspace_areas_open = false;
+        self.host_pulse_open = false;
+        self.venture.restore = Some(
+            match tx.focused() {
+                Some("nav-applications") if self.sidebar.is_open() => "nav-applications",
+                _ => "workspace-areas",
+            }
+            .into(),
+        );
+        self.venture.open = true;
+        self.venture.hub = None;
+        self.venture.drawer = None;
+        self.venture.confirm = None;
+        self.refresh_venture_catalog();
+        tx.focus("venture-workstation", tx.by_keys() || tx.focus_visible());
+    }
+
+    fn return_to_workstation(&mut self, tx: &mut Tx) {
+        self.venture.open = false;
+        self.venture.confirm = None;
+        let restore = self
+            .venture
+            .restore
+            .take()
+            .unwrap_or_else(|| "workspace-areas".into());
+        tx.focus(restore, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn application_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if event.key != Key::Escape {
+            return false;
+        }
+        if tx.key_repeat() {
+            return true;
+        }
+        if self.venture.confirm.take().is_some() {
+            tx.focus("venture-remove", true);
+        } else if let Some(drawer) = self.venture.drawer.take() {
+            tx.focus(
+                if drawer == Drawer::Inbox {
+                    "venture-inbox"
+                } else {
+                    "venture-downloads"
+                },
+                true,
+            );
+        } else if let Some(product) = self.venture.hub.take() {
+            tx.focus(format!("details-{}", name(product)), true);
+        } else {
+            self.return_to_workstation(tx);
+        }
+        true
+    }
+
+    /// Combined journeys stay authoritative until a compatible installed owner is available.
+    pub(crate) fn handoff_app(&mut self, route: WorkspaceRoute, record: Option<String>) -> bool {
+        let product = match route {
+            WorkspaceRoute::Bbk if self.venture.app(Product::Bbk).migrated => Product::Bbk,
+            WorkspaceRoute::Vigil if self.venture.app(Product::Vigil).installed => Product::Vigil,
+            _ => return false,
+        };
+        let action = if record.is_some() {
+            Action::Review
+        } else {
+            Action::Open
+        };
+        self.launch_app(product, action, record);
+        true
+    }
+
+    pub(crate) fn handoff_bbk_studio(&mut self) -> bool {
+        if !self.venture.app(Product::Bbk).migrated {
+            return false;
+        }
+        self.launch_app(Product::Bbk, Action::Studio, None);
+        true
+    }
+
+    fn launch_app(&mut self, product: Product, action: Action, record: Option<String>) {
+        if self.fixture
+            || self.venture.app(product).opening
+            || self.venture.workspace != self.suite_workspace()
+        {
+            return;
+        }
+        let Some(services) = &self.services else {
+            return;
+        };
+        let Some(ui) = services.ui.get().cloned() else {
+            return;
+        };
+        let workspace = self.suite_workspace();
+        let app = self.venture.app_mut(product);
+        app.intent = Some((action, record.clone()));
+        if !app.installed {
+            self.venture.open = true;
+            self.venture.hub = Some(product);
+            self.app_operation(product, Operation::Refresh);
+            return;
+        }
+        app.opening = true;
+        app.ready = false;
+        app.launch_error = false;
+        services.runtime.spawn_blocking(move || {
+            let success = Intent::new(product, &workspace, action, record)
+                .and_then(launch::launch)
+                .is_ok();
+            let installed = launch::installed(product);
+            ui.update(move |state, _| {
+                if state.suite_workspace() != workspace {
+                    return;
+                }
+                let app = state.venture.app_mut(product);
+                app.opening = false;
+                app.ready = success;
+                app.launch_error = !success;
+                app.installed = installed;
+                if success {
+                    app.intent = None;
+                } else {
+                    state.venture.open = true;
+                    state.venture.hub = Some(product);
+                }
+            });
+        });
+    }
+
+    fn app_operation(&mut self, product: Product, op: Operation) {
+        if self.fixture {
+            return;
+        }
+        let Some(services) = &self.services else {
+            return;
+        };
+        let Some(ui) = services.ui.get().cloned() else {
+            return;
+        };
+        let workspace = self.suite_workspace();
+        let app = self.venture.app_mut(product);
+        if app.busy.is_some() && !matches!(op, Operation::Pause | Operation::Cancel) {
+            return;
+        }
+        app.generation += 1;
+        let generation = app.generation;
+        app.busy = Some(op);
+        app.failed = None;
+        app.remedy = None;
+        services.runtime.spawn_blocking(move || {
+            let result = fleetworks_updater::operate(product, op, |status| {
+                let scope = workspace.clone();
+                ui.update(move |state, _| {
+                    if state.venture.workspace != scope {
+                        return;
+                    }
+                    let app = state.venture.app_mut(product);
+                    if app.generation == generation {
+                        app.status = status;
+                    }
+                });
+            });
+            let installed = launch::installed(product);
+            ui.update(move |state, _| {
+                if state.venture.workspace != workspace {
+                    return;
+                }
+                let app = state.venture.app_mut(product);
+                if app.generation != generation {
+                    return;
+                }
+                app.busy = None;
+                app.installed = installed;
+                match result {
+                    Ok(mut status) => {
+                        if matches!(op, Operation::Pause | Operation::Cancel) {
+                            status.installed = app.status.installed.clone();
+                            status.refreshed_at = app.status.refreshed_at;
+                        }
+                        app.status = status;
+                        app.paused = matches!(op, Operation::Pause);
+                        if op == Operation::Uninstall {
+                            app.ready = false;
+                        }
+                    }
+                    Err(error) => {
+                        app.failed = Some(op);
+                        app.remedy = update_remedy(&error.to_string());
+                        app.status.available = None;
+                    }
+                }
+                if !matches!(op, Operation::Refresh | Operation::Pause) {
+                    let failed = app.failed.is_some();
+                    state.record_app_notice(product, op, failed);
+                }
+            });
+        });
+    }
+}
+
+impl State {
+    /// Populate the actual Applications surface without touching packages or private storage.
+    #[doc(hidden)]
+    pub fn fixture_venture(&mut self, scene: &str) {
+        if !self.fixture {
+            return;
+        }
+        self.venture.open = true;
+        for product in PRODUCTS {
+            let app = self.venture.app_mut(product);
+            app.status.available = Some("2.0.0".into());
+            app.status.download_bytes = 20 * 1024 * 1024;
+            app.status.peak_bytes = 75 * 1024 * 1024;
+            app.status.notes = "Synthetic package for native layout review.".into();
+            match scene {
+                "installed" | "running" | "update" => {
+                    app.installed = true;
+                    app.status.installed =
+                        Some(if scene == "update" { "1.0.0" } else { "2.0.0" }.into());
+                    app.ready = scene == "running";
+                }
+                "downloads" if product == Product::Bbk => {
+                    app.busy = Some(Operation::Install);
+                    app.status.message = "Downloading".into();
+                    app.status.fraction = 0.4;
+                }
+                "loading" => app.busy = Some(Operation::Refresh),
+                "unavailable" => app.status.available = None,
+                "stale" => {
+                    app.status.available = None;
+                    app.failed = Some(Operation::Refresh);
+                    app.status.refreshed_at = 1_800_000_000;
+                }
+                "cancelled" => app.status.message = "Cancelled".into(),
+                _ => {}
+            }
+        }
+        match scene {
+            "bbk" => self.venture.hub = Some(Product::Bbk),
+            "vigil" => self.venture.hub = Some(Product::Vigil),
+            "downloads" => self.venture.drawer = Some(Drawer::Downloads),
+            "inbox" => {
+                self.venture.drawer = Some(Drawer::Inbox);
+                self.record_app_notice(Product::Bbk, Operation::Update, false);
+            }
+            _ => {}
+        }
+    }
+}
+
+// Never pass untrusted network responses, paths, or verification diagnostics to Inbox.
+fn update_remedy(message: &str) -> Option<&'static str> {
+    Some(match message {
+        "No previous version" => "There is no previous version to restore.",
+        "Close the application before changing its installation" => "Close the app, then retry the change.",
+        "Insufficient space for staged installation" => "Free disk space for the staged installation and retry.",
+        "Application health check failed" => "The candidate could not start. Check runtime requirements and retry.",
+        "Previous release is no longer authorized" | "Storage downgrade refused" | "Downgrade refused" => "This version is incompatible with current records. Choose an authorized newer release.",
+        "Upgrade Venture before installing this version" => "Upgrade Venture before installing this version.",
+        "Rollout paused" => "Release paused. Check again later.",
+        "No package for this platform" => "No compatible package for this OS and architecture.",
+        "Download interrupted" => "Connection interrupted. Retry to resume the download.",
+        "Archive verification failed" | "Published bytes changed for installed version" => "Package verification failed. Check for a new release before retrying.",
+        _ if message.starts_with("Requires ") => "This system does not meet the minimum runtime version.",
+        _ if message.starts_with("No trusted release root") => "This Venture build has no trusted release keys. Install an approved Venture build to enable downloads.",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Mods, Runtime};
+
+    #[test]
+    fn applications_restore_the_invoking_page_and_keep_drawers_reachable() {
+        for (width, height) in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = State::fixture();
+            state.page = crate::Page::Tools;
+            state.fixture_venture("applications");
+            let mut runtime = Runtime::new(
+                state,
+                crate::app::view,
+                (width, height),
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.set_system_reduced_motion(true);
+            for i in 0..4 {
+                runtime.frame(i as f64 / 60.0);
+            }
+            let (x, y) = runtime.find("quick-Vigil").expect("Vigil quick launch");
+            assert!(x > 0.0 && x < width && y > 0.0 && y < height);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.1);
+            assert_eq!(runtime.state.venture.hub, Some(Product::Vigil));
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Start Vigil"));
+            if width == 640.0 {
+                let (x, y) = runtime
+                    .find("venture-downloads")
+                    .expect("compact Downloads drawer");
+                assert!(x > 0.0 && x < width && y > 0.0 && y < height);
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.2);
+                assert!(runtime.find("venture-check").is_some());
+            }
+            runtime.update(|state, tx| {
+                let escape = KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                };
+                if width == 640.0 {
+                    state.application_key(&escape, tx);
+                    assert!(state.venture.drawer.is_none());
+                }
+                state.application_key(&escape, tx);
+                assert!(state.venture.hub.is_none());
+                state.application_key(&escape, tx);
+            });
+            assert!(!runtime.state.venture.open);
+            assert_eq!(runtime.state.page, crate::Page::Tools);
+        }
+    }
+}

@@ -88,7 +88,7 @@ static BUNDLE_SHA256: LazyLock<String> =
     LazyLock::new(|| format!("{:x}", Sha256::digest(BUNDLED_CHECKPOINT)));
 static POLICY: LazyLock<Option<Model>> = LazyLock::new(|| Model::load(BUNDLED_CHECKPOINT));
 
-pub(super) fn inventory() -> PolicyInventory {
+pub fn inventory() -> PolicyInventory {
     PolicyInventory {
         bundled_sha256: BUNDLE_SHA256.clone(),
         loaded_sha256: POLICY.as_ref().map(|model| model.checkpoint_sha256.clone()),

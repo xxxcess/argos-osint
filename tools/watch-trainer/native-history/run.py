@@ -7,7 +7,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-WATCH = ROOT / "crates/argos-osint-core/src/watch"
+WATCH = ROOT / "crates/fleetworks-vigil-runtime/src/watch"
 
 
 def dependencies():

@@ -1457,6 +1457,28 @@ mod native {
         rune::run(AppSpec {
             init,
             scenes: &[
+                ("venture-applications", |state| {
+                    state.fixture_venture("applications")
+                }),
+                ("venture-vigil", |state| state.fixture_venture("vigil")),
+                ("venture-bbk", |state| state.fixture_venture("bbk")),
+                ("venture-inbox", |state| state.fixture_venture("inbox")),
+                ("venture-downloads", |state| {
+                    state.fixture_venture("downloads")
+                }),
+                ("venture-loading", |state| state.fixture_venture("loading")),
+                ("venture-unavailable", |state| {
+                    state.fixture_venture("unavailable")
+                }),
+                ("venture-installed", |state| {
+                    state.fixture_venture("installed")
+                }),
+                ("venture-running", |state| state.fixture_venture("running")),
+                ("venture-cancelled", |state| {
+                    state.fixture_venture("cancelled")
+                }),
+                ("venture-stale", |state| state.fixture_venture("stale")),
+                ("venture-update", |state| state.fixture_venture("update")),
                 ("analysis-data-collections", |state| {
                     analysis_scene(state, "data-collections")
                 }),

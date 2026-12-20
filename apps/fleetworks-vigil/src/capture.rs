@@ -1,0 +1,177 @@
+//! Same-view native review scenes. No workstation, registration, collector,
+//! user settings or provider is opened during capture or candidate checks.
+use std::path::Path;
+
+use anyhow::{ensure, Result};
+use fleetworks_contracts::watch::{Action, Decision, Kind, Observation, Snapshot, WindowReply};
+use rune::{App, Env, Runtime};
+
+use super::{spec, view, Screen, WatchState};
+
+fn fixture(screen: Screen) -> WatchState {
+    let rows = vec![
+        Observation {
+            id: 20,
+            at_ms: 1_730_000_000_000,
+            kind: Kind::File,
+            subject: "Exports / weekly report".into(),
+            host: Some("example.invalid".into()),
+            detail: "File revision with a destination reference".into(),
+            ..Default::default()
+        },
+        Observation {
+            id: 21,
+            at_ms: 1_730_000_005_000,
+            kind: Kind::Request,
+            subject: "Catalog sync".into(),
+            detail: "A registered tool attempted an HTTP request.".into(),
+            host: Some("example.invalid".into()),
+            job_id: Some("synthetic-sync".into()),
+            warning: Some("Review the destination shared with an earlier file revision.".into()),
+            decision: Some(Decision {
+                selected: Action::LinkHost,
+                ranked: vec![Action::LinkHost, Action::ReviewJob, Action::Wait],
+                model: "Synthetic local policy".into(),
+                result: "One earlier file revision references this destination.".into(),
+                related: vec![20],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ];
+    WatchState {
+        screen,
+        selected: (screen != Screen::Current).then_some(21),
+        retain_history: true,
+        files: true,
+        network: true,
+        reply: Some(WindowReply {
+            maintenance: true,
+            owned: false,
+            exact: None,
+            snapshot: Snapshot {
+                status: "Monitoring off".into(),
+                observations: rows,
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    }
+}
+
+pub fn health_check() -> Result<()> {
+    let mut runtime = Runtime::new(
+        fixture(Screen::Current),
+        view::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.frame(0.0);
+    ensure!(
+        runtime.find("watch-start").is_some() && runtime.find("watch-stop").is_none(),
+        "Vigil did not enter its inactive state"
+    );
+    Ok(())
+}
+
+pub fn write(directory: &Path) -> Result<()> {
+    std::fs::create_dir_all(directory)?;
+    for (name, screen) in [
+        ("current", Screen::Current),
+        ("graph", Screen::Graph),
+        ("replay", Screen::Replay),
+    ] {
+        for size in ["640x480", "1280x800"] {
+            let stem = directory.join(format!("vigil-{name}-{size}"));
+            App::new(spec())
+                .init(move || fixture(screen))
+                .args([
+                    "--size".to_owned(),
+                    size.to_owned(),
+                    "--scale".to_owned(),
+                    "1".to_owned(),
+                    "--snap".to_owned(),
+                    stem.with_extension("png").display().to_string(),
+                    "--tree".to_owned(),
+                    stem.with_extension("json").display().to_string(),
+                ])
+                .try_run()
+                .map_err(anyhow::Error::msg)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Confirm;
+
+    #[test]
+    fn opening_and_reviewing_recorded_decisions_does_not_start_monitoring() {
+        health_check().unwrap();
+        let mut rt = Runtime::new(
+            fixture(Screen::Current),
+            view::view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let tap = |rt: &mut Runtime<WatchState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+        tap(&mut rt, "watch-observation-21");
+        for key in ["watch-graph", "watch-replay"] {
+            tap(&mut rt, key);
+            assert_eq!(rt.state.selected, Some(21));
+            tap(&mut rt, "watch-back");
+            assert!(rt.state.screen == Screen::Investigate);
+            assert_eq!(rt.state.selected, Some(21));
+        }
+        tap(&mut rt, "watch-start");
+        assert!(matches!(rt.state.confirmation, Some(Confirm::Scope)));
+        assert!(!rt.state.reply.as_ref().unwrap().snapshot.enabled);
+    }
+
+    #[test]
+    fn revoked_permission_and_disconnect_clear_authority_and_evidence() {
+        let mut state = fixture(Screen::Current);
+        state.confirmation = Some(Confirm::Scope);
+        assert!(state.can_confirm());
+        state.retain_history = false;
+        assert!(!state.can_confirm());
+        state.retain_history = true;
+        let mut reply = state.reply.take().unwrap();
+        reply.maintenance = false;
+        state.accept(reply);
+        assert!(state.confirmation.is_none());
+        assert!(!state.can_confirm());
+        state.disconnect();
+        assert!(state.record(21).is_none());
+        assert!(state.failed);
+    }
+
+    #[test]
+    fn source_change_revokes_digest_confirmation() {
+        let mut state = fixture(Screen::Investigate);
+        state.providers = true;
+        state.selected = Some(20);
+        state.confirmation = Some(Confirm::Lookup {
+            id: 20,
+            sha256: "a".repeat(64),
+        });
+        let mut reply = state.reply.take().unwrap();
+        reply.snapshot.observations[0].sha256 = Some("b".repeat(64));
+        state.accept(reply);
+        assert!(state.confirmation.is_none());
+    }
+}

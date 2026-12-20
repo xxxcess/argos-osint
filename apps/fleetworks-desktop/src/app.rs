@@ -242,6 +242,7 @@ pub enum Intent {
 
 /// One state owns navigation, context, client and asynchronous request guards.
 pub struct State {
+    pub(crate) venture: crate::venture::Venture,
     pub accessibility: Accessibility,
     /// Cold-launch splash and connection choice. Finished by default so fixtures skip it.
     pub startup: crate::startup::Startup,
@@ -364,6 +365,7 @@ impl Default for State {
             data_catalog: Default::default(),
             commands: crate::command_panel::CommandPanel::default(),
             page: Page::Workstation,
+            venture: crate::venture::Venture::default(),
             workspace_destination: None,
             workspace_return: None,
             workspace_library_open: true,
@@ -1381,10 +1383,11 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let previous_clock = state.clock;
     state.clock = now;
+    let mut changed = state.poll_venture(tx);
+    state.poll_vigil(tx);
     state.publish_settings_window();
-    let mut changed = false;
     if state.startup.active() && !state.setup_gateway && !state.connected() {
-        return state.poll_startup_default(tx);
+        return state.poll_startup_default(tx) || changed;
     }
     changed |= state.poll_startup_wiring(now, tx);
     changed |= state.observe_inbox();
@@ -1446,6 +1449,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.venture.open {
+        return state.application_key(event, tx);
+    }
     if state.page == Page::Brain && state.analysis.builds.draft.is_some() {
         if event.key == Key::Escape {
             if !tx.key_repeat() {
@@ -1678,6 +1684,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut kit = theme::kit();
     let mut layers = Vec::new();
     crate::material::configure_kit(&mut kit, preferences);
+    if state.venture.open {
+        let library = crate::venture::view(state, cx, &kit, preferences);
+        return native_canvas(mark_fixture(state, &kit, library), cx, preferences, true);
+    }
     if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
         return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
@@ -2441,6 +2451,12 @@ fn workspace_sidebar(state: &State, kit: &rune_kit::Kit) -> El {
     let system_open = state.workspace_system_open || WorkspaceRoute::SYSTEM.contains(&route);
     let mut sidebar = Sidebar::new()
         .label("Fleetworks areas")
+        .child(fleetworks_ui::button::<State>(
+            "nav-applications",
+            "Applications",
+            kit,
+            State::show_applications,
+        ))
         .child(section("Work"));
     for target in WorkspaceRoute::WORK {
         sidebar = sidebar.child(row(target));

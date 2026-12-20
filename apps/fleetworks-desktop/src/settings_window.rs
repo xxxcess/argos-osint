@@ -9,6 +9,7 @@ use fleetworks_contracts::embedded_resources::EmbeddedResourcePreferences;
 use fleetworks_contracts::embedded_resources::ResourcePreset;
 use fleetworks_contracts::resource_admission::ResourceSettingsStatus;
 use fleetworks_contracts::Client;
+use fleetworks_launch::Product;
 use fleetworks_workstation::native::AppearancePreferences;
 use fleetworks_workstation::native::BackendKind;
 use fleetworks_workstation::native::CredentialStorage;
@@ -89,6 +90,7 @@ struct Scope {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Snapshot {
+    suite: crate::venture::Preferences,
     scope: Scope,
     embedded: bool,
     embedded_active: bool,
@@ -162,6 +164,9 @@ enum AppearanceChange {
 
 #[derive(Clone)]
 enum Command {
+    ProductSetting(Product, &'static str, bool),
+    ReloadProducts,
+    ApplicationLibrary,
     Select(SettingsSection),
     Readiness,
     RetryRegistration,
@@ -288,6 +293,16 @@ impl SettingsWindow {
                 }
             });
             window.open();
+        }
+    }
+
+    pub(crate) fn open_product(&self, product: Product) {
+        if let Some((handle, _)) = &self.host {
+            handle.update(move |_, tx| {
+                let key = format!("suite-{}", product.name());
+                tx.scroll_into_view(&key);
+                tx.focus(format!("suite-{}-first", product.name()), true);
+            });
         }
     }
 
@@ -421,6 +436,7 @@ impl State {
         let live_resources = self.live_resource_status();
         let (health, _) = crate::readiness_cards::workstation_health(self);
         Snapshot {
+            suite: self.venture.preferences.clone(),
             scope: self.settings_scope(),
             embedded,
             embedded_active: self.active_embedded_backend(),
@@ -478,6 +494,14 @@ impl State {
                 }
             }
             command if scope == self.settings_scope() => match command {
+                Command::ProductSetting(product, key, enabled) => {
+                    self.save_suite_settings(Some((product, key, enabled)))
+                }
+                Command::ReloadProducts => self.load_suite_preferences(),
+                Command::ApplicationLibrary => {
+                    self.close_workstation_settings();
+                    self.show_applications(tx);
+                }
                 Command::Resource(resource, preset) => self.save_resource_setting(resource, preset),
                 Command::RetryResources => self.read_resource_settings(),
                 Command::RetryRegistration => self.ensure_registration(),
@@ -621,6 +645,7 @@ impl State {
         self.settings_open = false;
         self.set_settings_sheet(false);
         self.settings_window.sheet_focused = false;
+        self.return_from_product_settings();
         tx.focus(
             "open-workstation-settings",
             tx.by_keys() || tx.focus_visible(),
@@ -703,6 +728,9 @@ impl State {
         self.settings_window.appearance_status = match result {
             Ok(preferences) => {
                 self.accessibility.appearance = preferences;
+                if save {
+                    self.save_suite_settings(None);
+                }
                 AppearanceStatus::Ready
             }
             Err(_) if save => AppearanceStatus::SaveFailed,
@@ -949,7 +977,16 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
                 state
                     .display_open
                     .then(|| appearance(state, os, &kit, preferences)),
-            ),
+            )
+            .child(product_settings(state, Product::Vigil, &kit, preferences))
+            .child(product_settings(state, Product::Bbk, &kit, preferences))
+            .child(card("Updates and storage", rune::col().gap(8.0)
+                .child(hint(if cfg!(target_os="macos") {
+                    "Apps install in ~/Applications/Fleetworks. Removing software retains local records."
+                } else {
+                    "Apps install in the Fleetworks applications folder under XDG data. Removing software retains local records."
+                }, &kit))
+                .child(action("Manage applications and saves", "suite-manage", Command::ApplicationLibrary, &kit, preferences)), &kit, preferences)),
         SettingsSection::Resources => workstation(state, &kit, preferences),
     };
     let mut root = rune::col()
@@ -1064,6 +1101,61 @@ fn general(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences)
         kit,
         preferences,
     )
+}
+
+fn product_settings(
+    state: &SettingsWindowState,
+    product: Product,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let suite = &state.snapshot.suite;
+    let mut rows = rune::col().gap(10.0).child(hint(
+        if product == Product::Vigil {
+            "Defaults only. Confirm scope in Vigil each time you start collection."
+        } else {
+            "Defaults apply to new games. Saved rules and perspectives stay unchanged."
+        },
+        kit,
+    ));
+    for (index, (_, key, label, default)) in crate::venture::OPTIONS
+        .into_iter()
+        .filter(|(p, _, _, _)| *p == product)
+        .enumerate()
+    {
+        let value = suite.setting(product, key, default);
+        let enabled = value.unwrap_or(default);
+        rows = rows.child(
+            Switch::new(enabled)
+                .label(label)
+                .disabled(suite.busy || value.is_none())
+                .on_toggle(move |state: &mut SettingsWindowState| {
+                    state.send(Command::ProductSetting(product, key, !enabled))
+                })
+                .build(kit)
+                .key(format!(
+                    "suite-{}-{}",
+                    product.name(),
+                    if index == 0 { "first" } else { key }
+                )),
+        );
+    }
+    if suite.error {
+        rows = rows
+            .child(hint(
+                "Preferences unavailable. Review permissions and retry.",
+                kit,
+            ))
+            .child(action(
+                "Retry",
+                &format!("suite-{}-retry", product.name()),
+                Command::ReloadProducts,
+                kit,
+                preferences,
+            ));
+    }
+    card(crate::venture::name(product), rows, kit, preferences)
+        .key(format!("suite-{}", product.name()))
 }
 
 fn appearance(

@@ -55,6 +55,7 @@ SERVER_PREFIXES = (
     "crates/argos-osint-api/",
     "crates/argos-osint-core/",
     "crates/fleetworks-bbk-engine/",
+    "crates/fleetworks-vigil-runtime/",
     "services/",
 )
 RUNTIME_INTEGRATION_TEST_PREFIXES = (
@@ -87,6 +88,15 @@ DESKTOP_PACKAGES = ("-p", "fleetworks-desktop", "-p", "fleetworks-workstation", 
 EVENTS = ("push", "pull_request", "workflow_dispatch", "schedule")
 COMPONENTS = ("auto", "native", "backend", "intel-web", "all")
 REQUIRED_MODEL_ASSETS = ("dense", "vigil", "bbk", "assistant")
+# The format-2 offline distribution retains every model. New minimal installers
+# have independent inventories and may not contain any external model packs.
+PRODUCT_MODEL_ASSETS = {"combined": REQUIRED_MODEL_ASSETS, "venture": (), "bbk": (), "vigil": ()}
+PRODUCT_PREFIXES = {
+    "bbk": ("apps/fleetworks-bbk/", "crates/fleetworks-bbk-engine/", "crates/fleetworks-bbk-contracts/"),
+    "vigil": ("apps/fleetworks-vigil/", "crates/fleetworks-vigil-"),
+    "venture": ("apps/fleetworks-desktop/", "crates/fleetworks-updater/", *WORKSTATION_PREFIXES),
+}
+SUITE_SHARED = ("crates/fleetworks-launch/", "crates/fleetworks-ui/", "assets/brand/")
 ASSISTANT_WORKER_REL = "bin/fleetworks-assistant-bert"
 PACKAGE_TARGETS = {
     "linux-x86_64": {
@@ -194,6 +204,11 @@ MEASUREMENT_RECORDS = {
 
 
 def raw_path_scopes(path):
+    # Dedicated product previews run without the combined workstation or trainer.
+    if path.startswith(("apps/fleetworks-bbk/", "apps/fleetworks-vigil/")):
+        return set()
+    if path.startswith((*SUITE_SHARED[:2], "crates/fleetworks-updater/")):
+        return {"desktop", "local_backend"}
     if path in MEASUREMENT_RECORDS:
         return set()
     if not path or path.endswith(".md") or path == "scripts/fleetworks_doc_links.py":
@@ -308,6 +323,26 @@ def path_scopes(path):
         scopes = set(scopes)
         scopes.add("images")
     return scopes
+
+
+def affected_products(paths):
+    """Parallel product selection keeps the format-2 scope vocabulary stable."""
+    selected = set()
+    for path in paths:
+        if not path or path.endswith(".md"):
+            continue
+        if (path in SHARED_PRIMARY_PATHS or path.startswith(SUITE_SHARED)
+                or path.startswith(("apps/fleetworks-desktop/resources/", "crates/fleetworks-contracts/",
+                                    "crates/fleetworks-bbk-contracts/", "crates/fleetworks-migration/"))
+                or path in {"scripts/fleetworks_candidate.py", ".github/workflows/fleetworks-native-linux.yml"}
+                or path_scopes(path) == ALL_SCOPES):
+            return set(PRODUCT_PREFIXES)
+        for product, prefixes in PRODUCT_PREFIXES.items():
+            if path.startswith(prefixes):
+                selected.add(product)
+        if "desktop" in path_scopes(path):
+            selected.add("venture")
+    return selected
 
 
 def git_paths(*args, cwd=None):

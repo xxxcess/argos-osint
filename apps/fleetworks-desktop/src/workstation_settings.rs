@@ -24,7 +24,7 @@ use crate::ui_components;
 use crate::ui_components::ActionButton;
 use crate::views;
 
-pub(crate) const PRODUCT_NAME: &str = "Fleetworks";
+pub(crate) const PRODUCT_NAME: &str = "Fleetworks Venture";
 
 /// The selected section in the workstation settings dialog.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

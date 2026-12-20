@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import fleetworks_qa_pack as qa_pack
+import fleetworks_packs
 from fleetworks_candidate import (
     COMPANION_BINARY, COMPANION_PACKAGE, MAX_NATIVE_ARCHIVE_BYTES, MAX_NATIVE_UNPACKED_BYTES,
     DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, MODEL_RESOURCES, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
@@ -993,6 +994,32 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         )
         kwargs.update(overrides)
         return package_native(self.destination, self.binary, **kwargs)
+
+    def test_split_packs_account_for_every_byte_and_reject_damage(self):
+        target = "x86_64-unknown-linux-gnu"
+        pack, digests, _ = fixture_inbox_pack(self, target)
+        result = self.pack(companion_binary=self.binary, compiled_models=True,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        bundle, manifest = Path(result["app"]), Path(result["manifest"])
+        output = self.root / "packs"
+        receipt = fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest), output, archives=True)
+        self.assertEqual(sum(receipt["bytes_by_owner"].values()),
+                         sum(path.stat().st_size for path in bundle.rglob("*") if path.is_file()))
+        names = {}
+        for group in ("embedded", "assistant"):
+            package = output / receipt["archives"][group]["file"]
+            with zipfile.ZipFile(package) as archive:
+                names[group] = set(archive.namelist())
+                self.assertNotIn("bin/fleetworks-desktop", names[group])
+                for name in names[group]:
+                    self.assertEqual(archive.read(name), (bundle / name).read_bytes())
+        self.assertTrue(names["assistant"].isdisjoint(names["embedded"]))
+        self.assertIn("bin/argos-api-host", names["embedded"])
+        self.assertTrue(any(name.endswith("bin/fleetworks-assistant-bert") for name in names["assistant"]))
+        (bundle / "bin/argos-api-host").write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest), self.root / "bad", archives=True)
+        self.assertFalse((self.root / "bad").exists())
 
     def test_compiled_model_inventory_matches_the_companion_inputs(self):
         pack, digests, _ = fixture_inbox_pack(self, "x86_64-unknown-linux-gnu")

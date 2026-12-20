@@ -1,0 +1,1 @@
+Only approved offline TUF roots belong here. Review the initial fingerprints out of band before committing stable.root.json, dev.root.json or nightly.root.json. Each build embeds the available roots. A missing root disables its channel. Never bootstrap from the website, user preferences or a package. Keep signing keys outside this tree.

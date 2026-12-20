@@ -12,6 +12,13 @@ members = [
     "crates/fleetworks-broker",
     "crates/fleetworks-jobs",
     "apps/fleetworks-desktop",
+    "apps/fleetworks-bbk",
+    "apps/fleetworks-vigil",
+    "crates/fleetworks-vigil-runtime",
+    "crates/fleetworks-launch",
+    "crates/fleetworks-migration",
+    "crates/fleetworks-ui",
+    "crates/fleetworks-updater",
     "tools/bbk-trainer",
 ]
 

@@ -8,7 +8,9 @@ description = "Brain recall, hardware, and providers for Argos"
 rust-version.workspace = true
 
 [dependencies]
+fleetworks-vigil-runtime = { path = "../fleetworks-vigil-runtime", optional = true }
 fleetworks-bbk-engine = { path = "../fleetworks-bbk-engine" }
+fleetworks-migration = { path = "../fleetworks-migration", optional = true }
 fleetworks-contracts = { path = "../fleetworks-contracts" }
 tracing = "0.1"
 anyhow.workspace = true
@@ -53,9 +55,9 @@ classifier = ["dep:tokenizers", "dep:tract-onnx"]
 # Archived Natural runtime for development tests. Production builds omit this feature.
 legacy-natural-fixtures = ["dep:rquickjs"]
 # SurrealDB storage API without an engine; pick `embedded` and/or `server`.
-surreal = ["dep:surrealdb"]
+surreal = ["dep:surrealdb", "dep:fleetworks-vigil-runtime"]
 # Embedded RocksDB engine in-process (single owner per Argos home); opt-in here (`default = []`), enabled by default in `argos-api-host`.
-embedded = ["surreal", "surrealdb/kv-rocksdb"]
+embedded = ["surreal", "fleetworks-vigil-runtime/embedded", "surrealdb/kv-rocksdb", "dep:fleetworks-migration"]
 # WebSocket client for per-home loopback and authenticated Fleetworks storage.
 server = ["surreal", "surrealdb/protocol-ws", "surrealdb/rustls", "dep:rustls", "dep:webpki-roots"]
 # Shared backend test fixtures. Never enabled in release builds.

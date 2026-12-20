@@ -1,0 +1,12 @@
+[package]
+name = "fleetworks-ui"
+description = "Rune controls, chart primitives and Glass Canvas palette"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true

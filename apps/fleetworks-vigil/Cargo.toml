@@ -1,0 +1,18 @@
+[package]
+name = "fleetworks-vigil"
+description = "Fleetworks Vigil native observation and review"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+fleetworks-contracts = { path = "../../crates/fleetworks-contracts" }
+fleetworks-launch = { path = "../../crates/fleetworks-launch" }
+fleetworks-ui = { path = "../../crates/fleetworks-ui" }
+rune.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

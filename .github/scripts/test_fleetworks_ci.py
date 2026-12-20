@@ -205,7 +205,7 @@ class NativeBuildSchedulingTests(unittest.TestCase):
             def run(**changes):
                 return subprocess.run(["bash", "-c", script], env={**env, **changes},
                                       capture_output=True, text=True, check=False)
-            for native in ("CORE_LINUX", "UI_LINUX", "BERT"):
+            for native in ("CORE_LINUX", "UI_LINUX", "BERT", "PRODUCTS"):
                 selected = {native + "_SELECTED": "true"}
                 for result in ("success", "failure", "cancelled", "skipped", ""):
                     with self.subTest(lane=native, result=result):
@@ -312,7 +312,7 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertNotRegex(source, r"\b(reuse_macos|gsd_ui_macos|inbox_qa_embedded_macos)\b")
         required = self.job("fleetworks.yml", "source_checks")
         self.assertIn("'Fleetworks required'", required)
-        self.assertIn("needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]", required)
+        self.assertIn("needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux, product_previews]", required)
         self.assertIn("needs.scope.outputs.target != 'unsupported'", required)
         self.assertIn('if [[ "$SCOPE_RESULT" != success ]]', required)
         self.assertIn("true:success|false:skipped", required)

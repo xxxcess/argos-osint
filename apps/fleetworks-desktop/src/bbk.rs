@@ -606,7 +606,7 @@ impl State {
     }
 
     /// Run one companion request and apply its result on the UI thread, fenced by epoch.
-    fn bbk_launch<T, Fut>(
+    pub(crate) fn bbk_launch<T, Fut>(
         &self,
         op: impl FnOnce(Client) -> Fut,
         apply: impl FnOnce(&mut State, Result<T, String>) + Send + 'static,
@@ -814,6 +814,12 @@ impl State {
         if !launchable {
             return;
         }
+        if self.handoff_app(
+            crate::workspace_navigation::WorkspaceRoute::Bbk,
+            resume.clone(),
+        ) {
+            return;
+        }
         self.bbk.launched_from_resume = resume.is_some();
         self.navigate_destination(crate::app::Page::Bbk, tx);
         self.bbk.timeline = None;
@@ -1016,6 +1022,12 @@ impl State {
     }
 
     pub(crate) fn bbk_load_session(&mut self, session: String) {
+        if self.handoff_app(
+            crate::workspace_navigation::WorkspaceRoute::Bbk,
+            Some(session.clone()),
+        ) {
+            return;
+        }
         let viewer = self.bbk.viewer();
         let viewer = if viewer.public() && !self.bbk_public_view_supported() {
             Viewer::Player(Team::P1)
@@ -1546,6 +1558,9 @@ impl State {
     // ---- Data → BBK ----------------------------------------------------------------------
 
     pub(crate) fn open_bbk_data(&mut self) {
+        if self.handoff_bbk_studio() {
+            return;
+        }
         self.close_bbk_data();
         self.bbk.data_open = true;
         self.bbk.sessions = Load::Loading;
@@ -1619,6 +1634,12 @@ impl State {
     }
 
     pub(crate) fn bbk_open_timeline(&mut self, summary: &SessionSummary) {
+        if self.handoff_app(
+            crate::workspace_navigation::WorkspaceRoute::Bbk,
+            Some(summary.session.clone()),
+        ) {
+            return;
+        }
         if self.bbk_timeline_viewer().public() && !self.bbk_public_view_supported() {
             self.bbk.timeline_viewer = None;
         }

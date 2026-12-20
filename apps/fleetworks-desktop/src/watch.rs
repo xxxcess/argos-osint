@@ -1,6 +1,7 @@
 //! Registered Embedded Vigil client. Monitoring is owned by the companion.
 //! Navigation and poll reads never start collectors or authorize internet requests.
 
+mod bridge;
 mod current;
 mod fixtures;
 mod guide;
@@ -104,6 +105,8 @@ struct LaunchPoint {
 
 #[derive(Default)]
 pub(crate) struct WatchState {
+    bridge: Option<bridge::Broker>,
+    handoff: Option<RequestTask>,
     pub(crate) guide: crate::guided::review::Selection,
     screen: Option<Screen>,
     selected: Option<u64>,
@@ -363,6 +366,9 @@ impl State {
     ) -> bool {
         if id == 0 || !self.watch_supported() || !self.watch_scope_matches() {
             return false;
+        }
+        if self.handoff_app(WorkspaceRoute::Vigil, Some(id.to_string())) {
+            return true;
         }
         let origin = self.workspace_route();
         if self.page != Page::Watch {

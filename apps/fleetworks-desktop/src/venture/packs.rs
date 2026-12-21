@@ -185,6 +185,11 @@ mod tests {
         for _ in 0..4 {
             rt.frame(0.016);
         }
+        assert!(rt.find("venture-packs").is_none());
+        let (x, y) = rt.find("venture-downloads").expect("Downloads drawer");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
         assert!(rt.find("venture-packs").is_some());
         rt.update(State::confirm_workstation_packs);
         assert!(matches!(rt.state.venture.packs, Packs::Idle));

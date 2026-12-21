@@ -1475,12 +1475,7 @@ fn workstation_button(
         })
 }
 
-pub(crate) fn workstation_switcher(
-    state: &State,
-    preferences: ViewPreferences,
-    kit: &Kit,
-    compact: bool,
-) -> El {
+pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let backend = if state.is_local_backend() {
         "Embedded"
     } else {
@@ -1506,10 +1501,11 @@ pub(crate) fn workstation_switcher(
         .expanded(expanded)
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .w(if compact { 42.0 } else { 136.0 })
+        .size(44.0, 44.0)
+        .center()
         .help(format!("Workstation · {status}"))
         .min_w(0.0)
-        .radius(7.0)
+        .radius(12.0)
         .padding(4.0)
         .hover(kit.c.layer_03)
         .on_press_tx(|state: &mut State, tx| {
@@ -1525,24 +1521,13 @@ pub(crate) fn workstation_switcher(
             true
         })
         .child(
-            rune::row()
-                .gap(3.0)
-                .center_y()
-                .child(if compact {
-                    rune::icon(&crate::icons::WORKSTATION, 18.0).color(kit.c.icon_base)
-                } else {
-                    rune::text("Workstation")
-                        .font(kit.ty.small_medium)
-                        .color(kit.c.text_base)
-                })
-                .child(rune::icon(kit.glyph.chevron_down, 10.0).color(kit.c.icon_muted)),
-        )
-        .children((!compact).then(|| {
-            rune::text(status)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .truncate()
-        }));
+            fleetworks_ui::shell::glyph(
+                fleetworks_ui::shell::Glyph::Workstation,
+                19.0,
+                kit.c.icon_base,
+            )
+            .a11y_hidden(),
+        );
     material::toolbar_action(switcher, preferences)
 }
 

@@ -1461,45 +1461,48 @@ pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
     } else {
         format!("{action}, {unread} unread")
     };
-    let bell = rune_kit::Button::new(label.clone())
-        .variant(rune_kit::ButtonVariant::Ghost)
-        .icon(&BELL)
+    let toggle = |state: &mut State, tx: &mut Tx| {
+        if state.inbox.open {
+            state.close_inbox(tx);
+        } else if !state.has_active_confirmation()
+            && !state.settings_modal_open()
+            && !state.commands.open
+        {
+            state.open_inbox();
+            tx.focus(CLOSE_TOGGLE, tx.by_keys() || tx.focus_visible());
+        }
+    };
+    let bell = IconButton::new(&BELL)
+        .control_size(ControlSize::ExtraLarge)
+        .variant(IconButtonVariant::Ghost)
+        .label(label.clone())
+        .help(label)
         .expanded(state.inbox.open)
-        .label_with(move |font, _| {
-            if unread == 0 {
-                return rune::el();
-            }
-            rune::el()
-                .key("inbox-unread-badge")
-                .center()
-                .fill(theme::hex(theme::MOLTEN_BRIGHT))
-                .radius(8.0)
-                .px(5.0)
-                .child(
-                    rune::text(unread.to_string())
-                        .font(font)
-                        .color(theme::hex(theme::ON_ACCENT)),
-                )
-        })
-        .on_press_tx(|state: &mut State, tx| {
-            if state.inbox.open {
-                state.close_inbox(tx);
-            } else if !state.has_active_confirmation()
-                && !state.settings_modal_open()
-                && !state.commands.open
-            {
-                state.open_inbox();
-                tx.focus(CLOSE_TOGGLE, tx.by_keys() || tx.focus_visible());
-            }
-        })
+        .on_press_tx(toggle)
         .build(kit)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.key != Key::Enter || event.mods != rune::Mods::default() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                toggle(state, tx);
+            }
+            true
+        })
         .key("inbox-toggle")
         .focus_return("inbox-toggle")
-        .label(label)
-        .h(28.0)
-        .px(8.0)
-        .radius(999.0);
-    let bell = material::toolbar_action(bell, preferences);
+        .size(44.0, 44.0)
+        .radius(12.0)
+        .children((unread > 0).then(|| {
+            rune::el()
+                .key("inbox-unread-badge")
+                .absolute(27.0, 9.0)
+                .size(8.0, 8.0)
+                .fill(theme::hex(theme::MOLTEN_BRIGHT))
+                .radius(4.0)
+                .a11y_hidden()
+                .inert()
+        }));
     if state.inbox.open {
         bell.fill(
             theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.82 }),

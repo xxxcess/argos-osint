@@ -202,6 +202,60 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
 }
 
 #[test]
+fn workstation_toolbar_has_named_icon_controls_and_keyboard_navigation() {
+    use crate::workspace_navigation::WorkspaceRoute;
+    for size in [(640.0, 480.0), (1024.0, 600.0)] {
+        let mut state = registered_fixture();
+        state.seed_inbox_drawer_fixture();
+        state.inbox.open = false;
+        let mut runtime = Runtime::new(state, app::view, size, Env::new(true, 1.0));
+        runtime.on_key = app::spec().on_key;
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        let mut right = 0.0;
+        for key in [
+            "workspace-areas",
+            crate::views::WORKSTATION_FOLDER_TOGGLE,
+            "toolbar-applications",
+            "toolbar-studio",
+            "workspace-command-trigger",
+            "toolbar-telemetry",
+            "inbox-toggle",
+            "open-workstation-settings",
+            "toolbar-profile",
+        ] {
+            let control = assert_status_check_fully_visible(&runtime, key);
+            assert!(
+                control.focusable && control.label.is_some(),
+                "{key} at {size:?}"
+            );
+            assert!(
+                control.rect[0] >= right - 0.5,
+                "{key} overlaps its neighbor at {size:?}"
+            );
+            right = control.rect[0] + control.rect[2];
+            assert!(
+                runtime
+                    .elements()
+                    .iter()
+                    .all(|part| !part.path.starts_with(&control.path) || part.text.is_none()),
+                "{key} contains inline text at {size:?}"
+            );
+        }
+        let mut frame = 6;
+        focus_status_check(&mut runtime, "toolbar-studio", &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Studio);
+        assert!(runtime.find("nav-bbk").is_none());
+        assert!(runtime.find("nav-vigil").is_none());
+        focus_status_check(&mut runtime, "toolbar-profile", &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.state.settings_open);
+    }
+}
+
+#[test]
 fn host_pulse_and_unread_notices_share_the_toolbar_without_overlap() {
     use crate::workstation_dashboard::HostMetrics;
 
@@ -2170,6 +2224,10 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     assert!(offline.contains("Unregistered"));
     assert!(!offline.contains("synthetic-registration"));
     assert!(runtime.find("toolbar-telemetry").is_none());
+    let indicator = status_check_element(&runtime, "workstation-backend-indicator");
+    assert_eq!(indicator.role, "status");
+    assert!(indicator.label.is_some());
+    assert!(indicator.text.is_none());
     runtime.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),

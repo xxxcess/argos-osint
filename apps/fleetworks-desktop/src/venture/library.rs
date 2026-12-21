@@ -19,9 +19,10 @@ fn emblem(product: Product) -> &'static rune::Icon {
     }
 }
 
-fn summary(product: Product) -> &'static str {
+fn summary(product: Product, bundled: bool) -> &'static str {
     match product {
         Product::Bbk => "Play Classic offline with a friend or a local opponent. Review each turn in BBK Studio.",
+        Product::Vigil if bundled => "Open offline. Live activity requires a registered Embedded workstation.",
         Product::Vigil => "Review activity, investigate warnings and replay retained checks in Vigil Studio.",
         Product::Venture => "Manage your applications and workstation.",
     }
@@ -38,7 +39,12 @@ fn open_hub(state: &mut State, product: Product, tx: &mut Tx) {
 
 fn primary(state: &State, product: Product, kit: &Kit) -> El {
     let app = state.venture.app(product);
-    let label = if app.opening {
+    let label = if matches!(
+        app.busy,
+        Some(Operation::Install | Operation::Update | Operation::Repair | Operation::Uninstall)
+    ) {
+        "Working…"
+    } else if app.opening {
         "Opening…"
     } else if app.launch_error && app.installed {
         "Retry launch"
@@ -61,15 +67,21 @@ fn primary(state: &State, product: Product, kit: &Kit) -> El {
         kit,
         move |state, tx| {
             let app = state.venture.app(product);
+            if app.busy.is_some() && app.busy != Some(Operation::Refresh) {
+                return;
+            }
             if app.installed {
                 let (action, record) = app.intent.clone().unwrap_or((Action::Open, None));
                 state.launch_app(product, action, record);
-            } else if state.venture.hub != Some(product) {
-                open_hub(state, product, tx);
-            } else if app.status.available.is_some() {
-                state.app_operation(product, Operation::Install);
+            } else if state.venture.bundled || state.venture.hub == Some(product) {
+                let op = if app.status.available.is_some() {
+                    Operation::Install
+                } else {
+                    Operation::Refresh
+                };
+                state.app_operation(product, op);
             } else {
-                state.app_operation(product, Operation::Refresh);
+                open_hub(state, product, tx);
             }
         },
     )
@@ -161,7 +173,7 @@ fn card(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, widt
             .min_w(0.0)
             .child(art)
             .child(views::task_heading(title, kit))
-            .child(views::line(summary(product), kit).grow(1.0))
+            .child(views::line(summary(product, state.venture.bundled), kit).grow(1.0))
             .child(views::quiet(status(app), kit))
             .child(
                 rune::row()
@@ -203,6 +215,8 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
     let available = packages.available.as_deref().unwrap_or("Unavailable");
     let permissions = if product == Product::Bbk {
         "Local saves only. No workstation, model download or network connection required to play."
+    } else if state.venture.bundled {
+        "This preview omits Embedded and Assistant. Collection stays off until you connect a compatible Embedded workstation and confirm Start Vigil."
     } else {
         "Requires registration for activity access. Collection stays off until you select Start Vigil and confirm scope."
     };
@@ -229,21 +243,31 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
                 )))
                 .child(views::task_heading(title, kit)),
         )
-        .child(views::line(summary(product), kit))
+        .child(views::line(summary(product, state.venture.bundled), kit))
         .child(views::heading(status_text, kit))
-        .child(views::quiet(
-            format!(
-                "Installed {current}    •    Available {available}    •    {} / {}",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ),
-            kit,
-        ));
+        .child(
+            views::quiet(
+                format!(
+                    "Installed {current}    •    Available {available}    •    {} / {}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                kit,
+            )
+            .wrap_anywhere(),
+        );
     if packages.available.is_some() {
+        let source = if state.venture.bundled {
+            "Included with this Nightly".to_owned()
+        } else {
+            format!(
+                "Download {:.1} MiB",
+                packages.download_bytes as f64 / 1048576.0
+            )
+        };
         body = body.child(views::line(
             format!(
-                "Download {:.1} MiB    •    Peak storage {:.1} MiB",
-                packages.download_bytes as f64 / 1048576.0,
+                "{source}    •    Peak storage {:.1} MiB",
                 packages.peak_bytes as f64 / 1048576.0
             ),
             kit,
@@ -285,7 +309,10 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
                         .map(|_| operation(product, Operation::Update, "Update", kit)),
                 )
                 .child(operation(product, Operation::Repair, "Repair", kit))
-                .child(operation(product, Operation::Rollback, "Roll back", kit))
+                .children(
+                    (!state.venture.bundled)
+                        .then(|| operation(product, Operation::Rollback, "Roll back", kit)),
+                )
                 .child(button::<State>(
                     "venture-remove",
                     "Remove",
@@ -370,12 +397,12 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     100,
                     kit,
                 ))
-                .child(
+                .children((!state.venture.bundled).then(|| {
                     rune::row()
                         .gap(6.0)
                         .child(operation(product, Operation::Pause, "Pause", kit))
-                        .child(operation(product, Operation::Cancel, "Cancel", kit)),
-                );
+                        .child(operation(product, Operation::Cancel, "Cancel", kit))
+                }));
         } else if let Some(op) = app.failed {
             if op != Operation::Uninstall {
                 row = row.child(operation(product, op, "Retry", kit).self_start());
@@ -386,11 +413,15 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     material::glass_panel(
         list.child(button::<State>(
             "venture-check",
-            "Check for updates",
+            if state.venture.bundled {
+                "Check bundled apps"
+            } else {
+                "Check for updates"
+            },
             kit,
             |state, _| state.refresh_venture_catalog(),
         ))
-        .child(super::packs::panel(state, kit)),
+        .children((!state.venture.bundled).then(|| super::packs::panel(state, kit))),
         prefs,
     )
 }
@@ -552,6 +583,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferen
         let cards = if compact { rune::col() } else { rune::row() };
         main = main
             .child(views::task_heading("My applications", kit))
+            .children(state.venture.bundled.then(|| views::quiet("Nightly preview • Install these bundled apps offline. Embedded and Assistant are not included.", kit)))
             .child(
                 cards
                     .w_full()

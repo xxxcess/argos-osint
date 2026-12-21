@@ -1460,6 +1460,10 @@ mod native {
                 ("venture-applications", |state| {
                     state.fixture_venture("applications")
                 }),
+                ("venture-bundled", |state| state.fixture_venture("bundled")),
+                ("venture-bundled-installed", |state| {
+                    state.fixture_venture("bundled-installed")
+                }),
                 ("venture-vigil", |state| state.fixture_venture("vigil")),
                 ("venture-bbk", |state| state.fixture_venture("bbk")),
                 ("venture-inbox", |state| state.fixture_venture("inbox")),

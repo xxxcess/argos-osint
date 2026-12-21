@@ -189,6 +189,7 @@ pub fn run() -> anyhow::Result<()> {
             let mut state = State::with_services(init_services.clone());
             state.settings_window = initial_settings.take().unwrap_or_default();
             state.venture.primary = primary;
+            state.venture.bundled = fleetworks_updater::bundled();
             state.connection_profiles.operator_token_override = options.api_token_file.is_some();
             state.connection_profiles.launch_override =
                 options.api_origin.is_some() || options.api_token_file.is_some();
@@ -205,6 +206,10 @@ pub fn run() -> anyhow::Result<()> {
                 state.startup = crate::startup::Startup::cold_launch();
                 if options.start_embedded {
                     state.startup.request_default_embedded();
+                } else if state.venture.bundled && state.venture.primary.is_some() {
+                    // Leave the chooser ready behind Applications. Opening a bundled
+                    // app requires neither a workstation connection nor a companion.
+                    state.venture.open = true;
                 }
             }
             state.local_backend.cli_binary_override = options.local_backend_bin.clone();

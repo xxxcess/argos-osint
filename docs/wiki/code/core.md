@@ -6,7 +6,7 @@ All paths below belong to [argos-osint-core/src](../../../crates/argos-osint-cor
 
 ## Dataset Intelligence and Vigil
 
-[analysis.rs](../../../crates/argos-osint-core/src/analysis.rs) owns analysis types and implementation entry points. Follow the [Dataset Intelligence contract](dataset-analysis.md) through the companion's staged worker, authorization, source adapters, policy receipts and persistence. The [BBK engine](../../../crates/argos-osint-core/src/bbk) implements the game's rules separately. [BBK](bbk.md)
+[analysis.rs](../../../crates/argos-osint-core/src/analysis.rs) owns analysis types and implementation entry points. Follow the [Dataset Intelligence contract](dataset-analysis.md) through the companion's staged worker, authorization, source adapters, policy receipts and persistence. The [BBK engine](../../../crates/fleetworks-bbk-engine/src) implements the game's rules separately. [BBK](bbk.md)
 
 Vigil's bounded sampling, deterministic rules and action-selection model run in the Embedded companion. The [Vigil scope and source availability](../concepts/product-identity.md#vigil) link to the matching implementation.
 

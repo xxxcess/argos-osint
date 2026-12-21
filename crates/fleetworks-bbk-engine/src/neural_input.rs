@@ -3,11 +3,11 @@
 use anyhow::ensure;
 use anyhow::Context as _;
 use anyhow::Result;
-use fleetworks_contracts::bbk::ActionKind;
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::MAX_AUTOPILOT_PLANS;
+use fleetworks_bbk_contracts::ActionKind;
+use fleetworks_bbk_contracts::Cell;
+use fleetworks_bbk_contracts::Command;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::MAX_AUTOPILOT_PLANS;
 use serde::Deserialize;
 use serde::Serialize;
 

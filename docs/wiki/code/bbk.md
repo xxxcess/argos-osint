@@ -6,6 +6,14 @@ BBK is a playable [Fleetworks](../concepts/product-identity.md) application and 
 
 [![BBK app flow](../../diagrams/bbk-flow.svg)](../../diagrams/bbk-flow.html)
 
+## Independent rules and replay checks
+
+The [engine](../../../crates/fleetworks-bbk-engine/src/lib.rs) and [wire types](../../../crates/fleetworks-bbk-contracts/src/lib.rs) build without the desktop, Embedded database, HTTP client or offline trainer. The companion and trainer use the same engine package. Existing callers can still import `argos_osint_core::bbk` and `fleetworks_contracts::bbk`. No records move in this step. The installed game still needs the Embedded companion.
+
+```sh
+python3 scripts/agent_cargo.py test --locked -p fleetworks-bbk-contracts -p fleetworks-bbk-engine
+```
+
 ## Where it appears
 
 | Surface | Behavior |

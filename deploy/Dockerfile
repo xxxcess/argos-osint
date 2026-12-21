@@ -70,6 +70,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY patches/surrealdb-kvs-any ./patches/surrealdb-kvs-any
 COPY crates/argos-osint-core ./crates/argos-osint-core
 COPY crates/argos-osint-api ./crates/argos-osint-api
+COPY crates/fleetworks-bbk-contracts ./crates/fleetworks-bbk-contracts
+COPY crates/fleetworks-bbk-engine ./crates/fleetworks-bbk-engine
 COPY crates/fleetworks-contracts ./crates/fleetworks-contracts
 COPY crates/fleetworks-jobs ./crates/fleetworks-jobs
 COPY services/api-host ./services/api-host
@@ -136,6 +138,8 @@ RUN for member in crates/argos-osint-core crates/argos-osint-api \
     done; \
     mkdir -p tools/bbk-trainer/src; \
     printf 'compile_error!("BBK trainer is outside the search-index graph");\n' > tools/bbk-trainer/src/main.rs
+COPY crates/fleetworks-bbk-contracts ./crates/fleetworks-bbk-contracts
+COPY crates/fleetworks-bbk-engine ./crates/fleetworks-bbk-engine
 COPY crates/fleetworks-contracts ./crates/fleetworks-contracts
 COPY services/search-index ./services/search-index
 RUN --mount=type=cache,id=fleetworks-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \

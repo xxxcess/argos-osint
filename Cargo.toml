@@ -5,6 +5,8 @@ members = [
     "crates/argos-osint-api",
     "services/api-host",
     "services/search-index",
+    "crates/fleetworks-bbk-contracts",
+    "crates/fleetworks-bbk-engine",
     "crates/fleetworks-contracts",
     "crates/fleetworks-workstation",
     "crates/fleetworks-broker",
@@ -89,6 +91,9 @@ opt-level = 1
 # the datastore transaction and RocksDB adapter. Optimize the Rust write path
 # while sharing the existing native RocksDB archive.
 [profile.dev.package.argos-osint-core]
+opt-level = 1
+
+[profile.dev.package.fleetworks-bbk-engine]
 opt-level = 1
 
 [profile.dev.package.surrealdb-datastore]

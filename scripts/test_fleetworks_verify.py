@@ -27,6 +27,14 @@ class PathScopesTests(unittest.TestCase):
         self.assertEqual(images, set(BACKEND_IMAGES))
         self.assertEqual(component_plan("all", set(), set()), (set(ALL_SCOPES), set(ALL_IMAGES)))
 
+    def test_bbk_engine_and_wire_contract_follow_their_consumers(self):
+        engine = "crates/fleetworks-bbk-engine/src/rules.rs"
+        wire = "crates/fleetworks-bbk-contracts/src/lib.rs"
+        self.assertEqual(path_images(engine), {"runtime"})
+        self.assertEqual(path_scopes(engine), path_scopes("crates/argos-osint-core/src/lib.rs"))
+        self.assertEqual(path_images(wire), RUST_IMAGES)
+        self.assertEqual(path_scopes(wire), path_scopes("crates/fleetworks-contracts/src/bbk.rs"))
+
     def test_scope_selection_by_path(self):
         cases = {
             "README.md": set(),

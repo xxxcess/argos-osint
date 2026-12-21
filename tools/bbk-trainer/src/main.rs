@@ -10,11 +10,6 @@ mod analysis_decoding {
         fleetworks_contracts::analysis::StudioDecoding::Baseline
     }
 }
-// The backend crate also builds RocksDB and workstation services. Compile only
-// the engine modules for this offline binary, with the workspace lockfile.
-#[allow(dead_code, unused_imports)]
-#[path = "../../../crates/argos-osint-core/src/bbk/mod.rs"]
-mod bbk;
 mod gnn_benchmark;
 #[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
 mod graph_policy;
@@ -37,6 +32,7 @@ use anyhow::Result;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
+use fleetworks_bbk_engine as bbk;
 use serde::Serialize;
 
 use crate::neural_benchmark::Worker;

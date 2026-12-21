@@ -4,9 +4,9 @@
 //! 30 directed unit pairs). Cell reachability stays in memory; only occupancy and hazard
 //! edges are written. Snapshots plus causal events remain the replay authority.
 
-use fleetworks_contracts::bbk::Ruleset;
-use fleetworks_contracts::bbk::Team;
-use fleetworks_contracts::bbk::UnitKind;
+use fleetworks_bbk_contracts::Ruleset;
+use fleetworks_bbk_contracts::Team;
+use fleetworks_bbk_contracts::UnitKind;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;

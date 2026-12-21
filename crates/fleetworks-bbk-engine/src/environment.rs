@@ -1,16 +1,16 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use fleetworks_contracts::bbk::BoardEnvironment;
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Controller;
-use fleetworks_contracts::bbk::GameMode;
-use fleetworks_contracts::bbk::Outcome;
-use fleetworks_contracts::bbk::RememberedBomb;
-use fleetworks_contracts::bbk::RememberedContact;
-use fleetworks_contracts::bbk::SimulationConfig;
-use fleetworks_contracts::bbk::Team;
-use fleetworks_contracts::bbk::RULESET_V4;
+use fleetworks_bbk_contracts::BoardEnvironment;
+use fleetworks_bbk_contracts::Cell;
+use fleetworks_bbk_contracts::Controller;
+use fleetworks_bbk_contracts::GameMode;
+use fleetworks_bbk_contracts::Outcome;
+use fleetworks_bbk_contracts::RememberedBomb;
+use fleetworks_bbk_contracts::RememberedContact;
+use fleetworks_bbk_contracts::SimulationConfig;
+use fleetworks_bbk_contracts::Team;
+use fleetworks_bbk_contracts::RULESET_V4;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -370,21 +370,21 @@ fn connected(blocked: CellMask) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use fleetworks_contracts::bbk::AutopilotAvailability;
-    use fleetworks_contracts::bbk::Command;
-    use fleetworks_contracts::bbk::DecisionSource;
-    use fleetworks_contracts::bbk::RejectionCode;
-    use fleetworks_contracts::bbk::RosterEntry;
-    use fleetworks_contracts::bbk::SessionStatus;
-    use fleetworks_contracts::bbk::UnitKind;
-    use fleetworks_contracts::bbk::RULESET_V3;
+    use fleetworks_bbk_contracts::AutopilotAvailability;
+    use fleetworks_bbk_contracts::Command;
+    use fleetworks_bbk_contracts::DecisionSource;
+    use fleetworks_bbk_contracts::RejectionCode;
+    use fleetworks_bbk_contracts::RosterEntry;
+    use fleetworks_bbk_contracts::SessionStatus;
+    use fleetworks_bbk_contracts::UnitKind;
+    use fleetworks_bbk_contracts::RULESET_V3;
 
     use super::*;
-    use crate::bbk::perspective;
-    use crate::bbk::perspective::SessionMeta;
-    use crate::bbk::rules::Actor;
-    use crate::bbk::rules::GameState;
-    use crate::bbk::rules::Step;
+    use crate::perspective;
+    use crate::perspective::SessionMeta;
+    use crate::rules::Actor;
+    use crate::rules::GameState;
+    use crate::rules::Step;
 
     fn match_at(mode: GameMode, initial_hour: u8) -> GameState {
         let knights = [RosterEntry::new(UnitKind::Knight, true)];

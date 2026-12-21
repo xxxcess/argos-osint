@@ -424,6 +424,7 @@ dependencies = [
  "chrono",
  "csv",
  "dirs",
+ "fleetworks-bbk-engine",
  "fleetworks-contracts",
  "fleetworks-jobs",
  "futures-util",
@@ -888,6 +889,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "fleetworks-bbk-engine",
  "fleetworks-contracts",
  "rayon",
  "serde",
@@ -2549,6 +2551,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleetworks-bbk-contracts"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fleetworks-bbk-engine"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "fleetworks-bbk-contracts",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "fleetworks-broker"
 version = "1.0.0"
 dependencies = [
@@ -2563,6 +2584,7 @@ name = "fleetworks-contracts"
 version = "1.0.0"
 dependencies = [
  "csv",
+ "fleetworks-bbk-contracts",
  "futures-util",
  "libc",
  "reqwest 0.12.28",

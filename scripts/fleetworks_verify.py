@@ -39,7 +39,7 @@ BERT_SHARED_PREFIXES = (
 )
 SHARED_PRIMARY_PATHS = {"Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "scripts/agent_cargo.py"}
 SHARED_PRIMARY_PREFIXES = (
-    ".cargo/", "crates/fleetworks-contracts/",
+    ".cargo/", "crates/fleetworks-contracts/", "crates/fleetworks-bbk-contracts/",
 )
 WORKSTATION_PREFIXES = ("crates/fleetworks-workstation/", "crates/fleetworks-workspace/")
 WEB_BUILD_PATHS = {
@@ -54,6 +54,7 @@ SERVER_PREFIXES = (
     "crates/argos-api-host/",
     "crates/argos-osint-api/",
     "crates/argos-osint-core/",
+    "crates/fleetworks-bbk-engine/",
     "services/",
 )
 RUNTIME_INTEGRATION_TEST_PREFIXES = (

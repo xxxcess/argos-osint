@@ -397,7 +397,7 @@ fn spec() -> AppSpec<WatchState> {
         on_key: Some(on_key),
         ..AppSpec::new(
             "Fleetworks Vigil",
-            (1280.0, 800.0),
+            (1024.0, 640.0),
             WatchState::default,
             view::view,
         )

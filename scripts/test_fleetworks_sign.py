@@ -139,6 +139,29 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sign()
 
+    def test_managed_nightly_targets_require_a_reviewed_native_plan(self):
+        from test_fleetworks_nightly_update import candidate_fixture, HEAD, TEAM, VERSION
+
+        directory = self.base / "prepared"
+        folders, receipts = {}, {}
+        for target in signer.nightly.NATIVE_TARGETS:
+            folders[target], receipts[target] = candidate_fixture(self.base, target, team=TEAM)
+        inventory, review = signer.nightly.prepare(directory, folders, receipts, VERSION, HEAD, TEAM)
+        inputs = ("nightly", directory, inventory, self.base, 11, self.output)
+        with self.assertRaisesRegex(ValueError, "review digest"):
+            signer.prepare(*inputs, trust=self.base)
+        with self.assertRaisesRegex(ValueError, "does not match approval"):
+            signer.prepare(*inputs, trust=self.base, approved_nightly_update_digest="f" * 64)
+        self.assertFalse(self.output.exists())
+        signer.prepare(*inputs, trust=self.base, approved_nightly_update_digest=review)
+        signed = Metadata.from_bytes((self.output / "metadata/targets.json").read_bytes())
+        root = Metadata.from_bytes(self.root.read_bytes())
+        root.verify_delegate("targets", signed)
+        self.assertEqual(len(signed.signed.targets), 10)
+        for row in signer.nightly.approved_rows(directory, review):
+            target = signed.signed.targets[row["signature"]]
+            self.assertEqual((target.length, target.hashes["sha256"]), (row["bytes"], row["sha256"]))
+
     def test_untrusted_rotation_or_damaged_package_emits_nothing(self):
         rotation = self.base / "2.root.json"
         self.make_root(rotation, 2)

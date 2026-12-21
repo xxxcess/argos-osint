@@ -89,15 +89,26 @@ jobs:
             '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
             "$pack/digests.json" >/dev/null
       - name: Build installers with pinned companion archives
+        id: package
         shell: bash
         run: |
           set -euo pipefail
           version="$(python3 -B scripts/fleetworks_nightly_publish.py version)"
-          python3 -B scripts/fleetworks_nightly_suite.py --head "$SOURCE" --version "$version" --output "$RUNNER_TEMP/nightly-suite" --pack-dir "$RUNNER_TEMP/inbox-qa-pack"
+          if ! python3 -B scripts/fleetworks_nightly_suite.py --head "$SOURCE" --version "$version" \
+            --output "$RUNNER_TEMP/nightly-suite" --pack-dir "$RUNNER_TEMP/inbox-qa-pack" \
+            --update-candidates "$RUNNER_TEMP/nightly-updates"; then
+            if [[ "$GITHUB_EVENT_NAME" != push || ! -d "$RUNNER_TEMP/nightly-suite" ]]; then
+              exit 1
+            fi
+            echo "::warning::Update candidate staging failed. The bootstrap still requires its native smoke and receipt checks."
+          fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             export XDG_DATA_HOME="$RUNNER_TEMP/nightly-smoke"
             python3 -I "$RUNNER_TEMP/nightly-suite/Venture-$version-$TARGET.run" --install
             "$XDG_DATA_HOME/Fleetworks/applications/venture/current/bin/fleetworks-desktop" --version
+          fi
+          if [[ -d "$RUNNER_TEMP/nightly-updates" ]]; then
+            echo "updates=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Check the installer against its native packaging receipt
         id: inspect
@@ -110,6 +121,24 @@ jobs:
         with:
           name: venture-installer-${{ inputs.target }}-${{ github.run_attempt }}
           path: ${{ steps.inspect.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Verify update candidates against the native build receipt
+        id: inspect-updates
+        if: steps.package.outputs.updates == 'true'
+        continue-on-error: ${{ github.event_name == 'push' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/fleetworks_nightly_publish.py inspect-updates "$RUNNER_TEMP/nightly-updates" >> "$GITHUB_OUTPUT"
+      - name: Upload update candidates for release review
+        if: steps.inspect-updates.outcome == 'success'
+        continue-on-error: ${{ github.event_name == 'push' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: venture-update-candidates-${{ inputs.target }}-${{ env.SOURCE }}-${{ github.run_attempt }}
+          path: ${{ steps.inspect-updates.outputs.path }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

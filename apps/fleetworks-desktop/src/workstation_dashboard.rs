@@ -44,10 +44,6 @@ impl HostResourceReading {
             Some(_) => (StatusTone::Ok, "normal pressure"),
         }
     }
-
-    pub(crate) fn color(self) -> rune::Color {
-        self.pressure().0.fg()
-    }
 }
 
 pub(crate) fn host_pressure_description([cpu, memory, disk]: [HostResourceReading; 3]) -> String {
@@ -426,11 +422,11 @@ mod tests {
         let readings = state.host_resource_readings();
         let [cpu, memory, disk] = readings;
         assert_eq!(cpu.percentage(), "0%");
-        assert_eq!(cpu.color(), StatusTone::Ok.fg());
+        assert_eq!(cpu.pressure().0, StatusTone::Ok);
         assert_eq!(memory.percentage(), "—");
-        assert_eq!(memory.color(), StatusTone::Neutral.fg());
+        assert_eq!(memory.pressure().0, StatusTone::Neutral);
         assert_eq!(disk.percentage(), "—");
-        assert_eq!(disk.color(), StatusTone::Neutral.fg());
+        assert_eq!(disk.pressure().0, StatusTone::Neutral);
         assert_eq!(
             host_pressure_description(readings),
             "CPU normal pressure, memory unavailable, disk unavailable"

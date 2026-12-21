@@ -17,6 +17,7 @@ pub(crate) use library::view;
 pub(crate) use preferences::{PackageChange, Preferences, OPTIONS};
 
 const PRODUCTS: [Product; 2] = [Product::Vigil, Product::Bbk];
+const CATALOG_CHECK_INTERVAL: f64 = 30.0 * 60.0;
 
 fn index(product: Product) -> usize {
     match product {
@@ -51,6 +52,8 @@ pub(crate) struct Venture {
     pub(crate) primary: Option<Instance>,
     listener: Option<Instance>,
     check_running_at: f64,
+    check_catalog_at: f64,
+    core: App,
     products: [App; 2],
     pub(crate) preferences: Preferences,
     pub(crate) migration_request: Option<crate::connection::RequestTask>,
@@ -89,11 +92,17 @@ struct App {
 
 impl Venture {
     fn app(&self, product: Product) -> &App {
-        &self.products[index(product)]
+        match product {
+            Product::Venture => &self.core,
+            _ => &self.products[index(product)],
+        }
     }
 
     fn app_mut(&mut self, product: Product) -> &mut App {
-        &mut self.products[index(product)]
+        match product {
+            Product::Venture => &mut self.core,
+            _ => &mut self.products[index(product)],
+        }
     }
 }
 
@@ -139,15 +148,17 @@ impl State {
                 self.venture.app_mut(product).installed = launch::installed(product);
             }
             self.refresh_migration_marker();
-            if open {
-                self.refresh_venture_catalog();
-            }
+            self.refresh_venture_catalog();
             return true;
         }
         if self.venture.listener.is_some() || self.venture.primary.is_some() {
             tx.wake_after(std::time::Duration::from_millis(250));
         }
         let mut changed = false;
+        if self.clock >= self.venture.check_catalog_at {
+            self.refresh_venture_catalog();
+            changed = true;
+        }
         if self.venture.open && self.clock >= self.venture.check_running_at {
             self.venture.check_running_at = self.clock + 1.0;
             for product in PRODUCTS {
@@ -241,7 +252,8 @@ impl State {
     }
 
     fn refresh_venture_catalog(&mut self) {
-        for product in PRODUCTS {
+        self.venture.check_catalog_at = self.clock + CATALOG_CHECK_INTERVAL;
+        for product in [Product::Venture, Product::Bbk, Product::Vigil] {
             if !self.venture.app(product).paused {
                 self.app_operation(product, Operation::Refresh);
             }
@@ -251,14 +263,7 @@ impl State {
     pub(crate) fn show_applications(&mut self, tx: &mut Tx) {
         self.workspace_areas_open = false;
         self.host_pulse_open = false;
-        self.venture.restore = Some(
-            match tx.focused() {
-                Some("toolbar-applications") => "toolbar-applications",
-                Some("nav-applications") if self.sidebar.is_open() => "nav-applications",
-                _ => "workspace-areas",
-            }
-            .into(),
-        );
+        self.venture.restore = Some(tx.focused().unwrap_or(Destination::Home.key()).to_owned());
         self.venture.open = true;
         self.venture.tab = Tab::Home;
         self.venture.hub = None;
@@ -327,7 +332,7 @@ impl State {
             .venture
             .restore
             .take()
-            .unwrap_or_else(|| "workspace-areas".into());
+            .unwrap_or_else(|| Destination::Workstation.key().into());
         tx.focus(restore, tx.by_keys() || tx.focus_visible());
     }
 
@@ -434,6 +439,18 @@ impl State {
         if self.fixture || self.venture.preferences.package_change {
             return;
         }
+        if product == Product::Venture
+            && !matches!(
+                op,
+                Operation::Refresh
+                    | Operation::Update
+                    | Operation::Pause
+                    | Operation::Resume
+                    | Operation::Cancel
+            )
+        {
+            return;
+        }
         let Some(services) = &self.services else {
             return;
         };
@@ -463,7 +480,7 @@ impl State {
                     }
                 });
             });
-            let installed = launch::installed(product);
+            let installed = product == Product::Venture || launch::installed(product);
             ui.update(move |state, _| {
                 if state.venture.workspace != workspace {
                     return;
@@ -478,8 +495,13 @@ impl State {
                 match result {
                     Ok(mut status) => {
                         if matches!(op, Operation::Pause | Operation::Cancel) {
-                            status.installed = app.status.installed.clone();
-                            status.refreshed_at = app.status.refreshed_at;
+                            let message = status.message;
+                            status = app.status.clone();
+                            status.message = message;
+                            if op == Operation::Cancel {
+                                status.staged = None;
+                                status.fraction = 0.0;
+                            }
                         }
                         if matches!(op, Operation::Install | Operation::Repair | Operation::Update | Operation::Uninstall) {
                             app.launch_error = false;
@@ -493,14 +515,16 @@ impl State {
                     Err(error) => {
                         app.failed = Some(op);
                         app.remedy = update_remedy(&error.to_string()).or_else(|| {
-                            (bundled && op == Operation::Refresh).then_some(
+                            (product == Product::Venture && op == Operation::Refresh).then_some(
+                                "The signed core catalog is unavailable. Check for updates again when Venture can reach the update service.",
+                            ).or_else(|| (bundled && op == Operation::Refresh).then_some(
                                 "Bundled package unavailable. Extract the complete Nightly archive again and reopen Venture.",
-                            )
+                            ))
                         });
                         app.status.available = None;
                     }
                 }
-                if !matches!(op, Operation::Refresh | Operation::Pause) {
+                if product != Product::Venture && !matches!(op, Operation::Refresh | Operation::Pause) {
                     let failed = app.failed.is_some();
                     state.record_app_notice(product, op, failed);
                     if bundled && !failed && op == Operation::Uninstall {
@@ -521,6 +545,7 @@ impl State {
         }
         self.venture.open = true;
         self.venture.bundled = matches!(scene, "bundled" | "bundled-installed");
+        self.venture.core.status.installed = Some("1.0.0".into());
         for product in PRODUCTS {
             let bundled = self.venture.bundled;
             let app = self.venture.app_mut(product);
@@ -573,6 +598,7 @@ impl State {
 // Never pass untrusted network responses, paths, or verification diagnostics to Inbox.
 fn update_remedy(message: &str) -> Option<&'static str> {
     Some(match message {
+        "Venture is managed by the platform installer" => "Core updates on this channel use the platform installer.",
         "Bundled app missing or damaged. Reinstall Venture Nightly." | "Incompatible Nightly catalog. Reinstall Venture Nightly." => "Package unavailable or damaged. Extract the complete matching Venture Nightly archive again.",
         "Install an approved Venture release first" | "Missing Developer ID team" => "Install an approved Venture release to enable workstation packs.",
         "Embedded resources unavailable on this platform" => "No workstation packs are available for this OS and architecture.",
@@ -748,6 +774,7 @@ mod tests {
             let mut state = State::fixture();
             state.page = crate::Page::Tools;
             state.fixture_venture("applications");
+            state.venture.open = false;
             let mut runtime = Runtime::new(
                 state,
                 crate::app::view,
@@ -761,6 +788,10 @@ mod tests {
             for i in 0..4 {
                 runtime.frame(i as f64 / 60.0);
             }
+            runtime.update(|_, tx| tx.focus("nav-jobs", true));
+            runtime.frame(0.07);
+            runtime.update(|state, tx| state.show_applications(tx));
+            runtime.frame(0.08);
             assert!(runtime.find("venture-check").is_none());
             for key in [
                 "venture-featured",
@@ -808,6 +839,28 @@ mod tests {
             });
             assert!(!runtime.state.venture.open);
             assert_eq!(runtime.state.page, crate::Page::Tools);
+            runtime.frame(0.25);
+            runtime.update(|_, tx| assert_eq!(tx.focused(), Some("nav-jobs")));
         }
+    }
+
+    #[test]
+    fn downloads_show_a_verified_core_candidate_without_a_restart_action() {
+        let mut state = State::fixture();
+        state.fixture_venture("downloads");
+        let candidate = "2.0.0-nightly.2";
+        state.venture.core.status.available = Some(candidate.into());
+        state.venture.core.status.staged = Some(candidate.into());
+        state.venture.core.status.catalog = fleetworks_updater::CatalogStatus::Verified;
+        let mut runtime = Runtime::new(state, crate::app::view, (1280., 800.), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        for _ in 0..4 {
+            runtime.frame(0.016);
+        }
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Venture + Workstation"));
+        assert!(tree.contains(&format!("{candidate} downloaded and verified")));
+        assert!(runtime.find("Venture-Cancel").is_some());
+        assert!(runtime.find("Venture-Update").is_none());
     }
 }

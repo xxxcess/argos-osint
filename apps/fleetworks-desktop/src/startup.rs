@@ -47,7 +47,6 @@ const CONTINUE_OFFLINE: &str = "startup-continue-offline";
 const BACK: &str = "startup-back";
 const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
 const SETUP_MARK: &str = "startup-setup-mark";
-const RAIL_SLOT: &str = "startup-rail-mark-slot";
 const WIRING_HOLD_SECONDS: f64 = 1.0;
 const CHOOSER_CONTROLS_MIN_HEIGHT: f32 = 220.0;
 const EMBEDDED_STAGE: &str = "startup-embedded-stage";
@@ -148,14 +147,6 @@ impl Startup {
         self.distributed_origin = TextEdit::default();
         self.distributed_origin_error = None;
     }
-}
-
-pub(crate) fn rail_mark(height: f32) -> El {
-    rune::el()
-        .key(RAIL_SLOT)
-        .size(height * orbit::ENVELOPE[0] / orbit::ENVELOPE[1], height)
-        .transition(Transition::none())
-        .child(orbit::static_mark("brand-mark", height))
 }
 
 /// Folder selection and setup stages share the same mark.

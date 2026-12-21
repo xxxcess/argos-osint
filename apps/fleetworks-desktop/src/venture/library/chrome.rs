@@ -196,7 +196,9 @@ pub(super) fn tabs(state: &State, kit: &Kit) -> El {
     let downloading = PRODUCTS.iter().any(|&product| {
         let app = state.venture.app(product);
         app.paused || app.busy.is_some()
-    });
+    }) || state.venture.core.paused
+        || state.venture.core.busy.is_some()
+        || state.venture.packs.busy();
     rune::row()
         .key("venture-tabs")
         .role("navigation")

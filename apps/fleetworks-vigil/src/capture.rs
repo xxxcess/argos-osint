@@ -191,6 +191,32 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn compact_tools_reports_unavailable_policy_and_provider_coverage() {
+        let mut runtime = Runtime::new(
+            fixture(Screen::Tools),
+            view::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Policy status unavailable"));
+        assert!(tree.contains("Provider coverage unavailable"));
+        let elements = runtime.elements();
+        for key in ["watch-tools-policy-status", "watch-tools-provider-status"] {
+            let element = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .expect("Missing Tools status");
+            assert_eq!(element.visible, element.rect, "Clipped {key}");
+            assert!(element.rect[2] > 0.0 && element.rect[3] > 0.0);
+        }
+    }
+
+    #[test]
     fn unregistered_window_has_no_session_or_collection_actions() {
         let mut runtime = Runtime::new(
             WatchState::for_workspace("default").unwrap(),

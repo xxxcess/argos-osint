@@ -6,6 +6,7 @@ signing keys or stable promotion are involved. This command never publishes.
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import zipfile
 
 import fleetworks_candidate as candidate
 import fleetworks_linux_installer as installer
+import fleetworks_nightly_update as update
 import fleetworks_products as products
 from fleetworks_platform import DARWIN_NATIVE_TARGETS, NATIVE_TARGETS, detect, resolve_native_target
 from fleetworks_verify import valid_sha
@@ -162,18 +164,24 @@ def stage_workstation(bundle, target, revision, pack_dir):
     return libraries, pack
 
 
-def package(output, target, version, revision, *, pack_dir=None):
+def package(output, target, version, revision, *, pack_dir=None, update_candidates=None):
     require_nightly(version, revision)
     if target not in NATIVE_TARGETS or output.exists() or output.is_symlink():
         raise ValueError("Expected a supported target and a fresh output directory")
     if pack_dir is None:
         raise ValueError("A verified Assistant artifact is required")
+    if update_candidates is not None:
+        configured = update_candidates.resolve()
+        bootstrap = output.resolve()
+        if (update_candidates.exists() or update_candidates.is_symlink() or configured == bootstrap
+                or bootstrap in configured.parents or configured in bootstrap.parents):
+            raise ValueError("Expected a separate fresh update output directory")
     mac = target in DARWIN_NATIVE_TARGETS
     if mac:
         print(MAC_WARNING, flush=True)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
-        work = Path(temp).resolve()
+    with ExitStack() as temporary:
+        work = Path(temporary.enter_context(tempfile.TemporaryDirectory(dir=output.parent))).resolve()
         staged = work / "artifacts"
         staged.mkdir()
         items, libraries = [], {}
@@ -183,7 +191,8 @@ def package(output, target, version, revision, *, pack_dir=None):
         catalog = work / "products.json"
         catalog.write_text(json.dumps({"format": 3, "packages": items}, sort_keys=True) + "\n")
         bundle, _, libraries["venture"] = stage_product(work, "venture", target, version, revision, catalog)
-        location = bundle / ("Contents/Resources/catalog" if mac else "share/fleetworks/catalog")
+        catalog_location = "Contents/Resources/catalog" if mac else "share/fleetworks/catalog"
+        location = bundle / catalog_location
         location.mkdir(parents=True)
         for item in items:
             destination = location / item["signature"]
@@ -209,6 +218,7 @@ def package(output, target, version, revision, *, pack_dir=None):
                 verify_installed(mount / bundle.name, receipt)
             finally:
                 subprocess.run(["hdiutil", "detach", mount], check=True)
+            bundle = work / "image" / bundle.name
         else:
             products.linux_run(bundle, package, receipt)
             with zipfile.ZipFile(package) as archive:
@@ -219,6 +229,16 @@ def package(output, target, version, revision, *, pack_dir=None):
         receipt["packages"] = {package.name: {"sha256": candidate.sha256(package), "bytes": package.stat().st_size}}
         (staged / f"nightly-{target}.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         staged.rename(output)
+        if update_candidates is not None:
+            update_candidates.parent.mkdir(parents=True, exist_ok=True)
+            update_stage = Path(temporary.enter_context(
+                tempfile.TemporaryDirectory(dir=update_candidates.parent))) / "updates"
+            update.write_candidate(
+                update_stage, bundle,
+                [bundle / catalog_location / item["signature"] for item in items],
+                target, version, revision,
+            )
+            update_stage.rename(update_candidates)
     return receipt
 
 
@@ -228,13 +248,15 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pack-dir", required=True, type=Path)
+    parser.add_argument("--update-candidates", type=Path, metavar="DIRECTORY")
     args = parser.parse_args()
     revision, dirty = candidate.repository_identity(revision=args.head)
     if dirty:
         parser.error("Nightly packaging requires a clean checkout")
     info = detect()
     candidate.validate_toolchain(info)
-    package(args.output, resolve_native_target(info), args.version, revision, pack_dir=args.pack_dir)
+    package(args.output, resolve_native_target(info), args.version, revision, pack_dir=args.pack_dir,
+            update_candidates=args.update_candidates)
 
 
 if __name__ == "__main__":

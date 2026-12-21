@@ -24,8 +24,15 @@ fn size(rollup: &Hour) -> u128 {
 
 fn sample_totals(rollup: &Hour) -> String {
     format!(
-        "{} B sent · {} B received · {} samples",
-        rollup.sent, rollup.received, rollup.samples
+        "{} B sent · {} B received · {} {}",
+        rollup.sent,
+        rollup.received,
+        rollup.samples,
+        if rollup.samples == 1 {
+            "sample"
+        } else {
+            "samples"
+        }
     )
 }
 

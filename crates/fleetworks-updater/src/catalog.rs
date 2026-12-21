@@ -26,6 +26,8 @@ pub(crate) struct Package {
     pub unpacked_bytes: u64,
     staging_bytes: u64,
     pub sha256: String,
+    #[serde(default)]
+    executable_sha256: Option<String>,
     pub signature: String,
     minimum_os: String,
     launcher_min: String,
@@ -43,7 +45,10 @@ impl Package {
             .saturating_add(self.unpacked_bytes)
             .saturating_add(self.staging_bytes)
     }
-    pub fn mirror(&self) -> String {
+    pub fn download_url(&self) -> String {
+        if self.channel == "nightly" {
+            return self.url.clone();
+        }
         format!(
             "https://github.com/xxxcess/noziro/releases/download/{}-v{}/{}",
             self.product.name(),
@@ -51,7 +56,7 @@ impl Package {
             self.signature
         )
     }
-    fn check(&self, channel: &str) -> Result<()> {
+    fn check(&self, channel: &str, source: PackageSource) -> Result<()> {
         let v = Version::parse(&self.version)?;
         let launcher = Version::parse(env!("CARGO_PKG_VERSION"))?;
         let prefix = "https://github.com/xxxcess/argos-osint/releases";
@@ -62,21 +67,41 @@ impl Package {
                 && v.build.is_empty()
                 && match channel {
                     "stable" => v.pre.is_empty(),
-                    "dev" | "nightly" =>
-                        v.pre.as_str().starts_with(&format!("{channel}."))
+                    "dev" =>
+                        v.pre.as_str().starts_with("dev.")
                             && v.pre.as_str().ends_with(&format!(".g{}", self.revision)),
+                    "nightly" => nightly_revision(&v) == Some(self.revision.as_str()),
                     _ => false,
                 },
             "Invalid release identity"
         );
+        let release_tag = if channel == "nightly" && source == PackageSource::Remote {
+            let platform = nightly_target(&self.os, &self.arch)?;
+            ensure!(
+                self.signature
+                    == format!("{}-{}-{platform}.zip", self.product.name(), self.version)
+                    && self
+                        .executable_sha256
+                        .as_deref()
+                        .is_some_and(|pin| ascii_digest(pin, 64)),
+                "Missing or invalid signed Nightly executable identity"
+            );
+            format!("venture-update-platform-{platform}-v{}", self.version)
+        } else {
+            ensure!(
+                self.executable_sha256.is_none(),
+                "Unexpected executable identity in package catalog"
+            );
+            format!("v{}", self.version)
+        };
         ensure!(
             self.signature.ends_with(".zip")
                 && self
                     .signature
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-                && self.url == format!("{prefix}/download/v{}/{}", self.version, self.signature)
-                && self.notes == format!("{prefix}/tag/v{}", self.version),
+                && self.url == format!("{prefix}/download/{release_tag}/{}", self.signature)
+                && self.notes == format!("{prefix}/tag/{release_tag}"),
             "Invalid release source"
         );
         ensure!(
@@ -101,6 +126,44 @@ impl Package {
             "Missing product dependency"
         );
         check_os(&self.minimum_os)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageSource {
+    Bootstrap,
+    Remote,
+}
+
+fn ascii_digest(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) fn nightly_revision(version: &Version) -> Option<&str> {
+    if !version.build.is_empty() {
+        return None;
+    }
+    let mut parts = version.pre.as_str().split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("nightly"), Some(run), Some(revision), None)
+            if !run.is_empty() && run != "0" && run.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            let digest = revision.strip_prefix('g')?;
+            ascii_digest(digest, 40).then_some(digest)
+        }
+        _ => None,
+    }
+}
+
+fn nightly_target(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        _ => anyhow::bail!("Unsupported Nightly platform"),
     }
 }
 /// A bundled catalog is a sealed pair for one Venture build. Unlike the
@@ -129,12 +192,7 @@ pub(super) fn companions_for(
     os: &str,
     arch: &str,
 ) -> Result<Package> {
-    let target = match (os, arch) {
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        _ => anyhow::bail!("Unsupported Nightly platform"),
-    };
+    let target = nightly_target(os, arch)?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LocalInventory {
@@ -171,7 +229,7 @@ pub(super) fn companions_for(
                 && p.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "Mismatched Nightly package"
         );
-        p.check("nightly")?;
+        p.check("nightly", PackageSource::Bootstrap)?;
         if p.product == product {
             ensure!(selected.is_none(), "Duplicate Nightly product");
             selected = Some(p);
@@ -285,7 +343,7 @@ pub(super) async fn load(
     });
     let package = matching.next().context("No package for this platform")?;
     ensure!(matching.next().is_none(), "Ambiguous product version");
-    package.check(channel)?;
+    package.check(channel, PackageSource::Remote)?;
     ensure!(
         target(&repo, &package.signature)?.length == package.bytes
             && digest(&repo, &package.signature)? == package.sha256,
@@ -312,4 +370,71 @@ pub(super) async fn repository(
         .load()
         .await?;
     Ok((repo, guard))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn nightly_package(
+        product: Product,
+        run: u32,
+        bytes: u64,
+        hash: &str,
+    ) -> Result<Package> {
+        let revision = "a".repeat(40);
+        let version = format!("1.0.1-nightly.{run}.g{revision}");
+        let signature = format!("{}-{version}-x86_64-unknown-linux-gnu.zip", product.name());
+        let github = "https://github.com/xxxcess/argos-osint/releases";
+        let tag = format!("venture-update-platform-x86_64-unknown-linux-gnu-v{version}");
+        Ok(serde_json::from_value(json!({
+            "product": product, "version": version, "revision": revision, "channel": "nightly",
+            "os": "linux", "arch": "x86_64", "format": "zip", "signature": signature,
+            "url": format!("{github}/download/{tag}/{signature}"),
+            "notes": format!("{github}/tag/{tag}"),
+            "bytes": bytes, "unpacked_bytes": 16, "staging_bytes": 16,
+            "sha256": hash, "executable_sha256": "b".repeat(64), "minimum_os": "glibc 2.17",
+            "launcher_min": "1.0.0", "launcher_max": "1.9.9", "schema": 1,
+            "protocol_min": 1, "protocol_max": 1, "rollout": "active", "dependencies": []
+        }))?)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn nightly_zip_target_has_an_immutable_platform_identity() -> Result<()> {
+        let valid = nightly_package(Product::Venture, 1, 200, &"b".repeat(64))?;
+        valid.check("nightly", PackageSource::Remote)?;
+        assert_eq!(valid.download_url(), valid.url);
+        assert!(valid.check("stable", PackageSource::Remote).is_err());
+        assert!(valid.check("nightly", PackageSource::Bootstrap).is_err());
+        let mut altered = valid.clone();
+        altered.executable_sha256 = None;
+        assert!(altered.check("nightly", PackageSource::Remote).is_err());
+        let mut altered = valid.clone();
+        altered.url = altered
+            .url
+            .replace("venture-update-platform-", "venture-platform-");
+        assert!(altered.check("nightly", PackageSource::Remote).is_err());
+        let mut altered = valid;
+        altered.signature = altered.signature.replace("venture-", "bbk-");
+        assert!(altered.check("nightly", PackageSource::Remote).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nightly_builds_require_a_positive_run_and_exact_revision() -> Result<()> {
+        let sha = "a".repeat(40);
+        let valid = Version::parse(&format!("1.0.1-nightly.2.g{sha}"))?;
+        assert_eq!(nightly_revision(&valid), Some(sha.as_str()));
+        for version in [
+            format!("1.0.1-nightly.0.g{sha}"),
+            format!("1.0.1-dev.2.g{sha}"),
+            format!("1.0.1-nightly.2.extra.g{sha}"),
+            format!("1.0.1-nightly.2.g{sha}+different"),
+        ] {
+            assert_eq!(nightly_revision(&Version::parse(&version)?), None);
+        }
+        Ok(())
+    }
 }

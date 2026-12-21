@@ -2,7 +2,7 @@
 //! running companion. A new Venture process discovers the committed receipt.
 mod install;
 
-use super::{catalog, channel, download, remove_partial};
+use super::{catalog, channel, download, remove_partial, DEFAULT_PARTIAL};
 use anyhow::{ensure, Context, Result};
 use fleetworks_launch::{self as launch, Product};
 use serde::{Deserialize, Serialize};
@@ -265,6 +265,7 @@ pub fn provision(mut report: impl FnMut(&str)) -> Result<PathBuf> {
         report(&format!("Downloading {} resources", p.product));
         let file = runtime.block_on(download(
             &base,
+            DEFAULT_PARTIAL,
             &p.signature,
             &p.sha256,
             p.bytes,
@@ -285,7 +286,7 @@ pub fn provision(mut report: impl FnMut(&str)) -> Result<PathBuf> {
     }
     report("Verifying and installing Embedded and Assistant");
     let result = activate(&base, &pair, &paths)?;
-    let _ = remove_partial(&base);
+    let _ = remove_partial(&base, DEFAULT_PARTIAL);
     Ok(result)
 }
 

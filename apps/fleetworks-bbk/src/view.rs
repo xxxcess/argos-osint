@@ -317,6 +317,7 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
     let replay = state.screen == Screen::Replay;
     let (view, events, receipt) = position.project(state.observer.as_deref())?;
     let rules = board_rules(&view);
+    let side_by_side = compact && width >= 470. && height < 600.;
     let env = view.environment.as_ref();
     let clock = env.map_or_else(
         || format!("Legacy V{}", view.ruleset_version),
@@ -366,20 +367,24 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
                     }),
             );
         }
+        let unit_label = row()
+            .gap(8.)
+            .center_y()
+            .child(icon(unit.kind, unit.team, 24.))
+            .child(note(format!("{} · {} AP", unit.kind.title(), unit.ap)).color(color));
+        let summary = if side_by_side {
+            col().gap(4.).child(unit_label).child(energy)
+        } else {
+            unit_label.child(energy)
+        };
         header = header.child(
-            row()
-                .gap(8.)
-                .center_y()
+            summary
                 .px(10.)
-                .h(36.)
+                .py(6.)
                 .radius(10.)
-                .fill(theme::hex("#0A151E"))
-                .child(icon(unit.kind, unit.team, 24.))
-                .child(note(format!("{} · {} AP", unit.kind.title(), unit.ap)).color(color))
-                .child(energy),
+                .fill(theme::hex("#0A151E")),
         );
     }
-    let side_by_side = compact && width >= 470. && height < 600.;
     let detail_width = (width * 0.28).clamp(270., 420.);
     let board_width = if side_by_side {
         width - 172.

@@ -1,5 +1,6 @@
 """Entrypoint embedded in the Linux Venture per-user zipapp installer."""
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import zipfile
@@ -21,6 +23,13 @@ RESOURCES = "share/fleetworks/resources/"
 PACK = RESOURCES + "inbox-qa-pack/"
 WORKERS = {PACK + "bin/fleetworks-assistant-bert" + suffix for suffix in ("", "-listener")}
 HOST = "bin/argos-api-host"
+LINUX_TARGET = "x86_64-unknown-linux-gnu"
+VERSION = r"[0-9][0-9a-zA-Z.+-]{0,159}"
+VERSION_LINE = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-(nightly|dev)\.([1-9][0-9]*)\.g[0-9a-f]{40})?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 
 
 def workstation_files(files):
@@ -45,10 +54,11 @@ def unpack(archive, stage):
     receipt = json.loads(archive.read("inventory.json"))
     files = receipt["files"]
     expected = {BINARY, ICON, SHORTCUT}
+    if receipt["target"] != LINUX_TARGET:
+        raise ValueError("Venture installer target does not match Linux x86_64.")
     if receipt.get("profile") == "nightly-suite":
         revision, version = receipt["revision"], receipt["version"]
-        if (receipt["target"] != "x86_64-unknown-linux-gnu"
-                or not re.fullmatch(r"[0-9a-f]{40}", revision)
+        if (not re.fullmatch(r"[0-9a-f]{40}", revision)
                 or not re.fullmatch(rf"[0-9]+\.[0-9]+\.[0-9]+-nightly\.[1-9][0-9]*\.g{revision}", version)):
             raise ValueError("Invalid Nightly installer identity.")
         expected.update(f"share/fleetworks/catalog/{product}-{version}-{receipt['target']}.zip"
@@ -78,18 +88,107 @@ def unpack(archive, stage):
             path.chmod(0o700 if name in WORKERS else 0o600)
         else:
             path.chmod(0o755 if name in (BINARY, HOST) else 0o644)
+    return receipt
 
 
-def matches_installed(path, row):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != row["bytes"]:
-        return False
-    if oct(path.stat().st_mode & 0o777) != row["mode"]:
-        return False
+def file_digest(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
-    return digest.hexdigest() == row["sha256"]
+    return digest.hexdigest()
+
+
+def private(metadata):
+    return metadata.st_uid == os.getuid() and metadata.st_mode & 0o022 == 0
+
+
+def matches_installed(root, name, row):
+    path = root / name
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(metadata.st_mode) and private(metadata)
+            and path.resolve() == root.resolve() / name and metadata.st_size == row["bytes"]
+            and oct(stat.S_IMODE(metadata.st_mode)) == row["mode"]
+            and file_digest(path) == row["sha256"])
+
+
+@contextmanager
+def exclusive_lock(path, busy_message):
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(descriptor, "r+b") as handle:
+        metadata = os.fstat(handle.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or not private(metadata) or metadata.st_nlink != 1:
+            raise OSError("Venture installation lock must be a private file.")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise OSError(busy_message) from error
+        yield
+
+
+def version_order(version):
+    match = VERSION_LINE.fullmatch(version)
+    if match is None:
+        raise OSError("Unsupported installed or incoming Venture version. Use its supported installer.")
+    major, minor, patch, channel, sequence = match.groups()
+    return channel or "stable", (int(major), int(minor), int(patch), int(sequence or 0))
+
+
+def validate_activation(root, version, digest):
+    """Keep the bootstrap installer confined to its own legacy selector."""
+    registry = root / "registry.json"
+    if registry.exists() or registry.is_symlink():
+        raise OSError("Venture is managed by the application updater.")
+    try:
+        selected = (root / "current").readlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise OSError("Another installation owns the Venture selector.") from error
+    version_digest = selected.name.rsplit("-", 1)
+    if (selected.parent != Path(".") or len(version_digest) != 2
+            or not re.fullmatch(VERSION, version_digest[0])
+            or not re.fullmatch(r"[0-9a-f]{16}", version_digest[1])):
+        raise OSError("Another installation owns the Venture selector.")
+    installed_version, installed_digest = version_digest
+    release = root / selected
+    entry = release / BINARY
+    try:
+        release_metadata = release.lstat()
+        entry_metadata = entry.lstat()
+    except FileNotFoundError as error:
+        raise OSError("The active Venture release is incomplete. Preserve it for recovery.") from error
+    if (not stat.S_ISDIR(release_metadata.st_mode) or not private(release_metadata)
+            or not stat.S_ISREG(entry_metadata.st_mode) or not private(entry_metadata)
+            or entry.resolve() != root.resolve() / selected / BINARY):
+        raise OSError("Another installation owns the active Venture release.")
+    if installed_version == version:
+        if installed_digest != digest[:16]:
+            raise OSError("Different bytes for the installed Venture version.")
+        return
+    installed_channel, installed_order = version_order(installed_version)
+    incoming_channel, incoming_order = version_order(version)
+    if installed_channel != incoming_channel:
+        raise OSError("Use the Venture installer for your installed release channel.")
+    if incoming_order <= installed_order:
+        raise OSError("Venture installer would downgrade or replace the installed release.")
+    if not file_digest(entry).startswith(installed_digest):
+        raise OSError("The active Venture binary is damaged. Preserve it for recovery.")
+
+
+def validate_shortcut(shortcut, current):
+    try:
+        metadata = shortcut.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(metadata.st_mode) or not private(metadata):
+        raise OSError("Another installation owns the Venture shortcut.")
+    commands = [line for line in shortcut.read_text().splitlines() if line.startswith("Exec=")]
+    if commands != [f'Exec="{current / BINARY}"']:
+        raise OSError("Another installation owns the Venture shortcut.")
 
 
 def install(source, data):
@@ -105,37 +204,49 @@ def install(source, data):
     apps.mkdir(parents=True, exist_ok=True)
     root = data / "Fleetworks" / "applications" / "venture"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o022:
+    if root.is_symlink() or not private(root.stat()):
         raise OSError("Application directory must be private to your account.")
     current = root / "current"
-    with (root / "install.lock").open("a") as lock, zipfile.ZipFile(source) as archive:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    desktop = apps / Path(SHORTCUT).name
+    with (exclusive_lock(root / "install.lock", "Another Venture installation is running."),
+          zipfile.ZipFile(source) as archive):
         with tempfile.TemporaryDirectory(dir=root) as temp:
             stage = Path(temp) / "payload"
             stage.mkdir()
-            unpack(archive, stage)
-            receipt = json.loads(archive.read("inventory.json"))
+            receipt = unpack(archive, stage)
             version = receipt["version"]
-            if not re.fullmatch(r"[0-9][0-9a-zA-Z.+-]{0,159}", version):
+            if not re.fullmatch(VERSION, version):
                 raise ValueError("Incorrect Venture version.")
-            destination = root / (version + "-" + receipt["files"][BINARY]["sha256"][:16])
+            digest = receipt["files"][BINARY]["sha256"]
+            destination = root / f"{version}-{digest[:16]}"
             shortcut = (stage / SHORTCUT).read_text().replace(
                 "Exec=fleetworks-desktop", f'Exec="{current / BINARY}"'
             ).replace("Icon=fleetworks-desktop", f"Icon={current / ICON}")
-            if destination.exists():
-                if destination.is_symlink() or any(
-                    not matches_installed(destination / name, row)
-                    for name, row in receipt["files"].items()
-                ):
-                    raise OSError("An existing installation is damaged. Preserve it for recovery.")
-            else:
-                stage.rename(destination)
-            link = Path(temp) / "activate"
-            link.symlink_to(destination.name)
-            with tempfile.NamedTemporaryFile(dir=apps, mode="w", delete=False) as handle:
-                handle.write(shortcut)
-            Path(handle.name).replace(apps / Path(SHORTCUT).name)
-            link.replace(current)
+            # Venture's native instance holds a shared lock while its window is running.
+            # Take the same lock exclusively only while committing the selector.
+            with exclusive_lock(root / "running.lock", "Close Venture before changing its installation."):
+                validate_activation(root, version, digest)
+                validate_shortcut(desktop, current)
+                if destination.exists() or destination.is_symlink():
+                    metadata = destination.lstat()
+                    if (not stat.S_ISDIR(metadata.st_mode) or not private(metadata) or any(
+                            not matches_installed(destination, name, row)
+                            for name, row in receipt["files"].items()
+                    )):
+                        raise OSError("An existing installation is damaged. Preserve it for recovery.")
+                else:
+                    stage.rename(destination)
+                link = Path(temp) / "activate"
+                link.symlink_to(destination.name)
+                handle = tempfile.NamedTemporaryFile(dir=apps, mode="w", delete=False)
+                temporary = Path(handle.name)
+                try:
+                    with handle:
+                        handle.write(shortcut)
+                    temporary.replace(desktop)
+                    link.replace(current)
+                finally:
+                    temporary.unlink(missing_ok=True)
 
 
 def main():

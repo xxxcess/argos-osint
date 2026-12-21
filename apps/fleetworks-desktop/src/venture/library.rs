@@ -10,7 +10,7 @@ use fleetworks_updater::Operation;
 use rune::{Cx, El, Tx};
 use rune_kit::Kit;
 
-use super::{name, App, Drawer, Tab, PRODUCTS};
+use super::{name, App, Drawer, Tab};
 use crate::app::State;
 use crate::workspace_navigation::WorkspaceRoute;
 use crate::{icons, material, theme, views};
@@ -247,11 +247,18 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
             rune::row()
                 .gap(8.0)
                 .children(
-                    packages
-                        .available
-                        .as_ref()
-                        .filter(|version| version.as_str() != current)
-                        .map(|_| operation(product, Operation::Update, "Update", kit)),
+                    (packages.staged.is_none() && packages.update_available()).then(|| {
+                        operation(
+                            product,
+                            Operation::Update,
+                            if state.venture.bundled {
+                                "Download update"
+                            } else {
+                                "Update"
+                            },
+                            kit,
+                        )
+                    }),
                 )
                 .child(operation(product, Operation::Repair, "Repair", kit))
                 .children(
@@ -304,13 +311,70 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     let mut list = rune::col()
         .gap(12.0)
         .padding(16.0)
-        .child(views::heading("Downloads", kit));
-    for product in PRODUCTS {
+        .child(views::heading("Downloads", kit))
+        .child(views::quiet(
+            state
+                .venture
+                .preferences
+                .channel
+                .as_deref()
+                .map(|channel| format!("Release channel · {channel}"))
+                .unwrap_or_else(|| "Release channel unavailable".into()),
+            kit,
+        ));
+    for product in [Product::Venture, Product::Bbk, Product::Vigil] {
         let app = state.venture.app(product);
+        let core = product == Product::Venture;
+        let title = if core {
+            "Venture + Workstation"
+        } else {
+            name(product)
+        };
+        let installed = app.status.installed.as_deref().or(if core {
+            option_env!("FLEETWORKS_PACK_VERSION")
+        } else {
+            None
+        });
         let mut row = rune::col()
             .gap(6.0)
-            .child(views::heading(name(product), kit))
-            .child(views::quiet(status(app), kit));
+            .child(views::heading(title, kit))
+            .children(core.then(|| {
+                views::quiet(
+                    "Shared core package for the Venture shell and Workstation.",
+                    kit,
+                )
+            }))
+            .children(installed.map(|version| views::quiet(format!("Installed {version}"), kit)))
+            .children(
+                app.status
+                    .available
+                    .as_deref()
+                    .map(|version| views::quiet(format!("Available {version}"), kit)),
+            )
+            .children(
+                app.status
+                    .staged
+                    .is_none()
+                    .then(|| views::quiet(status(app), kit)),
+            );
+        if let Some(version) = &app.status.bundled_version {
+            row = row.child(views::quiet(
+                format!("Included with this installer · {version}"),
+                kit,
+            ));
+        }
+        if app.status.download_bytes > 0 {
+            row = row.child(views::quiet(
+                format!(
+                    "{} bytes to download · {} bytes of working storage",
+                    app.status.download_bytes, app.status.peak_bytes,
+                ),
+                kit,
+            ));
+        }
+        if !app.status.notes.is_empty() {
+            row = row.child(views::quiet(&app.status.notes, kit));
+        }
         let refreshed = i64::try_from(app.status.refreshed_at)
             .ok()
             .filter(|epoch| *epoch > 0)
@@ -342,27 +406,54 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     100,
                     kit,
                 ))
-                .children((!state.venture.bundled).then(|| {
-                    rune::row()
-                        .gap(6.0)
-                        .child(operation(product, Operation::Pause, "Pause", kit))
-                        .child(operation(product, Operation::Cancel, "Cancel", kit))
-                }));
+                .children(
+                    (!state.venture.bundled || core || app.busy == Some(Operation::Update)).then(
+                        || {
+                            rune::row()
+                                .gap(6.0)
+                                .child(operation(product, Operation::Pause, "Pause", kit))
+                                .child(operation(product, Operation::Cancel, "Cancel", kit))
+                        },
+                    ),
+                );
         } else if let Some(op) = app.failed {
             if op != Operation::Uninstall {
                 row = row.child(operation(product, op, "Retry", kit).self_start());
             }
+        } else if let Some(version) = &app.status.staged {
+            row = row
+                .child(views::line(
+                    format!("{version} downloaded and verified. Installation is unavailable in this build."),
+                    kit,
+                ))
+                .child(operation(product, Operation::Cancel, "Discard download", kit).self_start());
+        } else if app.status.update_available() {
+            let label = if state.venture.bundled || core {
+                "Download update"
+            } else {
+                "Update"
+            };
+            row = row.child(operation(product, Operation::Update, label, kit).self_start());
         }
         list = list.child(row);
+    }
+    if state.venture.bundled {
+        list = list
+            .child(views::heading("Embedded companion", kit))
+            .child(views::quiet(
+                "Included in the matching Venture + Workstation package.",
+                kit,
+            ))
+            .child(views::heading("Assistant worker and model", kit))
+            .child(views::quiet(
+                "Included in the matching Venture + Workstation package.",
+                kit,
+            ));
     }
     material::glass_panel(
         list.child(button::<State>(
             "venture-check",
-            if state.venture.bundled {
-                "Check bundled apps"
-            } else {
-                "Check for updates"
-            },
+            "Check for updates",
             kit,
             |state, _| state.refresh_venture_catalog(),
         ))

@@ -1,4 +1,4 @@
-"""Publish exactly one tested Venture Nightly installer, independently of other targets."""
+"""Verify Nightly update candidates and publish one platform's bootstrap installer."""
 import argparse
 import hashlib
 import json
@@ -51,6 +51,13 @@ def inspect(root, value, source, target):
     print(f"path={path}\nsha256={item['sha256']}")
 
 
+def inspect_updates(root, value, source, target):
+    import fleetworks_nightly_update as update
+
+    _, digest = update.verify_candidate(root, target, value, source, exact=True)
+    print(f"path={root}\nsha256={digest}")
+
+
 def lookup(tag):
     # gh release view also finds unpublished drafts owned by this repository.
     result = subprocess.run(["gh", "release", "view", tag, "--repo", REPO, "--json", "apiUrl", "--jq", ".apiUrl"],
@@ -91,6 +98,32 @@ def check_release(url, tag, source, expected):
     return info["draft"], missing
 
 
+def verify_published_updates(root, approved_review):
+    """Confirm all immutable update assets are published before catalog promotion."""
+    import fleetworks_nightly_update as update
+
+    packages = {item["signature"]: item for item in update.approved_rows(root, approved_review)}
+    plan, digest = update.checked_json(root / update.REVIEW)
+    if digest != approved_review:
+        raise ValueError("Nightly update plan changed")
+    version, source = plan["version"], plan["revision"]
+    tags = []
+    for target, receipt in sorted(plan["receipts"].items()):
+        tag = update.release_tag(target, version)
+        name = update.receipt_name(target)
+        expected = {name: ((root / name).stat().st_size, "sha256:" + receipt)}
+        for product in update.PRODUCTS:
+            name = update.archive_name(product, target, version)
+            item = packages[name]
+            expected[name] = (item["bytes"], "sha256:" + item["sha256"])
+        url = lookup(tag)
+        if url is None or check_release(url, tag, source, expected) != (False, {}):
+            raise ValueError(f"Missing or incomplete public Nightly update release for {target}")
+        verify_tag(tag, source, optional=False)
+        tags.append(tag)
+    return tags
+
+
 def publish(root, value, source, target, digest):
     if (os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_EVENT_NAME") != "push"
             or os.environ.get("GITHUB_REF") != "refs/heads/nightly" or os.environ.get("GITHUB_SHA") != source
@@ -113,9 +146,9 @@ def publish(root, value, source, target, digest):
                    "Run the downloaded installer with python3. The graphical installer requires Tk.")
         notes = f"""{install}
 
-Open Venture → Applications to install BBK and Fleetworks Vigil from the bundled archives.
+Open Venture to install BBK and Fleetworks Vigil from the bundled archives.
 BBK works offline. Vigil needs a registered Embedded workstation to collect activity.
-This preview does not include Embedded or Assistant. Keep your existing workstation for those services.
+Embedded and the matching Assistant pack are included. Start the companion explicitly from Workstation Settings.
 Use suite.json to check the SHA-256 digest of this download.
 """
         subprocess.run(["gh", "release", "create", tag, "--repo", REPO, "--target", source, "--draft",
@@ -145,9 +178,19 @@ Use suite.json to check the SHA-256 digest of this download.
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("version", "inspect", "publish"))
+    parser.add_argument("command", choices=("version", "inspect", "inspect-updates", "publish",
+                                            "verify-published-updates"))
     parser.add_argument("directory", nargs="?", type=Path)
+    parser.add_argument("--approved-review")
     args = parser.parse_args()
+    if args.command == "verify-published-updates":
+        if args.directory is None or args.approved_review is None:
+            parser.error("Release verification requires a prepared directory and --approved-review")
+        for tag in verify_published_updates(args.directory, args.approved_review):
+            print(tag)
+        raise SystemExit(0)
+    if args.approved_review is not None:
+        parser.error("--approved-review applies only to verify-published-updates")
     sha = os.environ["SOURCE"]
     build = version(Path("version.txt").read_text().strip(), os.environ["GITHUB_RUN_NUMBER"], sha)
     if args.command == "version":
@@ -156,5 +199,7 @@ if __name__ == "__main__":
         parser.error("An installer directory is required")
     elif args.command == "inspect":
         inspect(args.directory, build, sha, os.environ["TARGET"])
+    elif args.command == "inspect-updates":
+        inspect_updates(args.directory, build, sha, os.environ["TARGET"])
     else:
         publish(args.directory, build, sha, os.environ["TARGET"], os.environ["INSTALLER_SHA256"])

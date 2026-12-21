@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-/// This build installs BBK and Vigil from its own distribution only.
+/// This build contains a build-pinned offline source for BBK and Vigil.
 pub fn bundled() -> bool {
     BUNDLED_CATALOG.is_some() && option_env!("FLEETWORKS_CHANNEL") == Some("nightly")
 }
@@ -189,7 +189,6 @@ mod tests {
         }
         let bbk = &valid["packages"][0];
         assert!(read(&json!({"format":3,"packages":[bbk,bbk]})).is_err());
-        assert!(serde_json::from_value::<Package>(bbk.clone()).is_err());
         Ok(())
     }
 

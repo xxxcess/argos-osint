@@ -4,7 +4,7 @@
 
 ## Venture Nightly
 
-[Download Venture](https://xxxcess.github.io/noziro/) and select your platform. The Nightly suite includes two local archives. Venture embeds their inventory at compile time and checks the exact revision, platform, archive digest and executable digest before opening an app. Use **Home → My apps** to install either one. There is no network catalog to configure for these packages. To change builds, download the newer Venture installer and install the matching apps from My apps.
+[Download Venture](https://xxxcess.github.io/noziro/) for first install or recovery. The Nightly bootstrap includes BBK and Vigil. Venture checks the exact revision, platform, archive digest and executable digest before opening either app. Use **Home → My apps** to install them. **Home → Downloads** shows the core and its matching runtime components. On builds with approved Nightly trust, the Downloads queue checks the signed catalog and can stage verified update candidates. Use the matching bootstrap for core upgrades until the installed update handoff passes platform qualification.
 
 The full Nightly build includes Embedded, the target-specific Assistant worker and GPT-2 Small, the pinned actor catalog, and Dense and Vigil model resources. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
 

@@ -328,15 +328,31 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
 }
 
 fn tools(state: &WatchState, reply: &WindowReply) -> El {
-    let mut tools = panel().child(title("Tools")).child(note(&reply.snapshot.model))
-        .child(note(format!("Provider coverage · {}", reply.snapshot.feed)))
-        .child(note("Independent local rules remain active when the local selector waits. A send attempt does not prove that a transfer succeeded."));
-    if let Some(policy) = &reply.snapshot.policy_inventory {
-        tools = tools.child(note(match &policy.loaded_sha256 {
+    let snapshot = &reply.snapshot;
+    let model = snapshot.model.trim();
+    let policy_status = (!model.is_empty()).then_some(model).or_else(|| {
+        snapshot
+            .policy_inventory
+            .is_none()
+            .then_some("Policy status unavailable")
+    });
+    let policy_inventory = snapshot.policy_inventory.as_ref().map(|policy| {
+        note(match &policy.loaded_sha256 {
             Some(hash) => format!("Loaded policy SHA-256 · {hash}"),
             None => "Policy unavailable · local mandatory rules only".into(),
-        }));
-    }
+        })
+    });
+    let feed = snapshot.feed.trim();
+    let provider_status = if feed.is_empty() {
+        "Provider coverage unavailable".to_owned()
+    } else {
+        format!("Provider coverage · {feed}")
+    };
+    let mut tools = panel().child(title("Tools"))
+        .children(policy_status.map(|status| note(status).key("watch-tools-policy-status")))
+        .children(policy_inventory)
+        .child(note(provider_status).key("watch-tools-provider-status"))
+        .child(note("Independent local rules remain active when the local selector waits. A send attempt does not prove that a transfer succeeded."));
     if state.providers && reply.maintenance {
         tools = tools.child(row().child(button(
             "watch-refresh",

@@ -1,10 +1,12 @@
 //! The Studio reads retained decisions. Only the separately labelled recheck
 //! requests a new result, which never replaces the recorded one.
+mod home;
+
 use chrono::DateTime;
 use fleetworks_contracts::watch::{Kind, WindowReply, WindowRequest};
 use fleetworks_launch::Action;
 use fleetworks_ui::chart::{proportional_bar, Segment};
-use fleetworks_ui::icons;
+use fleetworks_ui::shell::{self, Glyph};
 use fleetworks_ui::theme::*;
 use rune::{Cx, El, ScrollSpec, TextStyle, Tx};
 
@@ -83,133 +85,201 @@ fn confirmation(state: &WatchState, consent: &Confirm) -> El {
         .child(actions)
 }
 
-pub(super) fn view(state: &WatchState, _: &mut Cx<WatchState>) -> El {
-    let mut bar = row()
-        .child(rune::icon(&icons::WATCH, 24.0).color(hex(ACCENT)))
-        .child(title("Vigil"))
-        .child(rune::el().grow(1.0));
-    if state.unregistered {
-        bar = bar.child(label("Offline", TEXT_SECONDARY));
-    } else if let Some(reply) = &state.reply {
-        bar = bar.child(label(
-            &reply.snapshot.status,
-            if reply.snapshot.enabled {
-                STATUS_OK
-            } else {
-                TEXT_SECONDARY
-            },
-        ));
-        if state.confirmation.is_none() {
-            if reply.owned {
-                bar = bar.child(button("watch-stop", "Stop Vigil", |s, _| {
-                    s.send(WindowRequest::Stop)
-                }));
-            } else if reply.maintenance
-                && state.retain_history
-                && !reply.snapshot.enabled
-                && (state.files || state.network)
-            {
-                bar = bar.child(button(
-                    "watch-start",
-                    "Start Vigil",
-                    request(Confirm::Scope),
-                ));
+fn destination(state: &WatchState, key: &str, name: &str, glyph: Glyph, screen: Screen) -> El {
+    let active = state.screen == screen
+        || (screen == Screen::Patterns && matches!(state.screen, Screen::Graph | Screen::Replay));
+    shell::icon_button::<WatchState>(
+        key,
+        name,
+        glyph,
+        active,
+        shell::mint(),
+        &kit(),
+        move |s, tx| {
+            s.back.clear();
+            s.open(screen, None, tx);
+            if s.unregistered {
+                tx.focus("watch-venture", tx.focus_visible());
             }
-        }
-    }
-    if state.confirmation.is_none() {
-        bar = bar.child(button("watch-settings", "Settings", |s, _| {
-            s.venture(Action::Settings)
-        }));
-    }
-    let mut body = stack().padding(20.0).gap(16.0);
+        },
+    )
+}
+
+pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
+    let [width, height] = cx.layout_size("vigil-shell").unwrap_or([640.0, 480.0]);
+    let compact = width < 810.0;
+    let rail_width = if compact { 60.0 } else { 76.0 };
+    let header_height = if compact { 60.0 } else { 76.0 };
+    let pad = if compact { 16.0 } else { 26.0 };
+    let size = [
+        width - rail_width - 2.0 * pad,
+        height - header_height - 2.0 * pad,
+    ];
+    let k = kit();
+    let line = hex("#233037");
+    let mut rail = rune::col()
+        .w(rail_width)
+        .h_full()
+        .items_center()
+        .gap(16.0)
+        .py((header_height - 44.0) * 0.5)
+        .fill(hex("#080C11"))
+        .border_sides([0.0, 1.0, 0.0, 0.0], line);
+    let mut header = rune::row()
+        .key("watch-header")
+        .w_full()
+        .h(header_height)
+        .center_y()
+        .px(pad)
+        .pl(pad + cx.titlebar_inset())
+        .gap(5.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], line);
+    let mut body = stack().padding(pad).gap(16.0);
     if let Some(message) = &state.message {
         body = body.child(note(message));
     }
-    if state.unregistered {
-        body = body
-            .child(panel()
-                .child(row()
-                    .child(rune::icon(&icons::SHIELD_CHECK, 22.0).color(hex(ACCENT)))
-                    .child(title("Monitoring is off")))
-                .child(label("Vigil can trace file changes and network activity in a registered Embedded workspace.", TEXT_PRIMARY))
-                .child(note("This window has no workspace connection. Vigil is not collecting activity or reading saved observations.")))
-            .child(panel()
-                .child(title("Connect through Venture"))
-                .child(label("1. In Venture, start the Embedded backend. If it is missing, check Applications → Downloads for workstation packs.", TEXT_PRIMARY))
-                .child(label("2. Register the workspace, then launch Vigil again from Venture so it opens with that workspace’s access.", TEXT_PRIMARY))
-                .child(note("Monitoring starts only after you review and confirm the scope in Vigil."))
-                .child(row().child(button("watch-venture", "Return to Venture", |s, _| s.venture(Action::Open)))));
-    } else if let Some(consent) = &state.confirmation {
+    if let Some(consent) = &state.confirmation {
+        // Keep the consent flow isolated from app navigation and handoffs.
+        rail = rail.child(shell::avatar(Glyph::Vigil, 36.0).a11y_hidden());
+        header = header.child(shell::icon_button::<WatchState>(
+            "watch-dismiss",
+            "Cancel",
+            Glyph::Back,
+            false,
+            shell::mint(),
+            &k,
+            WatchState::back,
+        ));
         body = body.child(confirmation(state, consent));
-    } else if let Some(reply) = &state.reply {
-        let mut nav = row();
-        for (key, caption, target) in [
-            ("watch-current-view", "Current", Screen::Current),
-            ("watch-files", "Files", Screen::Files),
-            ("watch-network", "Network", Screen::Network),
-            ("watch-tools", "Tools", Screen::Tools),
-            ("watch-studio", "Vigil Studio", Screen::Patterns),
-        ] {
-            let tab = button(key, caption, move |s, tx| {
-                s.back.clear();
-                s.open(target, None, tx);
-            });
-            let active = target == state.screen
-                || (target == Screen::Patterns
-                    && matches!(state.screen, Screen::Graph | Screen::Replay));
-            nav = nav.child(if active {
-                tab.border(1.5, hex(ACCENT))
-            } else {
-                tab
-            });
-        }
-        body = body.child(nav);
-        if !reply.maintenance {
-            body = body.child(note(
-                "Read access only. Maintenance permission is required to start or review.",
-            ));
-        }
-        if !state.retain_history {
-            body=body.child(note("Observation is disabled. Allow retained observations in Venture settings to start Vigil."));
-        } else if !state.files && !state.network {
-            body = body.child(note(
-                "No monitoring scope selected. Choose files or network in Venture settings.",
-            ));
-        }
-        if cfg!(target_os = "macos") {
-            body = body.child(label(
-                "Partial coverage · socket visibility is unavailable on macOS.",
-                STATUS_WARN,
-            ));
-        }
-        body = body.child(match state.screen {
-            Screen::Tools => tools(state, reply),
-            Screen::Investigate | Screen::Graph | Screen::Replay => detail(state, reply),
-            _ => history(state, reply),
-        });
-    } else if state.failed {
-        body = body.child(panel().child(title("Registered connection unavailable"))
-            .child(note("Open Venture, connect the matching Embedded workspace and check activity access. Collection requires fresh confirmation after a disconnect."))
-            .child(row().child(button("watch-retry","Retry",|s,_|s.send(WindowRequest::Status)))));
     } else {
-        body = body.child(note("Checking this workspace’s access…"));
+        rail = rail
+            .child(shell::icon_button::<WatchState>(
+                "watch-venture-home",
+                "Return to Venture",
+                Glyph::Venture,
+                false,
+                shell::mint(),
+                &k,
+                |s, _| s.venture(Action::Open),
+            ))
+            .child(rune::el().size(30.0, 1.0).fill(line))
+            .child(destination(
+                state,
+                "watch-current-view",
+                "Current",
+                Glyph::Vigil,
+                Screen::Current,
+            ));
+        if state.screen == Screen::Current {
+            rail = rail.child(
+                rune::el()
+                    .absolute(0.0, (header_height - 44.0) * 0.5 + 86.0)
+                    .size(3.0, 26.0)
+                    .fill(shell::mint())
+                    .shadow(0.0, 14.0, shell::mint().alpha(0.48))
+                    .inert()
+                    .a11y_hidden(),
+            );
+        }
+        if let Some(reply) = &state.reply {
+            rail = rail.child(destination(
+                state,
+                "watch-studio",
+                "Vigil Studio",
+                Glyph::Studio,
+                Screen::Patterns,
+            ));
+            header = header
+                .child(destination(
+                    state,
+                    "watch-files",
+                    "Files",
+                    Glyph::Files,
+                    Screen::Files,
+                ))
+                .child(destination(
+                    state,
+                    "watch-network",
+                    "Network",
+                    Glyph::Network,
+                    Screen::Network,
+                ))
+                .child(destination(
+                    state,
+                    "watch-tools",
+                    "Tools",
+                    Glyph::Tools,
+                    Screen::Tools,
+                ));
+            if state.screen != Screen::Current {
+                header = header.children(home::monitoring(state, reply, true));
+                body = body.child(note(&reply.snapshot.status));
+            }
+            if !reply.maintenance {
+                body = body.child(note(
+                    "Read access only. Maintenance permission is required to start or review.",
+                ));
+            }
+            if !state.retain_history {
+                body=body.child(note("Observation is disabled. Allow retained observations in Venture settings to start Vigil."));
+            } else if !state.files && !state.network {
+                body = body.child(note(
+                    "No monitoring scope selected. Choose files or network in Venture settings.",
+                ));
+            }
+            if cfg!(target_os = "macos") {
+                body = body.child(label(
+                    "Partial coverage · socket visibility is unavailable on macOS.",
+                    STATUS_WARN,
+                ));
+            }
+            body = body.child(match state.screen {
+                Screen::Tools => tools(state, reply),
+                Screen::Investigate | Screen::Graph | Screen::Replay => detail(state, reply),
+                _ => history(state, reply, size),
+            });
+        } else {
+            body = body.child(home::disconnected(state, size));
+        }
+        header = header
+            .child(rune::el().grow(1.0))
+            .child(shell::icon_button::<WatchState>(
+                "watch-settings",
+                "Settings",
+                Glyph::Operator,
+                false,
+                shell::mint(),
+                &k,
+                |s, _| s.venture(Action::Settings),
+            ));
     }
-    stack()
+    let scroll = stack()
+        .key("watch-scroll")
+        .min_h(0.0)
+        .grow(1.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_anchor()
+        .child(body);
+    rune::row()
+        .key("vigil-shell")
+        .w_full()
         .h_full()
-        .fill(hex(BACKGROUND))
-        .gap(0.0)
-        .child(bar.fill(hex(SURFACE)).padding(16.0))
+        .radial_gradient(
+            [0.8, 0.14],
+            [width * 0.64, height * 0.83],
+            [(0.0, hex("#14292C")), (1.0, hex("#0B1117"))],
+        )
+        .child(rail)
         .child(
-            stack()
-                .key("watch-scroll")
-                .min_h(0.0)
+            rune::col()
+                .w(0.0)
                 .grow(1.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_anchor()
-                .child(body),
+                .min_w(0.0)
+                .h_full()
+                .child(header)
+                .child(scroll),
         )
 }
 
@@ -237,7 +307,7 @@ fn tools(state: &WatchState, reply: &WindowReply) -> El {
     tools
 }
 
-fn history(state: &WatchState, reply: &WindowReply) -> El {
+fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
     let snapshot = &reply.snapshot;
     let rows: Vec<_> = snapshot
         .observations
@@ -264,7 +334,12 @@ fn history(state: &WatchState, reply: &WindowReply) -> El {
         .filter(|r| r.warning.is_some() && !r.reviewed)
         .count();
     let gaps = rows.iter().filter(|r| r.kind == Kind::Gap).count();
-    let mut list = stack();
+    let page = state.page.min(rows.len().saturating_sub(1) / PAGE);
+    let show_cover = state.screen == Screen::Current;
+    let mut list = stack().gap(18.0);
+    if show_cover {
+        list = list.child(home::connected(state, reply, &rows, size));
+    }
     let heading = match state.screen {
         Screen::Patterns => "Patterns · retained decisions",
         Screen::Files => "File revisions",
@@ -334,8 +409,12 @@ fn history(state: &WatchState, reply: &WindowReply) -> El {
     if rows.is_empty() {
         return list.child(note("No matching observations retained in this view."));
     }
-    let page = state.page.min((rows.len() - 1) / PAGE);
-    for record in rows.iter().skip(page * PAGE).take(PAGE) {
+    let shown = if show_cover && page == 0 {
+        home::RECENT
+    } else {
+        0
+    };
+    for record in rows.iter().skip(page * PAGE + shown).take(PAGE - shown) {
         let id = record.id;
         let key = format!("watch-observation-{id}");
         let opener = key.clone();
@@ -365,6 +444,9 @@ fn history(state: &WatchState, reply: &WindowReply) -> El {
             entry = entry.child(note(&record.detail));
         }
         list = list.child(entry);
+    }
+    if show_cover && rows.len() <= PAGE {
+        return list;
     }
     let mut pages = row().child(note(format!(
         "Page {} of {}",

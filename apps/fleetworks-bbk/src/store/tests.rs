@@ -199,6 +199,9 @@ fn resume_handoff_restores_only_the_authorized_live_head() -> Result<()> {
     (frame.state, frame.events) = frame.state.pause().unwrap();
     let paused = frame.state.revision;
     state.store()?.insert("game-1", &frame)?;
+    state.home()?;
+    assert!(state.featured.is_some());
+    assert_eq!(state.store()?.load("game-1", None)?.summary.head, paused);
     let resume = Intent::new(Product::Bbk, "local", Action::Resume, Some("game-1".into()))?;
     let review = Intent::new(Product::Bbk, "local", Action::Review, Some("game-1".into()))?;
     state.handle_intent(&review, "local")?;
@@ -223,6 +226,8 @@ fn resume_handoff_restores_only_the_authorized_live_head() -> Result<()> {
         .execute("UPDATE matches SET perspectives=1", [])?;
     assert!(state.handle_intent(&resume, "local").is_err());
     assert!(state.screen == Screen::History);
+    state.home()?;
+    assert!(state.featured.is_none());
     assert_eq!(
         state.store()?.load("game-1", None)?.summary.head,
         paused + 1

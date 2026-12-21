@@ -88,7 +88,8 @@ impl State {
     }
 
     pub(crate) fn can_choose_embedded_target(&self, id: Option<&str>) -> bool {
-        (self.fixture || self.workspaces.container.is_some())
+        !self.nightly_without_embedded()
+            && (self.fixture || self.workspaces.container.is_some())
             && !self.resource_save_pending()
             && id.is_none_or(|id| self.embedded_profile(id).is_some())
     }

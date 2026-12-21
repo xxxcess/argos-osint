@@ -16,9 +16,9 @@ The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines 
 
 ## Quick start
 
-Choose your operating system and processor on the [download page](https://xxxcess.github.io/noziro/). Choose **Download Venture nightly** for a self-contained preview. On macOS 14 or later, open the DMG and drag Venture into Applications. Apple has not notarized this preview. On Linux x86_64 with glibc 2.39 or later, open the downloaded file with Python 3 and Tk, or run `python3 <downloaded-file>.run --install` as your regular user.
+Check the suggested operating system and processor on the [download page](https://xxxcess.github.io/noziro/). You can change either before downloading. Choose **Download Venture nightly** for a self-contained preview. On macOS 14 or later, open the DMG and drag Venture into Applications. Apple has not notarized this preview. On Linux x86_64 with glibc 2.39 or later, open the downloaded file with Python 3 and Tk, or run `python3 <downloaded-file>.run --install` as your regular user.
 
-Open **Applications** in Venture. Choose **Install** for BBK or Vigil, then **Launch**. Use **Focus** to return to a running app. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. Keep the combined desktop for Embedded and Assistant. If the page still shows **Download nightly** with build 2054, that download is the older combined desktop.
+In Venture, select the BBK or Vigil avatar in the left rail. Choose **Install**, then **Launch**. Use **Focus** to return to a running app. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. Keep the combined desktop for Embedded and Assistant.
 
 ### macOS with Embedded
 
@@ -97,17 +97,17 @@ Provision provider credentials, the Atlas worker, private NLP and a Rust-BERT mo
 
 In Venture, **Work** contains **Today**, **Inbox** and **Studio**. Open **Studio** to analyze authorized BBK session data and Vigil observations. Use **Applications** to launch either app in its own window. Each app has its own Studio for replay.
 
-| Area | What you can do |
-| --- | --- |
-| DB Setup | Confirm actor seeding and search-index build. Follow the job through reader-visible completion. |
-| Native Data | Ingest and manage CSV sources in Embedded. Search the actor index, browse collections, and read dossiers on a supporting backend. |
-| Dataset Studio | Inspect a dataset's profile, build a supported finding, and reopen the verified publication with source evidence. [Dataset Intelligence](docs/wiki/code/dataset-analysis.md) |
-| Fleetworks Vigil | Review local observations, coverage and findings that need attention. [Vigil scope and availability](docs/wiki/concepts/product-identity.md#vigil) |
-| BBK | Play Classic offline and review saved matches in BBK Studio. [BBK](docs/wiki/code/bbk.md) |
-| OSINT Tools and Model Assignments | Read service/provider cards, provision keys and edit supported model routing with confirmed revisions. |
-| Workstation Status and Setup Gateway | Inspect identity, readiness and backend resources. Start Embedded or pair and reconnect to Distributed. |
-| Jobs & Logs | Read the bounded workstation queue and selected-job safe operational summaries. |
-| Intel Web | Browse the Bulletin, Focus Briefs, Related articles, actor dossiers and topology behind the Connect/session gate. |
+| Area                                 | What you can do                                                                                                                                                              |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| DB Setup                             | Confirm actor seeding and search-index build. Follow the job through reader-visible completion.                                                                              |
+| Native Data                          | Ingest and manage CSV sources in Embedded. Search the actor index, browse collections, and read dossiers on a supporting backend.                                            |
+| Dataset Studio                       | Inspect a dataset's profile, build a supported finding, and reopen the verified publication with source evidence. [Dataset Intelligence](docs/wiki/code/dataset-analysis.md) |
+| Fleetworks Vigil                     | Review local observations, coverage and findings that need attention. [Vigil scope and availability](docs/wiki/concepts/product-identity.md#vigil)                           |
+| BBK                                  | Play Classic offline and review saved matches in BBK Studio. [BBK](docs/wiki/code/bbk.md)                                                                                    |
+| OSINT Tools and Model Assignments    | Read service/provider cards, provision keys and edit supported model routing with confirmed revisions.                                                                       |
+| Workstation Status and Setup Gateway | Inspect identity, readiness and backend resources. Start Embedded or pair and reconnect to Distributed.                                                                      |
+| Jobs & Logs                          | Read the bounded workstation queue and selected-job safe operational summaries.                                                                                              |
+| Intel Web                            | Browse the Bulletin, Focus Briefs, Related articles, actor dossiers and topology behind the Connect/session gate.                                                            |
 
 [![Fleetworks service boundaries](docs/diagrams/fleetworks.svg)](docs/diagrams/fleetworks.html)
 
@@ -129,13 +129,13 @@ Choose the shortest loop for the changed surface. The native app/fixture graph i
 
 [![Fleetworks development loops](docs/diagrams/dev-loops.svg)](docs/diagrams/dev-loops.html)
 
-| Change | Loop |
-| --- | --- |
-| Rune app, client contracts or workstation manager | Scoped host debug tests, selected same-view Runtime/PNG/tree fixtures, then `python3 scripts/fleetworks_candidate.py build-native --target host --profile debug`. |
-| Service roles (`argos-api-host`) | `python3 deploy/native_review.py up` auto-initializes if missing, rebuilds the `backend` Bake images, recreates Docker containers, and builds/opens the native app on supported macOS (`--backend-only` skips native). BuildKit caches dependencies. |
-| Web app and `packages/*/src` | Run the separately configured Next development server; use isolated repository Playwright output for browser checks. |
-| Dependencies, Dockerfile, Compose or private search | Build the affected image with `docker buildx bake -f deploy/docker-bake.hcl <target>`, then use its isolated deployment checks. |
-| Packaging or release | Push and read the hosted CI results for that revision. |
+| Change                                              | Loop                                                                                                                                                                                                                                                 |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rune app, client contracts or workstation manager   | Scoped host debug tests, selected same-view Runtime/PNG/tree fixtures, then `python3 scripts/fleetworks_candidate.py build-native --target host --profile debug`.                                                                                    |
+| Service roles (`argos-api-host`)                    | `python3 deploy/native_review.py up` auto-initializes if missing, rebuilds the `backend` Bake images, recreates Docker containers, and builds/opens the native app on supported macOS (`--backend-only` skips native). BuildKit caches dependencies. |
+| Web app and `packages/*/src`                        | Run the separately configured Next development server; use isolated repository Playwright output for browser checks.                                                                                                                                 |
+| Dependencies, Dockerfile, Compose or private search | Build the affected image with `docker buildx bake -f deploy/docker-bake.hcl <target>`, then use its isolated deployment checks.                                                                                                                      |
+| Packaging or release                                | Push and read the hosted CI results for that revision.                                                                                                                                                                                               |
 
 Each PR update starts policy and all selected non-native checks together. Verify the resulting Nightly packages before promotion to `dev`. [Nightly merge and dev promotion](docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
 

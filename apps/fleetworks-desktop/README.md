@@ -6,15 +6,15 @@
 
 The Rune macOS and Linux x86_64 client supports **Embedded** and **Distributed**. Embedded launches the bundled companion over private Unix IPC on explicit action. Distributed connects to an operator-managed gateway. Backend engines run outside the desktop process.
 
-The native Work destinations are **Today**, **Inbox** and **Studio**. Library opens **Datasets**, **Actors** and **Collections**. System groups **Jobs**, **Tools**, **Roles** and **Vault**. Use the labeled **Workstation** switcher for connection controls and the secondary **Settings** window for preferences and runtime details. [Native control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md)
+The native Work destinations are **Today**, **Inbox** and **Studio**. Library opens **Datasets**, **Actors** and **Collections**. System groups **Jobs**, **Tools**, **Roles** and **Vault**. Use **Host Pulse** to check resource usage and backend status. Open **Settings → Workstation** for connection controls and runtime details. [Native control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md)
 
 [![Native routes and Inspector](../../docs/diagrams/native-workstation-layout.svg)](../../docs/diagrams/native-workstation-layout.html)
 
 ## Applications and the workstation
 
-The self-contained Nightly opens **Applications** first. Choose **Install** on BBK or Vigil to install from the matching archive included with Venture. Keep the complete bundle together for **Details → Repair**. **Launch** opens either app offline. BBK supports local play. Vigil needs a registered Embedded workstation for live activity and explicit confirmation before collection. This preview omits Embedded and Assistant.
+The self-contained Nightly opens **Applications** first. Select a product avatar in the left rail, then choose **Install** to install from the matching archive included with Venture. Keep the complete bundle together for **Details → Repair**. **Launch** opens either app offline. BBK supports local play. Vigil needs a registered Embedded workstation for live activity and explicit confirmation before collection. This preview omits Embedded and Assistant.
 
-**Applications** also opens from the startup chooser or the workstation sidebar. Choosing it at startup leaves Embedded stopped. **Workstation** returns to the calling screen. **Details** shows platform, verified package availability, storage needs, release notes and permissions. At compact sizes use the **Inbox** and **Downloads** drawers. Escape closes the current disclosure before leaving Applications.
+**Applications** also opens from the startup chooser or the workstation sidebar. Choosing it at startup leaves Embedded stopped. **Workstation** returns to the calling screen. **Details** shows platform, verified package availability, storage needs, release notes and permissions. Use the bell for **Inbox** and the down arrow on the left for **Downloads**. Select the profile avatar to open preferences. Hover over an icon for its name or use Tab and Enter to navigate. Escape closes the current disclosure before leaving Applications.
 
 The launcher keeps the existing desktop executable and workstation identity. A normal shortcut focuses Venture if it is already running. BBK and Vigil open in separate windows. The offline profile has its own records, separate from each registered deployment and workstation. **Settings → General** owns application defaults. A Vigil preference can propose scope but cannot authorize collection.
 
@@ -46,12 +46,12 @@ On launch, select **Default folder** or a saved workstation folder and choose **
 
 At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly.
 
-| Flag | Build source |
-| --- | --- |
-| `--nightly` | Fetch and build the latest `origin/nightly`. |
-| `--pr 78` | Build the exact head of open PR #78. The PR can target `nightly` directly or the branch of one open PR in this repository that targets `nightly`. |
-| `--commit <sha>` | Build a Git commit. Supply the full SHA if the commit is unavailable locally. |
-| `--source-dir .` | Build the current checkout, including uncommitted edits. You can also point to another worktree of the same repository. |
+| Flag             | Build source                                                                                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--nightly`      | Fetch and build the latest `origin/nightly`.                                                                                                      |
+| `--pr 78`        | Build the exact head of open PR #78. The PR can target `nightly` directly or the branch of one open PR in this repository that targets `nightly`. |
+| `--commit <sha>` | Build a Git commit. Supply the full SHA if the commit is unavailable locally.                                                                     |
+| `--source-dir .` | Build the current checkout, including uncommitted edits. You can also point to another worktree of the same repository.                           |
 
 Each flag skips the source prompt. Nightly, PR, and commit selections switch the dedicated `.agent-scratch/worktrees/quick-start-source/` worktree to the selected revision. For every source selection, Quick Start builds the desktop and Embedded companion using the main repository checkout’s `target/` as the shared Cargo target directory.
 

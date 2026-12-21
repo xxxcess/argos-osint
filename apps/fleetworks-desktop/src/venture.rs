@@ -38,6 +38,7 @@ pub(crate) struct Venture {
     pub(crate) open: bool,
     pub(crate) bundled: bool,
     hub: Option<Product>,
+    featured: Option<Product>,
     drawer: Option<Drawer>,
     confirm: Option<Operation>,
     packs: packs::Packs,
@@ -238,6 +239,7 @@ impl State {
         self.host_pulse_open = false;
         self.venture.restore = Some(
             match tx.focused() {
+                Some("toolbar-applications") => "toolbar-applications",
                 Some("nav-applications") if self.sidebar.is_open() => "nav-applications",
                 _ => "workspace-areas",
             }
@@ -605,6 +607,51 @@ mod tests {
     }
 
     #[test]
+    fn selecting_bbk_details_changes_the_featured_action_and_inbox_returns_focus() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = State::fixture();
+            state.fixture_venture("applications");
+            let mut rt = Runtime::new(state, crate::app::view, size, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(true);
+            for _ in 0..4 {
+                rt.frame(0.016);
+            }
+            for (key, expected) in [
+                ("details-BBK", Some(Product::Bbk)),
+                ("venture-back", None),
+                ("venture-featured", Some(Product::Bbk)),
+            ] {
+                rt.update(|_, tx| tx.focus(key, true));
+                rt.frame(0.016);
+                rt.key(KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                });
+                rt.frame(0.016);
+                assert_eq!(rt.state.venture.hub, expected, "{key}");
+            }
+            let (x, y) = rt.find("venture-inbox").expect("application notices");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert!(rt.find("venture-drawer-close").is_some());
+            assert!(rt.find("venture-back").is_none());
+            rt.update(|state, tx| {
+                state.application_key(
+                    &KeyEvent {
+                        key: Key::Escape,
+                        mods: Mods::default(),
+                    },
+                    tx,
+                );
+            });
+            rt.frame(0.016);
+            assert!(rt.find("venture-back").is_some());
+            rt.update(|_, tx| assert_eq!(tx.focused(), Some("venture-inbox")));
+        }
+    }
+
+    #[test]
     fn applications_restore_the_invoking_page_and_keep_drawers_reachable() {
         for (width, height) in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut state = State::fixture();
@@ -623,11 +670,15 @@ mod tests {
             for i in 0..4 {
                 runtime.frame(i as f64 / 60.0);
             }
-            if width == 1280.0 {
-                let (x, y) = runtime.find("venture-check").expect("Downloads panel");
-                assert!(x > 950.0 && x < width && y > 0.0 && y < height);
-                let (rect, _) = runtime.presented("venture-activity").unwrap();
-                assert_eq!(rect[2], 320.0);
+            assert!(runtime.find("venture-check").is_none());
+            for key in [
+                "venture-featured",
+                "primary-BBK",
+                "details-Vigil",
+                "venture-profile",
+            ] {
+                let (x, y) = runtime.find(key).expect(key);
+                assert!(x > 0.0 && x < width && y > 0.0 && y < height, "{key}");
             }
             let (x, y) = runtime.find("quick-Vigil").expect("Vigil quick launch");
             assert!(x > 0.0 && x < width && y > 0.0 && y < height);
@@ -639,10 +690,8 @@ mod tests {
                 .accessibility_json()
                 .to_string()
                 .contains("Start Vigil"));
-            if width == 640.0 {
-                let (x, y) = runtime
-                    .find("venture-downloads")
-                    .expect("compact Downloads drawer");
+            {
+                let (x, y) = runtime.find("venture-downloads").expect("Downloads drawer");
                 assert!(x > 0.0 && x < width && y > 0.0 && y < height);
                 runtime.pointer_down(x, y);
                 runtime.pointer_up(x, y);
@@ -654,10 +703,9 @@ mod tests {
                     key: Key::Escape,
                     mods: Mods::default(),
                 };
-                if width == 640.0 {
-                    state.application_key(&escape, tx);
-                    assert!(state.venture.drawer.is_none());
-                }
+                state.application_key(&escape, tx);
+                assert!(state.venture.drawer.is_none());
+                assert_eq!(state.venture.hub, Some(Product::Vigil));
                 state.application_key(&escape, tx);
                 assert!(state.venture.hub.is_none());
                 state.application_key(&escape, tx);

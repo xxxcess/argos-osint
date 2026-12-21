@@ -38,6 +38,7 @@ use crate::ui_components::ActionButton;
 use crate::views;
 use crate::State;
 
+pub(crate) const EMBEDDED_UNAVAILABLE: &str = "Embedded isn’t included in this Nightly.";
 const LOCAL: &str = "startup-local";
 const ADD_FOLDER: &str = "startup-add-folder";
 const START_EMBEDDED: &str = "startup-start-embedded";
@@ -374,6 +375,16 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     let columns = (((available + GAP) / (min_tile_width + GAP)).floor() as usize).clamp(1, 4);
     let tile_width = ((available + GAP) / columns as f32 - GAP).min(TILE_WIDTH);
     let can_select = state.can_choose_startup_destination();
+    let distributed = ActionButton::new("Connect to Distributed")
+        .key(DISTRIBUTED)
+        .icon(&icons::CLOUD)
+        .finish(MetalFinish::Gunmetal)
+        .disabled(!can_select)
+        .on_press_tx(State::open_distributed_setup)
+        .build(kit, preferences, None)
+        .on_key(|state: &mut State, event, tx| {
+            activate_on_return(state, event, tx, State::open_distributed_setup)
+        });
     let selected = state.selected_startup_folder();
     let targets = state.embedded_targets();
     let choices: Vec<_> = targets
@@ -401,12 +412,19 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
         .child(
             rune::row().center().child(
                 views::quiet(
-                    "Embedded stores workstation data in the selected folder.",
+                    if state.nightly_without_embedded() {
+                        EMBEDDED_UNAVAILABLE
+                    } else {
+                        "Embedded stores workstation data in the selected folder."
+                    },
                     kit,
                 )
                 .wrap(),
             ),
         );
+    if state.nightly_without_embedded() {
+        return grid.child(rune::row().w_full().center().child(distributed));
+    }
     for (index, row_choices) in choices.chunks(columns).enumerate() {
         let mut row = rune::row().center().gap(GAP);
         for &choice in row_choices {
@@ -502,16 +520,6 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     .on_key(|state: &mut State, event, tx| {
         activate_on_return(state, event, tx, State::start_selected_startup_folder)
     });
-    let distributed = ActionButton::new("Connect to Distributed")
-        .key(DISTRIBUTED)
-        .icon(&icons::CLOUD)
-        .finish(MetalFinish::Gunmetal)
-        .disabled(!can_select)
-        .on_press_tx(State::open_distributed_setup)
-        .build(kit, preferences, None)
-        .on_key(|state: &mut State, event, tx| {
-            activate_on_return(state, event, tx, State::open_distributed_setup)
-        });
     grid.children(status.map(|body| {
         rune::row()
             .w_full()
@@ -930,6 +938,9 @@ fn connection_actions(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> (Option<El>, Option<El>) {
+    if state.nightly_without_embedded() {
+        return (Some(views::quiet(EMBEDDED_UNAVAILABLE, kit).wrap()), None);
+    }
     let start = |title| {
         ActionButton::new(title)
             .key("connect-local")
@@ -998,6 +1009,16 @@ fn activate_on_return(
 }
 
 impl State {
+    pub(crate) fn nightly_without_embedded(&self) -> bool {
+        self.venture.bundled
+            && matches!(
+                self.local_backend.binary_status,
+                BinaryDiscoveryStatus::Missing(_)
+            )
+            && !self.active_embedded_backend()
+            && !self.local_backend.stopping
+    }
+
     pub(crate) fn open_workstation_setup(&mut self, tx: &mut Tx) {
         let return_focus = (tx.focused() == Some("nav-setup")).then_some("nav-setup");
         self.open_workstation_setup_from(return_focus, tx);
@@ -1023,12 +1044,13 @@ impl State {
         self.setup_gateway = false;
         self.workstation_menu = None;
         tx.instant();
-        let first =
-            if self.can_choose_embedded_target(None) && self.can_choose_startup_destination() {
-                LOCAL
-            } else {
-                BACK
-            };
+        let first = if self.nightly_without_embedded() && self.can_choose_startup_destination() {
+            DISTRIBUTED
+        } else if self.can_choose_embedded_target(None) && self.can_choose_startup_destination() {
+            LOCAL
+        } else {
+            BACK
+        };
         tx.focus(first, tx.by_keys() || tx.focus_visible());
     }
 
@@ -1562,7 +1584,7 @@ impl State {
         tx.instant();
         let key = if self.local_backend.stopping {
             SWITCH_STATUS.to_owned()
-        } else if distributed {
+        } else if distributed || self.nightly_without_embedded() {
             DISTRIBUTED.to_owned()
         } else {
             START_EMBEDDED.to_owned()
@@ -1687,10 +1709,39 @@ mod tests {
     }
 
     #[test]
+    fn bundled_nightly_without_embedded_offers_offline_and_distributed() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.state.venture.bundled = true;
+        runtime.state.local_backend.binary_status =
+            BinaryDiscoveryStatus::Missing("/private/path/argos-api-host".into());
+        runtime.frame(0.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains(EMBEDDED_UNAVAILABLE));
+        assert!(!tree.contains("/private/path"));
+        assert!(runtime.find(START_EMBEDDED).is_none());
+        assert!(runtime.find(LOCAL).is_none());
+        assert!(runtime.find(DISTRIBUTED).is_some());
+        runtime.state.connect_local();
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+        click(&mut runtime, CONTINUE_OFFLINE);
+        runtime.frame(0.1);
+        if runtime.find(views::WORKSTATION_FOLDER_TOGGLE).is_none() {
+            click(&mut runtime, "workspace-areas");
+            runtime.frame(0.12);
+        }
+        click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        runtime.frame(0.15);
+        assert!(runtime.find(views::CONNECT_EMBEDDED).is_none());
+        assert_focused(&runtime, views::CONNECT_DISTRIBUTED);
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+    }
+
+    #[test]
     fn embedded_fixture_preserves_synthetic_companion_discovery() {
         use crate::local_backend::BinaryDiscoveryStatus;
 
         let mut runtime = runtime((640.0, 480.0), false);
+        runtime.state.venture.bundled = true;
         let synthetic = BinaryDiscoveryStatus::Ready("/fixture/bundle/argos-api-host".into());
         runtime.state.local_backend.binary_status = synthetic.clone();
         runtime.frame(0.0);

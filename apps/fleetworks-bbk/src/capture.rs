@@ -12,7 +12,15 @@ fn fixture(scene: &str) -> Result<State> {
     let mut state = State::empty();
     state.db = Some(Store::open(Path::new(":memory:"))?);
     if scene == "setup" {
+        state.screen = crate::Screen::Setup;
         return Ok(state);
+    }
+    if scene == "home" {
+        state.home()?;
+        return Ok(state);
+    }
+    if scene == "resume" {
+        state.setup = crate::Setup::new(true);
     }
     let id = "classic-sample";
     if scene == "result" {
@@ -23,6 +31,7 @@ fn fixture(scene: &str) -> Result<State> {
     state.store()?.insert(id, &opening)?;
     state.show(id, None, false)?;
     match scene {
+        "resume" => state.home()?,
         "result" => finish(&mut state, id, Team::P1)?,
         "history" => state.history(0, false)?,
         "midnight" | "replay" => {
@@ -69,7 +78,9 @@ pub(crate) fn finish(state: &mut State, id: &str, team: Team) -> Result<()> {
 
 pub fn run(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    for scene in ["setup", "noon", "midnight", "result", "history", "replay"] {
+    for scene in [
+        "home", "resume", "setup", "noon", "midnight", "result", "history", "replay",
+    ] {
         for (w, h) in [(640, 480), (1280, 800)] {
             let file = dir.join(format!("bbk-{scene}-{w}"));
             let mut runtime = Runtime::new(
@@ -110,6 +121,121 @@ mod tests {
     use super::*;
     use crate::Screen;
     use rune::{Key, KeyEvent, Mods};
+
+    fn click(rt: &mut Runtime<State>, key: &str, size: (f32, f32)) {
+        for _ in 0..6 {
+            rt.frame(1. / 60.);
+        }
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+        assert!(
+            (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+            "{key} outside viewport at {x} {y}"
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        assert!(rt.state.error.is_none(), "{key}: {:?}", rt.state.error);
+    }
+
+    #[test]
+    fn home_shortcuts_preserve_setup_and_never_start_a_match_implicitly() -> Result<()> {
+        for size in [(640., 480.), (1280., 800.)] {
+            let mut rt = Runtime::new(
+                fixture("home")?,
+                crate::view::render,
+                size,
+                Env::new(true, 1.),
+            );
+            for (key, local) in [("home-opponent", true), ("home-pass", false)] {
+                click(&mut rt, key, size);
+                assert!(rt.state.screen == Screen::Setup);
+                assert!(rt.state.setup.teams[0].iter().all(|slot| !slot.autopilot));
+                assert!(rt.state.setup.teams[1]
+                    .iter()
+                    .all(|slot| slot.autopilot == local));
+                assert!(rt.state.store()?.history(0, false)?.is_empty());
+                click(&mut rt, "home", size);
+                assert!(rt.state.screen == Screen::Home);
+            }
+            click(&mut rt, "home-history", size);
+            assert!(rt.state.screen == Screen::History);
+            click(&mut rt, "home", size);
+            click(&mut rt, "home-new", size);
+            assert!(rt.state.screen == Screen::Setup);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn home_review_and_resume_use_the_same_authorized_record() -> Result<()> {
+        for size in [(640., 480.), (1280., 800.)] {
+            let mut rt = Runtime::new(
+                fixture("resume")?,
+                crate::view::render,
+                size,
+                Env::new(true, 1.),
+            );
+            click(&mut rt, "home-review", size);
+            assert!(rt.state.screen == Screen::Replay);
+            assert!(rt.find("End turn").is_none());
+            click(&mut rt, "home", size);
+            click(&mut rt, "home-resume", size);
+            assert!(rt.state.screen == Screen::Live);
+            let active = rt.state.position.as_ref().unwrap();
+            assert_eq!(active.summary.id, "classic-sample");
+            assert_eq!(active.summary.head, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finished_matches_are_never_featured() -> Result<()> {
+        let mut state = fixture("result")?;
+        state.home()?;
+        assert!(state.featured.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn opener_only_offers_a_move_for_a_visible_unoccupied_step() -> Result<()> {
+        let size = (1280., 800.);
+        let state = fixture("noon")?;
+        let position = state.position.as_ref().unwrap();
+        let (view, _, _) = position.project(state.observer.as_deref())?;
+        let board = view.environment.as_ref().unwrap();
+        let unit = view.active().unwrap();
+        let actor = unit.id.clone();
+        let step = unit
+            .cell
+            .neighbors(14)
+            .into_iter()
+            .find(|cell| {
+                board.visible_cells.contains(cell)
+                    && !board.is_structure(*cell)
+                    && view.occupant(*cell).is_none()
+            })
+            .expect("opening move");
+        let hidden = (0..14)
+            .flat_map(|y| (0..14).map(move |x| fleetworks_bbk_contracts::Cell::new(x, y)))
+            .find(|c| !board.visible_cells.contains(c))
+            .unwrap();
+        let mut rt = Runtime::new(state, crate::view::render, size, Env::new(true, 1.));
+        click(&mut rt, &format!("square-{}-{}", hidden.x, hidden.y), size);
+        assert!(rt.state.selected.is_none());
+        assert!(rt.find("Move").is_none());
+        // Reproduce the reported target, which is never adjacent to a
+        // standard opening Knight, even when a different seed exposes it.
+        click(&mut rt, "square-2-10", size);
+        assert!(rt.find("Move").is_none());
+        assert!(rt.find("confirm").is_none());
+        click(&mut rt, &format!("square-{}-{}", step.x, step.y), size);
+        click(&mut rt, "Move", size);
+        click(&mut rt, "confirm", size);
+        let game = &rt.state.position.as_ref().unwrap().frame.state;
+        assert_eq!(game.unit(&actor).unwrap().cell, step);
+        assert_eq!(game.revision, view.revision + 1);
+        Ok(())
+    }
 
     #[test]
     fn production_views_accept_pointer_and_keyboard_at_both_sizes() -> Result<()> {

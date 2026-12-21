@@ -12,6 +12,7 @@ use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use fleetworks_contracts::search::ActorSearchQuery;
 use fleetworks_contracts::Client;
+use fleetworks_ui::shell::{self as chrome_ui, Glyph};
 use fleetworks_workstation::native::canonical_local_origin;
 use fleetworks_workstation::native::BackendKind;
 use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
@@ -758,7 +759,7 @@ impl State {
 
     /// Start or attach to the supervised local embedded companion backend over the private Unix socket.
     pub fn connect_local(&mut self) {
-        if self.resource_save_pending() {
+        if self.resource_save_pending() || self.nightly_without_embedded() {
             return;
         }
         self.backend_kind = BackendKind::Local;
@@ -770,6 +771,11 @@ impl State {
         }
         if !self.fixture {
             self.local_backend.refresh_binary_status();
+        }
+        if self.nightly_without_embedded() {
+            self.connection.status =
+                ConnectionStatus::Failed(crate::startup::EMBEDDED_UNAVAILABLE.into());
+            return;
         }
         self.connection.status = ConnectionStatus::Connecting;
         self.record(Intent::Connect);
@@ -1717,14 +1723,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         (None, Some(controls))
     };
-    let toolbar = workstation_toolbar(
-        state,
-        &kit,
-        preferences,
-        inline,
-        compact_shell,
-        shell_width < 490.0 && state.guided_canvas(),
-    );
+    let toolbar = workstation_toolbar(state, &kit, preferences, inline, shell_width < 560.0);
     let route = state.workspace_route();
     if state.connected() && !gateway_page {
         let scope = match route {
@@ -2003,9 +2002,9 @@ fn header_controls(
                 .help("Toggle sidebar")
                 .focusable(true)
                 .focus_ring(2.0, 2.0, kit.c.border_focus)
-                .size(34.0, 34.0)
+                .size(44.0, 44.0)
                 .center()
-                .radius(17.0)
+                .radius(12.0)
                 .hover(kit.c.pressed)
                 .expanded(if compact {
                     state.workspace_areas_open
@@ -2024,12 +2023,7 @@ fn header_controls(
                     true
                 }),
         )
-        .child(views::workstation_switcher(
-            state,
-            preferences,
-            kit,
-            compact,
-        ))
+        .child(views::workstation_switcher(state, preferences, kit))
 }
 
 fn workstation_toolbar(
@@ -2037,118 +2031,147 @@ fn workstation_toolbar(
     kit: &rune_kit::Kit,
     preferences: ViewPreferences,
     controls: Option<El>,
-    compact: bool,
-    narrow_guide: bool,
+    narrow: bool,
 ) -> Toolbar {
+    let button = |key: &str, label: &str, glyph, active, action: fn(&mut State, &mut Tx)| {
+        chrome_ui::icon_button(key, label, glyph, active, chrome_ui::mint(), kit, action)
+    };
+    let icon = |key: &str,
+                label: &str,
+                glyph: &'static rune::Icon,
+                enabled: bool,
+                action: fn(&mut State, &mut Tx)| {
+        rune_kit::IconButton::new(glyph)
+            .control_size(rune_kit::ControlSize::ExtraLarge)
+            .variant(rune_kit::IconButtonVariant::Ghost)
+            .label(label)
+            .help(label)
+            .disabled(!enabled)
+            .on_press_tx(action)
+            .build(kit)
+            .size(44.0, 44.0)
+            .key(key.to_owned())
+            .on_key(move |state: &mut State, event, tx| {
+                if !enabled || event.key != Key::Enter || event.mods != rune::Mods::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    action(state, tx);
+                }
+                true
+            })
+    };
     let mut leading = rune::row()
-        .gap(6.0)
+        .gap(4.0)
         .center_y()
         .min_w(0.0)
         .children(controls);
-    leading = leading.children(
-        state
-            .workspace_return
-            .as_ref()
-            .filter(|point| {
-                point.authority == state.origin_revision() && point.route != state.workspace_route()
-            })
-            .map(|point| {
-                Button::new(if compact {
-                    "Back".to_owned()
-                } else {
-                    format!("Back to {}", point.route.title())
-                })
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(State::return_to_workspace_route)
-                .build(kit)
-                .key("workspace-route-return")
-            }),
-    );
+    if !narrow {
+        leading = leading
+            .child(button(
+                "toolbar-applications",
+                "Applications",
+                Glyph::Applications,
+                false,
+                State::show_applications,
+            ))
+            .child(
+                button(
+                    "toolbar-studio",
+                    "Studio",
+                    Glyph::Studio,
+                    state.workspace_route() == WorkspaceRoute::Studio,
+                    |state, tx| state.open_workspace_route(WorkspaceRoute::Studio, tx),
+                )
+                .shortcut_hint(WorkspaceRoute::Studio.shortcut_hint()),
+            );
+    }
+    if let Some(point) = state.workspace_return.as_ref().filter(|point| {
+        point.authority == state.origin_revision() && point.route != state.workspace_route()
+    }) {
+        leading = leading.child(button(
+            "workspace-route-return",
+            &format!("Back to {}", point.route.title()),
+            Glyph::Back,
+            false,
+            State::return_to_workspace_route,
+        ));
+    }
     if state.workspace_route() == WorkspaceRoute::Actors
         && crate::readiness_cards::actor_catalog_needs_data(state)
     {
-        leading = leading.child(
-            Button::new("Seed actors")
-                .icon(&icons::SEED)
-                .disabled(!crate::readiness_cards::can_seed_actor_catalog(state))
-                .on_press_tx(State::open_actor_seed_wizard)
-                .build(kit)
-                .key(crate::seed_wizard::TRIGGER),
-        );
+        leading = leading.child(icon(
+            crate::seed_wizard::TRIGGER,
+            "Seed actors",
+            &icons::SEED,
+            crate::readiness_cards::can_seed_actor_catalog(state),
+            State::open_actor_seed_wizard,
+        ));
     }
-    let search = if narrow_guide {
-        rune_kit::IconButton::new(&icons::COMMAND)
-            .label("Search or jump")
-            .on_press_tx(State::open_command_panel_from)
-            .build(kit)
-            .help("Search or jump")
-    } else {
-        Button::new(if compact {
-            "Search…"
-        } else {
-            "Search or jump…"
-        })
-        .variant(ButtonVariant::Ghost)
-        .on_press_tx(State::open_command_panel_from)
-        .build(kit)
-    }
-    .key("workspace-command-trigger")
+    let search = icon(
+        "workspace-command-trigger",
+        "Search or jump",
+        &icons::COMMAND,
+        true,
+        State::open_command_panel_from,
+    )
     .shortcut_hint(if cfg!(target_os = "macos") {
         "⌘K"
     } else {
         "Ctrl+K"
     });
-    let mut trailing = rune::row().gap(6.0).center_y();
-    trailing = trailing.child(host_pulse(
-        state,
-        kit,
-        preferences,
-        !compact && !narrow_guide,
-    ));
-    if state.inbox_available() {
-        trailing = trailing.child(crate::inbox::bell(state, kit, preferences).w(
-            if state.inbox.unread() == 0 {
-                38.0
+    let mut trailing = rune::row().gap(4.0).center_y();
+    if state.workspace_can_inspect() && !narrow {
+        trailing = trailing.child(
+            icon(
+                "toolbar-inspector",
+                "Inspector",
+                &icons::OBSERVE,
+                true,
+                State::toggle_workspace_inspector,
+            )
+            .expanded(state.workspace_inspector_open())
+            .shortcut_hint(if cfg!(target_os = "macos") {
+                "⌘⌥I"
             } else {
-                62.0
+                "Ctrl+Alt+I"
+            }),
+        );
+    }
+    trailing = trailing.child(host_pulse(state, kit, preferences));
+    if state.inbox_available() {
+        trailing = trailing.child(crate::inbox::bell(state, kit, preferences));
+    }
+    trailing = trailing.child(button(
+        "open-workstation-settings",
+        "Settings",
+        Glyph::Settings,
+        state.settings_open,
+        |state, _| {
+            state.host_pulse_open = false;
+            state.open_workstation_settings();
+        },
+    ));
+    if !narrow {
+        trailing = trailing.child(button(
+            "toolbar-profile",
+            "Profile settings",
+            Glyph::Operator,
+            false,
+            |state, _| {
+                if !state.has_active_confirmation() {
+                    state.host_pulse_open = false;
+                    state.select_settings_section(
+                        crate::workstation_settings::SettingsSection::General,
+                    );
+                    state.open_workstation_settings();
+                }
             },
         ));
     }
-    trailing = trailing.child(
-        rune_kit::IconButton::new(&icons::SETTINGS)
-            .variant(rune_kit::IconButtonVariant::Ghost)
-            .label("Settings")
-            .on_press(|state: &mut State| {
-                state.host_pulse_open = false;
-                state.open_workstation_settings();
-            })
-            .build(kit)
-            .help("Settings")
-            .key("open-workstation-settings"),
-    );
-    // Narrow walkthroughs already expose the inspector through Source and Method & records.
-    if state.workspace_can_inspect() && !narrow_guide {
-        trailing = trailing.child(
-            Button::new(if compact { "Inspect" } else { "Inspector" })
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(State::toggle_workspace_inspector)
-                .build(kit)
-                .key("toolbar-inspector")
-                .expanded(state.workspace_inspector_open())
-                .shortcut_hint(if cfg!(target_os = "macos") {
-                    "⌘⌥I"
-                } else {
-                    "Ctrl+Alt+I"
-                }),
-        );
-    }
-    let search = material::toolbar_action(search, preferences);
-    let toolbar = if compact {
-        Toolbar::new().leading(leading.child(search))
-    } else {
-        Toolbar::new().leading(leading).center(search)
-    };
-    toolbar.trailing(trailing.key("workstation-status-controls"))
+    Toolbar::new()
+        .leading(leading.child(search))
+        .trailing(trailing.key("workstation-status-controls"))
 }
 
 impl State {
@@ -2186,12 +2209,7 @@ fn backend_label(state: &State) -> String {
     format!("{backend} {status}")
 }
 
-pub(crate) fn host_pulse(
-    state: &State,
-    kit: &rune_kit::Kit,
-    preferences: ViewPreferences,
-    show_label: bool,
-) -> El {
+pub(crate) fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
     let label = backend_label(state);
     let tone = match state.connection.status {
         ConnectionStatus::Connected => theme::StatusTone::Ok,
@@ -2206,10 +2224,9 @@ pub(crate) fn host_pulse(
         .role("status")
         .label(label.clone())
         .help(label.clone())
-        .child(ui_components::status_dot(tone, preferences))
-        .children(show_label.then(|| views::quiet(label.clone(), kit)));
+        .child(ui_components::status_dot(tone, preferences));
     if !state.connected() {
-        return indicator.px(8.0).h(28.0);
+        return indicator.center().size(44.0, 44.0);
     }
     let readings = state.host_resource_readings();
     let description = readings
@@ -2239,11 +2256,11 @@ pub(crate) fn host_pulse(
         .expanded(state.host_pulse_open)
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .h(28.0)
-        .px(8.0)
+        .h(44.0)
+        .px(9.0)
         .gap(4.0)
         .center_y()
-        .radius(999.0)
+        .radius(12.0)
         .hover(kit.c.layer_03)
         .on_press(toggle_pulse)
         .on_key(move |state: &mut State, event, tx| {

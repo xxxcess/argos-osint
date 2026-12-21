@@ -184,7 +184,9 @@ pub fn run() -> anyhow::Result<()> {
     let interactive_startup = options.api_origin.is_none() && options.api_token_file.is_none();
     let settings_window = Rc::new(Cell::new(None));
     let initial_settings = settings_window.clone();
-    let mut app = App::new(app::spec())
+    let spec = app::spec();
+    let preferred = spec.size;
+    let mut app = App::new(spec)
         .init(move || {
             let mut state = State::with_services(init_services.clone());
             state.settings_window = initial_settings.take().unwrap_or_default();
@@ -213,12 +215,16 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             state.local_backend.cli_binary_override = options.local_backend_bin.clone();
+            // Minimal Nightlies omit Embedded. Respect an override, sibling or
+            // approved pack before offering folder selection. Never spawn here.
+            if state.venture.bundled {
+                state.local_backend.refresh_binary_status();
+            }
             // Load settings for the chooser. Embedded validates its companion and state directory
             // when a folder is selected.
             state.initialize_workspaces(options.workspace.clone());
             state
         })
-        .args(tooling)
         .chrome(if cfg!(target_os = "macos") {
             Chrome {
                 full_size_content: true,
@@ -246,7 +252,11 @@ pub fn run() -> anyhow::Result<()> {
     services
         .install_ui(app.handle())
         .map_err(anyhow::Error::msg)?;
-    let result = app.try_run();
+    let result = if tooling.is_empty() {
+        fleetworks_ui::run_fitted(app, preferred)
+    } else {
+        app.args(tooling).try_run()
+    };
     runtime.shutdown_timeout(Duration::from_secs(2));
     result.map_err(anyhow::Error::msg)
 }

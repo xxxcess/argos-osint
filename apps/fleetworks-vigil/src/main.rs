@@ -397,7 +397,7 @@ fn spec() -> AppSpec<WatchState> {
         on_key: Some(on_key),
         ..AppSpec::new(
             "Fleetworks Vigil",
-            (1280.0, 800.0),
+            (1024.0, 640.0),
             WatchState::default,
             view::view,
         )
@@ -420,14 +420,14 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let session = WatchState::for_workspace(instance.workspace())?;
-    let app = App::new(spec());
+    let spec = spec();
+    let preferred = spec.size;
+    let app = App::new(spec);
     let handle = app.handle();
-    app.init(move || WatchState {
+    let app = app.init(move || WatchState {
         instance: Some(instance),
         handle: Some(handle),
         ..session
-    })
-    .args(Vec::new())
-    .try_run()
-    .map_err(anyhow::Error::msg)
+    });
+    fleetworks_ui::run_fitted(app, preferred).map_err(anyhow::Error::msg)
 }

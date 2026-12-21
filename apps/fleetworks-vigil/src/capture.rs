@@ -199,6 +199,98 @@ mod tests {
     }
 
     #[test]
+    fn shell_controls_and_recent_records_fit_and_restore_keyboard_focus() {
+        for (width, height) in [(640.0, 480.0), (1024.0, 640.0)] {
+            let mut rt = Runtime::new(
+                fixture(Screen::Current),
+                view::view,
+                (width, height),
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_reduced_motion(true);
+            for i in 0..4 {
+                rt.frame(i as f64 / 60.0);
+            }
+            for key in [
+                "watch-venture-home",
+                "watch-current-view",
+                "watch-files",
+                "watch-network",
+                "watch-tools",
+                "watch-studio",
+                "watch-settings",
+                "watch-start",
+                "watch-observation-21",
+                "watch-home-studio",
+            ] {
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                assert!(
+                    (0.0..width).contains(&x) && (0.0..height).contains(&y),
+                    "{key} outside {width}×{height} at {x},{y}"
+                );
+            }
+            let tree = rt.accessibility_json().to_string();
+            for label in [
+                "Recent observations",
+                "Catalog sync",
+                "Start Vigil",
+                "Settings",
+                "Network",
+                "Vigil Studio",
+            ] {
+                assert!(tree.contains(label), "{label} missing");
+            }
+            rt.update(|_, tx| tx.focus("watch-observation-21", true));
+            rt.frame(0.1);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.2);
+            assert_eq!(rt.state.selected, Some(21));
+            assert!(rt.state.screen == Screen::Investigate);
+            rt.update(WatchState::back);
+            rt.frame(0.3);
+            assert!(rt.state.screen == Screen::Current);
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("watch-observation-21") && el.focused));
+            assert!(rt.state.confirmation.is_none());
+        }
+    }
+
+    #[test]
+    fn active_session_exposes_only_stop_and_requires_ownership() {
+        let mut state = fixture(Screen::Current);
+        let reply = state.reply.as_mut().unwrap();
+        reply.owned = true;
+        reply.snapshot.enabled = true;
+        reply.snapshot.status = "Monitoring enabled".into();
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("watch-stop").is_some());
+        assert!(rt.find("watch-start").is_none());
+        assert!(rt.accessibility_json().to_string().contains("Observing"));
+        rt.update(|s, _| s.reply.as_mut().unwrap().owned = false);
+        rt.frame(0.1);
+        assert!(rt.find("watch-stop").is_none());
+        assert!(rt.find("watch-start").is_none());
+    }
+
+    #[test]
     fn revoked_permission_and_disconnect_clear_authority_and_evidence() {
         let mut state = fixture(Screen::Current);
         state.confirmation = Some(Confirm::Scope);

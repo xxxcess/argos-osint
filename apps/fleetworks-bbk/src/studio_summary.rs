@@ -26,7 +26,11 @@ struct Summary {
 }
 
 fn summaries(dir: &Path, offset: usize) -> Result<Vec<Summary>> {
-    let path = dir.join("classic.sqlite3");
+    // SQLite NOFOLLOW also rejects system aliases such as /var on macOS.
+    // Resolve the parent path only, keeping the save itself protected.
+    let folder = dir.symlink_metadata()?;
+    ensure!(folder.is_dir(), "Expected a BBK directory");
+    let path = dir.canonicalize()?.join("classic.sqlite3");
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -36,7 +40,7 @@ fn summaries(dir: &Path, offset: usize) -> Result<Vec<Summary>> {
         meta.is_file()
             && meta.nlink() == 1
             && meta.mode() & 0o077 == 0
-            && meta.uid() == dir.metadata()?.uid(),
+            && meta.uid() == folder.uid(),
         "Expected a private BBK save"
     );
     let db = Connection::open_with_flags(
@@ -93,6 +97,12 @@ mod tests {
         let before = std::fs::read(&path)?;
         let rows = summaries(dir.path(), 0)?;
         assert_eq!(rows.len(), 2);
+        // macOS exposes its temporary folders through /var -> /private/var.
+        let parent = dir.path().parent().unwrap();
+        let alias = dir.path().join("parent-alias");
+        std::os::unix::fs::symlink(parent, &alias)?;
+        let through_alias = alias.join(dir.path().file_name().unwrap());
+        assert_eq!(summaries(&through_alias, 0)?.len(), 2);
         assert!(rows[0].created.is_none() && !rows[0].resumable);
         assert_eq!(rows[1].created.as_deref(), Some("2026-11-01 03:20"));
         assert_eq!((rows[1].turn, rows[1].revision), (4, 2));

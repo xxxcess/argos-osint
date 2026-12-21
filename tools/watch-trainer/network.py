@@ -9,10 +9,11 @@ def affine(x, w):
     return x @ w[:, :-1].T + w[:, -1]
 
 
-def backward(x, delta, weight, gradient):
+def backward(x, delta, weight, gradient, *, propagate=True):
     gradient[:, :-1] += delta.T @ x
     gradient[:, -1] += delta.sum(axis=0)
-    return delta @ weight[:, :-1]
+    if propagate:
+        return delta @ weight[:, :-1]
 
 
 def forward(x, w, pooling="sqrt"):
@@ -58,8 +59,13 @@ def gradients(w, cache, delta):
         # The count channel is factual, so only learned event channels
         # backpropagate through the shared encoder.
         frames.append(di[:, :WIDTH] + dm[:, :WIDTH])
-    de = np.stack(frames[::-1], axis=1)[:, :, None, :] * scale * (1 - encoded**2)
-    backward(x.reshape(-1, x.shape[-1]), de.reshape(-1, WIDTH), w["event"], grad["event"])
+    # Reuse the event delta buffer without modifying the cached activations.
+    de = np.square(encoded)
+    np.subtract(1, de, out=de)
+    de *= np.stack(frames[::-1], axis=1)[:, :, None, :] * scale
+    # Observations are fixed, so stop after the event parameter gradients.
+    backward(x.reshape(-1, x.shape[-1]), de.reshape(-1, WIDTH), w["event"], grad["event"],
+             propagate=False)
     return grad
 
 

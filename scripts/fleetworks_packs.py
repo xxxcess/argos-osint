@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import stat
 import tempfile
 import zipfile
 
@@ -61,10 +62,11 @@ def split(bundle, target, revision, manifest_sha256, output, *, archives=False):
     relative_manifest = candidate.embedded_manifest_path(target)
     paths = {}
     for path in sorted(bundle.rglob("*")):
-        if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            raise ValueError("Linked or special bundle member")
-        if path.is_file():
+        mode = path.lstat().st_mode
+        if stat.S_ISREG(mode):
             paths[path.relative_to(bundle).as_posix()] = path
+        elif not stat.S_ISDIR(mode):
+            raise ValueError("Linked or special bundle member")
     if relative_manifest not in paths or not 0 < paths[relative_manifest].stat().st_size <= 256 * 1024:
         raise ValueError("Missing or oversized native manifest")
     source = paths[relative_manifest].read_bytes()
@@ -86,9 +88,12 @@ def split(bundle, target, revision, manifest_sha256, output, *, archives=False):
         if digest != expected:
             raise ValueError("Pack member digest differs")
         group = owner(relative, target)
-        sizes[group] += path.stat().st_size
-        files[relative] = {"owner": group, "version": version, "bytes": path.stat().st_size,
-                           "sha256": digest, "executable": bool(path.stat().st_mode & 0o111)}
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Linked or special bundle member")
+        sizes[group] += info.st_size
+        files[relative] = {"owner": group, "version": version, "bytes": info.st_size,
+                           "sha256": digest, "executable": bool(info.st_mode & 0o111)}
     # The native manifest now counts towards Assistant bytes even when its
     # worker is missing. Require the same path and pins as verify-native.
     candidate._verified_inbox_pack_metadata(

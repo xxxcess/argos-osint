@@ -276,6 +276,8 @@ jobs:
         with:
           name: Fleetworks-UI-Visual-Reference-Archive-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
           path: ${{ runner.temp }}/Fleetworks-ui-review-${{ inputs.head }}.zip
+          # The review ZIP already compresses its images and metadata.
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
       - name: Attach generated images and optional exact-head Release archive

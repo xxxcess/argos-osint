@@ -48,6 +48,12 @@ class UiVisualReviewTests(unittest.TestCase):
             path.write_bytes(damaged)
             with self.assertRaisesRegex(ValueError, "CRC mismatch"):
                 review.png_dimensions(path)
+            # Damage the compressed payload after a valid header.
+            damaged = bytearray(png())
+            damaged[damaged.index(b"IDAT") + 4] ^= 1
+            path.write_bytes(damaged)
+            with self.assertRaisesRegex(ValueError, "CRC mismatch"):
+                review.png_dimensions(path)
             outside = root.parent / "untrusted.png"
             (root / "escape.png").symlink_to(outside)
             with self.assertRaisesRegex(ValueError, "escapes"):

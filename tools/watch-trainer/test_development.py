@@ -86,6 +86,9 @@ class DevelopmentTests(unittest.TestCase):
             logits, trace = forward(x, weights, pooling)
             delta = np.ones_like(logits)
             analytic = gradients(weights, trace, delta)
+            repeated = gradients(weights, trace, delta)
+            for key in weights:
+                np.testing.assert_array_equal(repeated[key], analytic[key])
             for name, index in (("event", (0, 0)), ("gates", (12, 12)), ("state", (0, 12))):
                 cell = weights[name][index]
                 weights[name][index] = cell + 1e-5

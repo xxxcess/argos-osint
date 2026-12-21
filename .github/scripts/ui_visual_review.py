@@ -114,6 +114,7 @@ def png_dimensions(path):
     data = path.read_bytes()
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         fail(f"PNG signature missing: {path.name}")
+    view = memoryview(data)
     offset = 8
     width = height = None
     ended = False
@@ -123,14 +124,13 @@ def png_dimensions(path):
         if end > len(data):
             fail(f"Truncated PNG chunk: {path.name}")
         kind = data[offset + 4:offset + 8]
-        payload = data[offset + 8:offset + 8 + length]
         expected = struct.unpack_from(">I", data, offset + 8 + length)[0]
-        if zlib.crc32(kind + payload) & 0xFFFFFFFF != expected:
+        if zlib.crc32(view[offset + 4:end - 4]) & 0xFFFFFFFF != expected:
             fail(f"PNG CRC mismatch: {path.name}")
         if offset == 8:
             if kind != b"IHDR" or length != 13:
                 fail(f"PNG IHDR missing: {path.name}")
-            width, height = struct.unpack_from(">II", payload)
+            width, height = struct.unpack_from(">II", data, offset + 8)
             if not 64 <= width <= 8192 or not 64 <= height <= 8192:
                 fail(f"PNG dimensions outside review bound: {path.name}")
         if kind == b"IEND":

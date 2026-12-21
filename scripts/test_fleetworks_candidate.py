@@ -1047,6 +1047,21 @@ class LinuxNativeCandidateTests(unittest.TestCase):
             fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest), self.root / "bad", archives=True)
         self.assertFalse((self.root / "bad").exists())
 
+    def test_pack_inventory_rejects_links_and_special_members(self):
+        target = "x86_64-unknown-linux-gnu"
+        bundle = self.root / "source"
+        bundle.mkdir()
+        member = bundle / "extra"
+        member.symlink_to(self.binary)
+        output = self.root / "rejected"
+        with self.assertRaisesRegex(ValueError, "Linked or special"):
+            fleetworks_packs.split(bundle, target, "1" * 40, "2" * 64, output)
+        member.unlink()
+        os.mkfifo(member)
+        with self.assertRaisesRegex(ValueError, "Linked or special"):
+            fleetworks_packs.split(bundle, target, "1" * 40, "2" * 64, output)
+        self.assertFalse(output.exists())
+
     def test_split_rejects_a_manifest_without_the_pinned_worker(self):
         target = "x86_64-unknown-linux-gnu"
         pack, digests, _ = fixture_inbox_pack(self, target)

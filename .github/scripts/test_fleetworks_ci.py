@@ -104,6 +104,14 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
         return body[1]
 
+    def test_review_upload_wraps_the_existing_archive_without_recompressing(self):
+        job = self.job("ui-visual-review.yml", "review")
+        upload = job.split("- name: Retain selected visual-reference archive", 1)[1].split("- name:", 1)[0]
+        self.assertIn("compression-level: 0", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("path: ${{ runner.temp }}/Fleetworks-ui-review-${{ inputs.head }}.zip", upload)
+        self.assertIn('gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/Fleetworks-ui-review-$REVIEW_HEAD.zip"', job)
+
     def test_scoped_x86_reserves_the_csv_smoke_window_after_backend_checks(self):
         job = self.job("embedded.yml", "embedded")
         budget = job.split("    steps:", 1)[0]

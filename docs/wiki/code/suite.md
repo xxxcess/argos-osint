@@ -4,13 +4,13 @@
 
 ## Venture Nightly
 
-[Download Venture](https://xxxcess.github.io/noziro/) for first install or recovery. The Nightly bootstrap includes BBK and Vigil. Venture checks the exact revision, platform, archive digest and executable digest before opening either app. Use **Home → My apps** to install them. **Home → Downloads** shows the core and its matching runtime components. On builds with approved Nightly trust, the Downloads queue checks the signed catalog and can stage verified update candidates. Use the matching bootstrap for core upgrades until the installed update handoff passes platform qualification.
+[Download Venture](https://xxxcess.github.io/noziro/) for first install or recovery. The Nightly bootstrap includes exact-revision BBK and Vigil archives. Use **Home → My apps** or **Home → Downloads** to review and install available packages. Downloads shows separate entries for the Venture/Workstation core, BBK, Vigil and the matching runtime components. A Nightly build with approved trust can install and update either standalone product from its signed catalog, independently of the other product. The core path stages a verified candidate for review. Use the matching bootstrap for core upgrades while the core update, restart and recovery handoff remains incomplete.
 
-The full Nightly build includes Embedded, the target-specific Assistant worker and GPT-2 Small, the pinned actor catalog, and Dense and Vigil model resources. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
+The full Nightly build includes Embedded, the target-specific Assistant worker and GPT-2 Small, the pinned actor catalog, and Dense and Vigil model resources. The adjacent `fleetworks-manifest.json` pins the bundled pack files so Embedded can resolve Assistant from the installed application. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized ordinary Nightly preview builds. Consult the platform instructions and checksums under **Download details**.
 
 ## Workstation and app records
 
-The product rail gives direct access to **Home**, **Workstation**, **BBK** and **Vigil**. Workstation groups **Today**, **Data**, **Actors**, **Jobs** and **System**. Its context area holds Inbox, Assistant and readiness. Open **Data** for Studio’s authorized BBK session data and Vigil observations. In Vigil, choose **View in Studio** to inspect a retained observation in Workstation. Use the standalone BBK and Vigil windows for game controls, scoped monitoring and replay.
+The product rail gives direct access to **Home**, **Workstation**, **BBK** and **Vigil**. Home’s primary action opens Workstation by default and reflects the selected or running standalone application when applicable. **My apps** shows the package covers. **Open Studio** on a product detail opens its authorized Workstation collection. In Vigil, **View in Studio** resolves a specific retained observation in the same registered workspace. Use the standalone BBK and Vigil windows for game controls, scoped monitoring and replay. The shared Inbox and Assistant dock uses Workstation authority for Workstation content and keeps package notices in Venture.
 
 ## Local development
 
@@ -32,17 +32,18 @@ Use a temporary Python environment with `scripts/requirements-products.txt` on L
 ```sh
 python3 scripts/agent_cargo.py test --locked -p fleetworks-launch -p fleetworks-updater
 python3 scripts/agent_cargo.py test --locked -p fleetworks-updater signed_lifecycle -- --ignored
+python3 scripts/agent_cargo.py test --locked -p fleetworks-updater signed_nightly -- --ignored
 ```
 
 ## Trust and recovery
 
 Venture can select an existing user-owned parent directory before optional applications are installed. It creates a new private Fleetworks subdirectory and leaves workspace history in place. Close optional apps, remove installed software and cancel partial downloads before changing location.
 
-The default build channel is stable. Development previews require opt-in and an embedded dev root. Nightly builds stay isolated. Use a separate build with `FLEETWORKS_CHANNEL=dev` or `nightly` for testing. Supply the approved public root for that channel under `crates/fleetworks-updater/trust` before building. On macOS pin `FLEETWORKS_TEAM_ID` at compile time. Missing trust blocks new installation, updates and rollback. Existing verified executables remain usable offline.
+The default build channel is stable. Development previews require opt-in and an embedded dev root. Nightly builds stay isolated. Supply the approved public root for that channel under `crates/fleetworks-updater/trust` before building. On macOS pin `FLEETWORKS_TEAM_ID` at compile time. Missing Nightly trust blocks remote activation and rollback. An exact-head package bundled with the bootstrap retains its verified offline installation path.
 
 The protected release owner verifies source revision, platform receipts and the full inventory digest. The offline signer in `scripts/fleetworks_sign.py` consumes the approved inventory and independent private role keys. Store keys outside source control and CI. Carry each consecutive root rotation forward. Retain a rollback target only with explicit approval and prior signed targets metadata. Publish immutable packages before the signed metadata and keep the combined format-2 channel intact. The Noziro mirror revalidates the feed separately.
 
-Pause keeps partial bytes by signed digest. Cancel discards partial downloads. Replacement needs the exclusive running lock across workspaces. The updater stages beside the current release, validates size, paths and digest, and runs the non-mutating health check before switching. Repair uses an authenticated download. A rollback needs the previous package to remain signed and compatible with the storage high-water mark. Uninstall removes managed software and preserves data. Never replace newer records with backups.
+Pause keeps partial bytes by signed digest. Cancel discards partial downloads. Replacement needs the exclusive running lock across workspaces. The updater stages beside the current release, validates size, paths and digest, and runs the non-mutating health check before switching. Repair uses authorized package bytes. A rollback needs the previous package to remain signed and compatible with the storage high-water mark. For remote Nightly standalone releases, the launcher independently validates the stored signed target and platform inventory against its pinned root before offline launch. Uninstall removes managed software and preserves data.
 
 ## Optional Embedded and Assistant installation
 

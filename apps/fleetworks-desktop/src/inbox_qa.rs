@@ -1586,7 +1586,8 @@ impl State {
     }
 
     pub(crate) fn inbox_uses_inline_assistant(&self) -> bool {
-        self.guided_inbox()
+        self.venture_assistant_visible()
+            || self.guided_inbox()
             || self.inbox_qa.source.as_ref().is_some_and(|source| {
                 matches!(
                     source.origin,
@@ -1647,6 +1648,9 @@ impl State {
         if !self.explain_selected_source(source, name, origin, None, tx) {
             return false;
         }
+        if origin == ExplainOrigin::Notification {
+            self.enter_workstation_notice(tx);
+        }
         self.show_admitted_assistant_route(tx);
         true
     }
@@ -1659,6 +1663,8 @@ impl State {
         finding: Option<(&str, &str)>,
         tx: &mut Tx,
     ) -> bool {
+        let modal_product =
+            self.analysis_product_visible() && !self.analysis_pinned_product_visible();
         self.preserve_suspended_inbox(|state| {
             if !state.explain_analysis_selection(source, title, finding, tx) {
                 return false;
@@ -1673,7 +1679,17 @@ impl State {
                     .analysis_sources
                     .insert(source.id.clone(), scope.clone());
             }
-            state.show_admitted_assistant_route(tx);
+            if modal_product {
+                // The older product dialog is modal, so its conversation has its own page.
+                state.show_admitted_assistant_route(tx);
+            } else {
+                // Studio's inline product and its dock remain visible together.
+                if state.can_type_inbox_question() {
+                    tx.focus(COMPOSER, tx.focus_visible());
+                } else {
+                    tx.focus(inbox::CLOSE_TOGGLE, tx.focus_visible());
+                }
+            }
             true
         })
     }
@@ -1826,12 +1842,14 @@ impl State {
         }
         let opened_here = !self.inbox.open
             && (matches!(origin, ExplainOrigin::Job | ExplainOrigin::Analysis)
-                && source.kind == ChatSourceKind::Job)
+                && source.kind == ChatSourceKind::Job
+                || origin == ExplainOrigin::Notification && self.venture_notices_visible())
             && !self.has_active_confirmation();
         if opened_here {
             let opener = match origin {
                 ExplainOrigin::Analysis => crate::analysis::ASK_PRODUCT,
-                _ => crate::activity_triage::JOB_EXPLAIN,
+                ExplainOrigin::Job => crate::activity_triage::JOB_EXPLAIN,
+                ExplainOrigin::Notification => "inbox-toggle",
             };
             self.open_inbox_from(opener);
             if self.fixture {
@@ -3847,16 +3865,20 @@ fn starter_questions(
     } else {
         state.inbox_starter_questions().collect()
     };
+    let layout = rune::col().min_h(min_height);
+    let layout = if state.inbox_uses_inline_assistant() {
+        layout.justify_start()
+    } else {
+        layout.justify_center()
+    };
     Some(
-        rune::col()
+        layout
             .key(STARTER_QUESTIONS)
             .role("group")
             .label("Suggested questions")
             .w_full()
             .min_w(0.0)
-            .min_h(min_height)
-            .justify_center()
-            .gap(4.0)
+            .gap(8.0)
             .children(briefing)
             .children(suggestions.into_iter().map(|(key, prompt)| {
                 question_link(
@@ -4341,19 +4363,18 @@ fn conversation(
         return status.map_or_else(
             || starter_questions(state, kit, preferences, min_height),
             |status| {
+                let layout = rune::col().w_full().min_h(min_height);
+                let layout = if state.inbox_uses_inline_assistant() {
+                    layout.items_center()
+                } else {
+                    layout.center()
+                };
                 Some(
-                    rune::col()
-                        .w_full()
-                        .min_h(min_height)
-                        .center()
-                        .gap(12.0)
-                        .child(status)
-                        .children(
-                            (state.guided_inbox()
-                                && matches!(qa.status, Some(QaStatus::Composer(_))))
+                    layout.gap(12.0).child(status).children(
+                        (state.guided_inbox() && matches!(qa.status, Some(QaStatus::Composer(_))))
                             .then(|| starter_questions(state, kit, preferences, 0.0))
                             .flatten(),
-                        ),
+                    ),
                 )
             },
         );
@@ -5052,12 +5073,12 @@ fn settings_action(state: &State, kit: &Kit, preferences: ViewPreferences) -> Op
             if state.connected() && !state.can_manage_inbox_qa() {
                 return;
             }
-            let return_focus = state.inbox_focus_return();
-            state.close_inbox(tx);
             if state.connected() {
                 state.open_assistant_settings();
                 tx.focus("settings-section-title", true);
             } else {
+                let return_focus = state.inbox_focus_return();
+                state.close_inbox(tx);
                 state.open_workstation_setup_from(Some(return_focus), tx);
             }
             state.inbox_qa.next_settings_at = 0.0;
@@ -6141,6 +6162,54 @@ mod tests {
 
     const FIRST_FINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SECOND_FINDING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn asking_about_a_published_studio_finding_keeps_the_result_open() {
+        use crate::analysis::exploration::{Phase, StudioLesson};
+
+        let mut runtime = qa_drawer((1280.0, 800.0), None);
+        runtime.update(|state, _| {
+            assert!(state.seed_analysis_fixture("studio-delivery"));
+            let exploration = state.analysis.exploration.as_mut().unwrap();
+            exploration.review_phase = Some(Phase::Publish);
+            exploration.studio.lesson = StudioLesson::Result;
+            let snapshot = exploration.snapshot.as_mut().unwrap();
+            for (index, finding) in snapshot.run.findings.iter_mut().enumerate() {
+                finding.id = Some(format!("{:064x}", index + 1));
+            }
+            state.inbox.close();
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+            state.fixture_enable_guided_inbox();
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .extend([
+                    QA_TRIAGE_FEATURE.to_owned(),
+                    fleetworks_contracts::chat::QA_ANALYSIS_FINDINGS_FEATURE.to_owned(),
+                ]);
+        });
+        runtime.frame(0.75);
+        let route = runtime.state.workspace_route();
+        assert!(runtime.find("analysis-studio-workspace").is_some());
+        press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
+        assert_eq!(runtime.state.workspace_route(), route);
+        assert!(runtime.find("analysis-studio-workspace").is_some());
+        assert!(runtime.find("inbox-qa-source-context").is_some());
+        assert!(runtime.find(COMPOSER).is_some());
+        assert!(runtime
+            .state
+            .inbox_qa
+            .selected_thread()
+            .and_then(QaThreadScope::analysis_finding_id)
+            .is_some());
+        press_disclosure(&mut runtime, inbox::CLOSE_TOGGLE, 1.5);
+        assert_eq!(runtime.state.workspace_route(), route);
+        assert!(runtime.find(crate::analysis::ASK_PRODUCT).is_some());
+        assert!(runtime.find(COMPOSER).is_none());
+    }
 
     fn leave_running_publication(
         size: (f32, f32),
@@ -8200,6 +8269,33 @@ mod tests {
                 assert!((footer[1] + footer[3] - drawer[1] - drawer[3]).abs() < 1.5);
             }
         }
+    }
+
+    #[test]
+    fn assistant_settings_recovery_retains_the_attached_conversation_and_draft() {
+        let mut runtime = active_drawer((1280.0, 800.0));
+        attach_ready_fixture_source(&mut runtime);
+        runtime.update(|state, _| {
+            state.backend_kind = BackendKind::Local;
+            let mut settings = QaSettings::new(true, QaPhase::Unavailable, 2, 2, true);
+            settings.availability_reason = Some(QaAvailabilityReason::WorkerStartFailed);
+            state.inbox_qa.apply_settings(settings, 1.0);
+            state.inbox_qa.draft = TextEdit::new("Retain the current draft");
+        });
+        runtime.frame(1.0);
+        let source = runtime.state.inbox_qa.source.clone().unwrap();
+        press_disclosure(&mut runtime, "inbox-qa-settings", 1.25);
+        assert!(runtime.state.settings_open);
+        assert!(runtime.state.inbox.open);
+        assert_eq!(
+            runtime.state.inbox_qa.draft.text,
+            "Retain the current draft"
+        );
+        let retained = runtime.state.inbox_qa.source.as_ref().unwrap();
+        assert_eq!(retained.reference, source.reference);
+        assert_eq!(retained.title, source.title);
+        assert!(retained.origin == source.origin);
+        assert!(runtime.find("settings-section-title").is_some());
     }
 
     #[test]

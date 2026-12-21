@@ -1465,9 +1465,18 @@ mod native {
                 }),
                 ("venture-vigil", |state| state.fixture_venture("vigil")),
                 ("venture-bbk", |state| state.fixture_venture("bbk")),
+                ("venture-bbk-installed", |state| {
+                    state.fixture_venture("bbk-installed")
+                }),
+                ("venture-apps-library", |state| {
+                    state.fixture_venture("apps-library")
+                }),
                 ("venture-inbox", |state| state.fixture_venture("inbox")),
                 ("venture-downloads", |state| {
                     state.fixture_venture("downloads")
+                }),
+                ("venture-downloads-inbox", |state| {
+                    state.fixture_venture("downloads-inbox")
                 }),
                 ("venture-loading", |state| state.fixture_venture("loading")),
                 ("venture-unavailable", |state| {

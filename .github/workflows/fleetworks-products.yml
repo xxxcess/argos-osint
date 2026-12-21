@@ -78,11 +78,13 @@ jobs:
           cargo fmt "${packages[@]}" -- --check
           python3 scripts/agent_cargo.py test --locked "${packages[@]}" -- --test-threads=1
           python3 -B scripts/fleetworks_products.py --head "$SOURCE" --product "$PRODUCT" --output "$RUNNER_TEMP/product"
-      - name: Install, repair and roll back a signed offline fixture
+      - name: Verify signed stable and Nightly package lifecycles
         if: matrix.product == 'venture' && runner.os == 'Linux'
         run: |
           PATH="$RUNNER_TEMP/tuf/bin:$PATH" python3 scripts/agent_cargo.py test --locked \
             -p fleetworks-updater signed_lifecycle -- --ignored
+          PATH="$RUNNER_TEMP/tuf/bin:$PATH" python3 scripts/agent_cargo.py test --locked \
+            -p fleetworks-updater signed_nightly -- --ignored
       - name: Capture compact and wide Rune scenes
         shell: bash
         run: |
@@ -92,6 +94,7 @@ jobs:
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
               --revision "$SOURCE" --output "$ui" --size 640x480 --size 1280x800 --scale 1 \
               --scene venture-applications --scene venture-vigil --scene venture-bbk \
+              --scene venture-apps-library --scene venture-bbk-installed --scene venture-downloads-inbox \
               --scene venture-bundled --scene venture-bundled-installed \
               --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
               --scene venture-inbox --scene venture-downloads --scene venture-loading \

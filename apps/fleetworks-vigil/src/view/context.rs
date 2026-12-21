@@ -3,7 +3,7 @@
 use fleetworks_ui::shell::{self, Glyph};
 use rune::{El, ScrollSpec};
 
-use super::{button, hex, kit, note, row, stack, title, BACKGROUND};
+use super::{button, hex, kicker, kit, note, panel, row, stack, title, BACKGROUND, TEXT_SECONDARY};
 use crate::{Action, ContextMode, WatchState};
 
 pub(super) const RAIL_WIDTH: f32 = 54.0;
@@ -96,26 +96,46 @@ pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: 
             "For help with a finding, open its observation in Workstation Studio."
         }
     };
-    let body = stack()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(note(explanation))
-        .child(
+    let mut body = stack().grow(1.0).min_h(0.0).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
+    if let Some(selected) = (mode == ContextMode::Assistant)
+        .then(|| state.selected.and_then(|id| state.record(id)))
+        .flatten()
+    {
+        body = body
+            .child(kicker("SELECTED OBSERVATION", "#C8B9FA"))
+            .child(
+                panel()
+                    .gap(2.0)
+                    .child(title(&selected.subject))
+                    .child(note(format!("Observation #{}", selected.id))),
+            )
+            .child(note(explanation))
+            .child(super::home::primary(
+                "watch-context-studio",
+                "Open in Studio",
+                Glyph::ArrowUpRight,
+                |s, _| {
+                    s.venture(Action::Studio);
+                },
+            ))
+            .child(note("No authorized thread attached").color(hex(TEXT_SECONDARY)));
+    } else {
+        body = body.child(note(explanation)).child(
             button("watch-context-workstation", "Open Workstation", |s, _| {
                 s.venture(Action::Workstation)
             })
             .self_start(),
         );
+    }
     stack()
         .key("watch-context-pane")
         .w(width)
         .min_w(width)
         .h_full()
         .padding(14.0)
-        .fill(hex(BACKGROUND))
+        .fill(hex("#121822"))
         .border_sides([0.0, 0.0, 0.0, 1.0], hex("#233037"))
         .child(
             rune::row()

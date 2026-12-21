@@ -96,6 +96,7 @@ struct Snapshot {
     embedded: bool,
     embedded_active: bool,
     embedded_unavailable: bool,
+    optional_packs: bool,
     unsaved_edits: bool,
     connection: &'static str,
     health: &'static str,
@@ -172,6 +173,7 @@ enum Command {
     ProductSetting(Product, &'static str, bool),
     ReloadProducts,
     ApplicationLibrary,
+    ReviewWorkstationPacks,
     Select(SettingsSection),
     Readiness,
     RetryRegistration,
@@ -264,6 +266,7 @@ fn settings_fixture(state: &mut SettingsWindowState, section: SettingsSection) {
     state.snapshot = Snapshot {
         embedded: true,
         embedded_active: true,
+        optional_packs: true,
         connection: "Connected",
         registration: "Registered",
         health: "Ready",
@@ -448,6 +451,7 @@ impl State {
             embedded,
             embedded_active: self.active_embedded_backend(),
             embedded_unavailable: embedded && self.nightly_without_embedded(),
+            optional_packs: self.shows_workstation_pack_review(),
             unsaved_edits: self.settings_unsaved_edits(),
             connection,
             health,
@@ -510,6 +514,9 @@ impl State {
                 Command::ApplicationLibrary => {
                     self.close_workstation_settings();
                     self.show_applications(tx);
+                }
+                Command::ReviewWorkstationPacks => {
+                    self.open_workstation_pack_review_from_settings(tx)
                 }
                 Command::Resource(resource, preset) => self.save_resource_setting(resource, preset),
                 Command::RetryResources => self.read_resource_settings(),
@@ -1491,6 +1498,15 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
             card("Assistant & Runtime", assistant, kit, preferences)
                 .key("settings-secondary-assistant"),
         )
+        .children(snapshot.optional_packs.then(|| {
+            action(
+                "Review packs",
+                "settings-review-packs",
+                Command::ReviewWorkstationPacks,
+                kit,
+                preferences,
+            )
+        }))
 }
 
 fn resources(snapshot: &Snapshot, kit: &Kit, preferences: ViewPreferences) -> El {

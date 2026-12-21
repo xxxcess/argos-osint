@@ -223,7 +223,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let content = match state.analysis.data {
-        Some(DataPage::Import) => import_page(state, preferences, kit),
+        Some(DataPage::Import) => return import_page(state, preferences, kit),
         Some(DataPage::Profile) => {
             if let Some(journey) = exploration::page(state, cx, preferences, kit) {
                 return journey;
@@ -303,35 +303,49 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .as_ref()
         .and_then(|path| path.file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    let mut options = rune::col()
-        .key("analysis-import-options")
+    let choose = ActionButton::new(if name.is_some() {
+        "Choose another file"
+    } else {
+        "Choose file"
+    })
+    .key("analysis-choose-csv")
+    .icon(&icons::PAPERCLIP)
+    .disabled(csv.uploading)
+    .on_press_tx(State::choose_analysis_csv)
+    .build(kit, preferences, None);
+    let preview_status = match &csv.headers {
+        Load::Ready(headers) => Some(quiet(
+            format!("{} detected", count_label(headers.len() as u64, "column")),
+            kit,
+        )),
+        Load::Loading => Some(quiet("Reading file headers…", kit).role("status")),
+        Load::Failed(error) => Some(quiet(error, kit).role("status").wrap_anywhere()),
+        _ => None,
+    };
+    let filename = match name {
+        Some(name) => heading(name, kit)
+            .key("analysis-selected-csv")
+            .wrap_anywhere(),
+        None => heading("No file selected", kit),
+    };
+    let file = rune::col()
         .min_w(0.0)
         .gap(10.0)
-        .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap())
         .child(
             rune::row()
+                .w_full()
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
                 .child(
-                    ActionButton::new(if name.is_some() {
-                        "Choose another file"
-                    } else {
-                        "Choose file"
-                    })
-                    .key("analysis-choose-csv")
-                    .icon(&icons::PAPERCLIP)
-                    .disabled(csv.uploading)
-                    .on_press_tx(State::choose_analysis_csv)
-                    .build(kit, preferences, None),
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(132.0)
+                        .gap(3.0)
+                        .child(glyph_label(&icons::PAPERCLIP, filename, kit))
+                        .children(preview_status),
                 )
-                .children(name.map(|name| {
-                    line(name, kit)
-                        .key("analysis-selected-csv")
-                        .min_w(0.0)
-                        .shrink()
-                        .wrap_anywhere()
-                })),
+                .child(choose),
         )
         .child(
             rune::row()
@@ -349,56 +363,24 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         .build(kit),
                 ),
         );
-    let preview_status = match &csv.headers {
-        Load::Ready(headers) => Some(glyph_label(
-            &icons::MODELS,
-            quiet(
-                format!("{} detected", count_label(headers.len() as u64, "column")),
-                kit,
-            ),
-            kit,
-        )),
-        Load::Loading => Some(quiet("Reading file headers…", kit).role("status")),
-        Load::Failed(error) => Some(quiet(error, kit).role("status").wrap_anywhere()),
-        _ => None,
-    };
-    options = options.children(preview_status).child(
-        ActionButton::new(if csv.uploading {
-            "Ingesting…"
-        } else {
-            "Ingest"
-        })
-        .key("analysis-import-submit")
-        .icon(&icons::PLUS)
-        .finish(MetalFinish::Fractured)
-        .busy(csv.uploading)
-        .disabled(csv.path.is_none())
-        .on_press(State::submit_analysis_csv)
-        .build(kit, preferences, None),
-    );
-    if csv.uploading {
-        options = options.child(
-            rune::row()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(
-                    glyph_label(
-                        &icons::STOPWATCH,
-                        quiet("Validating file…", kit).role("status"),
-                        kit,
-                    )
-                    .key("analysis-import-progress"),
-                )
-                .child(
-                    ActionButton::new("Cancel import")
-                        .key("analysis-import-cancel")
-                        .finish(MetalFinish::Gunmetal)
-                        .on_press_tx(State::cancel_analysis_csv)
-                        .build(kit, preferences, None),
-                ),
-        );
-    }
+    let mut options = rune::col()
+        .key("analysis-import-options")
+        .w_full()
+        .gap(10.0)
+        .child(
+            rune::col()
+                .w_full()
+                .gap(4.0)
+                .child(data_header(
+                    state,
+                    "Import CSV",
+                    &icons::PAPERCLIP,
+                    preferences,
+                    kit,
+                ))
+                .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap()),
+        )
+        .child(panel(file, preferences));
     if let Some(error) = &csv.error {
         options = options.child(glyph_label(
             &icons::ALERT,
@@ -411,32 +393,131 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         ));
     }
     if let Load::Ready(headers) = &csv.headers {
-        options = options.child(field_chips(headers, kit));
+        let columns = headers.chunks(3).map(|headers| {
+            rune::row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .children(headers.iter().map(|field| {
+                    quiet(field, kit)
+                        .w(148.0)
+                        .min_w(116.0)
+                        .grow(1.0)
+                        .px(7.0)
+                        .py(4.0)
+                        .radius(4.0)
+                        .fill(kit.c.layer_02)
+                        .wrap_anywhere()
+                }))
+        });
+        options = options.child(panel(
+            rune::col()
+                .key("analysis-import-columns")
+                .gap(6.0)
+                .child(heading("Detected columns", kit).role("heading"))
+                .children(columns),
+            preferences,
+        ));
         let products = fleetworks_contracts::analysis::tentative_products(headers);
         if !products.is_empty() {
-            options = options
-                .child(heading("Possible products", kit).role("heading"))
-                .child(
-                    product_list("analysis-product-list").children(
-                        products
-                            .iter()
-                            .map(|product| product_row(None, product, preferences, kit)),
-                    ),
-                );
+            let groups = products.chunks(3).map(|products| {
+                rune::row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .role("group")
+                    .children(products.iter().map(|product| {
+                        let (status, tone) = product_signal(product.status);
+                        rune::row()
+                            .key(format!("analysis-product-{}", product.lens.id()))
+                            .role("listitem")
+                            .description(counts::reason(&product.reason))
+                            .w(148.0)
+                            .min_w(116.0)
+                            .grow(1.0)
+                            .center_y()
+                            .flex_wrap()
+                            .gap(5.0)
+                            .px(7.0)
+                            .py(4.0)
+                            .radius(4.0)
+                            .fill(kit.c.layer_02)
+                            .child(
+                                heading(&product.title, kit)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                ui_components::status_pill(status, None, tone, kit)
+                                    .key(format!("analysis-product-{}-status", product.lens.id())),
+                            )
+                    }))
+            });
+            options = options.child(panel(
+                rune::col()
+                    .gap(6.0)
+                    .child(heading("Possible products", kit).role("heading"))
+                    .child(
+                        quiet(
+                            "Header matches stay tentative until profiling completes.",
+                            kit,
+                        )
+                        .wrap(),
+                    )
+                    .child(product_list("analysis-product-list").children(groups)),
+                preferences,
+            ));
         }
     }
+    let actions = rune::row()
+        .key("analysis-import-actions")
+        .w_full()
+        .px(20.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .children(csv.uploading.then(|| {
+            glyph_label(
+                &icons::STOPWATCH,
+                quiet("Validating file…", kit).role("status"),
+                kit,
+            )
+            .key("analysis-import-progress")
+        }))
+        .child(rune::spacer())
+        .child(if csv.uploading {
+            ActionButton::new("Cancel import")
+                .key("analysis-import-cancel")
+                .on_press_tx(State::cancel_analysis_csv)
+                .build(kit, preferences, None)
+        } else {
+            ActionButton::new("Cancel")
+                .key("analysis-import-back")
+                .on_press_tx(State::close_analysis_data)
+                .build(kit, preferences, None)
+        })
+        .child(
+            ActionButton::new(if csv.uploading {
+                "Importing…"
+            } else {
+                "Import dataset"
+            })
+            .key("analysis-import-submit")
+            .finish(MetalFinish::Fractured)
+            .busy(csv.uploading)
+            .disabled(csv.path.is_none())
+            .on_press(State::submit_analysis_csv)
+            .build(kit, preferences, None),
+        );
     rune::col()
         .key("analysis-import")
         .w_full()
-        .gap(9.0)
-        .child(data_header(
-            state,
-            "Ingest CSV",
-            &icons::PAPERCLIP,
-            preferences,
-            kit,
-        ))
-        .child(panel(options, preferences))
+        .h_full()
+        .min_h(0.0)
+        .child(crate::views::scroll(options, "analysis-data-scroll"))
+        .child(actions)
 }
 
 fn field_chips(fields: &[String], kit: &Kit) -> El {

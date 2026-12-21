@@ -466,7 +466,9 @@ impl State {
     }
 
     pub(super) fn delete_job_notice(&mut self, id: u64, tx: &mut Tx) {
-        if !self.inbox.open || self.inbox.history.deleting.is_some() {
+        if (!self.inbox.open && !self.venture_notices_visible())
+            || self.inbox.history.deleting.is_some()
+        {
             return;
         }
         let Some(item) = self.inbox.items.iter().find(|item| item.id == id) else {
@@ -496,7 +498,7 @@ impl State {
     }
 
     fn return_from_deleted_notice(&self, topic: &Topic, tx: &mut Tx) {
-        if !self.inbox.open {
+        if !self.inbox.open && !self.venture_notices_visible() {
             return;
         }
         let key = if self

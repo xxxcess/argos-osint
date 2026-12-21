@@ -98,24 +98,59 @@ pub(super) fn rail() -> El {
         .min_w(RAIL_WIDTH)
         .h_full()
         .items_center()
-        .py(8.0)
+        .justify_center()
         .gap(4.0)
         .fill(theme::hex("#080C11"))
         .border_sides([0.0, 0.0, 0.0, 1.0], theme::divider())
         .role("complementary")
         .label("Workstation context")
-        .child(mode_button(Mode::Inbox))
-        .child(mode_button(Mode::Assistant))
-        .child(rune::el().grow(1.0))
+        .child(
+            col()
+                .items_center()
+                .gap(5.)
+                .pb(7.)
+                .radius(17.)
+                .fill(theme::hex("#151E2C"))
+                .border(1., theme::hex("#273B4E"))
+                .children([Mode::Inbox, Mode::Assistant].map(|mode| {
+                    col().items_center().child(mode_button(mode)).child(
+                        text(mode.label())
+                            .font(rune::TextStyle {
+                                size: 9.,
+                                ..theme::kit().ty.small
+                            })
+                            .color(theme::hex(theme::TEXT_SECONDARY))
+                            .a11y_hidden(),
+                    )
+                })),
+        )
         .child(
             row()
                 .size(44.0, 44.0)
+                .pin(Some(5.), None, None, Some(9.))
                 .center()
                 .role("status")
                 .label(OFFLINE)
                 .help(OFFLINE)
                 .child(shell::glyph(Glyph::HostPulse, 18.0, shell::gold())),
         )
+}
+
+pub(super) fn compact_controls() -> El {
+    row()
+        .gap(8.)
+        .children([Mode::Inbox, Mode::Assistant].map(|mode| {
+            crate::landing::secondary(mode.key(), mode.label(), mode.glyph(), move |state, tx| {
+                state.open_context(mode, tx);
+                Ok(())
+            })
+            .h(36.)
+            .px(7.)
+            .gap(5.)
+            .grow(1.)
+            .min_w(0.)
+            .expanded(false)
+        }))
 }
 
 pub(super) fn launch_error(error: &str) -> El {

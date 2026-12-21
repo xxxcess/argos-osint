@@ -48,6 +48,23 @@ fn pack_remedy(message: &str) -> &'static str {
 }
 
 impl State {
+    pub(crate) fn shows_workstation_pack_review(&self) -> bool {
+        !self.venture.bundled
+    }
+
+    pub(crate) fn open_workstation_pack_review_from_settings(&mut self, tx: &mut Tx) {
+        if !self.shows_workstation_pack_review() || self.has_active_confirmation() {
+            return;
+        }
+        self.close_workstation_settings();
+        self.show_applications(tx);
+        self.select_venture_tab(super::Tab::Downloads, tx);
+        self.review_workstation_packs(tx);
+        if !self.venture.review_packs {
+            tx.scroll_into_view("venture-packs-status");
+        }
+    }
+
     pub(super) fn cancel_pack_review(&mut self, tx: &mut Tx) {
         self.venture.review_packs = false;
         tx.focus("venture-packs", true);

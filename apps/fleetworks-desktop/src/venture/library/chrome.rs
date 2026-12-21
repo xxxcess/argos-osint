@@ -2,7 +2,7 @@
 
 use fleetworks_ui::shell::{self, Destination, Glyph};
 use fleetworks_ui::ViewPreferences;
-use rune::{El, Tx};
+use rune::{El, Key, Mods, Tx};
 use rune_kit::Kit;
 
 use crate::app::State;
@@ -16,6 +16,9 @@ pub(super) const DOCK_WIDTH: f32 = 288.0;
 pub(super) fn close_context(state: &mut State, tx: &mut Tx) {
     if let Some(mode) = state.venture.drawer.take() {
         state.host_pulse_open = false;
+        if mode == Drawer::Assistant {
+            state.inbox.open = false;
+        }
         tx.focus(context_key(mode), tx.by_keys() || tx.focus_visible());
     }
 }
@@ -27,6 +30,13 @@ fn context_key(mode: Drawer) -> &'static str {
     }
 }
 
+fn panel_key(mode: Drawer) -> &'static str {
+    match mode {
+        Drawer::Inbox => "venture-context-inbox",
+        Drawer::Assistant => "venture-context-assistant",
+    }
+}
+
 fn toggle_context(state: &mut State, mode: Drawer, tx: &mut Tx) {
     if state.venture.confirm.is_some() || state.venture.review_packs {
         return;
@@ -34,24 +44,52 @@ fn toggle_context(state: &mut State, mode: Drawer, tx: &mut Tx) {
     if state.venture.drawer == Some(mode) {
         close_context(state, tx);
     } else {
-        state.host_pulse_open = false;
-        state.venture.drawer = Some(mode);
+        switch_context(state, mode, tx);
         tx.focus("venture-drawer-close", tx.by_keys() || tx.focus_visible());
     }
 }
 
-fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El {
-    let unread = state
+fn switch_context(state: &mut State, mode: Drawer, tx: &mut Tx) {
+    if state.venture.drawer == Some(mode) {
+        return;
+    }
+    state.host_pulse_open = false;
+    state.venture.drawer = Some(mode);
+    if mode == Drawer::Assistant && state.inbox_available() {
+        if state.inbox.tab == crate::inbox::DrawerTab::Assistant {
+            state.inbox.open = true;
+            state.inbox.clear_chat_popout();
+            state.restore_inbox_transcript_scroll(tx);
+        } else {
+            state.open_general_assistant_route(tx);
+        }
+    } else if mode == Drawer::Inbox {
+        state.inbox.open = false;
+    }
+}
+
+pub(super) fn unread_notices(state: &State) -> usize {
+    let applications = state
         .venture
         .preferences
         .notices
         .iter()
         .filter(|notice| !notice.read)
         .count();
+    let workstation = if state.inbox_available() {
+        state.inbox.unread()
+    } else {
+        0
+    };
+    applications + workstation
+}
+
+fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El {
+    let unread = unread_notices(state);
     let (key, label, glyph) = match mode {
         Drawer::Inbox => (
             if in_panel {
-                "venture-context-inbox"
+                panel_key(mode)
             } else {
                 context_key(mode)
             },
@@ -64,7 +102,7 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
         ),
         Drawer::Assistant => (
             if in_panel {
-                "venture-context-assistant"
+                panel_key(mode)
             } else {
                 context_key(mode)
             },
@@ -73,6 +111,56 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
         ),
     };
     let active = state.venture.drawer == Some(mode);
+    if in_panel {
+        let caption = match (mode, unread) {
+            (Drawer::Inbox, count) if count > 0 => format!("Inbox · {count}"),
+            (Drawer::Inbox, _) => "Inbox".into(),
+            (Drawer::Assistant, _) => "Assistant".into(),
+        };
+        let tab = fleetworks_ui::button::<State>(key, &caption, kit, move |state, tx| {
+            switch_context(state, mode, tx);
+        })
+        .role("tab")
+        .label(label)
+        .tab_index(if active { 0 } else { -1 })
+        .focus_selected(active)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.mods != Mods::default() {
+                return false;
+            }
+            let next = match &event.key {
+                Key::Left | Key::Right => match mode {
+                    Drawer::Inbox => Drawer::Assistant,
+                    Drawer::Assistant => Drawer::Inbox,
+                },
+                Key::Home => Drawer::Inbox,
+                Key::End => Drawer::Assistant,
+                Key::Enter => {
+                    if !tx.key_repeat() {
+                        switch_context(state, mode, tx);
+                    }
+                    return true;
+                }
+                Key::Text(text) if text == " " => {
+                    if !tx.key_repeat() {
+                        switch_context(state, mode, tx);
+                    }
+                    return true;
+                }
+                _ => return false,
+            };
+            switch_context(state, next, tx);
+            tx.focus(panel_key(next), tx.focus_visible());
+            true
+        })
+        .grow(1.0)
+        .min_w(0.0);
+        return if active {
+            tab.fill(Destination::Home.accent().alpha(0.16))
+        } else {
+            tab
+        };
+    }
     shell::icon_button::<State>(
         key,
         &label,
@@ -80,13 +168,7 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
         active,
         Destination::Home.accent(),
         kit,
-        move |state, tx| {
-            if in_panel {
-                state.venture.drawer = Some(mode);
-            } else {
-                toggle_context(state, mode, tx);
-            }
-        },
+        move |state, tx| toggle_context(state, mode, tx),
     )
     .expanded(active)
     .children((mode == Drawer::Inbox && unread > 0).then(|| {
@@ -140,9 +222,16 @@ pub(super) fn context_panel(
                 .center_y()
                 .px(8.0)
                 .gap(3.0)
-                .child(context_button(state, Drawer::Inbox, true, kit))
-                .child(context_button(state, Drawer::Assistant, true, kit))
-                .child(rune::el().grow(1.0))
+                .child(
+                    rune::row()
+                        .role("tablist")
+                        .label("Context")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(context_button(state, Drawer::Inbox, true, kit))
+                        .child(context_button(state, Drawer::Assistant, true, kit)),
+                )
                 .child(shell::icon_button::<State>(
                     "venture-drawer-close",
                     "Collapse context",
@@ -167,7 +256,18 @@ pub(super) fn context_panel(
         )
 }
 
-pub(super) fn header(state: &State, kit: &Kit, inset: f32, height: f32) -> El {
+pub(super) fn header(
+    state: &State,
+    kit: &Kit,
+    inset: f32,
+    height: f32,
+    destination: Destination,
+) -> El {
+    let (title, glyph) = match destination {
+        Destination::Bbk => ("BBK", Glyph::Bbk),
+        Destination::Vigil => ("Vigil", Glyph::Vigil),
+        _ => ("Venture", Glyph::Applications),
+    };
     rune::row()
         .key("venture-header")
         .gap(10.0)
@@ -176,7 +276,8 @@ pub(super) fn header(state: &State, kit: &Kit, inset: f32, height: f32) -> El {
         .center_y()
         .w_full()
         .h(if height < 580.0 { 56.0 } else { 66.0 })
-        .child(views::task_heading("Venture", kit))
+        .child(shell::glyph(glyph, 24.0, destination.accent()))
+        .child(views::task_heading(title, kit))
         .child(rune::el().grow(1.0).h_full().window_drag())
         .child(shell::icon_button::<State>(
             "open-workstation-settings",
@@ -216,7 +317,10 @@ pub(super) fn tabs(state: &State, kit: &Kit) -> El {
                 let active = state.venture.tab == tab;
                 let button = fleetworks_ui::button::<State>(key, label, kit, move |state, tx| {
                     state.select_venture_tab(tab, tx)
-                });
+                })
+                .h(32.0)
+                .px(14.0)
+                .radius(8.0);
                 if active {
                     button
                         .description("Selected")

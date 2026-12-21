@@ -48,7 +48,7 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 use crate::views::scroll;
-use crate::views::search_landing;
+use crate::workspace_navigation::WorkspaceRoute;
 
 const TOOL_TILE_WIDTH: f32 = 168.0;
 const VAULT_TILE_WIDTH: f32 = 138.0;
@@ -287,6 +287,33 @@ fn open_tool_credential_editor(state: &mut State, provider: &str) {
     state.tool_key_dialog = true;
 }
 
+fn system_intro(state: &State, title: &str, detail: &str, kit: &Kit) -> El {
+    let route = state.workspace_route();
+    let active = WorkspaceRoute::SYSTEM
+        .iter()
+        .position(|item| *item == route);
+    rune::col()
+        .key("system-resource-intro")
+        .w_full()
+        .gap(8.0)
+        .child(crate::views::task_heading(title, kit))
+        .child(quiet(detail, kit).wrap())
+        .child(
+            SegmentedControl::new(&["Tools", "Models", "Vault"], active)
+                .fit()
+                .label("System resources")
+                .on_pick(|state: &mut State, index, tx| {
+                    if let Some(&next) = WorkspaceRoute::SYSTEM.get(index) {
+                        if state.workspace_route() != next {
+                            state.open_workspace_route(next, tx);
+                        }
+                    }
+                })
+                .build(kit)
+                .key("system-resource-tabs"),
+        )
+}
+
 fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let search = TextInput::new(&state.tool_search)
         .label("Search tools")
@@ -295,7 +322,16 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .on_edit(|state: &mut State| &mut state.tool_search)
         .build(kit)
         .key("tool-search");
-    let mut landing = search_landing(search, "tool-search-bar");
+    let mut landing = rune::col()
+        .w_full()
+        .gap(10.0)
+        .child(system_intro(
+            state,
+            "Tools catalog",
+            "Backend-wide · Advertised tool integrations",
+            kit,
+        ))
+        .child(rune::col().key("tool-search-bar").w_full().child(search));
     if let Some(message) = catalog_load_view(
         state,
         &state.backend.tools,
@@ -385,38 +421,55 @@ fn tool_card(state: &State, tool: &ToolDefinition, preferences: ViewPreferences,
             .radius(8.0)
             .child(
                 rune::row()
+                    .w_full()
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
-                    .child(ui_components::status_dot(StatusTone::Accent, preferences))
                     .child(
-                        heading(&tool.name, kit)
-                            .key(format!("tool-{}-name", tool.id))
-                            .wrap_anywhere(),
+                        rune::col()
+                            .grow(1.0)
+                            .min_w(144.0)
+                            .gap(4.0)
+                            .child(
+                                rune::row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .flex_wrap()
+                                    .child(ui_components::status_dot(
+                                        StatusTone::Accent,
+                                        preferences,
+                                    ))
+                                    .child(
+                                        heading(&tool.name, kit)
+                                            .key(format!("tool-{}-name", tool.id))
+                                            .min_w(0.0)
+                                            .wrap_anywhere(),
+                                    )
+                                    .child(ui_components::status_pill(
+                                        "Advertised",
+                                        None,
+                                        StatusTone::Neutral,
+                                        kit,
+                                    )),
+                            )
+                            .child(
+                                quiet(avatar_description_preview(&tool.description), kit)
+                                    .key(format!("tool-{}-description", tool.id))
+                                    .wrap_anywhere(),
+                            ),
                     )
-                    .child(ui_components::status_pill(
-                        "Advertised",
-                        None,
-                        StatusTone::Neutral,
-                        kit,
-                    )),
+                    .child(
+                        ActionButton::new("Configure & limits")
+                            .key(format!("tool-{}-configure", tool.id))
+                            .on_press(move |state: &mut State| {
+                                state.backend.tool_disclosure = (!expanded).then(|| id.clone());
+                            })
+                            .build(kit, preferences, None)
+                            .expanded(expanded)
+                            .description(format!("Configuration and limits for {}", tool.name)),
+                    ),
             )
-            .child(
-                quiet(avatar_description_preview(&tool.description), kit)
-                    .key(format!("tool-{}-description", tool.id))
-                    .w_full()
-                    .wrap_anywhere()
-                    .wrap(),
-            )
-            .child(
-                Collapsible::new("Configure & limits", expanded)
-                    .child(details)
-                    .on_toggle(move |state: &mut State| {
-                        state.backend.tool_disclosure = (!expanded).then(|| id.clone());
-                    })
-                    .build(kit)
-                    .key(format!("tool-{}-configure", tool.id)),
-            ),
+            .children(expanded.then_some(details)),
         preferences,
     )
 }
@@ -429,7 +482,16 @@ fn vault(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut Ve
         .on_edit(|state: &mut State| &mut state.vault_search)
         .build(kit)
         .key("vault-search");
-    let mut landing = search_landing(search, "vault-search-bar");
+    let mut landing = rune::col()
+        .w_full()
+        .gap(10.0)
+        .child(system_intro(
+            state,
+            "Vault",
+            "Backend-wide · Provider keys and access",
+            kit,
+        ))
+        .child(rune::col().key("vault-search-bar").w_full().child(search));
     if !state.tool_key_dialog {
         landing = landing.children(catalog_load_view(
             state,
@@ -716,12 +778,10 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
                     .wrap_anywhere(),
             )
     } else {
-        ui_components::section_header(
-            Page::Models.icon(),
-            Page::Models.title(),
-            Some("Assign primary and fallback models"),
-            None,
-            None,
+        system_intro(
+            state,
+            "Model roles",
+            "Backend-wide · Configure primary and fallback models",
             kit,
         )
     };
@@ -772,12 +832,9 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
                     .key("model-role-grid")
                     .role("group")
                     .label("Role assignments")
-                    .children(
-                        defaults
-                            .roles
-                            .iter()
-                            .map(|role| model_role_row(state, role, defaults, can_configure, kit)),
-                    ),
+                    .children(defaults.roles.iter().map(|role| {
+                        model_role_row(state, role, defaults, can_configure, preferences, kit)
+                    })),
             );
         }
     }
@@ -807,6 +864,7 @@ fn model_role_row(
     role: &str,
     defaults: &ModelDefaults,
     can_configure: bool,
+    preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
     let assignment = defaults.assignment(role);
@@ -822,55 +880,42 @@ fn model_role_row(
         Some(fallbacks) => format!("{primary}. {fallbacks}."),
         None => primary.clone(),
     };
-    let tile = rune::row()
-        .w_full()
-        .padding(10.0)
-        .gap(10.0)
-        .radius(8.0)
-        .fill(kit.c.surface_base)
-        .center_y()
-        .flex_wrap()
+    let role_name = role.to_owned();
+    let open = move |state: &mut State, tx: &mut Tx| {
+        if state.page != Page::Models || !state.permission(Permission::ManageConfiguration) {
+            return;
+        }
+        state.edit_model_role(&role_name);
+        if state.configuration.role.text == role_name {
+            tx.focus(ROLE_EDITOR_BACK, tx.focus_visible());
+        }
+    };
+    let configure = ActionButton::new("Configure")
         .key(model_role_key(role))
-        .role("button")
+        .disabled(!can_configure)
+        .on_press_tx(open.clone())
+        .build(kit, preferences, None)
         .label(format!("Edit assignment for {role}"))
         .description(description.clone())
         .help(description)
-        .disabled(!can_configure)
-        .child(
-            heading(role, kit)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap_anywhere()
-                .a11y_hidden(),
-        )
-        .child(
-            ui_components::status_pill(
-                avatar_description_preview(&primary),
-                None,
-                StatusTone::Neutral,
-                kit,
-            )
-            .a11y_hidden(),
-        );
-    let row = if can_configure {
-        let role = role.to_owned();
-        let open = move |state: &mut State, tx: &mut Tx| {
-            if state.page != Page::Models || !state.permission(Permission::ManageConfiguration) {
-                return;
-            }
-            state.edit_model_role(&role);
-            if state.configuration.role.text == role {
-                tx.focus(ROLE_EDITOR_BACK, tx.focus_visible());
-            }
-        };
-        tile.focusable(true)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .hover(kit.c.layer_02)
-            .on_press_tx(open.clone())
-            .on_key(move |state: &mut State, event, tx| press_on_return(state, event, tx, &open))
-    } else {
-        tile
-    };
+        .on_key(move |state: &mut State, event, tx| press_on_return(state, event, tx, &open));
+    let row = rune::row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(heading(role, kit).grow(1.0).min_w(110.0).wrap_anywhere())
+        .child(ui_components::status_pill(
+            avatar_description_preview(&primary),
+            None,
+            if assignment.is_some() {
+                StatusTone::Ok
+            } else {
+                StatusTone::Warn
+            },
+            kit,
+        ))
+        .child(configure);
     let expanded = state.backend.role_disclosure.as_deref() == Some(role);
     let mut receipts = rune::col().gap(5.0).child(quiet(
         format!("Configuration revision {}", defaults.configuration_revision),
@@ -891,14 +936,18 @@ fn model_role_row(
     }
     let key = format!("model-role-receipts-{role}");
     let role = role.to_owned();
-    rune::col().w_full().child(row).child(
-        Collapsible::new("Capabilities & receipts", expanded)
-            .child(receipts)
-            .on_toggle(move |state: &mut State| {
-                state.backend.role_disclosure = (!expanded).then(|| role.clone());
-            })
-            .build(kit)
-            .key(key),
+    material::glass_panel(
+        rune::col().w_full().padding(8.0).child(row).child(
+            Collapsible::new("Capabilities & receipts", expanded)
+                .ghost()
+                .child(receipts)
+                .on_toggle(move |state: &mut State| {
+                    state.backend.role_disclosure = (!expanded).then(|| role.clone());
+                })
+                .build(kit)
+                .key(key),
+        ),
+        preferences,
     )
 }
 

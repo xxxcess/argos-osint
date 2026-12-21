@@ -13,15 +13,7 @@ use rune_kit::Kit;
 use super::{name, App, Drawer, Tab};
 use crate::app::State;
 use crate::workspace_navigation::WorkspaceRoute;
-use crate::{icons, material, theme, views};
-
-fn emblem(product: Product) -> &'static rune::Icon {
-    match product {
-        Product::Bbk => &icons::BBK,
-        Product::Vigil => &icons::WATCH,
-        Product::Venture => &icons::WORKSTATION,
-    }
-}
+use crate::{material, theme, views};
 
 fn summary(product: Product, bundled: bool) -> &'static str {
     match product {
@@ -89,14 +81,31 @@ fn activate(state: &mut State, product: Product, tx: &mut Tx) {
 }
 
 fn primary(state: &State, product: Product, kit: &Kit) -> El {
-    let label = primary_label(state.venture.app(product));
-    button::<State>(
+    let label = match (product, primary_label(state.venture.app(product))) {
+        (Product::Bbk, "Launch") => "Play Classic",
+        (Product::Vigil, "Launch") => "Launch Vigil",
+        (_, label) => label,
+    };
+    let accent = home::accent(product);
+    home::action(
         &format!("primary-{}", name(product)),
         label,
         kit,
         move |state, tx| activate(state, product, tx),
     )
     .description(format!("{label} {}", name(product)))
+    .center()
+    .px(18.0)
+    .h(38.0)
+    .radius(7.0)
+    .fill(accent)
+    .hover(theme::hex("#f4f9f9"))
+    .press(accent.alpha(0.85))
+    .child(
+        rune::text(label)
+            .font(kit.ty.body_medium)
+            .color(theme::hex("#081317")),
+    )
 }
 
 fn status(app: &App) -> String {
@@ -147,7 +156,12 @@ fn operation(product: Product, op: Operation, label: &str, kit: &Kit) -> El {
     )
 }
 
-fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El {
+fn stage_only(state: &State, product: Product) -> bool {
+    product == Product::Venture
+        || (state.venture.bundled && !fleetworks_launch::nightly_activation_supported())
+}
+
+fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width: f32) -> El {
     let app = state.venture.app(product);
     let title = name(product);
     let status_text = status(app);
@@ -165,42 +179,87 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
     } else {
         "Requires registration for activity access. Collection stays off until you select Start Vigil and confirm scope."
     };
-    let mut body = rune::col()
-        .gap(14.0)
+    let can_open_studio = !state.startup.active()
+        && match product {
+            Product::Bbk => state.studio_bbk_supported(),
+            Product::Vigil => state.watch_supported(),
+            Product::Venture => false,
+        };
+    let hero_height = if width < 680.0 { 192.0 } else { 295.0 };
+    let hero = rune::col()
+        .key("venture-product-hero")
+        .size(width, hero_height)
+        .clip_rounded(12.0)
+        .child(shell::hero(home::glyph(product), width, hero_height).absolute(0.0, 0.0))
         .child(
-            button::<State>("venture-back", "All applications", kit, move |state, tx| {
-                state.venture.hub = None;
-                state.venture.confirm = None;
-                tx.focus(format!("details-{title}"), true);
-            })
-            .self_start(),
-        )
+            rune::col()
+                .h_full()
+                .justify_end()
+                .gap(8.0)
+                .padding(18.0)
+                .child(views::quiet(status_text, kit).color(home::accent(product)))
+                .child(views::task_heading(title, kit))
+                .child(
+                    views::line(summary(product, state.venture.bundled), kit)
+                        .max_w((width * 0.6).max(300.0)),
+                )
+                .child(
+                    rune::row()
+                        .center_y()
+                        .flex_wrap()
+                        .gap(8.0)
+                        .child(primary(state, product, kit))
+                        .children((app.installed && can_open_studio).then(|| {
+                            button::<State>(
+                                "venture-studio",
+                                "Open Studio",
+                                kit,
+                                move |state, tx| {
+                                    state.return_to_workstation(tx);
+                                    state.open_workspace_route(WorkspaceRoute::Studio, tx);
+                                    match product {
+                                        Product::Bbk => state.open_studio_bbk(tx),
+                                        Product::Vigil => state.open_studio_vigil(tx),
+                                        Product::Venture => {}
+                                    }
+                                },
+                            )
+                        })),
+                ),
+        );
+    let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    let storage = (packages.peak_bytes > 0)
+        .then(|| format!("{:.1} MiB", packages.peak_bytes as f64 / 1048576.0))
+        .unwrap_or_else(|| "Unavailable".to_owned());
+    let metrics = [
+        ("Installed version", current),
+        ("Available version", available),
+        ("Peak storage", storage.as_str()),
+        ("Platform", platform.as_str()),
+    ];
+    let mut body = rune::col()
+        .gap(12.0)
+        .child(views::heading(
+            if app.installed {
+                "Installed package"
+            } else {
+                "Package details"
+            },
+            kit,
+        ))
         .child(
             rune::row()
-                .gap(12.0)
-                .center_y()
-                .child(rune::icon(emblem(product), 32.0).color(theme::hex(
-                    if product == Product::Bbk {
-                        theme::MOLTEN_ACCENT
-                    } else {
-                        theme::ACCENT
-                    },
-                )))
-                .child(views::task_heading(title, kit)),
+                .flex_wrap()
+                .gap(18.0)
+                .children(metrics.map(|(label, value)| {
+                    rune::col()
+                        .min_w(if width < 680.0 { 142.0 } else { 154.0 })
+                        .gap(2.0)
+                        .child(views::quiet(label, kit))
+                        .child(views::line(value, kit).wrap_anywhere())
+                })),
         )
-        .child(views::line(summary(product, state.venture.bundled), kit))
-        .child(views::heading(status_text, kit))
-        .child(
-            views::quiet(
-                format!(
-                    "Installed {current}    •    Available {available}    •    {} / {}",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                ),
-                kit,
-            )
-            .wrap_anywhere(),
-        );
+        .child(views::quiet(permissions, kit));
     if packages.available.is_some() {
         let source = if state.venture.bundled {
             "Included with this Nightly".to_owned()
@@ -210,30 +269,14 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
                 packages.download_bytes as f64 / 1048576.0
             )
         };
-        body = body.child(views::line(
-            format!(
-                "{source}    •    Peak storage {:.1} MiB",
-                packages.peak_bytes as f64 / 1048576.0
-            ),
+        body = body.child(views::quiet(source, kit));
+    }
+    if app.installed && product == Product::Vigil && !can_open_studio {
+        body = body.child(views::quiet(
+            "Connect a registered Embedded workstation to open Vigil Studio.",
             kit,
         ));
     }
-    body = body.child(views::quiet(permissions, kit)).child(
-        rune::row()
-            .gap(8.0)
-            .child(primary(state, product, kit))
-            .children(app.installed.then(|| {
-                button::<State>("venture-studio", "Open Studio", kit, move |state, _| {
-                    state.launch_app(product, Action::Studio, None)
-                })
-            }))
-            .child(button::<State>(
-                "venture-product-settings",
-                "Settings",
-                kit,
-                move |state, _| state.open_product_settings(product),
-            )),
-    );
     if app.launch_error {
         body = body.child(
             button::<State>("venture-diagnostics", "Diagnostics", kit, |state, _| {
@@ -245,14 +288,19 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
     if app.installed && app.busy.is_none() {
         body = body.child(
             rune::row()
+                .flex_wrap()
                 .gap(8.0)
                 .children(
-                    (packages.staged.is_none() && packages.update_available()).then(|| {
+                    (packages.update_available()
+                        && (packages.staged.is_none() || !stage_only(state, product)))
+                    .then(|| {
                         operation(
                             product,
                             Operation::Update,
-                            if state.venture.bundled {
+                            if stage_only(state, product) {
                                 "Download update"
+                            } else if packages.staged.is_some() {
+                                "Install update"
                             } else {
                                 "Update"
                             },
@@ -262,7 +310,7 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
                 )
                 .child(operation(product, Operation::Repair, "Repair", kit))
                 .children(
-                    (!state.venture.bundled)
+                    (!stage_only(state, product))
                         .then(|| operation(product, Operation::Rollback, "Roll back", kit)),
                 )
                 .child(button::<State>(
@@ -299,19 +347,39 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
                 move |state, _| state.migrate_bbk(rollback)).self_start())
             .children(state.venture.migration_status.as_ref().map(|status| views::quiet(status.clone(), kit)));
     }
+    body = body.child(
+        button::<State>(
+            "venture-product-settings",
+            "Package settings",
+            kit,
+            move |state, _| state.open_product_settings(product),
+        )
+        .self_start(),
+    );
     if !packages.notes.is_empty() {
         body = body
             .child(views::heading("Release notes", kit))
             .child(views::line(packages.notes.clone(), kit).wrap_anywhere());
     }
-    material::glass_panel(body.padding(20.0), prefs)
+    rune::col()
+        .gap(12.0)
+        .child(
+            button::<State>("venture-back", "All applications", kit, move |state, tx| {
+                state.venture.hub = None;
+                state.venture.confirm = None;
+                tx.scroll_into_view(format!("details-{title}"));
+                tx.focus(format!("details-{title}"), true);
+            })
+            .self_start(),
+        )
+        .child(hero)
+        .child(material::glass_panel(body.padding(16.0), prefs))
 }
 
 fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     let mut list = rune::col()
         .gap(12.0)
-        .padding(16.0)
-        .child(views::heading("Downloads", kit))
+        .child(views::task_heading("Downloads", kit))
         .child(views::quiet(
             state
                 .venture
@@ -336,8 +404,26 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
             None
         });
         let mut row = rune::col()
-            .gap(6.0)
-            .child(views::heading(title, kit))
+            .key(format!("venture-download-package-{product:?}"))
+            .gap(7.0)
+            .padding(14.0)
+            .child(
+                rune::row()
+                    .center_y()
+                    .gap(9.0)
+                    .child(shell::glyph(
+                        home::glyph(product),
+                        22.0,
+                        home::accent(product),
+                    ))
+                    .child(views::heading(title, kit))
+                    .child(rune::el().grow(1.0))
+                    .children(app.status.staged.is_none().then(|| {
+                        views::quiet(status(app), kit)
+                            .max_w(250.0)
+                            .color(home::accent(product))
+                    })),
+            )
             .children(core.then(|| {
                 views::quiet(
                     "Shared core package for the Venture shell and Workstation.",
@@ -350,12 +436,6 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     .available
                     .as_deref()
                     .map(|version| views::quiet(format!("Available {version}"), kit)),
-            )
-            .children(
-                app.status
-                    .staged
-                    .is_none()
-                    .then(|| views::quiet(status(app), kit)),
             );
         if let Some(version) = &app.status.bundled_version {
             row = row.child(views::quiet(
@@ -363,11 +443,12 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 kit,
             ));
         }
-        if app.status.download_bytes > 0 {
+        if app.status.download_bytes > 0 || app.status.peak_bytes > 0 {
             row = row.child(views::quiet(
                 format!(
-                    "{} bytes to download · {} bytes of working storage",
-                    app.status.download_bytes, app.status.peak_bytes,
+                    "{:.1} MiB to download · {:.1} MiB of working storage",
+                    app.status.download_bytes as f64 / 1048576.0,
+                    app.status.peak_bytes as f64 / 1048576.0,
                 ),
                 kit,
             ));
@@ -406,90 +487,202 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     100,
                     kit,
                 ))
+                .child(views::quiet(format!("{progress}%"), kit).self_end())
                 .children(
-                    (!state.venture.bundled || core || app.busy == Some(Operation::Update)).then(
-                        || {
-                            rune::row()
-                                .gap(6.0)
-                                .child(operation(product, Operation::Pause, "Pause", kit))
-                                .child(operation(product, Operation::Cancel, "Cancel", kit))
-                        },
-                    ),
+                    (!state.venture.bundled
+                        || core
+                        || !stage_only(state, product)
+                        || app.busy == Some(Operation::Update))
+                    .then(|| {
+                        rune::row()
+                            .gap(6.0)
+                            .child(operation(product, Operation::Pause, "Pause", kit))
+                            .child(operation(product, Operation::Cancel, "Cancel", kit))
+                    }),
                 );
         } else if let Some(op) = app.failed {
             if op != Operation::Uninstall {
                 row = row.child(operation(product, op, "Retry", kit).self_start());
             }
         } else if let Some(version) = &app.status.staged {
-            row = row
-                .child(views::line(
-                    format!("{version} downloaded and verified. Installation is unavailable in this build."),
-                    kit,
-                ))
-                .child(operation(product, Operation::Cancel, "Discard download", kit).self_start());
+            let only_download = stage_only(state, product);
+            let message = if only_download {
+                format!(
+                    "{version} downloaded and verified. Installation is unavailable in this build."
+                )
+            } else {
+                format!(
+                    "{version} downloaded and verified. Close the application before installing."
+                )
+            };
+            row = row.child(views::line(message, kit)).child(
+                rune::row()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .children(
+                        (!only_download)
+                            .then(|| operation(product, Operation::Update, "Install update", kit)),
+                    )
+                    .child(operation(
+                        product,
+                        Operation::Cancel,
+                        "Discard download",
+                        kit,
+                    )),
+            );
         } else if app.status.update_available() {
-            let label = if state.venture.bundled || core {
+            let label = if stage_only(state, product) {
                 "Download update"
             } else {
                 "Update"
             };
             row = row.child(operation(product, Operation::Update, label, kit).self_start());
+        } else if !core && !app.installed && app.busy.is_none() && app.status.available.is_some() {
+            row = row.child(operation(product, Operation::Install, "Install", kit).self_start());
         }
-        list = list.child(row);
+        list = list.child(material::glass_panel(row, prefs));
     }
     if state.venture.bundled {
-        list = list
-            .child(views::heading("Embedded companion", kit))
-            .child(views::quiet(
-                "Included in the matching Venture + Workstation package.",
-                kit,
-            ))
-            .child(views::heading("Assistant worker and model", kit))
-            .child(views::quiet(
-                "Included in the matching Venture + Workstation package.",
-                kit,
-            ));
+        list = list.child(material::glass_panel(
+            rune::col()
+                .gap(6.0)
+                .padding(14.0)
+                .child(views::heading("Embedded companion", kit))
+                .child(views::heading("Assistant worker and model", kit))
+                .child(views::quiet(
+                    "Included in the matching Venture + Workstation package.",
+                    kit,
+                )),
+            prefs,
+        ));
+    } else {
+        list = list.child(material::glass_panel(
+            super::packs::panel(state, kit).padding(14.0),
+            prefs,
+        ));
     }
-    material::glass_panel(
-        list.child(button::<State>(
-            "venture-check",
-            "Check for updates",
-            kit,
-            |state, _| state.refresh_venture_catalog(),
-        ))
-        .children((!state.venture.bundled).then(|| super::packs::panel(state, kit))),
-        prefs,
+    list.child(
+        button::<State>("venture-check", "Check for updates", kit, |state, _| {
+            state.refresh_venture_catalog()
+        })
+        .self_end(),
     )
 }
 
-fn inbox(state: &State, kit: &Kit) -> El {
+fn context_mode(state: &State) -> Option<Drawer> {
+    state.venture.drawer.filter(|_| {
+        state.venture.open
+            && !state.settings_open
+            && !state.venture.review_packs
+            && state.venture.confirm.is_none()
+    })
+}
+
+pub(super) fn dismiss_context(state: &mut State, tx: &mut Tx) {
+    if !state.venture_assistant_visible() || !state.dismiss_inbox_detail(tx) {
+        chrome::close_context(state, tx);
+    }
+}
+
+impl State {
+    pub(crate) fn venture_notices_visible(&self) -> bool {
+        context_mode(self) == Some(Drawer::Inbox) && self.inbox_available()
+    }
+
+    pub(crate) fn venture_assistant_visible(&self) -> bool {
+        context_mode(self) == Some(Drawer::Assistant) && self.inbox_available()
+    }
+
+    pub(crate) fn enter_workstation_notice(&mut self, tx: &mut Tx) {
+        if self.venture_notices_visible() {
+            self.return_to_workstation(tx);
+            self.inbox.open = true;
+            self.select_inbox_tab(crate::inbox::DrawerTab::Notifications, tx);
+        }
+    }
+
+    fn mark_shared_notices_read(&mut self, _: &mut Tx) {
+        if context_mode(self) != Some(Drawer::Inbox) {
+            return;
+        }
+        if self.venture_notices_visible() {
+            self.mark_workstation_notices_read();
+        }
+        if self
+            .venture
+            .preferences
+            .notices
+            .iter()
+            .any(|notice| !notice.read)
+        {
+            self.read_app_notices();
+        }
+    }
+}
+
+fn inbox(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     let notices = &state.venture.preferences.notices;
-    let unread = notices.iter().filter(|notice| !notice.read).count();
+    let connected = state.venture_notices_visible();
+    let unread = chrome::unread_notices(state);
+    let query = state.inbox.search_query().to_lowercase();
+    let notices = notices
+        .iter()
+        .map(|notice| (notice, notice.description()))
+        .filter(|(_, description)| query.is_empty() || description.to_lowercase().contains(&query));
     let mut body = rune::col()
         .gap(10.0)
-        .child(views::heading("Inbox", kit))
-        .child(views::quiet(
-            if unread == 0 {
-                "No unread application notices".into()
-            } else {
-                format!("{unread} unread application notices")
-            },
-            kit,
+        .child(
+            rune::row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    views::heading("Inbox", kit)
+                        .role("heading")
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .children((unread > 0).then(|| {
+                    button::<State>(
+                        "venture-read",
+                        "Mark read",
+                        kit,
+                        State::mark_shared_notices_read,
+                    )
+                    .label("Mark all Inbox notices read")
+                })),
+        )
+        .child(material::glass_control(
+            crate::inbox::notification_search(state)
+                .build(kit)
+                .key("inbox-filter")
+                .w_full(),
+            prefs,
         ))
+        .children(connected.then(|| crate::inbox::notification_rows(state, kit, prefs)))
         .children(
-            notices
-                .iter()
-                .filter(|n| !n.read)
-                .take(12)
-                .map(|n| views::line(n.description(), kit)),
-        );
-    if unread > 0 {
-        body = body.child(button::<State>(
-            "venture-read",
-            "Mark notices read",
-            kit,
-            |state, _| state.read_app_notices(),
-        ));
+            (!connected)
+                .then(|| views::quiet("Connect Workstation to see its notifications.", kit)),
+        )
+        .child(views::heading("Application updates", kit).role("heading"))
+        .children(notices.take(12).map(|(notice, description)| {
+            material::glass_panel(
+                rune::row()
+                    .center_y()
+                    .gap(8.0)
+                    .padding(8.0)
+                    .children((!notice.read).then(|| {
+                        rune::el()
+                            .size(6.0, 6.0)
+                            .radius(3.0)
+                            .fill(Destination::Home.accent())
+                            .a11y_hidden()
+                    }))
+                    .child(views::line(description, kit).grow(1.0).min_w(0.0)),
+                prefs,
+            )
+        }));
+    if state.venture.preferences.notices.is_empty() {
+        body = body.child(views::quiet("Application update notices appear here.", kit));
     }
     if state.venture.preferences.notice_error {
         body = body.child(views::quiet(
@@ -497,60 +690,29 @@ fn inbox(state: &State, kit: &Kit) -> El {
             kit,
         ));
     }
-    if state.inbox_available() {
-        body = body.child(button::<State>(
-            "venture-inbox-open",
-            &format!("Workstation Inbox ({})", state.inbox.unread()),
-            kit,
-            |state, tx| {
-                state.venture.open = false;
-                state.open_workspace_route(WorkspaceRoute::Inbox, tx);
-            },
-        ));
-    }
-    if notices.len() > unread {
-        body = body.child(views::heading("Recent activity", kit)).children(
-            notices
-                .iter()
-                .filter(|notice| notice.read)
-                .take(12)
-                .map(|notice| views::line(notice.description(), kit)),
+    if !state.venture.preferences.notices.is_empty() {
+        body = body.child(
+            button::<State>(
+                "venture-inbox-downloads",
+                "View downloads",
+                kit,
+                |state, tx| {
+                    state.select_venture_tab(Tab::Downloads, tx);
+                },
+            )
+            .self_start(),
         );
     }
     body
 }
 
-fn assistant(state: &State, kit: &Kit) -> El {
-    let mut body = rune::col().child(views::heading("Assistant", kit));
-    if !state.inbox_available() {
-        return body.child(views::quiet("Connect Workstation to use Assistant.", kit));
+fn assistant(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferences) -> El {
+    if state.venture_assistant_visible() {
+        return crate::inbox_qa::assistant_tab_panel(state, cx, kit, prefs, false);
     }
-    if state.guided_inbox() {
-        body = body.children(state.guided_starter_questions().map(|(key, prompt)| {
-            button::<State>(
-                &format!("venture-starter-{key}"),
-                prompt,
-                kit,
-                move |state, tx| {
-                    state.return_to_workstation(tx);
-                    state.open_workspace_route(WorkspaceRoute::Assistant, tx);
-                    state.activate_starter_question(key, prompt, tx);
-                },
-            )
-            .self_start()
-        }));
-    }
-    body.child(
-        button::<State>(
-            "venture-assistant-open",
-            "Open Workstation Assistant",
-            kit,
-            |state, tx| {
-                state.return_to_workstation(tx);
-                state.open_workspace_route(WorkspaceRoute::Assistant, tx);
-            },
-        )
-        .self_start(),
+    views::scroll(
+        rune::col().child(views::quiet("Connect Workstation to use Assistant.", kit)),
+        "venture-context-content",
     )
 }
 
@@ -563,23 +725,15 @@ pub(crate) fn view(
 ) -> El {
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640.0, 480.0]);
     let rail_width = shell::rail_width(width);
-    let active_drawer = state.venture.drawer.filter(|_| {
-        !state.settings_open && !state.venture.review_packs && state.venture.confirm.is_none()
-    });
+    let active_drawer = context_mode(state);
     let mut context_width = chrome::EDGE_WIDTH;
     let mut edge = None;
     if let Some(mode) = active_drawer {
         let body = match mode {
-            Drawer::Inbox => inbox(state, kit),
-            Drawer::Assistant => assistant(state, kit),
+            Drawer::Inbox => views::scroll(inbox(state, kit, prefs), "venture-context-content"),
+            Drawer::Assistant => assistant(state, cx, kit, prefs),
         };
-        let context = chrome::context_panel(
-            state,
-            views::scroll(body, "venture-context-content"),
-            mode,
-            kit,
-            prefs,
-        );
+        let context = chrome::context_panel(state, body, mode, kit, prefs);
         if width >= 960.0 {
             context_width = chrome::DOCK_WIDTH;
             edge = Some(context);
@@ -589,7 +743,7 @@ pub(crate) fn view(
                 context
                     .pin(None, Some(8.0), Some(8.0), Some(8.0))
                     .role("dialog")
-                    .modal_tx(true, chrome::close_context)
+                    .modal_tx(true, dismiss_context)
                     .modal_click_outside(true),
             );
         }
@@ -598,7 +752,7 @@ pub(crate) fn view(
     let main = match state.venture.tab {
         Tab::Home => home::applications(state, kit, main_width, height),
         Tab::Apps => match state.venture.hub {
-            Some(product) => rune::col().child(hub(state, product, kit, prefs)),
+            Some(product) => hub(state, product, kit, prefs, main_width),
             None => home::library(state, kit, main_width),
         },
         Tab::Downloads => downloads(state, kit, prefs),
@@ -609,10 +763,20 @@ pub(crate) fn view(
         _ => Destination::Home,
     };
     let inset = cx.titlebar_inset();
+    let background = match destination {
+        Destination::Bbk => shell::Glyph::Bbk,
+        Destination::Vigil => shell::Glyph::Vigil,
+        _ => shell::Glyph::Venture,
+    };
     rune::row()
         .w_full()
         .h_full()
         .fill(theme::hex("#0B1117").alpha(if prefs.matte() { 1.0 } else { 0.78 }))
+        .children((!prefs.matte() && width >= 960.0).then(|| {
+            shell::artwork(background, width - rail_width, height)
+                .absolute(rail_width, 0.0)
+                .opacity(0.12)
+        }))
         .child(shell::product_rail::<State>(
             destination,
             rail_width,
@@ -630,6 +794,7 @@ pub(crate) fn view(
                     kit,
                     (inset - rail_width).max(0.0),
                     height,
+                    destination,
                 ))
                 .child(rune::el().w_full().h(1.0).fill(theme::divider()))
                 .child(chrome::tabs(state, kit).pt(8.0))

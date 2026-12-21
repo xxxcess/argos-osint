@@ -92,13 +92,21 @@ pub fn run(dir: &Path) -> Result<()> {
         "history",
         "replay",
     ] {
-        for (w, h) in [(640, 480), (1280, 800)] {
-            let file = dir.join(format!("bbk-{scene}-{w}"));
+        let mut sizes = vec![(640, 480, 1), (1280, 800, 1), (1440, 844, 1)];
+        if scene == "midnight" {
+            sizes.push((1364, 1024, 2));
+        }
+        for (w, h, scale) in sizes {
+            let file = if scale == 1 {
+                dir.join(format!("bbk-{scene}-{w}"))
+            } else {
+                dir.join(format!("bbk-{scene}-{w}-{scale}x"))
+            };
             let mut runtime = Runtime::new(
                 fixture(scene)?,
                 crate::view::render,
                 (w as f32, h as f32),
-                Env::new(true, 1.),
+                Env::new(true, scale as f32),
             );
             for _ in 0..4 {
                 runtime.frame(1. / 60.);
@@ -114,7 +122,7 @@ pub fn run(dir: &Path) -> Result<()> {
                     "--size".into(),
                     format!("{w}x{h}"),
                     "--scale".into(),
-                    "1".into(),
+                    scale.to_string(),
                     "--snap".into(),
                     file.with_extension("png").to_string_lossy().into_owned(),
                     "--at".into(),
@@ -218,6 +226,31 @@ mod tests {
     }
 
     #[test]
+    fn setup_choices_update_the_selected_slot_without_starting_a_match() -> Result<()> {
+        for size in [(640., 480.), (1440., 844.)] {
+            let mut rt = Runtime::new(
+                fixture("setup")?,
+                crate::view::render,
+                size,
+                Env::new(true, 1.),
+            );
+            click(&mut rt, "unit-0-0", size);
+            click(&mut rt, "select-Banner", size);
+            click(&mut rt, "auto-1-0", size);
+            click(&mut rt, "select-planner", size);
+            assert!(rt.state.screen == Screen::Setup);
+            assert_eq!(rt.state.setup.teams[0][0].kind, UnitKind::Banner);
+            assert!(rt.state.setup.teams[1][0].autopilot);
+            assert!(rt.state.setup.teams[1]
+                .iter()
+                .skip(1)
+                .all(|slot| !slot.autopilot));
+            assert!(rt.state.store()?.history(0, false)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn opener_only_offers_a_move_for_a_visible_unoccupied_step() -> Result<()> {
         let size = (1280., 800.);
         let state = fixture("noon")?;
@@ -243,11 +276,17 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view::render, size, Env::new(true, 1.));
         click(&mut rt, &format!("square-{}-{}", hidden.x, hidden.y), size);
         assert!(rt.state.selected.is_none());
-        assert!(rt.find("Move").is_none());
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|node| node.key.as_deref() == Some("Move")));
         // Reproduce the reported target, which is never adjacent to a
         // standard opening Knight, even when a different seed exposes it.
         click(&mut rt, "square-2-10", size);
-        assert!(rt.find("Move").is_none());
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|node| node.key.as_deref() == Some("Move")));
         assert!(rt.find("confirm").is_none());
         click(&mut rt, &format!("square-{}-{}", step.x, step.y), size);
         click(&mut rt, "Move", size);
@@ -271,9 +310,13 @@ mod tests {
             rt.frame(1. / 60.);
         }
         let (_, settings) = rt.find("settings").unwrap();
-        let (_, dock) = rt.find("home").unwrap();
+        let (_, details) = rt.find("drawer").unwrap();
         let (x, y) = rt.find("End turn").unwrap();
-        assert!(x > 0. && x < size.0 && settings < y && y < dock && dock < size.1);
+        assert!(x > 0. && x < size.0 && settings < details && details < y && y < size.1);
+        assert!(rt.elements().iter().any(|node| {
+            node.key.as_deref() == Some("End turn")
+                && (node.visible[1]..node.visible[1] + node.visible[3]).contains(&y)
+        }));
         Ok(())
     }
 
@@ -341,7 +384,10 @@ mod tests {
             });
             rt.frame(1. / 60.);
             assert!(rt.state.selected.is_some());
-            rt.update(|_, tx| tx.focus("studio", true));
+            rt.update(|_, tx| {
+                tx.scroll_into_view("studio");
+                tx.focus("studio", true);
+            });
             rt.frame(1. / 60.);
             rt.key(KeyEvent {
                 key: Key::Enter,

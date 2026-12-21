@@ -361,6 +361,14 @@ fn computer_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
                 .then(|| crate::inbox_qa::settings_assistant_card(state, kit, preferences)),
         )
         .child(resource_settings(state, preferences, kit).key("settings-computer-resources"))
+        .children(state.shows_workstation_pack_review().then(|| {
+            ActionButton::new("Review packs")
+                .key("settings-review-packs")
+                .finish(MetalFinish::Gunmetal)
+                .on_press_tx(State::open_workstation_pack_review_from_settings)
+                .build(kit, preferences, None)
+                .self_start()
+        }))
 }
 
 fn backend_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

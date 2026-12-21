@@ -322,6 +322,10 @@ impl Inbox {
         self.items.iter().filter(|item| !item.read).count()
     }
 
+    pub(crate) fn search_query(&self) -> &str {
+        self.query.text.trim()
+    }
+
     pub(crate) fn assistant_notifications(
         &self,
         include_job_activity: bool,
@@ -392,7 +396,7 @@ impl Inbox {
     }
 
     fn filtered_groups(&self) -> Vec<Group<'_>> {
-        let query = self.query.text.trim().to_lowercase();
+        let query = self.search_query().to_lowercase();
         let mut groups = self.groups();
         if !query.is_empty() {
             groups.retain(|group| {
@@ -528,11 +532,9 @@ impl Inbox {
     }
 
     fn notice_matches(&self, id: u64, topic: &Topic) -> bool {
-        self.open
-            && self
-                .items
-                .iter()
-                .any(|item| item.id == id && &item.topic == topic)
+        self.items
+            .iter()
+            .any(|item| item.id == id && &item.topic == topic)
     }
 
     fn record_known_job(&mut self, id: String, state: String) {
@@ -916,6 +918,20 @@ impl State {
         }
     }
 
+    pub(crate) fn mark_workstation_notices_read(&mut self) {
+        if !self.inbox_available() {
+            return;
+        }
+        for item in &mut self.inbox.items {
+            self.inbox.history.mark_read(item);
+        }
+        self.drive_job_notice_history();
+    }
+
+    fn visible_inbox_notice(&self, id: u64, topic: &Topic) -> bool {
+        (self.inbox.open || self.venture_notices_visible()) && self.inbox.notice_matches(id, topic)
+    }
+
     pub(crate) fn open_inbox(&mut self) {
         if self.inbox_available() {
             self.open_inbox_from("inbox-toggle");
@@ -1154,7 +1170,7 @@ impl State {
         }
     }
 
-    fn dismiss_inbox_detail(&mut self, tx: &mut Tx) -> bool {
+    pub(crate) fn dismiss_inbox_detail(&mut self, tx: &mut Tx) -> bool {
         let popout_visible = self.chat_popout_active();
         let transcript_visible = popout_visible || self.inline_inbox_transcript_visible();
         let inline_library_visible = transcript_visible && self.inbox_threads_open();
@@ -1344,7 +1360,7 @@ impl State {
         &self,
         notice_id: u64,
     ) -> Option<(ChatSourceReference, &str)> {
-        if !self.inbox.open {
+        if !self.inbox.open && !self.venture_notices_visible() {
             return None;
         }
         let item = self.inbox.items.iter().find(|item| item.id == notice_id)?;
@@ -2185,6 +2201,62 @@ fn services_panel(
         )
 }
 
+pub(crate) fn notification_search(state: &State) -> rune_kit::TextInput {
+    rune_kit::TextInput::new(&state.inbox.query)
+        .label("Filter notifications")
+        .placeholder("Search Inbox")
+        .on_edit(|state: &mut State| &mut state.inbox.query)
+}
+
+pub(crate) fn notification_rows(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    let inbox = &state.inbox;
+    let mut rows = rune::col().key("inbox-list").gap(6.0);
+    if let Some(error) = inbox.history.error {
+        rows = rows.child(
+            rune::text(error)
+                .key("inbox-notification-error")
+                .role("alert")
+                .font(kit.ty.small)
+                .color(StatusTone::Err.fg())
+                .wrap(),
+        );
+    }
+    let groups = inbox.filtered_groups();
+    if groups.is_empty() {
+        rows = rows.child(
+            rune::text(if inbox.search_query().is_empty() {
+                "Job, readiness and connection changes appear here."
+            } else {
+                "No notifications match this search."
+            })
+            .key("inbox-empty")
+            .font(kit.ty.small)
+            .color(theme::hex(theme::TEXT_MUTED))
+            .wrap(),
+        );
+    }
+    let mut last_section = "";
+    for group in groups {
+        let section = if state.clock - group.latest_item().at < DAY_SECONDS {
+            "PAST 24 HOURS"
+        } else {
+            "EARLIER"
+        };
+        if section != last_section {
+            rows = rows.child(
+                rune::text(section)
+                    .key(format!("inbox-time-{}", group.topic.key()))
+                    .role("heading")
+                    .font(kit.ty.small_medium)
+                    .color(theme::hex(theme::TEXT_MUTED)),
+            );
+            last_section = section;
+        }
+        rows = rows.child(group_view(&group, state, kit, preferences));
+    }
+    rows
+}
+
 fn body(
     state: &State,
     cx: &Cx<State>,
@@ -2200,13 +2272,7 @@ fn body(
         .collect();
     let active_job_count = active_jobs.len();
     let filter = match inbox.tab {
-        DrawerTab::Notifications => Some((
-            rune_kit::TextInput::new(&inbox.query)
-                .label("Filter notifications")
-                .placeholder("Search Inbox")
-                .on_edit(|state: &mut State| &mut state.inbox.query),
-            "inbox-filter",
-        )),
+        DrawerTab::Notifications => Some((notification_search(state), "inbox-filter")),
         DrawerTab::Services => Some((
             rune_kit::TextInput::new(&inbox.services_query)
                 .label("Filter jobs and services")
@@ -2231,50 +2297,7 @@ fn body(
     });
     let (content, bottom) = match inbox.tab {
         DrawerTab::Notifications => {
-            let mut rows = rune::col().key("inbox-list").gap(6.0);
-            if let Some(error) = inbox.history.error {
-                rows = rows.child(
-                    rune::text(error)
-                        .key("inbox-notification-error")
-                        .role("alert")
-                        .font(kit.ty.small)
-                        .color(StatusTone::Err.fg())
-                        .wrap(),
-                );
-            }
-            let groups = inbox.filtered_groups();
-            if groups.is_empty() {
-                rows = rows.child(
-                    rune::text(if inbox.query.text.trim().is_empty() {
-                        "Job, readiness and connection changes appear here."
-                    } else {
-                        "No notifications match this search."
-                    })
-                    .key("inbox-empty")
-                    .font(kit.ty.small)
-                    .color(theme::hex(theme::TEXT_MUTED))
-                    .wrap(),
-                );
-            }
-            let mut last_section = "";
-            for group in groups {
-                let section = if state.clock - group.latest_item().at < DAY_SECONDS {
-                    "PAST 24 HOURS"
-                } else {
-                    "EARLIER"
-                };
-                if section != last_section {
-                    rows = rows.child(
-                        rune::text(section)
-                            .key(format!("inbox-time-{}", group.topic.key()))
-                            .role("heading")
-                            .font(kit.ty.small_medium)
-                            .color(theme::hex(theme::TEXT_MUTED)),
-                    );
-                    last_section = section;
-                }
-                rows = rows.child(group_view(&group, state, kit, preferences));
-            }
+            let rows = notification_rows(state, kit, preferences);
             let scroll_offset = Rc::clone(&inbox.notifications_scroll);
             let notifications = rune::col()
                 .key(NOTIFICATIONS_SCROLL)
@@ -2564,6 +2587,10 @@ fn view_status_button(notice_id: u64, check: ReadinessCheckId, kit: &Kit) -> El 
         .label("View status")
         .help("View this readiness check")
         .on_press_tx(move |state: &mut State, tx| {
+            if !state.visible_inbox_notice(notice_id, &Topic::Readiness(check)) {
+                return;
+            }
+            state.enter_workstation_notice(tx);
             state.close_inbox(tx);
             state.open_readiness_notice(check, tx);
         })
@@ -2578,15 +2605,13 @@ fn open_job_logs_button(notice_id: u64, job: String, kit: &Kit) -> El {
         .label("Open job logs")
         .help("View this job’s operational logs")
         .on_press_tx(move |state: &mut State, tx| {
-            if !state.inbox.open
+            if !state.visible_inbox_notice(notice_id, &Topic::Job(job.clone()))
                 || state.registration.context.is_none()
                 || !state.permission(Permission::ReadWorkstationActivity)
-                || !state.inbox.items.iter().any(|item| {
-                    item.id == notice_id && matches!(&item.topic, Topic::Job(id) if id == &job)
-                })
             {
                 return;
             }
+            state.enter_workstation_notice(tx);
             state.close_inbox(tx);
             state.setup_gateway = false;
             state.open_job(&job);
@@ -2620,7 +2645,8 @@ fn contextual_action(
     let key = format!("inbox-item-{id}-{suffix}");
     let opener = key.clone();
     let activate = move |state: &mut State, tx: &mut Tx| {
-        if state.inbox.notice_matches(id, &topic) {
+        if state.visible_inbox_notice(id, &topic) {
+            state.enter_workstation_notice(tx);
             run(state, &opener, tx);
         }
     };
@@ -3329,6 +3355,26 @@ mod tests {
         runtime.elements().into_iter().any(|element| {
             element.key.as_deref() == Some(key) && element.focused && !element.exiting
         })
+    }
+
+    #[test]
+    fn venture_inbox_shares_workstation_notices_without_opening_another_route() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture_venture("inbox");
+            state.seed_inbox_drawer_fixture();
+            let route = state.workspace_route();
+            assert!(state.inbox_available());
+            assert!(state.inbox.unread() > 0);
+            let mut runtime = runtime(state, size);
+            assert!(runtime.find("inbox-filter").is_some());
+            assert!(runtime.find("inbox-list").is_some());
+            click_notification(&mut runtime, "venture-read", 0.2);
+            assert_eq!(runtime.state.inbox.unread(), 0);
+            assert_eq!(runtime.state.workspace_route(), route);
+            assert!(runtime.state.venture.open);
+            assert!(runtime.find("venture-read").is_none());
+        }
     }
 
     #[test]

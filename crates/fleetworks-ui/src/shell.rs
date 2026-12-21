@@ -206,6 +206,15 @@ thread_local! {
         let _ = image.wait();
         image.pixels().clone()
     };
+    static HORIZON: rune::Pixels = load_artwork(include_bytes!("venture-horizon.webp"));
+    static WORKSTATION_COVER: rune::Pixels = load_artwork(include_bytes!("workstation-cover.webp"));
+}
+
+fn load_artwork(bytes: &'static [u8]) -> rune::Pixels {
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let image = cache.load(bytes);
+    let _ = image.wait();
+    image.pixels().clone()
 }
 
 // Noziro Venture preview (xxxcess/noziro 1c78865, site/assets/venture.webp).
@@ -229,6 +238,24 @@ fn illustration(kind: Glyph, width: f32, height: f32, portrait: bool) -> El {
         .clip_rounded(radius)
         .inert()
         .a11y_hidden();
+    let cover = match kind {
+        Glyph::Venture => Some(&HORIZON),
+        Glyph::Workstation => Some(&WORKSTATION_COVER),
+        _ => None,
+    };
+    if let Some(cover) = cover {
+        return frame.child(cover.with(|pixels| {
+            let (source_width, source_height) = pixels.size();
+            let source_width = source_width.max(1) as f32;
+            let source_height = source_height.max(1) as f32;
+            let scale = (width / source_width).max(height / source_height);
+            let (scaled_width, scaled_height) = (source_width * scale, source_height * scale);
+            rune::el()
+                .absolute((width - scaled_width) * 0.5, (height - scaled_height) * 0.5)
+                .size(scaled_width, scaled_height)
+                .pixels(pixels)
+        }));
+    }
     if !matches!(kind, Glyph::Vigil | Glyph::Bbk) {
         return frame.center().child(glyph(kind, width.min(height), mint()));
     }

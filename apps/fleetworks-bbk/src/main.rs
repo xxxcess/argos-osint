@@ -36,6 +36,7 @@ struct State {
     screen: Screen,
     featured: Option<landing::Featured>,
     setup: Setup,
+    setup_choice: Option<view::SetupChoice>,
     position: Option<Position>,
     history: Vec<Summary>,
     offset: usize,
@@ -66,6 +67,7 @@ impl State {
             screen: Screen::Home,
             featured: None,
             setup: Setup::new(false),
+            setup_choice: None,
             position: None,
             history: Vec::new(),
             offset: 0,
@@ -246,7 +248,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         if state.position.is_some() {
                             "board"
                         } else {
-                            "studio"
+                            "home"
                         },
                         true,
                     );
@@ -299,16 +301,19 @@ fn spec() -> AppSpec<State> {
             }
             if s.pending.take().is_some() {
                 tx.focus("board", true);
+            } else if let Some(choice) = s.setup_choice.take() {
+                tx.focus(choice.key(), true);
             } else if s.drawer {
                 s.drawer = false;
                 tx.focus("drawer", true);
             } else if s.screen == Screen::Replay {
                 s.run(|s| s.history(s.offset, false));
-                tx.focus("studio", true);
+                tx.scroll_to_y("bbk-scroll", 0.);
+                tx.focus("review-0", true);
             } else {
                 s.run(State::home);
                 tx.scroll_to_y("bbk-scroll", 0.);
-                tx.focus("home", true);
+                tx.focus(s.home_action_key(), true);
             }
             true
         }),

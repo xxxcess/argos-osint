@@ -757,7 +757,8 @@ impl State {
             &title,
             Some((&selection.0, &selection.1)),
             tx,
-        ) {
+        ) && self.workspace_route() != route
+        {
             self.set_workspace_return(route, crate::analysis::ASK_PRODUCT.to_owned());
         }
     }

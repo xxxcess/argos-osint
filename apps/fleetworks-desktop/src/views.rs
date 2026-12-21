@@ -1905,15 +1905,6 @@ fn index_state_label(state: IndexState) -> (&'static str, StatusTone) {
     }
 }
 
-pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
-    rune::col()
-        .w_full()
-        .items_center()
-        .pt(32.0)
-        .gap(18.0)
-        .child(rune::col().key(bar_key).w_frac(0.5).child(search))
-}
-
 mod actors;
 
 pub(crate) fn actors_view(

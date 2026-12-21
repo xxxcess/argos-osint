@@ -523,7 +523,7 @@ impl State {
         match &self.analysis.import_return {
             Some(ImportReturn::Inbox(_)) => "Back to Inbox",
             Some(ImportReturn::Workstation(_)) => "Back to Workstation",
-            None => "Back to Studio",
+            None => "Back to Data",
         }
     }
 
@@ -1367,6 +1367,7 @@ impl State {
             .unwrap_or_else(|| modal.title.clone());
         let route = self.workspace_route();
         if self.open_analysis_assistant_route(&source, &scope, &title, Some((&id, &selection)), tx)
+            && self.workspace_route() != route
         {
             self.analysis.product_route = Some(route);
             self.set_workspace_return(route, ASK_PRODUCT.to_owned());
@@ -2206,15 +2207,15 @@ mod tests {
                 .iter()
                 .find(|element| element.key.as_deref() == Some("analysis-product-list"))
                 .expect("the valid CSV should still have suggestions");
-            assert_eq!(ingest.label.as_deref(), Some("Ingest"));
+            assert_eq!(ingest.label.as_deref(), Some("Import dataset"));
             assert!(ingest.focusable && ingest.rect[3] > 0.0);
             assert_eq!(
                 ingest.visible, ingest.rect,
-                "Ingest is clipped at {viewport:?}"
+                "Import dataset is clipped at {viewport:?}"
             );
             assert!(
-                ingest.rect[1] + ingest.rect[3] <= suggestions.rect[1],
-                "Ingest should be above the suggestions at {viewport:?}",
+                suggestions.visible[1] + suggestions.visible[3] <= ingest.rect[1],
+                "Visible suggestions should stay above the pinned action at {viewport:?}",
             );
         }
 

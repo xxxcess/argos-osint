@@ -94,6 +94,25 @@ fn add_traffic_fixture(state: &mut WatchState) {
     });
 }
 
+fn populated_traffic(state: &mut WatchState) {
+    let reply = state.reply.as_mut().unwrap();
+    reply.owned = true;
+    reply.snapshot.enabled = true;
+    reply.snapshot.status = "Monitoring enabled".into();
+    reply.snapshot.hours = [(1, 3), (2, 5), (3, 8), (2, 6)]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, (sent, received))| Hour {
+            start_ms: TRAFFIC_HOUR + offset as u64 * 3_600_000,
+            subject: "fixture0".into(),
+            sent: sent * 1_048_576,
+            received: received * 1_048_576,
+            duration_ms: 3_600_000,
+            samples: 720,
+        })
+        .collect();
+}
+
 pub fn health_check() -> Result<()> {
     let mut runtime = Runtime::new(
         fixture(Screen::Current),
@@ -139,12 +158,13 @@ pub fn write(directory: &Path) -> Result<()> {
         ("files", Screen::Files),
         ("network-empty", Screen::Network),
         ("network-sampled", Screen::Network),
+        ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
         ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
     ] {
-        for size in ["640x480", "1280x800"] {
+        for size in ["640x480", "1280x800", "1440x844"] {
             let stem = directory.join(format!("vigil-{name}-{size}"));
             let mut state = if name == "offline" {
                 WatchState::for_workspace("default")?
@@ -164,6 +184,11 @@ pub fn write(directory: &Path) -> Result<()> {
                     state.compact_context_open = true;
                 }
                 "network-sampled" => add_traffic_fixture(&mut state),
+                "network-populated" => populated_traffic(&mut state),
+                "current" if size == "1440x844" => state.context = Some(ContextMode::Inbox),
+                "investigate" | "graph" | "replay" if size == "1440x844" => {
+                    state.context = Some(ContextMode::Assistant);
+                }
                 _ => {}
             }
             App::new(spec())
@@ -304,7 +329,11 @@ mod tests {
                 "suite-vigil",
                 "watch-current-view",
                 "watch-files",
-                "watch-activity-strip",
+                if width < 800.0 {
+                    "watch-activity-strip"
+                } else {
+                    "watch-monitoring-status"
+                },
                 "watch-network",
                 "watch-tools",
                 "watch-studio",
@@ -313,6 +342,10 @@ mod tests {
                 "watch-observation-21",
                 "watch-home-studio",
             ] {
+                if width >= 800.0 && matches!(key, "watch-observation-21" | "watch-home-studio") {
+                    rt.update(|_, tx| tx.scroll_into_view(key));
+                    rt.frame(0.06);
+                }
                 let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
                 assert!(
                     (0.0..width).contains(&x) && (0.0..height).contains(&y),
@@ -331,7 +364,10 @@ mod tests {
             ] {
                 assert!(tree.contains(label), "{label} missing");
             }
-            rt.update(|_, tx| tx.focus("watch-observation-21", true));
+            rt.update(|_, tx| {
+                tx.scroll_into_view("watch-observation-21");
+                tx.focus("watch-observation-21", true);
+            });
             rt.frame(0.1);
             rt.key(rune::KeyEvent {
                 key: rune::Key::Enter,
@@ -367,6 +403,8 @@ mod tests {
             rt.update(|state, tx| state.toggle_context(ContextMode::Assistant, compact, tx));
             rt.frame(0.1);
             assert!(rt.find("watch-context-pane").is_some());
+            assert!(rt.find("watch-context-studio").is_some());
+            assert!(rt.find("watch-context-workstation").is_none());
             assert_eq!(rt.find("watch-context-sheet").is_some(), compact);
             assert_eq!(rt.state.selected, Some(21));
             assert!(rt.state.screen == Screen::Investigate);
@@ -379,6 +417,19 @@ mod tests {
                 .any(|el| { el.key.as_deref() == Some("watch-dock-assistant") && el.focused }));
             assert_eq!(rt.state.selected, Some(21));
         }
+    }
+
+    #[test]
+    fn scope_review_displays_only_selected_sources_without_starting() {
+        let mut state = fixture(Screen::Current);
+        state.network = false;
+        state.confirmation = Some(Confirm::Scope);
+        let mut runtime = Runtime::new(state, view::view, (640.0, 480.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("watch-scope-files").is_some());
+        assert!(runtime.find("watch-scope-network").is_none());
+        assert!(runtime.find("watch-cancel").is_some());
+        assert!(!runtime.state.reply.as_ref().unwrap().snapshot.enabled);
     }
 
     #[test]

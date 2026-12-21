@@ -41,6 +41,12 @@ Fleetworks Desktop is an operator workstation. A screen should make the current 
 
 This workflow adapts the upstream skill’s principles for hierarchy, restrained motion, and context-aware feedback to Rune and the approved Fleetworks visual language. [Native App Designer reference](https://github.com/curiositech/some_claude_skills/blob/main/.claude/skills/native-app-designer/SKILL.md)
 
+### Venture review patterns
+
+Use a cinematic Home with one primary action and a Workstation, BBK and Vigil shelf in product order. My apps uses covers with live availability, and product details use a launch hero followed by package facts and maintenance. Downloads uses separate rows for the shared Venture/Workstation core, independent app packages and runtime components. Art stays behind Rune controls, with opaque reading surfaces for dense information. Omit the account circle and keep the upper-right header action to Settings.
+
+The Inbox and Assistant dock stays scoped to the current workspace. It reflows wide content and opens from the compact edge at narrow widths. Each launcher, in-app game or monitoring view owns its actions. A Studio handoff opens an existing Workstation collection or resolves an authorized record. Illustrative notice text, progress, chart counts and package versions from a review book are fixture values.
+
 ## Shared analytical presentation
 
 Choose the layout for the task. Today summarizes work in progress and items needing attention. Keep ordinary lookup and triage in the Inbox drawer, Jobs list, Datasets catalog and Actors directory. A dossier keeps the selected actor beside its results at wide widths. Use progressive explanation for interpretation, comparison and replay.
@@ -125,7 +131,7 @@ The complete reproducible palette, smoked/frosted glass tiers, liquid-metal rim 
 | Crescent textures & actions | Fractured crescent-moon obsidian texture (`fleetworks-rock-tile`) with crisp liquid-metal top bevel on semantic submit/confirm/create/delete/Connect actions and restrained brand/hero accents. Routine navigation, filters, search, dropdowns and read retries use clean translucent smoked glass. |
 | Motion | Static liquid-metal edges at rest (no resting animation wake loop or fixed-pixel pointer-lighting loop); The brand mark stays still. Only distant particles vary at rest, on the paint clock. Pending unresolved regions use the low-alpha translated band over a steady base. Text/live values never blink, pulse or roll on refresh. |
 | Color | Crisp semantic and chart hues paired with labels/icons. Preserve severity, evidence and category meanings; unknown is never fabricated zero. |
-| Layout | Calm desktop shell rhythm: slim smoked-glass rail or compact Areas, labeled toolbar, compact Host Pulse and unread notice bell, full-page Inbox, and secondary Settings. Use responsive grids and contained tables down to `640×480`. |
+| Layout | The centered product rail, product header and right context dock anchor Inbox, Assistant and Host Pulse. Secondary Settings and the focused Workstation review queue remain available. Use responsive grids and contained tables down to `640×480`. |
 
 ### Existing implementation to adapt
 
@@ -154,7 +160,7 @@ Source status, not visual or runtime approval. Items below not listed here remai
 
 Native content panels use 54% tint and the rail and toolbar use 64% tint so the shared backdrop remains slightly visible. Use tint and spacing to group panels and repeated rows. Keep the rail, screen, header and passive status pills free of outlines. Reserve strong edges for focus, input boundaries, selected items and floating controls. Inputs, popovers and dialogs retain stronger fills. Reduced transparency makes these surfaces opaque.
 
-Keep the 1440×860 initial convention and 640×480 minimum. The rail uses 188–216 logical pixels, the source navigator 184–240 and the Inspector 280–360. Measure the result after chrome, padding and dividers. Keep a 440 logical pixel result body and target 520 where available. Collapse the navigator to a named route first; when result and Inspector cannot both fit, open focused evidence with a named return, pinned source and reachable composer. Below 960 use the logo menu and a single focused route. Restore focus, selection and scroll through resize, disclosure and return.
+Keep the 1440×860 initial convention and 640×480 minimum. The shared product rail uses 88 logical pixels, narrowing to 68 below 800. Measure the result after accounting for shell chrome, dock, padding and dividers. The Studio source navigator and Inspector collapse independently of the product rail. When result and Inspector cannot both fit, open focused evidence with a named return, pinned source and reachable composer. At narrow widths use the compact context drawer. Restore focus, selection and scroll through resize, disclosure and return.
 
 The first view has one primary visual and a closed Inspector. Hover or focus previews local context; activating an exact entity pins it or applies an explicit filter. Bars use one authorized denominator, marks use stable snapshot-bound identity, timelines keep real sequence and coverage gaps, and drawers keep interpretation-critical qualifiers visible. Keyboard traversal and visible focus cover the same actions as pointer input.
 

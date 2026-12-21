@@ -356,14 +356,8 @@ impl State {
             self.cancel_pack_review(tx);
         } else if self.venture.confirm.take().is_some() {
             tx.focus("venture-remove", true);
-        } else if let Some(drawer) = self.venture.drawer.take() {
-            tx.focus(
-                match drawer {
-                    Drawer::Inbox => "venture-inbox",
-                    Drawer::Assistant => "venture-assistant",
-                },
-                true,
-            );
+        } else if self.venture.drawer.is_some() {
+            library::dismiss_context(self, tx);
         } else if self.venture.tab == Tab::Downloads {
             let tab = if self.venture.hub.is_some() {
                 Tab::Apps
@@ -550,7 +544,7 @@ impl State {
             return;
         }
         self.venture.open = true;
-        self.venture.bundled = matches!(scene, "bundled" | "bundled-installed");
+        self.venture.bundled = matches!(scene, "bundled" | "bundled-installed" | "bbk-installed");
         self.venture.core.status.installed = Some("1.0.0".into());
         for product in PRODUCTS {
             let bundled = self.venture.bundled;
@@ -560,13 +554,14 @@ impl State {
             app.status.peak_bytes = 75 * 1024 * 1024;
             app.status.notes = "Synthetic package for native layout review.".into();
             match scene {
-                "installed" | "running" | "update" | "bundled-installed" => {
+                "installed" | "apps-library" | "running" | "update" | "bundled-installed"
+                | "bbk-installed" => {
                     app.installed = true;
                     app.status.installed =
                         Some(if scene == "update" { "1.0.0" } else { "2.0.0" }.into());
                     app.ready = scene == "running";
                 }
-                "downloads" if product == Product::Bbk => {
+                "downloads" | "downloads-inbox" if product == Product::Bbk => {
                     app.busy = Some(Operation::Install);
                     app.status.message = "Downloading".into();
                     app.status.fraction = 0.4;
@@ -583,16 +578,20 @@ impl State {
             }
         }
         match scene {
-            "bbk" | "vigil" | "bundled-installed" => {
+            "bbk" | "bbk-installed" | "vigil" | "bundled-installed" => {
                 self.venture.tab = Tab::Apps;
-                self.venture.hub = Some(if scene == "bbk" {
+                self.venture.hub = Some(if matches!(scene, "bbk" | "bbk-installed") {
                     Product::Bbk
                 } else {
                     Product::Vigil
                 });
             }
+            "apps-library" => self.venture.tab = Tab::Apps,
             "downloads" => self.venture.tab = Tab::Downloads,
-            "inbox" => {
+            "inbox" | "downloads-inbox" => {
+                if scene == "downloads-inbox" {
+                    self.venture.tab = Tab::Downloads;
+                }
                 self.venture.drawer = Some(Drawer::Inbox);
                 self.record_app_notice(Product::Bbk, Operation::Update, false);
             }
@@ -868,5 +867,39 @@ mod tests {
         assert!(tree.contains(&format!("{candidate} downloaded and verified")));
         assert!(runtime.find("Venture-Cancel").is_some());
         assert!(runtime.find("Venture-Update").is_none());
+    }
+
+    #[test]
+    fn venture_home_and_package_studio_reach_real_workspace_routes() {
+        let mut state = State::fixture();
+        state.fixture_venture("installed");
+        let mut runtime = Runtime::new(state, crate::app::view, (1280., 800.), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.016);
+        let click = |view: &mut Runtime<State>, key: &str| {
+            let position = view.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            view.pointer_down(position.0, position.1);
+            view.pointer_up(position.0, position.1);
+            view.frame(0.016);
+        };
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Open Workstation"));
+        click(&mut runtime, "venture-featured");
+        assert!(!runtime.state.venture.open);
+        runtime.update(|state, tx| state.show_applications(tx));
+        runtime.frame(0.016);
+        click(&mut runtime, "venture-manage-apps");
+        assert!(runtime.find("venture-workstation-tile").is_some());
+        click(&mut runtime, "details-BBK");
+        assert_eq!(runtime.state.venture.hub, Some(Product::Bbk));
+        click(&mut runtime, "venture-studio");
+        assert!(!runtime.state.venture.open);
+        assert_eq!(
+            runtime.state.workspace_route(),
+            crate::workspace_navigation::WorkspaceRoute::Studio
+        );
+        assert!(runtime.accessibility_json().to_string().contains("BBK"));
     }
 }

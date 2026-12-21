@@ -9,27 +9,30 @@ use rune_kit::Kit;
 use super::{activate, open_hub, primary_label, status};
 use crate::app::State;
 use crate::theme;
-use crate::venture::{name, App, PRODUCTS};
+use crate::venture::{name, App, Tab};
 use crate::views;
+use crate::workspace_navigation::WorkspaceRoute;
 
 pub(super) fn featured(state: &State) -> Product {
     let app = &state.venture;
     app.hub.or(app.featured).unwrap_or_else(|| {
         let bbk = app.app(Product::Bbk);
         let vigil = app.app(Product::Vigil);
-        if (bbk.ready && !vigil.ready) || (bbk.installed && !vigil.installed) {
+        if bbk.ready {
             Product::Bbk
-        } else {
+        } else if vigil.ready {
             Product::Vigil
+        } else {
+            Product::Venture
         }
     })
 }
 
 pub(super) fn accent(product: Product) -> Color {
-    if product == Product::Bbk {
-        shell::gold()
-    } else {
-        shell::mint()
+    match product {
+        Product::Venture => Destination::Workstation.accent(),
+        Product::Bbk => shell::gold(),
+        Product::Vigil => shell::mint(),
     }
 }
 
@@ -41,7 +44,7 @@ pub(super) fn glyph(product: Product) -> Glyph {
     }
 }
 
-fn action(
+pub(super) fn action(
     key: &str,
     label: &str,
     kit: &Kit,
@@ -87,6 +90,10 @@ fn label(app: &App) -> &'static str {
 }
 
 fn select(state: &mut State, product: Product, tx: &mut Tx) {
+    if product == Product::Venture {
+        state.select_suite_destination(Destination::Workstation, tx);
+        return;
+    }
     let app = state.venture.app(product);
     if show_details(app) {
         open_hub(state, product, tx);
@@ -103,40 +110,29 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
     let title_size = (width * 0.052).clamp(25.0, if compact { 40.0 } else { 58.0 });
     let color = theme::hex("#F4F9F9");
     let title = name(product);
-    let subtitle = match product {
-        Product::Bbk => "Classic · Local play",
-        _ => "Local activity",
-    };
-    let short_status = if app.opening {
-        "Opening"
-    } else if app.launch_error || app.failed.is_some() {
-        "Needs attention"
-    } else if app.paused {
-        "Paused"
-    } else if app.busy.is_some() {
-        "In progress"
-    } else if app.ready {
-        "Running"
-    } else if app.installed {
-        "Installed"
-    } else if app.status.available.is_none() {
-        "Unavailable"
-    } else if state.venture.bundled {
-        "Included"
+    let (cta, detail, icon) = if product == Product::Venture {
+        (
+            if state.startup.active() {
+                "Set up Workstation"
+            } else {
+                "Open Workstation"
+            }
+            .to_owned(),
+            "Your apps, saved sessions and workstation in one place.".to_owned(),
+            Glyph::ArrowUpRight,
+        )
+    } else if show_details(app) {
+        (format!("{title} details"), status(app), Glyph::ArrowUpRight)
     } else {
-        "Available"
-    };
-    let cta = if show_details(app) {
-        format!("{title} details")
-    } else {
-        format!("{} {title}", label(app))
-    };
-    let icon = if show_details(app) {
-        Glyph::ArrowUpRight
-    } else if app.installed {
-        Glyph::Play
-    } else {
-        Glyph::Downloads
+        (
+            format!("{} {title}", label(app)),
+            format!("{title} · {}", status(app)),
+            if app.installed {
+                Glyph::Play
+            } else {
+                Glyph::Downloads
+            },
+        )
     };
     let ink = theme::hex("#081317");
     let pad = if compact { 18.0 } else { 32.0 };
@@ -144,7 +140,7 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
         .key("venture-hero")
         .size(width, height)
         .clip_rounded(12.0)
-        .child(shell::hero(glyph(product), width, height).absolute(0.0, 0.0))
+        .child(shell::hero(Glyph::Venture, width, height).absolute(0.0, 0.0))
         .child(
             rune::col()
                 .h_full()
@@ -154,8 +150,9 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
                 .padding(pad)
                 .gap(if compact { 5.0 } else { 10.0 })
                 .child(
-                    rune::text("Fleetworks Venture")
+                    rune::text("Ready for what’s next.")
                         .role("heading")
+                        .max_w((width * 0.54).max(220.0))
                         .font(TextStyle {
                             size: title_size,
                             line_height: title_size * 1.1,
@@ -164,8 +161,9 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
                         .color(color),
                 )
                 .child(
-                    rune::text(format!("{title} · {subtitle} · {short_status}"))
+                    rune::text(detail)
                         .font(kit.ty.body)
+                        .max_w((width * 0.54).max(220.0))
                         .color(color),
                 )
                 .child(rune::el().h(if compact { 2.0 } else { 6.0 }))
@@ -173,7 +171,6 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
                     action("venture-featured", &cta, kit, move |state, tx| {
                         select(state, product, tx)
                     })
-                    .description(status(app))
                     .fill(accent)
                     .hover(theme::hex("#F4F9F9"))
                     .press(accent.alpha(0.85))
@@ -194,7 +191,7 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
         )
 }
 
-fn tile(state: &State, kit: &Kit, product: Product, compact: bool) -> El {
+fn tile(state: &State, kit: &Kit, product: Product, compact: bool, width: f32) -> El {
     let workstation = product == Product::Venture;
     let title = if workstation {
         "Workstation"
@@ -241,12 +238,12 @@ fn tile(state: &State, kit: &Kit, product: Product, compact: bool) -> El {
     .grow(1.0)
     .center_y()
     .gap(if compact { 6.0 } else { 12.0 })
-    .h(if compact { 62.0 } else { 78.0 })
+    .h(if compact { 62.0 } else { 104.0 })
     .pl(if compact { 8.0 } else { 16.0 })
     .radius(12.0)
     .hover(kit.c.pressed)
     .press(theme::hex(theme::BORDER_SUBTLE))
-    .child(shell::avatar(glyph(product), if compact { 32.0 } else { 46.0 }).a11y_hidden())
+    .child(shell::avatar(glyph(product), if compact { 32.0 } else { 36.0 }).a11y_hidden())
     .child(
         rune::col()
             .min_w(0.0)
@@ -267,6 +264,7 @@ fn tile(state: &State, kit: &Kit, product: Product, compact: bool) -> El {
         .radius(12.0)
         .fill(theme::hex("#141E27"))
         .pr(if compact { 2.0 } else { 12.0 })
+        .children((!compact).then(|| shell::hero(glyph(product), width, 104.0).absolute(0.0, 0.0)))
         .child(primary)
         .children((!workstation).then(|| {
             shell::icon_button::<State>(
@@ -283,12 +281,13 @@ fn tile(state: &State, kit: &Kit, product: Product, compact: bool) -> El {
 
 pub(super) fn applications(state: &State, kit: &Kit, width: f32, height: f32) -> El {
     let compact = width < 770.0;
-    let hero_height = (height - 278.0).clamp(190.0, 300.0);
-    let tiles = rune::row()
-        .w_full()
-        .gap(if compact { 8.0 } else { 14.0 })
-        .children(PRODUCTS.map(|product| tile(state, kit, product, compact)))
-        .child(tile(state, kit, Product::Venture, compact));
+    let hero_height = (height - 360.0).clamp(196.0, 408.0);
+    let gap = if compact { 8.0 } else { 14.0 };
+    let tile_width = (width - gap * 2.0) / 3.0;
+    let tiles = rune::row().w_full().gap(gap).children(
+        [Product::Venture, Product::Bbk, Product::Vigil]
+            .map(|product| tile(state, kit, product, compact, tile_width)),
+    );
     let heading = rune::text("My applications")
         .role("heading")
         .font(TextStyle {
@@ -301,7 +300,21 @@ pub(super) fn applications(state: &State, kit: &Kit, width: f32, height: f32) ->
     let preview = "Nightly preview · Install these bundled apps offline. Vigil needs a registered Embedded workstation for live activity. Embedded and Assistant are included.";
     rune::col()
         .child(hero(state, kit, width, hero_height))
-        .child(heading)
+        .child(
+            rune::row()
+                .center_y()
+                .child(heading)
+                .child(rune::el().grow(1.0))
+                .child(fleetworks_ui::button::<State>(
+                    "venture-manage-apps",
+                    "Manage apps",
+                    kit,
+                    |state, tx| {
+                        state.select_venture_tab(Tab::Apps, tx);
+                        tx.focus("venture-apps", tx.by_keys() || tx.focus_visible());
+                    },
+                )),
+        )
         .child(tiles)
         .children(state.venture.bundled.then(|| views::quiet(preview, kit)))
 }
@@ -309,20 +322,109 @@ pub(super) fn applications(state: &State, kit: &Kit, width: f32, height: f32) ->
 pub(super) fn library(state: &State, kit: &Kit, width: f32) -> El {
     let columns = width >= 690.0;
     let cover_width = if columns { (width - 28.0) / 3.0 } else { width };
-    let cover_height = if columns { 144.0 } else { 104.0 };
-    let cards = [Product::Venture, Product::Bbk, Product::Vigil].map(|product| {
-        rune::col()
-            .w(cover_width)
-            .gap(6.0)
-            .child(
-                rune::el()
-                    .size(cover_width, cover_height)
-                    .radius(12.0)
-                    .fill(theme::hex("#141e27"))
-                    .child(shell::artwork(glyph(product), cover_width, cover_height)),
-            )
-            .child(rune::row().child(tile(state, kit, product, !columns)))
-    });
+    let cover_height = if columns { 380.0 } else { 204.0 };
+    let cards = [Product::Venture, Product::Bbk, Product::Vigil]
+        .map(|product| library_cover(state, kit, product, cover_width, cover_height));
     let shelf = if columns { rune::row() } else { rune::col() };
-    rune::col().child(shelf.gap(14.0).children(cards))
+    rune::col()
+        .gap(12.0)
+        .child(views::task_heading("My applications", kit))
+        .child(views::quiet(
+            "Open an application or review its installed package.",
+            kit,
+        ))
+        .child(shelf.gap(14.0).children(cards))
+}
+
+fn library_cover(state: &State, kit: &Kit, product: Product, width: f32, height: f32) -> El {
+    let app = state.venture.app(product);
+    let caption = if app.launch_error || app.failed.is_some() {
+        "Needs attention"
+    } else if app.paused {
+        "Paused"
+    } else if app.busy.is_some() || app.opening {
+        "In progress"
+    } else if app.ready {
+        "Running"
+    } else if app.installed {
+        "Installed"
+    } else if app.status.available.is_some() {
+        "Available"
+    } else {
+        "Catalog unavailable"
+    };
+    let (title, subtitle, label, detail) = match product {
+        Product::Venture => (
+            "Workstation",
+            "Datasets and analysis",
+            if state.startup.active() {
+                "Set up"
+            } else {
+                "Open Studio"
+            },
+            "Included",
+        ),
+        Product::Bbk => ("BBK", "Bombs, Banners & Knights", label(app), caption),
+        Product::Vigil => ("Vigil", "Local security awareness", label(app), caption),
+    };
+    let color = accent(product);
+    let label_key = if product == Product::Venture {
+        "venture-workstation-tile".to_owned()
+    } else {
+        format!("primary-{title}")
+    };
+    let heading = rune::row()
+        .center_y()
+        .child(shell::avatar(glyph(product), 36.0))
+        .child(rune::el().grow(1.0))
+        .children((product != Product::Venture).then(|| {
+            shell::icon_button::<State>(
+                &format!("details-{title}"),
+                &format!("{title} details"),
+                Glyph::ArrowUpRight,
+                false,
+                color,
+                kit,
+                move |state, tx| open_hub(state, product, tx),
+            )
+        }));
+    rune::col()
+        .size(width, height)
+        .clip_rounded(12.0)
+        .fill(theme::hex("#0e1722"))
+        .child(shell::hero(glyph(product), width, height).absolute(0.0, 0.0))
+        .child(
+            rune::col()
+                .h_full()
+                .padding(14.0)
+                .gap(5.0)
+                .child(heading)
+                .child(rune::el().grow(1.0))
+                .child(views::heading(title, kit))
+                .child(views::quiet(subtitle, kit))
+                .child(views::quiet(detail, kit).color(color))
+                .child(
+                    action(&label_key, label, kit, move |state, tx| {
+                        if product == Product::Venture && !state.startup.active() {
+                            state.return_to_workstation(tx);
+                            state.open_workspace_route(WorkspaceRoute::Studio, tx);
+                        } else {
+                            select(state, product, tx);
+                        }
+                    })
+                    .description(title)
+                    .w_full()
+                    .h(38.0)
+                    .center()
+                    .radius(7.0)
+                    .fill(color)
+                    .hover(theme::hex("#f4f9f9"))
+                    .press(color.alpha(0.85))
+                    .child(
+                        rune::text(label)
+                            .font(kit.ty.body_medium)
+                            .color(theme::hex("#081317")),
+                    ),
+                ),
+        )
 }

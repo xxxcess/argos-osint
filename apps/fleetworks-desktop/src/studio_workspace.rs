@@ -554,7 +554,7 @@ pub(crate) fn review_action(
     )
 }
 
-fn source_launch(state: &State, kit: &Kit) -> El {
+fn source_launch(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     #[derive(Clone, Copy)]
     enum Source {
         Datasets,
@@ -566,38 +566,38 @@ fn source_launch(state: &State, kit: &Kit) -> El {
         (
             Source::Datasets,
             "studio-source-datasets",
-            "Browse datasets",
-            "Search imported datasets and open a revision",
+            "Imported datasets",
+            "CSV and TSV",
             &icons::DATA,
-            StatusTone::Cyan,
+            StatusTone::Violet,
             state.analysis_supported(),
         ),
         (
             Source::Actors,
             "studio-source-actors",
-            "Find an actor",
-            "Trace relationships and evidence",
+            "Actors",
+            "Actor records",
             &icons::PERSON,
             StatusTone::Violet,
             state.permission(Permission::ReadBackend),
         ),
         (
-            Source::Vigil,
-            "studio-source-vigil",
-            "Vigil observations",
-            "Read retained activity and findings",
-            &icons::WATCH,
-            StatusTone::Warn,
-            state.watch_supported(),
-        ),
-        (
             Source::Bbk,
             "studio-source-bbk",
             "BBK history",
-            "Inspect recorded matches and results",
+            "Recorded matches",
             &icons::BBK,
-            StatusTone::Cyan,
+            StatusTone::Warn,
             state.studio_bbk_supported(),
+        ),
+        (
+            Source::Vigil,
+            "studio-source-vigil",
+            "Vigil observations",
+            "Retained activity",
+            &icons::WATCH,
+            StatusTone::Cyan,
+            state.watch_supported(),
         ),
     ];
     let sources = rune::row().w_full().gap(10.0).flex_wrap().children(
@@ -617,47 +617,49 @@ fn source_launch(state: &State, kit: &Kit) -> El {
                     }
                 };
                 let keyboard = open;
-                rune::col()
+                let tile = rune::col()
                     .key(key)
                     .role("button")
                     .label(label)
                     .description(detail)
-                    .w(160.0)
-                    .min_w(0.0)
+                    .w(174.0)
+                    .min_w(144.0)
                     .grow(1.0)
-                    .gap(9.0)
-                    .padding(12.0)
-                    .radius(12.0)
-                    .fill(tone.fg().alpha(0.055))
+                    .gap(7.0)
+                    .padding(10.0)
                     .hover(kit.c.hover)
                     .focusable(true)
                     .focus_ring(2.0, 2.0, kit.c.border_focus)
                     .child(
                         rune::row()
+                            .w_full()
+                            .h(32.0)
+                            .px(8.0)
+                            .radius(5.0)
                             .center_y()
-                            .gap(8.0)
-                            .child(rune::icon(icon, 22.0).color(tone.fg()).a11y_hidden())
-                            .child(rune::el().grow(1.0))
+                            .fill(tone.bg())
+                            .child(rune::icon(icon, 19.0).color(tone.fg()).a11y_hidden())
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::row()
+                            .center_y()
+                            .gap(5.0)
+                            .child(views::heading(label, kit).grow(1.0).min_w(0.0))
                             .child(
                                 rune::icon(
-                                    if !matches!(route, Source::Datasets) {
-                                        &icons::CHEVRON_RIGHT
-                                    } else {
+                                    if matches!(route, Source::Datasets) {
                                         &icons::CHEVRON_DOWN
+                                    } else {
+                                        &icons::CHEVRON_RIGHT
                                     },
-                                    14.0,
+                                    12.0,
                                 )
                                 .color(kit.c.icon_muted)
                                 .a11y_hidden(),
                             ),
                     )
-                    .child(views::heading(label, kit))
-                    .child(
-                        rune::text(detail)
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted)
-                            .wrap(),
-                    )
+                    .child(views::quiet(detail, kit).wrap())
                     .on_press_tx(open)
                     .on_key(move |state: &mut State, event, tx| {
                         if event.key != rune::Key::Enter || event.mods != rune::Mods::default() {
@@ -667,16 +669,16 @@ fn source_launch(state: &State, kit: &Kit) -> El {
                             keyboard(state, tx);
                         }
                         true
-                    })
+                    });
+                crate::material::glass_panel(tile, preferences)
             },
         ),
     );
     rune::col()
         .key(SOURCE_LAUNCH_KEY)
-        .gap(14.0)
+        .role("group")
+        .label("Data sources")
         .w_full()
-        .pb(12.0)
-        .child(views::task_heading("Start with a source", kit))
         .child(sources)
 }
 
@@ -690,7 +692,12 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     if state.studio_workspace.bbk.open {
         return bbk::view(state, preferences, kit);
     }
-    crate::data_catalog::studio_catalog(state, preferences, kit, source_launch(state, kit))
+    crate::data_catalog::studio_catalog(
+        state,
+        preferences,
+        kit,
+        source_launch(state, preferences, kit),
+    )
 }
 
 #[cfg(test)]

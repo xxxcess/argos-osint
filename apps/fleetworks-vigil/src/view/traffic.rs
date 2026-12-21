@@ -4,7 +4,10 @@
 use fleetworks_contracts::watch::{Hour, Kind, Snapshot};
 use rune::El;
 
-use super::{button, hex, note, panel, row, stamp, title};
+use super::{
+    button, headline, hex, kicker, note, panel, row, split, stamp, title, STATUS_WARN,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 const HOUR_MS: u64 = 3_600_000;
 const SENT: &str = "#E5B869";
@@ -63,11 +66,60 @@ fn chart(rollup: &Hour, scale: u128) -> El {
     bar
 }
 
-pub(super) fn view(selection: &Selection, snapshot: &Snapshot) -> El {
-    let mut body = panel().child(title("Network traffic"));
+pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El {
+    let mut body = panel().child(kicker("NETWORK TRAFFIC BY HOUR", TEXT_SECONDARY));
     let available = || snapshot.hours.iter().filter(|hour| hour.samples > 0);
     let Some(latest) = available().map(|hour| hour.start_ms).max() else {
-        return body.child(note("No hourly traffic samples available."));
+        let empty = super::stack()
+            .gap(6.0)
+            .min_h(118.0)
+            .center()
+            .border_sides([1.0, 0.0, 1.0, 0.0], hex("#263947"))
+            .child(title("No hourly traffic samples available."))
+            .child(note("No chart can be calculated yet."));
+        let records = snapshot
+            .observations
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::Socket | Kind::Interface | Kind::Request));
+        let warnings = records
+            .clone()
+            .filter(|r| r.warning.is_some() && !r.reviewed)
+            .count();
+        let reviewed = records
+            .clone()
+            .filter(|r| r.warning.is_some() && r.reviewed)
+            .count();
+        let total = records.count();
+        let summary = panel()
+            .child(kicker("RETAINED NETWORK RECORDS", TEXT_SECONDARY))
+            .child(
+                rune::col()
+                    .size(104.0, 104.0)
+                    .radius(52.0)
+                    .center()
+                    .self_center()
+                    .border(6.0, hex(if warnings > 0 { STATUS_WARN } else { "#294B59" }))
+                    .child(headline(total.to_string()))
+                    .child(note(if total == 1 { "record" } else { "records" })),
+            )
+            .child(
+                row()
+                    .child(note(format!("{warnings} need review")).color(hex(STATUS_WARN)))
+                    .child(rune::el().grow(1.0))
+                    .child(note(format!("{reviewed} reviewed"))),
+            );
+        return split(
+            width,
+            body.child(empty)
+                .child(note(
+                    "Interface totals may overlap with tunnel and host traffic.",
+                ))
+                .child(
+                    note("Missing samples have no measured traffic value.").color(hex(STATUS_WARN)),
+                ),
+            summary,
+            0.66,
+        );
     };
     let mut interfaces: Vec<&str> = available().map(|hour| hour.subject.as_str()).collect();
     interfaces.sort_unstable();
@@ -156,48 +208,132 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot) -> El {
         );
     }
     let scale = hours.iter().map(|hour| size(hour)).max().unwrap_or(0);
-    for hour in &hours {
-        let start = hour.start_ms;
-        let active = selected.is_some_and(|selected| selected.start_ms == start);
-        body = body.child(
-            row()
-                .child(
-                    button(
-                        &format!("watch-hour-{start}"),
-                        &stamp(start),
-                        move |s, tx| {
-                            s.traffic.hour = Some(start);
-                            tx.scroll_into_view("watch-hour-evidence");
-                        },
+    if width >= 720.0 && !selection.day && !selection.table {
+        body = body.child(tall_chart(
+            &hours,
+            from,
+            scale,
+            selected.map(|hour| hour.start_ms),
+        ));
+    } else {
+        for hour in &hours {
+            let start = hour.start_ms;
+            let active = selected.is_some_and(|selected| selected.start_ms == start);
+            body = body.child(
+                row()
+                    .child(
+                        button(
+                            &format!("watch-hour-{start}"),
+                            &stamp(start),
+                            move |s, tx| {
+                                s.traffic.hour = Some(start);
+                                tx.scroll_into_view("watch-hour-evidence");
+                            },
+                        )
+                        .description(if active {
+                            "Selected interval"
+                        } else {
+                            "Inspect interval"
+                        }),
                     )
-                    .description(if active {
-                        "Selected interval"
-                    } else {
-                        "Inspect interval"
-                    }),
-                )
-                .child(note(sample_totals(hour))),
-        );
-        if !selection.table {
-            body = body.child(chart(hour, scale));
+                    .child(note(sample_totals(hour))),
+            );
+            if !selection.table {
+                body = body.child(chart(hour, scale));
+            }
         }
     }
-    if let Some(hour) = selected {
-        body = body.child(evidence(hour, snapshot));
-    }
-    body.child(note(
+    body = body.child(note(
         "Interfaces can overlap. Missing intervals have no measured value.",
-    ))
+    ));
+    if let Some(hour) = selected {
+        body = split(width, body, evidence(hour, snapshot), 0.67);
+    }
+    super::stack().gap(14.0).child(body).child(
+        panel()
+            .child(kicker("SAMPLE SCOPE & COVERAGE", "#63EDDB"))
+            .child(note(if cfg!(target_os = "macos") {
+                "Socket visibility is unavailable on macOS."
+            } else {
+                "Interface counters represent bytes sampled on the selected interface."
+            }))
+            .child(note(
+                "Counters do not identify destinations, processes or transfer content.",
+            )),
+    )
+}
+
+fn tall_chart(hours: &[&Hour], from: u64, scale: u128, selected: Option<u64>) -> El {
+    let scale_label = format!("Shared scale · 0 to {scale} B");
+    let mut chart = rune::row().w_full().min_w(0.0).gap(10.0).items_end();
+    for offset in 0..4 {
+        let start = from.saturating_add(offset * HOUR_MS);
+        let clock = i64::try_from(start)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map_or_else(
+                || "Time unavailable".to_owned(),
+                |time| time.format("%H:%M").to_string(),
+            );
+        let hour = hours.iter().copied().find(|hour| hour.start_ms == start);
+        let mut column = rune::col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(188.0)
+            .items_center()
+            .gap(5.0)
+            .justify_end();
+        if let Some(hour) = hour {
+            for (bytes, color) in [(hour.sent, SENT), (hour.received, RECEIVED)] {
+                if bytes > 0 {
+                    let height = (145.0 * bytes as f64 / scale.max(1) as f64) as f32;
+                    column = column.child(
+                        rune::el()
+                            .w(33.0)
+                            .h(height)
+                            .radius(3.0)
+                            .fill(hex(color))
+                            .a11y_hidden(),
+                    );
+                }
+            }
+            if size(hour) == 0 {
+                column = column.child(note("0 B"));
+            }
+            let label = format!("{} · {}", stamp(start), sample_totals(hour));
+            chart = chart.child(super::home::action(
+                column.child(note(clock).color(hex(if selected == Some(start) {
+                    "#63EDDB"
+                } else {
+                    TEXT_PRIMARY
+                }))),
+                &format!("watch-hour-{start}"),
+                &label,
+                move |s, _| s.traffic.hour = Some(start),
+            ));
+        } else {
+            chart = chart.child(column.child(note("Not sampled")).child(note(clock)));
+        }
+    }
+    super::stack()
+        .gap(3.0)
+        .key("watch-hour-chart")
+        .child(note(scale_label))
+        .child(chart.border_sides([1.0, 0.0, 1.0, 0.0], hex("#263947")))
 }
 
 fn evidence(hour: &Hour, snapshot: &Snapshot) -> El {
     let latest = hour.start_ms.saturating_add(HOUR_MS);
     let mut evidence = panel()
         .key("watch-hour-evidence")
-        .child(title(format!(
-            "Selected interval · {}",
-            stamp(hour.start_ms)
-        )))
+        .child(kicker("SELECTED HOUR", TEXT_SECONDARY))
+        .child(title(stamp(hour.start_ms)))
+        .child(note(format!("Interface · {}", hour.subject)))
+        .child(kicker("RECEIVED", RECEIVED))
+        .child(headline(format!("{} B", hour.received)))
+        .child(kicker("SENT", SENT))
+        .child(headline(format!("{} B", hour.sent)))
         .child(note(sample_totals(hour)))
         .child(note(format!("{} ms of sampled coverage", hour.duration_ms)));
     let mut count = 0;

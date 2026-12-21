@@ -51,6 +51,7 @@ impl State {
         self.pending = None;
         self.drawer = false;
         self.observer = None;
+        self.setup_choice = None;
         self.featured = None;
         self.refresh_preferences(true);
         let store = self.store()?;
@@ -64,17 +65,18 @@ impl State {
         Ok(())
     }
 
-    fn configure(&mut self, opponent: Option<bool>, tx: &mut Tx) {
+    pub(super) fn configure(&mut self, opponent: Option<bool>, tx: &mut Tx) {
         self.refresh_preferences(true);
         if let Some(bot) = opponent {
             self.setup = Setup::new(bot);
         }
         self.screen = Screen::Setup;
+        self.setup_choice = None;
         self.pending = None;
         self.position = None;
         self.drawer = false;
         tx.scroll_to_y("bbk-scroll", 0.);
-        tx.focus("new", tx.focus_visible());
+        tx.focus("unit-0-0", tx.focus_visible());
     }
 
     pub(super) fn open_suite_destination(&mut self, destination: Destination, _: &mut Tx) {
@@ -132,10 +134,14 @@ pub(super) fn header(compact: bool) -> El {
         .w_full()
         .center_y()
         .px(if compact { 12. } else { 24. })
-        .h(48.)
+        .h(if compact { 42. } else { 78. })
         .gap(10.)
-        .child(shell::avatar(Glyph::Bbk, 32.).a11y_hidden())
-        .child(label("Bombs, Banners & Knights", 16., 740.))
+        .child(
+            rune::icon(&icons::KNIGHT_AVATAR, 26.)
+                .color(accent)
+                .a11y_hidden(),
+        )
+        .child(label("BBK", 25., 740.).description("Bombs, Banners & Knights"))
         .child(rune::el().grow(1.))
         .child(shell::icon_button::<State>(
             "settings",
@@ -146,65 +152,6 @@ pub(super) fn header(compact: bool) -> El {
             &kit,
             |state, _| {
                 state.request_suite(Product::Venture, Action::Settings, Some("bbk".into()));
-            },
-        ))
-}
-
-pub(super) fn game_dock(state: &State) -> El {
-    let kit = theme::kit();
-    let accent = shell::gold();
-    let history = state.screen == Screen::History;
-    row()
-        .key("bbk-game-dock")
-        .w_full()
-        .h(48.)
-        .center()
-        .gap(12.)
-        .fill(theme::hex("#121C25"))
-        .child(shell::icon_button::<State>(
-            "home",
-            "BBK home",
-            Glyph::Bbk,
-            state.screen == Screen::Home,
-            accent,
-            &kit,
-            |s, tx| {
-                s.run(State::home);
-                tx.scroll_to_y("bbk-scroll", 0.);
-            },
-        ))
-        .child(rune::el().w(1.).h(24.).fill(theme::divider()))
-        .child(shell::icon_button::<State>(
-            "new",
-            "New game",
-            Glyph::Plus,
-            state.screen == Screen::Setup,
-            accent,
-            &kit,
-            |s, tx| s.configure(None, tx),
-        ))
-        .child(shell::icon_button::<State>(
-            "resume",
-            "Resume",
-            Glyph::Play,
-            history && state.resume_only,
-            accent,
-            &kit,
-            |s, tx| {
-                tx.scroll_to_y("bbk-scroll", 0.);
-                s.run(|s| s.history(0, true));
-            },
-        ))
-        .child(shell::icon_button::<State>(
-            "studio",
-            "BBK Studio",
-            Glyph::Studio,
-            (history && !state.resume_only) || state.screen == Screen::Replay,
-            accent,
-            &kit,
-            |s, tx| {
-                tx.scroll_to_y("bbk-scroll", 0.);
-                s.run(|s| s.history(0, false));
             },
         ))
 }
@@ -247,7 +194,7 @@ fn activate(
         })
 }
 
-fn primary(
+pub(super) fn primary(
     key: &str,
     name: &str,
     icon: Glyph,
@@ -258,12 +205,12 @@ fn primary(
         row()
             .h(46.)
             .px(21.)
-            .min_w(144.)
+            .min_w(164.)
             .gap(10.)
             .center()
             .self_start()
             .radius(6.)
-            .fill(shell::gold())
+            .gradient(theme::hex("#FFD990"), theme::hex("#EFB456"))
             .hover(theme::hex("#FFDB8D"))
             .child(shell::glyph(icon, 18., ink))
             .child(label(name, 14., 720.).color(ink)),
@@ -273,208 +220,267 @@ fn primary(
     )
 }
 
-fn tile(
+pub(super) fn secondary(
     key: &str,
     name: &str,
-    detail: &str,
-    avatar: Glyph,
-    compact: bool,
+    icon: Glyph,
     action: impl Fn(&mut State, &mut Tx) -> Result<()> + 'static,
 ) -> El {
-    let size = if compact { 32. } else { 38. };
-    let row = activate(
+    activate(
         row()
-            .w_full()
-            .h(if compact { 62. } else { 76. })
-            .gap(12.)
-            .px(6.)
-            .center_y()
-            .radius(6.)
-            .hover(theme::hex("#1B262D"))
-            .child(shell::avatar(avatar, size))
-            .child(
-                col()
-                    .min_w(0.)
-                    .grow(1.)
-                    .gap(3.)
-                    .child(label(name, 15., 680.))
-                    .child(label(detail, 12., 450.).color(theme::hex(theme::TEXT_SECONDARY))),
-            )
-            .child(rune::icon(&icons::CHEVRON_RIGHT, 18.).color(theme::hex(theme::TEXT_SECONDARY))),
+            .h(44.)
+            .px(14.)
+            .gap(10.)
+            .center()
+            .self_start()
+            .radius(8.)
+            .fill(theme::hex("#1A2C3A"))
+            .border(1., theme::hex("#253D4C"))
+            .hover(theme::hex("#273E50"))
+            .child(shell::glyph(icon, 16., theme::hex("#D8E1EC")))
+            .child(label(name, 14., 700.)),
         key,
         name,
         action,
     )
-    .description(detail.to_owned());
-    col()
-        .w_full()
-        .child(row)
-        .child(rune::el().w_full().h(1.).fill(theme::divider()))
 }
 
-fn players(bots: [bool; 2], compact: bool) -> El {
-    let mut players = row().center_y().gap(if compact { 6. } else { 10. });
-    for (i, bot) in bots.into_iter().enumerate() {
-        if i > 0 {
-            players =
-                players.child(label("vs", 12., 450.).color(theme::hex(theme::TEXT_SECONDARY)));
-        }
-        let name = if bot {
-            "Local AI".to_owned()
+pub(super) fn back() -> El {
+    secondary("home", "Back", Glyph::Back, |state, tx| {
+        state.home()?;
+        tx.scroll_to_y("bbk-scroll", 0.);
+        tx.focus(state.home_action_key(), true);
+        Ok(())
+    })
+}
+
+impl State {
+    pub(super) fn home_action_key(&self) -> &'static str {
+        if self.featured.is_some() {
+            "home-resume"
         } else {
-            format!("Player {}", i + 1)
-        };
-        players = players
-            .child(shell::avatar(
-                if bot { Glyph::Bot } else { Glyph::Operator },
-                if compact { 28. } else { 36. },
-            ))
-            .child(label(name, if compact { 13. } else { 15. }, 650.));
+            "home-new"
+        }
     }
-    players
+}
+
+fn tile(
+    key: &str,
+    name: &str,
+    detail: &str,
+    call_to_action: &str,
+    icon: Glyph,
+    action: impl Fn(&mut State, &mut Tx) -> Result<()> + 'static,
+) -> El {
+    let accent = if icon == Glyph::Studio {
+        shell::gold()
+    } else {
+        shell::mint()
+    };
+    activate(
+        col()
+            .grow(1.)
+            .min_w(0.)
+            .padding(16.)
+            .gap(7.)
+            .radius(16.)
+            .fill(theme::hex("#101D29"))
+            .border(1., theme::hex("#26404F"))
+            .hover(theme::hex("#192A37"))
+            .child(
+                row()
+                    .size(40., 40.)
+                    .radius(20.)
+                    .center()
+                    .fill(theme::hex("#091927"))
+                    .border(1., theme::hex("#26404F"))
+                    .child(shell::glyph(icon, 20., accent)),
+            )
+            .child(label(name, 20., 720.).wrap())
+            .child(
+                label(detail, 13., 450.)
+                    .color(theme::hex(theme::TEXT_SECONDARY))
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.)
+                    .child(label(call_to_action, 14., 720.).color(accent).wrap())
+                    .child(rune::el().grow(1.))
+                    .child(
+                        rune::icon(&icons::CHEVRON_RIGHT, 14.)
+                            .color(theme::hex(theme::TEXT_SECONDARY)),
+                    ),
+            ),
+        key,
+        name,
+        action,
+    )
+    .description(detail)
 }
 
 pub(super) fn view(state: &State, width: f32, height: f32) -> El {
-    let compact = width < 850. || height < 565.;
-    let padding = if compact { 0. } else { 12. };
-    let gap = if compact { 14. } else { 24. };
-    let available = width - padding * 2. - gap;
-    let w = (available * 0.61).min(available - 184.).floor();
-    let h = (height - if compact { 160. } else { 205. }).clamp(322., (w * 0.82).clamp(345., 560.));
-    let feature = state.featured.as_ref();
-    let headline = feature.map_or_else(|| "Classic".into(), |game| format!("Turn {}", game.turn));
-    let kicker = if feature.is_some() {
-        "CLASSIC  ·  LOCAL MATCH"
+    let compact = width < 680.;
+    let hero_height = if compact {
+        330.
     } else {
-        "BOMBS, BANNERS & KNIGHTS"
+        (height - 345.).clamp(344., 440.)
     };
-    let bots = feature.map_or_else(
+    let feature = state.featured.as_ref();
+    let (kicker, headline, detail) = feature.map_or_else(
         || {
-            Team::BOTH.map(|team| {
-                state.setup.teams[team.index()]
-                    .iter()
-                    .all(|entry| entry.autopilot)
-            })
+            (
+                "BOMBS, BANNERS & KNIGHTS",
+                "Classic".to_owned(),
+                "Take turns. Make every move count.
+Defeat the opposing squad on a 14 × 14 board."
+                    .to_owned(),
+            )
         },
-        |f| f.bots,
+        |game| {
+            let player_1 = if game.bots[0] { "Local AI" } else { "Player 1" };
+            let player_2 = if game.bots[1] { "Local AI" } else { "Player 2" };
+            (
+                "CLASSIC / LOCAL MATCH",
+                format!("Turn {}", game.turn),
+                format!(
+                    "{player_1} vs {player_2}
+Your saved match is ready to resume."
+                ),
+            )
+        },
     );
-    let action = if let Some(game) = feature {
+    let actions = if let Some(game) = feature {
         let id = game.id.clone();
-        primary("home-resume", "Resume", Glyph::Play, move |s, tx| {
-            s.show(&id, None, false)?;
-            tx.scroll_to_y("bbk-scroll", 0.);
-            tx.focus("board", true);
-            Ok(())
-        })
+        let review = id.clone();
+        row()
+            .gap(10.)
+            .flex_wrap()
+            .child(primary(
+                "home-resume",
+                "Resume match",
+                Glyph::Play,
+                move |s, tx| {
+                    s.show(&id, None, false)?;
+                    tx.scroll_to_y("bbk-scroll", 0.);
+                    tx.focus("board", true);
+                    Ok(())
+                },
+            ))
+            .child(secondary(
+                "home-review",
+                "View in Studio",
+                Glyph::ArrowUpRight,
+                move |s, tx| {
+                    s.show(&review, None, true)?;
+                    tx.scroll_to_y("bbk-scroll", 0.);
+                    tx.focus("board", true);
+                    Ok(())
+                },
+            ))
     } else {
-        primary("home-new", "New match", Glyph::Plus, |s, tx| {
+        row().child(primary("home-new", "New match", Glyph::Play, |s, tx| {
             s.configure(None, tx);
             Ok(())
-        })
+        }))
     };
-    let size = if compact { 38. } else { 54. };
+    let margin = if compact { 20. } else { 36. };
     let hero = col()
         .key("bbk-home-cover")
-        .size(w, h)
-        .radius(12.)
-        .clip_rounded(12.)
-        .child(shell::hero(Glyph::Bbk, w, h).absolute(0., 0.))
+        .size(width, hero_height)
+        .radius(18.)
+        .clip_rounded(18.)
+        .border(1., theme::hex("#2A4350"))
+        .child(shell::hero(Glyph::Bbk, width, hero_height).absolute(0., 0.))
         .child(
             col()
                 .w_full()
                 .h_full()
-                .justify_end()
-                .padding(if compact { 14. } else { 32. })
-                .gap(if compact { 14. } else { 20. })
+                .padding(margin)
+                .gap(if compact { 12. } else { 16. })
+                .child(label(kicker, 12., 720.).color(shell::gold()).wrap())
+                .child(label(headline, if compact { 44. } else { 64. }, 760.).role("heading"))
+                .child(label(detail, if compact { 15. } else { 18. }, 450.).wrap())
+                .child(rune::el().grow(1.))
+                .child(actions)
+                .child(rune::el().grow(1.))
                 .child(
-                    col()
-                        .gap(7.)
+                    row()
+                        .self_start()
+                        .center_y()
+                        .gap(8.)
+                        .padding(9.)
+                        .radius(8.)
+                        .fill(theme::hex("#102632"))
+                        .border(1., theme::hex("#264554"))
                         .child(
-                            text(kicker)
-                                .font(rune::TextStyle {
-                                    size: 11.,
-                                    weight: 720.,
-                                    tracking: 1.45,
-                                    ..theme::kit().ty.small
-                                })
-                                .color(shell::gold()),
+                            rune::el()
+                                .size(7., 7.)
+                                .radius(4.)
+                                .fill(shell::mint())
+                                .a11y_hidden(),
                         )
-                        .child(
-                            text(headline)
-                                .role("heading")
-                                .font(rune::TextStyle {
-                                    size,
-                                    weight: 760.,
-                                    tracking: -1.3,
-                                    line_height: size * 1.1,
-                                    ..theme::kit().ty.body_medium
-                                })
-                                .color(theme::hex("#F4F9F9")),
-                        ),
-                )
-                .child(players(bots, compact))
-                .child(action),
+                        .child(label("Local play · Offline", 13., 690.)),
+                ),
         );
-    let mut play = col()
-        .grow(1.)
-        .min_w(0.)
-        .pt(8.)
-        .child(label("Play", 22., 720.).role("heading"))
-        .child(rune::el().h(12.))
-        .child(tile(
-            "home-opponent",
-            "Local opponent",
-            "New match",
-            Glyph::Bot,
-            compact,
-            |s, tx| {
-                s.configure(Some(true), tx);
-                Ok(())
-            },
-        ))
-        .child(tile(
-            "home-pass",
-            "Pass and play",
-            "Two players",
-            Glyph::Operator,
-            compact,
-            |s, tx| {
-                s.configure(Some(false), tx);
-                Ok(())
-            },
-        ))
-        .child(tile(
-            "home-history",
-            "Match history",
-            "Review turns",
-            Glyph::Bbk,
-            compact,
-            |s, tx| {
-                s.history(0, false)?;
-                tx.scroll_to_y("bbk-scroll", 0.);
-                tx.focus("studio", true);
-                Ok(())
-            },
-        ));
-    if let Some(game) = feature {
-        let id = game.id.clone();
-        play = play.child(rune::el().h(22.)).child(primary(
-            "home-review",
-            "View in Studio",
-            Glyph::ArrowUpRight,
-            move |s, tx| {
-                s.show(&id, None, true)?;
-                tx.scroll_to_y("bbk-scroll", 0.);
-                tx.focus("board", true);
-                Ok(())
-            },
-        ));
-    }
-    row()
+    let choices = if width < 465. { col() } else { row() };
+    col()
         .key("bbk-home-content")
-        .w_full()
-        .px(padding)
-        .gap(gap)
+        .w(width)
+        .gap(18.)
         .child(hero)
-        .child(play)
+        .child(
+            choices
+                .gap(16.)
+                .child(tile(
+                    "home-opponent",
+                    "Local opponent",
+                    "Play against the local planner.",
+                    "Set up match",
+                    Glyph::Bot,
+                    |s, tx| {
+                        s.configure(Some(true), tx);
+                        Ok(())
+                    },
+                ))
+                .child(tile(
+                    "home-pass",
+                    "Pass and play",
+                    "Two players on one device.",
+                    "Set up match",
+                    Glyph::Workstation,
+                    |s, tx| {
+                        s.configure(Some(false), tx);
+                        Ok(())
+                    },
+                ))
+                .child(tile(
+                    "home-history",
+                    "Match history",
+                    "Review previous turns.",
+                    "Review history",
+                    Glyph::Studio,
+                    |s, tx| {
+                        s.history(0, false)?;
+                        tx.scroll_to_y("bbk-scroll", 0.);
+                        tx.focus("home", true);
+                        Ok(())
+                    },
+                )),
+        )
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child(
+                    label("Classic V4 · 14 × 14 · Noon start", 14., 450.)
+                        .color(theme::hex(theme::TEXT_SECONDARY)),
+                )
+                .child(rune::el().grow(1.))
+                .child(
+                    label("Moves save automatically.", 14., 450.)
+                        .color(theme::hex(theme::TEXT_SECONDARY)),
+                ),
+        )
 }

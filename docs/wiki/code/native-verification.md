@@ -43,7 +43,7 @@ python3 scripts/fleetworks_verify.py native-ui --agent \
   --output .agent-scratch/native-ui/brain-review
 ```
 
-Check the workstation sources and Applications library separately. Work must contain only Today, Inbox and Studio. Confirm that selecting a source neither starts a game nor activates collection. Verify play and monitoring in the standalone windows.
+Check Venture My apps and the Workstation Data source collections separately. The Workstation navigation offers Today, Data, Actors, Jobs and System. Confirm that opening a source preserves its authorization and leaves the game and monitoring state idle. Verify play and consented collection in the standalone windows.
 
 ```sh
 python3 scripts/fleetworks_verify.py native-ui --agent \
@@ -115,6 +115,13 @@ Record commands, nonzero test counts, inspected artifacts and separate
 platform results. A pre-change capture cannot close an R3 case.
 
 ## Read the evidence correctly
+
+When reviewing the numbered Venture screen pairs, record the PDF page, baseline
+Rune scene, target revision and inspected capture dimensions. The prospective panel
+shows a layout and the baseline panel shows an earlier build with its own fixture
+values. Compare the same state where possible, and explain any unavailable feature
+or differing data. Follow with production input and focus checks, then installed
+launcher/IPC, package manifest and signing checks on the supported platforms.
 
 The manifest records source SHA/dirty state, pinned Rune revision, toolchain,
 physical/process architecture, target mode, Cargo.lock and executable hashes,

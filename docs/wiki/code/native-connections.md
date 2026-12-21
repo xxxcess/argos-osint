@@ -53,6 +53,8 @@ The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) 
 
 Open **Settings → Workstation → Computer resources** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. A companion with resource admission reads the saved settings from its private state directory while it runs. Computer shows **Applying at next checkpoint** while existing grants exceed the new allowance. Earlier companions read the settings at their next start. The Distributed operator manages capacity on the server.
 
+On installations with optional workstation packs, **Review packs** in Settings opens the Embedded and Assistant section in Venture Downloads. Reviewing packs does not start the transfer or the Embedded backend.
+
 | Setting | What the companion budgets |
 | --- | --- |
 | CPU | A share of logical CPU capacity, expressed in millicores after the shared control reserve. |

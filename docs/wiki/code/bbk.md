@@ -22,13 +22,17 @@ block rollback until the two histories can be reconciled.
 
 ## Open BBK
 
-In Venture, choose **Applications → BBK**. Install the player if needed and choose **Launch**. Select **New game** for Classic, **Resume** for an active game or **BBK Studio** for recorded matches. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline. Laboratory and training tools are separate from the consumer player.
+Select **BBK** on the Venture product rail. If BBK is missing, use its Venture detail to install it. If BBK is running, the rail brings that window forward.
+
+On the BBK landing page, **New match**, **Local opponent** and **Pass and play** open Classic setup. Choose **Human** or **Local planner** for each unit and select **Start Classic**. **Resume match** loads the latest authorized live revision, and **View in Studio** opens replay for that same match. **Match history** lists local saves with their timestamps and separate resume and review actions. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline. Laboratory and training use separate tools.
+
+BBK keeps the suite rail and Settings entry while the board and game controls remain in its display. Inbox and Assistant open an explanation and a typed Workstation handoff. BBK move explanations use saved local receipts. On compact windows, **Narration & turns** opens local details and the context controls sit below the game inspector.
 
 For analysis in Venture, choose **Workstation → Studio** and select authorized BBK data. The [source adapter](dataset-analysis.md) exposes session summaries and selected closed-turn fields. Play and replay stay in BBK.
 
 ## Rules
 
-Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Legacy Control history is read-only.
+The standalone player starts **Classic V4** at noon, with per-unit Human or Local planner controllers. Earlier clients can create V3 games through the companion by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Legacy Control history is read-only.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
@@ -74,7 +78,9 @@ The documented V2 calibration missed the 45–55% mirror initiative target and s
 
 ## Movement and AP spending in the client
 
-The following client controls, model setup and timeline details describe the earlier combined Embedded player. For the standalone window, see [Open BBK](#open-bbk).
+The standalone Classic board shows the active unit’s visible and remembered squares, public structures and legal movement targets. Select a square with the pointer or focus the board and use the arrow keys. The inspector shows the projected controller, health, shield, action points and available commands. **End turn** advances the current authorized live turn. **Confirm move** and **Cancel** appear for eligible commands when confirmation is enabled. Controller choices are made during setup.
+
+The earlier combined Embedded player used the following controls.
 
 - Movement and turn controls sit below the board. Circles mark Player 1, rounded squares mark Player 2 and a bright outline marks the active unit. On compact screens turn details stack below the controls.
 - Drag from the active unit to trace a path cell by cell. The panel shows `Path N AP of M` live (Knight free step included). Units block the trace and it stops at the AP budget. Releasing never moves.
@@ -85,6 +91,8 @@ The following client controls, model setup and timeline details describe the ear
 A third Knight attack is rejected with `attack_limit` and spends nothing. The client disables **Attack** with that reason, and the planner never proposes a third attack.
 
 ## Auto pilot
+
+The standalone **Local planner** runs offline and uses the engine’s observations and legal action checks. For the earlier Embedded player, use the setup and operator procedures below.
 
 Toggle **Auto pilot** per unit during setup. The companion reports its startup configuration in the app catalog. Setup shows Fleetworks MoE, the legacy checkpoint, Planner only or an unknown pack status for older companions. The worker validates the checkpoint on first use. Check replay for the source of each decision. The Embedded companion prefers Fleetworks MoE for V4 when the hybrid model pack is installed. Its shared encoder and combined dense and routed decision head rank eligible actions from the acting unit’s observations and the public environment. The engine validates and commits one action before the worker advances that unit’s memory. BBK receipts identify the actual model and checkpoint for learned decisions.
 
@@ -126,6 +134,10 @@ The `bbk-trainer` command records V4 transitions using the same observation and 
 
 ## Timeline frames
 
+In standalone BBK, the replay inspector shows the current saved revision, permission-filtered Public or unit perspectives, and links to recorded turns. Use **First**, **Previous**, **Next** when available, and **Latest** to navigate saved revisions. A missing revision is identified as a recording gap. Completed matches show the engine’s outcome and offer replay or a new setup.
+
+The earlier combined Embedded timeline supports the workflows below.
+
 The timeline shows recorded turn-end frames. **Public** shows both sides at each recorded turn end and includes public events and Auto pilot identity and source. V4 player playback uses the acting unit’s closed-turn observation and projected events. Legacy player timelines also step individual events by replaying the recorded effects into the view.
 
 The replay shows the saved clock alongside the board. The position panel uses up to six recent snapshots for the selected turn’s unit, including the selected turn itself. Missing snapshots and positions outside the selected perspective appear as gaps. Board marks stop at the first gap. Recorded squares show where the unit appeared at the end of those turns.
@@ -133,6 +145,8 @@ The replay shows the saved clock alongside the board. The position panel uses up
 Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. The position panel sits beside the board when space permits. Compact windows place the full turn details below the playback area. **Focus board** keeps playback controls in view. Switching perspective clears the previous projection and restores the selected recorded turn when available. **Back to BBK** returns to the launcher without sending a game action.
 
 ### Why this move?
+
+Standalone BBK's **Why this move?** shows the recorded decision receipt when the selected perspective is allowed to see it. The action log and board stay in the same window while you read it.
 
 The live inspector and replay use the same local formatter. **Why this move?** reads the unit’s recorded observation, action points, source and selected plan. It checks the session, turn, revision, ruleset, unit and viewer before showing a comparison. It opens no chat and never waits for a language model. The formatter identifies missing reasons and labels a recorded planner fallback. Raw policy scores carry no likelihood interpretation.
 
@@ -147,4 +161,4 @@ Open **Laboratory** from the sessions list or replay to inspect an offline compa
 - `bbk-trainer` tests and the BBK observation simulation workflow exercise the pure engine and deterministic observation policy used by the companion.
 - `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
 - `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
-- Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 1280×800 and 640×480.
+- Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 640×480, 1280×800 and 1440×844. The midnight fixture adds a 1364×1024 capture at scale 2. No real saves or suite IPC are used in these captures.

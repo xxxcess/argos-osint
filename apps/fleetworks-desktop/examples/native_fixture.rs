@@ -1619,6 +1619,9 @@ mod native {
                 ("analysis-spectrum", |state| {
                     analysis_scene(state, "spectrum")
                 }),
+                ("analysis-laboratory", |state| {
+                    analysis_scene(state, "laboratory")
+                }),
                 ("analysis-sentinel", |state| {
                     analysis_scene(state, "sentinel")
                 }),
@@ -1734,6 +1737,11 @@ mod native {
                 ("redesign-models", redesign_scenes::models),
                 ("redesign-jobs", redesign_scenes::jobs),
                 ("redesign-setup", redesign_scenes::setup),
+                ("setup-embedded-stopped", |state| {
+                    redesign_scenes::setup(state);
+                    state.backend_kind = BackendKind::Local;
+                    state.connection.origin = TextEdit::new("local://embedded");
+                }),
                 ("pairing-idle", redesign_scenes::pairing_idle),
                 ("pairing-waiting", redesign_scenes::pairing_waiting),
                 (

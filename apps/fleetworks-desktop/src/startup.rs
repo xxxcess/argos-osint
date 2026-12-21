@@ -1056,6 +1056,11 @@ impl State {
         let show_status = views::shows_workstation_status(self);
         let focus = match self.startup.return_focus {
             Some("inbox-toggle") if self.inbox_available() => "inbox-toggle",
+            Some("today-setup")
+                if show_status && self.connection.status == ConnectionStatus::Disconnected =>
+            {
+                "today-setup"
+            }
             Some("nav-setup") if !self.connected() => "nav-setup",
             Some(views::WORKSTATION_CONNECTION_TOGGLE) if show_status => {
                 views::WORKSTATION_CONNECTION_TOGGLE

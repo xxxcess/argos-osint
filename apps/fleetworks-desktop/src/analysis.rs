@@ -1003,10 +1003,21 @@ impl State {
     pub(crate) fn close_analysis_product(&mut self, tx: &mut Tx) {
         self.analysis.retry_run = None;
         if matches!(self.analysis.profile, Load::Ready(_)) {
+            let catalog_opener = self
+                .analysis
+                .show_all_products
+                .then(|| self.analysis.current_lens())
+                .flatten()
+                .map(|lens| format!("analysis-choose-{}-open", lens.id()));
             self.analysis.data = Some(DataPage::Profile);
             self.analysis.stage();
             self.refresh_dataset_profile();
-            tx.focus("analysis-data-back", tx.focus_visible());
+            if let Some(opener) = catalog_opener {
+                tx.scroll_into_view(opener.clone());
+                tx.focus(opener, tx.focus_visible());
+            } else {
+                tx.focus("analysis-data-back", tx.focus_visible());
+            }
         } else {
             self.close_analysis_data(tx);
         }
@@ -1658,6 +1669,39 @@ impl State {
         }
     }
 
+    pub(crate) fn laboratory_full_run_available(&self) -> bool {
+        self.analysis_can_run()
+            && self.analysis.profile_completed()
+            && self.analysis.scope.is_some()
+            && !self.analysis.submitting
+            && !self.analysis.job_reading
+            && !self.analysis.run.as_ref().is_some_and(active)
+    }
+
+    pub(crate) fn open_laboratory_run_all(&mut self, tx: &mut Tx) {
+        if self.analysis.data != Some(DataPage::Profile)
+            || !self.analysis.show_all_products
+            || !self.laboratory_full_run_available()
+        {
+            return;
+        }
+        self.open_analysis_product(Lens::Spectrum, false, tx);
+        if self.analysis.current_lens() == Some(Lens::Spectrum) {
+            self.confirm_full_analysis();
+        }
+    }
+
+    fn confirm_full_analysis(&mut self) {
+        if !self.analysis.target_confirmed {
+            // A measure chosen for another lens never implies an Oracle target.
+            if let Some(scope) = &mut self.analysis.scope {
+                scope.target_field = None;
+            }
+        }
+        self.analysis.confirmation = true;
+        self.reveal_control("analysis-full-confirmation");
+    }
+
     pub(crate) fn submit_analysis_run(&mut self, mode: RunMode) {
         if !self.analysis_can_run()
             || self.analysis.submitting
@@ -1691,14 +1735,7 @@ impl State {
             self.analysis.retry_run = None;
         }
         if mode == RunMode::Full && !self.analysis.confirmation {
-            if !self.analysis.target_confirmed {
-                // The measure for these lenses never implies an Oracle target.
-                if let Some(scope) = &mut self.analysis.scope {
-                    scope.target_field = None;
-                }
-            }
-            self.analysis.confirmation = true;
-            self.reveal_control("analysis-full-confirmation");
+            self.confirm_full_analysis();
             return;
         }
         self.analysis.confirmation = false;
@@ -2083,6 +2120,55 @@ mod tests {
             mods: rune::Mods::default(),
         });
         runtime.frame(0.5);
+    }
+
+    #[test]
+    fn laboratory_opens_the_gated_full_run_confirmation_for_the_same_source() {
+        let mut runtime = runtime("laboratory", (1280.0, 800.0));
+        assert!(runtime.find("analysis-laboratory").is_some());
+        assert!(runtime.find("analysis-laboratory-finding").is_some());
+        assert!(runtime.find("analysis-laboratory-receipts").is_some());
+        let original = runtime.state.analysis.scope.clone().expect("fixture scope");
+        press(&mut runtime, "analysis-laboratory-run-all");
+        assert_eq!(
+            runtime.state.analysis.data,
+            Some(DataPage::Lens(Lens::Spectrum))
+        );
+        assert!(runtime.state.analysis.confirmation);
+        let scope = runtime
+            .state
+            .analysis
+            .scope
+            .as_ref()
+            .expect("retained scope");
+        assert_eq!(scope.dataset, original.dataset);
+        assert_eq!(scope.revision, original.revision);
+        assert!(runtime.state.analysis.last_request.is_none());
+        assert!(runtime.find("analysis-full-confirm").is_some());
+        press(&mut runtime, "analysis-app-back");
+        assert!(runtime.find("analysis-laboratory").is_some());
+    }
+
+    #[test]
+    fn laboratory_rejects_run_all_without_interactive_submission_permission() {
+        let mut runtime = runtime("laboratory", (640.0, 480.0));
+        runtime.update(|state, tx| {
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .permissions
+                .retain(|permission| {
+                    *permission != fleetworks_contracts::context::Permission::SubmitInteractive
+                });
+            state.open_laboratory_run_all(tx);
+        });
+        runtime.frame(0.5);
+        assert_eq!(runtime.state.analysis.data, Some(DataPage::Profile));
+        assert!(runtime.find("analysis-laboratory").is_some());
+        assert!(runtime.find("analysis-full-confirm").is_none());
+        assert!(runtime.state.analysis.last_request.is_none());
     }
 
     #[test]

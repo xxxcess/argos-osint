@@ -56,6 +56,7 @@ pub(crate) mod build;
 mod counts;
 mod exploration;
 mod guide;
+mod laboratory;
 pub(crate) mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -118,51 +119,6 @@ fn glyph_label(icon: &'static Icon, label: El, kit: &Kit) -> El {
         .min_w(0.0)
         .child(rune::icon(icon, 15.0).color(kit.c.text_muted).a11y_hidden())
         .child(label.min_w(0.0))
-}
-
-fn lens_row(
-    state: &State,
-    lens: Lens,
-    prefix: &str,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    let (icon, purpose, requires) = identity(lens);
-    let ready_scope = state.analysis.scope.as_ref();
-    let resuming = state.analysis.current_run(lens).is_some();
-    let requirement =
-        if let Some(reason) = ready_scope.and_then(|scope| analysis::prerequisite(lens, scope)) {
-            reason
-        } else {
-            requires
-        };
-    panel(
-        rune::row()
-            .role("listitem")
-            .key(format!("{prefix}-{}", lens.id()))
-            .min_w(0.0)
-            .gap(9.0)
-            .center_y()
-            .child(avatar(icon, kit))
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(heading(lens.label(), kit))
-                    .child(quiet(format!("{purpose} · {requirement}"), kit).wrap()),
-            )
-            .child(
-                ActionButton::new(if resuming { "Resume" } else { "Open" })
-                    .key(format!("{prefix}-{}-open", lens.id()))
-                    .icon(&icons::CHEVRON_RIGHT)
-                    .on_press_tx(move |state: &mut State, tx| {
-                        state.open_analysis_product(lens, false, tx)
-                    })
-                    .build(kit, preferences, None),
-            ),
-        preferences,
-    )
 }
 
 pub(crate) fn source_analyze(
@@ -735,10 +691,20 @@ fn profile_progress(
     kit: &Kit,
 ) -> El {
     let id = profile.job_id.clone();
-    let count = format!(
-        "{} profiled",
-        count_with_total(profile.rows_profiled, profile.total_rows, "row")
-    );
+    let rows = counts::grouped_count(profile.rows_profiled);
+    let count = match profile.total_rows {
+        Some(total) if total > 0 => {
+            format!("{rows} of {} rows profiled", counts::grouped_count(total),)
+        }
+        _ => format!("{rows} rows profiled"),
+    };
+    let (status, tone) = match profile.status {
+        RunStatus::Queued => ("Profile queued", StatusTone::Info),
+        RunStatus::Running => ("Profiling stored data", StatusTone::Accent),
+        RunStatus::Completed => ("Profile complete", StatusTone::Ok),
+        RunStatus::Failed => ("Profile failed", StatusTone::Err),
+        _ => ("Profile stopped", StatusTone::Neutral),
+    };
     let mut report = rune::col()
         .key("analysis-workspace-progress")
         .gap(7.0)
@@ -748,19 +714,8 @@ fn profile_progress(
                 .gap(7.0)
                 .center_y()
                 .flex_wrap()
-                .child(
-                    heading(
-                        match profile.status {
-                            RunStatus::Queued => "Profile queued",
-                            RunStatus::Running => "Profiling stored data",
-                            RunStatus::Completed => "Profile complete",
-                            RunStatus::Failed => "Profile failed",
-                            _ => "Profile stopped",
-                        },
-                        kit,
-                    )
-                    .wrap(),
-                )
+                .child(ui_components::status_pill(status, None, tone, kit))
+                .child(rune::el().grow(1.0))
                 .child(
                     quiet(count, kit)
                         .key("analysis-profile-count")
@@ -807,7 +762,7 @@ fn profile_progress(
             kit,
         ));
     }
-    panel(report, preferences)
+    report
 }
 
 fn profile_columns(
@@ -819,7 +774,7 @@ fn profile_columns(
     let mut columns = rune::col().gap(6.0).w_full().child(disclosure_header(
         "analysis-profile-columns",
         &icons::MODELS,
-        format!("Columns · {}", profile.columns.len()),
+        format!("All {} columns", profile.columns.len()),
         state.analysis.fields_open,
         |state: &mut State| state.analysis.fields_open = !state.analysis.fields_open,
         kit,
@@ -847,27 +802,15 @@ fn profile_columns(
     panel(columns, preferences)
 }
 
-fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+    let size = cx.layout_size("page-content").unwrap_or([1000.0, 800.0]);
+    let compact = size[0] < 560.0;
     let actors = matches!(&state.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors);
     let refreshing = state.analysis.profile_pending();
-    let mut body = rune::col()
+    let body = rune::col()
         .key("analysis-profile")
         .w_full()
-        .gap(8.0)
-        .child(
-            data_header(state, "Dataset Studio", &icons::DATA, preferences, kit).children(
-                actors.then(|| {
-                    ActionButton::new("Refresh dataset")
-                        .key("analysis-refresh-actors")
-                        .icon(&icons::REFRESH)
-                        .finish(MetalFinish::Gunmetal)
-                        .busy(refreshing)
-                        .disabled(refreshing)
-                        .on_press(State::refresh_actor_dataset)
-                        .build(kit, preferences, None)
-                }),
-            ),
-        )
+        .gap(12.0)
         .children(state.analysis.profile_refresh_error.as_ref().map(|error| {
             line(format!("Could not refresh the dataset. {error}"), kit)
                 .role("alert")
@@ -881,88 +824,128 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
     let dataset = match &state.analysis.profile {
         Load::Ready(dataset) => dataset,
         Load::Failed(error) => {
-            return body.child(status_retry(
-                "analysis-profile-error",
-                error,
-                "Retry dataset",
-                State::retry_analysis_profile,
-                preferences,
-                kit,
-            ));
+            return body
+                .child(data_header(
+                    state,
+                    "Dataset Studio",
+                    &icons::DATA,
+                    preferences,
+                    kit,
+                ))
+                .child(status_retry(
+                    "analysis-profile-error",
+                    error,
+                    "Retry dataset",
+                    State::retry_analysis_profile,
+                    preferences,
+                    kit,
+                ));
         }
         _ => {
-            return body.child(
-                quiet("Opening dataset…", kit)
-                    .key("analysis-profile-loading")
-                    .role("status"),
-            );
+            return body
+                .child(data_header(
+                    state,
+                    "Dataset Studio",
+                    &icons::DATA,
+                    preferences,
+                    kit,
+                ))
+                .child(
+                    quiet("Opening dataset…", kit)
+                        .key("analysis-profile-loading")
+                        .role("status"),
+                );
         }
     };
-    body = body.child(
-        rune::row()
-            .min_w(0.0)
-            .gap(9.0)
-            .center_y()
-            .child(avatar(source_kind(&dataset.key).0, kit))
-            .child(
-                rune::col()
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .gap(2.0)
-                    .child(
-                        heading(dataset.title.clone(), kit)
-                            .key("analysis-profile-title")
-                            .role("heading")
-                            .wrap(),
-                    )
-                    .child(quiet(profile_summary(dataset), kit).wrap())
-                    .child(
+    if state.analysis.show_all_products {
+        return body.child(laboratory::view(state, dataset, size[0], preferences, kit));
+    }
+
+    let mut summary = quiet(profile_summary(dataset), kit).wrap();
+    if let Some(rows) = dataset.row_count {
+        summary = quiet(
+            format!(
+                "{} · {} {} · {}",
+                source_kind(&dataset.key).1,
+                counts::grouped_count(rows),
+                if rows == 1 { "record" } else { "records" },
+                count_label(dataset.fields.len() as u64, "field"),
+            ),
+            kit,
+        )
+        .wrap();
+    }
+    let header = rune::row()
+        .center_y()
+        .gap(12.0)
+        .flex_wrap()
+        .w_full()
+        .child(
+            rune::col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(4.0)
+                .child(
+                    crate::presentation::lesson_heading(&dataset.title, kit)
+                        .key("analysis-profile-title")
+                        .role("heading")
+                        .wrap(),
+                )
+                .child(
+                    rune::row().gap(7.0).flex_wrap().child(summary).child(
                         quiet(format!("Revision {}", dataset.revision), kit)
                             .key("analysis-profile-revision")
                             .wrap(),
                     ),
-            ),
-    );
-
-    let mut manual = rune::col()
-        .gap(6.0)
-        .min_w(0.0)
-        .w_full()
-        .child(disclosure_header(
-            "analysis-profile-analyze",
-            &icons::APPS,
-            "Choose analysis".to_owned(),
-            state.analysis.show_all_products,
-            |state: &mut State| {
-                state.analysis.show_all_products = !state.analysis.show_all_products
-            },
+                ),
+        )
+        .children(actors.then(|| {
+            ActionButton::new("Refresh dataset")
+                .key("analysis-refresh-actors")
+                .icon(&icons::REFRESH)
+                .finish(MetalFinish::Gunmetal)
+                .busy(refreshing)
+                .disabled(refreshing)
+                .on_press(State::refresh_actor_dataset)
+                .build(kit, preferences, None)
+        }))
+        .child(back_button(
+            state.analysis_data_back_label(),
+            "analysis-data-back",
+            State::close_analysis_data,
+            preferences,
             kit,
         ));
-    if state.analysis.show_all_products {
-        let list = Lens::ALL.into_iter().fold(
-            rune::col().gap(5.0).min_w(0.0).w_full().role("list"),
-            |list, lens| list.child(lens_row(state, lens, "analysis-choose", preferences, kit)),
-        );
-        manual = manual.child(list);
-    }
-    let manual = panel(manual, preferences);
+    let mut body = body.child(header);
+    let laboratory = laboratory::entry(state, preferences, kit);
     match &state.analysis.workspace {
         Load::Ready(profile) => {
-            body = body.child(profile_progress(
+            let report = profile_progress(
                 profile,
                 state.analysis.workspace_error.as_deref(),
                 preferences,
                 kit,
-            ));
+            );
             if profile.status == RunStatus::Completed {
-                body = body.child(guide::view(state, profile, preferences, kit));
-            }
-            body = body.child(profile_columns(state, profile, preferences, kit));
-            if state.analysis_exploration_available() {
-                body = body.child(exploration::entry(preferences, kit));
+                body = body.child(profile_stages(kit)).child(guide::view(
+                    state,
+                    profile,
+                    compact,
+                    report,
+                    preferences,
+                    kit,
+                ));
+            } else {
+                body = body.child(panel(report, preferences));
             }
             body.child(studio_products(state, &profile.products, preferences, kit))
-                .child(manual)
+                .child(profile_columns(state, profile, preferences, kit))
+                .children(
+                    state
+                        .analysis_exploration_available()
+                        .then(|| exploration::entry(preferences, kit)),
+                )
+                .child(laboratory)
         }
         Load::Failed(error) => body
             .child(status_retry(
@@ -977,11 +960,33 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 preferences,
                 kit,
             ))
-            .child(manual),
+            .child(laboratory),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
-            .child(manual),
+            .child(laboratory),
     }
+}
+
+fn profile_stages(kit: &Kit) -> El {
+    rune::row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .role("group")
+        .label("Guided analysis stages")
+        .children(
+            [
+                ("Ingest", Some(&icons::CHECK), StatusTone::Ok, "Complete"),
+                ("Understand", None, StatusTone::Accent, "Current"),
+                ("Explore", None, StatusTone::Neutral, "Next"),
+                ("Verify", None, StatusTone::Neutral, "After exploration"),
+                ("Products", None, StatusTone::Neutral, "After verification"),
+            ]
+            .map(|(stage, icon, tone, status)| {
+                ui_components::status_pill(stage, icon, tone, kit)
+                    .label(format!("{stage} · {status}"))
+            }),
+        )
 }
 
 fn opening_job(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

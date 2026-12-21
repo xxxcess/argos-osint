@@ -218,10 +218,18 @@ fn assert_job_toolbar_action(runtime: &Runtime<State>, key: &str) {
     let [toolbar_left, toolbar_top, toolbar_width, toolbar_height] = bounds("job-logs-toolbar");
     let [group_left, _, group_width, _] = bounds("job-logs-actions");
     let [_, logs_top, _, _] = bounds("jobs-logs-body");
-    assert!(back_left + back_width <= action_left);
-    assert!((action_top + action_height / 2.0 - back_top - back_height / 2.0).abs() <= 1.0);
+    let [_, progress_top, _, progress_height] = bounds("job-recorded-progress");
+    if progress_top < logs_top {
+        assert!(back_top + back_height <= progress_top);
+        assert!(progress_top + progress_height <= action_top + 1.0);
+        assert!(action_left >= group_left);
+        assert!(group_left + group_width <= toolbar_left + toolbar_width + 1.0);
+    } else {
+        assert!(back_left + back_width <= action_left);
+        assert!((action_top + action_height / 2.0 - back_top - back_height / 2.0).abs() <= 1.0);
+        assert!((group_left + group_width - toolbar_left - toolbar_width).abs() <= 1.0);
+    }
     assert!(action_left + action_width <= group_left + group_width + 1.0);
-    assert!((group_left + group_width - toolbar_left - toolbar_width).abs() <= 1.0);
     assert!(toolbar_top + toolbar_height <= logs_top + 1.0);
     assert_eq!(action_height, 44.0);
     let action_path = format!("{}/", element(key).path);

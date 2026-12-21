@@ -6,8 +6,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use chrono::DateTime;
+use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::ReadinessCheck;
+use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
 use rune::Cx;
 use rune::El;
@@ -141,40 +143,50 @@ pub(crate) fn view(
     health_notice: Option<El>,
 ) -> El {
     if state.connection.status == crate::connection::ConnectionStatus::Disconnected {
-        return rune::col()
-            .key(SCROLL)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        let compact = cx
+            .layout_size("page-content")
+            .is_none_or(|[width, height]| width < 620.0 || height < 520.0);
+        let recovery = rune::col()
+            .key(HEALTH)
+            .role("region")
+            .label("Health · Backend offline")
+            .w_full()
+            .min_h(if compact { 0.0 } else { 340.0 })
+            .gap(12.0)
+            .py(if compact { 14.0 } else { 28.0 })
+            .px(16.0)
             .center()
+            .child(crate::views::empty_banner(
+                &icons::WORKSTATION,
+                StatusTone::Cyan,
+            ))
+            .child(crate::views::task_heading("You’re offline", kit).role("heading"))
+            .child(quiet(
+                "Connect a workstation to see activity and health checks.",
+                kit,
+            ))
             .child(
+                material::primary_action(
+                    Button::new("Open workstation setup").on_press_tx(|state: &mut State, tx| {
+                        state.open_workstation_setup_from(Some("today-setup"), tx)
+                    }),
+                    kit,
+                )
+                .key("today-setup"),
+            )
+            .child(quiet("BBK can run offline when installed.", kit));
+        return crate::views::scroll(
+            rune::col().items_center().child(
                 rune::col()
-                    .key(HEALTH)
-                    .role("region")
-                    .label("Health · Backend offline")
+                    .w_full()
+                    .max_w(940.0)
                     .gap(12.0)
-                    .padding(20.0)
-                    .center()
-                    .child(crate::views::empty_banner(
-                        &icons::WORKSTATION,
-                        StatusTone::Cyan,
-                    ))
-                    .child(crate::views::heading("You’re offline", kit))
-                    .child(quiet(
-                        "Connect a workstation to see activity and health checks.",
-                        kit,
-                    ))
-                    .children(health_notice)
-                    .child(
-                        material::primary_action(
-                            Button::new("Open workstation setup").on_press_tx(
-                                |state: &mut State, tx| {
-                                    state.open_workstation_setup_from(Some("today-setup"), tx)
-                                },
-                            ),
-                            kit,
-                        )
-                        .key("today-setup"),
-                    ),
-            );
+                    .child(crate::views::task_heading("Today", kit).role("heading"))
+                    .child(quiet("No workstation connection is available.", kit))
+                    .child(material::responsive_card(recovery, compact, preferences)),
+            ),
+            SCROLL,
+        );
     }
     let content_width = cx
         .layout_size("page-content")
@@ -236,6 +248,10 @@ pub(crate) fn view(
     } else {
         health
     };
+    let wide = content_width >= SIDE_BY_SIDE_WIDTH;
+    let service_health = (wide && !healthy && !details_open)
+        .then(|| service_health(state, kit))
+        .flatten();
     let health_panel = material::glass_panel(
         rune::col()
             .key(HEALTH)
@@ -243,15 +259,22 @@ pub(crate) fn view(
             .label(format!("Health · {health}"))
             .w_full()
             .min_w(0.0)
-            .padding(12.0)
-            .gap(8.0)
+            .padding(14.0)
+            .gap(9.0)
+            .children(needs_catalog.then(|| {
+                ui_components::status_pill(
+                    "Attention needed",
+                    Some(&icons::ALERT),
+                    StatusTone::Warn,
+                    kit,
+                )
+                .self_start()
+            }))
             .child(
-                rune::row()
+                rune::col()
                     .key("today-health-header")
                     .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
+                    .gap(5.0)
                     .child(
                         rune::row()
                             .grow(1.0)
@@ -265,35 +288,46 @@ pub(crate) fn view(
                             )
                             .child(crate::views::task_heading(title, kit).grow(1.0).min_w(0.0)),
                     )
-                    .children(quick_action.map(|action| {
-                        action
-                            .variant(ButtonVariant::Ghost)
-                            .icon(&icons::CHEVRON_RIGHT)
-                            .build(kit)
-                            .key("today-next-action")
+                    .children(needs_catalog.then(|| {
+                        quiet("Import actor records to make local search available.", kit).wrap()
                     }))
-                    .children(state.connected().then(|| {
-                        Button::new(if details_open {
-                            "Hide checks"
-                        } else {
-                            "Health details"
-                        })
-                        .variant(ButtonVariant::Ghost)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            if details_open {
-                                state.workstation_status.health_open = false;
-                                state.workstation_status_checks_open = false;
-                            } else {
-                                state.expand_today_health(tx);
-                            }
-                        })
-                        .build(kit)
-                        .key(HEALTH_DETAILS)
-                        .expanded(details_open)
-                    })),
+                    .child(
+                        rune::row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .flex_wrap()
+                            .children(quick_action.map(|action| {
+                                material::primary_action(action.icon(&icons::CHEVRON_RIGHT), kit)
+                                    .key("today-next-action")
+                            }))
+                            .children(state.connected().then(|| {
+                                Button::new(if details_open {
+                                    "Hide checks"
+                                } else {
+                                    "Health details"
+                                })
+                                .variant(ButtonVariant::Ghost)
+                                .on_press_tx(move |state: &mut State, tx| {
+                                    if details_open {
+                                        state.workstation_status.health_open = false;
+                                        state.workstation_status_checks_open = false;
+                                    } else {
+                                        state.expand_today_health(tx);
+                                    }
+                                })
+                                .build(kit)
+                                .key(HEALTH_DETAILS)
+                                .expanded(details_open)
+                            })),
+                    ),
             )
             .children(health_notice)
-            .children((!details_open).then(|| ticks::view(state, kit)).flatten())
+            .children(
+                (!details_open && service_health.is_none())
+                    .then(|| ticks::view(state, kit))
+                    .flatten(),
+            )
             .children(details_open.then(|| {
                 crate::readiness_cards::today_checks(
                     state,
@@ -307,9 +341,8 @@ pub(crate) fn view(
         preferences,
     );
     let active = active_work(state, !healthy, preferences, kit);
-    let mut resume = continue_working(state, preferences, kit);
-    let attention = needs_attention(state, !healthy, preferences, kit);
-    let wide = content_width >= SIDE_BY_SIDE_WIDTH;
+    let resume = continue_working(state, preferences, kit);
+    let attention = needs_attention(state, !healthy, preferences, kit, service_health);
     let work = if wide {
         match (active, attention) {
             (Some(active), Some(attention)) => {
@@ -318,15 +351,13 @@ pub(crate) fn view(
             (active, attention) => active.or(attention),
         }
     } else {
-        let resume = resume.take();
-        (attention.is_some() || resume.is_some() || active.is_some()).then(|| {
+        (attention.is_some() || active.is_some()).then(|| {
             rune::col()
                 .w_full()
                 .min_w(0.0)
                 .gap(GAP)
-                .children(attention)
-                .children(resume)
                 .children(active)
+                .children(attention)
         })
     };
     let height = cx
@@ -355,11 +386,7 @@ pub(crate) fn view(
         if !state.workstation_status.activity_open {
             recent = recent.child(crate::workstation_activity::preview(state, kit));
         }
-        let recent = material::glass_panel(recent, preferences);
-        match resume {
-            Some(resume) => dashboard_row(content_width, resume, recent),
-            None => recent.w_full(),
-        }
+        material::glass_panel(recent.w_full(), preferences)
     } else {
         activity
     };
@@ -385,8 +412,11 @@ pub(crate) fn view(
                 .pt(CONTENT_TOP_PADDING)
                 .pb(12.0)
                 .gap(GAP)
+                .child(crate::views::task_heading("Today", kit))
+                .child(quiet("Work, recent activity and readiness", kit).wrap())
                 .child(health_panel)
                 .children(work)
+                .children(resume)
                 .children(
                     (!healthy || count > 0 || state.workstation_status.activity_open)
                         .then_some(activity),
@@ -398,13 +428,14 @@ pub(crate) fn view(
 }
 
 fn dashboard_row(width: f32, left: El, right: El) -> El {
-    let column = (width - GAP) / 2.0;
+    let content = width - GAP;
+    let work_width = content * 0.62;
     rune::row()
         .w_full()
         .gap(GAP)
         .items_start()
-        .child(left.w(column).min_w(0.0).shrink())
-        .child(right.w(column).min_w(0.0).shrink())
+        .child(left.w(work_width).min_w(0.0).shrink())
+        .child(right.w(content - work_width).min_w(0.0).shrink())
 }
 
 impl State {
@@ -425,19 +456,72 @@ fn continue_working(state: &State, preferences: ViewPreferences, kit: &Kit) -> O
         if let crate::app::Load::Ready(datasets) = &state.analysis.datasets {
             for dataset in datasets.iter().take(3) {
                 let key = dataset.key.clone();
+                let (source_icon, opener) = match &key {
+                    DatasetKey::Actors => (&icons::PERSON, "today-resume-actors".to_owned()),
+                    DatasetKey::Bbk { session_id } => (
+                        &icons::BBK,
+                        session_id.as_ref().map_or_else(
+                            || "today-resume-bbk".to_owned(),
+                            |id| format!("today-resume-bbk-{id}"),
+                        ),
+                    ),
+                    DatasetKey::Csv { id } => (&icons::DATA, format!("today-resume-csv-{id}")),
+                    _ => continue,
+                };
+                let return_key = opener.clone();
+                let open = move |state: &mut State, tx: &mut Tx| {
+                    if !state.analysis_supported() {
+                        return;
+                    }
+                    state.open_analysis_profile(key.clone(), tx);
+                    state.set_workspace_return(WorkspaceRoute::Today, return_key.clone());
+                };
+                let keyboard = open.clone();
                 cards.push(
-                    Button::new(format!("{} · Dataset", dataset.title))
-                        .variant(ButtonVariant::Ghost)
-                        .icon(&icons::DATA)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            use crate::workspace_navigation::WorkspaceRoute;
-                            state.open_analysis_profile(key.clone(), tx);
-                            state.set_workspace_return(
-                                WorkspaceRoute::Today,
-                                "workstation-continue".into(),
-                            );
-                        })
-                        .build(kit),
+                    rune::row()
+                        .key(opener)
+                        .role("button")
+                        .label(format!("{} · Dataset", dataset.title))
+                        .min_w(136.0)
+                        .grow(1.0)
+                        .min_h(54.0)
+                        .padding(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(kit.c.surface_raised)
+                        .hover(kit.c.hover)
+                        .focusable(true)
+                        .focus_ring(2.0, 2.0, kit.c.border_focus)
+                        .child(
+                            rune::icon(source_icon, 15.0)
+                                .color(StatusTone::Accent.fg())
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            rune::col()
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .gap(3.0)
+                                .child(crate::views::heading(&dataset.title, kit).wrap_anywhere())
+                                .child(quiet("Dataset", kit))
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            rune::icon(&icons::CHEVRON_RIGHT, 13.0)
+                                .color(kit.c.icon_muted)
+                                .a11y_hidden(),
+                        )
+                        .on_press_tx(open)
+                        .on_key(move |state: &mut State, event, tx| {
+                            if !activation_key(event) {
+                                return false;
+                            }
+                            if !tx.key_repeat() {
+                                keyboard(state, tx);
+                            }
+                            true
+                        }),
                 );
             }
         }
@@ -450,7 +534,14 @@ fn continue_working(state: &State, preferences: ViewPreferences, kit: &Kit) -> O
                 .radius(12.0)
                 .gap(6.0)
                 .child(crate::views::heading("Continue working", kit))
-                .child(rune::col().w_full().min_w(0.0).gap(6.0).children(cards)),
+                .child(
+                    rune::row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .children(cards),
+                ),
             preferences,
         )
     })
@@ -753,11 +844,60 @@ fn open_attention_inbox(state: &mut State, tx: &mut Tx) {
     state.open_triage_filter(crate::inbox::TriageFilter::Attention, tx);
 }
 
+fn service_health(state: &State, kit: &Kit) -> Option<El> {
+    if !state.permission(Permission::ReadBackend) {
+        return None;
+    }
+    let readiness = crate::startup_checks::scoped_readiness(state)?;
+    let mut rows = [
+        ReadinessCheckId::ActorCatalog,
+        ReadinessCheckId::ActorSearch,
+        ReadinessCheckId::Gateway,
+    ]
+    .into_iter()
+    .filter_map(|id| {
+        readiness
+            .checks
+            .iter()
+            .find(|check| check.id == id && state.readiness_check_applies(check))
+    })
+    .peekable();
+    rows.peek()?;
+    Some(
+        rune::col()
+            .key("today-service-health")
+            .w_full()
+            .gap(5.0)
+            .px(8.0)
+            .pt(4.0)
+            .child(crate::views::heading("Service health", kit).role("heading"))
+            .children(rows.map(|check| {
+                let (caption, tone) = crate::readiness_cards::compact_check_status(
+                    check,
+                    state.readiness_check_fresh(check),
+                );
+                rune::row()
+                    .key(format!("today-check-{}", check.id.as_str()))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        quiet(crate::readiness_cards::title(check.id), kit)
+                            .grow(1.0)
+                            .min_w(100.0),
+                    )
+                    .child(ui_components::status_pill(caption, None, tone, kit))
+            })),
+    )
+}
+
 fn needs_attention(
     state: &State,
     show_empty: bool,
     preferences: ViewPreferences,
     kit: &Kit,
+    service_health: Option<El>,
 ) -> Option<El> {
     let mut panel = rune::col()
         .key(ATTENTION)
@@ -768,6 +908,7 @@ fn needs_attention(
         .padding(PANEL_PADDING)
         .gap(4.0)
         .radius(12.0)
+        .children(service_health)
         .child(
             rune::row()
                 .w_full()
@@ -1020,6 +1161,18 @@ fn job_row(job: &ActivityJob, observed: &str, preferences: ViewPreferences, kit:
                 .a11y_hidden(),
         );
     }
+    summary = summary.child(
+        quiet(
+            if job.status_only {
+                "View job status"
+            } else {
+                "Open run monitor"
+            },
+            kit,
+        )
+        .color(StatusTone::Info.fg())
+        .a11y_hidden(),
+    );
     let job_id = job.id.clone();
     let row_key = format!("workstation-active-job-{job_id}");
     let select_job = move |state: &mut State| {
@@ -1050,6 +1203,7 @@ fn job_row(job: &ActivityJob, observed: &str, preferences: ViewPreferences, kit:
         .gap(8.0)
         .center_y()
         .radius(8.0)
+        .fill(kit.c.surface_raised)
         .hover(kit.c.layer_02)
         .child(ui_components::status_dot(tone, preferences))
         .child(summary)

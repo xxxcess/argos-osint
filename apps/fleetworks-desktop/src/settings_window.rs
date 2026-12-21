@@ -1719,10 +1719,39 @@ fn pairing_sheet(
         .children(draft.error.map(|error| hint(error, kit).role("alert")));
     if draft.submitted && !snapshot.pairing_paused {
         if let PairingStage::Waiting(challenge) = &snapshot.pairing {
+            let origin = draft.origin.text.clone();
+            let request = challenge.pairing_id.clone();
+            let scope = snapshot.scope.clone();
+            let copy = ActionButton::new("Copy code")
+                .key("settings-pairing-copy-code")
+                .finish(MetalFinish::Gunmetal)
+                .on_press_tx(move |state: &mut SettingsWindowState, tx| {
+                    if state.snapshot.scope != scope
+                        || state.snapshot.pairing_paused
+                        || !state
+                            .pairing_draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.submitted && draft.origin.text == origin)
+                    {
+                        return;
+                    }
+                    if let PairingStage::Waiting(current) = &state.snapshot.pairing {
+                        if current.pairing_id == request {
+                            tx.copy(current.approval_code.clone());
+                        }
+                    }
+                })
+                .build(kit, preferences, None);
             body = body
-                .child(hint(format!("Pairing ID · {}", challenge.pairing_id), kit))
-                .child(hint(
-                    format!("Approval code · {}", challenge.approval_code),
+                .child(
+                    crate::views::heading("Request approval from your operator", kit)
+                        .role("heading"),
+                )
+                .child(crate::views::pairing_approval_card(
+                    &challenge.approval_code,
+                    &challenge.pairing_id,
+                    copy,
+                    preferences,
                     kit,
                 ))
                 .child(hint(

@@ -18,17 +18,7 @@ use crate::visual_primitives::{self, Segment, CYAN, GOLD};
 
 const PAGE: usize = 6;
 
-pub(super) fn number(count: u64) -> String {
-    let digits = count.to_string();
-    let mut result = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
-}
+pub(in crate::analysis_views) use crate::analysis_views::counts::grouped_count as number;
 
 fn readout(value: String, label: &str, accent: &str, kit: &Kit) -> El {
     rune::col()

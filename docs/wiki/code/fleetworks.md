@@ -16,6 +16,8 @@ Distributed Linux domain services share the network datastore. Jobs exclusively 
 
 **Today** summarizes workstation health and offers actions for issues that need attention. Expand the checks to see issues first. Use the dots below the row to page through the remaining checks. **Needs attention** shows up to three authorized issues, alongside **Active work** on wide windows and stacked on compact ones. **Continue working** restores authorized targets. Expand **Recent activity** to see retained changes. **Inbox** tracks explicit source review independently of notice unread state. Select a source again to clear the filter. The loaded total includes all sources. With `studio.reviews.v2`, the queue restores reopened findings and keeps the run reminder until every reviewable finding is accounted for. Older companions and incomplete review pages retain a reminder when the remaining count is unknown. Use **Jobs** for a scoped run, progress and logs.
 
+Wide Jobs uses aligned Name, App, State and Details columns, while compact layouts keep grouped rows. The run monitor shows recorded progress and the available guarded actions above Logs. Actor connections and dossier views keep the authorized source and selected record visible. Switch between the relationship graph and the accessible list without losing the selection.
+
 Open [Studio](dataset-analysis.md) to analyze datasets, authorized BBK session data and Vigil observations. Use the **BBK** or **Vigil** product tab to launch either standalone app for play, observation or replay. Fresh results keep the Inspector closed. Select evidence or an authorized contextual action to open it, with a named return when the Inspector needs the full pane.
 
 ## Build and connect the native app

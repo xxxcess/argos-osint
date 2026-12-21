@@ -89,57 +89,55 @@ fn records(actor: &ActorDossier) -> Vec<Record<'_>> {
     .collect()
 }
 
-pub(super) fn counts(actor: &ActorDossier, kit: &Kit) -> El {
-    let mut row = rune::row()
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(quiet("Loaded", kit));
-    let mut mix = Vec::new();
-    for (label, count, kind) in [
-        ("claim", actor.claims.len(), Kind::Claim),
-        ("brief mention", actor.briefs.len(), Kind::Mention),
-        ("inference", actor.inferences.len(), Kind::Inference),
-    ] {
-        mix.push(crate::visual_primitives::Segment {
-            key: match kind {
-                Kind::Claim => "claims",
-                Kind::Mention => "mentions",
-                Kind::Inference => "inferences",
-            },
-            label: kind.label(),
+pub(super) fn summary(actor: &ActorDossier, overview: bool, kit: &Kit) -> El {
+    let groups = [
+        ("claims", "claim", actor.claims.len(), Kind::Claim),
+        (
+            "mentions",
+            "brief mention",
+            actor.briefs.len(),
+            Kind::Mention,
+        ),
+        (
+            "inferences",
+            "inference",
+            actor.inferences.len(),
+            Kind::Inference,
+        ),
+    ];
+    let counts = groups.map(|(_, noun, count, _)| crate::views::count_label(count as u64, noun));
+    let detail = quiet(counts.join(" · "), kit).key("actor-evidence-counts");
+    let summary = rune::col().w_full().min_w(0.0).gap(6.0);
+    if groups.iter().all(|(_, _, count, _)| *count == 0) {
+        return summary.child(detail);
+    }
+    let mix = groups.map(
+        |(key, noun, count, kind)| crate::visual_primitives::Segment::<State> {
+            key,
+            label: noun,
             count: count as u64,
-            color: kind.tone().fg(),
+            color: if overview && kind == Kind::Claim {
+                StatusTone::Info.fg()
+            } else {
+                kind.tone().fg()
+            },
             activate: None,
-        });
-        row = row.child(status_pill(
-            crate::views::count_label(count as u64, label),
-            None,
-            kind.tone(),
-            kit,
-        ));
+        },
+    );
+    let bar = crate::visual_primitives::proportional_bar(
+        "actor-evidence-mix",
+        "Loaded evidence entries",
+        &mix,
+        kit,
+    )
+    .h(if overview { 13.0 } else { 6.0 })
+    .description(counts.join(", "))
+    .clip_rounded(4.0);
+    if overview {
+        summary.child(bar).child(detail)
+    } else {
+        summary.child(detail).child(bar)
     }
-    if mix.iter().filter(|s| s.count > 0).count() < 2 {
-        return row;
-    }
-    rune::col()
-        .w_full()
-        .min_w(0.0)
-        .gap(5.0)
-        .child(row)
-        .child(crate::visual_primitives::proportional_bar(
-            "actor-evidence-mix",
-            "Loaded evidence entries",
-            &mix,
-            kit,
-        ))
-        .child(
-            quiet(
-                "Each segment counts entries by type. Several entries can share one source.",
-                kit,
-            )
-            .wrap(),
-        )
 }
 
 pub(super) fn view(
@@ -168,9 +166,12 @@ pub(super) fn view(
                 .wrap_anywhere(),
             );
     }
-    body = body.child(counts(actor, kit));
+    body = body.child(summary(actor, false, kit));
     if rows.is_empty() {
-        return body.child(quiet("No recorded connections in this dossier. Check the source and coverage in Dossier.",kit).key("actor-links-empty"));
+        return body.child(
+            quiet("No recorded connections in this dossier. Check the source and coverage in Overview.", kit)
+                .key("actor-links-empty"),
+        );
     }
     if timeline {
         rows.sort_by_key(|row| std::cmp::Reverse(row.date));
@@ -184,26 +185,30 @@ pub(super) fn view(
     let selected = &rows[position];
     let start = position / PAGE * PAGE;
     let end = (start + PAGE).min(rows.len());
-    let show_map = !timeline && !brief && width >= 390.0;
+    let can_show_map = !timeline && !brief && width >= 390.0;
+    let show_map = can_show_map && !selection.list;
     let mut controls = rune::row().gap(6.0).flex_wrap().center_y();
     if timeline {
         controls = controls.child(quiet("Newest recorded first · undated records follow", kit));
-    } else if show_map {
-        for (label, list) in [("Map", false), ("List", true)] {
-            controls = controls.child(
-                control(
-                    &format!("actor-links-{label}"),
-                    label,
-                    selection.list == list,
-                    kit,
-                )
-                .on_press(move |state: &mut State| state.brain.studio.list = list),
-            );
-        }
     }
-    controls =
-        controls.child(quiet(format!("{}–{} of {}", start + 1, end, rows.len()), kit).grow(1.0));
+    let view_switch = || {
+        let (key, label, next) = if show_map {
+            ("actor-links-List", "View as list", "actor-links-Map")
+        } else {
+            ("actor-links-Map", "View as graph", "actor-links-List")
+        };
+        control(key, label, false, kit).on_press_tx(move |state: &mut State, tx| {
+            state.brain.studio.list = show_map;
+            tx.scroll_into_view(next);
+            tx.focus(next, tx.focus_visible());
+        })
+    };
+    if can_show_map && !show_map {
+        controls = controls.child(view_switch());
+    }
     if rows.len() > PAGE {
+        controls = controls
+            .child(quiet(format!("{}–{} of {}", start + 1, end, rows.len()), kit).grow(1.0));
         for (label, target) in [
             ("Previous", start.checked_sub(PAGE)),
             ("Next", (end < rows.len()).then_some(end)),
@@ -219,11 +224,25 @@ pub(super) fn view(
             );
         }
     }
-    body = body.child(controls);
+    body = body
+        .children((timeline || rows.len() > PAGE || can_show_map && !show_map).then_some(controls));
     let page = &rows[start..end];
-    if show_map && !selection.list {
+    if show_map {
+        let selected_index = inspection_open.then_some(selected.index);
         return body
-            .child(map(actor, page, selected.index, width, kit))
+            .child(map(actor, page, selected_index, width, kit))
+            .child(
+                rune::row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        quiet("Each entry retains its evidence type and source.", kit)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(view_switch()),
+            )
             .children(inspection_open.then(|| inspector(selected, timeline, preferences, kit)));
     }
     let mut undated = false;
@@ -232,7 +251,7 @@ pub(super) fn view(
             undated = true;
             body = body.child(heading("Undated or invalid date", kit).key("actor-undated"));
         }
-        let active = row.index == selected.index;
+        let active = inspection_open && row.index == selected.index;
         let mut tile = button(row, active, kit)
             .w_full()
             .padding(10.0)
@@ -271,7 +290,7 @@ pub(super) fn view(
             );
         }
         body = body.child(tile);
-        if active && inspection_open {
+        if active {
             body = body.child(inspector(row, timeline, preferences, kit));
         }
     }
@@ -371,10 +390,16 @@ fn button(row: &Record<'_>, active: bool, kit: &Kit) -> El {
         .on_press(move |state: &mut State| state.brain.studio.evidence = Some(index))
 }
 
-fn map(actor: &ActorDossier, rows: &[Record<'_>], selected: usize, width: f32, kit: &Kit) -> El {
-    let node_width = (width * 0.30).min(184.0);
+fn map(
+    actor: &ActorDossier,
+    rows: &[Record<'_>],
+    selected: Option<usize>,
+    width: f32,
+    kit: &Kit,
+) -> El {
+    let node_width = (width * 0.27).min(176.0);
     let bands = rows.len().div_ceil(2);
-    let height = (bands as f32 * 70.0).max(126.0);
+    let height = (bands as f32 * 78.0).max(126.0);
     let center = [width / 2.0, height / 2.0];
     let mut shape = Shape::new();
     let mut nodes = Vec::new();
@@ -383,8 +408,9 @@ fn map(actor: &ActorDossier, rows: &[Record<'_>], selected: usize, width: f32, k
         let side_count = if left { bands } else { rows.len() / 2 };
         let x = if left { 0.0 } else { width - node_width };
         let y = height * (0.5 + (slot / 2) as f32) / side_count as f32;
-        let active = row.index == selected;
+        let active = Some(row.index) == selected;
         let ink = row.kind.tone().fg();
+        let wire = ink.alpha(if active { 1.0 } else { 0.72 });
         let line_width = if active { 2.5 } else { 1.5 };
         let at = |fraction: f32| {
             [
@@ -400,17 +426,20 @@ fn map(actor: &ActorDossier, rows: &[Record<'_>], selected: usize, width: f32, k
                     at((step as f32 + 0.55) / steps as f32),
                     line_width,
                     LineCap::Butt,
-                    ink,
+                    wire,
                 );
             }
         } else {
-            shape = shape.line(center, at(1.0), line_width, LineCap::Butt, ink);
+            shape = shape.line(center, at(1.0), line_width, LineCap::Butt, wire);
         }
         nodes.push(
             button(row, active, kit)
-                .size(node_width, 54.0)
-                .absolute(x, y - 27.0)
+                .size(node_width, 60.0)
+                .absolute(x, y - 30.0)
                 .px(7.0)
+                .gap(2.0)
+                .radius(10.0)
+                .border(if active { 2.0 } else { 1.0 }, wire)
                 .center()
                 .child(rune::text(row.kind.label()).font(kit.ty.small).color(ink))
                 .child(
@@ -434,9 +463,10 @@ fn map(actor: &ActorDossier, rows: &[Record<'_>], selected: usize, width: f32, k
         )
         .child(
             rune::col()
-                .size(node_width, 56.0)
-                .absolute(center[0] - node_width / 2.0, center[1] - 28.0)
+                .size(node_width, 62.0)
+                .absolute(center[0] - node_width / 2.0, center[1] - 31.0)
                 .px(7.0)
+                .gap(2.0)
                 .center()
                 .radius(10.0)
                 .fill(kit.c.bg_deep)
@@ -688,21 +718,20 @@ mod tests {
         click(&mut runtime, "actor-tab-Connections");
         assert!(runtime.find("actor-map").is_some());
         assert!(runtime.find("actor-evidence-mix").is_some());
-        let elements = runtime.elements();
-        for label in ["2 claims", "1 brief mention", "1 inference"] {
-            assert!(
-                elements
-                    .iter()
-                    .any(|element| element.label.as_deref() == Some(label)),
-                "missing {label} badge"
-            );
-        }
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("actor-evidence-counts")
+                && element.text.as_deref() == Some("2 claims · 1 brief mention · 1 inference")
+        }));
         assert!(runtime.find("actor-truncated").is_some());
         assert!(runtime.find("actor-gaps").is_some());
         click(&mut runtime, "actor-evidence-3");
         assert_eq!(runtime.state.brain.studio.evidence, Some(3));
         click(&mut runtime, "actor-links-List");
         assert!(runtime.find("actor-map").is_none());
+        assert_eq!(runtime.state.brain.studio.evidence, Some(3));
+        click(&mut runtime, "actor-links-Map");
+        assert!(runtime.find("actor-map").is_some());
+        assert_eq!(runtime.state.brain.studio.evidence, Some(3));
         click(&mut runtime, "actor-evidence-switch");
         assert_eq!(runtime.state.brain_facet, DossierFacet::Timeline);
         assert_eq!(runtime.state.brain.studio.evidence, Some(3));

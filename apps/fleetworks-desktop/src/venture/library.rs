@@ -228,9 +228,11 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                 ),
         );
     let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
-    let storage = (packages.peak_bytes > 0)
-        .then(|| format!("{:.1} MiB", packages.peak_bytes as f64 / 1048576.0))
-        .unwrap_or_else(|| "Unavailable".to_owned());
+    let storage = if packages.peak_bytes > 0 {
+        format!("{:.1} MiB", packages.peak_bytes as f64 / 1048576.0)
+    } else {
+        "Unavailable".to_owned()
+    };
     let metrics = [
         ("Installed version", current),
         ("Available version", available),

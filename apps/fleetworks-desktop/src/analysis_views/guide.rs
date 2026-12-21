@@ -17,6 +17,8 @@ use crate::views::line;
 use crate::views::quiet;
 use crate::visual_primitives::{self, Segment};
 
+use super::counts::grouped_count;
+
 fn coverage(key: &str, label: &str, observed: u64, remaining: u64, kit: &Kit) -> El {
     visual_primitives::proportional_bar(
         key,
@@ -41,7 +43,12 @@ fn coverage(key: &str, label: &str, observed: u64, remaining: u64, kit: &Kit) ->
     )
 }
 
-fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Kit) -> El {
+fn source(
+    profile: &DatasetProfile,
+    compact: bool,
+    state_preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let rows = profile.rows_profiled;
     let mut body = rune::col().w_full().gap(10.0);
     if rows == 0 {
@@ -54,19 +61,24 @@ fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Ki
         );
     }
     if !profile.columns.is_empty() {
-        let mut strip = rune::row()
-            .key("analysis-guide-fields")
-            .w_full()
-            .flex_wrap()
-            .gap(8.0);
-        for (index, field) in profile.columns.iter().take(4).enumerate() {
-            let mut column = rune::col()
-                .key(format!("analysis-guide-field-preview-{index}"))
-                .w(132.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(5.0)
-                .child(
+        let per_row = if compact { 1 } else { 2 };
+        let mut cards = rune::col().key("analysis-guide-fields").w_full().gap(8.0);
+        for (row, fields) in profile.columns[..profile.columns.len().min(4)]
+            .chunks(per_row)
+            .enumerate()
+        {
+            let mut tiles = rune::row().w_full().gap(10.0);
+            for (offset, field) in fields.iter().enumerate() {
+                let index = row * per_row + offset;
+                let column = rune::col()
+                    .key(format!("analysis-guide-field-preview-{index}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(3.0)
+                    .radius(8.0)
+                    .fill(kit.c.layer_01);
+                let mut title = rune::row().w_full().gap(6.0).center_y().child(
                     ActionButton::new(field.name.clone())
                         .key(format!("analysis-guide-column-{index}"))
                         .finish(MetalFinish::Gunmetal)
@@ -77,36 +89,68 @@ fn source(profile: &DatasetProfile, state_preferences: ViewPreferences, kit: &Ki
                             state.reveal_control("analysis-guide-next");
                         })
                         .build(kit, state_preferences, None)
-                        .w_full(),
+                        .grow(1.0),
                 );
-            if let Some(present) = rows.checked_sub(field.missing) {
-                column = column
-                    .child(
-                        coverage(
-                            &format!("analysis-guide-share-{index}"),
-                            &field.name,
-                            present,
-                            field.missing,
-                            kit,
+                let column = if let Some(present) = rows.checked_sub(field.missing) {
+                    let share = (u128::from(present) * 100) / u128::from(rows);
+                    let percent = if share == 0 && present != 0 {
+                        "<1%".to_owned()
+                    } else {
+                        format!("{share}%")
+                    };
+                    title = title
+                        .child(heading(percent, kit).color(theme::hex(visual_primitives::CYAN)));
+                    column
+                        .child(title)
+                        .child(
+                            coverage(
+                                &format!("analysis-guide-share-{index}"),
+                                &field.name,
+                                present,
+                                field.missing,
+                                kit,
+                            )
+                            .h(8.0),
                         )
-                        .h(12.0),
-                    )
-                    .child(quiet(format!("{present} of {rows} present"), kit).wrap());
-            } else {
-                column = column.child(quiet("Coverage unavailable", kit).wrap());
+                        .child(
+                            quiet(
+                                if field.missing == 0 {
+                                    format!("{} present", grouped_count(present))
+                                } else {
+                                    format!(
+                                        "{} present · {} missing",
+                                        grouped_count(present),
+                                        grouped_count(field.missing),
+                                    )
+                                },
+                                kit,
+                            )
+                            .wrap(),
+                        )
+                } else {
+                    column
+                        .child(title)
+                        .child(quiet("Coverage unavailable", kit).wrap())
+                };
+                tiles = tiles.child(column);
             }
-            strip = strip.child(column);
+            if fields.len() < per_row {
+                tiles = tiles.child(rune::el().grow(1.0));
+            }
+            cards = cards.child(tiles);
         }
         body = body
             .child(line("Choose a field to inspect its values and gaps.", kit).wrap())
-            .child(strip);
+            .child(cards);
     }
     if let Some(total) = profile.total_rows.filter(|total| *total >= rows) {
         body = body.child(
             quiet(
                 format!(
-                    "{rows} of {total} rows examined  ·  {} outside this profile",
-                    total - rows
+                    "{} of {} rows examined · {} outside this profile",
+                    grouped_count(rows),
+                    grouped_count(total),
+                    grouped_count(total - rows)
                 ),
                 kit,
             )
@@ -167,6 +211,8 @@ fn question(lens: Lens) -> &'static str {
 pub(super) fn view(
     state: &State,
     profile: &DatasetProfile,
+    compact: bool,
+    status: El,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -218,7 +264,7 @@ pub(super) fn view(
         );
     }
     if step == 0 {
-        card = card.child(source(profile, preferences, kit));
+        card = card.child(source(profile, compact, preferences, kit));
     } else if step == 1 {
         let index = state.analysis.guide_field.min(count - 1);
         let field = &profile.columns[index];
@@ -381,6 +427,7 @@ pub(super) fn view(
             .min_w(0.0)
             .gap(16.0)
             .padding(8.0)
+            .child(status)
             .child(crate::presentation::lesson_heading(*chapter.selected, kit))
             .child(card)
             .children((last > 0).then_some(controls)),

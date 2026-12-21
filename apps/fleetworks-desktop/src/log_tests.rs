@@ -1673,19 +1673,14 @@ fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
         if !reduced_motion {
             let elements = runtime.elements();
             let sequence = [
-                "jobs-group-running",
+                "jobs-list-columns",
                 "activity-job-fixture-job",
                 "activity-job-job-running",
-                "jobs-group-queued",
                 "activity-job-job-queued",
                 "activity-job-job-retry",
-                "jobs-group-paused",
                 "activity-job-job-paused",
-                "jobs-group-failed",
                 "activity-job-job-failed",
-                "jobs-group-completed",
                 "activity-job-job-done",
-                "jobs-group-other",
                 "activity-job-job-cancelled",
             ];
             let positions = sequence.map(|key| {

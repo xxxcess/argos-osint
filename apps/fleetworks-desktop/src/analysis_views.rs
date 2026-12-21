@@ -1098,6 +1098,10 @@ pub(crate) fn published_dialog(
     layers.extend(pickers);
 }
 
+// The chart uses a bounded plot, so a wide workspace centers the review instead
+// of passing an unsupported width and falling back to the table.
+const MAX_INLINE_PRODUCT_WIDTH: f32 = 1072.0;
+
 pub(crate) fn pinned_product_workspace(
     state: &State,
     cx: &Cx<State>,
@@ -1119,6 +1123,8 @@ pub(crate) fn pinned_product_workspace(
             .min_w(0.0)
             .min_h(0.0)
             .w_full()
+            .max_w(MAX_INLINE_PRODUCT_WIDTH + 40.0)
+            .self_center()
             .gap(10.0)
             .px(20.0)
             .pt(10.0)
@@ -1174,7 +1180,7 @@ fn product_layout(
         .unwrap_or([shell_width, shell_height - 55.0]);
     let has_inspector = modal.view == ProductView::Evidence;
     let width = if inline {
-        (workspace_width - 40.0).max(240.0)
+        (workspace_width - 40.0).clamp(240.0, MAX_INLINE_PRODUCT_WIDTH)
     } else {
         (shell_width - 36.0).clamp(240.0, 760.0)
     };

@@ -2585,7 +2585,7 @@ mod tests {
 
     #[test]
     fn ready_product_opens_and_dismisses_saved_findings_in_data() {
-        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+        for size in [(1440.0, 844.0), (1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("published-option", size);
             assert!(runtime.find("studio-pinned-result").is_none());
             press(&mut runtime, "analysis-product-pulse-open");

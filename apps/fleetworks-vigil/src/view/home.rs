@@ -331,7 +331,7 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
         rune::col().gap(13.0).pt(8.0)
             .child(title("Connect through Venture"))
             .child(note("Vigil can trace file changes and network activity. This window collects nothing and cannot read saved observations."))
-            .child(note("1. Start the Embedded backend in Venture. If needed, check Applications → Downloads for workstation packs."))
+            .child(note("1. Start Embedded in a compatible Venture installation. The self-contained Nightly omits this backend."))
             .child(note("2. Register the workspace, then launch Vigil again from Venture."))
             .child(note("Monitoring starts only after you review and confirm the scope in Vigil."))
     } else {

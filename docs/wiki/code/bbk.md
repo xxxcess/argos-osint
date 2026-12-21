@@ -2,9 +2,7 @@
 
 [Code route](index.md) · [Fleetworks](fleetworks.md) · [Storage](storage.md)
 
-BBK is a playable [Fleetworks](../concepts/product-identity.md) application and a controlled environment for policy research. Its Laboratory and trainer evidence apply to the measured game task. [Product readiness](../concepts/product-readiness.md) The combined version runs inside the Embedded companion on the companion's existing repository, namespace and database. The native client reaches it over private IPC. There are no distributed components: Distributed gateways have no Apps routes and answer 404.
-
-[![BBK app flow](../../diagrams/bbk-flow.svg)](../../diagrams/bbk-flow.html)
+[BBK](../../../apps/fleetworks-bbk) is a standalone Classic game with local saves and replay. For the earlier Embedded implementation, see the [combined player diagram](../../diagrams/bbk-flow.html). Laboratory and trainer results apply only to the measured game task. [Product readiness](../concepts/product-readiness.md)
 
 ## Independent rules and replay checks
 
@@ -22,20 +20,15 @@ connected to the registered Embedded workspace. The [handoff guide](../../../cra
 covers the private backup, retry, verification and rollback. Subsequent writes
 block rollback until the two histories can be reconciled.
 
-## Where the combined player appears
+## Open BBK
 
-| Surface | Behavior |
-| --- | --- |
-| **BBK** | From Work on a registered Embedded workstation, start or resume Classic, open a saved replay, or enter Laboratory. |
-| **Collections → BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
+In Venture, choose **Applications → BBK**. Install the player if needed and choose **Launch**. Select **New game** for Classic, **Resume** for an active game or **BBK Studio** for recorded matches. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline. Laboratory and training tools are separate from the consumer player.
 
-Use **Tab** and **Shift+Tab** to move between the available launchers. **Enter** or **Space** opens a game. **Back to BBK** returns focus to the launcher you used, or to **New game** if the saved session is no longer available. These controls work with macOS Full Keyboard Access off.
-
-The companion reports `AppPhase` through `apps_list` after probing BBK storage. The native app checks readiness periodically and shows a status message until an app is ready.
+For analysis in Venture, choose **Workstation → Studio** and select authorized BBK data. The [source adapter](dataset-analysis.md) exposes session summaries and selected closed-turn fields. Play and replay stay in BBK.
 
 ## Rules
 
-Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Saved Control games remain available in **Collections → BBK** for read-only playback.
+Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Legacy Control history is read-only.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
@@ -80,6 +73,8 @@ The v2 numbers come from the owner's rulings plus seeded self-play calibration: 
 The documented V2 calibration missed the 45–55% mirror initiative target and still showed dominant matchups. V3 aims for lower opening Banner damage and stronger area control around later defeats. Evaluate Banner 1v1 viability and overlapping fields separately from inherited V2 imbalance. Longer survival also gives a Banner more chances to accumulate ghosts, so the win rate by ghost count measures association.
 
 ## Movement and AP spending in the client
+
+The following client controls, model setup and timeline details describe the earlier combined Embedded player. For the standalone window, see [Open BBK](#open-bbk).
 
 - Movement and turn controls sit below the board. Circles mark Player 1, rounded squares mark Player 2 and a bright outline marks the active unit. On compact screens turn details stack below the controls.
 - Drag from the active unit to trace a path cell by cell. The panel shows `Path N AP of M` live (Knight free step included). Units block the trace and it stops at the AP budget. Releasing never moves.

@@ -228,7 +228,7 @@ impl Threads {
 }
 
 enum Request {
-    List { include_vigil: bool },
+    List,
     Open(QaThreadScope, QaOpenThreadRequest),
     History(QaThreadScope),
     Delete(QaDeleteThreadRequest),
@@ -360,10 +360,13 @@ impl State {
         finding_id: Option<&str>,
         tx: &mut Tx,
     ) -> bool {
+        if self.inbox_qa.excluded_source(&source.reference) {
+            return false;
+        }
         let request = QaOpenThreadRequest::new(source.reference.clone()).ok();
         let request = if let Some(finding_id) = finding_id {
             request.and_then(|request| request.with_analysis_finding(finding_id).ok())
-        } else if self.guided_inbox() && source.reference.kind != ChatSourceKind::VigilObservation {
+        } else if self.guided_inbox() {
             if self.inbox_qa.threads.opening.is_some() && !self.inbox_qa.threads.open_failed {
                 return false;
             }
@@ -784,9 +787,7 @@ impl State {
         } else if (transcript_list_open || self.shows_assistant_thread_list())
             && threads.list_read == ReadState::Needed
         {
-            Request::List {
-                include_vigil: self.supports_vigil_assistant(),
-            }
+            Request::List
         } else if transcript_list_open {
             return false;
         } else if threads.opening.is_none()
@@ -865,7 +866,7 @@ impl State {
                     !entry
                         .scope
                         .source()
-                        .is_some_and(|source| qa.retired_analysis_source(source))
+                        .is_some_and(|source| qa.excluded_source(source))
                 });
                 qa.threads.entries = entries;
                 if qa.threads.confirming_delete.as_ref().is_some_and(|target| {
@@ -1032,11 +1033,7 @@ impl GatewayEffects {
         let ui = self.ui.get()?.clone();
         let task = self.runtime.spawn(async move {
             let reply = match request {
-                Request::List { include_vigil } => Reply::List(if include_vigil {
-                    client.qa_threads_with_vigil().await
-                } else {
-                    client.qa_threads().await
-                }),
+                Request::List => Reply::List(client.qa_threads().await),
                 Request::Open(scope, request) => {
                     Reply::Open(scope, client.open_qa_thread(&request).await)
                 }
@@ -1199,7 +1196,7 @@ fn thread_row_key(scope: &QaThreadScope) -> Option<String> {
         QaThreadScope::Source { source, .. } => {
             let prefix = match source.kind {
                 ChatSourceKind::Job => "job",
-                ChatSourceKind::VigilObservation => "vigil",
+                ChatSourceKind::VigilObservation => return None,
                 _ => "readiness",
             };
             Some(format!("inbox-qa-thread-{prefix}-{}", source.id))
@@ -1227,9 +1224,6 @@ fn thread_row(
             if source.kind == ChatSourceKind::Job =>
         {
             &icons::JOBS
-        }
-        QaThreadScope::Source { source, .. } if source.kind == ChatSourceKind::VigilObservation => {
-            &icons::WATCH
         }
         QaThreadScope::Source { .. } | QaThreadScope::SourceInstance { .. } => &icons::INBOX,
         _ => return rune::row().a11y_hidden(),
@@ -1682,6 +1676,45 @@ mod tests {
         assert!(runtime.find(COMPOSER).is_none());
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert!(!runtime.state.inbox_qa.scoped_drafts.contains_key(&scope));
+    }
+
+    #[test]
+    fn legacy_vigil_threads_and_replies_stay_out_of_workstation_assistant() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        state.seed_inbox_qa_drawer_fixture();
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let source =
+            ChatSourceReference::new(ChatSourceKind::VigilObservation, "21".into()).unwrap();
+        assert!(!state.can_ask_about_inbox_source(&source));
+        let scope = QaThreadScope::Source { source };
+        let ticket = Ticket {
+            epoch: state.connection.epoch,
+            origin_revision: state.origin_revision,
+            request_revision: state.inbox_qa.threads.revision,
+        };
+        let saved = QaThread::new(QaThreadScope::General, "General".into(), 1);
+        let hidden = QaThread::new(scope.clone(), "Vigil observation #21".into(), 2);
+        state.receive_inbox_threads(
+            ticket,
+            Reply::List(Ok(vec![hidden, saved])),
+            &mut Tx::default(),
+        );
+        let qa = &mut state.inbox_qa;
+        assert_eq!(qa.threads.entries.len(), 1);
+        assert_eq!(qa.threads.entries[0].scope, QaThreadScope::General);
+        let mut turn = QaTurn::queued("saved-turn".into(), "saved-query".into(), "Status?".into());
+        turn.thread = Some(scope);
+        turn.state = QaTurnState::Answered;
+        turn.reply = Some("Retained observation".into());
+        qa.adopt(Some(turn.clone()));
+        qa.replace_history(vec![turn], 0.0);
+        assert!(qa.latest.is_none() && qa.history.turns.is_empty());
     }
 
     #[test]

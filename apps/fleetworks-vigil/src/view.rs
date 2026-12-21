@@ -481,11 +481,11 @@ fn detail(state: &WatchState, reply: &WindowReply) -> El {
                 ));
             }
         }
-        return body.child(actions.child(button(
-            "watch-ask-assistant",
-            "Ask Assistant",
-            |s, _| s.venture(Action::Assistant),
-        )));
+        return body.child(
+            actions.child(button("watch-view-studio", "View in Studio", |s, _| {
+                s.venture(Action::Studio)
+            })),
+        );
     }
     let Some(decision) = &record.decision else {
         return body.child(note("No decision was recorded for this observation."));

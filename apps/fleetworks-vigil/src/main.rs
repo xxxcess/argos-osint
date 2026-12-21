@@ -303,7 +303,7 @@ impl WatchState {
         let Some(instance) = &self.instance else {
             return;
         };
-        let record = if action == Action::Assistant {
+        let record = if action == Action::Studio {
             let Some(id) = self.selected.filter(|id| self.record(*id).is_some()) else {
                 return;
             };

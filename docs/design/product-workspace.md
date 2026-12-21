@@ -9,23 +9,22 @@ Revision 3 defines the native workspace target for macOS and Linux. Each route o
 | Destination | First view and next action | Available detail |
 | --- | --- | --- |
 | Today | A suggested next action, one mark per applicable health check, a count of current ready checks, scoped queue counts and up to three attention items. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
-| Inbox | Loaded counts distinguish attention, active and reviewed queues. The source chart and its selectable legend filter loaded items across Vigil, Studio, Jobs and workstation notices. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
-| Studio | Start with an available dataset, actor or observation. Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases show source availability first and preserve ownership. |
-| Vigil | Filtered warnings and gaps, observations and current timeline with actual collection state, freshness and coverage. | Current, Files, Network, History and Tools lenses. Inspect exact observation IDs, open interval details, review and ask from authorized source actions. |
-| BBK | Board-first Classic or replay. | Turn and clock selection, authorized perspectives, recorded decisions and Laboratory. |
+| Inbox | Loaded counts distinguish attention, active and reviewed queues. The source chart and its selectable legend filter loaded items across Studio, Jobs and workstation notices. Today and Inbox exclude BBK session data and Vigil observations. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
+| Studio | Start with an authorized dataset, actor, BBK session source or Vigil observation. Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases show source availability first and preserve ownership. |
+| Applications | Install or launch BBK and Vigil in separate windows. | Open the app’s Studio for replay. Workstation Studio keeps the source data available for analysis. |
 | Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
 | System | Collapsed group containing Jobs, Tools and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration and guarded keys. |
 | Assistant | Contextual actions on supported sources. | The shared source-scoped conversation opens from an admitted source. |
 | Settings | Secondary native window with General and Workstation tabs. General keeps display preferences collapsed. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
 
-The header logo toggles the sidebar or opens navigation in a compact window. The adjacent Workstation dropdown controls folder selection and deliberate start/stop. The toolbar keeps one command entry, Host Pulse, the notification bell, the Settings cog immediately to its right and a contextual Inspector toggle. Cmd/Ctrl+1–5 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
+The header logo toggles the sidebar or opens navigation in a compact window. The adjacent Workstation dropdown controls folder selection and deliberate start/stop. The toolbar keeps one command entry, Host Pulse, the notification bell, the Settings cog immediately to its right and a contextual Inspector toggle. Cmd/Ctrl+1–3 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
 
 ## Scope and continuity
 
 - Revalidate a selected target by authority, registration, source and revision before private detail appears. Preserve same-scope position, drafts and focus through normal navigation and return. Clear privileged presentation state when authority changes.
 - Keep notice unread, human review, verification and publication separate. Deduplicate review by exact source and update it after backend acknowledgement. Cases keep their ordered references, including safe expired or unavailable states.
 - A timeline distinguishes an exact observation from an aggregate interval. It keeps per-stream sequence and actual timestamps and gaps. A bounded graph preserves the meanings of recorded, shared and candidate relationships. Source limits, unavailable measures and stale reads remain visible.
-- Attach Assistant only to supported authorized sources. Evidence remains available independently of inference. Reopen a matching exact finding or observation conversation; display source and revision/run or observation ID throughout. Preserve general starters, explicit source actions and existing work confirmation.
+- Attach Assistant only to supported authorized sources. Evidence remains available independently of inference. Reopen a matching finding conversation and display its source, revision and run throughout. Vigil observations open in Studio only. Preserve general starters, explicit source actions and existing work confirmation.
 
 ## Measured layouts
 

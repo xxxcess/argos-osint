@@ -41,7 +41,6 @@ impl TriageFilter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
-    Vigil,
     Studio,
     Jobs,
     Notice,
@@ -50,7 +49,6 @@ enum Source {
 impl Source {
     fn label(self) -> &'static str {
         match self {
-            Self::Vigil => "Vigil",
             Self::Studio => "Studio",
             Self::Jobs => "Jobs",
             Self::Notice => "Workstation",
@@ -59,7 +57,6 @@ impl Source {
 
     fn icon(self) -> &'static rune::Icon {
         match self {
-            Self::Vigil => &crate::icons::WATCH,
             Self::Studio => &crate::icons::DATA,
             Self::Jobs => &crate::icons::JOBS,
             Self::Notice => &crate::icons::WORKSTATION,
@@ -69,7 +66,6 @@ impl Source {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    Watch(u64),
     Finding(FindingRef),
     Product(String),
     Job(String),
@@ -99,7 +95,6 @@ struct Row {
 impl Row {
     fn key(&self) -> String {
         match &self.target {
-            Target::Watch(id) => format!("inbox-triage-watch-{id}"),
             Target::Finding(reference) => {
                 format!(
                     "inbox-triage-finding-{}:{}",
@@ -114,7 +109,6 @@ impl Row {
 
     fn primary(&self) -> &str {
         match self.target {
-            Target::Watch(_) => "Investigate",
             Target::Finding(_) | Target::Product(_) => "Review",
             Target::Job(_) => "Open job",
             Target::Notice(_) => "Open notice",
@@ -167,27 +161,11 @@ impl State {
         let mut rows = Vec::new();
         if filter != TriageFilter::Active {
             let reviewed = filter == TriageFilter::Reviewed;
-            let warnings = if reviewed {
-                self.reviewed_watch_warnings().collect::<Vec<_>>()
-            } else {
-                self.unreviewed_watch_warnings().collect::<Vec<_>>()
-            };
-            rows.extend(warnings.into_iter().map(|warning| {
-                Row {
-                    target: Target::Watch(warning.id),
-                    source: Source::Vigil,
-                    title: format!("Vigil observation #{}", warning.id),
-                    detail: warning.warning.clone().unwrap_or_default(),
-                    age: i64::try_from(warning.at_ms)
-                        .ok()
-                        .and_then(chrono::DateTime::from_timestamp_millis)
-                        .map(|time| time.format("%b %-d · %H:%M UTC").to_string()),
-                    review: Some(reviewed),
-                }
-            }));
             rows.extend(
                 self.studio_reviews()
-                    .filter(|review| review.reviewed == reviewed)
+                    .filter(|review| {
+                        review.reviewed == reviewed && super::inbox_finding(&review.finding)
+                    })
                     .map(|review| Row {
                         target: Target::Finding(review.finding.clone()),
                         source: Source::Studio,
@@ -227,8 +205,7 @@ impl State {
                         age: None,
                         review: None,
                     })
-                } else if filter == TriageFilter::Attention
-                    && self.can_review_inbox_analysis_job(&job.id)
+                } else if filter == TriageFilter::Attention && self.inbox_review_available(&job.id)
                 {
                     let title = match self.missing_studio_reviews(&job.id) {
                         Some(0) => return None,
@@ -260,7 +237,7 @@ impl State {
                         age: Some(age_label(self.clock, item.at)),
                         review: None,
                     }),
-                    Topic::Watch(_) | Topic::Job(_) => None,
+                    Topic::Job(_) => None,
                 }
             }));
         }
@@ -353,9 +330,6 @@ impl State {
         let opener = row.key();
         self.select_queue_target(target.clone());
         match target {
-            Target::Watch(id) => {
-                self.open_retained_watch_observation(id, &opener, tx);
-            }
             Target::Finding(reference) => {
                 self.open_workspace_route(WorkspaceRoute::Studio, tx);
                 self.set_workspace_return(WorkspaceRoute::Inbox, opener.clone());
@@ -369,7 +343,7 @@ impl State {
                 );
             }
             Target::Product(id) => {
-                if self.can_review_inbox_analysis_job(&id) {
+                if self.inbox_review_available(&id) {
                     self.open_workspace_route(WorkspaceRoute::Studio, tx);
                     self.set_workspace_return(WorkspaceRoute::Inbox, opener.clone());
                     self.review_inbox_analysis_job(&id, opener, tx);
@@ -386,9 +360,9 @@ impl State {
 
     fn mark_queue_target(&mut self, target: Target) -> bool {
         match target {
-            Target::Watch(id) => self.review_triage_watch(id),
             Target::Finding(finding)
-                if self.permission(Permission::SubmitInteractive)
+                if super::inbox_finding(&finding)
+                    && self.permission(Permission::SubmitInteractive)
                     && self
                         .studio_reviews()
                         .any(|review| review.finding == finding && !review.reviewed) =>
@@ -456,16 +430,6 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
         .filter(|row| row.source == Source::Notice)
         .count();
     let segments = [
-        Segment {
-            key: "vigil",
-            label: "Vigil",
-            color: crate::theme::hex(visual_primitives::CYAN),
-            count: rows
-                .iter()
-                .filter(|row| row.source == Source::Vigil)
-                .count() as u64,
-            activate: Some(|state, tx| state.set_triage_source(Some(Source::Vigil), tx)),
-        },
         Segment {
             key: "studio",
             label: "Studio",
@@ -665,7 +629,7 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                 match queue.filter {
                     TriageFilter::Attention => (
                         "Nothing awaiting review",
-                        "New warnings, findings and workstation notices appear here.",
+                        "New findings and workstation notices appear here.",
                         &crate::icons::CHECK,
                     ),
                     TriageFilter::Active => (
@@ -675,7 +639,7 @@ pub(crate) fn triage_page(state: &State, preferences: ViewPreferences, kit: &Kit
                     ),
                     TriageFilter::Reviewed => (
                         "No reviewed items loaded",
-                        "Findings and warnings you mark reviewed appear here.",
+                        "Findings you mark reviewed appear here.",
                         &crate::icons::INBOX,
                     ),
                 }
@@ -817,7 +781,6 @@ fn queue_row(state: &State, row: &Row, preferences: ViewPreferences, kit: &Kit) 
     if selected {
         let mark_label = match &target {
             Target::Notice(_) => Some("Mark read"),
-            Target::Watch(id) if state.can_review_triage_watch(*id) => Some("Mark reviewed"),
             Target::Finding(_)
                 if row.review == Some(false) && state.permission(Permission::SubmitInteractive) =>
             {
@@ -899,14 +862,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::studio::{Review, ReviewSummary};
+
+    fn finding(dataset: DatasetKey) -> FindingRef {
+        FindingRef::new(dataset, "r1".into(), "job".into(), "finding".into())
+    }
 
     #[test]
     fn selecting_a_source_label_filters_loaded_inbox_rows() {
         let mut state = crate::tests::registered_fixture();
-        state.seed_watch_fixture("app");
         crate::inbox::seed_drawer(&mut state.inbox, state.clock);
         state.inbox.open = false;
         state.open_workspace_route(WorkspaceRoute::Inbox, &mut Tx::default());
+        state.fixture_review_queue(vec![ReviewSummary::new(
+            Review::new(finding(DatasetKey::Actors)),
+            "Actor finding".into(),
+        )]);
         let mut runtime = rune::Runtime::new(
             state,
             crate::app::view,
@@ -917,14 +889,14 @@ mod tests {
         runtime.frame(0.0);
         runtime.frame(0.1);
         let (x, y) = runtime
-            .find("inbox-source-label-vigil")
-            .expect("Vigil legend");
+            .find("inbox-source-label-studio")
+            .expect("Studio legend");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.2);
-        assert!(runtime.state.inbox.triage.source == Some(Source::Vigil));
+        assert!(runtime.state.inbox.triage.source == Some(Source::Studio));
         assert!(runtime.find("inbox-source-split").is_some());
-        let (x, y) = runtime.find("inbox-source-label-vigil").unwrap();
+        let (x, y) = runtime.find("inbox-source-label-studio").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.25);
@@ -935,36 +907,43 @@ mod tests {
     }
 
     #[test]
-    fn inspecting_or_focusing_an_observation_leaves_review_to_the_source_acknowledgement() {
+    fn app_records_never_create_inbox_rows_or_review_actions() {
         let mut state = crate::tests::registered_fixture();
         state.seed_watch_fixture("app");
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .permissions
+            .push(Permission::SubmitInteractive);
         state.open_workspace_route(WorkspaceRoute::Inbox, &mut Tx::default());
-        let id = state
-            .unreviewed_watch_warnings()
-            .next()
-            .expect("synthetic warning")
-            .id;
-        let target = Target::Watch(id);
-        state.select_queue_target(target.clone());
-        assert!(state
-            .queue_rows(TriageFilter::Attention)
-            .iter()
-            .any(|row| row.target == target));
-        assert!(!state
-            .queue_rows(TriageFilter::Reviewed)
-            .iter()
-            .any(|row| row.target == target));
-
-        let unread_before = state.inbox.unread();
-        assert!(state.mark_queue_target(target.clone()));
-        assert!(!state
-            .queue_rows(TriageFilter::Attention)
-            .iter()
-            .any(|row| row.target == target));
-        assert!(state
-            .queue_rows(TriageFilter::Reviewed)
-            .iter()
-            .any(|row| row.target == target));
-        assert_eq!(state.inbox.unread(), unread_before);
+        let reference = finding(DatasetKey::Bbk {
+            session_id: Some("private-session".into()),
+        });
+        for reviewed in [false, true] {
+            let mut review = Review::new(reference.clone());
+            review.reviewed = reviewed;
+            state.fixture_review_queue(vec![ReviewSummary::new(review, "Private finding".into())]);
+            assert!(state.studio_reviews().any(|r| r.finding == reference));
+            assert!(!state.mark_queue_target(Target::Finding(reference.clone())));
+            for filter in [TriageFilter::Attention, TriageFilter::Reviewed] {
+                for row in state.queue_rows(filter) {
+                    assert!(!matches!(row.target, Target::Finding(_)));
+                    assert!(!row.title.contains("Private finding"));
+                }
+            }
+        }
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(runtime.find("inbox-source-label-vigil").is_none());
+        let labels = runtime.accessibility_json().to_string();
+        assert!(!labels.contains("Vigil observation"));
+        assert!(!labels.contains("Private finding"));
     }
 }

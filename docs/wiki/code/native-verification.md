@@ -43,6 +43,15 @@ python3 scripts/fleetworks_verify.py native-ui --agent \
   --output .agent-scratch/native-ui/brain-review
 ```
 
+Check the workstation sources and Applications library separately. Work must contain only Today, Inbox and Studio. Confirm that selecting a source neither starts a game nor activates collection. Verify play and monitoring in the standalone windows.
+
+```sh
+python3 scripts/fleetworks_verify.py native-ui --agent \
+  --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
+  --scene venture-applications --scene venture-bbk --scene venture-vigil --scene venture-bundled \
+  --size 1280x800 --size 640x480 --output .agent-scratch/native-ui/suite-review
+```
+
 An additional scripted actor-selection case, alongside that scene's baseline:
 
 ```sh
@@ -94,9 +103,9 @@ Review entering and leaving context at both sizes, including after a resize.
 | Shell, Today and Inbox | All destination groups, disconnected recovery, scoped queue and unread counts, capped attention and continuation, quiet live arrivals, and focus restoration. Verify review only changes on acknowledgement. Check J/K, Enter and E in the queue and while focus belongs to input, dialog, chart or composer. |
 | Studio and durable review | Restart and paging, retry and conflict, owner isolation, stable finding/observation identities, revoked or expired member states, and exact return to originating result. Measure that a fresh result has one canvas and a closed Inspector. |
 | Visual selection | Pointer and keyboard selection across supported representations, matching exact-source evidence and table/list fallback, available-only values, stream ordering and actual coverage gaps. Follow compact Back and verify critical qualifiers with panes closed. |
-| Vigil and Assistant | Exact observation versus interval, permission loss and expiration, old capability behavior, same-thread reopen, distinct observation identity, stale response fencing, evidence with inference off, explicit retry and collection controls. |
+| Studio and standalone apps | Confirm that Today and Inbox exclude BBK sessions and Vigil observations. Check **View in Studio** for the exact observation, permission loss and expiration. Verify that Assistant neither opens nor lists Vigil threads and that collection remains under standalone Vigil controls. |
 | Secondary Settings and pairing | Real window open/focus/hide/reopen and main exit, isolated draft before request, valid focus transfer, explicit storage recovery, scoped reconnect and real platform secret-store behavior. |
-| Library, System and BBK | All route entries and existing operations, compact scroll and disclosure behavior, accurate unavailable states, BBK replay and authorized perspectives. |
+| Library, System and BBK | All route entries and existing operations, compact scroll and disclosure behavior, accurate unavailable states, standalone BBK replay and authorized perspectives. |
 | Appearance | Visible source-order keyboard focus and 2px ring, long critical text wrapping, bounded table scroll, opaque/reduced-motion state parity, and inspected production images and accessibility trees. |
 
 Exercise startup, unavailable/degraded and loading states. Include clean

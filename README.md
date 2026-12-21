@@ -18,7 +18,7 @@ The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines 
 
 Choose your operating system and processor on the [download page](https://xxxcess.github.io/noziro/). Choose **Download Venture nightly** for a self-contained preview. On macOS 14 or later, open the DMG and drag Venture into Applications. Apple has not notarized this preview. On Linux x86_64 with glibc 2.39 or later, open the downloaded file with Python 3 and Tk, or run `python3 <downloaded-file>.run --install` as your regular user.
 
-Open **Applications** in Venture. Choose **Install** for BBK or Vigil, then **Open**. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. Keep the combined desktop for Embedded and Assistant. If the page still shows **Download nightly** with build 2054, that download is the older combined desktop.
+Open **Applications** in Venture. Choose **Install** for BBK or Vigil, then **Launch**. Use **Focus** to return to a running app. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. Keep the combined desktop for Embedded and Assistant. If the page still shows **Download nightly** with build 2054, that download is the older combined desktop.
 
 ### macOS with Embedded
 
@@ -87,7 +87,7 @@ Select **Distributed** in **Setup Gateway**, enter `http://127.0.0.1:18091` and 
 
 Rerun the start command to apply edited Compose settings. To inspect or stop the backend, use the same command prefix with `ps`, `logs --follow` or `down` in place of `up --no-build --pull never --detach --wait`. Stop preserves backend data. For concurrent deployments, run `up --name <other> --api-port <port>` (an existing repo-root `compose.env` stays untouched) and use that deployment's matching env file and project. [Full deployment guide](deploy/README.md#isolated-native-backend-review)
 
-Venture, the six terminal clients and the legacy `argos` executable are retired. Their historical evidence remains available in the [retirement disposition](docs/archive/cli-retirement.md). Backend service executables and administrative support tools remain supported.
+The six terminal clients and the legacy `argos` executable are retired. Their historical evidence remains available in the [retirement disposition](docs/archive/cli-retirement.md). Backend service executables and administrative support tools remain supported.
 
 ### Collect articles with Atlas
 
@@ -95,13 +95,15 @@ Provision provider credentials, the Atlas worker, private NLP and a Rust-BERT mo
 
 ## Applications and services
 
+In Venture, **Work** contains **Today**, **Inbox** and **Studio**. Open **Studio** to analyze authorized BBK session data and Vigil observations. Use **Applications** to launch either app in its own window. Each app has its own Studio for replay.
+
 | Area | What you can do |
 | --- | --- |
 | DB Setup | Confirm actor seeding and search-index build. Follow the job through reader-visible completion. |
 | Native Data | Ingest and manage CSV sources in Embedded. Search the actor index, browse collections, and read dossiers on a supporting backend. |
 | Dataset Studio | Inspect a dataset's profile, build a supported finding, and reopen the verified publication with source evidence. [Dataset Intelligence](docs/wiki/code/dataset-analysis.md) |
 | Fleetworks Vigil | Review local observations, coverage and findings that need attention. [Vigil scope and availability](docs/wiki/concepts/product-identity.md#vigil) |
-| BBK | Start or resume a game from Apps, review saved sessions in Studio, and use the offline Laboratory for policy research. [BBK](docs/wiki/code/bbk.md) |
+| BBK | Play Classic offline and review saved matches in BBK Studio. [BBK](docs/wiki/code/bbk.md) |
 | OSINT Tools and Model Assignments | Read service/provider cards, provision keys and edit supported model routing with confirmed revisions. |
 | Workstation Status and Setup Gateway | Inspect identity, readiness and backend resources. Start Embedded or pair and reconnect to Distributed. |
 | Jobs & Logs | Read the bounded workstation queue and selected-job safe operational summaries. |

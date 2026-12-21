@@ -594,7 +594,8 @@ fn workstation_active_preview_caps_rows_and_opens_the_selected_job() {
 fn compact_active_work_scrolls_all_six_jobs_under_the_fixed_header() {
     const JOBS: &str = "workstation-active-work-view-jobs";
     let mut state = crate::tests::registered_fixture();
-    assert!(state.seed_bbk_fixture("workstation"));
+    state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+    state.page = crate::app::Page::Workstation;
     let rows = (1..=6)
         .flat_map(|number| page(&binding("a"), number, None).rows)
         .collect();

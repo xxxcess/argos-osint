@@ -178,6 +178,12 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     if route == WorkspaceRoute::Assistant {
         return crate::inbox::general_assistant_page(state, cx, preferences, kit);
     }
+    if route == WorkspaceRoute::Studio
+        && state.page == Page::Brain
+        && (state.studio_app_data_open() || (!state.connected() && state.studio_bbk_supported()))
+    {
+        return crate::studio_workspace::view(state, cx, kit);
+    }
     if !state.connected() && route != WorkspaceRoute::Today {
         return scroll(
             empty_workspace(
@@ -186,9 +192,6 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
                 match route {
                     WorkspaceRoute::Studio => {
                         "Connect a workstation to analyze datasets and investigate findings."
-                    }
-                    WorkspaceRoute::Vigil => {
-                        "Connect an Embedded workstation to inspect file and network changes."
                     }
                     WorkspaceRoute::Actors => {
                         "Connect a workstation to search actor records and relationships."
@@ -207,10 +210,7 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
         );
     }
     match state.page {
-        Page::Watch => crate::watch::view(state, cx, kit),
-        Page::Brain | Page::Tools if state.watch.visible() => crate::watch::view(state, cx, kit),
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
-        Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
         Page::Brain if state.actor_catalog_open => actors_view(
             state,
             cx,
@@ -218,9 +218,6 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
             state.workspace_destination != Some(WorkspaceRoute::Actors),
         ),
         Page::Brain if route == WorkspaceRoute::Studio => {
-            if state.studio_observation_open() {
-                return crate::studio_workspace::view(state, cx, kit);
-            }
             if let Some(result) =
                 crate::analysis_views::pinned_product_workspace(state, cx, kit, layers)
             {
@@ -234,7 +231,6 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
         }
         Page::Brain if route == WorkspaceRoute::Actors => actors_view(state, cx, kit, false),
         Page::Brain => crate::studio_workspace::view(state, cx, kit),
-        Page::Bbk => crate::bbk_views::bbk_page(state, cx, kit),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
                 .layout_size("scoped-logs-table")
@@ -2489,6 +2485,8 @@ mod tests {
             let guarded = runtime(Page::Brain, false, size);
             assert_eq!(guarded.state.workspace_route(), WorkspaceRoute::Studio);
             assert!(guarded.find("workspace-unavailable").is_some());
+            assert!(guarded.find("nav-bbk").is_none());
+            assert!(guarded.find("nav-vigil").is_none());
             assert!(guarded.state.intents.is_empty());
 
             let mut connected = Runtime::new(

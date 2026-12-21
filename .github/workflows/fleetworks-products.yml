@@ -92,6 +92,8 @@ jobs:
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
               --revision "$SOURCE" --output "$ui" --size 640x480 --size 1280x800 --scale 1 \
               --scene venture-applications --scene venture-vigil --scene venture-bbk \
+              --scene venture-bundled --scene venture-bundled-installed \
+              --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
               --scene venture-inbox --scene venture-downloads --scene venture-loading \
               --scene venture-unavailable --scene venture-installed --scene venture-running \
               --scene venture-cancelled --scene venture-stale --scene venture-update --scene workstation-settings

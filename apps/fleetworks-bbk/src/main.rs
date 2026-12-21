@@ -3,6 +3,7 @@ mod capture;
 mod game;
 mod sound;
 mod store;
+mod studio_summary;
 mod view;
 
 use std::path::Path;
@@ -312,6 +313,11 @@ fn main() -> Result<()> {
         .eq([std::ffi::OsString::from("--health-check")])
     {
         return health_check();
+    }
+    if let [option, workspace, offset] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        if option == "--studio-summary" {
+            return studio_summary::export(workspace, offset.parse()?);
+        }
     }
     if let [option, dir] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         if option == "--capture" {

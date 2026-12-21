@@ -8,6 +8,10 @@
 
 The Nightly installers do not include Embedded or Assistant. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
 
+## Workstation and app records
+
+**Workstation → Work** contains **Today**, **Inbox** and **Studio**. Only Studio shows authorized BBK session data and Vigil observations. In Vigil, choose **View in Studio** to inspect an observation in Venture. Viewing these sources neither starts a game nor requests observation. For live controls and replay, use **Applications** to launch BBK or Vigil in its own window. Each app has its own Studio.
+
 ## Local development
 
 Build the three native packages together for local development. In a debug build only, the launcher can discover the two fixed sibling binaries. Release builds require installed versions. No installation is required to run a locally built BBK binary.
@@ -19,7 +23,7 @@ target/agents/debug/fleetworks-bbk
 
 The offline profile is named `default`. A registered profile hashes deployment ID, a zero byte and workstation ID. Data lives below the local data directory in `Fleetworks/<product>/<profile>`. Preferences live in the corresponding configuration directory. Only Venture writes them. Changing workspace changes the data visible to a process. An offline shortcut cannot select evidence from a registered profile.
 
-Launch messages carry references and an opaque request ID. A private socket authenticates same-user peers. The receiver checks protocol, product, workspace, age, action and record syntax. The listener acknowledges a request only after the native event loop accepts it. The application still has to check the record and its permissions. BBK Resume requires a playable Classic head with both local perspectives. Review always opens a recorded view. Vigil requires the registered owner and a live lease. Disconnecting from that owner ends collection. See [Vigil](watch.md) for the scope and [BBK](bbk.md) for the migration controls. Keep the combined routes available through qualification.
+Launch messages carry references and an opaque request ID. A private socket authenticates same-user peers. The receiver checks protocol, product, workspace, age, action and record syntax. The listener acknowledges a request only after the native event loop accepts it. The application still has to check the record and its permissions. BBK Resume requires a playable Classic head with both local perspectives. Review always opens a recorded view. Vigil requires the registered owner and a live lease. Disconnecting from that owner ends collection. See [Vigil](watch.md) for the scope and [BBK](bbk.md) for the migration controls.
 
 ## Verify the updater without publishing
 

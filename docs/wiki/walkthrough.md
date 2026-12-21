@@ -30,7 +30,7 @@ Registered desktop requests use a private Unix socket with Embedded or the confi
 | --- | --- | --- |
 | Data and Dataset Studio | Ingest supported CSVs and investigate verified results, their method and source revision. | [Dataset Intelligence](code/dataset-analysis.md) |
 | Fleetworks Vigil | Explicitly started local security awareness and review of retained observations and warnings. | [Scope and availability](concepts/product-identity.md#vigil) |
-| BBK | Playable Embedded game, Studio replay and offline policy research. | [BBK](code/bbk.md) |
+| BBK | Standalone Classic game with offline play and BBK Studio replay. | [BBK](code/bbk.md) |
 | Intel | Bulletin, Focus Briefs, claim analysis, and staged publication | [Usage](concepts/usage.md#intel) · [Brief chain](../diagrams/intel-brief-chain.html) · [Core](code/core.md#intel) |
 | Atlas | Durable collection and six-domain admission | [Usage](concepts/usage.md#atlas) · [Classification](concepts/atlas-classification-and-related-articles.md) · [Taxonomy](concepts/strategic-domains-taxonomy.md) · [Pipeline](../diagrams/atlas-pipeline.html) |
 | Brain | Sourced memory, associations, topology, and the seeded actor catalog | [Usage](concepts/usage.md#brain) · [Topology](concepts/topology-mapper.md) · [Actor catalog](code/actor-catalog.md) |
@@ -61,7 +61,7 @@ Start with the [web contract](code/intel-web.md), then the [UI rules](code/react
 
 ## Native client and historical terminals
 
-The Home avatar opens Workstation Status. The Rune sidebar opens Data, Vault, Roles, Tools and Jobs. Data provides actor catalog and dossier access as well as Dataset Studio on Embedded. Workstation settings and connection controls keep setup and diagnostics available. Venture, the six terminal clients and the older Ratatui executable are retired. [Native verification](code/native-verification.md) · [Historical disposition](../archive/cli-retirement.md)
+Venture groups Today, Inbox and Studio under **Work**. Open **Studio** for authorized source data from BBK and Vigil. Use **Applications** to install and launch either app in a separate window. [Native verification](code/native-verification.md) · [Historical disposition](../archive/cli-retirement.md)
 
 ## Where the code lives
 

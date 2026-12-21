@@ -6,9 +6,9 @@ Start with the [workspace manifest](../../../Cargo.toml). The macOS and Linux x8
 
 | Branch | What to inspect | Next page |
 | --- | --- | --- |
-| [Native app](../../../apps/fleetworks-desktop) · [Client contracts](../../../crates/fleetworks-contracts) | Five sidebar destinations plus maintenance, Status, and setup, origin-pinned SDK and protected workstation identity | [Connections](native-connections.md) · [Identity](native-workspaces.md) · [Design system](native-design-system.md) · [Assistant chat contract](assistant-chat-contract.md) |
+| [Native app](../../../apps/fleetworks-desktop) · [Client contracts](../../../crates/fleetworks-contracts) | Workstation navigation and the [Applications library](suite.md), origin-pinned SDK and protected workstation identity | [Connections](native-connections.md) · [Identity](native-workspaces.md) · [Design system](native-design-system.md) · [Assistant chat contract](assistant-chat-contract.md) |
 | [Core](../../../crates/argos-osint-core/src) | Dataset policies and execution, actor records, providers and analysis pipelines | [Core map](core.md) |
-| [BBK engine](../../../crates/fleetworks-bbk-engine/src) · [BBK service](../../../crates/argos-osint-api/src/bbk.rs) | Embedded BBK rules, engine, storage, IPC and launch from Workstation Status | [BBK](bbk.md) |
+| [BBK engine](../../../crates/fleetworks-bbk-engine/src) · [BBK service](../../../crates/argos-osint-api/src/bbk.rs) | [Standalone player](../../../apps/fleetworks-bbk), rules, local saves and Embedded migration | [BBK](bbk.md) |
 | [Analysis engine](../../../crates/argos-osint-core/src/analysis.rs) · [Contracts](../../../crates/fleetworks-contracts/src/analysis.rs) | Embedded dataset sources, staged Jobs, seven analysis lenses, and source evidence | [Dataset Intelligence](dataset-analysis.md) |
 | [Vigil source availability](../concepts/product-identity.md#vigil) | Embedded sampler, registered private IPC, independent local rules and learned check selection | [Local intelligence](architecture.md#local-intelligence) |
 | [HTTP adapter](../../../crates/argos-osint-api) · [Service host](../../../services/api-host) | Versioned API, authenticated gateway, private Brain, readiness and worker roles | [Intel web](intel-web.md) |

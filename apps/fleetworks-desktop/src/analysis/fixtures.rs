@@ -1192,7 +1192,11 @@ impl State {
                 }
                 return true;
             }
-            "apps" => return self.seed_bbk_fixture("apps"),
+            "apps" => {
+                self.advertise_watch_fixture();
+                self.page = Page::Workstation;
+                return true;
+            }
             _ => {}
         }
 
@@ -1425,7 +1429,8 @@ impl State {
                 });
             }
             "workstation-status" | "workstation-resource-wait" => {
-                self.seed_bbk_fixture("workstation");
+                self.advertise_watch_fixture();
+                self.page = Page::Workstation;
                 let job = if waiting {
                     resource_wait_job(&run)
                 } else {

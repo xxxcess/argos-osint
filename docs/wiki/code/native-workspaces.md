@@ -45,6 +45,6 @@ Manager fixtures cover settings-only initialization, installation identity, inje
 
 ## Studio navigation
 
-Open a dataset, actor, or Vigil observation directly from Studio. Use the guided analysis slides to choose an eligible next lens. Open a saved finding to review its original result and evidence. Dataset shortcuts open the current profile.
+In Studio, choose an authorized dataset, actor, BBK session source or Vigil observation. Use the guided analysis slides to choose an eligible next lens. Open a saved finding to review its original result and evidence. Dataset shortcuts open the current profile.
 
 The desktop app no longer offers case creation, pinning or case selection. Existing case records remain stored. This change does not delete results or change authorization and revision checks.

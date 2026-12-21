@@ -4,7 +4,7 @@
 
 ## Local intelligence
 
-The [native app](../../../apps/fleetworks-desktop) displays the source, findings and real job state. The Embedded companion owns dataset scope, analysis policy, execution, verification and publication. Its optional Assistant explains permitted evidence. BBK uses its own Embedded engine, registered player views and saved rulesets. [Dataset Intelligence](dataset-analysis.md) · [Assistant chat contract](assistant-chat-contract.md) · [BBK](bbk.md)
+The [native app](../../../apps/fleetworks-desktop) displays the source, findings and real job state. The Embedded companion owns dataset scope, analysis policy, execution, verification and publication. Its optional Assistant explains permitted evidence. The standalone BBK player owns its local engine and saves. Embedded retains its own authorized workstation records. [Dataset Intelligence](dataset-analysis.md) · [Assistant chat contract](assistant-chat-contract.md) · [BBK](bbk.md)
 
 For a supporting revision, the Embedded companion owns Vigil activation, authorized file and network observations, deterministic review rules, and bounded history. The native client uses registered private IPC for its view and explicitly authorized actions. [Vigil scope and availability](../concepts/product-identity.md#vigil)
 
@@ -21,7 +21,7 @@ For a supporting revision, the Embedded companion owns Vigil activation, authori
 
 External operator tooling owns Distributed origins, service processes, images and volumes. Compose publishes selected gateway and Web ports on loopback. The gateway uses private Brain, Tools, Control, Jobs and execution roles. Distributed actor discovery uses HTTP to reach the dedicated Tantivy service. Embedded links the local Tantivy adapter through the API host's `embedded` feature and keeps the index with the workstation's private data. Both paths apply the current canonical eligibility checks and read authoritative dossiers from SurrealDB. The native app consumes bounded projections. [Actor discovery ownership](actor-search.md) · [API host build features](../../../services/api-host/Cargo.toml)
 
-Direct [Docker Compose](../../../deploy/README.md) operates backend services and optional Intel Web. Venture, the six terminal clients and legacy `argos` are retired. The Rune app manages the Embedded companion only after explicit start or stop. Operators manage Distributed services and optional Intel Web separately. [Backend types and parity](native-connections.md#backend-types-and-parity) · [Service startup and roles](fleetworks.md)
+Direct [Docker Compose](../../../deploy/README.md) operates backend services and optional Intel Web. The six terminal clients and legacy `argos` are retired. The Rune app manages the Embedded companion only after explicit start or stop. Operators manage Distributed services and optional Intel Web separately. [Backend types and parity](native-connections.md#backend-types-and-parity) · [Service startup and roles](fleetworks.md)
 
 Native [pairing and Keychain](native-connections.md#pairing-and-keychain-agreed-target) separates public challenge start/poll from Operator approval and authenticated APIs. Settings contain non-secret recovery references; macOS Keychain holds polling/access secrets. Explicit operator/headless token-file mode is independent. [Verification](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) remains separately recorded.
 
@@ -29,7 +29,7 @@ The brief worker runs stages and publication. Atlas uses a Jobs-owned embedded d
 
 ### App discovery and launch
 
-The **Apps** section below **Health** on Workstation Status launches [BBK](bbk.md) on authorized Embedded workstations. Launching independently shipped apps is planned. Intel Web is the first planned external entry and runs as a separately deployed Next app. Distributed provides shared compute and data for connected apps through the gateway. Embedded provides workstation-specific compute and data through its private companion. [Intel Web deployment](intel-web.md) · [Build artifacts](build-artifacts.md)
+Venture launches [BBK](bbk.md) and [Vigil](watch.md) in separate windows from **Applications**. Workstation Studio analyzes permitted source records. [Suite ownership and launch protocol](suite.md) · [Intel Web deployment](intel-web.md) · [Build artifacts](build-artifacts.md)
 
 The Intel Web entry will open the advertised Connect URL after validation and confirmation of any Web origin change. The registered workstation's opaque Connect ID selects context. Native pairing uses the system keyring or explicit Linux session-only storage. Intel Web uses its own server-side WebRelay credential, and Operator credentials stay with operator tooling. [Launch URL validation](../../../crates/fleetworks-contracts/src/capabilities.rs) · [Browser handoff](native-connections.md#browser-handoff)
 

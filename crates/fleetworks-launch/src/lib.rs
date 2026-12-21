@@ -139,7 +139,14 @@ impl Intent {
         }
         let ok = match self.action {
             Action::Open => self.record.is_none(),
-            Action::Studio => product != Product::Venture,
+            Action::Studio => {
+                product != Product::Venture
+                    || self
+                        .record
+                        .as_deref()
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .is_some_and(|id| id > 0)
+            }
             Action::Review => product != Product::Venture && self.record.is_some(),
             Action::Resume => {
                 product == Product::Bbk
@@ -355,6 +362,24 @@ pub fn running(product: Product, workspace: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Action, Intent, Product};
+    #[test]
+    fn venture_studio_requires_a_positive_observation_id() -> anyhow::Result<()> {
+        let intent = Intent::new(Product::Venture, "work", Action::Studio, Some("21".into()))?
+            .returning_to(Product::Vigil);
+        intent.validate(Product::Venture, "work")?;
+        assert!(intent.validate(Product::Venture, "other").is_err());
+        for id in [None, Some("0"), Some("job-1"), Some("18446744073709551616")] {
+            assert!(Intent::new(
+                Product::Venture,
+                "work",
+                Action::Studio,
+                id.map(String::from)
+            )
+            .is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn resume_requires_a_bbk_record_in_the_same_workspace() -> anyhow::Result<()> {
         let resume = Intent::new(Product::Bbk, "work", Action::Resume, Some("game-1".into()))?;

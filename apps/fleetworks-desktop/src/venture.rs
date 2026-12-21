@@ -11,7 +11,6 @@ use rune::{Key, KeyEvent, Tx};
 use sha2::{Digest, Sha256};
 
 use crate::app::State;
-use crate::workspace_navigation::WorkspaceRoute;
 
 pub(crate) use library::view;
 pub(crate) use preferences::{PackageChange, Preferences, OPTIONS};
@@ -155,9 +154,9 @@ impl State {
                         && !self.venture.review_packs
                         && !self.has_active_confirmation()
                         && (intent.action == Action::Settings
-                            || (intent.action == Action::Assistant
+                            || (matches!(intent.action, Action::Studio | Action::Assistant)
                                 && intent.return_to == Product::Vigil
-                                && self.connected()
+                                && self.watch_supported()
                                 && intent
                                     .record
                                     .as_deref()
@@ -188,7 +187,10 @@ impl State {
                 self.venture.return_to = Some(intent.return_to);
                 self.open_product_settings(intent.return_to);
             }
-            Action::Assistant if intent.return_to == Product::Vigil && self.connected() => {
+            // Older Vigil windows sent Assistant. Resolve those IDs only in Studio.
+            Action::Studio | Action::Assistant
+                if intent.return_to == Product::Vigil && self.watch_supported() =>
+            {
                 if let Some(id) = intent
                     .record
                     .and_then(|id| id.parse::<u64>().ok())
@@ -252,6 +254,7 @@ impl State {
 
     fn return_to_workstation(&mut self, tx: &mut Tx) {
         self.venture.open = false;
+        self.host_pulse_open = false;
         self.venture.confirm = None;
         self.venture.review_packs = false;
         if self.startup.active() {
@@ -273,7 +276,10 @@ impl State {
         if tx.key_repeat() {
             return true;
         }
-        if self.venture.review_packs {
+        if self.host_pulse_open {
+            self.host_pulse_open = false;
+            tx.focus("toolbar-telemetry", true);
+        } else if self.venture.review_packs {
             self.cancel_pack_review(tx);
         } else if self.venture.confirm.take().is_some() {
             tx.focus("venture-remove", true);
@@ -291,43 +297,6 @@ impl State {
         } else {
             self.return_to_workstation(tx);
         }
-        true
-    }
-
-    /// Combined journeys stay authoritative until a compatible installed owner is available.
-    pub(crate) fn handoff_app(&mut self, route: WorkspaceRoute, record: Option<String>) -> bool {
-        let product = match route {
-            WorkspaceRoute::Bbk if self.venture.app(Product::Bbk).migrated => Product::Bbk,
-            WorkspaceRoute::Vigil if self.venture.app(Product::Vigil).installed => Product::Vigil,
-            _ => return false,
-        };
-        let action = if record.is_some() {
-            Action::Review
-        } else {
-            Action::Open
-        };
-        self.launch_app(product, action, record);
-        true
-    }
-
-    pub(crate) fn handoff_bbk_play(&mut self, session: Option<String>) -> bool {
-        if !self.venture.app(Product::Bbk).migrated {
-            return false;
-        }
-        let action = if session.is_some() {
-            Action::Resume
-        } else {
-            Action::Open
-        };
-        self.launch_app(Product::Bbk, action, session);
-        true
-    }
-
-    pub(crate) fn handoff_bbk_studio(&mut self) -> bool {
-        if !self.venture.app(Product::Bbk).migrated {
-            return false;
-        }
-        self.launch_app(Product::Bbk, Action::Studio, None);
         true
     }
 
@@ -545,6 +514,58 @@ fn update_remedy(message: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use rune::{Env, Mods, Runtime};
+
+    #[test]
+    fn venture_host_pulse_tracks_the_embedded_connection_and_returns_to_applications() {
+        use crate::connection::ConnectionStatus;
+        use crate::workstation_dashboard::HostMetrics;
+        use fleetworks_workstation::native::BackendKind;
+        for size in [(640., 480.), (1040., 700.), (1280., 800.)] {
+            let mut state = State::fixture();
+            state.fixture_venture("applications");
+            state.backend_kind = BackendKind::Local;
+            state.connection.status = ConnectionStatus::Connected;
+            state.apply_host_metrics(Ok(HostMetrics {
+                cpu_percent: Some(25.0),
+                memory_percent: Some(41.0),
+                disk_percent: Some(70.0),
+                ..HostMetrics::default()
+            }));
+            let mut rt = Runtime::new(state, crate::app::view, size, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(true);
+            for _ in 0..4 {
+                rt.frame(0.016);
+            }
+            let (x, y) = rt.find("toolbar-telemetry").unwrap();
+            assert!(x < rt.find("open-workstation-settings").unwrap().0 && x < size.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert!(rt.find("host-pulse-details").is_some());
+            let tree = rt.accessibility_json().to_string();
+            for label in [
+                "Embedded online",
+                "CPU · 25.0%",
+                "Memory · 41.0%",
+                "Disk · 70.0%",
+            ] {
+                assert!(tree.contains(label), "{label}");
+            }
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            assert!(rt.state.venture.open && rt.find("host-pulse-details").is_none());
+            rt.update(|state, _| state.connection.status = ConnectionStatus::Disconnected);
+            rt.frame(0.016);
+            assert!(rt.find("toolbar-telemetry").is_none());
+            assert!(rt
+                .accessibility_json()
+                .to_string()
+                .contains("Embedded offline"));
+        }
+    }
 
     #[test]
     fn bundled_apps_open_offline_and_offer_local_actions_only() {

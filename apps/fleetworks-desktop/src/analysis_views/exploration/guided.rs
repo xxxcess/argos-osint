@@ -128,14 +128,6 @@ fn navigate(state: &mut State, phase: Phase, tx: &mut Tx) {
 impl State {
     pub(crate) fn guided_canvas(&self) -> bool {
         use crate::workspace_navigation::WorkspaceRoute;
-        if self.watch.visible() && self.watch.guide.open {
-            return true;
-        }
-        if self.bbk.guide.open
-            && (self.workspace_route() == WorkspaceRoute::Bbk || self.bbk.data_open)
-        {
-            return true;
-        }
         self.workspace_route() == WorkspaceRoute::Studio
             && self
                 .analysis

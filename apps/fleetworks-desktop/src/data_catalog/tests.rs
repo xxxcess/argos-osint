@@ -75,8 +75,8 @@ fn studio_catalog_presents_shortcuts_datasets_and_collections_once() {
             "analysis-dataset-fixture-csv",
             "data-collections",
             ACTOR_CATALOG_TRIGGER,
-            crate::bbk_timeline::BBK_COLLECTION_TRIGGER,
-            VIGIL_COLLECTION,
+            "studio-source-bbk",
+            "studio-source-vigil",
         ] {
             assert_eq!(
                 elements
@@ -135,9 +135,8 @@ fn filter_matches_only_dataset_names_and_keeps_top_right_ingest_at_both_widths()
     for size in [(640.0, 480.0), (1280.0, 800.0)] {
         let mut runtime = runtime(size);
         assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
-        assert!(runtime
-            .find(crate::bbk_timeline::BBK_COLLECTION_TRIGGER)
-            .is_some());
+        assert!(runtime.find("analysis-bbk-collection").is_none());
+        assert!(runtime.find("watch-collection").is_none());
         assert!(runtime.find("analysis-data-collection").is_none());
         assert!(runtime.find(ACTOR_SEARCH_INPUT).is_none());
         key(&mut runtime, Key::Command('f'), 0.02);

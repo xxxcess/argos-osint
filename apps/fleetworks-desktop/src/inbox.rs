@@ -97,7 +97,6 @@ enum Topic {
     Job(String),
     Readiness(ReadinessCheckId),
     Import(u64),
-    Watch(u64),
 }
 
 impl Topic {
@@ -107,7 +106,6 @@ impl Topic {
             Self::Job(id) => format!("inbox-group-job-{id}"),
             Self::Readiness(check) => format!("inbox-group-readiness-{}", readiness_name(*check)),
             Self::Import(_) => "inbox-group-import".into(),
-            Self::Watch(id) => format!("inbox-group-watch-{id}"),
         }
     }
 }
@@ -271,7 +269,6 @@ pub struct Inbox {
     focus_return: Option<&'static str>,
     destination_return: Option<InboxReturn>,
     last_import_issue: Option<u64>,
-    last_watch_warning: Option<u64>,
     query: TextEdit,
     services_query: TextEdit,
     notifications_scroll: Rc<Cell<f32>>,
@@ -307,7 +304,7 @@ impl Inbox {
             let check = match &item.topic {
                 Topic::Connection => None,
                 Topic::Readiness(check) => Some(*check),
-                Topic::Job(_) | Topic::Import(_) | Topic::Watch(_) => return None,
+                Topic::Job(_) | Topic::Import(_) => return None,
             };
             Some(WorkstationNotice {
                 check,
@@ -343,7 +340,7 @@ impl Inbox {
                 Topic::Connection => Connection,
                 Topic::Job(_) => Jobs,
                 Topic::Readiness(check) => Readiness(*check),
-                Topic::Import(_) | Topic::Watch(_) => continue,
+                Topic::Import(_) => continue,
             };
             let severity = match item.tone {
                 StatusTone::Err => Critical,
@@ -432,7 +429,7 @@ impl Inbox {
             .iter()
             .any(|item| item.id == id && &item.topic == topic)
         {
-            self.mark_preview_read(id);
+            self.mark_read(id);
             self.selected = None;
         }
     }
@@ -440,23 +437,13 @@ impl Inbox {
     fn select(&mut self, id: u64) {
         let previous = self.selected.take();
         if let Some(previous) = previous {
-            self.mark_preview_read(previous);
+            self.mark_read(previous);
         }
         self.selected = (previous != Some(id)).then_some(id);
     }
 
     fn mark_read(&mut self, id: u64) {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-            self.history.mark_read(item);
-        }
-    }
-
-    fn mark_preview_read(&mut self, id: u64) {
-        if let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.id == id && !matches!(&item.topic, Topic::Watch(_)))
-        {
             self.history.mark_read(item);
         }
     }
@@ -508,7 +495,6 @@ impl Inbox {
         self.link = Link::Unknown;
         self.destination_return = None;
         self.last_import_issue = None;
-        self.last_watch_warning = None;
         self.known_jobs.clear();
         self.known_job_order.clear();
         self.known_notice_keys.clear();
@@ -1038,10 +1024,7 @@ impl State {
                     (Topic::Import(revision), "fix") => self
                         .analysis_import_issue()
                         .is_some_and(|(id, _)| id == *revision),
-                    (Topic::Job(job), "review") => self.can_review_inbox_analysis_job(job),
-                    (Topic::Watch(id), "investigate") => self
-                        .unreviewed_watch_warnings()
-                        .any(|warning| warning.id == *id),
+                    (Topic::Job(job), "review") => self.inbox_review_available(job),
                     _ => false,
                 };
                 Some(if available {
@@ -1353,6 +1336,13 @@ impl State {
         Some((ChatSourceReference::new(kind, id).ok()?, title))
     }
 
+    fn inbox_review_available(&self, job: &str) -> bool {
+        self.can_review_inbox_analysis_job(job)
+            && !self
+                .studio_reviews()
+                .any(|review| review.finding.job_id == job && !inbox_finding(&review.finding))
+    }
+
     /// Fold the current authorized activity and readiness snapshots into the Inbox.
     pub(crate) fn observe_inbox(&mut self) -> bool {
         !self.fixture && self.observe_inbox_snapshot()
@@ -1447,52 +1437,15 @@ impl State {
             import.as_ref().map(|(id, detail)| (*id, detail.as_str())),
             now,
         );
-        changed |= self.observe_watch_notices(now);
         changed
     }
+}
 
-    fn observe_watch_notices(&mut self, now: f64) -> bool {
-        let reviewed: BTreeSet<_> = self
-            .reviewed_watch_warnings()
-            .map(|record| record.id)
-            .collect();
-        let mut changed = false;
-        for item in &mut self.inbox.items {
-            if !item.read && matches!(&item.topic, Topic::Watch(id) if reviewed.contains(id)) {
-                item.read = true;
-                changed = true;
-            }
-        }
-        let since = self.inbox.last_watch_warning;
-        let mut warnings: Vec<_> = self
-            .unreviewed_watch_warnings()
-            .filter(|warning| since.is_none_or(|id| warning.id > id))
-            .take(MAX_ITEMS)
-            .map(|warning| (warning.id, warning.at_ms))
-            .collect();
-        if warnings.is_empty() {
-            return changed;
-        }
-        warnings.sort_unstable_by_key(|&(id, _)| id);
-        self.inbox.last_watch_warning = warnings.last().map(|&(id, _)| id);
-        let timestamp = chrono::Utc::now().timestamp_millis();
-        for (id, at_ms) in warnings {
-            let topic = Topic::Watch(id);
-            self.inbox.expanded.insert(topic.clone());
-            self.inbox.push(
-                topic,
-                "Vigil".into(),
-                "Security finding needs review".into(),
-                "Open the finding to see the rule and available evidence.".into(),
-                now - u64::try_from(timestamp)
-                    .unwrap_or_default()
-                    .saturating_sub(at_ms) as f64
-                    / 1000.0,
-                StatusTone::Warn,
-            );
-        }
-        true
-    }
+// App-owned records are inspected in Studio. New dataset kinds require
+// explicit admission before the Inbox can expose their titles or actions.
+fn inbox_finding(finding: &fleetworks_contracts::studio::FindingRef) -> bool {
+    use fleetworks_contracts::analysis::DatasetKey;
+    matches!(finding.dataset, DatasetKey::Actors | DatasetKey::Csv { .. })
 }
 
 pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
@@ -2555,7 +2508,7 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         .center_y()
         .pr(6.0)
         .child(trigger)
-        .children((!matches!(&group.topic, Topic::Watch(_))).then_some(mark));
+        .child(mark);
     let border = theme::hex(if preferences.matte() {
         theme::BORDER_CONTROL
     } else {
@@ -2718,33 +2671,7 @@ fn contextual_actions(item: &Item, state: &State, kit: &Kit) -> Option<El> {
                 },
             ));
         }
-        Topic::Watch(warning)
-            if state
-                .unreviewed_watch_warnings()
-                .any(|item| item.id == *warning) =>
-        {
-            let warning = *warning;
-            actions = actions.child(contextual_action(
-                item,
-                "investigate",
-                "Investigate",
-                kit,
-                move |state, opener, tx| {
-                    if state.registration.context.is_none()
-                        || !state
-                            .unreviewed_watch_warnings()
-                            .any(|item| item.id == warning)
-                    {
-                        return;
-                    }
-                    state.suspend_inbox_for_destination(opener.to_owned());
-                    if !state.open_retained_watch_observation(warning, opener, tx) {
-                        state.restore_suspended_inbox(tx);
-                    }
-                },
-            ));
-        }
-        Topic::Job(job) if state.can_review_inbox_analysis_job(job) => {
+        Topic::Job(job) if state.inbox_review_available(job) => {
             let job_id = job.clone();
             actions = actions.child(contextual_action(
                 item,
@@ -2752,7 +2679,9 @@ fn contextual_actions(item: &Item, state: &State, kit: &Kit) -> Option<El> {
                 "Review product",
                 kit,
                 move |state, opener, tx| {
-                    state.review_inbox_analysis_job(&job_id, opener.to_owned(), tx);
+                    if state.inbox_review_available(&job_id) {
+                        state.review_inbox_analysis_job(&job_id, opener.to_owned(), tx);
+                    }
                 },
             ));
         }
@@ -3408,88 +3337,6 @@ mod tests {
         runtime.elements().into_iter().any(|element| {
             element.key.as_deref() == Some(key) && element.focused && !element.exiting
         })
-    }
-
-    #[test]
-    fn keyboard_vigil_review_restores_the_inbox_without_acknowledging_an_interruption() {
-        fn press(runtime: &mut rune::Runtime<State>, key: Key, now: &mut f64) {
-            runtime.key(rune::KeyEvent {
-                key,
-                mods: rune::Mods::default(),
-            });
-            *now += 0.1;
-            runtime.frame(*now);
-        }
-
-        fn tab_to(runtime: &mut rune::Runtime<State>, target: &str, now: &mut f64) {
-            for _ in 0..40 {
-                if focused(runtime, target) {
-                    return;
-                }
-                press(runtime, Key::Tab, now);
-            }
-            assert!(focused(runtime, target), "Tab never reached {target}");
-        }
-
-        for size in [(640.0, 480.0), (1280.0, 800.0)] {
-            let mut state = crate::tests::registered_fixture();
-            state.seed_watch_fixture("app");
-            state.navigate(crate::app::Page::Workstation);
-            assert!(state.observe_watch_notices(0.0));
-            let id = state
-                .inbox
-                .items
-                .iter()
-                .find(|item| item.topic == Topic::Watch(21))
-                .expect("notification for the synthetic warning")
-                .id;
-            let row = format!("inbox-item-{id}-row");
-            let investigate = format!("inbox-item-{id}-investigate");
-            let unread = format!("inbox-item-{id}-unread");
-            let mut runtime = runtime(state, size);
-            runtime.on_key = crate::app::spec().on_key;
-            runtime.set_system_reduced_motion(true);
-            let mut now = 1.0;
-            runtime.frame(now);
-
-            tab_to(&mut runtime, "inbox-toggle", &mut now);
-            press(&mut runtime, Key::Text(" ".into()), &mut now);
-            assert!(runtime.state.inbox.open);
-            tab_to(&mut runtime, &row, &mut now);
-            press(&mut runtime, Key::Text(" ".into()), &mut now);
-            press(&mut runtime, Key::Text(" ".into()), &mut now);
-            assert!(runtime.find(&unread).is_some());
-            tab_to(&mut runtime, &investigate, &mut now);
-            press(&mut runtime, Key::Enter, &mut now);
-            assert!(!runtime.state.inbox.open);
-            assert!(focused(&runtime, crate::evidence_inspector::RETURN_KEY));
-            assert!(runtime
-                .state
-                .unreviewed_watch_warnings()
-                .any(|warning| warning.id == 21));
-
-            press(&mut runtime, Key::Text(" ".into()), &mut now);
-            assert_eq!(runtime.state.page, crate::app::Page::Workstation);
-            assert!(runtime.state.inbox.open);
-            assert!(focused(&runtime, &investigate));
-            assert!(runtime.find(&unread).is_some());
-
-            press(&mut runtime, Key::Enter, &mut now);
-            tab_to(&mut runtime, "watch-inspector-review", &mut now);
-            press(&mut runtime, Key::Text(" ".into()), &mut now);
-            runtime.update(|state, _| {
-                assert!(state.observe_watch_notices(state.clock));
-            });
-            press(&mut runtime, Key::Escape, &mut now);
-            assert!(runtime.state.inbox.open);
-            assert!(focused(&runtime, &row));
-            assert!(runtime.find(&investigate).is_none());
-            assert!(runtime.find(&unread).is_none());
-
-            press(&mut runtime, Key::Escape, &mut now);
-            assert!(!runtime.state.inbox.open);
-            assert!(focused(&runtime, "inbox-toggle"));
-        }
     }
 
     #[test]

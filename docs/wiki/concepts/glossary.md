@@ -13,10 +13,10 @@ Service and evidence terms used across [Fleetworks](product-identity.md). See th
 | Fleetworks Desktop | API-only native macOS and Linux x86_64 hub; protected installation identity identifies workstation requests and registered activity |
 | Embedded | Backend type that runs a bundled companion and state directory on the workstation. The desktop uses a private Unix socket. |
 | Distributed | Backend type that uses an operator-managed HTTP(S) gateway, including an isolated Docker Compose gateway on the workstation. |
-| Venture | Retired operator launcher; [historical disposition](../../archive/cli-retirement.md). Current deployment uses direct Docker Compose |
+| Venture | Native workstation and [Applications library](../code/suite.md). The [earlier terminal launcher](../../archive/cli-retirement.md) remains retired. |
 | Data and Dataset Studio | Data manages sources and collections. Dataset Studio builds and reviews saved findings with source and method receipts. |
 | Fleetworks Vigil | Native Embedded security awareness with explicit activation and owner-scoped history. [Scope and availability](product-identity.md#vigil) |
-| BBK | Playable Embedded application, retained replay, and offline policy research. |
+| BBK | [Standalone player](../code/bbk.md) with local Classic games and BBK Studio replay. |
 | Intel | Web workspace for Bulletin, Focus Brief, Actor Dossier and Topology |
 | Atlas | Collects headlines and hands off durable classification and derivative work |
 | Brain | Serves retained actors, brief details, Related articles and topology through a private service. |

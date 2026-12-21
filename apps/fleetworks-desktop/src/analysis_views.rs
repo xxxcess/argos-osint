@@ -179,7 +179,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let content = match state.analysis.data {
-        Some(DataPage::Import) => return import_page(state, preferences, kit),
+        Some(DataPage::Import) => return import_page(state, cx, preferences, kit),
         Some(DataPage::Profile) => {
             if let Some(journey) = exploration::page(state, cx, preferences, kit) {
                 return journey;
@@ -248,8 +248,12 @@ const DELIMITERS: [CsvDelimiter; 4] = [
     CsvDelimiter::Semicolon,
 ];
 
-fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn import_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let csv = &state.analysis.csv;
+    let wide = cx
+        .layout_size("analysis-data-scroll")
+        .is_some_and(|size| size[0] >= 600.0);
+    let columns_per_row = if wide { 3 } else { 2 };
     let selected = DELIMITERS
         .iter()
         .position(|value| value == &csv.delimiter)
@@ -281,6 +285,8 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let filename = match name {
         Some(name) => heading(name, kit)
             .key("analysis-selected-csv")
+            .grow(1.0)
+            .min_w(0.0)
             .wrap_anywhere(),
         None => heading("No file selected", kit),
     };
@@ -298,7 +304,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         .grow(1.0)
                         .min_w(132.0)
                         .gap(3.0)
-                        .child(glyph_label(&icons::PAPERCLIP, filename, kit))
+                        .child(glyph_label(&icons::PAPERCLIP, filename, kit).w_full())
                         .children(preview_status),
                 )
                 .child(choose),
@@ -338,32 +344,34 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         )
         .child(panel(file, preferences));
     if let Some(error) = &csv.error {
-        options = options.child(glyph_label(
-            &icons::ALERT,
-            line(error, kit)
-                .role("alert")
-                .key("analysis-import-error")
-                .shrink()
-                .wrap_anywhere(),
-            kit,
-        ));
+        options = options.child(
+            glyph_label(
+                &icons::ALERT,
+                line(error, kit)
+                    .role("alert")
+                    .key("analysis-import-error")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+                kit,
+            )
+            .w_full(),
+        );
     }
     if let Load::Ready(headers) = &csv.headers {
-        let columns = headers.chunks(3).map(|headers| {
+        let columns = headers.chunks(columns_per_row).map(|headers| {
             rune::row()
                 .w_full()
                 .gap(6.0)
-                .flex_wrap()
                 .children(headers.iter().map(|field| {
-                    quiet(field, kit)
-                        .w(148.0)
-                        .min_w(116.0)
+                    rune::col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .px(7.0)
                         .py(4.0)
                         .radius(4.0)
                         .fill(kit.c.layer_02)
-                        .wrap_anywhere()
+                        .child(quiet(field, kit).w_full().min_w(0.0).wrap_anywhere())
                 }))
         });
         options = options.child(panel(
@@ -376,11 +384,10 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         ));
         let products = fleetworks_contracts::analysis::tentative_products(headers);
         if !products.is_empty() {
-            let groups = products.chunks(3).map(|products| {
+            let groups = products.chunks(columns_per_row).map(|products| {
                 rune::row()
                     .w_full()
                     .gap(6.0)
-                    .flex_wrap()
                     .role("group")
                     .children(products.iter().map(|product| {
                         let (status, tone) = product_signal(product.status);
@@ -388,8 +395,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                             .key(format!("analysis-product-{}", product.lens.id()))
                             .role("listitem")
                             .description(counts::reason(&product.reason))
-                            .w(148.0)
-                            .min_w(116.0)
+                            .min_w(0.0)
                             .grow(1.0)
                             .center_y()
                             .flex_wrap()

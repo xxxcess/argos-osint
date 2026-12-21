@@ -2280,29 +2280,60 @@ mod tests {
     fn clean_import_shows_tentative_products_and_profile_confirms_build() {
         let size = (1280.0, 800.0);
         for viewport in [size, (640.0, 480.0)] {
-            let preflight = runtime("import", viewport);
+            const SCROLL: &str = "analysis-data-scroll";
+            const SUGGESTION: &str = "analysis-product-pulse-status";
+            const SUBMIT: &str = "analysis-import-submit";
+            const CANCEL: &str = "analysis-import-back";
+            let mut preflight = runtime("import", viewport);
+            preflight.set_system_reduced_motion(true);
+            preflight.frame(0.2);
             assert!(preflight.find("analysis-selected-csv").is_some());
-            assert!(preflight.find("analysis-product-pulse-status").is_some());
             assert!(preflight.find("analysis-product-pulse-open").is_none());
+            let (before, _) = preflight.presented(SUBMIT).expect("import action");
+            preflight.update(|_, tx| {
+                tx.scroll_into_view_in(SCROLL, SUGGESTION);
+                tx.focus(SUBMIT, true);
+            });
+            preflight.frame(0.2);
+            preflight.frame(0.2);
             let elements = preflight.elements();
             let ingest = elements
                 .iter()
-                .find(|element| element.key.as_deref() == Some("analysis-import-submit"))
+                .find(|element| element.key.as_deref() == Some(SUBMIT))
                 .expect("the CSV form should have its Ingest button");
-            let suggestions = elements
+            let suggestion = elements
                 .iter()
-                .find(|element| element.key.as_deref() == Some("analysis-product-list"))
+                .find(|element| element.key.as_deref() == Some(SUGGESTION))
                 .expect("the valid CSV should still have suggestions");
+            let [left, top, width, height] = preflight.presented(SCROLL).expect("import scroll").0;
+            let [x, y, w, h] = suggestion.rect;
+            assert_eq!(
+                suggestion.visible, suggestion.rect,
+                "suggestion at {viewport:?}"
+            );
+            assert!(w > 0.0 && h > 0.0 && x >= left && x + w <= left + width + 0.5);
+            assert!(y >= top - 0.5 && y + h <= top + height + 0.5 && y + h <= ingest.rect[1]);
             assert_eq!(ingest.label.as_deref(), Some("Import dataset"));
-            assert!(ingest.focusable && ingest.rect[3] > 0.0);
+            assert!(ingest.focusable && ingest.focused && ingest.rect[3] > 0.0);
+            assert_eq!(ingest.rect, before, "import action moved at {viewport:?}");
             assert_eq!(
                 ingest.visible, ingest.rect,
-                "Import dataset is clipped at {viewport:?}"
+                "import action clipped at {viewport:?}"
             );
-            assert!(
-                suggestions.visible[1] + suggestions.visible[3] <= ingest.rect[1],
-                "Visible suggestions should stay above the pinned action at {viewport:?}",
+            let cancel = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(CANCEL))
+                .expect("cancel action");
+            assert_eq!(
+                cancel.visible, cancel.rect,
+                "cancel action clipped at {viewport:?}"
             );
+            let (x, y) = preflight.find(CANCEL).expect("cancel action hit point");
+            assert!(x >= 0.0 && x < viewport.0 && y >= top + height && y < viewport.1);
+            preflight.pointer_down(x, y);
+            preflight.pointer_up(x, y);
+            preflight.frame(0.2);
+            assert!(preflight.state.analysis.data.is_none());
         }
 
         let profiling = runtime("profiling", size);
@@ -3723,8 +3754,9 @@ mod tests {
             let [x, _, width, height] = element.rect;
             assert!(
                 height > 25.0 && x >= panel_x && x + width <= panel_x + panel_width,
-                "long CSV text should wrap inside its panel: {:?}",
-                element.rect
+                "long CSV text should wrap inside its panel: {:?} ({})",
+                element.rect,
+                value.chars().take(20).collect::<String>()
             );
         }
     }

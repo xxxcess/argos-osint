@@ -871,7 +871,9 @@ mod tests {
 
     #[test]
     fn venture_home_and_package_studio_reach_real_workspace_routes() {
-        let mut state = State::fixture();
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        assert!(state.studio_bbk_supported());
         state.fixture_venture("installed");
         let mut runtime = Runtime::new(state, crate::app::view, (1280., 800.), Env::new(true, 1.0));
         runtime.set_system_reduced_motion(true);

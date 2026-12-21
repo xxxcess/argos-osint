@@ -215,6 +215,11 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             state.local_backend.cli_binary_override = options.local_backend_bin.clone();
+            // Minimal Nightlies omit Embedded. Respect an override, sibling or
+            // approved pack before offering folder selection. Never spawn here.
+            if state.venture.bundled {
+                state.local_backend.refresh_binary_status();
+            }
             // Load settings for the chooser. Embedded validates its companion and state directory
             // when a folder is selected.
             state.initialize_workspaces(options.workspace.clone());

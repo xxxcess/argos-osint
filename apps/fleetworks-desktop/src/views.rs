@@ -269,6 +269,9 @@ fn backend_mode_card(
             &icons::SERVER,
         ),
     ] {
+        if kind == BackendKind::Local && state.nightly_without_embedded() {
+            continue;
+        }
         let selected = (kind == BackendKind::Local) == state.is_local_backend();
         let mut option = rune::col()
             .key(key)
@@ -547,6 +550,14 @@ fn local_backend_setup_card(
     pointer_ref: Option<&rune::Live<[f32; 2]>>,
     _shadow_ref: Option<&rune::Live<[f32; 2]>>,
 ) -> El {
+    if state.nightly_without_embedded() {
+        let body = rune::col()
+            .padding(16.0)
+            .gap(12.0)
+            .child(quiet(crate::startup::EMBEDDED_UNAVAILABLE, kit).wrap())
+            .child(switch_to_distributed(state, preferences, kit));
+        return material::responsive_card(body, compact, preferences);
+    }
     let mut body = rune::col()
         .padding(16.0)
         .gap(12.0)
@@ -1359,7 +1370,9 @@ pub(crate) enum WorkstationMenu {
 impl State {
     fn toggle_workstation_menu(&mut self, menu: WorkstationMenu, tx: &mut rune::Tx) {
         let opening = self.workstation_menu != Some(menu);
-        let focus = if opening {
+        let focus = if opening && self.nightly_without_embedded() {
+            CONNECT_DISTRIBUTED
+        } else if opening {
             CHOOSE_WORKSTATION_FOLDER
         } else {
             WORKSTATION_FOLDER_TOGGLE
@@ -1487,7 +1500,9 @@ pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, 
         .as_ref()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str());
-    let status = if state.connected() || state.selected_workspace.is_some() {
+    let status = if state.connected()
+        || (state.selected_workspace.is_some() && !state.nightly_without_embedded())
+    {
         format!("{backend} · {health}")
     } else {
         "Offline".to_owned()
@@ -1554,34 +1569,39 @@ pub(crate) fn workstation_switcher_options(
             .padding(4.0)
             .gap(2.0)
             .radius(8.0)
-            .focus_return(WORKSTATION_FOLDER_TOGGLE)
-            .child(
-                action("Choose folder")
-                    .on_press_tx(|state: &mut State, tx| {
-                        state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx);
-                    })
-                    .build(kit)
-                    .key(CHOOSE_WORKSTATION_FOLDER),
-            )
-            .child(
-                action(power_label)
-                    .disabled(state.connection_action_pending())
-                    .on_press_tx(State::toggle_embedded_from_status)
-                    .build(kit)
-                    .key(CONNECT_EMBEDDED),
-            )
-            .child(
-                action("Connect to Distributed")
-                    .disabled(state.connection_action_pending())
-                    .on_press_tx(|state: &mut State, tx| {
-                        state.workstation_menu = None;
-                        if !state.open_pairing_settings() {
-                            state.open_distributed_dialog(tx);
-                        }
-                    })
-                    .build(kit)
-                    .key(CONNECT_DISTRIBUTED),
-            );
+            .focus_return(WORKSTATION_FOLDER_TOGGLE);
+        let panel = if state.nightly_without_embedded() {
+            panel.child(quiet(crate::startup::EMBEDDED_UNAVAILABLE, kit).wrap())
+        } else {
+            panel
+                .child(
+                    action("Choose folder")
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx);
+                        })
+                        .build(kit)
+                        .key(CHOOSE_WORKSTATION_FOLDER),
+                )
+                .child(
+                    action(power_label)
+                        .disabled(state.connection_action_pending())
+                        .on_press_tx(State::toggle_embedded_from_status)
+                        .build(kit)
+                        .key(CONNECT_EMBEDDED),
+                )
+        };
+        let panel = panel.child(
+            action("Connect to Distributed")
+                .disabled(state.connection_action_pending())
+                .on_press_tx(|state: &mut State, tx| {
+                    state.workstation_menu = None;
+                    if !state.open_pairing_settings() {
+                        state.open_distributed_dialog(tx);
+                    }
+                })
+                .build(kit)
+                .key(CONNECT_DISTRIBUTED),
+        );
         material::glass(panel, crate::material::GlassSurface::Overlay, preferences)
     })
 }
@@ -1592,6 +1612,11 @@ pub(crate) fn workstation_connection_diagnostics(
     kit: &Kit,
 ) -> El {
     let local = state.is_local_backend();
+    if local && state.nightly_without_embedded() {
+        return quiet(crate::startup::EMBEDDED_UNAVAILABLE, kit)
+            .key("workstation-connection-details")
+            .wrap();
+    }
     let backend = if local { "Embedded" } else { "Distributed" };
     let transport = if local {
         "IPC"

@@ -759,7 +759,7 @@ impl State {
 
     /// Start or attach to the supervised local embedded companion backend over the private Unix socket.
     pub fn connect_local(&mut self) {
-        if self.resource_save_pending() {
+        if self.resource_save_pending() || self.nightly_without_embedded() {
             return;
         }
         self.backend_kind = BackendKind::Local;
@@ -771,6 +771,11 @@ impl State {
         }
         if !self.fixture {
             self.local_backend.refresh_binary_status();
+        }
+        if self.nightly_without_embedded() {
+            self.connection.status =
+                ConnectionStatus::Failed(crate::startup::EMBEDDED_UNAVAILABLE.into());
+            return;
         }
         self.connection.status = ConnectionStatus::Connecting;
         self.record(Intent::Connect);

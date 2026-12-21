@@ -95,6 +95,7 @@ struct Snapshot {
     scope: Scope,
     embedded: bool,
     embedded_active: bool,
+    embedded_unavailable: bool,
     unsaved_edits: bool,
     connection: &'static str,
     health: &'static str,
@@ -446,6 +447,7 @@ impl State {
             scope: self.settings_scope(),
             embedded,
             embedded_active: self.active_embedded_backend(),
+            embedded_unavailable: embedded && self.nightly_without_embedded(),
             unsaved_edits: self.settings_unsaved_edits(),
             connection,
             health,
@@ -1083,7 +1085,7 @@ fn copy_report(state: &mut SettingsWindowState, tx: &mut Tx) {
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        backend_label(state.snapshot.embedded),
+        backend_label(&state.snapshot),
         state.snapshot.connection,
         state.snapshot.registration,
     ));
@@ -1380,7 +1382,7 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
         .child(hint(
             format!(
                 "{} · {} · {}",
-                backend_label(snapshot.embedded),
+                backend_label(snapshot),
                 snapshot.connection,
                 snapshot.registration
             ),
@@ -1457,7 +1459,9 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
                     .map(|detail| hint(detail, kit)),
             )
             .child(hint(
-                if snapshot.embedded {
+                if snapshot.embedded_unavailable {
+                    "Transport · Offline"
+                } else if snapshot.embedded {
                     "Transport · Private IPC"
                 } else {
                     "Transport · Distributed gateway"
@@ -1490,6 +1494,9 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
 }
 
 fn resources(snapshot: &Snapshot, kit: &Kit, preferences: ViewPreferences) -> El {
+    if snapshot.embedded_unavailable {
+        return hint(crate::startup::EMBEDDED_UNAVAILABLE, kit);
+    }
     if !snapshot.embedded {
         return hint("Distributed capacity is operator-managed", kit);
     }
@@ -1810,8 +1817,10 @@ fn gateway_status(
     }
 }
 
-fn backend_label(embedded: bool) -> &'static str {
-    if embedded {
+fn backend_label(snapshot: &Snapshot) -> &'static str {
+    if snapshot.embedded_unavailable {
+        "Offline"
+    } else if snapshot.embedded {
         "Embedded"
     } else {
         "Distributed"

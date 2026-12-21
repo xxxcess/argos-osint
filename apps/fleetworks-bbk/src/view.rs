@@ -332,15 +332,27 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
         .clamp(20., 44.)
         .min((width - 96.) / 14.)
         .floor();
-    let mut content = card()
-        .grow(1.)
-        .min_w(0.)
-        .child(header)
-        .child(board(state, &view, size).self_center());
-    if replay {
-        content = content.child(timeline(position));
+    let controls = if replay {
+        Some(timeline(position))
     } else if view.outcome.is_none() {
-        content = content.child(actions(state, position, &view));
+        Some(actions(state, position, &view))
+    } else {
+        None
+    };
+    let mut content = card().grow(1.).min_w(0.);
+    if compact && width >= 600. && height < 600. {
+        let commands = col().grow(1.).min_w(0.).gap(12.).child(header);
+        content = content.padding(10.).child(
+            row()
+                .gap(16.)
+                .child(board(state, &view, size))
+                .child(commands.children(controls)),
+        );
+    } else {
+        content = content
+            .child(header)
+            .child(board(state, &view, size).self_center())
+            .children(controls);
     }
     let details = panel(state, position, &view, events, receipt);
     if compact {

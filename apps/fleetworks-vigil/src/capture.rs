@@ -218,6 +218,7 @@ mod tests {
                 "watch-venture-home",
                 "watch-current-view",
                 "watch-files",
+                "watch-activity-strip",
                 "watch-network",
                 "watch-tools",
                 "watch-studio",

@@ -238,6 +238,25 @@ mod tests {
     }
 
     #[test]
+    fn compact_match_keeps_turn_actions_inside_arena() -> Result<()> {
+        let size = (640., 480.);
+        let mut rt = Runtime::new(
+            fixture("noon")?,
+            crate::view::render,
+            size,
+            Env::new(true, 1.),
+        );
+        for _ in 0..5 {
+            rt.frame(1. / 60.);
+        }
+        let (_, settings) = rt.find("settings").unwrap();
+        let (_, dock) = rt.find("home").unwrap();
+        let (x, y) = rt.find("End turn").unwrap();
+        assert!(x > 0. && x < size.0 && settings < y && y < dock && dock < size.1);
+        Ok(())
+    }
+
+    #[test]
     fn production_views_accept_pointer_and_keyboard_at_both_sizes() -> Result<()> {
         for size in [(640., 480.), (1280., 800.)] {
             let mut rt = Runtime::new(

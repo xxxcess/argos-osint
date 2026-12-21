@@ -105,6 +105,50 @@ fn destination(state: &WatchState, key: &str, name: &str, glyph: Glyph, screen: 
     )
 }
 
+// Anchor buckets to the latest retained observation, even when collection is stopped.
+fn activity_strip(reply: &WindowReply) -> El {
+    let records = &reply.snapshot.observations;
+    let Some(last) = records.iter().map(|r| r.at_ms).max() else {
+        return note("No retained activity");
+    };
+    let mut counts = [0_u32; 12];
+    let mut warnings = [false; 12];
+    for record in records {
+        let age = (last - record.at_ms) / 300_000;
+        if age < 12 {
+            let slot = 11 - age as usize;
+            counts[slot] += 1;
+            warnings[slot] |= record.warning.is_some() && !record.reviewed;
+        }
+    }
+    let peak = counts.iter().copied().max().unwrap_or(1).max(1);
+    let total: u32 = counts.iter().sum();
+    let mut bars = rune::row().gap(3.0).h(32.0).center_y();
+    for (count, warning) in counts.into_iter().zip(warnings) {
+        let color = if warning {
+            hex(STATUS_WARN)
+        } else {
+            shell::mint()
+        };
+        let height = 2.0 + 28.0 * count as f32 / peak as f32;
+        let bar = rune::el().w(6.0).h(height).radius(2.0).fill(color);
+        bars = bars.child(bar.opacity(if count == 0 { 0.2 } else { 1.0 }));
+    }
+    let caption = format!("{total} records · 1 h");
+    let help = format!(
+        "Five-minute intervals ending {}. Gold indicates pending warnings.",
+        stamp(last)
+    );
+    rune::row()
+        .key("watch-activity-strip")
+        .gap(12.0)
+        .center_y()
+        .help(help.clone())
+        .description(help)
+        .child(bars.a11y_hidden())
+        .child(note(caption))
+}
+
 pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
     let [width, height] = cx.layout_size("vigil-shell").unwrap_or([640.0, 480.0]);
     let compact = width < 810.0;
@@ -215,6 +259,10 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
             if state.screen != Screen::Current {
                 instruments = instruments.children(home::monitoring(state, reply, true));
                 body = body.child(note(&reply.snapshot.status));
+            } else {
+                instruments = instruments
+                    .child(rune::el().grow(1.0))
+                    .child(activity_strip(reply));
             }
             body = body.child(instruments);
             if !reply.maintenance {

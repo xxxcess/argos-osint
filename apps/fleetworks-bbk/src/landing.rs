@@ -78,13 +78,13 @@ impl State {
     }
 
     pub(super) fn open_suite_destination(&mut self, destination: Destination, _: &mut Tx) {
-        let (product, action) = match destination {
-            Destination::Home => (Product::Venture, Action::Home),
-            Destination::Workstation => (Product::Venture, Action::Workstation),
-            Destination::Vigil => (Product::Vigil, Action::Open),
+        let action = match destination {
+            Destination::Home => Action::Home,
+            Destination::Workstation => Action::Workstation,
+            Destination::Vigil => Action::OpenVigil,
             _ => return,
         };
-        self.request_suite(product, action, None);
+        self.request_suite(Product::Venture, action, None);
     }
 
     fn request_suite(&mut self, product: Product, action: Action, record: Option<String>) {

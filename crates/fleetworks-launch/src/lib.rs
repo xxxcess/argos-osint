@@ -59,6 +59,8 @@ pub enum Action {
     Open,
     Home,
     Workstation,
+    OpenBbk,
+    OpenVigil,
     Studio,
     Review,
     /// Open the current live BBK head, never a recorded revision.
@@ -141,7 +143,7 @@ impl Intent {
         }
         let ok = match self.action {
             Action::Open => self.record.is_none(),
-            Action::Home | Action::Workstation => {
+            Action::Home | Action::Workstation | Action::OpenBbk | Action::OpenVigil => {
                 product == Product::Venture && self.record.is_none()
             }
             Action::Studio => {
@@ -370,9 +372,13 @@ mod tests {
 
     #[test]
     fn suite_navigation_accepts_only_recordless_venture_intents() -> anyhow::Result<()> {
-        for action in [Action::Home, Action::Workstation] {
-            let intent =
-                Intent::new(Product::Venture, "work", action, None)?.returning_to(Product::Bbk);
+        for (action, source) in [
+            (Action::Home, Product::Bbk),
+            (Action::Workstation, Product::Vigil),
+            (Action::OpenBbk, Product::Vigil),
+            (Action::OpenVigil, Product::Bbk),
+        ] {
+            let intent = Intent::new(Product::Venture, "work", action, None)?.returning_to(source);
             let received: Intent = serde_json::from_slice(&serde_json::to_vec(&intent)?)?;
             assert_eq!(received.action, action);
             received.validate(Product::Venture, "work")?;

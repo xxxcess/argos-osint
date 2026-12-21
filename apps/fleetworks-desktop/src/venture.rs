@@ -173,11 +173,15 @@ impl State {
                 intent.action == Action::Open
                     || (intent.workspace == workspace
                         && PRODUCTS.contains(&intent.return_to)
+                        && self.venture.confirm.is_none()
                         && !self.venture.review_packs
                         && !self.has_active_confirmation()
                         && (matches!(
                             intent.action,
                             Action::Home | Action::Workstation | Action::Settings
+                        ) || matches!(
+                            (intent.action, intent.return_to),
+                            (Action::OpenBbk, Product::Vigil) | (Action::OpenVigil, Product::Bbk)
                         ) || (matches!(intent.action, Action::Studio | Action::Assistant)
                             && intent.return_to == Product::Vigil
                             && self.watch_supported()
@@ -209,6 +213,8 @@ impl State {
         match intent.action {
             Action::Home => self.select_suite_destination(Destination::Home, tx),
             Action::Workstation => self.select_suite_destination(Destination::Workstation, tx),
+            Action::OpenBbk => self.select_suite_destination(Destination::Bbk, tx),
+            Action::OpenVigil => self.select_suite_destination(Destination::Vigil, tx),
             Action::Settings => {
                 self.venture.return_to = Some(intent.return_to);
                 self.open_product_settings(intent.return_to);

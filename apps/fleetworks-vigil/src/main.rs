@@ -345,7 +345,7 @@ impl WatchState {
         match destination {
             Destination::Home => self.venture(Action::Home),
             Destination::Workstation => self.venture(Action::Workstation),
-            Destination::Bbk => self.launch_product(Product::Bbk, Action::Open, None),
+            Destination::Bbk => self.venture(Action::OpenBbk),
             _ => {}
         }
     }
@@ -359,21 +359,13 @@ impl WatchState {
         } else {
             None
         };
-        self.launch_product(Product::Venture, action, record);
-    }
-
-    fn launch_product(&mut self, product: Product, action: Action, record: Option<String>) {
         let Some(instance) = &self.instance else {
             return;
         };
         if self.launch_reply.is_some() || self.confirmation.is_some() {
             return;
         }
-        let (name, recovery) = if product == Product::Bbk {
-            ("BBK", "Open BBK from Venture and retry.")
-        } else {
-            ("Venture", "Open Venture for this workspace and retry.")
-        };
+        let recovery = "Open Venture for this workspace and retry.";
         let workspace = instance.workspace().to_owned();
         let (sender, receiver) = mpsc::sync_channel(1);
         // A cross-window acknowledgement can take seconds. Keep servicing the
@@ -381,10 +373,10 @@ impl WatchState {
         let worker = std::thread::Builder::new()
             .name("vigil-handoff".into())
             .spawn(move || {
-                let result = Intent::new(product, &workspace, action, record)
+                let result = Intent::new(Product::Venture, &workspace, action, record)
                     .and_then(|intent| launch(intent.returning_to(Product::Vigil)));
                 let message = if result.is_ok() {
-                    format!("Continue in {name}.")
+                    "Venture accepted the request.".into()
                 } else {
                     recovery.into()
                 };
@@ -392,7 +384,7 @@ impl WatchState {
             });
         if worker.is_ok() {
             self.launch_reply = Some(receiver);
-            self.message = Some(format!("Opening {name}…"));
+            self.message = Some("Contacting Venture…".into());
         } else {
             self.message = Some(recovery.into());
         }

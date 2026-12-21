@@ -3596,16 +3596,24 @@ mod tests {
                 assert!(panel.0[1] >= 0.0 && panel.0[1] + panel.0[3] <= size.1 + 0.5);
 
                 let notifications_search = runtime.presented("inbox-filter").unwrap().0;
-                // Sample at the tab change's timestamp before advancing its entrance.
-                click(&mut runtime, DrawerTab::Services.key(), 1.3);
+                // Runtime frames take elapsed time. Sample the start of the entrance.
+                click(&mut runtime, DrawerTab::Services.key(), 0.0);
                 let key = "inbox-tab-services-content";
                 let entering = runtime.presented(key).expect("Services tab content");
+                let visible = runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                    .expect("Visible Services tab content")
+                    .visible;
+                assert!(visible[0] >= panel.0[0] - 0.5);
+                assert!(visible[0] + visible[2] <= panel.0[0] + panel.0[2] + 0.5);
                 let services_search = runtime.presented("inbox-services-filter").unwrap().0;
                 assert_eq!(services_search, notifications_search);
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
                 assert!(runtime.find(NOTIFICATIONS_SCROLL).is_none());
-                runtime.frame(1.7);
+                runtime.frame(0.3);
                 let settled = runtime.presented(key).unwrap();
                 if reduced_motion {
                     assert_eq!(entering, settled);

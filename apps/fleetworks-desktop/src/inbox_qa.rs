@@ -123,6 +123,7 @@ const TRANSCRIPT_TOGGLE: &str = "inbox-qa-transcript-toggle";
 const TRANSCRIPT_COLLAPSED: &str = "inbox-qa-transcript-collapsed";
 const TRANSCRIPT_FOOTER: &str = "inbox-qa-transcript-footer";
 const TRANSCRIPT_METRICS: &str = "inbox-qa-transcript-metrics";
+const MIN_INLINE_TRACE_WIDTH: f32 = 320.0;
 const RESPONSE_TIME: &str = "inbox-qa-response-time";
 const RETRY_QUESTION: &str = "inbox-qa-retry-question";
 const QUESTION_RECOVERY_STATUS: &str = "inbox-qa-question-recovery-status";
@@ -4683,7 +4684,7 @@ pub(crate) fn transcript_footer(
         .layout_with(inbox::SCROLL, |rect| rect[2])
         .unwrap_or_else(|| state.inbox_dock_width().unwrap_or(inbox::DRAWER_WIDTH));
     let compact_meter = width <= inbox::DRAWER_WIDTH;
-    let stacked = trace.is_some() && width < 320.0;
+    let stacked = trace.is_some() && width < MIN_INLINE_TRACE_WIDTH;
     let (inline_trace, stacked_trace) = if stacked {
         (None, trace)
     } else {
@@ -5601,10 +5602,17 @@ mod tests {
             let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
             let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
             assert_context_meter(&runtime, "Model context window", 420, 512);
-            assert!(brain[0] + brain[2] <= meter[0] + 0.5);
+            if footer[2] < MIN_INLINE_TRACE_WIDTH {
+                assert!(meter[1] + meter[3] <= brain[1] + 0.5);
+            } else {
+                assert!(brain[0] + brain[2] <= meter[0] + 0.5);
+            }
             assert!((brain[0] + brain[2] * 0.5 - footer[0] - footer[2] * 0.5).abs() < 0.5);
             assert!(runtime.find(SOURCES_TOGGLE).is_none());
-            assert!(brain[1] >= footer[1] && brain[1] + brain[3] <= footer[1] + footer[3]);
+            for rect in [brain, meter] {
+                assert!(rect[0] >= footer[0] && rect[0] + rect[2] <= footer[0] + footer[2] + 0.5);
+                assert!(rect[1] >= footer[1] && rect[1] + rect[3] <= footer[1] + footer[3] + 0.5);
+            }
             assert!(footer[1] >= scroll[1] + scroll[3] - 0.5);
             assert!(footer[1] + footer[3] <= composer[1] + 0.5);
             assert!(runtime.elements().iter().any(|el| {

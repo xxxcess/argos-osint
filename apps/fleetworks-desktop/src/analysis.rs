@@ -3716,7 +3716,8 @@ mod tests {
                     && x + width <= left + viewport_width
                     && y >= top
                     && y + height <= top + viewport_height,
-                "{key} lies outside the Studio scroll viewport"
+                "{key} at {:?} lies outside the Studio scroll viewport [{left}, {top}, {viewport_width}, {viewport_height}]",
+                element.rect
             );
             (x + width * 0.5, y + height * 0.5)
         };
@@ -3752,12 +3753,14 @@ mod tests {
             }
             assert!(view.state.analysis.last_request.is_none());
             let mut published = runtime("exploration-publish", size);
-            // The keyboard helper scrolls before it presses. Check the initial viewport first.
-            if size.0 >= 1280.0 {
-                for key in ["analysis-studio-open-evidence", "analysis-studio-questions"] {
-                    let [x, y, w, h] = published.presented(key).unwrap().0;
-                    assert!(x >= 0.0 && x + w <= size.0 && y >= 0.0 && y + h <= size.1);
-                }
+            // The result footer follows the chart and can begin below the viewport.
+            for key in [
+                super::exploration::EVIDENCE_KEY,
+                "analysis-studio-questions",
+            ] {
+                published.update(|_, tx| tx.scroll_into_view(key));
+                published.frame(0.5);
+                visible_element(&published, key);
             }
             press(&mut published, "analysis-studio-questions");
             assert!(published.find("analysis-question-fields").is_some());

@@ -335,6 +335,27 @@ mod tests {
             node.key.as_deref() == Some("End turn")
                 && (node.visible[1]..node.visible[1] + node.visible[3]).contains(&y)
         }));
+        for key in [
+            "square-13-13",
+            "drawer",
+            "bbk-context-inbox",
+            "bbk-context-assistant",
+        ] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            assert!(
+                (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+                "{key} outside the compact match at {x} {y}",
+            );
+            assert!(
+                rt.elements().iter().any(|node| {
+                    node.key.as_deref() == Some(key)
+                        && (node.visible[0]..node.visible[0] + node.visible[2]).contains(&x)
+                        && (node.visible[1]..node.visible[1] + node.visible[3]).contains(&y)
+                        && !node.exiting
+                }),
+                "{key} is clipped in the compact match"
+            );
+        }
         Ok(())
     }
 

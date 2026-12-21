@@ -176,6 +176,21 @@ fn stage_only(state: &State, product: Product) -> bool {
         || (state.venture.bundled && !fleetworks_launch::nightly_activation_supported())
 }
 
+fn release_notes(state: &State, kit: &Kit) -> El {
+    button::<State>(
+        "venture-release-notes",
+        "Release notes",
+        kit,
+        |state, tx| {
+            state.venture.release_notes_open = !state.venture.release_notes_open;
+            if state.venture.release_notes_open {
+                tx.scroll_into_view("venture-release-notes-content");
+            }
+        },
+    )
+    .expanded(state.venture.release_notes_open)
+}
+
 fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width: f32) -> El {
     let app = state.venture.app(product);
     let title = name(product);
@@ -212,7 +227,11 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                 .h_full()
                 .gap(if wide { 13.0 } else { 8.0 })
                 .padding(if wide { 24.0 } else { 16.0 })
-                .child(home::badge(&status_text, home::accent(product), kit))
+                .child(if status_text.len() <= 40 {
+                    home::badge(&status_text, home::accent(product), kit)
+                } else {
+                    views::quiet(&status_text, kit).max_w(width * 0.8)
+                })
                 .child(
                     rune::text(title)
                         .role("heading")
@@ -412,20 +431,7 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                     .fill(theme::hex("#231b26")),
                 )
                 .child(rune::el().grow(1.0))
-                .children((!packages.notes.is_empty()).then(|| {
-                    button::<State>(
-                        "venture-release-notes",
-                        "Release notes",
-                        kit,
-                        |state, tx| {
-                            state.venture.release_notes_open = !state.venture.release_notes_open;
-                            if state.venture.release_notes_open {
-                                tx.scroll_into_view("venture-release-notes-content");
-                            }
-                        },
-                    )
-                    .expanded(state.venture.release_notes_open)
-                })),
+                .children((!packages.notes.is_empty()).then(|| release_notes(state, kit))),
         );
         if state.venture.confirm == Some(Operation::Uninstall) {
             body = body.child(rune::col().key("venture-removal").gap(8.0)
@@ -456,6 +462,9 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
         move |state, _| state.open_product_settings(product),
     )
     .self_start();
+    if !packages.notes.is_empty() && (!app.installed || app.busy.is_some()) {
+        body = body.child(release_notes(state, kit).self_start());
+    }
     if state.venture.release_notes_open && !packages.notes.is_empty() {
         body = body.child(
             views::line(packages.notes.clone(), kit)
@@ -550,11 +559,12 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                             ),
                     )
                     .children((app.status.staged.is_none() && !show_install).then(|| {
-                        if app.failed.is_some() {
-                            views::quiet(status(app), kit).max_w(240.0)
+                        let status = status(app);
+                        if app.failed.is_some() || status.len() > 40 {
+                            views::quiet(status, kit).max_w(240.0)
                         } else {
                             home::badge(
-                                &status(app),
+                                &status,
                                 if progress_active {
                                     home::accent(Product::Venture)
                                 } else {

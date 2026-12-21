@@ -55,6 +55,7 @@ SERVER_PREFIXES = (
     "crates/argos-osint-api/",
     "crates/argos-osint-core/",
     "crates/fleetworks-bbk-engine/",
+    "crates/fleetworks-vigil-runtime/",
     "services/",
 )
 RUNTIME_INTEGRATION_TEST_PREFIXES = (
@@ -72,6 +73,7 @@ HOSTED_PYTHON_TEST_DIRS = {
 SERVER_STORAGE_PATHS = {
     "services/api-host/Cargo.toml",
     "services/api-host/src/main.rs",
+    "crates/argos-osint-core/src/watch.rs",
     "services/api-host/src/fleetworks.rs",
     "services/api-host/src/actor_seed.rs",
     "services/api-host/src/atlas_worker.rs",
@@ -87,6 +89,15 @@ DESKTOP_PACKAGES = ("-p", "fleetworks-desktop", "-p", "fleetworks-workstation", 
 EVENTS = ("push", "pull_request", "workflow_dispatch", "schedule")
 COMPONENTS = ("auto", "native", "backend", "intel-web", "all")
 REQUIRED_MODEL_ASSETS = ("dense", "vigil", "bbk", "assistant")
+# The format-2 offline distribution retains every model. New minimal installers
+# have independent inventories and may not contain any external model packs.
+PRODUCT_MODEL_ASSETS = {"combined": REQUIRED_MODEL_ASSETS, "venture": (), "bbk": (), "vigil": ()}
+PRODUCT_PREFIXES = {
+    "bbk": ("apps/fleetworks-bbk/", "crates/fleetworks-bbk-engine/", "crates/fleetworks-bbk-contracts/"),
+    "vigil": ("apps/fleetworks-vigil/", "crates/fleetworks-vigil-"),
+    "venture": ("apps/fleetworks-desktop/", "crates/fleetworks-updater/", *WORKSTATION_PREFIXES),
+}
+SUITE_SHARED = ("crates/fleetworks-launch/", "crates/fleetworks-ui/", "assets/brand/")
 ASSISTANT_WORKER_REL = "bin/fleetworks-assistant-bert"
 PACKAGE_TARGETS = {
     "linux-x86_64": {
@@ -194,6 +205,11 @@ MEASUREMENT_RECORDS = {
 
 
 def raw_path_scopes(path):
+    # Dedicated product previews run without the combined workstation or trainer.
+    if path.startswith(("apps/fleetworks-bbk/", "apps/fleetworks-vigil/")):
+        return set()
+    if path.startswith((*SUITE_SHARED[:2], "crates/fleetworks-updater/")):
+        return {"desktop", "local_backend"}
     if path in MEASUREMENT_RECORDS:
         return set()
     if not path or path.endswith(".md") or path == "scripts/fleetworks_doc_links.py":
@@ -260,7 +276,7 @@ def raw_path_scopes(path):
         return scopes | {"server", "compose"}
     if path in SERVER_STORAGE_PATHS or path.startswith((
         "crates/fleetworks-jobs/",
-        "crates/argos-osint-core/src/storage/", "crates/argos-osint-core/tests/storage_",
+        "crates/argos-osint-core/src/storage/", "crates/fleetworks-vigil-runtime/", "crates/argos-osint-core/tests/storage_",
         "crates/argos-osint-core/src/intel_recon/brief_",
         # The seed parser's unit tests run only in the embedded storage lane.
         "crates/argos-osint-core/src/actor_catalog",
@@ -308,6 +324,27 @@ def path_scopes(path):
         scopes = set(scopes)
         scopes.add("images")
     return scopes
+
+
+def affected_products(paths):
+    """Parallel product selection keeps the format-2 scope vocabulary stable."""
+    selected = set()
+    for path in paths:
+        if not path or path.endswith(".md"):
+            continue
+        if (path in SHARED_PRIMARY_PATHS or path.startswith(SUITE_SHARED)
+                or path.startswith(("apps/fleetworks-desktop/resources/", "crates/fleetworks-contracts/",
+                                    "crates/fleetworks-bbk-contracts/", "crates/fleetworks-migration/"))
+                or path in {"scripts/fleetworks_candidate.py", "scripts/fleetworks_native_verify.py",
+                            ".github/workflows/fleetworks-native-linux.yml"}
+                or path_scopes(path) == ALL_SCOPES):
+            return set(PRODUCT_PREFIXES)
+        for product, prefixes in PRODUCT_PREFIXES.items():
+            if path.startswith(prefixes):
+                selected.add(product)
+        if "desktop" in path_scopes(path):
+            selected.add("venture")
+    return selected
 
 
 def git_paths(*args, cwd=None):
@@ -781,6 +818,9 @@ def main():
     import fleetworks_native_verify
 
     fleetworks_native_verify.add_parser(commands)
+    captures = commands.add_parser("product-captures", help="validate standalone Rune evidence")
+    captures.add_argument("product", choices=fleetworks_native_verify.PRODUCT_SCENES)
+    captures.add_argument("directory", type=Path)
     host = commands.add_parser("platform", help="report physical host targets without building or starting services")
     host.add_argument("--format", choices=("rust", "docker", "json"), default="json")
     for name, help_text, default_event in (
@@ -818,6 +858,9 @@ def main():
     args = parser.parse_args()
 
     try:
+        if args.command == "product-captures":
+            fleetworks_native_verify.validate_product_captures(args.product, args.directory)
+            return 0
         if args.command == "native-ui":
             return fleetworks_native_verify.execute(args)
         if args.command == "platform":

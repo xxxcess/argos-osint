@@ -1,0 +1,694 @@
+//! Rune renders only the selected projection and its permitted receipts.
+use anyhow::Result;
+use fleetworks_bbk_contracts::{
+    Cell, Command, EventKind, EventRecord, Outcome, RosterEntry, Ruleset, SessionView, Team,
+    UnitKind,
+};
+use fleetworks_bbk_engine::rules;
+use fleetworks_launch::{Action, Intent, Product};
+use fleetworks_ui::{button, icons, theme};
+use rune::{col, row, text, Cx, El, Key, Tx};
+
+use crate::game::Input;
+use crate::store::{Position, PAGE};
+use crate::{Screen, State};
+
+fn title(label: impl Into<String>) -> El {
+    text(label)
+        .role("heading")
+        .font(rune::TextStyle {
+            size: 23.0,
+            line_height: 30.0,
+            ..theme::kit().ty.body_medium
+        })
+        .color(theme::hex(theme::TEXT_PRIMARY))
+        .wrap()
+}
+
+fn note(label: impl Into<String>) -> El {
+    text(label)
+        .font(theme::kit().ty.body)
+        .color(theme::hex(theme::TEXT_SECONDARY))
+        .wrap_anywhere()
+}
+
+fn card() -> El {
+    col()
+        .padding(18.)
+        .gap(12.)
+        .radius(16.)
+        .fill(theme::hex(theme::SURFACE))
+        .border_gradient(
+            1.,
+            theme::hex(theme::METAL_EDGE_TOP),
+            theme::hex(theme::BORDER_SUBTLE),
+        )
+}
+
+fn controls() -> El {
+    row().gap(7.).flex_wrap().center_y()
+}
+
+fn action(key: &str, label: &str, f: impl Fn(&mut State, &mut Tx) -> Result<()> + 'static) -> El {
+    button(key, label, &theme::kit(), move |state: &mut State, tx| {
+        state.run(|s| f(s, tx))
+    })
+}
+
+fn icon(kind: UnitKind, team: Team, size: f32) -> El {
+    let symbol = match kind {
+        UnitKind::Knight => &icons::KNIGHT_AVATAR,
+        UnitKind::Bomber => &icons::BOMBER_AVATAR,
+        UnitKind::Banner => &icons::BANNER_AVATAR,
+    };
+    rune::icon(symbol, size).color(theme::hex(if team == Team::P1 {
+        theme::ACCENT
+    } else {
+        theme::MOLTEN_ACCENT
+    }))
+}
+
+pub fn render(state: &State, cx: &mut Cx<State>) -> El {
+    cx.reduced_motion(state.reduced_motion || cx.system_reduced_motion());
+    let [width, height] = cx.layout_size("bbk").unwrap_or([1280., 800.]);
+    let compact = width < 920.;
+    let mut body = col()
+        .key("bbk-scroll")
+        .grow(1.)
+        .min_h(0.)
+        .gap(16.)
+        .padding(18.)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    if let Some(error) = &state.error {
+        body = body.child(
+            card()
+                .child(note(error).color(theme::hex(theme::STATUS_ERR)))
+                .child(action(
+                    "retry",
+                    if state.db.is_none() {
+                        "Retry"
+                    } else {
+                        "Dismiss"
+                    },
+                    |s, _| {
+                        if s.db.is_none() {
+                            s.open()?;
+                        }
+                        Ok(())
+                    },
+                )),
+        );
+    }
+    if state.db.is_some() {
+        body = body.child(match state.screen {
+            Screen::Setup => setup(state, compact),
+            Screen::History => history(state),
+            _ => match play(state, compact, width, height) {
+                Ok(board) => board,
+                Err(err) => note(format!("Recording unavailable · {err}")),
+            },
+        });
+    }
+    let navigation = controls()
+        .padding(12.)
+        .child(icon(UnitKind::Knight, Team::P2, 32.))
+        .child(title("BBK").color(theme::hex(theme::MOLTEN_ACCENT)))
+        .child(action("new", "New game", |s, tx| {
+            s.screen = Screen::Setup;
+            s.refresh_preferences(true);
+            s.position = None;
+            s.pending = None;
+            tx.scroll_to_y("bbk-scroll", 0.);
+            Ok(())
+        }))
+        .child(action("resume", "Resume", |s, tx| {
+            tx.scroll_to_y("bbk-scroll", 0.);
+            s.history(0, true)
+        }))
+        .child(action("studio", "BBK Studio", |s, tx| {
+            tx.scroll_to_y("bbk-scroll", 0.);
+            s.history(0, false)
+        }))
+        .child(action("settings", "Settings", |s, _| {
+            if let Some(instance) = &s.instance {
+                let intent = Intent::new(
+                    Product::Venture,
+                    instance.workspace(),
+                    Action::Settings,
+                    Some("bbk".into()),
+                )?
+                .returning_to(Product::Bbk);
+                fleetworks_launch::launch(intent)?;
+            }
+            Ok(())
+        }));
+    col()
+        .key("bbk")
+        .w_full()
+        .h_full()
+        .fill(theme::hex(theme::BACKGROUND))
+        .child(navigation)
+        .child(body)
+}
+
+fn setup(state: &State, compact: bool) -> El {
+    let mut sides = if compact { col() } else { row() }.gap(14.);
+    for (team, roster) in Team::BOTH.into_iter().zip(&state.setup.teams) {
+        let index = team.index();
+        let mut side = card()
+            .grow(1.)
+            .child(title(format!("Player {}", index + 1)));
+        for (slot, entry) in roster.iter().enumerate() {
+            let choice = controls()
+                .child(icon(entry.kind, team, 28.))
+                .child(note(format!("{}.", slot + 1)))
+                .child(action(
+                    &format!("unit-{index}-{slot}"),
+                    entry.kind.title(),
+                    move |s, _| {
+                        let entry = &mut s.setup.teams[index][slot];
+                        entry.kind = match entry.kind {
+                            UnitKind::Knight => UnitKind::Bomber,
+                            UnitKind::Bomber => UnitKind::Banner,
+                            UnitKind::Banner => UnitKind::Knight,
+                        };
+                        Ok(())
+                    },
+                ))
+                .child(action(
+                    &format!("auto-{index}-{slot}"),
+                    if entry.autopilot {
+                        "Local planner"
+                    } else {
+                        "Human"
+                    },
+                    move |s, _| {
+                        let entry = &mut s.setup.teams[index][slot];
+                        entry.autopilot = !entry.autopilot;
+                        Ok(())
+                    },
+                ));
+            side = side.child(choice);
+        }
+        let mut options = controls();
+        if roster.len() > 1 {
+            options = options.child(action(
+                &format!("remove-{index}"),
+                "Remove last",
+                move |s, _| {
+                    s.setup.teams[index].pop();
+                    Ok(())
+                },
+            ));
+        }
+        if roster.len() < 3 {
+            options = options.child(action(&format!("add-{index}"), "Add unit", move |s, _| {
+                s.setup.teams[index].push(RosterEntry::new(UnitKind::Knight, false));
+                Ok(())
+            }));
+        }
+        sides = sides.child(side.child(options));
+    }
+    col().gap(16.)
+        .child(title("Bombs, Banners & Knights"))
+        .child(note("Classic V4   /   14 × 14   /   Noon start   /   Offline"))
+        .child(note("Choose a class and controller for each turn slot. Play together on this device or face the local planner."))
+        .child(sides)
+        .child(controls().child(action("start","Start Classic", |s,tx| {
+            s.start()?;
+            tx.scroll_to_y("bbk-scroll", 0.);
+            tx.focus("board", true);
+            Ok(())
+        })).child(note("Moves save automatically. Learned opponents are unavailable offline.")))
+        .child(card().child(title("How to play"))
+            .child(note("Defeat every opposing unit. Move one square at a time. Knights attack nearby enemies, Bombers plant or throw explosives and Banners summon ghost fields."))
+            .child(note("Each unit sees its own surroundings. Cyan squares mark its current sight. Sight changes as daylight fades. End the turn to pass play.")))
+}
+
+fn history(state: &State) -> El {
+    let offset = state.offset;
+    let resume = state.resume_only;
+    let mut page = card().child(title(if resume {
+        "Resume a match"
+    } else {
+        "BBK Studio · Match history"
+    }));
+    if state.history.is_empty() {
+        page = page.child(note("No saved matches here yet. Start a new Classic game."));
+    }
+    for (index, entry) in state.history.iter().take(PAGE).enumerate() {
+        let id = entry.id.clone();
+        let id_copy = id.clone();
+        let mut line = controls().child(note(format!(
+            "{} UTC  ·  {}  ·  {}",
+            entry.created,
+            id.chars().take(8).collect::<String>(),
+            if entry.resumable {
+                "In progress"
+            } else {
+                "Recorded"
+            }
+        )));
+        if entry.resumable {
+            line = line.child(action(
+                &format!("continue-{index}"),
+                "Resume",
+                move |s, tx| {
+                    s.show(&id_copy, None, false)?;
+                    tx.focus("board", true);
+                    Ok(())
+                },
+            ));
+        }
+        page = page.child(line.child(action(
+            &format!("review-{index}"),
+            "Review match",
+            move |s, tx| {
+                tx.scroll_to_y("bbk-scroll", 0.);
+                s.show(&id, None, true)
+            },
+        )));
+    }
+    let mut nav = controls();
+    if offset > 0 {
+        nav = nav.child(action("newer", "Newer", move |s, _| {
+            s.history(offset.saturating_sub(PAGE), resume)
+        }));
+    }
+    if state.history.len() > PAGE {
+        nav = nav.child(action("older", "Older", move |s, _| {
+            s.history(offset + PAGE, resume)
+        }));
+    }
+    page.child(nav)
+}
+
+fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
+    let Some(position) = &state.position else {
+        return Ok(note("Recording unavailable."));
+    };
+    let replay = state.screen == Screen::Replay;
+    let (view, events, receipt) = position.project(state.observer.as_deref())?;
+    let env = view.environment.as_ref();
+    let clock = env.map_or_else(
+        || format!("Legacy V{}", view.ruleset_version),
+        |board| {
+            format!(
+                "{}   ·   {:02}:00   ·   Sight {}",
+                board.mode.label(),
+                board.hour,
+                board.sight_radius
+            )
+        },
+    );
+    let mut header = controls()
+        .child(title(format!("Turn {}", view.turn)))
+        .child(note(clock));
+    if let Some(outcome) = view.outcome {
+        header = header.child(
+            title(match outcome {
+                Outcome::Draw => "Draw".into(),
+                Outcome::Winner { team } => format!("Player {} wins", team.index() + 1),
+            })
+            .color(theme::hex(theme::MOLTEN_ACCENT)),
+        );
+        if !replay {
+            let id = view.session.clone();
+            header = header.child(action("review", "Review match", move |s, _| {
+                s.show(&id, None, true)
+            }));
+        }
+    }
+    let size = ((height - 272.) / 14.)
+        .clamp(20., 44.)
+        .min((width - 96.) / 14.)
+        .floor();
+    let mut content = card()
+        .grow(1.)
+        .min_w(0.)
+        .child(header)
+        .child(board(state, &view, size).self_center());
+    if replay {
+        content = content.child(timeline(position));
+    } else if view.outcome.is_none() {
+        content = content.child(actions(state, position, &view));
+    }
+    let details = panel(state, position, &view, events, receipt);
+    if compact {
+        content = content.child(action(
+            "drawer",
+            if state.drawer {
+                "Hide turn details"
+            } else {
+                "Show turn details"
+            },
+            |s, tx| {
+                s.drawer = !s.drawer;
+                tx.scroll_into_view("drawer");
+                Ok(())
+            },
+        ));
+        if state.drawer {
+            content = content.child(details);
+        }
+        Ok(content)
+    } else {
+        Ok(row()
+            .gap(16.)
+            .child(content)
+            .child(details.w((width * 0.28).clamp(270., 420.))))
+    }
+}
+
+fn board(state: &State, view: &SessionView, size: f32) -> El {
+    let rules = Ruleset::for_version(view.ruleset_version).unwrap_or(Ruleset::current());
+    let width = rules.board_size;
+    let extent = size * f32::from(width);
+    let env = view.environment.as_ref();
+    let start = view.active().map_or(Cell::new(0, 0), |unit| unit.cell);
+    let mut grid = col()
+        .key("board")
+        .focusable(true)
+        .focus_ring(2., 3., theme::hex(theme::ACCENT))
+        .label("Board. Use arrow keys to select a square, then Tab to choose an action.")
+        .size(extent, extent)
+        .on_key(move |s: &mut State, event, _| {
+            let mut cursor = s.selected.unwrap_or(start);
+            match event.key {
+                Key::Left => cursor.x = cursor.x.saturating_sub(1),
+                Key::Right => cursor.x = (cursor.x + 1).min(width - 1),
+                Key::Up => cursor.y = cursor.y.saturating_sub(1),
+                Key::Down => cursor.y = (cursor.y + 1).min(width - 1),
+                _ => return false,
+            }
+            s.selected = Some(cursor);
+            s.pending = None;
+            true
+        });
+    for y in 0..width {
+        let mut line = row();
+        for x in 0..width {
+            let cell = Cell::new(x, y);
+            let structure = env.is_some_and(|b| b.is_structure(cell));
+            let visible = env.is_none_or(|b| b.visible_cells.contains(&cell));
+            let known = env.is_some_and(|b| b.known_cells.contains(&cell));
+            let fill = if structure {
+                theme::BORDER_CONTROL
+            } else if visible {
+                if (x + y) % 2 == 0 {
+                    "#164348"
+                } else {
+                    "#13393E"
+                }
+            } else if known || view.public_view {
+                theme::SURFACE_ELEVATED
+            } else if (x + y) % 2 == 0 {
+                theme::SURFACE_RAISED
+            } else {
+                theme::SURFACE
+            };
+            let mut tile = row()
+                .size(size, size)
+                .center()
+                .fill(theme::hex(fill))
+                .radius(3.)
+                .border(0.6, theme::hex(theme::BACKGROUND));
+            if let Some(unit) = view.occupant(cell) {
+                tile = tile.child(icon(unit.kind, unit.team, size * 0.73));
+                if view.active_unit.as_ref() == Some(&unit.id) {
+                    tile = tile.border(2., theme::hex(theme::TEXT_PRIMARY));
+                }
+            } else if structure {
+                tile = tile.child(
+                    row()
+                        .size(size * 0.55, size * 0.55)
+                        .border(1., theme::hex(theme::TEXT_MUTED)),
+                );
+            } else if let Some(contact) =
+                env.and_then(|b| b.last_seen.iter().find(|c| c.cell == cell && !visible))
+            {
+                tile = tile.child(icon(contact.kind, contact.team, size * 0.6).opacity(0.4));
+            }
+            if view.bombs.iter().any(|b| b.cell == cell) {
+                tile = tile.child(
+                    rune::icon(&icons::BOMB, size * 0.45)
+                        .absolute(1., 1.)
+                        .color(theme::hex(theme::STATUS_ERR)),
+                );
+            }
+            if state.selected == Some(cell) {
+                tile = tile.border(2., theme::hex(theme::MOLTEN_ACCENT));
+            }
+            line = line.child(
+                tile.key(format!("square-{x}-{y}"))
+                    .label(format!("Square {cell}"))
+                    .hover(theme::hex(theme::ACCENT_DEEP))
+                    .on_press_tx(move |s: &mut State, tx| {
+                        s.selected = Some(cell);
+                        s.pending = None;
+                        tx.focus("board", false);
+                    })
+                    .focusable(false),
+            );
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+fn actions(state: &State, position: &Position, view: &SessionView) -> El {
+    if state.planner().is_some() {
+        return note("Local planner is playing · learned opponent unavailable");
+    }
+    let game = &position.frame.state;
+    let Some(unit) = game.active() else {
+        return note("No active unit");
+    };
+    let rules = Ruleset::for_version(game.ruleset).unwrap_or(Ruleset::current());
+    let revision = view.revision;
+    if let Some(command) = state.pending.clone() {
+        let id = view.session.clone();
+        return controls()
+            .child(note(command.canonical()))
+            .child(action("confirm", "Confirm move", move |s, tx| {
+                tx.focus("board", true);
+                s.submit(&id, revision, Input::Play(command.clone()))
+            }))
+            .child(action("cancel", "Cancel", |s, tx| {
+                s.pending = None;
+                tx.focus("board", true);
+                Ok(())
+            }));
+    }
+    let mut commands = Vec::new();
+    if let Some(cell) = state.selected {
+        commands.push(Command::Move { to: cell });
+        match unit.kind {
+            UnitKind::Knight => {
+                if let Some(target) = view.occupant(cell).filter(|u| u.team != unit.team) {
+                    commands.push(Command::Attack {
+                        target: target.id.clone(),
+                    });
+                }
+            }
+            UnitKind::Bomber => {
+                commands.extend([Command::PlantBomb { cell }, Command::ThrowBomb { cell }]);
+            }
+            UnitKind::Banner => {}
+        }
+    }
+    if unit.kind == UnitKind::Banner {
+        commands.push(if unit.field_active {
+            Command::FieldOff
+        } else {
+            Command::FieldOn
+        });
+    }
+    commands.push(Command::EndTurn);
+    let mut bar = controls();
+    for command in commands {
+        let kind = command.kind();
+        let cost = rules::preview_cost(rules, unit, kind);
+        let label = if kind.spends_ap() {
+            format!("{} · {cost} AP", kind.title())
+        } else {
+            "End turn".into()
+        };
+        let id = view.session.clone();
+        bar = bar.child(action(kind.title(), &label, move |s, tx| {
+            if s.confirm && kind.spends_ap() {
+                s.pending = Some(command.clone());
+                tx.focus("confirm", true);
+                Ok(())
+            } else {
+                tx.focus("board", true);
+                s.submit(&id, revision, Input::Play(command.clone()))
+            }
+        }));
+    }
+    let hint = state.selected.map_or_else(
+        || "Select a square by pointer or arrow keys".to_string(),
+        |cell| {
+            view.occupant(cell).map_or_else(
+                || format!("Target {cell}"),
+                |u| {
+                    format!(
+                        "{} at {cell} · {} health · {} shield",
+                        u.id, u.health, u.shield
+                    )
+                },
+            )
+        },
+    );
+    col().gap(6.).child(note(hint)).child(bar)
+}
+
+fn timeline(position: &Position) -> El {
+    let revision = position.frame.state.revision;
+    let head = position.summary.head;
+    let mut bar = controls().child(note(format!("Replay · {revision} / {head}")));
+    if position.previous.unwrap_or(0).saturating_add(1) < revision
+        || position.next.unwrap_or(head) > revision.saturating_add(1)
+    {
+        bar = bar.child(note("Recording gap · missing moves skipped"));
+    }
+    for (label, to) in [
+        ("First", 1),
+        ("Previous", position.previous.unwrap_or(0)),
+        ("Next", position.next.unwrap_or(0)),
+        ("Latest", head),
+    ] {
+        if to == revision || to == 0 || to > head {
+            continue;
+        }
+        let id = position.summary.id.clone();
+        bar = bar.child(action(label, label, move |s, _| {
+            s.show(&id, Some(to), true)
+        }));
+    }
+    bar
+}
+
+fn panel(
+    state: &State,
+    position: &Position,
+    view: &SessionView,
+    events: Vec<EventRecord>,
+    receipt: Option<String>,
+) -> El {
+    let mut side = card();
+    if state.screen == Screen::Replay {
+        side = side
+            .child(title("Perspective"))
+            .child(note(state.observer.as_deref().unwrap_or("Public")));
+        let mut choices = controls().child(action("public", "Public", |s, _| {
+            s.observer = None;
+            s.explain = false;
+            Ok(())
+        }));
+        for (index, order) in view.order.iter().enumerate() {
+            if position.summary.perspectives & (1 << index) == 0 {
+                continue;
+            }
+            for id in order {
+                let id_copy = id.clone();
+                choices = choices.child(action(id, id, move |s, _| {
+                    s.observer = Some(id_copy.clone());
+                    s.explain = false;
+                    Ok(())
+                }));
+            }
+        }
+        side = side.child(choices);
+    }
+    if let Some(unit) = view.active() {
+        side = side
+            .child(
+                controls()
+                    .child(icon(unit.kind, unit.team, 32.))
+                    .child(title(&unit.id)),
+            )
+            .child(note(format!(
+                "{} AP   ·   {} health   ·   {} shield",
+                unit.ap, unit.health, unit.shield
+            )));
+        if state.labels {
+            side = side.child(note(format!(
+                "{}   ·   {}",
+                unit.kind.title(),
+                unit.team.label()
+            )));
+        }
+        if let Some(field) = &unit.field {
+            side = side.child(note(format!(
+                "{} ghosts · Field {}",
+                field.ghosts.len(),
+                if field.active { "on" } else { "off" }
+            )));
+        }
+    }
+    side = side.child(title("Narration"));
+    for event in events.iter().rev().take(6).rev() {
+        let text = match &event.kind {
+            EventKind::Action {
+                unit,
+                action,
+                ap_cost,
+                ..
+            } => format!("{unit} · {} cost {ap_cost} AP", action.title()),
+            EventKind::Moved { unit, to, .. } => format!("{unit} moved to {to}"),
+            EventKind::TurnStarted { unit, ap, .. } => format!("{unit} begins with {ap} AP"),
+            EventKind::TurnEnded { unit } => format!("{unit} ended the turn"),
+            EventKind::Damage {
+                target,
+                health_loss,
+                shield_loss,
+                ..
+            } => format!("{target} lost {health_loss} health and {shield_loss} shield"),
+            EventKind::SessionCreated { first_team, .. } => {
+                format!("{} moves first", first_team.label())
+            }
+            EventKind::GameOver { .. } => "Match complete".into(),
+            EventKind::UnitDefeated { unit } => format!("{unit} fell"),
+            _ => continue,
+        };
+        side = side.child(note(text));
+    }
+    if events.is_empty() {
+        side = side.child(note("No recorded events in this view."));
+    }
+    side = side.child(action("why", "Why this move?", |s, _| {
+        s.explain = !s.explain;
+        Ok(())
+    }));
+    if state.explain {
+        side = side.child(note(receipt.unwrap_or_else(|| {
+            "No decision receipt available for this perspective.".into()
+        })));
+    }
+    side = side.child(title("Recorded turns"));
+    if position.turns.is_empty() {
+        return side.child(note("No completed turns in this window."));
+    }
+    let mut turns = controls();
+    for &(turn, revision) in &position.turns {
+        let id = view.session.clone();
+        turns = turns.child(action(
+            &format!("turn-{turn}"),
+            &format!("{turn}"),
+            move |s, _| {
+                s.show(&id, Some(revision), true)?;
+                if let Some(frame) = s.position.as_mut().map(|p| &mut p.frame) {
+                    if let Some(closed) = frame.closed.take() {
+                        frame.events.retain(|event| event.turn <= closed.turn);
+                        frame.state = closed;
+                    }
+                }
+                Ok(())
+            },
+        ));
+    }
+    side.child(turns)
+}

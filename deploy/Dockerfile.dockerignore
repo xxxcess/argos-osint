@@ -12,6 +12,10 @@
 !services/
 !services/**
 !apps/
+!apps/fleetworks-bbk/
+!apps/fleetworks-bbk/Cargo.toml
+!apps/fleetworks-vigil/
+!apps/fleetworks-vigil/Cargo.toml
 !apps/fleetworks-desktop/
 !apps/fleetworks-desktop/Cargo.toml
 !apps/web-desktop/

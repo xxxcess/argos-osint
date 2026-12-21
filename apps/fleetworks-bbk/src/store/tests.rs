@@ -1,0 +1,231 @@
+use super::*;
+use crate::{Screen, State};
+use fleetworks_bbk_contracts::{
+    Command, DecisionSource, EventKind, Outcome, RosterEntry, Team, UnitKind,
+};
+
+fn memory() -> Result<Store> {
+    Store::open(Path::new(":memory:"))
+}
+
+#[test]
+fn two_finished_matches_and_replay_never_move_the_head() -> Result<()> {
+    let mut state = State::empty();
+    state.db = Some(memory()?);
+    state.setup.teams = Team::BOTH.map(|_| vec![RosterEntry::new(UnitKind::Bomber, false)]);
+    for (team, seed) in [(Team::P1, 42), (Team::P2, 7)] {
+        let id = team.label();
+        let opening = state.setup.start(seed)?;
+        state.store()?.insert(id, &opening)?;
+        state.show(id, None, false)?;
+        crate::capture::finish(&mut state, id, team)?;
+        let result = state.position.as_ref().unwrap();
+        assert_eq!(
+            result.frame.state.outcome,
+            Some(Outcome::Winner { team: team.other() })
+        );
+        let last = result.summary.head;
+        assert!(result.frame.closed.is_some());
+        for revision in 1..=last {
+            state.show(id, Some(revision), true)?;
+            assert!(state.screen == Screen::Replay);
+            assert!(state
+                .submit(id, revision, Input::Play(Command::EndTurn))
+                .is_err());
+        }
+        assert_eq!(state.store()?.load(id, None)?.summary.head, last);
+    }
+    assert_eq!(state.store()?.history(0, false)?.len(), 2);
+    assert!(state.store()?.history(0, true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejected_duplicate_and_mid_turn_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("classic.sqlite3");
+    let mut store = Store::open(&path)?;
+    let id = store.start(&Setup::new(false))?;
+    let before = store.load(&id, None)?;
+    let game = before.frame.state;
+    let actor = game.active().unwrap();
+    let observation = perspective::observe(&game, &actor.id).unwrap();
+    let to = actor
+        .cell
+        .neighbors(14)
+        .into_iter()
+        .find(|cell| !observation.board.is_structure(*cell) && game.occupant(*cell).is_none())
+        .unwrap();
+    assert!(store.submit(&id, 1, Input::Play(Command::FieldOn)).is_err());
+    assert_eq!(store.load(&id, None)?.frame.state, game);
+    store.submit(&id, 1, Input::Play(Command::Move { to }))?;
+    assert!(store
+        .submit(&id, 1, Input::Play(Command::Move { to }))
+        .is_err());
+    drop(store);
+    let store = Store::open(&path)?;
+    let saved = store.load(&id, None)?;
+    assert_eq!(saved.summary.head, 2);
+    assert_eq!(saved.frame.state.active().unwrap().cell, to);
+    assert_eq!(saved.frame.state.turn, 1);
+    assert_eq!(saved.frame.state.active().unwrap().free_steps, 0);
+    Ok(())
+}
+
+#[test]
+fn no_partial_turn_when_database_runs_out_of_space() -> Result<()> {
+    let mut store = memory()?;
+    let id = store.start(&Setup::new(false))?;
+    let initial = store.load(&id, None)?.frame.state;
+    let pages: u32 = store.0.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    store
+        .0
+        .execute_batch(&format!("PRAGMA max_page_count = {pages}"))?;
+    let err = store
+        .submit(&id, 1, Input::Play(Command::EndTurn))
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    assert_eq!(store.load(&id, None)?.frame.state, initial);
+    assert!(store.load(&id, Some(2)).is_err());
+    Ok(())
+}
+
+#[test]
+fn recording_gaps_corrupt_heads_and_unreadable_files_are_preserved() -> Result<()> {
+    let mut store = memory()?;
+    let id = store.start(&Setup::new(false))?;
+    store.submit(&id, 1, Input::Play(Command::EndTurn))?;
+    store.0.execute("DELETE FROM frames WHERE revision=1", [])?;
+    assert!(store
+        .load(&id, Some(1))
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("gap"));
+    assert_eq!(store.load(&id, None)?.summary.head, 2);
+    store.0.execute("UPDATE frames SET hash='damaged'", [])?;
+    assert!(store.submit(&id, 2, Input::Play(Command::EndTurn)).is_err());
+    assert!(store.load(&id, None).is_err());
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("broken.sqlite3");
+    let bytes = [0xa5; 4096];
+    std::fs::write(&file, bytes)?;
+    assert!(Store::open(&file).is_err());
+    assert_eq!(std::fs::read(file)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn planner_receipts_are_scoped_and_record_the_actual_fallback() -> Result<()> {
+    let mut store = memory()?;
+    let mut setup = Setup::new(true);
+    for entry in &mut setup.teams[0] {
+        entry.autopilot = true;
+    }
+    let id = store.start(&setup)?;
+    store.submit(&id, 1, Input::Plan)?;
+    let recorded = store.load(&id, None)?;
+    let actor = recorded.frame.actor.as_deref();
+    let (_, events, receipt) = recorded.project(actor)?;
+    assert!(receipt.unwrap().contains("Local planner"));
+    assert!(events.iter().any(|event| matches!(
+        event.kind,
+        EventKind::Action {
+            source: DecisionSource::Fallback,
+            ..
+        }
+    )));
+    assert!(recorded.project(None)?.2.is_none());
+    store.0.execute("UPDATE matches SET perspectives = 0", [])?;
+    assert!(store.load(&id, None)?.project(actor).is_err());
+    assert!(store.submit(&id, 2, Input::Plan).is_err());
+    Ok(())
+}
+
+#[test]
+fn noon_and_midnight_follow_recorded_vision_without_recomputation() -> Result<()> {
+    let mut store = memory()?;
+    let id = store.start(&Setup::new(false))?;
+    for revision in 1..=6 {
+        store.submit(&id, revision, Input::Play(Command::EndTurn))?;
+    }
+    for (revision, hour, radius) in [(1, 12, 8), (7, 0, 5)] {
+        let position = store.load(&id, Some(revision))?;
+        let (frame, _, _) = position.project(position.frame.state.active_unit.as_deref())?;
+        let env = frame.environment.unwrap();
+        assert_eq!((env.hour, env.sight_radius), (hour, radius));
+        assert!(frame
+            .units
+            .iter()
+            .all(|u| env.visible_cells.contains(&u.cell)));
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_rules_stay_versioned_and_control_is_read_only() -> Result<()> {
+    use fleetworks_bbk_contracts::{GameMode, SimulationConfig};
+    let setup = Setup::new(false);
+    let [one, two] = &setup.teams;
+    for version in 1..=3 {
+        let (state, _) = GameState::new(Ruleset::for_version(version).unwrap(), one, two, 42);
+        let frame = game::transition(&state, 1, Input::Play(Command::EndTurn))?;
+        assert_eq!(frame.state.ruleset, version);
+    }
+    let (state, _) = GameState::new_with_simulation(
+        one,
+        two,
+        42,
+        SimulationConfig {
+            mode: GameMode::Control,
+            initial_hour: 12,
+        },
+    );
+    assert!(game::transition(&state, 1, Input::Play(Command::EndTurn)).is_err());
+    Ok(())
+}
+
+#[test]
+fn resume_handoff_restores_only_the_authorized_live_head() -> Result<()> {
+    use fleetworks_launch::{Action, Intent, Product};
+
+    let mut state = State::empty();
+    state.db = Some(memory()?);
+    let mut frame = state.setup.start(42)?;
+    (frame.state, frame.events) = frame.state.pause().unwrap();
+    let paused = frame.state.revision;
+    state.store()?.insert("game-1", &frame)?;
+    let resume = Intent::new(Product::Bbk, "local", Action::Resume, Some("game-1".into()))?;
+    let review = Intent::new(Product::Bbk, "local", Action::Review, Some("game-1".into()))?;
+    state.handle_intent(&review, "local")?;
+    assert!(state.screen == Screen::Replay);
+    assert!(state.handle_intent(&resume, "other").is_err());
+    assert_eq!(state.store()?.load("game-1", None)?.summary.head, paused);
+    state.handle_intent(&resume, "local")?;
+    assert!(state.screen == Screen::Live);
+    let head = state.position.as_ref().unwrap();
+    assert_eq!(head.frame.state.status, SessionStatus::Active);
+    assert_eq!(head.summary.head, paused + 1);
+    state.show("game-1", Some(paused), true)?;
+    state.handle_intent(&resume, "local")?;
+    assert_eq!(
+        state.position.as_ref().unwrap().frame.state.revision,
+        paused + 1
+    );
+    state.history(0, false)?;
+    state
+        .store()?
+        .0
+        .execute("UPDATE matches SET perspectives=1", [])?;
+    assert!(state.handle_intent(&resume, "local").is_err());
+    assert!(state.screen == Screen::History);
+    assert_eq!(
+        state.store()?.load("game-1", None)?.summary.head,
+        paused + 1
+    );
+    Ok(())
+}

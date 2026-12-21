@@ -1,0 +1,22 @@
+# BBK Classic
+
+BBK is a standalone Rune player for local matches. It starts without a workstation connection, a model or a training dataset. The default setup uses two human players and three units per side. Select each unit's class and controller before starting. Automatic play uses the deterministic local planner. A learned opponent is unavailable in this build.
+
+Select a square with the pointer or arrow keys, then choose an action below the board. The active unit sees its own observation. Cyan squares are currently visible and faded tokens are remembered contacts. The right panel shows the active unit, projected narration and up to eight recorded turns. At compact sizes use **Show turn details**. **Resume** lists unfinished matches. **BBK Studio** opens recorded games newest first. Choose a permitted unit to see its private receipt in **Why this move?**. Public replay withholds private actions and bombs.
+
+## Data and recovery
+
+The launch protocol chooses a private workspace under the platform's local application data directory. The database is `Fleetworks/bbk/<workspace>/classic.sqlite3`. It stores private engine state. Keep it under the same operating-system user and never publish a copy as a replay. Each accepted command, ordered events, optional end-of-turn snapshot, receipt and updated head commit together. Replay loads one frame at a time. Recorded gaps are labelled. A corrupt head or unreadable database blocks affected commands. Close BBK and preserve the entire workspace directory, including SQLite sidecars, for recovery.
+
+Only Venture edits preferences. The optional system cue at the end of a turn uses the macOS system sound player or Linux canberra-gtk-play when present. Its absence has no effect on play.
+
+## Verification
+
+Run the scoped player checks from the workspace root.
+
+```sh
+python3 scripts/agent_cargo.py test --locked -p fleetworks-bbk
+cargo tree --locked -p fleetworks-bbk --edges normal --prefix none
+```
+
+The packaged executable accepts `--health-check` for a non-mutating in-memory save and replay check. Use `--capture <directory>` on a GPU-capable review runner to save Rune PNGs and accessibility trees for setup, noon, midnight, results, match history and replay at 640×480 and 1280×800. These scenes use in-memory matches and bypass launch IPC.

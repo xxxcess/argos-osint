@@ -105,6 +105,15 @@ impl Client {
         self.post(BBK_AUTOPILOT_PROGRESS_PATH, query).await
     }
 
+    /// Ask Embedded to switch the registered workspace, returning only the match count.
+    pub async fn bbk_migration(
+        &self,
+        operation: crate::ipc::BbkMigration,
+    ) -> Result<usize, ClientError> {
+        self.require_bbk_registration()?;
+        self.post(crate::ipc::BBK_MIGRATION_PATH, &operation).await
+    }
+
     /// Pause a session.
     pub async fn bbk_pause(&self, request: &ControlRequest) -> Result<SessionView, ClientError> {
         self.require_bbk_registration()?;

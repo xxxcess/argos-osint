@@ -37,18 +37,7 @@ pub struct FixtureAccessibility {
     pub matte_fallback: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ViewPreferences {
-    pub reduced_motion: bool,
-    pub reduced_transparency: bool,
-    pub matte_fallback: bool,
-}
-
-impl ViewPreferences {
-    pub(crate) fn matte(self) -> bool {
-        self.reduced_transparency || self.matte_fallback
-    }
-}
+pub(crate) use fleetworks_ui::ViewPreferences;
 
 /// One per-window cache. Focus invalidates it; redraws coalesce OS reads without
 /// scheduling decorative work or creating a second preference store.

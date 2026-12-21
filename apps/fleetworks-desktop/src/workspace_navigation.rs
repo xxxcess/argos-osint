@@ -190,6 +190,10 @@ impl State {
     }
 
     pub(crate) fn open_workspace_route(&mut self, route: WorkspaceRoute, tx: &mut Tx) {
+        if self.handoff_app(route, None) {
+            self.workspace_areas_open = false;
+            return;
+        }
         let from_areas = self.workspace_areas_open;
         let nav_key = format!("nav-{}", route.key());
         let from_sidebar = tx.focused() == Some(nav_key.as_str());

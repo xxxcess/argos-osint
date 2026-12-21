@@ -9,6 +9,7 @@ use fleetworks_contracts::embedded_resources::EmbeddedResourcePreferences;
 use fleetworks_contracts::embedded_resources::ResourcePreset;
 use fleetworks_contracts::resource_admission::ResourceSettingsStatus;
 use fleetworks_contracts::Client;
+use fleetworks_launch::Product;
 use fleetworks_workstation::native::AppearancePreferences;
 use fleetworks_workstation::native::BackendKind;
 use fleetworks_workstation::native::CredentialStorage;
@@ -42,6 +43,7 @@ use crate::resource_settings::Resource;
 use crate::theme;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::venture::PackageChange;
 use crate::workstation_settings::SettingsSection;
 use crate::State;
 
@@ -89,6 +91,7 @@ struct Scope {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Snapshot {
+    suite: crate::venture::Preferences,
     scope: Scope,
     embedded: bool,
     embedded_active: bool,
@@ -127,6 +130,8 @@ struct SettingsWindowState {
     pairing_draft: Option<PairingDraft>,
     diagnostics_open: bool,
     display_open: bool,
+    folder_open: bool,
+    folder_error: bool,
     copied: bool,
     visible: bool,
     focused: bool,
@@ -162,6 +167,10 @@ enum AppearanceChange {
 
 #[derive(Clone)]
 enum Command {
+    PackageSetting(PackageChange),
+    ProductSetting(Product, &'static str, bool),
+    ReloadProducts,
+    ApplicationLibrary,
     Select(SettingsSection),
     Readiness,
     RetryRegistration,
@@ -227,6 +236,8 @@ pub(crate) fn install(app: &mut App<State>) -> SettingsWindow {
         })
         .on_close(|state, _| {
             state.visible = false;
+            state.folder_open = false;
+            state.folder_error = false;
             state.focused = false;
             state.pairing_draft = None;
             if let Some(main) = &state.main {
@@ -288,6 +299,16 @@ impl SettingsWindow {
                 }
             });
             window.open();
+        }
+    }
+
+    pub(crate) fn open_product(&self, product: Product) {
+        if let Some((handle, _)) = &self.host {
+            handle.update(move |_, tx| {
+                let key = format!("suite-{}", product.name());
+                tx.scroll_into_view(&key);
+                tx.focus(format!("suite-{}-first", product.name()), true);
+            });
         }
     }
 
@@ -421,6 +442,7 @@ impl State {
         let live_resources = self.live_resource_status();
         let (health, _) = crate::readiness_cards::workstation_health(self);
         Snapshot {
+            suite: self.venture.preferences.clone(),
             scope: self.settings_scope(),
             embedded,
             embedded_active: self.active_embedded_backend(),
@@ -478,6 +500,15 @@ impl State {
                 }
             }
             command if scope == self.settings_scope() => match command {
+                Command::PackageSetting(change) => self.change_package_settings(change),
+                Command::ProductSetting(product, key, enabled) => {
+                    self.save_suite_settings(Some((product, key, enabled)))
+                }
+                Command::ReloadProducts => self.load_suite_preferences(),
+                Command::ApplicationLibrary => {
+                    self.close_workstation_settings();
+                    self.show_applications(tx);
+                }
                 Command::Resource(resource, preset) => self.save_resource_setting(resource, preset),
                 Command::RetryResources => self.read_resource_settings(),
                 Command::RetryRegistration => self.ensure_registration(),
@@ -621,6 +652,7 @@ impl State {
         self.settings_open = false;
         self.set_settings_sheet(false);
         self.settings_window.sheet_focused = false;
+        self.return_from_product_settings();
         tx.focus(
             "open-workstation-settings",
             tx.by_keys() || tx.focus_visible(),
@@ -703,6 +735,9 @@ impl State {
         self.settings_window.appearance_status = match result {
             Ok(preferences) => {
                 self.accessibility.appearance = preferences;
+                if save {
+                    self.save_suite_settings(None);
+                }
                 AppearanceStatus::Ready
             }
             Err(_) if save => AppearanceStatus::SaveFailed,
@@ -789,6 +824,41 @@ impl SettingsWindowState {
         if let Some(main) = &self.main {
             main.update(move |state, tx| state.apply_settings_command(scope, command, tx));
         }
+    }
+
+    fn choose_install_folder(&mut self, tx: &mut Tx) {
+        if self.fixture || self.folder_open || self.snapshot.suite.busy {
+            return;
+        }
+        self.folder_open = true;
+        self.folder_error = false;
+        let scope = self.snapshot.scope.clone();
+        tx.open_folder(
+            rune::FileDialogOptions {
+                title: "Choose where to install Fleetworks applications".into(),
+                ..Default::default()
+            },
+            move |state: &mut SettingsWindowState, result, tx| {
+                if !state.folder_open {
+                    return;
+                }
+                state.folder_open = false;
+                if !state.visible
+                    || state.section != SettingsSection::General
+                    || state.snapshot.scope != scope
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(path)) => {
+                        state.send(Command::PackageSetting(PackageChange::Folder(path)))
+                    }
+                    Ok(None) => (),
+                    Err(_) => state.folder_error = true,
+                }
+                tx.focus("suite-folder", tx.by_keys() || tx.focus_visible());
+            },
+        );
     }
 
     fn select(&mut self, section: SettingsSection) {
@@ -949,7 +1019,10 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
                 state
                     .display_open
                     .then(|| appearance(state, os, &kit, preferences)),
-            ),
+            )
+            .child(product_settings(state, Product::Vigil, &kit, preferences))
+            .child(product_settings(state, Product::Bbk, &kit, preferences))
+            .child(package_settings(state, &kit, preferences)),
         SettingsSection::Resources => workstation(state, &kit, preferences),
     };
     let mut root = rune::col()
@@ -1064,6 +1137,129 @@ fn general(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences)
         kit,
         preferences,
     )
+}
+
+fn package_settings(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences) -> El {
+    let suite = &state.snapshot.suite;
+    let channel = suite.channel.as_deref();
+    let description = match channel {
+        Some("dev") => "Development previews enabled. Preview builds may be unstable.",
+        Some("stable") => "Stable updates. Development previews may be unstable.",
+        Some("nightly") => "Nightly updates are isolated from stable and development releases.",
+        _ => "Update channel unavailable.",
+    };
+    let mut rows = rune::col().gap(10.0).child(hint(description, kit));
+    if matches!(channel, Some("stable" | "dev")) {
+        let enable = channel == Some("stable");
+        rows = rows.child(
+            ActionButton::new(if enable {
+                "Opt in to development previews"
+            } else {
+                "Use stable updates"
+            })
+            .key("suite-update-channel")
+            .finish(MetalFinish::Gunmetal)
+            .disabled(suite.busy || state.folder_open)
+            .on_press(move |state: &mut SettingsWindowState| {
+                state.send(Command::PackageSetting(PackageChange::Preview(enable)));
+            })
+            .build(kit, preferences, None)
+            .self_start(),
+        );
+    }
+    rows = rows.child(hint("Install location for Vigil and BBK", kit))
+        .child(hint(suite.install_root.as_ref().map_or_else(|| "Location unavailable".to_owned(), |p| p.display().to_string()), kit).wrap_anywhere())
+        .child(hint("Choose a parent folder before installing optional apps. Venture creates a Fleetworks folder inside it. Saves and history stay in place.", kit))
+        .child(ActionButton::new("Choose folder…")
+            .key("suite-folder")
+            .finish(MetalFinish::Gunmetal)
+            .disabled(suite.busy || state.folder_open)
+            .on_press_tx(SettingsWindowState::choose_install_folder)
+            .build(kit, preferences, None).self_start());
+    if state.folder_error {
+        rows = rows.child(hint(
+            "The system folder picker could not open. Retry choosing a folder.",
+            kit,
+        ));
+    } else if let Some(note) = suite.package_note {
+        rows = rows.child(hint(note, kit));
+    }
+    if !suite.busy && (channel.is_none() || suite.install_root.is_none()) {
+        rows = rows.child(action(
+            "Reload settings",
+            "suite-reload",
+            Command::ReloadProducts,
+            kit,
+            preferences,
+        ));
+    }
+    card(
+        "Updates and storage",
+        rows.child(action(
+            "Manage applications and saves",
+            "suite-manage",
+            Command::ApplicationLibrary,
+            kit,
+            preferences,
+        )),
+        kit,
+        preferences,
+    )
+}
+
+fn product_settings(
+    state: &SettingsWindowState,
+    product: Product,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let suite = &state.snapshot.suite;
+    let mut rows = rune::col().gap(10.0).child(hint(
+        if product == Product::Vigil {
+            "Defaults only. Confirm scope in Vigil each time you start collection."
+        } else {
+            "Defaults apply to new games. Saved rules and perspectives stay unchanged."
+        },
+        kit,
+    ));
+    for (index, (_, key, label, default)) in crate::venture::OPTIONS
+        .into_iter()
+        .filter(|(p, _, _, _)| *p == product)
+        .enumerate()
+    {
+        let value = suite.setting(product, key, default);
+        let enabled = value.unwrap_or(default);
+        rows = rows.child(
+            Switch::new(enabled)
+                .label(label)
+                .disabled(suite.busy || value.is_none())
+                .on_toggle(move |state: &mut SettingsWindowState| {
+                    state.send(Command::ProductSetting(product, key, !enabled))
+                })
+                .build(kit)
+                .key(format!(
+                    "suite-{}-{}",
+                    product.name(),
+                    if index == 0 { "first" } else { key }
+                )),
+        );
+    }
+    if suite.error {
+        rows = rows
+            .child(hint(
+                "Preferences unavailable. Review permissions and retry.",
+                kit,
+            ))
+            .child(action(
+                "Retry",
+                &format!("suite-{}-retry", product.name()),
+                Command::ReloadProducts,
+                kit,
+                preferences,
+            ));
+    }
+    card(crate::venture::name(product), rows, kit, preferences)
+        .key(format!("suite-{}", product.name()))
 }
 
 fn appearance(
@@ -1695,6 +1891,36 @@ mod tests {
     use rune::Runtime;
 
     use super::*;
+
+    #[test]
+    fn package_settings_offer_preview_only_outside_nightly() {
+        for (channel, label) in [
+            ("stable", Some("Opt in to development previews")),
+            ("dev", Some("Use stable updates")),
+            ("nightly", None),
+        ] {
+            let mut state = SettingsWindowState {
+                fixture: true,
+                ..Default::default()
+            };
+            state.snapshot.suite.channel = Some(channel.to_owned());
+            state.snapshot.suite.install_root = Some("/fixture/Fleetworks".into());
+            let mut runtime = Runtime::new(state, view, (640.0, 480.0), Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            runtime.update(|_, tx| tx.scroll_into_view("suite-folder"));
+            runtime.frame(0.1);
+            let (x, y) = runtime.find("suite-folder").expect("install folder");
+            assert!(x > 0.0 && x < 640.0 && y > 0.0 && y < 480.0);
+            assert_eq!(
+                runtime.find("suite-update-channel").is_some(),
+                label.is_some()
+            );
+            if let Some(label) = label {
+                assert!(runtime.accessibility_json().to_string().contains(label));
+            }
+        }
+    }
 
     #[test]
     fn general_keeps_display_controls_optional_with_two_tabs() {

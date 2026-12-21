@@ -35,6 +35,12 @@ class PathScopesTests(unittest.TestCase):
         self.assertEqual(path_images(wire), RUST_IMAGES)
         self.assertEqual(path_scopes(wire), path_scopes("crates/fleetworks-contracts/src/bbk.rs"))
 
+    def test_vigil_runtime_runs_storage_and_policy_checks(self):
+        runtime = "crates/fleetworks-vigil-runtime/src/watch/model.rs"
+        self.assertEqual(fleetworks_verify.affected_products([runtime]), {"vigil"})
+        self.assertIn("storage", path_scopes(runtime))
+        self.assertIn("storage", path_scopes("crates/argos-osint-core/src/watch.rs"))
+
     def test_scope_selection_by_path(self):
         cases = {
             "README.md": set(),

@@ -13,9 +13,12 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from fleetworks_qa_pack import GENERATOR_REVISION, MAX_COMPRESSED, MAX_MANIFEST
 from fleetworks_candidate import LINUX_MANIFEST, NATIVE_MANIFEST
+from fleetworks_products import product_payload
+from fleetworks_packs import pack_payload
 from inbox_qa_smoke_receipt import require_embedded_smoke
 
-IDENTITY_FIELDS = ("head", "version", "tag", "channel", "prerelease", "native", "backend", "web", "bert", "image_tag", "image_targets")
+IDENTITY_FIELDS = ("head", "version", "tag", "channel", "prerelease", "native", "backend", "web", "bert", "image_tag", "image_targets",
+                   "pack_inventory_sha256")
 INBOX_QA_TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin")
 LINUX_DESKTOP = "x86_64-unknown-linux-gnu"
 MAC_DESKTOPS = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
@@ -204,6 +207,8 @@ def native_payload(plan, directory, *, inventory=False):
         payload[archive.name.removesuffix(extension) + ".manifest.json"] = manifest_path
     if set(digests) != selected:
         raise ValueError("Native artifact selection incomplete or unexpected")
+    payload.update(product_payload(plan, directory, inventory=inventory))
+    payload.update(pack_payload(plan, directory, inventory=inventory))
     return payload, digests
 
 
@@ -237,12 +242,15 @@ def load_existing(plan, info, assets):
     run("gh", "release", "download", plan["tag"], "--pattern", "release.json", "--dir", str(assets))
     inventory = json.loads((assets / "release.json").read_text())
     if (inventory.get("format") != 2
+            or any(inventory["plan"].get(key) != plan.get(key) for key in
+                   ("products", "product_receipts", "team", "previous_products"))
             or any(inventory["plan"].get(key) != plan.get(key) for key in IDENTITY_FIELDS)
             or inventory["plan"].get("native_linux", False) is not plan.get("native_linux", False)
             or inventory["plan"].get("inbox_qa", False) is not plan.get("inbox_qa", False)):
         raise ValueError("Existing release inventory identifies another source or selection")
     hashes = inventory["assets"]
-    if (not isinstance(hashes, dict) or len(hashes) > 32
+    limit = (52 if plan.get("products") else 32) + (7 if plan.get("pack_inventory_sha256") else 0)
+    if (not isinstance(hashes, dict) or len(hashes) > limit
             or any(not re.fullmatch(r"[A-Za-z0-9_.+-]+", name) or not re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in hashes.items())
             or set(names) - {"release.json"} - set(hashes)):
         raise ValueError("Invalid existing asset inventory")

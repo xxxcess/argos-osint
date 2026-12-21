@@ -80,7 +80,7 @@ MOD-1,assistant,engineering,Trace Assistant reply producer,Bind the admitted ass
 MOD-1,bbk,engineering,Trace BBK pack activation,"Reconcile requested pack, loaded worker, decision digest and Planner fallback",partial,crates/fleetworks-contracts/src/bbk.rs,
 MOD-1,dense,replay,Check Dense selection attribution,Receipt names only the model that scored,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 MOD-1,oracle,engineering,Separate Oracle fit and split identities,"Both fingerprints survive save, reopen and independent recomputation",partial,crates/argos-osint-core/src/analysis/oracle.rs,
-MOD-1,vigil,engineering,Separate Vigil activation from action,"Identify scored decisions, forced waits and fallback rules",partial,crates/argos-osint-core/src/watch/model.rs,
+MOD-1,vigil,engineering,Separate Vigil activation from action,"Identify scored decisions, forced waits and fallback rules",partial,crates/fleetworks-vigil-runtime/src/watch/model.rs,
 MOD-2,assistant,replay,Check Assistant runtime parity,Packaged encoder and generation routing match the pinned reference,open,,
 MOD-2,bbk,replay,Check BBK routing and selections,"Worker masks, expert routes and actions match the reference",open,,
 MOD-2,dense,replay,Compare both Dense policies,Exact masks and selections with bounded numeric error on both packages,open,,
@@ -160,7 +160,7 @@ VAL-5,revision,platform,Reopen after a revision change,Every OS rejects stale su
 VAL-5,revoke,platform,Reopen after revocation on each OS,No unauthorized reads or cross-owner disclosure,external,,
 VAL-6,compare,evaluator,Reconcile both evaluations,Aggregate scores and denominators reproduced,external,,
 VAL-6,replicate,evaluator,Reserve a second independent panel,Separate evaluator uses the frozen protocol,external,,
-VIG-1,advisory,engineering,Preserve advisory model behavior,Only deterministic checks authorize actions and warnings when the summary is active,partial,crates/argos-osint-core/src/watch/model.rs,
+VIG-1,advisory,engineering,Preserve advisory model behavior,Only deterministic checks authorize actions and warnings when the summary is active,partial,crates/fleetworks-vigil-runtime/src/watch/model.rs,
 VIG-1,compare,performance,Compare bounded history at equal memory,Summary and current window run under a shared measured memory cap with separate results,partial,tools/watch-trainer/history_comparison.py,
 VIG-1,scope,replay,Check causal retention and attribution,"Scope changes, expiration, cutoffs, dropped gaps and host attribution pass bounded summary tests",verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 VIG-2,controls,evaluator,Check all single-choice controls,All 256 single-choice controls select the allowed action,external,,
@@ -170,7 +170,7 @@ VIG-3,history,replay,Stress history under interruption and concurrency,"Cold sta
 VIG-3,omissions,replay,Replay the public retention chronology,Missed links fall from 125 of 200 to at most 20 without future evidence,verified,q1307-retention.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 VIG-4,budgets,performance,Compare inference latency and memory per target,Inference p95 stays within 120% of baseline and RSS growth below 10% after warmup,open,,
 VIG-4,soak,performance,Run eight hours per platform,"Each target records idle, burst and concurrent workloads with post-warmup RSS",external,,
-VIG-4,stop,replay,Check shutdown during every workload,Zero scans occur after stop acknowledgement on any platform,partial,crates/argos-osint-core/src/watch/net/requests.rs,
+VIG-4,stop,replay,Check shutdown during every workload,Zero scans occur after stop acknowledgement on any platform,partial,crates/fleetworks-vigil-runtime/src/watch/net/requests.rs,
 VIG-5,egress,replay,Disable collection and disconnect networking,Opt-out and network unavailability yield zero unauthorized egress,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5
 VIG-5,macos,platform,Verify missing socket visibility on macOS,Mac views state socket coverage is unavailable without implying safety,partial,apps/fleetworks-desktop/src/watch/tests.rs,
 VIG-5,scope,replay,"Exercise denied scope, symlinks and revocation",Linux disk tests collect no unauthorized file observations,verified,q1307-core.log,1307d85a7d70ec27eb922063ec301bea54c3aea5

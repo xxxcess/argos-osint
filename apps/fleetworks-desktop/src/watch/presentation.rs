@@ -172,7 +172,9 @@ impl View<'_> {
     fn status(&self) -> (&'static str, StatusTone) {
         let watch = &self.state.watch;
         match watch.pending.as_ref() {
-            Some(Command::Start) => return ("Starting", StatusTone::Info),
+            Some(Command::Start | Command::WindowStart { .. }) => {
+                return ("Starting", StatusTone::Info)
+            }
             Some(Command::Stop) => return ("Stopping", StatusTone::Info),
             _ => {}
         }
@@ -357,7 +359,7 @@ impl View<'_> {
         let (title, text, action) = match intent {
             Confirmation::Start => (
                 "Start Vigil for this workstation?",
-                "Vigil records changes under this workstation’s folder and available device network metadata. Other apps may appear in network history. Monitoring continues while Embedded runs, even after you close this view. Stop leaves recorded history in place.",
+                self.state.watch.proposed_scope.map_or("Scope unavailable. Cancel and review settings.",super::inline::Scope::description),
                 "Start Vigil",
             ),
             Confirmation::Refresh => (
@@ -375,8 +377,9 @@ impl View<'_> {
             stack()
                 .child(heading(title, self.kit))
                 .child(line(text, self.kit))
+                .children(matches!(intent,Confirmation::Start).then(||quiet("Samples every five seconds while this view remains open. Stop or close Vigil to end collection. Recorded history stays available.",self.kit)))
                 .children(match intent {
-                    Confirmation::Start => {
+                    Confirmation::Start if self.state.watch.proposed_scope.is_some_and(|scope|scope.files) => {
                         self.state.local_backend.state_dir.as_ref().map(|folder| {
                             line(format!("Selected folder · {}", folder.display()), self.kit)
                                 .wrap_anywhere()

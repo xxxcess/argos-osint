@@ -18,7 +18,7 @@ from scenarios import ACTIONS, FEATURES, SEED, SPLITS, eligible, encode, episode
 
 WAIT = ACTIONS.index("wait")
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT.parents[1] / "crates/argos-osint-core/src/watch/model"
+MODEL = ROOT.parents[1] / "crates/fleetworks-vigil-runtime/src/watch/model"
 
 
 def serialized(value):

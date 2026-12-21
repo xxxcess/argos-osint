@@ -35,6 +35,13 @@ pub(crate) fn pin(kind: DatasetKind) -> Option<&'static DatasetPin> {
 
 pub(crate) fn installed_path(kind: DatasetKind) -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
+    relative_file(&executable, kind).or_else(|| {
+        let companion = fleetworks_updater::packs::installed().ok()??;
+        relative_file(&companion, kind)
+    })
+}
+
+fn relative_file(executable: &Path, kind: DatasetKind) -> Option<PathBuf> {
     let bin = executable.parent()?;
     let package = bin.parent()?;
     let path = match std::env::consts::OS {

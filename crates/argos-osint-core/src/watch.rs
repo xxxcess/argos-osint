@@ -1,11 +1,7 @@
 //! Embedded Watch. One sampler belongs to an explicitly enabled workstation.
 //! Local rules always run, even when the learned selector chooses to wait.
-#[cfg(unix)]
-mod disk;
-mod enrich;
-mod evidence;
-mod model;
-pub(crate) mod net;
+pub(crate) use fleetworks_vigil_runtime::watch::net;
+use fleetworks_vigil_runtime::watch::{enrich, evidence, model};
 
 #[cfg(feature = "embedded")]
 pub use model::verify_model_replay;
@@ -32,33 +28,25 @@ const HISTORY: usize = 2048;
 const VIEW: usize = 512;
 const WARNINGS: usize = 128;
 
-fn now_ms() -> u64 {
-    Utc::now().timestamp_millis().max(0) as u64
-}
-
-/// Lives exclusively on the blocking pool between ticks. The caller must
-/// revalidate the original registration before sampling and before committing.
-pub struct Sampler {
-    #[cfg(unix)]
-    files: disk::Collector,
-    network: net::Collector,
-}
+/// Bind the reusable sampler to the registered owner's private job feed.
+pub struct Sampler(fleetworks_vigil_runtime::watch::Sampler);
 
 impl Sampler {
     pub fn new(repo: &Repository, owner: &str) -> Self {
-        Self {
-            #[cfg(unix)]
-            files: disk::Collector::default(),
-            network: net::Collector::subscribe(repo, owner),
-        }
+        Self::scoped(repo, owner, true, true)
+    }
+
+    pub fn scoped(repo: &Repository, owner: &str, files: bool, network: bool) -> Self {
+        Self(fleetworks_vigil_runtime::watch::Sampler::scoped(
+            repo.watch_requests(),
+            owner,
+            files,
+            network,
+        ))
     }
 
     pub fn sample(&mut self, root: &Path) -> Vec<Observation> {
-        let now = now_ms();
-        let mut rows = self.network.sample(now);
-        #[cfg(unix)]
-        rows.extend(self.files.sample(root, now));
-        rows
+        self.0.sample(root)
     }
 }
 
@@ -171,8 +159,17 @@ impl Session {
     }
 
     pub async fn command(&mut self, command: Command) -> Result<Option<String>> {
+        let one_shot = matches!(
+            command,
+            Command::WindowRefresh | Command::WindowLookup { .. }
+        );
         let result = match command {
-            Command::Status | Command::Start | Command::Stop => return Ok(None),
+            Command::Status
+            | Command::Start
+            | Command::Stop
+            | Command::WindowStart { .. }
+            | Command::WindowPulse { .. }
+            | Command::WindowStop { .. } => return Ok(None),
             Command::Configure { access } => {
                 self.access = access;
                 return Ok(None);
@@ -188,15 +185,21 @@ impl Session {
                 let row = self.target(id).await?;
                 self.recheck(&row, action).await?
             }
-            Command::Refresh => {
-                ensure!(self.access != Access::Offline, "Internet updates disabled");
+            Command::Refresh | Command::WindowRefresh => {
+                ensure!(
+                    one_shot || self.access != Access::Offline,
+                    "Internet updates disabled"
+                );
                 match self.intelligence.refresh().await {
                     Ok(status) => status,
                     Err(error) => return Ok(Some(error.to_string())),
                 }
             }
-            Command::Lookup { id, sha256 } => {
-                ensure!(self.access == Access::Review, "Internet lookups disabled");
+            Command::Lookup { id, sha256 } | Command::WindowLookup { id, sha256 } => {
+                ensure!(
+                    one_shot || self.access == Access::Review,
+                    "Internet lookups disabled"
+                );
                 let row = self.target(id).await?;
                 ensure!(
                     row.kind == Kind::File && row.sha256.as_deref() == Some(sha256.as_str()),
@@ -208,7 +211,7 @@ impl Session {
                 };
                 self.record(vec![Observation {
                     kind: Kind::Lookup,
-                    at_ms: now_ms(),
+                    at_ms: Utc::now().timestamp_millis().max(0) as u64,
                     subject: format!("Hash lookup for observation {id}"),
                     sha256: row.sha256,
                     detail: detail.clone(),

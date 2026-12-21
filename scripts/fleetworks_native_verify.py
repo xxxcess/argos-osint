@@ -230,6 +230,43 @@ def tree_keys(value):
     return keys
 
 
+PRODUCT_SCENES = {
+    "bbk": {
+        "setup": {"start"}, "noon": {"board", "End turn"}, "midnight": {"board", "End turn"},
+        "result": {"board", "review"}, "history": {"review-0"}, "replay": {"board", "Previous"},
+    },
+    "vigil": {
+        "current": {"watch-observation-21"}, "graph": {"watch-back", "watch-link-20"},
+        "replay": {"watch-back", "watch-check"},
+    },
+}
+
+
+def validate_product_captures(product, output):
+    """Check image dimensions and accessible controls for each selected product state."""
+    for scene, expected in PRODUCT_SCENES[product].items():
+        for width, height in ((640, 480), (1280, 800)):
+            suffix = str(width) if product == "bbk" else f"{width}x{height}"
+            stem = output / f"{product}-{scene}-{suffix}"
+            if png_dimensions(stem.with_suffix(".png")) != (width, height):
+                raise ValueError(f"Incorrect dimensions for {stem.name}")
+            value = json.loads(bounded_bytes(stem.with_suffix(".json"), MAX_TREE))
+            tree = value.get("accessibility") if product == "vigil" and isinstance(value, dict) else value
+            if not isinstance(tree, dict) or tree.get("bounds") != [0, 0, width, height]:
+                raise ValueError(f"Missing or incorrectly sized accessibility tree for {stem.name}")
+            keys = tree_keys(tree)
+            if not expected <= keys:
+                raise ValueError(f"Missing controls in {stem.name}: {sorted(expected - keys)}")
+            if product == "vigil" and ("watch-start" not in keys or "watch-stop" in keys):
+                raise ValueError("Vigil review must open with observation off")
+            if product == "bbk":
+                if scene in {"result", "replay"} and "End turn" in keys:
+                    raise ValueError("BBK review cannot advance the game")
+                clock = {"noon": "12:00", "midnight": "00:00"}.get(scene)
+                if clock and clock not in json.dumps(tree):
+                    raise ValueError(f"Unexpected BBK clock for {stem.name}")
+
+
 def validate_case(output, case):
     expected = tuple(int(value) * case["scale"] for value in case["size"].split("x"))
     if png_dimensions(output / case["png"]) != expected:

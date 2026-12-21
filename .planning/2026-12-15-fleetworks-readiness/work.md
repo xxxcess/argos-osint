@@ -377,7 +377,7 @@ Compare a bounded summary of prior relevant observations with the current window
 
 |Task|Work|Proof needed|State|
 |---|---|---|---|
-|`advisory` · Preserve advisory model behavior|Engineering|Only deterministic checks authorize actions and warnings when the summary is active|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/argos-osint-core/src/watch/model.rs)|
+|`advisory` · Preserve advisory model behavior|Engineering|Only deterministic checks authorize actions and warnings when the summary is active|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/fleetworks-vigil-runtime/src/watch/model.rs)|
 |`compare` · Compare bounded history at equal memory|Performance|Summary and current window run under a shared measured memory cap with separate results|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/tools/watch-trainer/history_comparison.py)|
 |`scope` · Check causal retention and attribution|Regression and replay|Scope changes, expiration, cutoffs, dropped gaps and host attribution pass bounded summary tests|[Verified](replay-receipts.json) · core|
 
@@ -410,7 +410,7 @@ Measure idle, burst and concurrent operation for eight hours per platform. Keep 
 |---|---|---|---|
 |`budgets` · Compare inference latency and memory per target|Performance|Inference p95 stays within 120% of baseline and RSS growth below 10% after warmup|Open|
 |`soak` · Run eight hours per platform|Performance|Each target records idle, burst and concurrent workloads with post-warmup RSS|External|
-|`stop` · Check shutdown during every workload|Regression and replay|Zero scans occur after stop acknowledgement on any platform|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/argos-osint-core/src/watch/net/requests.rs)|
+|`stop` · Check shutdown during every workload|Regression and replay|Zero scans occur after stop acknowledgement on any platform|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/fleetworks-vigil-runtime/src/watch/net/requests.rs)|
 
 ### VIG-5 · mandatory · 10 points · unknown
 
@@ -449,7 +449,7 @@ Expose bundled, staged, loaded and fallback identities for complete Dense, sampl
 |`bbk` · Trace BBK pack activation|Engineering|Reconcile requested pack, loaded worker, decision digest and Planner fallback|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/fleetworks-contracts/src/bbk.rs)|
 |`dense` · Check Dense selection attribution|Regression and replay|Receipt names only the model that scored|[Verified](replay-receipts.json) · core|
 |`oracle` · Separate Oracle fit and split identities|Engineering|Both fingerprints survive save, reopen and independent recomputation|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/argos-osint-core/src/analysis/oracle.rs)|
-|`vigil` · Separate Vigil activation from action|Engineering|Identify scored decisions, forced waits and fallback rules|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/argos-osint-core/src/watch/model.rs)|
+|`vigil` · Separate Vigil activation from action|Engineering|Identify scored decisions, forced waits and fallback rules|[Partial](https://github.com/xxxcess/argos-osint/blob/1307d85a7d70ec27eb922063ec301bea54c3aea5/crates/fleetworks-vigil-runtime/src/watch/model.rs)|
 
 ### MOD-2 · mandatory · 20 points · blocked
 

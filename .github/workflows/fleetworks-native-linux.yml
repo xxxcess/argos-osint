@@ -119,7 +119,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: inputs.pilot-cache-key == '' && inputs.pilot-cache-phase == ''
         with:
-          key: linux-native-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml', 'rust-toolchain.toml') }}
+          key: linux-native-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'crates/fleetworks-ui/Cargo.toml', 'crates/fleetworks-launch/Cargo.toml', 'crates/fleetworks-updater/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml', 'rust-toolchain.toml') }}
           workspaces: . -> target/agents
           cache-on-failure: ${{ github.event_name != 'push' || github.ref != 'refs/heads/nightly' }}
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -785,6 +785,12 @@ jobs:
               "--directory", os.environ["EXTRACT_DIR"],
               "--require-clean",
           ], check=True)
+          from fleetworks_candidate import native_bundle_name, native_manifest_name
+          from fleetworks_packs import split
+          target = os.environ["LINUX_TARGET"]
+          split(Path(os.environ["EXTRACT_DIR"]) / native_bundle_name(target),
+                target, os.environ["EXPECTED_HEAD"], sha256(dist / native_manifest_name(target)),
+                Path(os.environ["SIZES_OUT"]).parent / f"offline-{target}")
           PY
           python3 scripts/fleetworks_local_backend_smoke.py \
             --app "$extracted/Fleetworks-linux-x86_64" \

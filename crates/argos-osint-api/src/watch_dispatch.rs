@@ -17,6 +17,43 @@ use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio::time::Instant;
+
+/// Checked before reading and again before persistence, including after blocking
+/// IO. No watchdog survives process restart. An expired lease cannot be revived.
+struct WindowLease {
+    id: u64,
+    expires: std::sync::Mutex<Instant>,
+}
+
+impl WindowLease {
+    const TTL: Duration = Duration::from_secs(5);
+
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            expires: std::sync::Mutex::new(Instant::now() + Self::TTL),
+        }
+    }
+
+    fn alive(&self) -> bool {
+        self.expires
+            .lock()
+            .is_ok_and(|expiry| Instant::now() < *expiry)
+    }
+
+    fn pulse(&self, id: u64) -> bool {
+        let Ok(mut expiry) = self.expires.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if self.id != id || now >= *expiry {
+            return false;
+        }
+        *expiry = now + Self::TTL;
+        true
+    }
+}
 
 use super::DispatchError;
 use super::LocalGateway;
@@ -26,6 +63,7 @@ use crate::request_context::ResolvedRequest;
 use crate::AuthenticatedPrincipal;
 
 struct Worker {
+    lease: Option<Arc<WindowLease>>,
     session_after_id: u64,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
@@ -45,22 +83,39 @@ impl Controller {
         }
     }
 
-    fn active(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|worker| !worker.task.is_finished())
+    fn window_lease(&self) -> Option<&WindowLease> {
+        self.worker.as_ref()?.lease.as_deref()
     }
 
-    async fn start(&mut self, repo: Repository, root: PathBuf, context: ResolvedRequest) {
+    fn active(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            !worker.task.is_finished() && worker.lease.as_ref().is_none_or(|lease| lease.alive())
+        })
+    }
+
+    async fn start(
+        &mut self,
+        repo: Repository,
+        root: PathBuf,
+        context: ResolvedRequest,
+        window: Option<(u64, bool, bool)>,
+    ) {
         if self.active() {
             return;
         }
+        self.stop().await;
+        let lease = window.map(|(id, _, _)| Arc::new(WindowLease::new(id)));
+        let guard = lease.clone();
         let session = self.session.clone();
         let session_after_id = session.lock().await.begin_sampling();
         let owner = self.registration.workstation_id.clone();
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let mut sampler = Sampler::new(&repo, &owner);
+            let mut sampler = match window {
+                Some((_, files, network)) => Sampler::scoped(&repo, &owner, files, network),
+                None => Sampler::new(&repo, &owner),
+            };
+            let expired = || guard.as_ref().is_some_and(|lease| !lease.alive());
             let mut timer = time::interval(Duration::from_secs(5));
             timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             loop {
@@ -69,7 +124,7 @@ impl Controller {
                     _ = &mut stopped => break,
                     _ = timer.tick() => {}
                 }
-                if context.revalidate(&repo).await.is_err() {
+                if context.revalidate(&repo).await.is_err() || expired() {
                     break;
                 }
                 let dir = root.clone();
@@ -86,6 +141,7 @@ impl Controller {
                 let mut state = session.lock().await;
                 if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty))
                     || context.revalidate(&repo).await.is_err()
+                    || expired()
                 {
                     break;
                 }
@@ -96,6 +152,7 @@ impl Controller {
             }
         });
         self.worker = Some(Worker {
+            lease,
             session_after_id,
             stop,
             task,
@@ -168,8 +225,44 @@ impl LocalGateway {
         match &command {
             Command::Start => {
                 current
-                    .start(self.state.repo.clone(), root.clone(), context.clone())
+                    .start(self.state.repo.clone(), root.clone(), context.clone(), None)
                     .await;
+            }
+            Command::WindowStart {
+                lease,
+                files,
+                network,
+            } => {
+                if current.active() || *lease == 0 || !(*files || *network) {
+                    return Err(DispatchError::bad_request(
+                        "Review the current Vigil scope before starting",
+                    ));
+                }
+                current
+                    .start(
+                        self.state.repo.clone(),
+                        root.clone(),
+                        context.clone(),
+                        Some((*lease, *files, *network)),
+                    )
+                    .await;
+            }
+            Command::WindowPulse { lease }
+                if !current.active()
+                    || !current
+                        .window_lease()
+                        .is_some_and(|owner| owner.pulse(*lease)) =>
+            {
+                return Err(DispatchError::bad_request(
+                    "Vigil session ended. Confirm scope again.",
+                ));
+            }
+            Command::WindowStop { lease }
+                if current
+                    .window_lease()
+                    .is_some_and(|owner| owner.id == *lease) =>
+            {
+                current.stop().await;
             }
             Command::Stop => current.stop().await,
             _ => {}
@@ -233,4 +326,19 @@ pub(crate) async fn exact_observation(
     })?;
     context.revalidate(&state.repo).await?;
     observation.ok_or_else(crate::missing)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn window_cannot_resume_an_expired_or_foreign_sampler() {
+        let lease = WindowLease::new(41);
+        assert!(!lease.pulse(42));
+        assert!(lease.pulse(41));
+        *lease.expires.lock().unwrap() = Instant::now();
+        assert!(!lease.alive());
+        assert!(!lease.pulse(41));
+    }
 }

@@ -680,6 +680,9 @@ impl State {
         let Some(context) = self.registration.context.clone() else {
             return false;
         };
+        if self.handoff_app(WorkspaceRoute::Vigil, Some(id.to_string())) {
+            return true;
+        }
         let origin = self.workspace_route();
         self.open_workspace_route(WorkspaceRoute::Studio, tx);
         self.studio_workspace.observation = Some((context, observation));

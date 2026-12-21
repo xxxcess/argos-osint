@@ -4,7 +4,7 @@ run-name: >-
     format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
     github.event.head_commit.message || 'Fleetworks' }}
 
-# PRs run non-native checks. Branch pushes package both native
+# PRs run scoped standalone previews. Branch pushes package both native
 # platforms at the merged revision. Explicit standard previews never publish.
 on:
   push:
@@ -215,6 +215,7 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
+      products: ${{ steps.products.outputs.matrix }}
       target: ${{ steps.parent.outputs.target }}
       head: ${{ steps.release.outputs.head }}
       review_pr: >-
@@ -614,11 +615,42 @@ jobs:
             printf '%s\n' 'skip_reason=outside_nightly' >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Select consumer previews without training or release credentials
+        id: products
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base }}
+          COMPONENTS: ${{ inputs.components }}
+        run: |
+          set -euo pipefail
+          planner=scripts/fleetworks_product_scope.py
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            planner="$RUNNER_TEMP/trusted-planner/scripts/fleetworks_product_scope.py"
+          fi
+          if [[ "$COMPONENTS" == intel-web || "$COMPONENTS" == backend ]]; then
+            matrix='[]'
+          elif [[ ! -f "$planner" || "$COMPONENTS" == native || "$COMPONENTS" == all ]]; then
+            matrix='["bbk","venture","vigil"]'
+          else
+            matrix="$(python3 -EsB "$planner" --base "$BASE" --head "$FLEETWORKS_HEAD")"
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
       - name: Clean up trusted planner checkout
         if: always()
         shell: bash
         run: |
           rm -rf "$RUNNER_TEMP/trusted-planner" "$RUNNER_TEMP/trusted-planner-ready"
+
+  product_previews:
+    needs: scope
+    if: needs.scope.outputs.products != '' && needs.scope.outputs.products != '[]'
+    uses: ./.github/workflows/fleetworks-products.yml
+    permissions:
+      contents: read
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      products: ${{ needs.scope.outputs.products }}
 
   core_linux:
     name: "GSD Nightly: Core / Linux app / x86_64-unknown-linux-gnu"
@@ -1027,7 +1059,7 @@ jobs:
         'Fleetworks required' || github.event_name == 'pull_request' && 'Fleetworks PR verification' ||
         inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' ||
         github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
-    needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
+    needs: [scope, core_linux, ui_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot, web, web_depot, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux, product_previews]
     if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/nightly' || !cancelled()) && needs.scope.result != 'skipped' && needs.scope.outputs.target != 'unsupported' && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1040,6 +1072,8 @@ jobs:
       - name: Require success for every selected scope
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
+          PRODUCTS_SELECTED: ${{ needs.scope.outputs.products != '' && needs.scope.outputs.products != '[]' }}
+          PRODUCTS_RESULT: ${{ needs.product_previews.result }}
           CORE_LINUX_SELECTED: ${{ needs.scope.outputs.core_native_linux }}
           UI_LINUX_SELECTED: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
           LOCAL_BACKEND_SELECTED: ${{ needs.scope.outputs.local_backend }}
@@ -1093,6 +1127,7 @@ jobs:
             true:true|false:true|false:false) ;;
             *) echo '::error::Development browser scope needs the web gate'; failed=1 ;;
           esac
+          verify "Native product previews" "$PRODUCTS_SELECTED" "$PRODUCTS_RESULT" || failed=1
           verify "Core Linux native" "$CORE_LINUX_SELECTED" "$CORE_LINUX_RESULT" || failed=1
           verify "UI Linux native" "$UI_LINUX_SELECTED" "$UI_LINUX_RESULT" || failed=1
           verify server "$SERVER_SELECTED" "$SERVER_RESULT" || failed=1

@@ -1,4 +1,4 @@
-# Fleetworks native client
+# Fleetworks Venture native client
 
 [Download Fleetworks Desktop](https://xxxcess.github.io/noziro/) · [Changelog](https://xxxcess.github.io/noziro/#changes) · [Engineering release archives](https://github.com/xxxcess/argos-osint/releases)
 
@@ -9,6 +9,20 @@ The Rune macOS and Linux x86_64 client supports **Embedded** and **Distributed**
 The native Work destinations are **Today**, **Inbox**, **Studio**, **Vigil** and **BBK**. Library opens **Datasets**, **Actors** and **Collections**. System groups **Jobs**, **Tools**, **Roles** and **Vault**. Use the labeled **Workstation** switcher for connection controls and the secondary **Settings** window for preferences and runtime details. [Native control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md)
 
 [![Native routes and Inspector](../../docs/diagrams/native-workstation-layout.svg)](../../docs/diagrams/native-workstation-layout.html)
+
+## Applications and the workstation
+
+**Applications** opens from the startup chooser or the workstation sidebar. Choosing it at startup leaves Embedded stopped. **Workstation** returns to the calling screen. **Details** shows platform, verified package availability, storage needs, release notes and permissions. At compact sizes use the **Inbox** and **Downloads** drawers. Escape closes the current disclosure before leaving Applications.
+
+The launcher keeps the existing desktop executable and workstation identity. A normal shortcut focuses Venture if it is already running. BBK and Vigil open in separate windows. The offline profile has its own records, separate from each registered deployment and workstation. **Settings → General** owns application defaults. A Vigil preference can propose scope but cannot authorize collection.
+
+**BBK → Details → Save management** requests transfer from an authorized Embedded owner. Close the player first. The workstation keeps its combined BBK route until the migration marker exists. After cutover, missing software opens the product hub with the pending request retained in memory. Removal of software keeps local records. Review any newer progress before returning ownership.
+
+**Settings → General → Updates and storage** displays the current channel and install location. Before installing optional software, you can choose a parent directory you own without group or world write access. Venture creates a new private Fleetworks directory there. Close optional apps, remove their software and cancel partial downloads before changing the location. The development preview requires an explicit opt-in and a trusted preview root. Nightly builds keep a separate channel.
+
+New installs require a compatible signed target and a build with a pinned trust root. An unavailable catalog blocks installation. Previously installed applications can launch offline. Public preview graphics and the combined download catalog provide no release authority.
+
+For isolated native review, use the `venture-applications`, `venture-vigil`, `venture-bbk`, `venture-inbox`, `venture-downloads`, `venture-loading`, `venture-unavailable`, `venture-installed`, `venture-running`, `venture-cancelled`, `venture-stale` and `venture-update` scenes at 640×480 and 1280×800. These use synthetic values and disable package operations.
 
 ## Build and provision
 

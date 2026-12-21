@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import fleetworks_qa_pack as qa_pack
+import fleetworks_packs
 from fleetworks_candidate import (
     COMPANION_BINARY, COMPANION_PACKAGE, MAX_NATIVE_ARCHIVE_BYTES, MAX_NATIVE_UNPACKED_BYTES,
     DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, MODEL_RESOURCES, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
@@ -433,6 +434,29 @@ class NativeAppTests(unittest.TestCase):
             extract_native(archive, self.root / "invalid pack download", expected_digest=result["sha256"],
                            version="0.2.1", target=target, revision="1" * 40, rune_revision="2" * 40,
                            runner=self.command_runner)
+
+    def test_macos_assistant_pack_carries_the_original_native_pins(self):
+        for target, cpu in (("x86_64-apple-darwin", 0x01000007), ("aarch64-apple-darwin", 0x0100000C)):
+            with self.subTest(target=target):
+                self.binary.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 3, 2, 0, 0, 0, 0) + b"native fixture")
+                pack, digests, _ = fixture_inbox_pack(self, target)
+                result = self.pack(target=target, companion_binary=self.binary,
+                                   inbox_pack_archive=pack, inbox_pack_digests=digests)
+                bundle = Path(result["app"])
+                output = self.root / target
+                path = "Contents/Resources/fleetworks-manifest.json"
+                receipt = fleetworks_packs.split(bundle, target, "1" * 40,
+                                                 sha256(bundle / path), output, archives=True)
+                with zipfile.ZipFile(output / receipt["archives"]["assistant"]["file"]) as archive:
+                    self.assertEqual(archive.read(path), (bundle / path).read_bytes())
+                    manifest = json.loads(archive.read(path))
+                    prefix = "Contents/Resources/inbox-qa-pack/"
+                    self.assertEqual(manifest["inbox_qa_pack"]["manifest_sha256"],
+                                     hashlib.sha256(archive.read(prefix + "manifest.json")).hexdigest())
+                    self.assertIn(prefix + qa_pack.WORKER, archive.namelist())
+                with zipfile.ZipFile(output / receipt["archives"]["embedded"]["file"]) as archive:
+                    self.assertNotIn(path, archive.namelist())
+                    self.assertIn("Contents/MacOS/argos-api-host", archive.namelist())
 
     def test_desktop_refresh_retains_the_hosted_companion_and_assistant(self):
         target = "x86_64-apple-darwin"
@@ -994,6 +1018,52 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         kwargs.update(overrides)
         return package_native(self.destination, self.binary, **kwargs)
 
+    def test_split_packs_account_for_every_byte_and_reject_damage(self):
+        target = "x86_64-unknown-linux-gnu"
+        pack, digests, _ = fixture_inbox_pack(self, target)
+        result = self.pack(companion_binary=self.binary, compiled_models=True,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        bundle, manifest = Path(result["app"]), Path(result["manifest"])
+        output = self.root / "packs"
+        receipt = fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest), output, archives=True)
+        self.assertEqual(sum(receipt["bytes_by_owner"].values()),
+                         sum(path.stat().st_size for path in bundle.rglob("*") if path.is_file()))
+        names = {}
+        for group in ("embedded", "assistant"):
+            package = output / receipt["archives"][group]["file"]
+            with zipfile.ZipFile(package) as archive:
+                names[group] = set(archive.namelist())
+                self.assertNotIn("bin/fleetworks-desktop", names[group])
+                for name in names[group]:
+                    self.assertEqual(archive.read(name), (bundle / name).read_bytes())
+        self.assertTrue(names["assistant"].isdisjoint(names["embedded"]))
+        self.assertIn("bin/argos-api-host", names["embedded"])
+        self.assertIn("share/fleetworks/fleetworks-manifest.json", names["assistant"])
+        self.assertEqual(receipt["files"]["share/fleetworks/fleetworks-manifest.json"]["sha256"],
+                         sha256(manifest))
+        self.assertTrue(any(name.endswith("bin/fleetworks-assistant-bert") for name in names["assistant"]))
+        (bundle / "bin/argos-api-host").write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest), self.root / "bad", archives=True)
+        self.assertFalse((self.root / "bad").exists())
+
+    def test_split_rejects_a_manifest_without_the_pinned_worker(self):
+        target = "x86_64-unknown-linux-gnu"
+        pack, digests, _ = fixture_inbox_pack(self, target)
+        result = self.pack(companion_binary=self.binary, inbox_pack_archive=pack,
+                           inbox_pack_digests=digests)
+        bundle = Path(result["app"])
+        manifest = bundle / "share/fleetworks/fleetworks-manifest.json"
+        data = json.loads(manifest.read_bytes())
+        worker = data["inbox_qa_pack"]["relative_path"] + "/" + qa_pack.WORKER
+        del data["files"][worker]
+        (bundle / worker).unlink()
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "declared Inbox pack inventory"):
+            fleetworks_packs.split(bundle, target, "1" * 40, sha256(manifest),
+                                   self.root / "empty", archives=True)
+        self.assertFalse((self.root / "empty").exists())
+
     def test_compiled_model_inventory_matches_the_companion_inputs(self):
         pack, digests, _ = fixture_inbox_pack(self, "x86_64-unknown-linux-gnu")
         result = self.pack(companion_binary=self.binary, compiled_models=True,
@@ -1315,7 +1385,7 @@ class LinuxNativeCandidateTests(unittest.TestCase):
 
         def clean_runner(command, **_kw):
             if "--invert" in command:
-                return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1fleetworks-jobs v0.2.1\n", "")
+                return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1fleetworks-jobs v0.2.1\n1fleetworks-migration v1.0.0\n", "")
             output = "fleetworks-contracts v0.2.1\ntokio v1.53.3\n"
             if COMPANION_PACKAGE in command:
                 output += "fleetworks-search-index v0.2.1\ntantivy v0.27.0\n"
@@ -1323,7 +1393,7 @@ class LinuxNativeCandidateTests(unittest.TestCase):
 
         summary = verify_engine_free(self.root, runner=clean_runner)
         self.assertTrue(summary["client_engine_free"])
-        self.assertEqual(summary["rusqlite_parents"], ["fleetworks-jobs"])
+        self.assertEqual(summary["rusqlite_parents"], ["fleetworks-jobs", "fleetworks-migration"])
 
         def leaky_client_runner(command, **_kw):
             return subprocess.CompletedProcess(command, 0, "fleetworks-desktop v0.2.1\nsurrealdb v3.3.4\n", "")

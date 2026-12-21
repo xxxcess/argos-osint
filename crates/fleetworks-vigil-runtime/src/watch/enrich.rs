@@ -24,7 +24,7 @@ const HASH_TTL: Duration = Duration::from_secs(3_600);
 const HASH_SOURCE: &str = "CIRCL hashlookup · https://www.circl.lu/services/hashlookup/ · CC BY";
 
 #[derive(Default)]
-pub(super) struct Enrichment {
+pub struct Enrichment {
     list: Option<Arc<Ranges>>,
     hashes: VecDeque<HashResult>,
     last_lookup: Option<Instant>,
@@ -83,7 +83,7 @@ impl Feed {
 impl Enrichment {
     /// Called only after the user requests an update. Never send any device
     /// observations to the provider of the public lists.
-    pub(super) async fn refresh(&mut self) -> Result<String> {
+    pub async fn refresh(&mut self) -> Result<String> {
         let mut feed = PUBLIC_FEED
             .try_lock()
             .map_err(|_| anyhow::anyhow!("IP list refresh already in progress"))?;
@@ -93,14 +93,14 @@ impl Enrichment {
 
     /// A positive result is an advisory range match. Negative results
     /// include missing coverage and cannot establish safety.
-    pub(super) fn matches(&self, ip: &str) -> bool {
+    pub fn matches(&self, ip: &str) -> bool {
         self.list.as_ref().is_some_and(|list| {
             ip.parse()
                 .is_ok_and(|address| list.contains(address, Utc::now().timestamp()))
         })
     }
 
-    pub(super) fn status(&self) -> String {
+    pub fn status(&self) -> String {
         self.list.as_ref().map_or_else(
             || "IP list unavailable · no range checks".to_string(),
             |list| list.status(Utc::now().timestamp()),
@@ -109,7 +109,7 @@ impl Enrichment {
 
     /// The caller verifies owner, record ID and the exact user-approved
     /// digest. The transport receives only the digest from that stored row.
-    pub(super) async fn lookup(&mut self, row: &Observation) -> Result<String> {
+    pub async fn lookup(&mut self, row: &Observation) -> Result<String> {
         self.lookup_with(row, http::fetch).await
     }
 

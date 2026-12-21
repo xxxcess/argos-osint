@@ -2,19 +2,27 @@
 
 [Code route](index.md) · [Fleetworks](fleetworks.md) · [Storage](storage.md)
 
-BBK is a playable [Fleetworks](../concepts/product-identity.md) application and a controlled environment for policy research. Its Laboratory and trainer evidence apply to the measured game task. [Product readiness](../concepts/product-readiness.md) It runs inside the Embedded companion on the companion's existing repository, namespace and database. The native client reaches it over private IPC. There are no distributed components: Distributed gateways have no Apps routes and answer 404.
+BBK is a playable [Fleetworks](../concepts/product-identity.md) application and a controlled environment for policy research. Its Laboratory and trainer evidence apply to the measured game task. [Product readiness](../concepts/product-readiness.md) The combined version runs inside the Embedded companion on the companion's existing repository, namespace and database. The native client reaches it over private IPC. There are no distributed components: Distributed gateways have no Apps routes and answer 404.
 
 [![BBK app flow](../../diagrams/bbk-flow.svg)](../../diagrams/bbk-flow.html)
 
 ## Independent rules and replay checks
 
-The [engine](../../../crates/fleetworks-bbk-engine/src/lib.rs) and [wire types](../../../crates/fleetworks-bbk-contracts/src/lib.rs) build without the desktop, Embedded database, HTTP client or offline trainer. The companion and trainer use the same engine package. Existing callers can still import `argos_osint_core::bbk` and `fleetworks_contracts::bbk`. No records move in this step. The installed game still needs the Embedded companion.
+The [engine](../../../crates/fleetworks-bbk-engine/src/lib.rs) and [wire types](../../../crates/fleetworks-bbk-contracts/src/lib.rs) build without the desktop, Embedded database, HTTP client or offline trainer. The companion and trainer use the same engine package. Existing callers can still import `argos_osint_core::bbk` and `fleetworks_contracts::bbk`. The standalone player uses its own private SQLite store. The original combined player continues to use Embedded.
 
 ```sh
 python3 scripts/agent_cargo.py test --locked -p fleetworks-bbk-contracts -p fleetworks-bbk-engine
 ```
 
-## Where it appears
+## Moving saved games
+
+With the standalone player installed, pause active Classic games and close BBK.
+In Venture, open the BBK hub and select **Migrate workstation saves** while
+connected to the registered Embedded workspace. The [handoff guide](../../../crates/fleetworks-migration/README.md)
+covers the private backup, retry, verification and rollback. Subsequent writes
+block rollback until the two histories can be reconciled.
+
+## Where the combined player appears
 
 | Surface | Behavior |
 | --- | --- |

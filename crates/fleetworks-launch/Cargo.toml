@@ -1,0 +1,17 @@
+[package]
+name = "fleetworks-launch"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+getrandom = "0.4"
+libc = "0.2"

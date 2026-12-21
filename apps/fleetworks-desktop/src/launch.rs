@@ -162,6 +162,18 @@ pub fn run() -> anyhow::Result<()> {
         options.workspace.is_none(),
         "--workspace is retired; this installation uses workstation identity"
     );
+    // Explicit operator and Rune tooling launches retain their own setup paths.
+    // A second ordinary shortcut only raises the already-running Venture window.
+    let primary = if std::env::args_os().len() == 1 {
+        let Some(instance) =
+            fleetworks_launch::Instance::start(fleetworks_launch::Product::Venture)?
+        else {
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -176,6 +188,7 @@ pub fn run() -> anyhow::Result<()> {
         .init(move || {
             let mut state = State::with_services(init_services.clone());
             state.settings_window = initial_settings.take().unwrap_or_default();
+            state.venture.primary = primary;
             state.connection_profiles.operator_token_override = options.api_token_file.is_some();
             state.connection_profiles.launch_override =
                 options.api_origin.is_some() || options.api_token_file.is_some();

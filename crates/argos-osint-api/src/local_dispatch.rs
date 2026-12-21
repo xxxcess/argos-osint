@@ -506,6 +506,7 @@ impl LocalGateway {
             | IpcOperation::BbkAutopilot(_)
             | IpcOperation::BbkAutopilotProgress(_)
             | IpcOperation::BbkPause(_)
+            | IpcOperation::BbkMigration(_)
             | IpcOperation::BbkResume(_)) => {
                 Box::pin(self.dispatch_bbk_op(principal, registration, op)).await
             }
@@ -728,6 +729,7 @@ impl LocalGateway {
             ));
         };
         let permission = match &op {
+            IpcOperation::BbkMigration(_) => Permission::MaintainBackend,
             IpcOperation::AppsList
             | IpcOperation::BbkSessionsList(_)
             | IpcOperation::BbkSessionView(_)
@@ -747,6 +749,40 @@ impl LocalGateway {
         let owner = context.registered()?.workstation_id.clone();
         let autopilot = bbk.availability();
         match op {
+            #[cfg(feature = "embedded")]
+            IpcOperation::BbkMigration(operation) => {
+                let authority = context.authority();
+                let context = context.registered()?;
+                if !registration.is_some_and(|r| {
+                    r.same_request_context(context) && r.workstation_id == context.workstation_id
+                }) {
+                    return Err(ContextFailure::forbidden().into());
+                }
+                for permission in [
+                    Permission::ReadWorkstationActivity,
+                    Permission::SubmitInteractive,
+                ] {
+                    self.resolve(
+                        principal,
+                        registration,
+                        permission,
+                        ContextRequirement::Registered,
+                    )
+                    .await?;
+                }
+                let rollback = operation == fleetworks_contracts::ipc::BbkMigration::Rollback;
+                let count = Box::pin(storage::migration::migrate_bbk(
+                    &self.state.repo,
+                    authority,
+                    context,
+                    rollback,
+                ))
+                .await
+                .map_err(|_| {
+                    DispatchError::new(StatusCode::CONFLICT, "BBK migration unavailable")
+                })?;
+                json_payload(count)
+            }
             IpcOperation::AppsList => json_payload(bbk.apps(&owner).await?),
             IpcOperation::BbkSessionCreate(request) => {
                 json_payload(bbk.create(&owner, request, autopilot).await?)

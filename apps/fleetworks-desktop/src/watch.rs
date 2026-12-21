@@ -1,10 +1,12 @@
 //! Registered Embedded Vigil client. Monitoring is owned by the companion.
 //! Navigation and poll reads never start collectors or authorize internet requests.
 
+mod bridge;
 mod current;
 mod fixtures;
 mod guide;
 mod guide_charts;
+mod inline;
 mod panels;
 mod presentation;
 mod replay;
@@ -104,6 +106,10 @@ struct LaunchPoint {
 
 #[derive(Default)]
 pub(crate) struct WatchState {
+    bridge: Option<bridge::Broker>,
+    proposed_scope: Option<inline::Scope>,
+    inline_session: Option<tokio::sync::oneshot::Sender<()>>,
+    handoff: Option<RequestTask>,
     pub(crate) guide: crate::guided::review::Selection,
     screen: Option<Screen>,
     selected: Option<u64>,
@@ -148,6 +154,8 @@ impl WatchState {
     }
 
     pub(crate) fn leave(&mut self) {
+        self.inline_session = None;
+        self.proposed_scope = None;
         self.screen = None;
         self.guide = Default::default();
         self.workspace = false;
@@ -363,6 +371,9 @@ impl State {
     ) -> bool {
         if id == 0 || !self.watch_supported() || !self.watch_scope_matches() {
             return false;
+        }
+        if self.handoff_app(WorkspaceRoute::Vigil, Some(id.to_string())) {
+            return true;
         }
         let origin = self.workspace_route();
         if self.page != Page::Watch {
@@ -691,6 +702,7 @@ impl State {
 
     pub(crate) fn leave_watch(&mut self, tx: &mut Tx) {
         if let Some(intent) = self.watch.confirm.take() {
+            self.watch.proposed_scope = None;
             tx.scroll_to_y(SCROLL, self.watch.confirmation_scroll);
             tx.focus(intent.opener(), tx.focus_visible());
             return;
@@ -770,6 +782,10 @@ impl State {
             }
             return false;
         }
+        if self.watch.inline_session.is_some() && (!self.watch.visible() || !self.watch_can_write())
+        {
+            self.watch.inline_session = None;
+        }
         if self.fixture || !self.watch_read_visible() || !self.scoped_logs.window_focused {
             return false;
         }
@@ -798,6 +814,19 @@ impl State {
         {
             return;
         }
+        self.watch.proposed_scope = None;
+        if matches!(intent, Confirmation::Start) {
+            let Some(scope) = self.inline_scope() else {
+                self.watch.result = Some(
+                    "Choose a scope and allow retained observations in Venture settings.".into(),
+                );
+                return;
+            };
+            self.watch.proposed_scope = Some(scope);
+        } else if !self.provider_allowed() {
+            self.watch.result = Some("Enable provider checks in Venture settings first.".into());
+            return;
+        }
         self.watch.confirmation_scroll = self.watch.scroll.get();
         self.watch.confirm = Some(intent.clone());
         tx.focus("watch-cancel", true);
@@ -811,11 +840,20 @@ impl State {
         if !self.watch.valid_confirmation(&intent) {
             return;
         }
-        self.watch_command(match intent {
-            Confirmation::Start => Command::Start,
+        let command = match intent {
+            Confirmation::Start => {
+                let Some(command) = self.scoped_start() else {
+                    self.watch.result = Some(
+                        "Scope changed or is unavailable. Review it again before starting.".into(),
+                    );
+                    return;
+                };
+                command
+            }
             Confirmation::Refresh => Command::Refresh,
             Confirmation::Lookup { id, sha256 } => Command::Lookup { id, sha256 },
-        });
+        };
+        self.watch_command(command);
     }
 
     fn watch_command(&mut self, command: Command) {
@@ -829,6 +867,10 @@ impl State {
             || !self.watch_scope_matches()
             || self.watch.writing()
         {
+            return;
+        }
+        if !self.inline_allowed(&command) {
+            self.watch.result = Some("Check Vigil permissions in Venture settings first.".into());
             return;
         }
         if self.fixture {
@@ -861,6 +903,30 @@ impl State {
             self.watch.error = Some("Vigil needs a registered Embedded connection.".into());
             return;
         };
+        let renewal = match &command {
+            Command::WindowStart {
+                lease,
+                files,
+                network,
+            } => {
+                let (owner, closed) = tokio::sync::oneshot::channel();
+                self.watch.inline_session = Some(owner);
+                Some((
+                    self.suite_workspace(),
+                    *lease,
+                    inline::Scope {
+                        files: *files,
+                        network: *network,
+                    },
+                    closed,
+                ))
+            }
+            Command::Stop => {
+                self.watch.inline_session = None;
+                None
+            }
+            _ => None,
+        };
         self.watch.scope = Some(context.clone());
         self.watch.pending = Some(command.clone());
         if write {
@@ -875,6 +941,11 @@ impl State {
                 .watch(&command)
                 .await
                 .map_err(|error| error.to_string());
+            if let Some((workspace, lease, approved, closed)) = renewal {
+                if result.as_ref().is_ok_and(|snapshot| snapshot.enabled) {
+                    tokio::spawn(inline::renew(client, workspace, lease, approved, closed));
+                }
+            }
             ui.update(move |state, tx| {
                 if state.connection.epoch == epoch
                     && state.origin_revision() == origin

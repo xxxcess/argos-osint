@@ -87,3 +87,8 @@ DEFINE FIELD IF NOT EXISTS visibility ON bbk_relation TYPE string;
 DEFINE FIELD IF NOT EXISTS version ON bbk_relation TYPE int;
 DEFINE FIELD IF NOT EXISTS payload ON bbk_relation TYPE string;
 DEFINE INDEX IF NOT EXISTS bbk_relation_session_turn ON bbk_relation FIELDS session, turn;
+
+-- Every legacy writer and handoff writes this same revision fence.
+DEFINE TABLE IF NOT EXISTS bbk_owner SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS rev ON bbk_owner TYPE int;
+DEFINE FIELD IF NOT EXISTS frozen ON bbk_owner TYPE option<string>;

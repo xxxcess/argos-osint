@@ -1,6 +1,6 @@
 """Versioned, expiring, scope-cleared bounded past-only summary for Vigil.
 
-Mirrors `crates/argos-osint-core/src/watch/model/summary.rs` so offline trainer
+Mirrors `crates/fleetworks-vigil-runtime/src/watch/model/summary.rs` so offline trainer
 comparisons and native runtime diagnostics share identical causal semantics,
 memory caps, key expiration, scope clearing, and feature scaling.
 """

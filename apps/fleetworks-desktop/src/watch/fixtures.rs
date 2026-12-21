@@ -251,8 +251,12 @@ impl WatchState {
         self.received_at = Some(now);
         self.result = None;
         match command {
-            Command::Status => {}
-            Command::Start => {
+            Command::WindowPulse { .. }
+            | Command::WindowStop { .. }
+            | Command::WindowRefresh
+            | Command::WindowLookup { .. }
+            | Command::Status => {}
+            Command::WindowStart { .. } | Command::Start => {
                 if !snapshot.enabled {
                     snapshot.session_after_id =
                         Some(snapshot.observations.last().map_or(0, |row| row.id));

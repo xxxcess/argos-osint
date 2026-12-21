@@ -51,7 +51,8 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// v21 adds optional profile-backed exploration context to new analysis runs.
 /// v22 adds the bounded, workstation-owned Watch collection.
 /// v23 adds personal Studio investigations, finding review and request receipts.
-pub const SCHEMA_VERSION: i64 = 23;
+/// v24 fences legacy BBK writes during a verified per-workstation handoff.
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// Module schemas in apply order: counters before the outbox; the graph
 /// before lifecycle (which indexes `brain_graph_node`); Atlas before its

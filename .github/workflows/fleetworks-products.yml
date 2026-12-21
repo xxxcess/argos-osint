@@ -1,0 +1,108 @@
+name: Standalone native product previews
+
+on:
+  workflow_call:
+    inputs:
+      head:
+        required: true
+        type: string
+      products:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: ${{ matrix.product }} / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        product: ${{ fromJSON(inputs.products) }}
+        runner: [ubuntu-24.04, macos-15, macos-15-intel]
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      SOURCE: ${{ inputs.head }}
+      PRODUCT: ${{ matrix.product }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.head }}
+          persist-credentials: false
+          lfs: false
+      - name: Verify source and select the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          toolchain="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
+          rustup default "$toolchain"
+      - name: Linux graphics and inspection tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config binutils libclang-dev \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 libvulkan-dev vulkan-tools mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: products-${{ matrix.product }}-${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'crates/fleetworks-ui/Cargo.toml', 'crates/fleetworks-launch/Cargo.toml', 'apps/fleetworks-*/Cargo.toml') }}
+          workspaces: . -> target/agents
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Exercise offline metadata signing with ephemeral fixtures
+        if: matrix.product == 'venture' && runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tuf"
+          "$RUNNER_TEMP/tuf/bin/python" -m pip install --only-binary=:all: -r scripts/requirements-products.txt
+          "$RUNNER_TEMP/tuf/bin/python" -B -m unittest discover -s scripts -p test_fleetworks_sign.py
+      - name: Test selected consumers and package the exact revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$PRODUCT" in
+            venture) packages=(-p fleetworks-desktop -p fleetworks-updater -p fleetworks-migration) ;;
+            bbk) packages=(-p fleetworks-bbk -p fleetworks-bbk-contracts -p fleetworks-bbk-engine) ;;
+            vigil) packages=(-p fleetworks-vigil -p fleetworks-vigil-runtime) ;;
+            *) exit 1 ;;
+          esac
+          packages+=(-p fleetworks-launch -p fleetworks-ui)
+          cargo fmt "${packages[@]}" -- --check
+          python3 scripts/agent_cargo.py test --locked "${packages[@]}" -- --test-threads=1
+          python3 -B scripts/fleetworks_products.py --head "$SOURCE" --product "$PRODUCT" --output "$RUNNER_TEMP/product"
+      - name: Install, repair and roll back a signed offline fixture
+        if: matrix.product == 'venture' && runner.os == 'Linux'
+        run: |
+          PATH="$RUNNER_TEMP/tuf/bin:$PATH" python3 scripts/agent_cargo.py test --locked \
+            -p fleetworks-updater signed_lifecycle -- --ignored
+      - name: Capture compact and wide Rune scenes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ui="$RUNNER_TEMP/product/ui"
+          if [[ "$PRODUCT" == venture ]]; then
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+              --revision "$SOURCE" --output "$ui" --size 640x480 --size 1280x800 --scale 1 \
+              --scene venture-applications --scene venture-vigil --scene venture-bbk \
+              --scene venture-inbox --scene venture-downloads --scene venture-loading \
+              --scene venture-unavailable --scene venture-installed --scene venture-running \
+              --scene venture-cancelled --scene venture-stale --scene venture-update --scene workstation-settings
+          else
+            "target/agents/debug/fleetworks-$PRODUCT" --capture "$ui"
+            python3 scripts/fleetworks_verify.py product-captures "$PRODUCT" "$ui"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: preview-${{ matrix.product }}-${{ matrix.runner }}-${{ inputs.head }}
+          path: ${{ runner.temp }}/product
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

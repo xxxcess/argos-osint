@@ -47,11 +47,7 @@ fn baseline(history: &[Observation], row: &Observation) -> (u64, u64, Vec<u64>) 
     (sent, ms, ids)
 }
 
-pub(super) fn check(
-    history: &[Observation],
-    row: &Observation,
-    action: Action,
-) -> (String, Vec<u64>) {
+pub fn check(history: &[Observation], row: &Observation, action: Action) -> (String, Vec<u64>) {
     let past = history.iter().rev().filter(|old| within(old, row, HOUR));
     let mut links = Vec::new();
     let mut note = |old: &Observation| {
@@ -171,7 +167,7 @@ pub(super) fn check(
     (result, links)
 }
 
-pub(super) fn observe(history: &[Observation], row: &mut Observation) {
+pub fn observe(history: &[Observation], row: &mut Observation) {
     // Low-volume traffic near zero must not generate huge ratio warnings.
     if row.kind == Kind::Interface && row.sent >= 8 * 1024 * 1024 && row.duration_ms > 0 {
         let (sent, ms, _) = baseline(history, row);

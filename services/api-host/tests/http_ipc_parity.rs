@@ -753,7 +753,7 @@ async fn delete_finished_seed(
     }
 }
 
-const BBK_OPERATIONS: [&str; 11] = [
+const BBK_OPERATIONS: [&str; 12] = [
     "apps_list",
     "bbk_session_create",
     "bbk_sessions_list",
@@ -765,6 +765,7 @@ const BBK_OPERATIONS: [&str; 11] = [
     "bbk_autopilot_progress",
     "bbk_pause",
     "bbk_resume",
+    "bbk_migration",
 ];
 
 async fn verify_bbk_classic_v4_ipc(client: &Client) {
@@ -1050,8 +1051,22 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             matches!(progress.events.last(), Some(AutopilotProgressEvent::Published { revision, .. }) if *revision == receipt.revision)
         );
         Box::pin(verify_bbk_classic_v4_ipc(client)).await;
+        // Refuse the active game. Do not activate an installed app in a parity test.
+        assert!(matches!(
+            client
+                .bbk_migration(fleetworks_contracts::ipc::BbkMigration::Migrate)
+                .await,
+            Err(ClientError::Status(403 | 409))
+        ));
     } else {
         let missing = ClientError::Status(404);
+        assert_eq!(
+            client
+                .bbk_migration(fleetworks_contracts::ipc::BbkMigration::Migrate)
+                .await
+                .unwrap_err(),
+            missing
+        );
         assert_eq!(
             client
                 .post::<serde_json::Value>(

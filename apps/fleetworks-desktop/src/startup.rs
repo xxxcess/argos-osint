@@ -339,7 +339,21 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
                         .children(list_exit),
                 ),
         )
-        .children(footer_exit)
+        .child(rune::row().gap(8.0).children(footer_exit).children(
+            (!creating && !state.startup.reentry && state.can_choose_startup_destination()).then(
+                || {
+                    fleetworks_ui::button::<State>(
+                        "startup-applications",
+                        "Applications",
+                        kit,
+                        |state, tx| {
+                            state.leave_folder_chooser(tx);
+                            state.show_applications(tx);
+                        },
+                    )
+                },
+            ),
+        ))
 }
 
 #[derive(Clone, Copy)]

@@ -393,6 +393,22 @@ fn outcome_text(outcome: Option<Outcome>) -> Result<Option<String>, TxError> {
         .transpose()
 }
 
+/// Serialize handoff and mutation even on snapshot-isolated backends.
+async fn writer(tx: &super::tx::Tx, owner: &str) -> Result<(), TxError> {
+    let mut result = jobs::run(
+        tx,
+        tx.query(
+            "UPSERT $row SET rev=(rev ?? 0)+1 RETURN NONE; SELECT VALUE (frozen ?? '') FROM ONLY $row",
+        )
+        .bind(("row", jobs::rid("bbk_owner", owner))),
+    )
+    .await?;
+    if jobs::take::<Option<String>>(&mut result, 1)?.as_deref() != Some("") {
+        return Err(abort("bbk:migrated"));
+    }
+    Ok(())
+}
+
 /// Create a session with its turn-0 snapshot and creation events.
 ///
 /// The session ID is derived from the owner and request ID by the caller, so a retried
@@ -418,6 +434,7 @@ pub async fn create(
     run_tx(repo.db(), RetryPolicy::default(), |tx| {
         let initial = initial.clone();
         async move {
+            writer(&tx,owner).await?;
             let mut existing = jobs::run(
                 &tx,
                 tx.query("SELECT VALUE owner FROM ONLY $row")
@@ -562,6 +579,7 @@ pub async fn commit(repo: &Repository, owner: &str, commit: &Commit<'_>) -> Resu
         let outcome = outcome.clone();
         async move {
             let row = jobs::rid("bbk_session", commit.session);
+            writer(&tx,owner).await?;
             let current = head(&tx, row.clone()).await?;
             let Some((stored_owner, revision)) = current else {
                 return Err(abort(MISSING));
@@ -621,21 +639,33 @@ pub async fn record_decision(
     record: &AutopilotDecision,
 ) -> Result<(), TxError> {
     let record_json = serde_json::to_string(record).map_err(|_| abort("bbk:encode"))?;
-    repo.db()
-        .query(
-            "UPSERT $row SET session=$sid, turn=$turn, revision=$revision, unit=$unit, \
+    run_tx(repo.db(), RetryPolicy::default(), |tx| {
+        let record_json = record_json.clone();
+        async move {
+            let (owner, _) = head(&tx, jobs::rid("bbk_session", session))
+                .await?
+                .ok_or_else(|| abort(MISSING))?;
+            writer(&tx, &owner).await?;
+            jobs::run(
+                &tx,
+                tx.query(
+                    "UPSERT $row SET session=$sid, turn=$turn, revision=$revision, unit=$unit, \
              version=$version, record_json=$record, created_ms=$now RETURN NONE",
-        )
-        .bind(("row", decision_id(session, record.revision)))
-        .bind(("sid", session.to_owned()))
-        .bind(("turn", i64::from(record.turn)))
-        .bind(("revision", to_i64(record.revision)))
-        .bind(("unit", record.unit.clone()))
-        .bind(("version", i64::from(record.v)))
-        .bind(("record", record_json))
-        .bind(("now", chrono::Utc::now().timestamp_millis()))
-        .await?
-        .check()?;
+                )
+                .bind(("row", decision_id(session, record.revision)))
+                .bind(("sid", session.to_owned()))
+                .bind(("turn", i64::from(record.turn)))
+                .bind(("revision", to_i64(record.revision)))
+                .bind(("unit", record.unit.clone()))
+                .bind(("version", i64::from(record.v)))
+                .bind(("record", record_json))
+                .bind(("now", chrono::Utc::now().timestamp_millis())),
+            )
+            .await?;
+            Ok(())
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -653,6 +683,7 @@ pub async fn commit_control(
         let state_text = state_text.clone();
         async move {
             let row = jobs::rid("bbk_session", session);
+            writer(&tx,owner).await?;
             let current = head(&tx, row.clone()).await?;
             match current {
                 Some((stored_owner, _)) if stored_owner != owner => return Err(abort(MISSING)),

@@ -56,6 +56,7 @@ struct WatchState {
     instance: Option<Instance>,
     handle: Option<AppHandle<Self>>,
     connection: Option<Connection>,
+    unregistered: bool,
     reply: Option<WindowReply>,
     screen: Screen,
     page: usize,
@@ -78,6 +79,21 @@ struct WatchState {
 }
 
 impl WatchState {
+    // The default workspace has no registered owner. Never connect it to
+    // another workspace's broker, even if registration changes in Venture.
+    fn for_workspace(workspace: &str) -> Result<Self> {
+        let unregistered = workspace == "default";
+        Ok(Self {
+            unregistered,
+            connection: if unregistered {
+                None
+            } else {
+                Some(Connection::new(workspace.to_owned())?)
+            },
+            ..Self::default()
+        })
+    }
+
     fn reload_settings(&mut self) {
         let Some(instance) = &self.instance else {
             return;
@@ -261,6 +277,10 @@ impl WatchState {
     }
 
     fn back(&mut self, tx: &mut Tx) {
+        if self.unregistered {
+            tx.focus("watch-venture", tx.focus_visible());
+            return;
+        }
         if let Some(request) = self.confirmation.take() {
             tx.focus(request.opener(), tx.focus_visible());
         } else if let Some(point) = self.back.pop() {
@@ -308,10 +328,14 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
     let Some(instance) = state.instance.as_ref() else {
         return false;
     };
+    tx.wake_after(Duration::from_millis(if state.pending { 80 } else { 300 }));
     let mut changed = false;
     if let Some(intent) = instance.poll() {
         if let Some(handle) = &state.handle {
             handle.open();
+        }
+        if state.unregistered {
+            return true;
         }
         if let Some(id) = intent
             .record
@@ -326,7 +350,9 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    tx.wake_after(Duration::from_millis(if state.pending { 80 } else { 300 }));
+    if state.unregistered {
+        return changed;
+    }
     if let Some(connection) = &state.connection {
         match connection.replies.try_recv() {
             Ok(Some((received, reply))) => {
@@ -393,14 +419,13 @@ fn main() -> Result<()> {
     let Some(instance) = Instance::start(Product::Vigil)? else {
         return Ok(());
     };
-    let connection = Connection::new(instance.workspace().to_owned())?;
+    let session = WatchState::for_workspace(instance.workspace())?;
     let app = App::new(spec());
     let handle = app.handle();
     app.init(move || WatchState {
         instance: Some(instance),
         handle: Some(handle),
-        connection: Some(connection),
-        ..Default::default()
+        ..session
     })
     .args(Vec::new())
     .try_run()

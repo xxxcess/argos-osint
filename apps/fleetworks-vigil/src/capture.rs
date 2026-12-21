@@ -74,20 +74,42 @@ pub fn health_check() -> Result<()> {
         runtime.find("watch-start").is_some() && runtime.find("watch-stop").is_none(),
         "Vigil did not enter its inactive state"
     );
+    let mut offline = Runtime::new(
+        WatchState::for_workspace("default")?,
+        view::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    offline.frame(0.0);
+    ensure!(
+        offline.find("watch-venture").is_some()
+            && offline.find("watch-start").is_none()
+            && offline.state.connection.is_none(),
+        "Vigil did not open offline"
+    );
     Ok(())
 }
 
 pub fn write(directory: &Path) -> Result<()> {
     std::fs::create_dir_all(directory)?;
     for (name, screen) in [
+        ("offline", Screen::Current),
         ("current", Screen::Current),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
     ] {
         for size in ["640x480", "1280x800"] {
             let stem = directory.join(format!("vigil-{name}-{size}"));
+            let state = if name == "offline" {
+                WatchState::for_workspace("default")?
+            } else {
+                fixture(screen)
+            };
             App::new(spec())
-                .init(move || fixture(screen))
+                .init(move || state)
                 .args([
                     "--size".to_owned(),
                     size.to_owned(),
@@ -110,6 +132,39 @@ mod tests {
     use super::*;
     use crate::Confirm;
     use std::time::Instant;
+
+    #[test]
+    fn unregistered_window_has_no_session_or_collection_actions() {
+        let mut runtime = Runtime::new(
+            WatchState::for_workspace("default").unwrap(),
+            view::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        let tree = runtime.accessibility_json().to_string();
+        for label in [
+            "Monitoring is off",
+            "Connect through Venture",
+            "Return to Venture",
+        ] {
+            assert!(tree.contains(label));
+        }
+        for key in [
+            "watch-start",
+            "watch-retry",
+            "watch-confirm",
+            "watch-refresh",
+            "watch-lookup",
+        ] {
+            assert!(runtime.find(key).is_none());
+        }
+        assert!(runtime.state.connection.is_none());
+        assert!(runtime.state.reply.is_none());
+    }
 
     #[test]
     fn opening_and_reviewing_recorded_decisions_does_not_start_monitoring() {

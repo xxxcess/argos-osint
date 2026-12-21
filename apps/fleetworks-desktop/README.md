@@ -12,7 +12,7 @@ The native Work destinations are **Today**, **Inbox** and **Studio**. Library op
 
 ## Applications and the workstation
 
-The self-contained Nightly opens **Applications** first. Select a product avatar in the left rail, then choose **Install** to install from the matching archive included with Venture. Keep the complete bundle together for **Details → Repair**. **Launch** opens either app offline. BBK supports local play. Vigil needs a registered Embedded workstation for live activity and explicit confirmation before collection. This preview omits Embedded and Assistant.
+The self-contained Nightly opens **Applications** first. Select a product avatar in the left rail, then choose **Install** to install from the matching archive included with Venture. Keep the complete bundle together for **Details → Repair**. **Launch** opens either app offline. BBK supports local play. Vigil needs a registered Embedded workstation for live activity and explicit confirmation before collection. Embedded and Assistant are bundled.
 
 **Applications** also opens from the startup chooser or the workstation sidebar. Choosing it at startup leaves Embedded stopped. **Workstation** returns to the calling screen. **Details** shows platform, verified package availability, storage needs, release notes and permissions. Use the bell for **Inbox** and the down arrow on the left for **Downloads**. Select the profile avatar to open preferences. Hover over an icon for its name or use Tab and Enter to navigate. Escape closes the current disclosure before leaving Applications.
 

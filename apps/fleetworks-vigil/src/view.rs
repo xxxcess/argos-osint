@@ -105,6 +105,50 @@ fn destination(state: &WatchState, key: &str, name: &str, glyph: Glyph, screen: 
     )
 }
 
+// Anchor buckets to the latest retained observation, even when collection is stopped.
+fn activity_strip(reply: &WindowReply) -> El {
+    let records = &reply.snapshot.observations;
+    let Some(last) = records.iter().map(|r| r.at_ms).max() else {
+        return note("No retained activity");
+    };
+    let mut counts = [0_u32; 12];
+    let mut warnings = [false; 12];
+    for record in records {
+        let age = (last - record.at_ms) / 300_000;
+        if age < 12 {
+            let slot = 11 - age as usize;
+            counts[slot] += 1;
+            warnings[slot] |= record.warning.is_some() && !record.reviewed;
+        }
+    }
+    let peak = counts.iter().copied().max().unwrap_or(1).max(1);
+    let total: u32 = counts.iter().sum();
+    let mut bars = rune::row().gap(3.0).h(32.0).center_y();
+    for (count, warning) in counts.into_iter().zip(warnings) {
+        let color = if warning {
+            hex(STATUS_WARN)
+        } else {
+            shell::mint()
+        };
+        let height = 2.0 + 28.0 * count as f32 / peak as f32;
+        let bar = rune::el().w(6.0).h(height).radius(2.0).fill(color);
+        bars = bars.child(bar.opacity(if count == 0 { 0.2 } else { 1.0 }));
+    }
+    let caption = format!("{total} records · 1 h");
+    let help = format!(
+        "Five-minute intervals ending {}. Gold indicates pending warnings.",
+        stamp(last)
+    );
+    rune::row()
+        .key("watch-activity-strip")
+        .gap(12.0)
+        .center_y()
+        .help(help.clone())
+        .description(help)
+        .child(bars.a11y_hidden())
+        .child(note(caption))
+}
+
 pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
     let [width, height] = cx.layout_size("vigil-shell").unwrap_or([640.0, 480.0]);
     let compact = width < 810.0;
@@ -189,7 +233,8 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                 Glyph::Studio,
                 Screen::Patterns,
             ));
-            header = header
+            let mut instruments = row()
+                .key("watch-instruments")
                 .child(destination(
                     state,
                     "watch-files",
@@ -212,9 +257,14 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                     Screen::Tools,
                 ));
             if state.screen != Screen::Current {
-                header = header.children(home::monitoring(state, reply, true));
+                instruments = instruments.children(home::monitoring(state, reply, true));
                 body = body.child(note(&reply.snapshot.status));
+            } else {
+                instruments = instruments
+                    .child(rune::el().grow(1.0))
+                    .child(activity_strip(reply));
             }
+            body = body.child(instruments);
             if !reply.maintenance {
                 body = body.child(note(
                     "Read access only. Maintenance permission is required to start or review.",
@@ -242,6 +292,7 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
             body = body.child(home::disconnected(state, size));
         }
         header = header
+            .child(title("Vigil"))
             .child(rune::el().grow(1.0))
             .child(shell::icon_button::<WatchState>(
                 "watch-settings",
@@ -338,7 +389,12 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
     let show_cover = state.screen == Screen::Current;
     let mut list = stack().gap(18.0);
     if show_cover {
-        list = list.child(home::connected(state, reply, &rows, size));
+        list = list.child(home::connected(
+            state,
+            reply,
+            &rows,
+            [size[0], size[1] - 60.0],
+        ));
     }
     let heading = match state.screen {
         Screen::Patterns => "Patterns · retained decisions",
@@ -390,8 +446,86 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             "{} records   ·   {warnings} unreviewed warnings   ·   {gaps} coverage gaps",
             rows.len()
         )));
-    if state.screen == Screen::Patterns {
-        for hour in snapshot.hours.iter().rev().take(4) {
+    if show_cover || state.screen == Screen::Patterns {
+        let files = rows
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::File | Kind::Removed | Kind::Lookup))
+            .count();
+        let network = rows
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::Interface | Kind::Socket | Kind::Request))
+            .count();
+        let sources = [
+            Segment::<WatchState> {
+                key: "files",
+                label: "file records",
+                count: files as u64,
+                color: shell::mint(),
+                activate: Some(|s, tx| s.open(Screen::Files, None, tx)),
+            },
+            Segment {
+                key: "network",
+                label: "network records",
+                count: network as u64,
+                color: hex("#83ACFF"),
+                activate: Some(|s, tx| s.open(Screen::Network, None, tx)),
+            },
+        ];
+        summary = summary
+            .child(title("Security activity"))
+            .child(note("Visible records by source, excluding coverage gaps"))
+            .child(proportional_bar(
+                "watch-sources",
+                "Sources",
+                &sources,
+                &kit(),
+            ))
+            .child(
+                row()
+                    .child(button(
+                        "watch-file-count",
+                        &format!("Files · {files}"),
+                        |s, tx| s.open(Screen::Files, None, tx),
+                    ))
+                    .child(button(
+                        "watch-net-count",
+                        &format!("Network · {network}"),
+                        |s, tx| s.open(Screen::Network, None, tx),
+                    )),
+            );
+    }
+    if matches!(
+        state.screen,
+        Screen::Current | Screen::Network | Screen::Patterns
+    ) && !state.warnings_only
+    {
+        summary = summary.child(title("Network traffic · latest hourly samples"));
+        if snapshot.hours.is_empty() {
+            summary = summary.child(note("No hourly traffic samples available."));
+        }
+        for (index, hour) in snapshot.hours.iter().rev().take(4).enumerate() {
+            let traffic = [
+                Segment::<WatchState> {
+                    key: "sent",
+                    label: "bytes sent",
+                    count: hour.sent,
+                    color: hex("#E5B869"),
+                    activate: None,
+                },
+                Segment {
+                    key: "received",
+                    label: "bytes received",
+                    count: hour.received,
+                    color: hex("#83ACFF"),
+                    activate: None,
+                },
+            ];
+            summary = summary.child(proportional_bar(
+                &format!("watch-traffic-{index}"),
+                "Sent and received bytes",
+                &traffic,
+                &kit(),
+            ));
             summary = summary.child(note(format!(
                 "{}   ·   {}   ·   {} B sent   ·   {} B received   ·   {} samples",
                 stamp(hour.start_ms),

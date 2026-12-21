@@ -76,17 +76,55 @@ impl State {
     }
 }
 
-pub(super) fn header(state: &State, compact: bool) -> El {
+pub(super) fn header(compact: bool) -> El {
     let kit = theme::kit();
     let accent = shell::gold();
-    let history = state.screen == Screen::History;
     row()
         .key("bbk-header")
         .w_full()
         .center_y()
         .px(if compact { 12. } else { 24. })
-        .h(if compact { 62. } else { 74. })
-        .gap(6.)
+        .h(48.)
+        .gap(10.)
+        .child(shell::avatar(Glyph::Bbk, 32.).a11y_hidden())
+        .child(label("Bombs, Banners & Knights", 16., 740.))
+        .child(rune::el().grow(1.))
+        .child(shell::icon_button::<State>(
+            "settings",
+            "Settings",
+            Glyph::Settings,
+            false,
+            accent,
+            &kit,
+            |state, _| {
+                state.run(|s| {
+                    if let Some(instance) = &s.instance {
+                        let intent = Intent::new(
+                            Product::Venture,
+                            instance.workspace(),
+                            Action::Settings,
+                            Some("bbk".into()),
+                        )?
+                        .returning_to(Product::Bbk);
+                        fleetworks_launch::launch(intent)?;
+                    }
+                    Ok(())
+                })
+            },
+        ))
+}
+
+pub(super) fn game_dock(state: &State) -> El {
+    let kit = theme::kit();
+    let accent = shell::gold();
+    let history = state.screen == Screen::History;
+    row()
+        .key("bbk-game-dock")
+        .w_full()
+        .h(48.)
+        .center()
+        .gap(12.)
+        .fill(theme::hex("#121C25"))
         .child(shell::icon_button::<State>(
             "home",
             "BBK home",
@@ -131,30 +169,6 @@ pub(super) fn header(state: &State, compact: bool) -> El {
             |s, tx| {
                 tx.scroll_to_y("bbk-scroll", 0.);
                 s.run(|s| s.history(0, false));
-            },
-        ))
-        .child(rune::el().grow(1.))
-        .child(shell::icon_button::<State>(
-            "settings",
-            "Settings",
-            Glyph::Settings,
-            false,
-            accent,
-            &kit,
-            |state, _| {
-                state.run(|s| {
-                    if let Some(instance) = &s.instance {
-                        let intent = Intent::new(
-                            Product::Venture,
-                            instance.workspace(),
-                            Action::Settings,
-                            Some("bbk".into()),
-                        )?
-                        .returning_to(Product::Bbk);
-                        fleetworks_launch::launch(intent)?;
-                    }
-                    Ok(())
-                })
             },
         ))
 }
@@ -290,7 +304,7 @@ pub(super) fn view(state: &State, width: f32, height: f32) -> El {
     let gap = if compact { 14. } else { 24. };
     let available = (width - 36. - padding * 2. - gap).max(550.);
     let w = (available * 0.61).min(available - 240.).floor();
-    let h = (height - if compact { 126. } else { 175. }).clamp(322., (w * 0.82).clamp(345., 560.));
+    let h = (height - if compact { 160. } else { 205. }).clamp(322., (w * 0.82).clamp(345., 560.));
     let feature = state.featured.as_ref();
     let headline = feature.map_or_else(|| "Classic".into(), |game| format!("Turn {}", game.turn));
     let kicker = if feature.is_some() {

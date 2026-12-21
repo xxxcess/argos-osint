@@ -18,10 +18,17 @@ permissions:
   contents: read
 
 jobs:
+  assistant:
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ github.event.pull_request.head.sha || github.sha }}
+      runner: ${{ inputs.runner }}
+      target: ${{ inputs.target }}
   build:
+    needs: assistant
     name: Installer / ${{ inputs.target }}
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 210
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.inspect.outputs.sha256 }}
@@ -31,6 +38,7 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
       SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      FLEETWORKS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
       TARGET: ${{ inputs.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -60,12 +68,32 @@ jobs:
           key: venture-suite-${{ inputs.target }}
           workspaces: . -> target/agents
           save-if: ${{ github.event_name == 'push' }}
+      - name: Download the Inbox QA pack and verify its Actions digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Fleetworks-Inbox-QA-Pack-${{ inputs.target }}-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/inbox-qa-pack
+          digest-mismatch: error
+      - name: Verify the pack receipt matches this run and selected attempt
+        env:
+          PACK_ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          archive="$pack/Fleetworks-Inbox-QA-Pack-$TARGET.tar.gz"
+          [[ -f "$archive" && ! -L "$archive" ]]
+          [[ -f "$pack/digests.json" && ! -L "$pack/digests.json" ]]
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$TARGET" \
+            --arg run "$GITHUB_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
+            '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
+            "$pack/digests.json" >/dev/null
       - name: Build installers with pinned companion archives
         shell: bash
         run: |
           set -euo pipefail
           version="$(python3 -B scripts/fleetworks_nightly_publish.py version)"
-          python3 -B scripts/fleetworks_nightly_suite.py --head "$SOURCE" --version "$version" --output "$RUNNER_TEMP/nightly-suite"
+          python3 -B scripts/fleetworks_nightly_suite.py --head "$SOURCE" --version "$version" --output "$RUNNER_TEMP/nightly-suite" --pack-dir "$RUNNER_TEMP/inbox-qa-pack"
           if [[ "$RUNNER_OS" == Linux ]]; then
             export XDG_DATA_HOME="$RUNNER_TEMP/nightly-smoke"
             python3 -I "$RUNNER_TEMP/nightly-suite/Venture-$version-$TARGET.run" --install

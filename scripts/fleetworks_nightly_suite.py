@@ -131,14 +131,43 @@ def verify_installed(bundle, receipt):
         raise ValueError("Installed Nightly payload differs from staging")
     if mac:
         subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
+    candidate._validate_extracted_inbox_pack(bundle, receipt["inbox_qa_pack"], receipt["target"])
     exe = bundle / ("Contents/MacOS" if mac else "bin") / candidate.NATIVE_BINARY
     subprocess.run([exe, "--version"], check=True, timeout=30)
 
 
-def package(output, target, version, revision):
+def stage_workstation(bundle, target, revision, pack_dir):
+    """Use the same sibling discovery and resource paths as the combined app."""
+    mac = target in DARWIN_NATIVE_TARGETS
+    archive = pack_dir / f"Fleetworks-Inbox-QA-Pack-{target}.tar.gz"
+    receipt = candidate._inbox_pack_receipt(archive, pack_dir / "digests.json", target, revision)
+    command = candidate.cargo_companion_command(target, "release", agent=True, implicit_host=True)
+    result = candidate._run_cargo(command, environment=os.environ.copy(), timeout=10800)
+    binary = candidate.cargo_executable(result, name=candidate.COMPANION_BINARY,
+                                        package=candidate.COMPANION_PACKAGE)
+    host = bundle / ("Contents/MacOS" if mac else "bin") / candidate.COMPANION_BINARY
+    candidate._stage_executable(binary, host, target)
+    if mac:
+        sign_nightly(host)
+    libraries = candidate.inspect_native_binary(host, target)
+    resources = bundle / ("Contents/Resources" if mac else "share/fleetworks/resources")
+    resources.mkdir(parents=True, exist_ok=True)
+    candidate._bundle_default_datasets(resources, candidate._read_dataset_pins())
+    for model, source in candidate.COMPILED_MODELS.items():
+        destination = resources / candidate.MODEL_RESOURCES[model]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        destination.chmod(0o644)
+    pack = candidate._bundle_inbox_pack(bundle, archive, receipt, target)
+    return libraries, pack
+
+
+def package(output, target, version, revision, *, pack_dir=None):
     require_nightly(version, revision)
     if target not in NATIVE_TARGETS or output.exists() or output.is_symlink():
         raise ValueError("Expected a supported target and a fresh output directory")
+    if pack_dir is None:
+        raise ValueError("A verified Assistant artifact is required")
     mac = target in DARWIN_NATIVE_TARGETS
     if mac:
         print(MAC_WARNING, flush=True)
@@ -163,6 +192,7 @@ def package(output, target, version, revision):
             if candidate.sha256(destination) != item["sha256"]:
                 raise ValueError("Bundled ZIP changed after compiling the catalog")
         verify_companions(bundle, target, version, revision, catalog)
+        libraries["embedded"], pack = stage_workstation(bundle, target, revision, pack_dir)
         if mac:
             sign_nightly(bundle)
         package = staged / f"Venture-{version}-{target}.{'dmg' if mac else 'run'}"
@@ -171,7 +201,7 @@ def package(output, target, version, revision):
             "revision": revision, "target": target, "channel": "nightly", "libraries": libraries,
             "catalog_sha256": candidate.sha256(catalog), "bundled": items, "notarized_team": None,
             "warning": MAC_WARNING.strip() if mac else "Unsigned Nightly testing build.",
-            "files": products.inventory(bundle, "venture", version),
+            "inbox_qa_pack": pack, "files": products.inventory(bundle, "venture", version),
         }
         if mac:
             mount = disk_image(bundle, package, work)
@@ -197,13 +227,14 @@ def main():
     parser.add_argument("--head", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--pack-dir", required=True, type=Path)
     args = parser.parse_args()
     revision, dirty = candidate.repository_identity(revision=args.head)
     if dirty:
         parser.error("Nightly packaging requires a clean checkout")
     info = detect()
     candidate.validate_toolchain(info)
-    package(args.output, resolve_native_target(info), args.version, revision)
+    package(args.output, resolve_native_target(info), args.version, revision, pack_dir=args.pack_dir)
 
 
 if __name__ == "__main__":

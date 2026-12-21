@@ -312,7 +312,7 @@ pub(super) fn applications(state: &State, kit: &Kit, width: f32, height: f32) ->
         })
         .color(theme::hex("#F4F9F9"))
         .pt(if compact { 0.0 } else { 8.0 });
-    let preview = "Nightly preview · Install these bundled apps offline. Vigil needs a registered Embedded workstation for live activity. Embedded and Assistant are not included.";
+    let preview = "Nightly preview · Install these bundled apps offline. Vigil needs a registered Embedded workstation for live activity. Embedded and Assistant are included.";
     rune::col()
         .child(hero(state, kit, width, hero_height))
         .child(heading)

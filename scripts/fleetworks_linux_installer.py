@@ -17,6 +17,30 @@ ICON = "share/icons/hicolor/scalable/apps/fleetworks-desktop.svg"
 SHORTCUT = "share/applications/fleetworks-desktop.desktop"
 
 
+RESOURCES = "share/fleetworks/resources/"
+PACK = RESOURCES + "inbox-qa-pack/"
+WORKERS = {PACK + "bin/fleetworks-assistant-bert" + suffix for suffix in ("", "-listener")}
+HOST = "bin/argos-api-host"
+
+
+def workstation_files(files):
+    required = {PACK + "bin/fleetworks-assistant-bert", HOST, PACK + "manifest.json", RESOURCES + "datasets/native-defaults.json",
+                          RESOURCES + "datasets/argos_actors.csv", RESOURCES + "models/vigil/v1.json",
+                          RESOURCES + "models/dense/analysis-deep-sets.json"}
+    required.update(PACK + "model/generator/" + name for name in
+                    ("config.json", "merges.txt", "model.safetensors", "vocab.json"))
+    required.update(WORKERS.intersection(files))
+    if not required.issubset(files):
+        raise ValueError("Incomplete workstation payload.")
+    for name in files:
+        if name.startswith(PACK) and re.fullmatch(
+                r"(?:model/(?:config[.]json|vocab[.]txt|rust_model[.]ot)|"
+                r"lib/lib[A-Za-z0-9_.+-]+[.]so(?:[.][0-9]+)*|licenses/torch-[A-Za-z0-9_.-]+)",
+                name[len(PACK):]):
+            required.add(name)
+    return required
+
+
 def unpack(archive, stage):
     receipt = json.loads(archive.read("inventory.json"))
     files = receipt["files"]
@@ -29,6 +53,7 @@ def unpack(archive, stage):
             raise ValueError("Invalid Nightly installer identity.")
         expected.update(f"share/fleetworks/catalog/{product}-{version}-{receipt['target']}.zip"
                         for product in ("bbk", "vigil"))
+        expected.update(workstation_files(files))
         members = archive.namelist()
         if len(members) != len(expected) + 2 or set(members) != expected | {"__main__.py", "inventory.json"}:
             raise ValueError("Unexpected Nightly archive members.")
@@ -49,7 +74,22 @@ def unpack(archive, stage):
                 destination.write(block)
         if digest.hexdigest() != row["sha256"]:
             raise ValueError("Venture installer is damaged. Download it again.")
-        path.chmod(0o755 if name == BINARY else 0o644)
+        if name.startswith(PACK):
+            path.chmod(0o700 if name in WORKERS else 0o600)
+        else:
+            path.chmod(0o755 if name in (BINARY, HOST) else 0o644)
+
+
+def matches_installed(path, row):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != row["bytes"]:
+        return False
+    if oct(path.stat().st_mode & 0o777) != row["mode"]:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest() == row["sha256"]
 
 
 def install(source, data):
@@ -84,9 +124,8 @@ def install(source, data):
             ).replace("Icon=fleetworks-desktop", f"Icon={current / ICON}")
             if destination.exists():
                 if destination.is_symlink() or any(
-                    (destination / name).is_symlink() or
-                    (destination / name).read_bytes() != (stage / name).read_bytes()
-                    for name in receipt["files"]
+                    not matches_installed(destination / name, row)
+                    for name, row in receipt["files"].items()
                 ):
                     raise OSError("An existing installation is damaged. Preserve it for recovery.")
             else:

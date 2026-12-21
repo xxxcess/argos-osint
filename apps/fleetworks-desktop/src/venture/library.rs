@@ -160,7 +160,7 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences) -> El
     let permissions = if product == Product::Bbk {
         "Local saves only. No workstation, model download or network connection required to play."
     } else if state.venture.bundled {
-        "This preview omits Embedded and Assistant. Collection stays off until you connect a compatible Embedded workstation and confirm Start Vigil."
+        "Embedded and Assistant are bundled. Collection stays off until you connect a compatible Embedded workstation and confirm Start Vigil."
     } else {
         "Requires registration for activity access. Collection stays off until you select Start Vigil and confirm scope."
     };

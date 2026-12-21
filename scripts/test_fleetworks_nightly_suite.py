@@ -29,6 +29,73 @@ class NightlySuiteTests(unittest.TestCase):
         self.base = Path(folder.name)
         self.output = self.base / "out"
 
+    def use_fixture(self):
+        self.enterContext(mock.patch.object(suite, "stage_workstation", self.fixture_workstation))
+        self.verify_pack = self.enterContext(mock.patch.object(suite.candidate, "_validate_extracted_inbox_pack"))
+
+    def fixture_workstation(self, bundle, target, revision, pack_dir):
+        self.assertEqual(revision, HEAD)
+        base = bundle / ("bin" if target == LINUX else "Contents/MacOS")
+        host = base / suite.candidate.COMPANION_BINARY
+        host.write_bytes(b"host")
+        host.chmod(0o755)
+        pack = bundle / suite.candidate._inbox_pack_path(target)
+        for path in ("datasets/native-defaults.json", "datasets/argos_actors.csv",
+                     *[suite.candidate.MODEL_RESOURCES[m] for m in suite.candidate.COMPILED_MODELS]):
+            file = pack.parent / path
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_bytes(b"fixture")
+        qa = suite.candidate.qa_pack
+        for path in (*qa.EXECUTABLES, qa.MANIFEST, *qa.MODEL, *qa.GENERATOR_FILES["gpt2-small"],
+                     "lib/libtorch.so.1", "licenses/torch-LICENSE"):
+            file = pack / path
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_bytes(b"fixture")
+            file.chmod(0o700 if path in qa.EXECUTABLES else 0o600)
+        return [], {"relative_path": pack.relative_to(bundle).as_posix()}
+
+    def test_stage_workstation_uses_native_paths_and_locked_companion(self):
+        candidate = suite.candidate
+        for target in (LINUX, *suite.DARWIN_NATIVE_TARGETS):
+            bundle = self.base / target
+            binary_dir = bundle / ("bin" if target == LINUX else "Contents/MacOS")
+            binary_dir.mkdir(parents=True)
+            source = Path(__file__)
+            pins = candidate._read_dataset_pins()
+            with mock.patch.object(candidate, "_inbox_pack_receipt", return_value={}), \
+                    mock.patch.object(candidate, "_run_cargo") as build, \
+                    mock.patch.object(candidate, "cargo_executable", return_value=source), \
+                    mock.patch.object(candidate, "_strip_debug_symbols"), \
+                    mock.patch.object(candidate, "inspect_native_binary", return_value=[]), \
+                    mock.patch.object(candidate, "_bundle_default_datasets") as datasets, \
+                    mock.patch.object(candidate, "_bundle_inbox_pack", return_value={}) as install, \
+                    mock.patch.object(candidate, "COMPILED_MODELS", {"dense": source, "vigil": source}), \
+                    mock.patch.object(suite, "sign_nightly") as sign:
+                suite.stage_workstation(bundle, target, HEAD, self.base)
+                command = build.call_args.args[0]
+                for option in ("--release", "--locked", candidate.COMPANION_BINARY):
+                    self.assertIn(option, command)
+                host = binary_dir / candidate.COMPANION_BINARY
+                self.assertTrue(os.access(host, os.X_OK))
+                if target != LINUX:
+                    sign.assert_called_once_with(host)
+                resources = (bundle / candidate._inbox_pack_path(target)).parent
+                datasets.assert_called_once_with(resources, pins)
+                for key in ("dense", "vigil"):
+                    self.assertEqual((resources / candidate.MODEL_RESOURCES[key]).read_bytes(), source.read_bytes())
+                archive = self.base / f"Fleetworks-Inbox-QA-Pack-{target}.tar.gz"
+                install.assert_called_once_with(bundle, archive, {}, target)
+
+    def test_reject_missing_and_wrong_target_pack_before_build(self):
+        with mock.patch.object(suite.candidate, "_run_cargo") as build:
+            with self.assertRaises(FileNotFoundError):
+                suite.stage_workstation(self.base, LINUX, HEAD, self.base)
+            (self.base / f"Fleetworks-Inbox-QA-Pack-{LINUX}.tar.gz").write_bytes(b"wrong")
+            (self.base / "digests.json").write_text('{"target":"aarch64-apple-darwin"}')
+            with self.assertRaisesRegex(ValueError, "exact native revision"):
+                suite.stage_workstation(self.base, LINUX, HEAD, self.base)
+            build.assert_not_called()
+
     def test_forbid_stable_preview_and_unmatched_source(self):
         for version in ("1.0.1", "1.0.1-preview", VERSION.replace("nightly", "dev"),
                         VERSION.replace(".17.", ".0."), VERSION[:-1] + "b"):
@@ -91,8 +158,9 @@ class NightlySuiteTests(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
                          and shutil.which("strip") and shutil.which("readelf"), "Linux x86_64 ELF tools")
     def test_zipapp_install_reinstall_and_integrity(self):
+        self.use_fixture()
         with mock.patch.object(suite, "compile_product", side_effect=self.compile):
-            receipt = suite.package(self.output, LINUX, VERSION, HEAD)
+            receipt = suite.package(self.output, LINUX, VERSION, HEAD, pack_dir=self.base)
         run = self.output / f"Venture-{VERSION}-{LINUX}.run"
         self.assertEqual(suite.candidate.sha256(run), receipt["packages"][run.name]["sha256"])
         self.assertEqual(len(list(self.output.iterdir())), 2)
@@ -102,6 +170,17 @@ class NightlySuiteTests(unittest.TestCase):
             subprocess.run([sys.executable, "-I", run, "--install"], check=True, env=dict(os.environ, XDG_DATA_HOME=str(data)))
         with mock.patch("os.geteuid", return_value=1000):
             suite.installer.install(run, data)
+            self.verify_pack.assert_called_once()
+            for name in suite.installer.WORKERS | {suite.installer.HOST}:
+                self.assertTrue(os.access(current / name, os.X_OK))
+            for name in (suite.installer.PACK + "manifest.json", suite.installer.RESOURCES + "datasets/argos_actors.csv"):
+                self.assertFalse(os.access(current / name, os.X_OK))
+            files = set(receipt["files"])
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                suite.installer.workstation_files(files - {suite.installer.HOST})
+            for name in ("../escape", "bin/unexpected", "model/../escape", "lib/../../escape.so"):
+                bad = suite.installer.PACK + name
+                self.assertNotIn(bad, suite.installer.workstation_files(files | {bad}))
             self.check_archives(receipt, lambda name: (current / "share/fleetworks/catalog" / name).read_bytes())
             first = Path("share/fleetworks/catalog") / self.catalog["packages"][0]["signature"]
             (current / first).write_bytes(b"bad")
@@ -115,6 +194,7 @@ class NightlySuiteTests(unittest.TestCase):
                 suite.installer.install(bad, data)
 
     def test_mac_sign_after_staging_and_before_hashing(self):
+        self.use_fixture()
         for target in suite.DARWIN_NATIVE_TARGETS:
             output = self.base / target
             signed = []
@@ -126,7 +206,7 @@ class NightlySuiteTests(unittest.TestCase):
                     if app.name == "nightly_verify":
                         signed.append(app.name)
                         return
-                    binary, = (app / "Contents/MacOS").iterdir()
+                    binary, = (p for p in (app / "Contents/MacOS").iterdir() if p.name != suite.candidate.COMPANION_BINARY)
                     binary.write_bytes(b"synthetic signed executable " + app.name.encode())
                     signed.append(app.name)
                     if app.name == "Venture.app":
@@ -148,7 +228,7 @@ class NightlySuiteTests(unittest.TestCase):
                     mock.patch.object(suite.candidate, "_strip_debug_symbols"), \
                     mock.patch.object(suite.candidate, "inspect_native_binary", return_value=[]), \
                     mock.patch.object(suite.subprocess, "run", side_effect=mac_command):
-                receipt = suite.package(output, target, VERSION, HEAD)
+                receipt = suite.package(output, target, VERSION, HEAD, pack_dir=self.base)
             self.assertEqual(signed, ["BBK.app", "Vigil.app", "nightly_verify", "Venture.app"])
             self.assertIn(f"Venture-{VERSION}-{target}.dmg", receipt["packages"])
             self.assertIn("ad hoc", receipt["warning"])

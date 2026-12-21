@@ -319,7 +319,7 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
         ("Platform", platform.as_str()),
     ];
     let mut body = rune::col()
-        .gap(15.0)
+        .gap(19.0)
         .child(
             rune::row()
                 .center_y()
@@ -416,7 +416,13 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                         )
                     }),
                 )
-                .child(operation(product, Operation::Repair, "Repair", kit))
+                .child(
+                    operation(product, Operation::Repair, "Repair", kit)
+                        .h(42.0)
+                        .px(20.0)
+                        .radius(9.0)
+                        .fill(theme::hex("#202a3b")),
+                )
                 .children(
                     (!stage_only(state, product))
                         .then(|| operation(product, Operation::Rollback, "Roll back", kit)),
@@ -428,6 +434,9 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                         tx.focus("venture-keep", true);
                         tx.scroll_into_view("venture-removal");
                     })
+                    .h(42.0)
+                    .px(20.0)
+                    .radius(9.0)
                     .fill(theme::hex("#231b26")),
                 )
                 .child(rune::el().grow(1.0))
@@ -958,6 +967,11 @@ pub(crate) fn view(
         }
     }
     let main_width = (width - rail_width - context_width - 40.0).clamp(240.0, 1046.0);
+    let tabs_top = if width >= 1280.0 && active_drawer.is_none() {
+        28.0
+    } else {
+        8.0
+    };
     let main = match state.venture.tab {
         Tab::Home => home::applications(state, kit, main_width, height),
         Tab::Apps => match state.venture.hub {
@@ -987,7 +1001,7 @@ pub(crate) fn view(
                 .opacity(if destination == Destination::Home {
                     0.29
                 } else {
-                    0.20
+                    0.12
                 })
         }))
         .child(shell::product_rail::<State>(
@@ -1020,7 +1034,7 @@ pub(crate) fn view(
                                 .min_w(0.0)
                                 .min_h(0.0)
                                 .items_center()
-                                .child(chrome::tabs(state, kit).w(main_width + 40.0).pt(8.0))
+                                .child(chrome::tabs(state, kit).w(main_width + 40.0).pt(tabs_top))
                                 .child(views::scroll(main, "venture-main").w(main_width + 40.0)),
                         )
                         .child(edge.unwrap_or_else(|| {

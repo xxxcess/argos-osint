@@ -1417,22 +1417,26 @@ mod native {
         jobs_scenes::inbox_activity(state);
         state.seed_inbox_drawer_fixture();
         state.seed_inbox_retained_job_fixture();
+        state.fixture_venture("installed");
         state.fixture_venture("inbox");
     }
 
     fn review_general_assistant(state: &mut State) {
         setup_connected_embedded(state);
+        state.setup_advanced_open = false;
         inbox_qa_general_starters(state);
     }
 
     fn review_attached_assistant(state: &mut State) {
         setup_connected_embedded(state);
+        state.setup_advanced_open = false;
         inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
         state.fixture_enable_guided_inbox();
     }
 
     fn review_assistant_failure(state: &mut State) {
         setup_connected_embedded(state);
+        state.setup_advanced_open = false;
         inbox_qa_unavailable(state, QaAvailabilityReason::WorkerStartFailed);
         state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
         state.fixture_enable_guided_inbox();
@@ -1588,6 +1592,7 @@ mod native {
                 }),
                 ("analysis-exploration-verify", |state| {
                     analysis_scene(state, "exploration-verify");
+                    state.fixture_select_workstation_folder();
                     state.seed_inbox_drawer_fixture();
                 }),
                 ("analysis-exploration-publish", |state| {
@@ -1703,6 +1708,7 @@ mod native {
                 ("analysis-workstation-status", |state| {
                     analysis_scene(state, "workstation-status");
                     state.workstation_status_checks_open = false;
+                    state.fixture_select_workstation_folder();
                     state.seed_inbox_drawer_fixture();
                 }),
                 ("analysis-workstation-resource-wait", |state| {
@@ -2251,6 +2257,7 @@ mod native {
                 }),
                 ("jobs-grouped-list", |state| {
                     jobs_scenes::grouped_list(state);
+                    state.fixture_select_workstation_folder();
                     state.seed_inbox_drawer_fixture();
                 }),
                 ("run-monitor", jobs_scenes::run_monitor),

@@ -1926,7 +1926,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                     )
             }));
         tabs = tabs.child(if labeled && tab == DrawerTab::Services {
-            button.grow(0.0).w(37.0)
+            button.grow(0.0).w(37.0).min_w(37.0)
         } else {
             button
         });
@@ -3699,6 +3699,10 @@ mod tests {
                 assert!(panel.0[1] >= 0.0 && panel.0[1] + panel.0[3] <= size.1 + 0.5);
 
                 let notifications_search = runtime.presented("inbox-filter").unwrap().0;
+                let (services_tab, _) = runtime
+                    .presented(DrawerTab::Services.key())
+                    .expect("Services tab geometry");
+                assert!(services_tab[2] >= 24.0, "Services tab: {services_tab:?}");
                 // Runtime frames take elapsed time. Sample the start of the entrance.
                 click(&mut runtime, DrawerTab::Services.key(), 0.0);
                 let key = "inbox-tab-services-content";

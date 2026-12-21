@@ -251,6 +251,15 @@ pub(super) fn context_panel(
         .px(12.0)
         .pb(20.0)
         .child(
+            rune::el()
+                .pin(Some(4.0), Some(4.0), Some(12.0), Some(12.0))
+                .radius(16.0)
+                .fill(theme::hex("#121a28"))
+                .border(1.0, theme::hex("#263348"))
+                .inert()
+                .a11y_hidden(),
+        )
+        .child(
             rune::row()
                 .center_y()
                 .gap(8.0)

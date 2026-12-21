@@ -410,7 +410,12 @@ pub(super) fn library(state: &State, kit: &Kit, width: f32, height: f32) -> El {
             "Open an application or review its installed package.",
             kit,
         ))
-        .child(shelf.gap(14.0).children(cards))
+        .child(
+            shelf
+                .pt(if columns { 24.0 } else { 4.0 })
+                .gap(14.0)
+                .children(cards),
+        )
 }
 
 fn library_cover(state: &State, kit: &Kit, product: Product, width: f32, height: f32) -> El {

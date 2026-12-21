@@ -304,11 +304,16 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
         });
         let mut energy = row().gap(3.).center_y().a11y_hidden();
         for point in 0..5 {
-            energy = energy.child(rune::el().size(11., 8.).radius(2.).fill(if point < unit.ap {
-                color
-            } else {
-                theme::hex(theme::BORDER_CONTROL)
-            }));
+            energy = energy.child(
+                rune::el()
+                    .size(11., 8.)
+                    .radius(2.)
+                    .fill(if point < unit.ap {
+                        color
+                    } else {
+                        theme::hex(theme::BORDER_CONTROL)
+                    }),
+            );
         }
         header = header.child(
             row()
@@ -441,9 +446,11 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
             if let Some(unit) = view.occupant(cell) {
                 tile = tile.child(icon(unit.kind, unit.team, size * 0.73));
                 if view.active_unit.as_ref() == Some(&unit.id) {
-                    tile = tile
-                        .border(2., theme::hex(theme::TEXT_PRIMARY))
-                        .shadow(0., 12., theme::hex(theme::ACCENT).alpha(0.42));
+                    tile = tile.border(2., theme::hex(theme::TEXT_PRIMARY)).shadow(
+                        0.,
+                        12.,
+                        theme::hex(theme::ACCENT).alpha(0.42),
+                    );
                 }
             } else if structure {
                 tile = tile.child(

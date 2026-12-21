@@ -341,7 +341,12 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
     let show_cover = state.screen == Screen::Current;
     let mut list = stack().gap(18.0);
     if show_cover {
-        list = list.child(home::connected(state, reply, &rows, [size[0], size[1] - 60.0]));
+        list = list.child(home::connected(
+            state,
+            reply,
+            &rows,
+            [size[0], size[1] - 60.0],
+        ));
     }
     let heading = match state.screen {
         Screen::Patterns => "Patterns · retained decisions",
@@ -421,19 +426,30 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
         summary = summary
             .child(title("Security activity"))
             .child(note("Visible records by source, excluding coverage gaps"))
-            .child(proportional_bar("watch-sources", "Sources", &sources, &kit()))
+            .child(proportional_bar(
+                "watch-sources",
+                "Sources",
+                &sources,
+                &kit(),
+            ))
             .child(
                 row()
-                    .child(button("watch-file-count", &format!("Files · {files}"), |s, tx| {
-                        s.open(Screen::Files, None, tx)
-                    }))
-                    .child(button("watch-net-count", &format!("Network · {network}"), |s, tx| {
-                        s.open(Screen::Network, None, tx)
-                    })),
+                    .child(button(
+                        "watch-file-count",
+                        &format!("Files · {files}"),
+                        |s, tx| s.open(Screen::Files, None, tx),
+                    ))
+                    .child(button(
+                        "watch-net-count",
+                        &format!("Network · {network}"),
+                        |s, tx| s.open(Screen::Network, None, tx),
+                    )),
             );
     }
-    if matches!(state.screen, Screen::Current | Screen::Network | Screen::Patterns)
-        && !state.warnings_only
+    if matches!(
+        state.screen,
+        Screen::Current | Screen::Network | Screen::Patterns
+    ) && !state.warnings_only
     {
         summary = summary.child(title("Network traffic · latest hourly samples"));
         if snapshot.hours.is_empty() {

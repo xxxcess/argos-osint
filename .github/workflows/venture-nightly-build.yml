@@ -2,6 +2,9 @@ name: Build one Venture Nightly installer
 on:
   workflow_call:
     inputs:
+      baseline:
+        type: string
+        required: true
       runner:
         type: string
         required: true
@@ -14,37 +17,97 @@ on:
       sha256:
         value: ${{ jobs.build.outputs.sha256 }}
 
+      bootstrap:
+        value: ${{ jobs.plan.outputs.core }}
+
 permissions:
+  actions: read
   contents: read
 
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+  TARGET: ${{ inputs.target }}
+
 jobs:
-  assistant:
-    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
-    with:
-      head: ${{ github.event.pull_request.head.sha || github.sha }}
-      runner: ${{ inputs.runner }}
-      target: ${{ inputs.target }}
-  build:
-    needs: assistant
-    name: Installer / ${{ inputs.target }}
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 210
+  plan:
+    name: Select changed products / ${{ inputs.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      sha256: ${{ steps.inspect.outputs.sha256 }}
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_DEBUG: '0'
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
-      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
-      FLEETWORKS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-      TARGET: ${{ inputs.target }}
+      plan: ${{ steps.choose.outputs.plan }}
+      matrix: ${{ steps.choose.outputs.matrix }}
+      assistant: ${{ steps.choose.outputs.assistant }}
+      core: ${{ steps.choose.outputs.core }}
+      changed: ${{ steps.choose.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
+      - name: Resolve verified upstream artifacts
+        id: choose
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: python3 -B scripts/fleetworks_nightly_plan.py --target "$TARGET" --bootstrap-only
+      - name: Retain component provenance for future successful pushes
+        if: github.event_name == 'push' && steps.choose.outputs.changed != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: venture-index-${{ inputs.target }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/index.json
+          if-no-files-found: error
+          retention-days: 30
+
+  assistant:
+    needs: plan
+    if: needs.plan.outputs.assistant == 'true'
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ github.event.pull_request.head.sha || github.sha }}
+      runner: ${{ inputs.runner }}
+      target: ${{ inputs.target }}
+
+  component:
+    name: Compile ${{ matrix.product }} / ${{ inputs.target }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        product: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/venture-nightly-compile.yml
+    with:
+      product: ${{ matrix.product }}
+      target: ${{ inputs.target }}
+      runner: ${{ inputs.runner }}
+
+  build:
+    needs: [plan, assistant, component]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.changed == 'true' &&
+      (needs.component.result == 'success' || (needs.component.result == 'skipped' && needs.plan.outputs.matrix == '[]')) &&
+      (needs.assistant.result == 'success' || (needs.assistant.result == 'skipped' && needs.plan.outputs.assistant != 'true')) }}
+    name: Installer / ${{ inputs.target }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 100
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.inspect.outputs.sha256 }}
+    env:
+      INITIAL_PLAN: ${{ needs.plan.outputs.plan }}
+      FLEETWORKS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - name: Prepare native host
         shell: bash
         run: |
@@ -64,30 +127,64 @@ jobs:
             libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libvulkan1 libvulkan-dev vulkan-tools mesa-vulkan-drivers python3-tk
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.plan.outputs.core == 'true'
         with:
           key: venture-suite-${{ inputs.target }}
           workspaces: . -> target/agents
           save-if: ${{ github.event_name == 'push' }}
-      - name: Download the Inbox QA pack and verify its Actions digest
+      - name: Resolve component attempts for this run
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/fleetworks_nightly_plan.py --target "$TARGET" --resolve-attempt
+      - name: Download verified bbk input
+        if: needs.plan.outputs.core == 'true' || contains(fromJSON(needs.plan.outputs.plan).products, 'bbk')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: Fleetworks-Inbox-QA-Pack-${{ inputs.target }}-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.resolve.outputs.bbk_run }}
+          name: ${{ steps.resolve.outputs.bbk_name }}
+          path: ${{ runner.temp }}/inputs/bbk
+          digest-mismatch: error
+      - name: Download verified vigil input
+        if: needs.plan.outputs.core == 'true' || contains(fromJSON(needs.plan.outputs.plan).products, 'vigil')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.resolve.outputs.vigil_run }}
+          name: ${{ steps.resolve.outputs.vigil_name }}
+          path: ${{ runner.temp }}/inputs/vigil
+          digest-mismatch: error
+      - name: Download verified embedded input
+        if: needs.plan.outputs.core == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.resolve.outputs.embedded_run }}
+          name: ${{ steps.resolve.outputs.embedded_name }}
+          path: ${{ runner.temp }}/inputs/embedded
+          digest-mismatch: error
+      - name: Download verified assistant input
+        if: needs.plan.outputs.core == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.resolve.outputs.assistant_run }}
+          name: ${{ steps.resolve.outputs.assistant_name }}
           path: ${{ runner.temp }}/inbox-qa-pack
           digest-mismatch: error
-      - name: Verify the pack receipt matches this run and selected attempt
+      - name: Retain component provenance for future successful pushes
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: venture-index-${{ inputs.target }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/index.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Supply the verified packaging plan
         env:
-          PACK_ATTEMPT: ${{ github.run_attempt }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          pack="$RUNNER_TEMP/inbox-qa-pack"
-          archive="$pack/Fleetworks-Inbox-QA-Pack-$TARGET.tar.gz"
-          [[ -f "$archive" && ! -L "$archive" ]]
-          [[ -f "$pack/digests.json" && ! -L "$pack/digests.json" ]]
-          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$TARGET" \
-            --arg run "$GITHUB_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
-            '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
-            "$pack/digests.json" >/dev/null
+          VENTURE_PLAN: ${{ steps.resolve.outputs.plan }}
+        run: printf 'VENTURE_PLAN=%s\n' "$VENTURE_PLAN" >> "$GITHUB_ENV"
       - name: Build installers with pinned companion archives
         id: package
         shell: bash

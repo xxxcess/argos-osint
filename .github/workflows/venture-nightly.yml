@@ -12,7 +12,20 @@ on:
       - 'scripts/fleetworks_nightly*'
       - 'scripts/fleetworks_products.py'
       - 'apps/fleetworks-*/**'
-      - 'crates/fleetworks-*/**'
+      - 'crates/**'
+      - 'services/**'
+      - 'patches/**'
+      - 'tools/assistant-bert/**'
+      - 'tools/atlas-bert/scripts/verify_linux.py'
+      - '.github/workflows/fleetworks-inbox-qa-pack.yml'
+      - 'scripts/agent_cargo.py'
+      - 'scripts/fleetworks_qa_*.py'
+      - 'scripts/fleetworks_platform.py'
+      - 'scripts/fleetworks_verify.py'
+      - 'datasets/**'
+      - 'assets/brand/**'
+      - '.cargo/**'
+      - '.gitattributes'
       - 'Cargo.lock'
       - 'Cargo.toml'
   push:
@@ -27,27 +40,63 @@ on:
       - 'scripts/fleetworks_nightly*'
       - 'scripts/fleetworks_products.py'
       - 'apps/fleetworks-*/**'
-      - 'crates/fleetworks-*/**'
+      - 'crates/**'
+      - 'services/**'
+      - 'patches/**'
+      - 'tools/assistant-bert/**'
+      - 'tools/atlas-bert/scripts/verify_linux.py'
+      - '.github/workflows/fleetworks-inbox-qa-pack.yml'
+      - 'scripts/agent_cargo.py'
+      - 'scripts/fleetworks_qa_*.py'
+      - 'scripts/fleetworks_platform.py'
+      - 'scripts/fleetworks_verify.py'
+      - 'datasets/**'
+      - 'assets/brand/**'
+      - '.cargo/**'
+      - '.gitattributes'
       - 'Cargo.lock'
       - 'Cargo.toml'
 permissions:
+  actions: read
   contents: read
 concurrency:
   group: venture-nightly-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  baseline:
+    name: Pin one successful Nightly for all platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      snapshot: ${{ steps.pin.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Test offline packaging and select trusted component receipts
+        id: pin
+        env:
+          SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B -m unittest discover -s scripts -p 'test_fleetworks_nightly*.py'
+          python3 -B scripts/fleetworks_nightly_plan.py
+
   # Each publisher depends on exactly one read-only native build.
   build_linux:
+    needs: baseline
     uses: ./.github/workflows/venture-nightly-build.yml
     with:
+      baseline: ${{ needs.baseline.outputs.snapshot }}
       runner: ubuntu-24.04
       target: x86_64-unknown-linux-gnu
 
   publish_linux:
     name: Publish / x86_64-unknown-linux-gnu
     needs: build_linux
-    if: github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
+    if: needs.build_linux.outputs.bootstrap == 'true' && github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -79,15 +128,17 @@ jobs:
         run: python3 -IB scripts/fleetworks_nightly_publish.py publish "$RUNNER_TEMP/installer"
 
   build_apple:
+    needs: baseline
     uses: ./.github/workflows/venture-nightly-build.yml
     with:
+      baseline: ${{ needs.baseline.outputs.snapshot }}
       runner: macos-15
       target: aarch64-apple-darwin
 
   publish_apple:
     name: Publish / aarch64-apple-darwin
     needs: build_apple
-    if: github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
+    if: needs.build_apple.outputs.bootstrap == 'true' && github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -119,15 +170,17 @@ jobs:
         run: python3 -IB scripts/fleetworks_nightly_publish.py publish "$RUNNER_TEMP/installer"
 
   build_intel:
+    needs: baseline
     uses: ./.github/workflows/venture-nightly-build.yml
     with:
+      baseline: ${{ needs.baseline.outputs.snapshot }}
       runner: macos-15-intel
       target: x86_64-apple-darwin
 
   publish_intel:
     name: Publish / x86_64-apple-darwin
     needs: build_intel
-    if: github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
+    if: needs.build_intel.outputs.bootstrap == 'true' && github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

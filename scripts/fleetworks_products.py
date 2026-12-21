@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 
 import fleetworks_candidate as candidate
@@ -149,6 +150,22 @@ def linux_run(bundle, installer, receipt):
     installer.chmod(0o755)
 
 
+def create_dmg(contents, image, volume):
+    """Retry only transient disk arbitration contention on macOS runners."""
+    if image.exists() or image.is_symlink():
+        raise FileExistsError(image)
+    for attempt in range(3):
+        try:
+            subprocess.run(["hdiutil", "create", "-volname", volume, "-srcfolder", contents,
+                            "-format", "UDZO", image], check=True, stderr=subprocess.PIPE, text=True)
+            return
+        except subprocess.CalledProcessError as error:
+            if attempt == 2 or "Resource busy" not in (error.stderr or ""):
+                raise RuntimeError(f"Disk image creation failed: {error.stderr}") from error
+            image.unlink(missing_ok=True)
+            time.sleep(3 * (attempt + 1))
+
+
 def package(output, binary, product, target, version, revision, *, release=False):
     candidate.artifact_version(version)
     if not valid_sha(revision) or product not in PRODUCTS or target not in NATIVE_TARGETS:
@@ -179,8 +196,7 @@ def package(output, binary, product, target, version, revision, *, release=False
             contents = bundle.parent / "disk"
             contents.mkdir()
             bundle.rename(contents / bundle.name)
-            subprocess.run(["hdiutil", "create", "-volname", "Venture", "-srcfolder", contents,
-                            "-format", "UDZO", image], check=True)
+            create_dmg(contents, image, "Venture")
             if release:
                 subprocess.run(["codesign", "--sign", os.environ["DEVELOPER_ID_APPLICATION"],
                                 "--timestamp", image], check=True)

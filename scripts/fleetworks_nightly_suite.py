@@ -116,8 +116,7 @@ def disk_image(bundle, image, work):
     bundle.rename(disk / bundle.name)
     (disk / "Applications").symlink_to("/Applications")
     (disk / "Read me.txt").write_text(MAC_WARNING + "\nDrag Venture to Applications to install it.\n")
-    subprocess.run(["hdiutil", "create", "-volname", "Venture Nightly", "-srcfolder", disk,
-                    "-format", "UDZO", image], check=True)
+    products.create_dmg(disk, image, "Venture Nightly")
     subprocess.run(["hdiutil", "verify", image], check=True)
     mount = work / "mounted"
     mount.mkdir()

@@ -111,7 +111,25 @@ pub(super) fn companions(
     version: &str,
     revision: &str,
 ) -> Result<Package> {
-    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+    companions_for(
+        bytes,
+        product,
+        version,
+        revision,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub(super) fn companions_for(
+    bytes: &[u8],
+    product: Product,
+    version: &str,
+    revision: &str,
+    os: &str,
+    arch: &str,
+) -> Result<Package> {
+    let target = match (os, arch) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("macos", "aarch64") => "aarch64-apple-darwin",
@@ -145,8 +163,8 @@ pub(super) fn companions(
             p.product != Product::Venture
                 && p.version == version
                 && p.revision == revision
-                && p.os == std::env::consts::OS
-                && p.arch == std::env::consts::ARCH
+                && p.os == os
+                && p.arch == arch
                 && p.format == "zip"
                 && p.signature == format!("{}-{version}-{target}.zip", p.product.name())
                 && p.sha256.len() == 64

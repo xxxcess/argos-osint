@@ -82,7 +82,11 @@ mod tests {
         let revision = "a".repeat(40);
         let version = format!("1.0.1-nightly.24.g{revision}");
         let os = std::env::consts::OS;
-        let arch = std::env::consts::ARCH;
+        let arch = if os == "linux" {
+            "x86_64"
+        } else {
+            std::env::consts::ARCH
+        };
         let (suffix, minimum) = if cfg!(target_os = "macos") {
             ("apple-darwin", "10.0")
         } else {
@@ -103,9 +107,38 @@ mod tests {
         };
         let valid = json!({"format":3,"packages":[row("bbk"),row("vigil")]});
         let read = |v: &serde_json::Value| {
-            catalog::companions(v.to_string().as_bytes(), Product::Bbk, &version, &revision)
+            catalog::companions_for(
+                v.to_string().as_bytes(),
+                Product::Bbk,
+                &version,
+                &revision,
+                os,
+                arch,
+            )
         };
         assert_eq!(read(&valid)?.version, version);
+        let bytes = valid.to_string();
+        let unsupported = catalog::companions_for(
+            bytes.as_bytes(),
+            Product::Bbk,
+            &version,
+            &revision,
+            "linux",
+            "aarch64",
+        );
+        assert_eq!(
+            unsupported.err().unwrap().to_string(),
+            "Unsupported Nightly platform"
+        );
+        let native = catalog::companions(bytes.as_bytes(), Product::Bbk, &version, &revision);
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            assert_eq!(
+                native.err().unwrap().to_string(),
+                "Unsupported Nightly platform"
+            );
+        } else {
+            assert_eq!(native?.version, version);
+        }
         for (key, value) in [
             ("channel", json!("stable")),
             ("signature", json!("../vigil.zip")),

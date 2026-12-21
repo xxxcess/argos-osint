@@ -1080,7 +1080,7 @@ impl State {
         tx.focus(CHAT_POPOUT_CLOSE, tx.by_keys() || tx.focus_visible());
     }
 
-    fn chat_popout_active(&self) -> bool {
+    pub(crate) fn chat_popout_active(&self) -> bool {
         !self.inbox_uses_inline_assistant()
             && self.inbox.side_chat_available
             && self.inbox.chat_popout.is_some()

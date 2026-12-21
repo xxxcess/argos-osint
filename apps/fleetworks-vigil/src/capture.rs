@@ -399,7 +399,7 @@ mod tests {
         rt.update(|state, _| add_traffic_fixture(state));
         rt.frame(0.1);
         let tree = rt.accessibility_json().to_string();
-        assert!(tree.contains("0 B sent · 0 B received · 1 samples"));
+        assert!(tree.contains("0 B sent · 0 B received · 1 sample"));
         assert!(tree.contains("Inspect sample #22"));
         assert!(!tree.contains("8192 B sent"));
     }

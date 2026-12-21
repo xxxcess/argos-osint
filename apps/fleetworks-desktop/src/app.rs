@@ -2140,6 +2140,10 @@ fn workstation_context_rail(
     let width = dock_width.unwrap_or(CONTEXT_RAIL_WIDTH);
     let rail = rune::col()
         .key("context-rail")
+        // The dock needs its final viewport before mounting or restoring content.
+        .motion(Spring::NONE)
+        .transition(Transition::none())
+        .instant_changes()
         .role("complementary")
         .label("Workstation context")
         .w(width)
@@ -2151,7 +2155,8 @@ fn workstation_context_rail(
         rail.child(
             crate::inbox::dock(state, cx, kit, preferences, width)
                 .h(0.0)
-                .grow(1.0),
+                .grow(1.0)
+                .animated_changes(),
         )
     } else {
         rail.child(

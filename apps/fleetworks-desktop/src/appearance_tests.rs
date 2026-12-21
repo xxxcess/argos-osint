@@ -111,17 +111,19 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         matte.frame(0.0);
         assert!(satin.find("nav-seed").is_none());
         assert!(matte.find("nav-seed").is_none());
-        let page_tab = format!("nav-{}", WorkspaceRoute::from_page(page).key());
-        for key in ["inbox-toggle".to_owned(), "nav-today".to_owned()]
-            .into_iter()
-            .chain((page != Page::Models).then_some(page_tab))
-        {
+        let route = WorkspaceRoute::from_page(page);
+        let page_tab = if WorkspaceRoute::SYSTEM.contains(&route) {
+            "workspace-areas".to_owned()
+        } else {
+            format!("nav-{}", route.key())
+        };
+        for key in ["inbox-toggle", "nav-today", "suite-workstation", &page_tab] {
             let satin_box = satin
-                .presented(&key)
-                .expect("production control in satin mode");
+                .presented(key)
+                .unwrap_or_else(|| panic!("{key} missing on {page:?} in satin mode"));
             let matte_box = matte
-                .presented(&key)
-                .expect("same production control in matte mode");
+                .presented(key)
+                .unwrap_or_else(|| panic!("{key} missing on {page:?} in matte mode"));
             assert_eq!(
                 satin_box, matte_box,
                 "{key} paint mode cannot alter geometry or opacity on {page:?}"

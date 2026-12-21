@@ -578,7 +578,8 @@ mod tests {
         let all = entries(true);
         for connected in [false, true] {
             assert_eq!(labels(&filter(entries(connected), "Act"))[0], "Actors");
-            for query in ["roles", "vigil", "bbk"] {
+            assert_eq!(labels(&filter(entries(connected), "roles")), ["Roles"]);
+            for query in ["vigil", "bbk"] {
                 assert!(filter(entries(connected), query).is_empty());
             }
         }

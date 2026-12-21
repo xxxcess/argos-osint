@@ -93,7 +93,7 @@ pub(super) fn view(
     phase: Phase,
     view: &StudioView,
     next_phase: Option<Phase>,
-    width: f32,
+    [width, height]: [f32; 2],
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -227,7 +227,7 @@ pub(super) fn view(
             detail = detail.child(graph);
         }
     } else if let Some(pair) = pair {
-        detail = detail.child(plots::scatter(source, pair, graph_width, kit));
+        detail = detail.child(plots::scatter(source, pair, graph_width, height, kit));
     } else if let Some(hist) = histogram.filter(|_| slide == 1) {
         detail = detail.child(plots::distribution(
             hist,

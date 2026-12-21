@@ -3915,7 +3915,12 @@ fn next_routes(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option
     )
 }
 
-fn context_dial(label: &'static str, usage: Option<QaContextUsage>, kit: &Kit) -> El {
+fn context_dial(
+    label: &'static str,
+    usage: Option<QaContextUsage>,
+    compact: bool,
+    kit: &Kit,
+) -> El {
     let row = rune::row().key(CONTEXT_DIAL).gap(5.0).center_y();
     let usage = usage.filter(|usage| {
         usage.window_tokens > 0
@@ -3965,7 +3970,7 @@ fn context_dial(label: &'static str, usage: Option<QaContextUsage>, kit: &Kit) -
     let ink = tone.fg();
     let mut dial_kit = kit.clone();
     dial_kit.c.icon_muted = ink;
-    row.children(percentage.map(|text| {
+    row.children(percentage.filter(|_| !compact).map(|text| {
         rune::text(text)
             .font(kit.ty.text_xsmall_medium)
             .color(ink)
@@ -3977,7 +3982,7 @@ fn context_dial(label: &'static str, usage: Option<QaContextUsage>, kit: &Kit) -
             .build(&dial_kit)
             .a11y_hidden(),
     )
-    .child(rune::icon(&icons::MODELS, 12.0).color(ink).a11y_hidden())
+    .children((!compact).then(|| rune::icon(&icons::MODELS, 12.0).color(ink).a11y_hidden()))
     .child(
         rune::text(count)
             .font(kit.ty.text_xsmall)
@@ -4625,6 +4630,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
 
 pub(crate) fn transcript_footer(
     state: &State,
+    cx: &Cx<State>,
     kit: &Kit,
     preferences: ViewPreferences,
 ) -> Option<El> {
@@ -4674,6 +4680,9 @@ pub(crate) fn transcript_footer(
         .zip(state.displayed_thinking_trace())
         .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
     let has_trace = trace.is_some();
+    let compact_meter = cx
+        .layout_with(inbox::SCROLL, |rect| rect[2] <= inbox::DRAWER_WIDTH)
+        .unwrap_or(!state.chat_popout_active());
     let metrics = has_exchange.then(|| {
         let (label, usage) = if state.displayed_trace_open() {
             let usage = state.displayed_thinking_trace().and_then(|trace| {
@@ -4691,7 +4700,7 @@ pub(crate) fn transcript_footer(
             .key(TRANSCRIPT_METRICS)
             .center_y()
             .justify_end()
-            .child(context_dial(label, usage, kit));
+            .child(context_dial(label, usage, compact_meter, kit));
         if has_trace {
             slot.grow(1.0).min_w(0.0)
         } else {
@@ -4703,9 +4712,13 @@ pub(crate) fn transcript_footer(
         .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .flex_wrap()
         .children(sources)
         .children(attachment);
+    let actions = if has_trace {
+        actions.flex_wrap()
+    } else {
+        actions
+    };
     Some(
         rune::col().w_full().children(history).child(
             rune::row()
@@ -5132,7 +5145,7 @@ pub(crate) fn assistant_tab_panel(
             )
             .children(presentation::source_card(state, kit, preferences))
             .child(transcript_scroll(state, chat, PADDING))
-            .children(transcript_footer(state, kit, preferences))
+            .children(transcript_footer(state, cx, kit, preferences))
             .children(footer(state, kit, preferences));
     }
 
@@ -5216,7 +5229,7 @@ pub(crate) fn assistant_tab_panel(
     let has_bottom = bottom.is_some();
     tab.child(transcript_header(state, kit))
         .child(transcript_scroll(state, chat, PADDING))
-        .children(transcript_footer(state, kit, preferences))
+        .children(transcript_footer(state, cx, kit, preferences))
         .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
         .children(bottom)
 }
@@ -5270,7 +5283,7 @@ pub(crate) fn chat_popout(
         .min_h(0.0)
         .child(header)
         .child(transcript_scroll(state, chat, PADDING))
-        .children(transcript_footer(state, kit, preferences))
+        .children(transcript_footer(state, cx, kit, preferences))
         .children(has_bottom.then(|| rune::rule(1.0, theme::divider()).w_full().a11y_hidden()))
         .children(bottom.map(|footer| footer.corners([0.0, 0.0, 16.0, 16.0])))
 }
@@ -6060,14 +6073,18 @@ mod tests {
             assert!(runtime.find(COMPOSER).is_some());
             assert!(runtime.find("inbox-notifications-scroll").is_none());
             assert!(runtime.find("inbox-chat-popout").is_none());
-            assert!(runtime.find("inbox-scrim").is_none());
-            let pane = runtime.presented("inbox-layer").unwrap().0;
+            let pane = runtime.presented("inbox-body").unwrap().0;
             if size.0 == 640.0 {
+                assert!(!runtime.state.inbox_is_docked());
+                assert!(runtime.find("inbox-scrim").is_some());
                 assert!((pane[2] - inbox::DRAWER_WIDTH).abs() < 0.5);
-                assert!((pane[3] - size.1).abs() < 0.5);
+                assert!((pane[0] + pane[2] - size.0).abs() < 0.5);
+                assert!(pane[0] > 0.0 && pane[1] >= 0.0 && pane[1] + pane[3] <= size.1 + 0.5);
             } else {
                 assert!(runtime.state.inbox_is_docked());
-                assert!((pane[2] - runtime.state.inbox_dock_width().unwrap()).abs() < 0.5);
+                assert!(runtime.find("inbox-scrim").is_none());
+                assert!((pane[2] - inbox::CONTEXT_DOCK_WIDTH).abs() < 0.5);
+                assert!((pane[0] + pane[2] - size.0).abs() < 0.5);
                 assert!(runtime.find("analysis-studio-workspace").is_some());
 
                 runtime.set_viewport((640.0, 480.0), 1.0);
@@ -6077,6 +6094,16 @@ mod tests {
                 assert_eq!(runtime.state.inbox_qa.selected_thread(), Some(&scope));
                 assert!(runtime.find(inbox::CLOSE_TOGGLE).is_some());
                 assert!(runtime.find(COMPOSER).is_some());
+                assert!(runtime.find("inbox-scrim").is_some());
+                let pane = runtime.presented("inbox-body").unwrap().0;
+                assert!((pane[2] - inbox::DRAWER_WIDTH).abs() < 0.5);
+            }
+            let pane = runtime.presented("inbox-body").unwrap().0;
+            let source = runtime.presented("inbox-qa-source-context").unwrap().0;
+            let composer = runtime.presented(COMPOSER).unwrap().0;
+            for rect in [source, composer] {
+                assert!(rect[0] >= pane[0] && rect[0] + rect[2] <= pane[0] + pane[2] + 0.5);
+                assert!(rect[1] >= pane[1] && rect[1] + rect[3] <= pane[1] + pane[3] + 0.5);
             }
 
             press_question_link(&mut runtime, "inbox-qa-source-starter-0", 1.5);
@@ -6309,7 +6336,8 @@ mod tests {
             let pane = runtime.presented("inbox-body").unwrap().0;
             if size.0 == 640.0 {
                 assert!(!runtime.state.inbox_is_docked());
-                assert!((pane[2] - size.0).abs() < 0.5);
+                assert!((pane[2] - inbox::DRAWER_WIDTH).abs() < 0.5);
+                assert!((pane[0] + pane[2] - size.0).abs() < 0.5);
             } else {
                 assert!(runtime.state.inbox_is_docked());
                 assert!((pane[2] - inbox::CONTEXT_DOCK_WIDTH).abs() < 0.5);
@@ -6633,7 +6661,7 @@ mod tests {
 
     #[test]
     fn transcript_centers_execution_and_keeps_long_drafts_scrollable() {
-        for (size, expect_spare_room) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = active_drawer(size);
             let (viewport, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
             let (context, _) = runtime.presented(CONTEXT_DIAL).unwrap();
@@ -6641,12 +6669,12 @@ mod tests {
             let (question, _) = runtime.presented(QUESTION_ROW).unwrap();
             assert!((status[0] + status[2] * 0.5 - viewport[0] - viewport[2] * 0.5).abs() < 0.5);
             assert!(question[1] + question[3] <= status[1]);
-            if expect_spare_room {
-                assert!(
-                    (status[1] + status[3] * 0.5 - viewport[1] - viewport[3] * 0.5).abs() < 0.5,
-                    "status {status:?} should be centered in {viewport:?}"
-                );
-            }
+            let centered_top = viewport[1] + (viewport[3] - status[3]) * 0.5;
+            let below_question = question[1] + question[3] + 1.0;
+            assert!(
+                (status[1] - centered_top.max(below_question)).abs() < 0.5,
+                "status {status:?} should be centered in {viewport:?} without covering {question:?}"
+            );
 
             runtime.update(|state, tx| {
                 let mut running = turn(QaTurnState::Running, 2);

@@ -72,7 +72,8 @@ const FLOATING_DRAWER_GAP: f32 = 12.0;
 const FLOATING_DRAWER_RADIUS: f32 = 16.0;
 const MIN_DOCK_HEIGHT: f32 = FLOATING_DRAWER_MIN_HEIGHT - TOOLBAR_HEIGHT;
 const CHAT_POPOUT_WIDTH: f32 = 400.0;
-const CHAT_POPOUT_MIN_WIDTH: f32 = DRAWER_WIDTH + CHAT_POPOUT_WIDTH + 60.0;
+const MIN_CHAT_BACKDROP_WIDTH: f32 = 140.0;
+const CHAT_POPOUT_MIN_WIDTH: f32 = DRAWER_WIDTH + CHAT_POPOUT_WIDTH + MIN_CHAT_BACKDROP_WIDTH;
 const CHAT_POPOUT_HEIGHT: f32 = 420.0;
 const SERVICES_SCROLL: &str = "inbox-services-scroll";
 const SHORT_DRAWER_HEIGHT: f32 = 520.0;
@@ -2312,7 +2313,12 @@ fn body(
                         }))
                         .child(crate::inbox_qa::transcript_header(state, kit))
                         .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
-                        .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
+                        .children(crate::inbox_qa::transcript_footer(
+                            state,
+                            cx,
+                            kit,
+                            preferences,
+                        ))
                 });
             let content = rune::col()
                 .w_full()
@@ -3572,17 +3578,25 @@ mod tests {
                         .expect("product rail")
                 };
                 let rail_at_rest = rail(&runtime);
-                click(&mut runtime, "inbox-toggle", 0.0);
+                click(&mut runtime, "inbox-toggle", 1.0);
                 let panel = runtime.presented("inbox-body").expect("Inbox panel");
                 let tabs = runtime.presented("inbox-tab-strip").expect("Inbox tabs");
                 assert_eq!(rail(&runtime), rail_at_rest);
-                runtime.frame(0.3);
+                runtime.frame(1.3);
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
                 assert_eq!(panel.1, 1.0);
+                let expected_width = if size.0 == 640.0 {
+                    DRAWER_WIDTH
+                } else {
+                    CONTEXT_DOCK_WIDTH
+                };
+                assert!((panel.0[2] - expected_width).abs() < 0.5);
+                assert!((panel.0[0] + panel.0[2] - size.0).abs() < 0.5);
+                assert!(panel.0[1] >= 0.0 && panel.0[1] + panel.0[3] <= size.1 + 0.5);
 
                 let notifications_search = runtime.presented("inbox-filter").unwrap().0;
-                click(&mut runtime, DrawerTab::Services.key(), 0.0);
+                click(&mut runtime, DrawerTab::Services.key(), 1.4);
                 let key = "inbox-tab-services-content";
                 let entering = runtime.presented(key).expect("Services tab content");
                 let services_search = runtime.presented("inbox-services-filter").unwrap().0;
@@ -3590,7 +3604,7 @@ mod tests {
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
                 assert!(runtime.find(NOTIFICATIONS_SCROLL).is_none());
-                runtime.frame(0.25);
+                runtime.frame(1.7);
                 let settled = runtime.presented(key).unwrap();
                 if reduced_motion {
                     assert_eq!(entering, settled);
@@ -3605,7 +3619,7 @@ mod tests {
                     runtime.presented("inbox-services-filter").unwrap().0,
                     services_search
                 );
-                click(&mut runtime, CLOSE_TOGGLE, 0.0);
+                click(&mut runtime, CLOSE_TOGGLE, 1.8);
                 assert!(runtime.find("inbox-body").is_none());
                 assert!(runtime
                     .presented("inbox-body")
@@ -3934,7 +3948,7 @@ mod tests {
     }
 
     #[test]
-    fn inbox_filter_keeps_unread_totals_and_restores_all_groups_on_reopen() {
+    fn inbox_filter_and_unread_totals_survive_collapse_and_reopen() {
         let mut state = crate::tests::registered_fixture();
         state.seed_inbox_drawer_fixture();
         let mut runtime = runtime(state, (1280.0, 800.0));
@@ -3955,7 +3969,30 @@ mod tests {
 
         click(&mut runtime, CLOSE_TOGGLE, 1.5);
         click(&mut runtime, "inbox-toggle", 1.75);
+        assert_eq!(runtime.state.inbox.query.text, "WARMING UP");
+        assert!(runtime.find("inbox-group-readiness-Actor search").is_some());
+        assert!(runtime.find("inbox-group-job-fixture-index-job").is_none());
+        assert!(runtime.find("inbox-group-connection").is_none());
+        assert_eq!(runtime.state.inbox.unread(), 3);
+
+        click(&mut runtime, "inbox-filter/value/input", 2.0);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: cfg!(not(target_os = "macos")),
+                ..rune::Mods::default()
+            },
+        });
+        runtime.frame(2.1);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Backspace,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(2.25);
+        assert!(runtime.state.inbox.query.text.is_empty());
         assert!(runtime.find("inbox-group-job-fixture-index-job").is_some());
+        assert!(runtime.find("inbox-group-connection").is_some());
         assert_eq!(runtime.state.inbox.unread(), 3);
     }
 

@@ -588,17 +588,15 @@ fn local_backend_setup_card(
             )),
             None,
             kit,
-        ))
-        .child(
-            quiet(
-                format!(
-                    "Private 0700 state directory: {}",
-                    state.local_state_dir_label()
-                ),
-                kit,
-            )
-            .key("local-state-dir"),
-        );
+        ));
+    let state_dir = quiet(
+        format!(
+            "Private 0700 state directory: {}",
+            state.local_state_dir_label()
+        ),
+        kit,
+    )
+    .key("local-state-dir");
 
     let (title, detail, tone) = match &state.local_backend.binary_status {
         BinaryDiscoveryStatus::Ready(path) => (
@@ -631,6 +629,7 @@ fn local_backend_setup_card(
 
     if state.connected() {
         body = body
+            .child(state_dir)
             .child(binary_strip)
             .children(diagnostics)
             .child(ui_components::async_status_strip(
@@ -700,6 +699,7 @@ fn local_backend_setup_card(
         .child(switch_to_distributed(state, preferences, kit));
         body = body
             .child(actions)
+            .child(state_dir)
             .child(binary_strip)
             .children(diagnostics);
         if let ConnectionStatus::Failed(error) = &state.connection.status {
@@ -3365,6 +3365,11 @@ mod tests {
                 (0.0..size.0).contains(&cx) && (0.0..size.1).contains(&cy),
                 "connect-local ({cx}, {cy}) outside viewport {size:?}"
             );
+            assert!(rt.elements().iter().any(|element| {
+                element.key.as_deref() == Some("connect-local")
+                    && element.focused
+                    && element.visible == element.rect
+            }));
 
             click_within(&mut rt, "switch-remote-gateway", size, &mut clock);
             assert_eq!(rt.state.backend_kind, BackendKind::Remote);

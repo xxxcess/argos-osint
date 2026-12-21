@@ -79,7 +79,7 @@ fn opened_drawer(state: State, size: (f32, f32)) -> Runtime<State> {
             scale: 1.0,
         },
     );
-    runtime.reduced_motion = true;
+    runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
     runtime.frame(0.25);
     runtime

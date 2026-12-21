@@ -135,16 +135,22 @@ pub(super) fn distribution(
     body
 }
 
-pub(super) fn scatter(source: &ExplorationContext, pair: &PairGrid, width: f32, kit: &Kit) -> El {
+pub(super) fn scatter(
+    source: &ExplorationContext,
+    pair: &PairGrid,
+    width: f32,
+    viewport_height: f32,
+    kit: &Kit,
+) -> El {
     let (Some(x), Some(y)) = (histogram_for(source, pair.x), histogram_for(source, pair.y)) else {
         return line("No paired numeric ranges available.", kit);
     };
     let x_name = &source.observed_fields[pair.x].name;
     let y_name = &source.observed_fields[pair.y].name;
     let dx = (width - 68.0) / BINS as f32;
-    // Leave room for the title and navigation in a 640 × 480 window.
-    // Keep the full plot and its slide controls together under the lens header.
-    let dy = if width < 600.0 { 18.0 } else { 26.0 };
+    // Reserve space for the heading, axis labels, explanation and lesson navigation.
+    let preferred_row_height = if width < 600.0 { 18.0 } else { 26.0 };
+    let dy = ((viewport_height - 206.0) / BINS as f32).clamp(9.0, preferred_row_height);
     let bottom = BINS as f32 * dy + 8.0;
     let left = 56.0;
     let mut shape = Shape::new();

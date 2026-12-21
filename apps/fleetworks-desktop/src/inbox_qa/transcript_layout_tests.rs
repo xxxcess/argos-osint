@@ -343,8 +343,14 @@ fn assert_transcript_controls(runtime: &Runtime<State>) {
     let footer_center = footer[0] + footer[2] / 2.0;
     let thinking_center = thinking.rect[0] + thinking.rect[2] / 2.0;
     assert!((thinking_center - footer_center).abs() < 1.0);
-    assert!(cited.rect[0] + cited.rect[2] <= thinking.rect[0]);
-    assert!(thinking.rect[0] + thinking.rect[2] <= context.rect[0]);
+    if footer[2] < 320.0 {
+        assert!(cited.rect[0] + cited.rect[2] <= context.rect[0]);
+        assert!(cited.rect[1] + cited.rect[3] <= thinking.rect[1] + 0.5);
+        assert!(context.rect[1] + context.rect[3] <= thinking.rect[1] + 0.5);
+    } else {
+        assert!(cited.rect[0] + cited.rect[2] <= thinking.rect[0]);
+        assert!(thinking.rect[0] + thinking.rect[2] <= context.rect[0]);
+    }
     let right_gap = footer[0] + footer[2] - context.rect[0] - context.rect[2];
     assert!((0.0..=16.0).contains(&right_gap));
 }

@@ -192,7 +192,6 @@ pub(super) fn page(
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
         );
     let body = if let Some(snapshot) = snapshot {
-        let height = cx.layout_size(EXPLORE_SCROLL).map_or(320.0, |size| size[1]);
         let inset = if guided::active(exploration, snapshot) {
             8.0
         } else {
@@ -203,7 +202,7 @@ pub(super) fn page(
             exploration,
             snapshot,
             show_navigator,
-            [width - inset, height],
+            width - inset,
             preferences,
             kit,
         ))
@@ -492,7 +491,7 @@ fn progress(
     exploration: &Exploration,
     snapshot: &AnalysisExploration,
     sidebar: bool,
-    [width, height]: [f32; 2],
+    width: f32,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -605,7 +604,7 @@ fn progress(
                 selected,
                 &exploration.studio,
                 next_phase,
-                [visual_width, height],
+                visual_width,
                 preferences,
                 kit,
             ),

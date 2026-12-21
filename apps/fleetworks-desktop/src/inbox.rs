@@ -3596,7 +3596,8 @@ mod tests {
                 assert!(panel.0[1] >= 0.0 && panel.0[1] + panel.0[3] <= size.1 + 0.5);
 
                 let notifications_search = runtime.presented("inbox-filter").unwrap().0;
-                click(&mut runtime, DrawerTab::Services.key(), 1.4);
+                // Sample at the tab change's timestamp before advancing its entrance.
+                click(&mut runtime, DrawerTab::Services.key(), 1.3);
                 let key = "inbox-tab-services-content";
                 let entering = runtime.presented(key).expect("Services tab content");
                 let services_search = runtime.presented("inbox-services-filter").unwrap().0;

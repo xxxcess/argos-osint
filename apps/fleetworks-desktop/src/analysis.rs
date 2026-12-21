@@ -3699,30 +3699,56 @@ mod tests {
 
     #[test]
     fn saved_lessons_navigate_without_launching_analysis() {
+        let visible_element = |view: &rune::Runtime<State>, key: &str| {
+            let element = view
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                .unwrap_or_else(|| panic!("Missing {key}"));
+            let [x, y, width, height] = element.rect;
+            let [left, top, viewport_width, viewport_height] =
+                view.presented("analysis-exploration-scroll").unwrap().0;
+            assert_eq!(element.visible, element.rect, "{key} is clipped");
+            assert!(
+                width > 0.0
+                    && height > 0.0
+                    && x >= left
+                    && x + width <= left + viewport_width
+                    && y >= top
+                    && y + height <= top + viewport_height,
+                "{key} lies outside the Studio scroll viewport"
+            );
+            (x + width * 0.5, y + height * 0.5)
+        };
         for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
             let mut view = runtime("exploration-numeric", size);
             assert!(view.find("studio-profile-coverage").is_some());
             press(&mut view, "studio-lesson-next");
             assert!(view.find("studio-profile-histogram").is_some());
             press(&mut view, "studio-lesson-next");
-            // Users should be able to read the whole pair plot and navigate
-            // without having to scroll between the heading and the buttons.
-            let [_, _, _, available] = view.presented("analysis-exploration-scroll").unwrap().0;
-            let [_, top, _, _] = view.presented("studio-profile-scatter").unwrap().0;
-            for key in ["studio-lesson-back", "studio-lesson-next"] {
-                let [_, y, _, height] = view.presented(key).unwrap().0;
-                assert!(y + height - top <= available, "{key} at {size:?}");
+            let [_, plot_top, _, _] = view.presented("studio-profile-scatter").unwrap().0;
+            if size.0 < 800.0 {
+                let [_, top, _, height] = view.presented("studio-lesson-navigation").unwrap().0;
+                assert!(top + height <= plot_top);
+                view.update(|_, tx| tx.scroll_into_view("studio-profile-scatter-notes"));
+                view.frame(0.5);
+                visible_element(&view, "studio-profile-scatter-notes");
+            } else {
+                let [_, _, _, available] = view.presented("analysis-exploration-scroll").unwrap().0;
+                let [_, top, _, height] = view.presented("studio-lesson-navigation").unwrap().0;
+                assert!(top + height - plot_top <= available);
             }
-            press(&mut view, "studio-lesson-back");
+            for key in ["studio-lesson-back", "studio-lesson-next"] {
+                visible_element(&view, key);
+            }
+            let (x, y) = visible_element(&view, "studio-lesson-back");
+            view.pointer_down(x, y);
+            view.pointer_up(x, y);
+            view.frame(0.5);
             assert!(view.find("studio-profile-histogram").is_some());
             press(&mut view, "studio-profile-map");
             for key in ["studio-profile-map", "studio-lesson-back"] {
-                assert!(
-                    view.elements().iter().any(|element| {
-                        element.key.as_deref() == Some(key) && element.visible == element.rect
-                    }),
-                    "{key} clipped at {size:?}"
-                );
+                visible_element(&view, key);
             }
             assert!(view.state.analysis.last_request.is_none());
             let mut published = runtime("exploration-publish", size);

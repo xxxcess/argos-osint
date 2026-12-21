@@ -144,7 +144,7 @@ fn activity_strip(reply: &WindowReply) -> El {
         let bar = rune::el().w(6.0).h(height).radius(2.0).fill(color);
         bars = bars.child(bar.opacity(if count == 0 { 0.2 } else { 1.0 }));
     }
-    let caption = format!("{total} records · 1 h");
+    let caption = format!("{} · 1 h", count_label(total as usize, "record"));
     let help = format!(
         "Five-minute intervals ending {}. Gold indicates pending warnings.",
         stamp(last)
@@ -157,6 +157,11 @@ fn activity_strip(reply: &WindowReply) -> El {
         .description(help)
         .child(bars.a11y_hidden())
         .child(note(caption))
+}
+
+fn count_label(count: usize, singular: &str) -> String {
+    let suffix = if count == 1 { "" } else { "s" };
+    format!("{count} {singular}{suffix}")
 }
 
 pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
@@ -457,8 +462,10 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             &kit(),
         ))
         .child(note(format!(
-            "{} records   ·   {warnings} unreviewed warnings   ·   {gaps} coverage gaps",
-            rows.len()
+            "{}   ·   {}   ·   {}",
+            count_label(rows.len(), "record"),
+            count_label(warnings, "unreviewed warning"),
+            count_label(gaps, "coverage gap"),
         )));
     if show_cover || state.screen == Screen::Patterns {
         let files = rows
@@ -510,16 +517,37 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
     }
     if state.screen == Screen::Files {
         let classes = [
-            (Kind::File, "changed", "file revisions", shell::mint()),
-            (Kind::Removed, "removed", "removed entries", hex("#83ACFF")),
-            (Kind::Lookup, "lookup", "digest lookups", hex(ACCENT_DEEP)),
+            (
+                Kind::File,
+                "changed",
+                "file revision",
+                "file revisions",
+                shell::mint(),
+            ),
+            (
+                Kind::Removed,
+                "removed",
+                "removed entry",
+                "removed entries",
+                hex("#83ACFF"),
+            ),
+            (
+                Kind::Lookup,
+                "lookup",
+                "digest lookup",
+                "digest lookups",
+                hex(ACCENT_DEEP),
+            ),
         ];
-        let segments = classes.map(|(kind, key, label, color)| Segment::<WatchState> {
-            key,
-            label,
-            count: rows.iter().filter(|record| record.kind == kind).count() as u64,
-            color,
-            activate: None,
+        let segments = classes.map(|(kind, key, singular, plural, color)| {
+            let count = rows.iter().filter(|record| record.kind == kind).count();
+            Segment::<WatchState> {
+                key,
+                label: if count == 1 { singular } else { plural },
+                count: count as u64,
+                color,
+                activate: None,
+            }
         });
         let labels = segments
             .iter()

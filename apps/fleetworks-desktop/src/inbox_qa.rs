@@ -3970,7 +3970,7 @@ fn context_dial(
     let ink = tone.fg();
     let mut dial_kit = kit.clone();
     dial_kit.c.icon_muted = ink;
-    row.children(percentage.filter(|_| !compact).map(|text| {
+    row.children(percentage.map(|text| {
         rune::text(text)
             .font(kit.ty.text_xsmall_medium)
             .color(ink)
@@ -4679,10 +4679,16 @@ pub(crate) fn transcript_footer(
         .filter(|_| transcript_actions)
         .zip(state.displayed_thinking_trace())
         .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
-    let has_trace = trace.is_some();
-    let compact_meter = cx
-        .layout_with(inbox::SCROLL, |rect| rect[2] <= inbox::DRAWER_WIDTH)
-        .unwrap_or(!state.chat_popout_active());
+    let width = cx
+        .layout_with(inbox::SCROLL, |rect| rect[2])
+        .unwrap_or_else(|| state.inbox_dock_width().unwrap_or(inbox::DRAWER_WIDTH));
+    let compact_meter = width <= inbox::DRAWER_WIDTH;
+    let stacked = trace.is_some() && width < 320.0;
+    let (inline_trace, stacked_trace) = if stacked {
+        (None, trace)
+    } else {
+        (trace, None)
+    };
     let metrics = has_exchange.then(|| {
         let (label, usage) = if state.displayed_trace_open() {
             let usage = state.displayed_thinking_trace().and_then(|trace| {
@@ -4701,7 +4707,7 @@ pub(crate) fn transcript_footer(
             .center_y()
             .justify_end()
             .child(context_dial(label, usage, compact_meter, kit));
-        if has_trace {
+        if inline_trace.is_some() {
             slot.grow(1.0).min_w(0.0)
         } else {
             slot
@@ -4714,25 +4720,32 @@ pub(crate) fn transcript_footer(
         .center_y()
         .children(sources)
         .children(attachment);
-    let actions = if has_trace {
+    let actions = if inline_trace.is_some() {
         actions.flex_wrap()
     } else {
         actions
     };
     Some(
         rune::col().w_full().children(history).child(
-            rune::row()
+            rune::col()
                 .key(TRANSCRIPT_FOOTER)
                 .w_full()
-                .min_h(36.0)
                 .px(12.0)
-                .gap(6.0)
-                .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
-                // Equal side slots center Thinking independently of Sources and context widths.
-                .child(actions)
-                .children(trace)
-                .children(metrics),
+                .child(
+                    rune::row()
+                        .w_full()
+                        .min_h(36.0)
+                        .gap(6.0)
+                        .center_y()
+                        // Equal side slots center Thinking when it fits beside Sources.
+                        .child(actions)
+                        .children(inline_trace)
+                        .children(metrics),
+                )
+                .children(
+                    stacked_trace.map(|trace| rune::row().w_full().justify_center().child(trace)),
+                ),
         ),
     )
 }

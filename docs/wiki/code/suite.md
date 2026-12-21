@@ -6,7 +6,7 @@
 
 [Download Venture](https://xxxcess.github.io/noziro/) and select your platform. The Nightly suite includes two local archives. Venture embeds their inventory at compile time and checks the exact revision, platform, archive digest and executable digest before opening an app. Use the Applications library to install either one. There is no network catalog to configure for these packages. To change builds, download the newer Venture installer and install the matching apps from its library.
 
-The Nightly installers do not include Embedded or Assistant. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
+The full Nightly build includes Embedded, the target-specific Assistant worker and GPT-2 Small, the pinned actor catalog, and Dense and Vigil model resources. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
 
 ## Workstation and app records
 

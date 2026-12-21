@@ -116,9 +116,16 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .gradient(theme::hex("#151A1D"), theme::hex("#090E14"))
-        .child(crate::landing::header(state, compact))
+        .child(crate::landing::header(compact))
         .child(rune::el().w_full().h(1.).fill(theme::divider()))
-        .child(body)
+        .child(
+            col()
+                .key("bbk-arena")
+                .grow(1.)
+                .min_h(0.)
+                .child(body)
+                .child(crate::landing::game_dock(state)),
+        )
 }
 
 fn setup(state: &State, compact: bool) -> El {
@@ -289,7 +296,34 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
             }));
         }
     }
-    let size = ((height - 272.) / 14.)
+    if let Some(unit) = view.active() {
+        let color = theme::hex(if unit.team == Team::P1 {
+            theme::ACCENT
+        } else {
+            theme::MOLTEN_ACCENT
+        });
+        let mut energy = row().gap(3.).center_y().a11y_hidden();
+        for point in 0..5 {
+            energy = energy.child(rune::el().size(11., 8.).radius(2.).fill(if point < unit.ap {
+                color
+            } else {
+                theme::hex(theme::BORDER_CONTROL)
+            }));
+        }
+        header = header.child(
+            row()
+                .gap(8.)
+                .center_y()
+                .px(10.)
+                .h(36.)
+                .radius(10.)
+                .fill(theme::hex("#0A151E"))
+                .child(icon(unit.kind, unit.team, 24.))
+                .child(note(format!("{} · {} AP", unit.kind.title(), unit.ap)).color(color))
+                .child(energy),
+        );
+    }
+    let size = ((height - 316.) / 14.)
         .clamp(20., 44.)
         .min((width - 96.) / 14.)
         .floor();
@@ -407,7 +441,9 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
             if let Some(unit) = view.occupant(cell) {
                 tile = tile.child(icon(unit.kind, unit.team, size * 0.73));
                 if view.active_unit.as_ref() == Some(&unit.id) {
-                    tile = tile.border(2., theme::hex(theme::TEXT_PRIMARY));
+                    tile = tile
+                        .border(2., theme::hex(theme::TEXT_PRIMARY))
+                        .shadow(0., 12., theme::hex(theme::ACCENT).alpha(0.42));
                 }
             } else if structure {
                 tile = tile.child(

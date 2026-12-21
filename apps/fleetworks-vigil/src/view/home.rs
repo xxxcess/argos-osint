@@ -121,7 +121,7 @@ impl Cover {
         let compact = width < 720.0;
         Self {
             width: (width * if compact { 0.51 } else { 0.58 }).round(),
-            height: height.clamp(306.0, 478.0),
+            height: height.clamp(290.0, 350.0),
             compact,
         }
     }
@@ -143,7 +143,7 @@ impl Cover {
             .justify_end()
             .gap(9.0)
             .child(
-                rune::text("LOCAL ACTIVITY")
+                rune::text("LOCAL SECURITY")
                     .font(TextStyle {
                         tracking: 1.6,
                         ..TextStyle::new(11.0, 700.0)
@@ -331,7 +331,7 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
         rune::col().gap(13.0).pt(8.0)
             .child(title("Connect through Venture"))
             .child(note("Vigil can trace file changes and network activity. This window collects nothing and cannot read saved observations."))
-            .child(note("1. Start Embedded in a compatible Venture installation. The self-contained Nightly omits this backend."))
+            .child(note("1. Open Workstation in Venture and start Embedded."))
             .child(note("2. Register the workspace, then launch Vigil again from Venture."))
             .child(note("Monitoring starts only after you review and confirm the scope in Vigil."))
     } else {

@@ -16,6 +16,8 @@ import sys
 import tempfile
 import zipfile
 
+import fleetworks_nightly_component as component
+import fleetworks_nightly_plan as planner
 import fleetworks_candidate as candidate
 import fleetworks_linux_installer as installer
 import fleetworks_products as products
@@ -33,6 +35,30 @@ def require_nightly(version, revision):
     if not valid_sha(revision) or not re.fullmatch(
             rf"[0-9]+\.[0-9]+\.[0-9]+-nightly\.[1-9][0-9]*\.g{revision}", version):
         raise ValueError("Expected X.Y.Z-nightly.N.g<full checkout SHA>")
+
+
+def planned_inputs(target, revision):
+    if "VENTURE_PLAN" not in os.environ:
+        return {}, None
+    plan = json.loads(os.environ["VENTURE_PLAN"], object_pairs_hook=candidate.qa_pack.unique_pairs)
+    expected = {"source": revision, "run_id": os.environ["GITHUB_RUN_ID"],
+                "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+    if (plan["format"] != 1 or plan["target"] != target or plan["producer"] != expected
+            or plan["products"] != list(planner.PRODUCTS)
+            or plan["keys"] != planner.fingerprints(revision, target)):
+        raise ValueError("Unexpected Venture input plan")
+    inputs = Path(os.environ["RUNNER_TEMP"]) / "inputs"
+    if inputs.is_symlink() or {f.name for f in inputs.iterdir()} != set(component.PRODUCTS):
+        raise ValueError("Unexpected Venture component set")
+    for part in planner.PARTS:
+        producer = plan["sources"][part]
+        same_run = (producer["source"] == revision and producer["run_id"] == expected["run_id"]
+                    and 1 <= producer["run_attempt"] <= expected["run_attempt"])
+        if (part in plan["builds"]) != same_run:
+            raise ValueError("Unexpected Venture producer")
+    binaries = {part: component.verify(inputs / part, part, target, revision, **plan["sources"][part])
+                for part in component.PRODUCTS}
+    return binaries, plan["sources"]["assistant"]
 
 
 def compile_product(product, target, version, revision, catalog=None):
@@ -62,17 +88,18 @@ def sign_nightly(bundle):
     subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
 
 
-def stage_product(work, product, target, version, revision, catalog=None):
-    binary = compile_product(product, target, version, revision, catalog)
+def stage_product(work, product, target, version, revision, catalog=None, *, binary=None):
+    if binary is None:
+        binary = compile_product(product, target, version, revision, catalog)
     bundle = work / candidate.native_bundle_name(target, product=product)
     executable = products.stage(bundle, binary, product, target, version, release=True)
     libraries = candidate.inspect_native_binary(executable, target)
     return bundle, executable, libraries
 
 
-def optional_package(work, product, target, version, revision):
+def optional_package(work, product, target, version, revision, *, binary=None):
     mac = target in DARWIN_NATIVE_TARGETS
-    bundle, executable, libraries = stage_product(work, product, target, version, revision)
+    bundle, executable, libraries = stage_product(work, product, target, version, revision, binary=binary)
     if mac:
         sign_nightly(bundle)
     subprocess.run([executable, "--health-check"], check=True, timeout=20)
@@ -136,15 +163,20 @@ def verify_installed(bundle, receipt):
     subprocess.run([exe, "--version"], check=True, timeout=30)
 
 
-def stage_workstation(bundle, target, revision, pack_dir):
+def stage_workstation(bundle, target, revision, pack_dir, *, binary=None, pack_source=None):
     """Use the same sibling discovery and resource paths as the combined app."""
     mac = target in DARWIN_NATIVE_TARGETS
     archive = pack_dir / f"Fleetworks-Inbox-QA-Pack-{target}.tar.gz"
-    receipt = candidate._inbox_pack_receipt(archive, pack_dir / "digests.json", target, revision)
-    command = candidate.cargo_companion_command(target, "release", agent=True, implicit_host=True)
-    result = candidate._run_cargo(command, environment=os.environ.copy(), timeout=10800)
-    binary = candidate.cargo_executable(result, name=candidate.COMPANION_BINARY,
-                                        package=candidate.COMPANION_PACKAGE)
+    expected = pack_source["source"] if pack_source else revision
+    receipt = candidate._inbox_pack_receipt(archive, pack_dir / "digests.json", target, expected)
+    if pack_source and (receipt.get("run_id") != pack_source["run_id"]
+                        or receipt.get("run_attempt") != pack_source["run_attempt"]):
+        raise ValueError("Assistant artifact is from a different run or attempt")
+    if binary is None:
+        command = candidate.cargo_companion_command(target, "release", agent=True, implicit_host=True)
+        result = candidate._run_cargo(command, environment=os.environ.copy(), timeout=10800)
+        binary = candidate.cargo_executable(result, name=candidate.COMPANION_BINARY,
+                                            package=candidate.COMPANION_PACKAGE)
     host = bundle / ("Contents/MacOS" if mac else "bin") / candidate.COMPANION_BINARY
     candidate._stage_executable(binary, host, target)
     if mac:
@@ -176,9 +208,11 @@ def package(output, target, version, revision, *, pack_dir=None):
         work = Path(temp).resolve()
         staged = work / "artifacts"
         staged.mkdir()
+        binaries, pack_source = planned_inputs(target, revision)
         items, libraries = [], {}
         for product in APPS:
-            item, libraries[product] = optional_package(work, product, target, version, revision)
+            item, libraries[product] = optional_package(
+                work, product, target, version, revision, binary=binaries.get(product))
             items.append(item)
         catalog = work / "products.json"
         catalog.write_text(json.dumps({"format": 3, "packages": items}, sort_keys=True) + "\n")
@@ -192,7 +226,8 @@ def package(output, target, version, revision, *, pack_dir=None):
             if candidate.sha256(destination) != item["sha256"]:
                 raise ValueError("Bundled ZIP changed after compiling the catalog")
         verify_companions(bundle, target, version, revision, catalog)
-        libraries["embedded"], pack = stage_workstation(bundle, target, revision, pack_dir)
+        prepared = {"binary": binaries["embedded"], "pack_source": pack_source} if binaries else {}
+        libraries["embedded"], pack = stage_workstation(bundle, target, revision, pack_dir, **prepared)
         if mac:
             sign_nightly(bundle)
         package = staged / f"Venture-{version}-{target}.{'dmg' if mac else 'run'}"

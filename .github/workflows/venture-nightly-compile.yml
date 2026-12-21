@@ -1,0 +1,71 @@
+name: Compile one Venture component
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      product:
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+  TARGET: ${{ inputs.target }}
+
+jobs:
+  compile:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Prepare native host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          toolchain="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc -vV | grep -Fx "host: $TARGET"
+      - name: Install Linux graphics dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config binutils libclang-dev \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 libvulkan-dev vulkan-tools mesa-vulkan-drivers python3-tk
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: venture-${{ inputs.product }}-${{ inputs.target }}
+          workspaces: . -> target/agents
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Compile and measure a standalone native binary
+        env:
+          PRODUCT: ${{ inputs.product }}
+        run: |
+          python3 -B scripts/fleetworks_nightly_component.py --head "$SOURCE" --target "$TARGET" \
+            --product "$PRODUCT" --output "$RUNNER_TEMP/component"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: venture-${{ inputs.product }}-${{ inputs.target }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/component/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

@@ -4,7 +4,9 @@ The combined format-2 desktop stays available during cutover. Product previews a
 
 ## Self-contained Venture Nightly
 
-The `venture-nightly.yml` workflow builds the installer on three native runners. The two companion archives are built first. Venture embeds the matching catalog and verifies the ZIPs and entry points against it. A temporary probe tests installation, damage detection, repair and removal before packaging. The probe is excluded from the installer.
+The `venture-nightly.yml` workflow selects one successful upstream push as the reference for all three platforms. It compares the source tree of each product, including its local Cargo dependencies, toolchain and packaging inputs. Each platform can compile BBK, Vigil, Embedded and the Assistant pack concurrently. The component caches are separate. If the saved inputs match, packaging verifies the original run, target, source SHA, attempt and artifact digest before reusing the binary. An expired artifact is rebuilt when needed. A mismatched receipt fails verification.
+
+The first run seeds component artifacts. Subsequent runs skip the native build if no relevant input changed. For the self-contained installer each changed build still packages both offline apps and the matching Workstation runtime together. Venture embeds the catalog and verifies the ZIPs and entry points against it. A temporary probe tests installation, damage detection, repair and removal before packaging. The probe is excluded from the installer.
 
 Only a push to the protected `nightly` branch can publish. Each read-only native build passes one artifact ID and its installer SHA-256 to its own `Publish / <target>` job. A slow or failed build does not delay the other platforms. Pull requests can build installers but cannot publish them.
 

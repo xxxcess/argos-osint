@@ -54,6 +54,38 @@ class NightlySuiteTests(unittest.TestCase):
             file.chmod(0o700 if path in qa.EXECUTABLES else 0o600)
         return [], {"relative_path": pack.relative_to(bundle).as_posix()}
 
+    def test_stage_workstation_uses_native_paths_and_locked_companion(self):
+        candidate = suite.candidate
+        for target in (LINUX, *suite.DARWIN_NATIVE_TARGETS):
+            bundle = self.base / target
+            binary_dir = bundle / ("bin" if target == LINUX else "Contents/MacOS")
+            binary_dir.mkdir(parents=True)
+            source = Path(__file__)
+            pins = candidate._read_dataset_pins()
+            with mock.patch.object(candidate, "_inbox_pack_receipt", return_value={}), \
+                    mock.patch.object(candidate, "_run_cargo") as build, \
+                    mock.patch.object(candidate, "cargo_executable", return_value=source), \
+                    mock.patch.object(candidate, "_strip_debug_symbols"), \
+                    mock.patch.object(candidate, "inspect_native_binary", return_value=[]), \
+                    mock.patch.object(candidate, "_bundle_default_datasets") as datasets, \
+                    mock.patch.object(candidate, "_bundle_inbox_pack", return_value={}) as install, \
+                    mock.patch.object(candidate, "COMPILED_MODELS", {"dense": source, "vigil": source}), \
+                    mock.patch.object(suite, "sign_nightly") as sign:
+                suite.stage_workstation(bundle, target, HEAD, self.base)
+                command = build.call_args.args[0]
+                for option in ("--release", "--locked", candidate.COMPANION_BINARY):
+                    self.assertIn(option, command)
+                host = binary_dir / candidate.COMPANION_BINARY
+                self.assertTrue(os.access(host, os.X_OK))
+                if target != LINUX:
+                    sign.assert_called_once_with(host)
+                resources = (bundle / candidate._inbox_pack_path(target)).parent
+                datasets.assert_called_once_with(resources, pins)
+                for key in ("dense", "vigil"):
+                    self.assertEqual((resources / candidate.MODEL_RESOURCES[key]).read_bytes(), source.read_bytes())
+                archive = self.base / f"Fleetworks-Inbox-QA-Pack-{target}.tar.gz"
+                install.assert_called_once_with(bundle, archive, {}, target)
+
     def test_reject_missing_and_wrong_target_pack_before_build(self):
         with mock.patch.object(suite.candidate, "_run_cargo") as build:
             with self.assertRaises(FileNotFoundError):

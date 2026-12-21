@@ -213,7 +213,14 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     status.available = Some(p.version.clone());
     status.download_bytes = if bundled() { 0 } else { p.bytes };
     status.peak_bytes = p.peak();
-    status.notes = p.notes.clone();
+    status.notes = if bundled() {
+        format!(
+            "https://github.com/xxxcess/argos-osint/releases/tag/venture-suite-v{}",
+            p.version
+        )
+    } else {
+        p.notes.clone()
+    };
     if op == Operation::Refresh {
         if bundled() {
             status.message = "Included with Venture Nightly".into();

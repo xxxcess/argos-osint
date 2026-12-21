@@ -1,8 +1,11 @@
 //! Synthetic same-shell operational Logs states; no gateway, home or clipboard.
 
+use fleetworks_contracts::chat::QaPhase;
+use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::operational_logs::LogPage;
 use fleetworks_contracts::ClientError;
 use fleetworks_desktop::app::Intent;
+use fleetworks_desktop::app::Load;
 use fleetworks_desktop::logs::LogAction;
 use fleetworks_desktop::logs::LogReply;
 use fleetworks_desktop::State;
@@ -34,6 +37,36 @@ pub fn loaded(state: &mut State) {
         &ticket,
         Ok(LogReply::Page(page(0, 3, Some(cursor(1)), Some(cursor(2))))),
     );
+}
+
+pub fn run_monitor_review(state: &mut State) {
+    setup(state);
+    super::triage_connection(state, QaPhase::Ready);
+    if let Some(capabilities) = &mut state.connection.capabilities {
+        capabilities.permissions.push(Permission::StopJob);
+    }
+    let Load::Ready(detail) = &mut state.backend.detail else {
+        return;
+    };
+    detail.job.can_stop = true;
+    detail.job.activity_actions_available = true;
+    detail.job.action_reason_code = "supported".into();
+    detail.activity_actions_available = true;
+    let selected = detail.job.clone();
+    super::jobs_scenes::install(state, vec![selected.clone()]);
+    state.sync_log_binding();
+    let ticket = state
+        .scoped_logs
+        .refresh()
+        .expect("fixture registered scope");
+    let mut receipt = page(0, 3, None, None);
+    for row in &mut receipt.rows {
+        row.job_id.clone_from(&selected.id);
+        row.app.clone_from(&selected.app);
+    }
+    state
+        .scoped_logs
+        .complete(&ticket, Ok(LogReply::Page(receipt)));
 }
 pub fn partial_export(state: &mut State) {
     loaded(state);

@@ -1254,7 +1254,11 @@ impl State {
             lens: Some(publication.lens),
             opener: opener.to_owned(),
         };
-        self.show_analysis_output(modal, tx);
+        if opener == PRODUCT_KEY {
+            self.show_studio_analysis_output(modal, tx);
+        } else {
+            self.show_analysis_output(modal, tx);
+        }
     }
 
     pub(crate) fn open_analysis_exploration_job(&mut self, tx: &mut Tx) {

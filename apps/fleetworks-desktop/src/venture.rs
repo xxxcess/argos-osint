@@ -44,6 +44,7 @@ pub(crate) struct Venture {
     featured: Option<Product>,
     drawer: Option<Drawer>,
     confirm: Option<Operation>,
+    release_notes_open: bool,
     packs: packs::Packs,
     review_packs: bool,
     restore: Option<String>,
@@ -320,6 +321,7 @@ impl State {
             }
             self.venture.tab = tab;
             self.venture.confirm = None;
+            self.venture.release_notes_open = false;
             self.venture.review_packs = false;
             tx.scroll_to("venture-main", 0.0, 0.0);
         }

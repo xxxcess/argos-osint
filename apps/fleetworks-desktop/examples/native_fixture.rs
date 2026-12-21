@@ -1412,6 +1412,32 @@ mod native {
         state.fixture_show_gateway_qa_details();
     }
 
+    fn review_shared_inbox(state: &mut State) {
+        readiness_scenes::embedded_status_checks(state);
+        jobs_scenes::inbox_activity(state);
+        state.seed_inbox_drawer_fixture();
+        state.seed_inbox_retained_job_fixture();
+        state.fixture_venture("inbox");
+    }
+
+    fn review_general_assistant(state: &mut State) {
+        setup_connected_embedded(state);
+        inbox_qa_general_starters(state);
+    }
+
+    fn review_attached_assistant(state: &mut State) {
+        setup_connected_embedded(state);
+        inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
+        state.fixture_enable_guided_inbox();
+    }
+
+    fn review_assistant_failure(state: &mut State) {
+        setup_connected_embedded(state);
+        inbox_qa_unavailable(state, QaAvailabilityReason::WorkerStartFailed);
+        state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+        state.fixture_enable_guided_inbox();
+    }
+
     fn toolbar_telemetry_populated(state: &mut State) {
         workstation_status(state);
         state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
@@ -1456,6 +1482,29 @@ mod native {
         rune::run(AppSpec {
             init,
             scenes: &[
+                ("venture-review-home", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("inbox");
+                }),
+                ("venture-review-bbk", |state| {
+                    state.backend_kind = BackendKind::Local;
+                    state.fixture_venture("bbk-installed");
+                }),
+                ("venture-review-vigil", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state
+                        .connection
+                        .capabilities
+                        .as_mut()
+                        .expect("registered fixture capabilities")
+                        .features
+                        .push(fleetworks_contracts::watch::WATCH_FEATURE.to_owned());
+                    state.fixture_venture("bundled-installed");
+                }),
+                ("venture-review-downloads", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("downloads-inbox");
+                }),
                 ("venture-applications", |state| {
                     state.fixture_venture("applications")
                 }),
@@ -1538,7 +1587,8 @@ mod native {
                     analysis_scene(state, "exploration-explore")
                 }),
                 ("analysis-exploration-verify", |state| {
-                    analysis_scene(state, "exploration-verify")
+                    analysis_scene(state, "exploration-verify");
+                    state.seed_inbox_drawer_fixture();
                 }),
                 ("analysis-exploration-publish", |state| {
                     analysis_scene(state, "exploration-publish")
@@ -1651,7 +1701,9 @@ mod native {
                     analysis_scene(state, "published")
                 }),
                 ("analysis-workstation-status", |state| {
-                    analysis_scene(state, "workstation-status")
+                    analysis_scene(state, "workstation-status");
+                    state.workstation_status_checks_open = false;
+                    state.seed_inbox_drawer_fixture();
                 }),
                 ("analysis-workstation-resource-wait", |state| {
                     analysis_scene(state, "workstation-resource-wait")
@@ -1756,6 +1808,7 @@ mod native {
                 ),
                 ("pairing-connected", redesign_scenes::pairing_connected),
                 ("logs-workstation-loaded", log_scenes::loaded),
+                ("logs-run-monitor-review", log_scenes::run_monitor_review),
                 ("logs-export-partial", log_scenes::partial_export),
                 ("logs-display-cap", log_scenes::display_cap),
                 ("logs-cursor-changed", log_scenes::cursor_changed),
@@ -1922,6 +1975,10 @@ mod native {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::List);
                 }),
                 ("inbox-qa-general-starters", inbox_qa_general_starters),
+                ("review-shared-inbox", review_shared_inbox),
+                ("review-general-assistant", review_general_assistant),
+                ("review-attached-assistant", review_attached_assistant),
+                ("review-assistant-failure", review_assistant_failure),
                 ("inbox-qa-long-citations", inbox_qa_long_citations),
                 ("inbox-qa-general-collapsed", inbox_qa_general_thread_scene),
                 ("inbox-qa-threads-open-from-strip", |state| {
@@ -2192,7 +2249,10 @@ mod native {
                 ("inbox-notice-actions", |state| {
                     inbox_notice_actions(state, QaPhase::Ready);
                 }),
-                ("jobs-grouped-list", jobs_scenes::grouped_list),
+                ("jobs-grouped-list", |state| {
+                    jobs_scenes::grouped_list(state);
+                    state.seed_inbox_drawer_fixture();
+                }),
                 ("run-monitor", jobs_scenes::run_monitor),
                 ("jobs-filters-ready", jobs_scenes::filters_ready),
                 ("jobs-page-two", jobs_scenes::page_two),

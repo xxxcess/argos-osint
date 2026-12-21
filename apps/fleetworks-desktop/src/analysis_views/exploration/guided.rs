@@ -632,9 +632,9 @@ pub(super) fn render(
     let (index, f) = stage_findings(s, phase)[e.review_step];
     let lens = s.run.lens;
     let view = &e.studio;
-    let w = (width - 4.0).clamp(270.0, 1138.0);
+    let w = (width - 4.0).clamp(270.0, 1048.0);
     let compact = w < 850.0;
-    let pad = if compact { 14.0 } else { 25.0 };
+    let pad = if compact { 14.0 } else { 20.0 };
     let plot = w - 2.0 * pad - 2.0;
     let choices = if matches!(lens, Lens::EntityLinkReview | Lens::Nexus) {
         links::options(f)
@@ -663,14 +663,24 @@ pub(super) fn render(
         .gap(5.0)
         .min_w(0.0)
         .grow(1.0)
-        .child(cap("DATASET STUDIO    /    GUIDED ANALYSIS", kit))
         .child(label(
             &e.source_title,
             if compact { 19.0 } else { 24.0 },
             700.0,
             INK,
             kit,
-        ));
+        ))
+        .child(
+            quiet(
+                format!(
+                    "{} · {} · Guided analysis",
+                    count_label(s.context.rows_profiled, "record"),
+                    count_label(s.context.observed_fields.len() as u64, "field"),
+                ),
+                kit,
+            )
+            .wrap(),
+        );
     let controls = rune::row()
         .center_y()
         .flex_wrap()
@@ -700,9 +710,9 @@ pub(super) fn render(
         .key("guided-analysis")
         .w(w)
         .min_w(0.0)
-        .gap(21.0)
+        .gap(14.0)
         .pt(if compact { 6.0 } else { 4.0 })
-        .pb(22.0);
+        .pb(14.0);
     if !view.focus {
         page = page.child(header);
     } else {
@@ -826,12 +836,12 @@ pub(super) fn render(
         .w_full()
         .min_w(0.0)
         .px(pad)
-        .pt(if compact { 14.0 } else { 20.0 })
-        .pb(15.0)
-        .gap(8.0)
+        .pt(if compact { 12.0 } else { 15.0 })
+        .pb(12.0)
+        .gap(7.0)
         .child(tags)
         .child(
-            label(title, if compact { 21.0 } else { 31.0 }, 700.0, INK, kit)
+            label(title, if compact { 21.0 } else { 29.0 }, 700.0, INK, kit)
                 .role("heading")
                 .key(if view.combine_fields && !view.table {
                     "guided-combined-heading"

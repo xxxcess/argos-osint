@@ -14,7 +14,7 @@ Use **Add folder** to pick a directory or enter its full path. Use a private dir
 
 Select a folder to start the companion and open setup immediately. Live connection, registration, and health checklists appear beneath the static logo. Dots mark the current stage. A completed connection or registration slide advances after at most one second. A connection or registration failure exposes its available recovery action immediately. **Back** returns focus to the selected folder tile. Reduced Motion swaps the checklists directly.
 
-The final checklist offers **Enter Workstation** immediately while observations continue. Use **Today** for a scoped readiness summary and **Host Pulse** for detailed health and telemetry. Open **Library → Actors** to seed an empty catalog. **Settings → Workstation** owns Embedded Assistant and resource settings.
+The final checklist offers **Enter Workstation** immediately while observations continue. Use **Today** for a scoped readiness summary and **Host Pulse** for detailed health and telemetry. Open **Library → Actors** to seed an empty catalog. **Settings → Workstation** owns backend connection. **Settings → Computer** shows Embedded Assistant, resource limits and optional packs.
 
 The labeled **Workstation** switcher shows the active folder or backend and connection state. Choose a folder, explicitly start Embedded or confirm **Stop Embedded**. Closing the chooser or cancelling the stop keeps the active session. **Connect to Distributed** leads to **Settings → Workstation → Pair Distributed…**. Opening, editing or cancelling the draft keeps the active connection. A confirmed switch away from a running companion uses the existing shutdown handoff.
 
@@ -51,7 +51,7 @@ The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) 
 
 ## Embedded resource settings
 
-Open **Settings → Workstation → Computer resources** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. A companion with resource admission reads the saved settings from its private state directory while it runs. Computer shows **Applying at next checkpoint** while existing grants exceed the new allowance. Earlier companions read the settings at their next start. The Distributed operator manages capacity on the server.
+Open **Settings → Computer** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. A companion with resource admission reads the saved settings from its private state directory while it runs. Computer shows **Applying at next checkpoint** while existing grants exceed the new allowance. Earlier companions read the settings at their next start. The Distributed operator manages capacity on the server.
 
 On installations with optional workstation packs, **Review packs** in Settings opens the Embedded and Assistant section in Venture Downloads. Reviewing packs does not start the transfer or the Embedded backend.
 

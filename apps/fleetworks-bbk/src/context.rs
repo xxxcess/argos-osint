@@ -1,12 +1,13 @@
 //! Standalone BBK keeps work context in the authorized Workstation window.
 
 use fleetworks_ui::shell::{self, Destination, Glyph};
-use fleetworks_ui::{button, theme};
+use fleetworks_ui::{button, icons, theme};
 use rune::{col, row, text, El, Tx};
 
 use crate::State;
+use crate::{classic_icons, landing};
 
-pub(super) const RAIL_WIDTH: f32 = 54.0;
+pub(super) const RAIL_WIDTH: f32 = 72.0;
 pub(super) const OPEN_WIDTH: f32 = 288.0;
 pub(super) const DOCK_MIN_WINDOW: f32 = 1024.0;
 
@@ -46,10 +47,17 @@ impl Mode {
         }
     }
 
-    fn glyph(self) -> Glyph {
+    fn icon(self) -> &'static rune::Icon {
         match self {
-            Self::Inbox => Glyph::Inbox,
-            Self::Assistant => Glyph::Bot,
+            Self::Inbox => &icons::INBOX,
+            Self::Assistant => &classic_icons::SPARKLE,
+        }
+    }
+
+    fn color(self) -> rune::Color {
+        match self {
+            Self::Inbox => theme::hex("#BBCADA"),
+            Self::Assistant => theme::hex("#C8BAFA"),
         }
     }
 }
@@ -80,14 +88,30 @@ impl State {
 }
 
 fn mode_button(mode: Mode) -> El {
-    shell::icon_button::<State>(
+    landing::activate(
+        col()
+            .size(54., 70.)
+            .center()
+            .gap(4.)
+            .radius(16.)
+            .hover(theme::hex("#263245"))
+            .press(theme::hex("#101A26"))
+            .child(
+                rune::icon(mode.icon(), 24.)
+                    .color(mode.color())
+                    .a11y_hidden(),
+            )
+            .child(
+                landing::label(mode.label(), 10., 690.)
+                    .color(theme::hex(theme::TEXT_SECONDARY))
+                    .a11y_hidden(),
+            ),
         mode.key(),
         mode.label(),
-        mode.glyph(),
-        false,
-        shell::gold(),
-        &theme::kit(),
-        move |state, tx| state.open_context(mode, tx),
+        move |state, tx| {
+            state.open_context(mode, tx);
+            Ok(())
+        },
     )
     .expanded(false)
 }
@@ -99,30 +123,18 @@ pub(super) fn rail() -> El {
         .h_full()
         .items_center()
         .justify_center()
-        .gap(4.0)
-        .fill(theme::hex("#080C11"))
-        .border_sides([0.0, 0.0, 0.0, 1.0], theme::divider())
         .role("complementary")
         .label("Workstation context")
         .child(
             col()
                 .items_center()
-                .gap(5.)
-                .pb(7.)
-                .radius(17.)
+                .gap(2.)
+                .py(7.)
+                .mt(-78.)
+                .radius(22.)
                 .fill(theme::hex("#151E2C"))
                 .border(1., theme::hex("#273B4E"))
-                .children([Mode::Inbox, Mode::Assistant].map(|mode| {
-                    col().items_center().child(mode_button(mode)).child(
-                        text(mode.label())
-                            .font(rune::TextStyle {
-                                size: 9.,
-                                ..theme::kit().ty.small
-                            })
-                            .color(theme::hex(theme::TEXT_SECONDARY))
-                            .a11y_hidden(),
-                    )
-                })),
+                .children([Mode::Inbox, Mode::Assistant].map(mode_button)),
         )
         .child(
             row()
@@ -138,17 +150,34 @@ pub(super) fn rail() -> El {
 
 pub(super) fn compact_controls() -> El {
     row()
-        .gap(8.)
+        .gap(6.)
         .children([Mode::Inbox, Mode::Assistant].map(|mode| {
-            crate::landing::secondary(mode.key(), mode.label(), mode.glyph(), move |state, tx| {
-                state.open_context(mode, tx);
-                Ok(())
-            })
-            .h(36.)
-            .px(7.)
-            .gap(5.)
-            .grow(1.)
-            .min_w(0.)
+            landing::activate(
+                row()
+                    .h(36.)
+                    .px(9.)
+                    .center_y()
+                    .gap(7.)
+                    .grow(1.)
+                    .min_w(0.)
+                    .radius(9.)
+                    .fill(theme::hex("#202B3B"))
+                    .border(1., theme::hex("#2D3B4D"))
+                    .hover(theme::hex("#2B4052"))
+                    .press(theme::hex("#172331"))
+                    .child(
+                        rune::icon(mode.icon(), 17.)
+                            .color(mode.color())
+                            .a11y_hidden(),
+                    )
+                    .child(landing::label(mode.label(), 12., 700.).a11y_hidden()),
+                mode.key(),
+                mode.label(),
+                move |state, tx| {
+                    state.open_context(mode, tx);
+                    Ok(())
+                },
+            )
             .expanded(false)
         }))
 }

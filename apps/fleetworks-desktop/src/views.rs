@@ -287,8 +287,9 @@ fn backend_mode_card(
             .focus_ring(2.0, 2.0, kit.c.border_focus)
             .grow(1.0)
             .min_w(0.0)
-            .padding(if compact { 9.0 } else { 12.0 })
-            .gap(4.0)
+            .min_h(if compact { 0.0 } else { 102.0 })
+            .padding(if compact { 9.0 } else { 16.0 })
+            .gap(if compact { 4.0 } else { 8.0 })
             .child(
                 rune::row()
                     .w_full()
@@ -300,7 +301,16 @@ fn backend_mode_card(
                     } else {
                         kit.c.icon_muted
                     }))
-                    .child(heading(title, kit).min_w(0.0).grow(1.0))
+                    .child(
+                        heading(title, kit)
+                            .font(rune::TextStyle {
+                                size: if compact { 14.0 } else { 18.0 },
+                                line_height: if compact { 18.0 } else { 23.0 },
+                                ..kit.ty.body_medium
+                            })
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
                     .child(
                         rune::el()
                             .size(9.0, 9.0)
@@ -313,7 +323,12 @@ fn backend_mode_card(
                             .border(1.0, StatusTone::Neutral.border()),
                     ),
             )
-            .child(quiet(description, kit).selectable(false).a11y_hidden());
+            .child(
+                quiet(description, kit)
+                    .wrap_anywhere()
+                    .selectable(false)
+                    .a11y_hidden(),
+            );
         if !busy {
             option = option
                 .hover(kit.c.layer_03)
@@ -563,7 +578,11 @@ fn local_backend_setup_card(
         .key("local-backend-card")
         .child(ui_components::section_header(
             &icons::WORKSTATION,
-            "Embedded backend",
+            if state.connected() {
+                "Embedded backend"
+            } else {
+                "Local connection"
+            },
             Some(&state.connection.origin.text),
             Some(ui_components::status_pill(
                 if state.connected() {
@@ -631,14 +650,26 @@ fn local_backend_setup_card(
             .child(binary_strip)
             .child(ui_components::async_status_strip(
                 "connection-status",
-                "Connected to the embedded backend",
                 "Private Unix socket verified",
+                "Connected to the embedded backend",
                 false,
                 StatusTone::Ok,
                 preferences,
                 kit,
             ))
-            .child(registration_status(state, preferences, kit))
+            .child(if state.registration.context.is_some() {
+                ui_components::async_status_strip(
+                    "workstation-registered",
+                    "Registered on this workstation",
+                    "",
+                    false,
+                    StatusTone::Ok,
+                    preferences,
+                    kit,
+                )
+            } else {
+                registration_status(state, preferences, kit)
+            })
             .children(crate::readiness_cards::setup_primary_issue(
                 state,
                 preferences,
@@ -688,7 +719,7 @@ fn local_backend_setup_card(
             "Start Embedded Backend"
         })
         .key("connect-local")
-        .icon(&icons::WORKSTATION)
+        .icon(&icons::CHEVRON_RIGHT)
         .finish(MetalFinish::Fractured)
         .busy(connecting || saving_resources)
         .disabled(connecting || saving_resources)
@@ -710,14 +741,14 @@ fn local_backend_setup_card(
                 kit,
                 State::open_workstation_pack_review_from_settings,
             )
-        }))
-        .child(switch_to_distributed(state, preferences, kit));
+        }));
         body = body
             .child(quiet(
                 "Start the bundled companion over a private local socket.",
                 kit,
             ))
             .child(actions)
+            .child(switch_to_distributed(state, preferences, kit).self_start())
             .child(state_dir)
             .child(binary_strip)
             .children(diagnostics);
@@ -916,11 +947,11 @@ fn distributed_setup_surface(content: El, preferences: ViewPreferences) -> El {
     } else {
         // Keep the native canvas visible through the form and its nested approval code panel.
         content
-            .fill(theme::hex(theme::SURFACE).alpha(0.20))
+            .fill(theme::hex(theme::WORK_SURFACE).alpha(0.72))
             .border_gradient(
                 1.0,
-                theme::hex(theme::LIGHT_SURFACE_GLOW).alpha(0.05),
-                theme::hex(theme::BORDER_SUBTLE).alpha(0.28),
+                theme::hex(theme::LIGHT_SURFACE_GLOW).alpha(0.08),
+                theme::hex(theme::BORDER_SUBTLE).alpha(0.60),
             )
     }
 }
@@ -1238,7 +1269,15 @@ fn pairing_status(
                         .live_region(rune::LiveRegion::Polite)
                         .self_start(),
                     )
-                    .child(heading("Request approval from your operator", kit).role("heading"))
+                    .child(
+                        heading("Request approval from your operator", kit)
+                            .font(rune::TextStyle {
+                                size: if compact { 16.0 } else { 22.0 },
+                                line_height: if compact { 20.0 } else { 28.0 },
+                                ..kit.ty.body_medium
+                            })
+                            .role("heading"),
+                    )
                     .child(quiet(
                         if crate::pairing::local_review_handoff_configured(
                             &state.connection.origin.text,
@@ -1397,9 +1436,9 @@ pub(crate) fn pairing_approval_card(
         rune::col()
             .w_full()
             .min_w(0.0)
-            .padding(9.0)
-            .gap(4.0)
-            .radius(8.0)
+            .padding(11.0)
+            .gap(6.0)
+            .radius(10.0)
             .child(
                 rune::row()
                     .gap(6.0)
@@ -1410,8 +1449,12 @@ pub(crate) fn pairing_approval_card(
             .child(
                 rune::text(code.to_owned())
                     .key("pairing-approval-code")
-                    .font(kit.ty.body_medium)
-                    .color(StatusTone::Cyan.fg())
+                    .font(rune::TextStyle {
+                        size: 17.0,
+                        line_height: 22.0,
+                        ..kit.ty.body_medium
+                    })
+                    .color(kit.c.text_base)
                     .selectable(true)
                     .wrap_anywhere(),
             )

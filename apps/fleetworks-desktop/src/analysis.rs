@@ -1034,7 +1034,7 @@ impl State {
             .analysis
             .product(lens)
             .map_or_else(|| lens.label().to_owned(), |product| product.title.clone());
-        self.show_analysis_output(
+        self.show_studio_analysis_output(
             ProductModal {
                 title,
                 run: Load::Loading,
@@ -1172,6 +1172,14 @@ impl State {
 
     fn show_analysis_output(&mut self, modal: ProductModal, tx: &mut Tx) {
         self.show_analysis_output_with_pin(modal, None, false, tx);
+    }
+
+    fn show_studio_analysis_output(&mut self, modal: ProductModal, tx: &mut Tx) {
+        self.show_analysis_output(modal, tx);
+        if self.workspace_route() == crate::workspace_navigation::WorkspaceRoute::Studio {
+            self.analysis.product_inline = true;
+            tx.focus("studio-pinned-result-title", tx.focus_visible());
+        }
     }
 
     fn show_analysis_output_with_pin(
@@ -1318,6 +1326,7 @@ impl State {
     }
 
     pub(crate) fn dismiss_analysis_output(&mut self, tx: &mut Tx) {
+        let inline = self.analysis.product_inline;
         let from_inbox = self
             .analysis
             .product_modal
@@ -1326,6 +1335,11 @@ impl State {
         self.close_analysis_output();
         if from_inbox && self.restore_suspended_inbox(tx) {
             self.analysis.restore_product_focus = None;
+        } else if inline {
+            if let Some(opener) = self.analysis.restore_product_focus.take() {
+                tx.scroll_into_view(&opener);
+                tx.focus(opener, tx.focus_visible());
+            }
         }
     }
 
@@ -2573,11 +2587,11 @@ mod tests {
     fn ready_product_opens_and_dismisses_saved_findings_in_data() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("published-option", size);
-            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime.find("studio-pinned-result").is_none());
             press(&mut runtime, "analysis-product-pulse-open");
             assert_eq!(runtime.state.page, Page::Brain);
             assert_eq!(runtime.state.analysis.data, Some(DataPage::Profile));
-            assert!(runtime.find("analysis-product-dialog").is_some());
+            assert!(runtime.find("studio-pinned-result").is_some());
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some("analysis-product-coverage")
                     && element.rect[3] > 0.0
@@ -2604,7 +2618,7 @@ mod tests {
                 mods: rune::Mods::default(),
             });
             runtime.frame(0.6);
-            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime.find("studio-pinned-result").is_none());
             assert!(runtime
                 .elements()
                 .iter()
@@ -3546,13 +3560,18 @@ mod tests {
                 press(&mut runtime, "analysis-studio-more");
             }
             press(&mut runtime, opener);
-            assert!(runtime.find("analysis-product-dialog").is_some());
+            let surface = if opener == PRODUCT_KEY {
+                "studio-pinned-result"
+            } else {
+                "analysis-product-dialog"
+            };
+            assert!(runtime.find(surface).is_some());
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Escape,
                 mods: rune::Mods::default(),
             });
             runtime.frame(1.0);
-            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime.find(surface).is_none());
             assert_visible_focus(&runtime, opener);
         }
     }

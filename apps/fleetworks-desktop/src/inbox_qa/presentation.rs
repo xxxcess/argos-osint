@@ -133,14 +133,11 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
     let kind = if is_product(state, source) {
         "Published product"
     } else if source.reference.kind == ChatSourceKind::Job {
-        "Job"
+        "Attached job"
     } else {
-        "Readiness check"
+        "Attached readiness check"
     };
-    let caption = product.map_or_else(
-        || kind.to_owned(),
-        |(run, _)| format!("{kind} · Revision {}", run.scope.revision),
-    );
+    let revision = product.map(|(run, _)| format!("Revision {}", run.scope.revision));
     let title = if source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis)
         && !source.title.trim().is_empty()
     {
@@ -179,13 +176,18 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
                 rune::col()
                     .key("inbox-qa-source-context")
                     .role("group")
-                    .label(format!("{caption}, {title}"))
+                    .label(format!("{kind}, {title}"))
                     .w_full()
                     .min_w(0.0)
                     .padding(11.0)
                     .gap(4.0)
                     .radius(9.0)
-                    .child(hint(&caption, kit))
+                    .child(
+                        rune::text(kind)
+                            .font(kit.ty.text_xsmall_medium)
+                            .color(kit.c.text_accent)
+                            .wrap_anywhere(),
+                    )
                     .child(
                         rune::text(title)
                             .font(kit.ty.small_medium)
@@ -193,7 +195,8 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
                             .w_full()
                             .wrap_anywhere(),
                     )
-                    .children(dataset.as_deref().map(|dataset| hint(dataset, kit))),
+                    .children(dataset.as_deref().map(|dataset| hint(dataset, kit)))
+                    .children(revision.as_deref().map(|revision| hint(revision, kit))),
                 preferences,
             )),
     )

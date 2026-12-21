@@ -131,7 +131,6 @@ struct SettingsWindowState {
     accessibility: Accessibility,
     pairing_draft: Option<PairingDraft>,
     diagnostics_open: bool,
-    display_open: bool,
     folder_open: bool,
     folder_error: bool,
     copied: bool,
@@ -197,17 +196,22 @@ pub(crate) fn install(app: &mut App<State>) -> SettingsWindow {
         poll: Some(poll),
         scenes: &[
             ("settings-appearance", |state| {
-                settings_fixture(state, SettingsSection::General);
-                state.display_open = true;
+                settings_fixture(state, SettingsSection::Appearance);
                 state.snapshot.appearance.reduced_motion = true;
                 state.snapshot.appearance.reduced_transparency = true;
                 state.accessibility.appearance = state.snapshot.appearance;
             }),
             ("settings-workstation", |state| {
-                settings_fixture(state, SettingsSection::Resources)
+                settings_fixture(state, SettingsSection::Workstation)
+            }),
+            ("settings-computer", |state| {
+                settings_fixture(state, SettingsSection::Resources);
+                state.snapshot.assistant = Some(AssistantHealth::Ready);
+                state.snapshot.inference = Some((true, 1));
+                state.snapshot.resources_status = "Changes apply when Embedded next starts.";
             }),
             ("settings-pairing-draft", |state| {
-                settings_fixture(state, SettingsSection::Resources);
+                settings_fixture(state, SettingsSection::Workstation);
                 state.pairing_draft = Some(PairingDraft::new(&state.snapshot.pair_origin, false));
             }),
         ],
@@ -308,7 +312,8 @@ impl SettingsWindow {
 
     pub(crate) fn open_product(&self, product: Product) {
         if let Some((handle, _)) = &self.host {
-            handle.update(move |_, tx| {
+            handle.update(move |state, tx| {
+                state.select(SettingsSection::Applications);
                 let key = format!("suite-{}", product.name());
                 tx.scroll_into_view(&key);
                 tx.focus(format!("suite-{}-first", product.name()), true);
@@ -362,10 +367,10 @@ impl State {
             return true;
         }
         self.settings_open = true;
-        self.select_settings_section(SettingsSection::Resources);
+        self.select_settings_section(SettingsSection::Workstation);
         self.publish_settings_window();
         self.settings_window
-            .open(SettingsSection::Resources, true, None);
+            .open(SettingsSection::Workstation, true, None);
         true
     }
 
@@ -853,7 +858,7 @@ impl SettingsWindowState {
                 }
                 state.folder_open = false;
                 if !state.visible
-                    || state.section != SettingsSection::General
+                    || state.section != SettingsSection::Applications
                     || state.snapshot.scope != scope
                 {
                     return;
@@ -874,10 +879,14 @@ impl SettingsWindowState {
         if self.section != section {
             self.section = section;
             self.diagnostics_open = false;
-            self.display_open = false;
             self.copied = false;
             self.send(Command::Select(section));
         }
+    }
+
+    fn open_category(&mut self, section: SettingsSection, tx: &mut Tx) {
+        self.select(section);
+        tx.scroll_to("settings-secondary-scroll", 0.0, 0.0);
     }
 
     fn open_pairing(&mut self, tx: &mut Tx) {
@@ -987,52 +996,66 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
     let [width, height] = cx
         .layout_size("settings-secondary-root")
         .unwrap_or([960.0, 640.0]);
-    let sections = SettingsSection::ALL;
-    let labels = sections.map(SettingsSection::toolbar_title);
-    let selection = sections
-        .iter()
-        .position(|section| *section == state.section);
-    let tabs = SegmentedControl::new(&labels, selection)
-        .label("Settings tabs")
-        .fit()
-        .on_pick(|state: &mut SettingsWindowState, index, tx| {
-            if let Some(section) = SettingsSection::ALL.get(index).copied() {
-                state.select(section);
-                tx.scroll_to("settings-secondary-scroll", 0.0, 0.0);
-            }
-        })
-        .build(&selector_kit(&kit))
-        .key("settings-toolbar-tabs");
+    let navigation = rune::col()
+        .key("settings-toolbar-tabs")
+        .role("radiogroup")
+        .label("Settings categories")
+        .focus_group()
+        .w(146.0)
+        .h_full()
+        .padding(10.0)
+        .gap(5.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme::divider())
+        .children(
+            SettingsSection::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, section)| {
+                    let selected = state.section == section;
+                    rune::row()
+                        .key(section.key())
+                        .role("radio")
+                        .label(section.title())
+                        .position_in_set(index + 1, SettingsSection::ALL.len())
+                        .focusable(true)
+                        .focus_selected(selected)
+                        .focus_ring(2.0, 1.0, kit.c.border_focus)
+                        .w_full()
+                        .min_h(36.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(if selected {
+                            kit.c.layer_03
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .hover(kit.c.hover)
+                        .on_press_tx(move |state: &mut SettingsWindowState, tx| {
+                            state.open_category(section, tx);
+                        })
+                        .child(
+                            rune::text(section.title())
+                                .font(kit.ty.small_medium)
+                                .color(if selected {
+                                    kit.c.std_text
+                                } else {
+                                    kit.c.text_muted
+                                })
+                                .a11y_hidden(),
+                        )
+                }),
+        );
     let body = match state.section {
-        SettingsSection::General => rune::col()
+        SettingsSection::General => general(state, &kit, preferences),
+        SettingsSection::Appearance => appearance(state, os, &kit, preferences),
+        SettingsSection::Workstation => workstation(state, &kit, preferences),
+        SettingsSection::Resources => computer(state, &kit, preferences),
+        SettingsSection::Applications => rune::col()
             .gap(12.0)
-            .child(general(state, &kit, preferences))
-            .child(
-                ActionButton::new(if state.display_open {
-                    "Hide display preferences"
-                } else {
-                    "Display preferences ▸"
-                })
-                .key("settings-display-toggle")
-                .finish(MetalFinish::Gunmetal)
-                .on_press(|state: &mut SettingsWindowState| {
-                    state.display_open = !state.display_open
-                })
-                .build(&kit, preferences, None)
-                .border(0.0, rune::Color::TRANSPARENT)
-                .box_shadow(rune::Shadow::default())
-                .self_start()
-                .expanded(state.display_open),
-            )
-            .children(
-                state
-                    .display_open
-                    .then(|| appearance(state, os, &kit, preferences)),
-            )
             .child(product_settings(state, Product::Vigil, &kit, preferences))
             .child(product_settings(state, Product::Bbk, &kit, preferences))
             .child(package_settings(state, &kit, preferences)),
-        SettingsSection::Resources => workstation(state, &kit, preferences),
     };
     let mut root = rune::col()
         .key("settings-secondary-root")
@@ -1044,21 +1067,44 @@ fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
             width,
             height,
         ))
-        .child(material::glass(
-            rune::row().w_full().padding(16.0).child(tabs),
-            material::GlassSurface::Chrome,
-            preferences,
-        ))
         .child(
             rune::col()
-                .key("settings-secondary-scroll")
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(body.padding(20.0).w_full()),
+                .padding(20.0)
+                .gap(4.0)
+                .child(crate::views::task_heading("Settings", &kit).role("heading"))
+                .child(hint("Appearance, workstation connection, optional packs and application preferences.", &kit)),
+        )
+        .child(
+            rune::col().grow(1.0).min_h(0.0).px(20.0).pb(20.0).child(
+                material::glass(
+                    rune::row()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .radius(12.0)
+                        .clip_rounded(12.0)
+                        .child(navigation)
+                        .child(
+                            rune::col()
+                                .key("settings-secondary-scroll")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h_full()
+                                .scroll(ScrollSpec { stick_bottom: false })
+                                .child(
+                                    rune::col()
+                                        .w_full()
+                                        .padding(16.0)
+                                        .gap(14.0)
+                                        .child(crate::views::heading(state.section.title(), &kit).role("heading"))
+                                        .child(body),
+                                ),
+                        ),
+                    material::GlassSurface::Chrome,
+                    preferences,
+                )
+                .backdrop_blur(0.0),
+            ),
         );
     if preferences.reduced_motion {
         root = root.instant_changes().transition(rune::Transition::none());
@@ -1434,29 +1480,58 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
                     preferences,
                 )),
         );
-    let mut assistant = rune::col().gap(8.0).child(hint(
-        snapshot
-            .assistant
-            .map_or("Assistant status unavailable", AssistantHealth::caption),
-        kit,
-    ));
-    if let Some((enabled, revision)) = snapshot.inference.filter(|_| snapshot.embedded) {
-        assistant = assistant.child(
+    rune::col()
+        .gap(16.0)
+        .child(card("Connection", details, kit, preferences))
+        .child(assistant_settings(state, kit, preferences))
+        .child(
+            ActionButton::new("Computer settings")
+                .key("settings-open-computer")
+                .finish(MetalFinish::Gunmetal)
+                .on_press_tx(|state: &mut SettingsWindowState, tx| {
+                    state.open_category(SettingsSection::Resources, tx);
+                })
+                .build(kit, preferences, None)
+                .self_start(),
+        )
+}
+
+fn assistant_settings(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences) -> El {
+    let snapshot = &state.snapshot;
+    let control = snapshot
+        .inference
+        .filter(|_| snapshot.embedded)
+        .map(|(enabled, revision)| {
             Switch::new(enabled)
                 .label("Assistant")
                 .on_toggle(move |state: &mut SettingsWindowState| {
                     state.send(Command::Inference(!enabled, revision))
                 })
                 .build(kit)
-                .key("settings-secondary-assistant-toggle"),
+                .key("settings-secondary-assistant-toggle")
+        });
+    let mut assistant = rune::col()
+        .gap(8.0)
+        .child(
+            rune::row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    hint(
+                        snapshot
+                            .assistant
+                            .map_or("Assistant status unavailable", AssistantHealth::caption),
+                        kit,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .children(control),
+        )
+        .child(
+            toggle_details(state.diagnostics_open, "Diagnostics", kit, preferences).self_start(),
         );
-    }
-    assistant = assistant.child(toggle_details(
-        state.diagnostics_open,
-        "Diagnostics",
-        kit,
-        preferences,
-    ));
     if state.diagnostics_open {
         assistant = assistant
             .children(
@@ -1482,23 +1557,23 @@ fn workstation(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferen
                     .map(|entry| hint(entry.as_str(), kit)),
             );
     }
+    card("Assistant & Runtime", assistant, kit, preferences).key("settings-secondary-assistant")
+}
+
+fn computer(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences) -> El {
     rune::col()
         .gap(16.0)
-        .child(card("Connection", details, kit, preferences))
+        .child(assistant_settings(state, kit, preferences))
         .child(
             card(
                 "Computer resources",
-                resources(snapshot, kit, preferences),
+                resources(&state.snapshot, kit, preferences),
                 kit,
                 preferences,
             )
             .key("settings-secondary-resources"),
         )
-        .child(
-            card("Assistant & Runtime", assistant, kit, preferences)
-                .key("settings-secondary-assistant"),
-        )
-        .children(snapshot.optional_packs.then(|| {
+        .children(state.snapshot.optional_packs.then(|| {
             action(
                 "Review packs",
                 "settings-review-packs",
@@ -1547,17 +1622,21 @@ fn resources(snapshot: &Snapshot, kit: &Kit, preferences: ViewPreferences) -> El
         body = body.child(
             rune::col()
                 .gap(5.0)
+                .pt(5.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
                 .child(
                     rune::row()
                         .w_full()
                         .gap(8.0)
                         .center_y()
-                        .flex_wrap()
-                        .child(hint(resource.label(), kit).w(148.0))
+                        .child(hint(resource.label(), kit).grow(1.0).min_w(0.0))
                         .child(presets.build(&selector_kit(kit)).key(resource.key())),
                 )
-                .child(allocation("Desired", desired, theme::ACCENT_HIGHLIGHT, kit))
-                .child(allocation("Effective", effective, theme::TEXT_MUTED, kit)),
+                .children(
+                    effective
+                        .filter(|preset| Some(*preset) != desired)
+                        .map(|preset| hint(format!("In use {}%", preset.percent()), kit)),
+                ),
         );
     }
     if snapshot.resources_error {
@@ -1589,34 +1668,6 @@ fn resources(snapshot: &Snapshot, kit: &Kit, preferences: ViewPreferences) -> El
             ));
     }
     body
-}
-
-fn allocation(label: &str, value: Option<ResourcePreset>, tint: &str, kit: &Kit) -> El {
-    const WIDTH: f32 = 128.0;
-    let displayed = value.map_or_else(
-        || "Unavailable".to_owned(),
-        |value| format!("{}%", value.percent()),
-    );
-    rune::row()
-        .gap(12.0)
-        .center_y()
-        .flex_wrap()
-        .child(hint(format!("{label} · {displayed}"), kit).w(148.0))
-        .child(
-            rune::row()
-                .w(WIDTH)
-                .h(4.0)
-                .radius(2.0)
-                .fill(kit.c.layer_03)
-                .a11y_hidden()
-                .children(value.map(|preset| {
-                    rune::el()
-                        .w(WIDTH * preset.percent() as f32 / 100.0)
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(theme::hex(tint))
-                })),
-        )
 }
 
 fn pairing_sheet(
@@ -1954,6 +2005,7 @@ mod tests {
             ("nightly", None),
         ] {
             let mut state = SettingsWindowState {
+                section: SettingsSection::Applications,
                 fixture: true,
                 ..Default::default()
             };
@@ -1977,34 +2029,42 @@ mod tests {
     }
 
     #[test]
-    fn general_keeps_display_controls_optional_with_two_tabs() {
-        assert_eq!(
-            SettingsSection::ALL.map(SettingsSection::toolbar_title),
-            ["General", "Workstation"]
-        );
-        let mut runtime = Runtime::new(
-            SettingsWindowState {
-                fixture: true,
-                ..Default::default()
-            },
-            view,
-            (640.0, 480.0),
-            Env::new(true, 1.0),
-        );
+    fn appearance_and_computer_are_separate_settings_categories() {
+        let mut state = SettingsWindowState::default();
+        settings_fixture(&mut state, SettingsSection::General);
+        state.snapshot.assistant = Some(AssistantHealth::Ready);
+        state.snapshot.inference = Some((true, 1));
+        let mut runtime = Runtime::new(state, view, (640.0, 480.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find("settings-appearance-material").is_none());
-        let (x, y) = runtime.find("settings-display-toggle").unwrap();
+        let (x, y) = runtime.find(SettingsSection::Appearance.key()).unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.1);
         assert!(runtime.find("settings-appearance-motion").is_some());
         assert!(runtime.find("settings-appearance-transparency").is_some());
+
+        let (x, y) = runtime.find(SettingsSection::Resources.key()).unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.1);
+        assert!(runtime
+            .find("settings-secondary-assistant-toggle")
+            .is_some());
+        assert!(runtime.find("settings-review-packs").is_some());
+        for resource in Resource::ALL {
+            assert!(
+                runtime.find(resource.key()).is_some(),
+                "{}",
+                resource.label()
+            );
+        }
     }
 
     #[test]
     fn compact_secondary_window_opens_and_dismisses_local_pairing_draft() {
         let state = SettingsWindowState {
-            section: SettingsSection::Resources,
+            section: SettingsSection::Workstation,
             fixture: true,
             snapshot: Snapshot {
                 embedded: true,

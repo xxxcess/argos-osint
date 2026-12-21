@@ -45,6 +45,13 @@ python3 scripts/fleetworks_verify.py native-ui --agent \
 
 Check Venture My apps and the Workstation Data source collections separately. The Workstation navigation offers Today, Data, Actors, Jobs and System. Confirm that opening a source preserves its authorization and leaves the game and monitoring state idle. Verify play and consented collection in the standalone windows.
 
+For the Venture review book, use its page numbers to pair each proposed design
+with the matching production Rune scene. Match the open dock, selected source,
+dialog and viewport before judging spacing. Keep the main-shell account circle
+out of the captures and report any differences due to real fixture data or a
+platform-specific control. Record each installed or private IPC handoff alongside
+the visual review, including which package and revision the test exercised.
+
 ```sh
 python3 scripts/fleetworks_verify.py native-ui --agent \
   --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \

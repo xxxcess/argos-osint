@@ -10,8 +10,21 @@ use crate::theme;
 use crate::venture::{Drawer, Tab, PRODUCTS};
 use crate::views;
 
-pub(super) const EDGE_WIDTH: f32 = 54.0;
-pub(super) const DOCK_WIDTH: f32 = 288.0;
+pub(super) fn edge_width(viewport: f32) -> f32 {
+    if viewport >= 1380.0 {
+        70.0
+    } else {
+        54.0
+    }
+}
+
+pub(super) fn dock_width(viewport: f32) -> f32 {
+    if viewport >= 1380.0 {
+        308.0
+    } else {
+        288.0
+    }
+}
 
 pub(super) fn close_context(state: &mut State, tx: &mut Tx) {
     if let Some(mode) = state.venture.drawer.take() {
@@ -161,7 +174,7 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             tab
         };
     }
-    shell::icon_button::<State>(
+    let button = shell::icon_button::<State>(
         key,
         &label,
         glyph,
@@ -179,22 +192,40 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             .fill(Destination::Home.accent())
             .inert()
             .a11y_hidden()
-    }))
+    }));
+    rune::col().items_center().gap(2.0).child(button).child(
+        rune::text(match mode {
+            Drawer::Inbox => "Inbox",
+            Drawer::Assistant => "Assistant",
+        })
+        .font(kit.ty.small)
+        .color(kit.c.text_muted)
+        .a11y_hidden(),
+    )
 }
 
-pub(super) fn context_rail(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
+pub(super) fn context_rail(state: &State, width: f32, kit: &Kit, prefs: ViewPreferences) -> El {
     rune::col()
         .key("venture-context-rail")
         .role("complementary")
         .label("Venture context")
-        .w(EDGE_WIDTH)
-        .min_w(EDGE_WIDTH)
+        .w(width)
+        .min_w(width)
         .h_full()
         .py(8.0)
         .items_center()
-        .fill(theme::hex("#0d1119"))
-        .child(context_button(state, Drawer::Inbox, false, kit))
-        .child(context_button(state, Drawer::Assistant, false, kit))
+        .child(rune::el().grow(1.0))
+        .child(
+            rune::col()
+                .items_center()
+                .gap(5.0)
+                .px(5.0)
+                .py(8.0)
+                .radius(18.0)
+                .fill(theme::hex("#131b2b"))
+                .child(context_button(state, Drawer::Inbox, false, kit))
+                .child(context_button(state, Drawer::Assistant, false, kit)),
+        )
         .child(rune::el().grow(1.0))
         .child(crate::app::host_pulse(state, kit, prefs))
 }
@@ -203,6 +234,7 @@ pub(super) fn context_panel(
     state: &State,
     body: El,
     mode: Drawer,
+    width: f32,
     kit: &Kit,
     prefs: ViewPreferences,
 ) -> El {
@@ -213,15 +245,46 @@ pub(super) fn context_panel(
             Drawer::Inbox => "Inbox",
             Drawer::Assistant => "Assistant",
         })
-        .w(DOCK_WIDTH)
-        .min_w(DOCK_WIDTH)
+        .w(width)
+        .min_w(width)
         .min_h(0.0)
-        .fill(theme::hex("#0d1119"))
+        .px(12.0)
+        .pb(20.0)
+        .child(
+            rune::row()
+                .center_y()
+                .gap(8.0)
+                .px(10.0)
+                .py(10.0)
+                .child(
+                    shell::glyph(Glyph::Workstation, 22.0, Destination::Workstation.accent())
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(views::heading(
+                            crate::readiness_cards::connect_health(state).0,
+                            kit,
+                        ))
+                        .child(views::quiet(
+                            if state.is_local_backend() {
+                                "Local workstation"
+                            } else {
+                                "Workstation"
+                            },
+                            kit,
+                        )),
+                ),
+        )
         .child(
             rune::row()
                 .center_y()
                 .px(8.0)
                 .gap(3.0)
+                .radius(9.0)
+                .fill(theme::hex("#111a2a"))
                 .child(
                     rune::row()
                         .role("tablist")
@@ -248,9 +311,18 @@ pub(super) fn context_panel(
                 .center_y()
                 .gap(6.0)
                 .px(10.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(theme::hex("#111a2a"))
                 .child(crate::app::host_pulse(state, kit, prefs))
                 .child(views::quiet(
-                    crate::readiness_cards::connect_health(state).0,
+                    if state.is_local_backend() {
+                        "Embedded companion"
+                    } else if state.connected() {
+                        "Gateway"
+                    } else {
+                        "Workstation offline"
+                    },
                     kit,
                 )),
         )
@@ -275,22 +347,26 @@ pub(super) fn header(
         .pl(inset + 18.0)
         .center_y()
         .w_full()
-        .h(if height < 580.0 { 56.0 } else { 66.0 })
+        .h(if height < 580.0 { 52.0 } else { 68.0 })
         .child(shell::glyph(glyph, 24.0, destination.accent()))
         .child(views::task_heading(title, kit))
         .child(rune::el().grow(1.0).h_full().window_drag())
-        .child(shell::icon_button::<State>(
-            "open-workstation-settings",
-            "Settings",
-            Glyph::Settings,
-            state.settings_open,
-            Destination::Home.accent(),
-            kit,
-            |state, _| {
-                state.host_pulse_open = false;
-                state.open_workstation_settings();
-            },
-        ))
+        .child(
+            shell::icon_button::<State>(
+                "open-workstation-settings",
+                "Settings",
+                Glyph::Settings,
+                state.settings_open,
+                Destination::Home.accent(),
+                kit,
+                |state, _| {
+                    state.host_pulse_open = false;
+                    state.open_workstation_settings();
+                },
+            )
+            .fill(theme::hex("#151e2d"))
+            .radius(10.0),
+        )
 }
 
 pub(super) fn tabs(state: &State, kit: &Kit) -> El {
@@ -318,13 +394,12 @@ pub(super) fn tabs(state: &State, kit: &Kit) -> El {
                 let button = fleetworks_ui::button::<State>(key, label, kit, move |state, tx| {
                     state.select_venture_tab(tab, tx)
                 })
-                .h(32.0)
+                .h(38.0)
                 .px(14.0)
-                .radius(8.0);
+                .radius(8.0)
+                .fill(theme::hex("#121a28"));
                 if active {
-                    button
-                        .description("Selected")
-                        .fill(Destination::Home.accent().alpha(0.16))
+                    button.description("Selected").fill(theme::hex("#25334b"))
                 } else if tab == Tab::Downloads && downloading {
                     button.description("Activity in progress")
                 } else {

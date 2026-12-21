@@ -1,7 +1,7 @@
 //! Applications, product details and package progress. One vertical scroll owner per pane.
 
 mod chrome;
-mod home;
+pub(super) mod home;
 
 use fleetworks_launch::{Action, Product};
 use fleetworks_ui::shell::{self, Destination};
@@ -30,6 +30,7 @@ pub(super) fn open_hub(state: &mut State, product: Product, tx: &mut Tx) {
     state.venture.tab = Tab::Apps;
     state.venture.hub = Some(product);
     state.venture.confirm = None;
+    state.venture.release_notes_open = false;
     tx.scroll_to("venture-main", 0.0, 0.0);
     tx.focus("venture-back", tx.by_keys() || tx.focus_visible());
 }
@@ -95,9 +96,11 @@ fn primary(state: &State, product: Product, kit: &Kit) -> El {
     )
     .description(format!("{label} {}", name(product)))
     .center()
-    .px(18.0)
-    .h(38.0)
-    .radius(7.0)
+    .px(21.0)
+    .gap(12.0)
+    .min_w(155.0)
+    .h(54.0)
+    .radius(11.0)
     .fill(accent)
     .hover(theme::hex("#f4f9f9"))
     .press(accent.alpha(0.85))
@@ -105,6 +108,18 @@ fn primary(state: &State, product: Product, kit: &Kit) -> El {
         rune::text(label)
             .font(kit.ty.body_medium)
             .color(theme::hex("#081317")),
+    )
+    .child(
+        shell::glyph(
+            if state.venture.app(product).installed && product == Product::Bbk {
+                shell::Glyph::Play
+            } else {
+                shell::Glyph::ArrowUpRight
+            },
+            17.0,
+            theme::hex("#081317"),
+        )
+        .a11y_hidden(),
     )
 }
 
@@ -185,7 +200,8 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
             Product::Vigil => state.watch_supported(),
             Product::Venture => false,
         };
-    let hero_height = if width < 680.0 { 192.0 } else { 295.0 };
+    let wide = width >= 680.0;
+    let hero_height = if wide { 366.0 } else { 245.0 };
     let hero = rune::col()
         .key("venture-product-hero")
         .size(width, hero_height)
@@ -194,15 +210,35 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
         .child(
             rune::col()
                 .h_full()
-                .justify_end()
-                .gap(8.0)
-                .padding(18.0)
-                .child(views::quiet(status_text, kit).color(home::accent(product)))
-                .child(views::task_heading(title, kit))
+                .gap(if wide { 13.0 } else { 8.0 })
+                .padding(if wide { 24.0 } else { 16.0 })
+                .child(home::badge(&status_text, home::accent(product), kit))
                 .child(
-                    views::line(summary(product, state.venture.bundled), kit)
-                        .max_w((width * 0.6).max(300.0)),
+                    rune::text(title)
+                        .role("heading")
+                        .font(rune::TextStyle {
+                            size: if wide { 56.0 } else { 38.0 },
+                            line_height: if wide { 60.0 } else { 43.0 },
+                            ..kit.ty.body_medium
+                        })
+                        .color(kit.c.text_base),
                 )
+                .child(
+                    rune::text(summary(product, state.venture.bundled))
+                        .font(rune::TextStyle {
+                            size: if wide { 18.0 } else { 14.0 },
+                            line_height: if wide { 26.0 } else { 19.0 },
+                            ..kit.ty.body
+                        })
+                        .color(kit.c.text_base)
+                        .wrap()
+                        .max_w(if wide {
+                            488.0
+                        } else {
+                            (width - 32.0).max(190.0)
+                        }),
+                )
+                .child(rune::el().grow(1.0))
                 .child(
                     rune::row()
                         .center_y()
@@ -224,8 +260,32 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                                     }
                                 },
                             )
+                            .h(54.0)
+                            .px(18.0)
+                            .radius(11.0)
+                            .fill(theme::hex("#222c3b"))
                         })),
                 ),
+        )
+        .child(
+            shell::icon_button::<State>(
+                "venture-back",
+                "All applications",
+                shell::Glyph::Back,
+                false,
+                home::accent(product),
+                kit,
+                move |state, tx| {
+                    state.venture.hub = None;
+                    state.venture.confirm = None;
+                    state.venture.release_notes_open = false;
+                    tx.scroll_into_view(format!("details-{title}"));
+                    tx.focus(format!("details-{title}"), true);
+                },
+            )
+            .absolute(width - 53.0, 13.0)
+            .fill(theme::hex("#172131"))
+            .radius(9.0),
         );
     let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
     let storage = if packages.peak_bytes > 0 {
@@ -240,38 +300,65 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
         ("Platform", platform.as_str()),
     ];
     let mut body = rune::col()
-        .gap(12.0)
-        .child(views::heading(
-            if app.installed {
-                "Installed package"
-            } else {
-                "Package details"
-            },
-            kit,
-        ))
+        .gap(15.0)
+        .child(
+            rune::row()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    rune::text(if app.installed {
+                        "Installed package"
+                    } else {
+                        "Package details"
+                    })
+                    .font(rune::TextStyle {
+                        size: 22.0,
+                        line_height: 27.0,
+                        ..kit.ty.body_medium
+                    })
+                    .color(kit.c.text_base)
+                    .role("heading"),
+                )
+                .child(rune::el().grow(1.0))
+                .children(
+                    state
+                        .venture
+                        .bundled
+                        .then(|| home::badge("Bundled", home::accent(product), kit)),
+                ),
+        )
         .child(
             rune::row()
                 .flex_wrap()
                 .gap(18.0)
                 .children(metrics.map(|(label, value)| {
                     rune::col()
-                        .min_w(if width < 680.0 { 142.0 } else { 154.0 })
+                        .min_w(if wide { 134.0 } else { 110.0 })
+                        .grow(1.0)
                         .gap(2.0)
                         .child(views::quiet(label, kit))
-                        .child(views::line(value, kit).wrap_anywhere())
+                        .child(
+                            rune::text(value)
+                                .font(rune::TextStyle {
+                                    size: 19.0,
+                                    line_height: 23.0,
+                                    ..kit.ty.body_medium
+                                })
+                                .color(kit.c.text_base)
+                                .wrap_anywhere(),
+                        )
                 })),
         )
+        .child(rune::el().w_full().h(1.0).fill(theme::divider()))
         .child(views::quiet(permissions, kit));
-    if packages.available.is_some() {
-        let source = if state.venture.bundled {
-            "Included with this Nightly".to_owned()
-        } else {
+    if packages.available.is_some() && !state.venture.bundled {
+        body = body.child(views::quiet(
             format!(
                 "Download {:.1} MiB",
                 packages.download_bytes as f64 / 1048576.0
-            )
-        };
-        body = body.child(views::quiet(source, kit));
+            ),
+            kit,
+        ));
     }
     if app.installed && product == Product::Vigil && !can_open_studio {
         body = body.child(views::quiet(
@@ -315,17 +402,30 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                     (!stage_only(state, product))
                         .then(|| operation(product, Operation::Rollback, "Roll back", kit)),
                 )
-                .child(button::<State>(
-                    "venture-remove",
-                    "Remove",
-                    kit,
-                    |state, tx| {
+                .child(
+                    button::<State>("venture-remove", "Remove", kit, |state, tx| {
                         state.venture.review_packs = false;
                         state.venture.confirm = Some(Operation::Uninstall);
                         tx.focus("venture-keep", true);
                         tx.scroll_into_view("venture-removal");
-                    },
-                )),
+                    })
+                    .fill(theme::hex("#231b26")),
+                )
+                .child(rune::el().grow(1.0))
+                .children((!packages.notes.is_empty()).then(|| {
+                    button::<State>(
+                        "venture-release-notes",
+                        "Release notes",
+                        kit,
+                        |state, tx| {
+                            state.venture.release_notes_open = !state.venture.release_notes_open;
+                            if state.venture.release_notes_open {
+                                tx.scroll_into_view("venture-release-notes-content");
+                            }
+                        },
+                    )
+                    .expanded(state.venture.release_notes_open)
+                })),
         );
         if state.venture.confirm == Some(Operation::Uninstall) {
             body = body.child(rune::col().key("venture-removal").gap(8.0)
@@ -349,52 +449,61 @@ fn hub(state: &State, product: Product, kit: &Kit, prefs: ViewPreferences, width
                 move |state, _| state.migrate_bbk(rollback)).self_start())
             .children(state.venture.migration_status.as_ref().map(|status| views::quiet(status.clone(), kit)));
     }
-    body = body.child(
-        button::<State>(
-            "venture-product-settings",
-            "Package settings",
-            kit,
-            move |state, _| state.open_product_settings(product),
-        )
-        .self_start(),
-    );
-    if !packages.notes.is_empty() {
-        body = body
-            .child(views::heading("Release notes", kit))
-            .child(views::line(packages.notes.clone(), kit).wrap_anywhere());
+    let settings = button::<State>(
+        "venture-product-settings",
+        "Package settings",
+        kit,
+        move |state, _| state.open_product_settings(product),
+    )
+    .self_start();
+    if state.venture.release_notes_open && !packages.notes.is_empty() {
+        body = body.child(
+            views::line(packages.notes.clone(), kit)
+                .wrap_anywhere()
+                .key("venture-release-notes-content"),
+        );
     }
     rune::col()
-        .gap(12.0)
-        .child(
-            button::<State>("venture-back", "All applications", kit, move |state, tx| {
-                state.venture.hub = None;
-                state.venture.confirm = None;
-                tx.scroll_into_view(format!("details-{title}"));
-                tx.focus(format!("details-{title}"), true);
-            })
-            .self_start(),
-        )
         .child(hero)
-        .child(material::glass_panel(body.padding(16.0), prefs))
+        .child(
+            material::glass_panel(body.padding(23.0), prefs)
+                .radius(14.0)
+                .fill(theme::hex("#141b29")),
+        )
+        .child(settings)
 }
 
 fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     let mut list = rune::col()
         .gap(12.0)
         .child(views::task_heading("Downloads", kit))
-        .child(views::quiet(
-            state
-                .venture
-                .preferences
-                .channel
-                .as_deref()
-                .map(|channel| format!("Release channel · {channel}"))
-                .unwrap_or_else(|| "Release channel unavailable".into()),
+        .child(views::line(
+            "Manage local app packages and optional runtime packs.",
             kit,
         ));
-    for product in [Product::Venture, Product::Bbk, Product::Vigil] {
+    for product in [Product::Bbk, Product::Vigil, Product::Venture] {
         let app = state.venture.app(product);
         let core = product == Product::Venture;
+        if core
+            && app.busy.is_none()
+            && app.failed.is_none()
+            && !app.paused
+            && app.status.staged.is_none()
+            && !app.status.update_available()
+        {
+            continue;
+        }
+        let progress_active = matches!(
+            app.busy,
+            Some(Operation::Install | Operation::Update | Operation::Resume | Operation::Repair)
+        );
+        let show_install = !core
+            && !app.installed
+            && app.busy.is_none()
+            && app.failed.is_none()
+            && app.status.available.is_some()
+            && app.status.staged.is_none()
+            && !app.paused;
         let title = if core {
             "Venture + Workstation"
         } else {
@@ -408,7 +517,7 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
         let mut row = rune::col()
             .key(format!("venture-download-package-{product:?}"))
             .gap(7.0)
-            .padding(14.0)
+            .padding(22.0)
             .child(
                 rune::row()
                     .center_y()
@@ -418,12 +527,57 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                         22.0,
                         home::accent(product),
                     ))
-                    .child(views::heading(title, kit))
-                    .child(rune::el().grow(1.0))
-                    .children(app.status.staged.is_none().then(|| {
-                        views::quiet(status(app), kit)
-                            .max_w(250.0)
-                            .color(home::accent(product))
+                    .child(
+                        rune::col()
+                            .gap(3.0)
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .child(
+                                rune::text(title)
+                                    .font(rune::TextStyle {
+                                        size: 19.0,
+                                        line_height: 24.0,
+                                        ..kit.ty.body_medium
+                                    })
+                                    .color(kit.c.text_base)
+                                    .wrap(),
+                            )
+                            .children(show_install.then(|| views::quiet("Available", kit))),
+                    )
+                    .children((app.status.staged.is_none() && !show_install).then(|| {
+                        if app.failed.is_some() {
+                            views::quiet(status(app), kit).max_w(240.0)
+                        } else {
+                            home::badge(
+                                &status(app),
+                                if progress_active {
+                                    home::accent(Product::Venture)
+                                } else {
+                                    home::accent(product)
+                                },
+                                kit,
+                            )
+                        }
+                    }))
+                    .children(show_install.then(|| {
+                        let ink = theme::hex("#081317");
+                        home::action(
+                            &format!("{title}-Install"),
+                            "Install",
+                            kit,
+                            move |state, _| {
+                                state.app_operation(product, Operation::Install);
+                            },
+                        )
+                        .h(44.0)
+                        .min_w(124.0)
+                        .center()
+                        .gap(14.0)
+                        .radius(10.0)
+                        .fill(home::accent(product))
+                        .hover(theme::hex("#d3f8f3"))
+                        .child(rune::text("Install").font(kit.ty.body_medium).color(ink))
+                        .child(shell::glyph(shell::Glyph::ArrowUpRight, 15.0, ink).a11y_hidden())
                     })),
             )
             .children(core.then(|| {
@@ -432,37 +586,28 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     kit,
                 )
             }))
-            .children(installed.map(|version| views::quiet(format!("Installed {version}"), kit)))
             .children(
-                app.status
-                    .available
-                    .as_deref()
-                    .map(|version| views::quiet(format!("Available {version}"), kit)),
+                core.then(|| {
+                    installed.map(|version| views::quiet(format!("Installed {version}"), kit))
+                })
+                .flatten(),
             );
-        if let Some(version) = &app.status.bundled_version {
+        if let Some(version) = app
+            .status
+            .bundled_version
+            .as_ref()
+            .filter(|_| !progress_active && !show_install)
+        {
             row = row.child(views::quiet(
                 format!("Included with this installer · {version}"),
                 kit,
             ));
         }
-        if app.status.download_bytes > 0 || app.status.peak_bytes > 0 {
-            row = row.child(views::quiet(
-                format!(
-                    "{:.1} MiB to download · {:.1} MiB of working storage",
-                    app.status.download_bytes as f64 / 1048576.0,
-                    app.status.peak_bytes as f64 / 1048576.0,
-                ),
-                kit,
-            ));
-        }
-        if !app.status.notes.is_empty() {
-            row = row.child(views::quiet(&app.status.notes, kit));
-        }
         let refreshed = i64::try_from(app.status.refreshed_at)
             .ok()
             .filter(|epoch| *epoch > 0)
             .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0));
-        if let Some(time) = refreshed {
+        if let Some(time) = refreshed.filter(|_| core || app.failed.is_some()) {
             row = row.child(views::quiet(
                 format!("Checked {}", time.format("%d %b, %H:%M UTC")),
                 kit,
@@ -475,21 +620,58 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     .child(operation(product, Operation::Resume, "Resume", kit))
                     .child(operation(product, Operation::Cancel, "Cancel", kit)),
             );
-        } else if matches!(
-            app.busy,
-            Some(Operation::Install | Operation::Update | Operation::Resume | Operation::Repair)
-        ) {
+        } else if progress_active {
             let progress = (app.status.fraction.clamp(0.0, 1.0) * 100.0) as u64;
+            let total = app.status.download_bytes as f64 / 1048576.0;
             row = row
-                .children(fleetworks_ui::chart::share_bar(
-                    &format!("{}-progress", name(product)),
-                    "Download",
-                    ["percent complete", "percent remaining"],
-                    progress,
-                    100,
+                .child(views::line(
+                    match app.busy {
+                        Some(Operation::Repair) => "Repairing package",
+                        Some(Operation::Update) => "Downloading update",
+                        _ => "Downloading package",
+                    },
                     kit,
                 ))
-                .child(views::quiet(format!("{progress}%"), kit).self_end())
+                .child(
+                    fleetworks_ui::chart::proportional_bar::<State>(
+                        &format!("{}-progress", name(product)),
+                        "Download",
+                        &[
+                            fleetworks_ui::chart::Segment {
+                                key: "included",
+                                label: "percent complete",
+                                count: progress,
+                                color: home::accent(Product::Venture),
+                                activate: None,
+                            },
+                            fleetworks_ui::chart::Segment {
+                                key: "other",
+                                label: "percent remaining",
+                                count: 100 - progress,
+                                color: theme::hex("#354256"),
+                                activate: None,
+                            },
+                        ],
+                        kit,
+                    )
+                    .clip_rounded(5.0),
+                )
+                .child(
+                    rune::row()
+                        .center_y()
+                        .gap(8.0)
+                        .children((total > 0.0).then(|| {
+                            views::quiet(
+                                format!(
+                                    "{:.1} MiB of {total:.1} MiB",
+                                    total * progress as f64 / 100.0
+                                ),
+                                kit,
+                            )
+                        }))
+                        .child(rune::el().grow(1.0))
+                        .child(views::line(format!("{progress}%"), kit)),
+                )
                 .children(
                     (!state.venture.bundled
                         || core
@@ -539,10 +721,12 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 "Update"
             };
             row = row.child(operation(product, Operation::Update, label, kit).self_start());
-        } else if !core && !app.installed && app.busy.is_none() && app.status.available.is_some() {
-            row = row.child(operation(product, Operation::Install, "Install", kit).self_start());
         }
-        list = list.child(material::glass_panel(row, prefs));
+        list = list.child(
+            material::glass_panel(row, prefs)
+                .radius(13.0)
+                .fill(theme::hex("#141c2b")),
+        );
     }
     if state.venture.bundled {
         list = list.child(material::glass_panel(
@@ -558,16 +742,21 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
             prefs,
         ));
     } else {
-        list = list.child(material::glass_panel(
-            super::packs::panel(state, kit).padding(14.0),
-            prefs,
-        ));
+        list = list.child(
+            material::glass_panel(super::packs::panel(state, kit).padding(24.0), prefs)
+                .radius(13.0)
+                .fill(theme::hex("#141c2b")),
+        );
     }
     list.child(
         button::<State>("venture-check", "Check for updates", kit, |state, _| {
             state.refresh_venture_catalog()
         })
-        .self_end(),
+        .self_end()
+        .h(43.0)
+        .px(19.0)
+        .radius(10.0)
+        .fill(theme::hex("#222b3b")),
     )
 }
 
@@ -633,12 +822,19 @@ fn inbox(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
         .filter(|(_, description)| query.is_empty() || description.to_lowercase().contains(&query));
     let mut body = rune::col()
         .gap(10.0)
+        .child(material::glass_control(
+            crate::inbox::notification_search(state)
+                .build(kit)
+                .key("inbox-filter")
+                .w_full(),
+            prefs,
+        ))
         .child(
             rune::row()
                 .center_y()
                 .gap(8.0)
                 .child(
-                    views::heading("Inbox", kit)
+                    views::line("Notifications", kit)
                         .role("heading")
                         .grow(1.0)
                         .min_w(0.0),
@@ -653,13 +849,6 @@ fn inbox(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                     .label("Mark all Inbox notices read")
                 })),
         )
-        .child(material::glass_control(
-            crate::inbox::notification_search(state)
-                .build(kit)
-                .key("inbox-filter")
-                .w_full(),
-            prefs,
-        ))
         .children(connected.then(|| crate::inbox::notification_rows(state, kit, prefs)))
         .children(
             (!connected)
@@ -728,19 +917,21 @@ pub(crate) fn view(
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640.0, 480.0]);
     let rail_width = shell::rail_width(width);
     let active_drawer = context_mode(state);
-    let mut context_width = chrome::EDGE_WIDTH;
+    let edge_width = chrome::edge_width(width);
+    let mut context_width = edge_width;
     let mut edge = None;
     if let Some(mode) = active_drawer {
         let body = match mode {
             Drawer::Inbox => views::scroll(inbox(state, kit, prefs), "venture-context-content"),
             Drawer::Assistant => assistant(state, cx, kit, prefs),
         };
-        let context = chrome::context_panel(state, body, mode, kit, prefs);
+        let dock_width = chrome::dock_width(width);
+        let context = chrome::context_panel(state, body, mode, dock_width, kit, prefs);
         if width >= 960.0 {
-            context_width = chrome::DOCK_WIDTH;
+            context_width = dock_width;
             edge = Some(context);
         } else {
-            edge = Some(rune::el().w(chrome::EDGE_WIDTH).min_w(chrome::EDGE_WIDTH));
+            edge = Some(rune::el().w(edge_width).min_w(edge_width));
             layers.push(
                 context
                     .pin(None, Some(8.0), Some(8.0), Some(8.0))
@@ -750,12 +941,12 @@ pub(crate) fn view(
             );
         }
     }
-    let main_width = (width - rail_width - context_width - 40.0).max(240.0);
+    let main_width = (width - rail_width - context_width - 40.0).clamp(240.0, 1046.0);
     let main = match state.venture.tab {
         Tab::Home => home::applications(state, kit, main_width, height),
         Tab::Apps => match state.venture.hub {
             Some(product) => hub(state, product, kit, prefs, main_width),
-            None => home::library(state, kit, main_width),
+            None => home::library(state, kit, main_width, height),
         },
         Tab::Downloads => downloads(state, kit, prefs),
     };
@@ -773,11 +964,15 @@ pub(crate) fn view(
     rune::row()
         .w_full()
         .h_full()
-        .fill(theme::hex("#0B1117").alpha(if prefs.matte() { 1.0 } else { 0.78 }))
+        .fill(theme::hex("#080e1e").alpha(if prefs.matte() { 1.0 } else { 0.93 }))
         .children((!prefs.matte() && width >= 960.0).then(|| {
             shell::artwork(background, width - rail_width, height)
                 .absolute(rail_width, 0.0)
-                .opacity(0.12)
+                .opacity(if destination == Destination::Home {
+                    0.29
+                } else {
+                    0.20
+                })
         }))
         .child(shell::product_rail::<State>(
             destination,
@@ -798,9 +993,23 @@ pub(crate) fn view(
                     height,
                     destination,
                 ))
-                .child(rune::el().w_full().h(1.0).fill(theme::divider()))
-                .child(chrome::tabs(state, kit).pt(8.0))
-                .child(views::scroll(main, "venture-main")),
+                .child(
+                    rune::row()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(
+                            rune::col()
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .items_center()
+                                .child(chrome::tabs(state, kit).w(main_width + 40.0).pt(8.0))
+                                .child(views::scroll(main, "venture-main").w(main_width + 40.0)),
+                        )
+                        .child(edge.unwrap_or_else(|| {
+                            chrome::context_rail(state, edge_width, kit, prefs)
+                        })),
+                ),
         )
-        .child(edge.unwrap_or_else(|| chrome::context_rail(state, kit, prefs)))
 }

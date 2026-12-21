@@ -330,17 +330,28 @@ fn import_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit:
         .w_full()
         .gap(10.0)
         .child(
-            rune::col()
+            rune::row()
                 .w_full()
-                .gap(4.0)
-                .child(data_header(
-                    state,
-                    "Import CSV",
-                    &icons::PAPERCLIP,
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(180.0)
+                        .gap(4.0)
+                        .child(crate::views::task_heading("Import CSV", kit))
+                        .child(
+                            quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap(),
+                        ),
+                )
+                .child(back_button(
+                    state.analysis_data_back_label(),
+                    "analysis-data-back",
+                    State::close_analysis_data,
                     preferences,
                     kit,
-                ))
-                .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap()),
+                )),
         )
         .child(panel(file, preferences));
     if let Some(error) = &csv.error {
@@ -448,7 +459,18 @@ fn import_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit:
             )
             .key("analysis-import-progress")
         }))
-        .child(rune::spacer())
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .children((wide && !csv.uploading).then(|| {
+                    quiet(
+                        "Confirm the file and detected columns before importing.",
+                        kit,
+                    )
+                    .wrap()
+                })),
+        )
         .child(if csv.uploading {
             ActionButton::new("Cancel import")
                 .key("analysis-import-cancel")
@@ -933,7 +955,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 kit,
             );
             if profile.status == RunStatus::Completed {
-                body = body.child(profile_stages(kit)).child(guide::view(
+                body = body.child(profile_stages(compact, kit)).child(guide::view(
                     state,
                     profile,
                     compact,
@@ -973,26 +995,62 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
     }
 }
 
-fn profile_stages(kit: &Kit) -> El {
-    rune::row()
+fn profile_stages(compact: bool, kit: &Kit) -> El {
+    let mut rail = rune::row()
+        .key("analysis-profile-stages")
         .w_full()
-        .gap(8.0)
-        .flex_wrap()
+        .center_y()
+        .gap(if compact { 4.0 } else { 10.0 })
         .role("group")
-        .label("Guided analysis stages")
-        .children(
-            [
-                ("Ingest", Some(&icons::CHECK), StatusTone::Ok, "Complete"),
-                ("Understand", None, StatusTone::Accent, "Current"),
-                ("Explore", None, StatusTone::Neutral, "Next"),
-                ("Verify", None, StatusTone::Neutral, "After exploration"),
-                ("Products", None, StatusTone::Neutral, "After verification"),
-            ]
-            .map(|(stage, icon, tone, status)| {
-                ui_components::status_pill(stage, icon, tone, kit)
-                    .label(format!("{stage} · {status}"))
-            }),
-        )
+        .label("Guided analysis stages");
+    for (index, (name, status, tone)) in [
+        ("Ingest", "Complete", StatusTone::Ok),
+        ("Understand", "Current", StatusTone::Accent),
+        ("Explore", "Next", StatusTone::Neutral),
+        ("Verify", "After exploration", StatusTone::Neutral),
+        ("Products", "After verification", StatusTone::Neutral),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            rail = rail.child(
+                rune::el()
+                    .h(1.0)
+                    .grow(1.0)
+                    .fill(kit.c.border_base)
+                    .a11y_hidden(),
+            );
+        }
+        let badge = rune::row()
+            .size(24.0, 24.0)
+            .center()
+            .radius(12.0)
+            .fill(tone.bg())
+            .border(1.0, tone.border());
+        let badge = if index == 0 {
+            badge.child(rune::icon(&icons::CHECK, 13.0).color(tone.fg()))
+        } else {
+            badge.child(
+                rune::text((index + 1).to_string())
+                    .font(kit.ty.small_medium)
+                    .color(tone.fg()),
+            )
+        };
+        let step = if compact {
+            rune::col().center()
+        } else {
+            rune::row().center_y()
+        };
+        rail = rail.child(
+            step.role("status")
+                .label(format!("{name} · {status}"))
+                .gap(if compact { 4.0 } else { 7.0 })
+                .child(badge.a11y_hidden())
+                .child(quiet(name, kit).color(tone.fg()).a11y_hidden()),
+        );
+    }
+    rail
 }
 
 fn opening_job(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1053,34 +1111,46 @@ pub(crate) fn pinned_product_workspace(
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let (_, body, pickers) = product_layout(state, cx, preferences, kit, true)?;
+    let modal = state.analysis.product_modal.as_ref()?;
     layers.extend(pickers);
-    let back = "Back to Studio";
     Some(
         rune::col()
             .key("studio-pinned-result")
             .min_w(0.0)
             .min_h(0.0)
             .w_full()
-            .gap(8.0)
-            .px(12.0)
+            .gap(10.0)
+            .px(20.0)
+            .pt(10.0)
+            .on_key(|state: &mut State, event, tx| {
+                if event.key != rune::Key::Escape || event.mods != rune::Mods::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    state.dismiss_analysis_output(tx);
+                }
+                true
+            })
             .child(
                 rune::row()
+                    .w_full()
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
                     .child(
-                        ActionButton::new(back)
-                            .key("studio-pinned-result-back")
-                            .icon(&icons::CHEVRON_LEFT)
-                            .on_press(State::close_analysis_output)
-                            .build(kit, preferences, None),
+                        crate::views::task_heading(&modal.title, kit)
+                            .key("studio-pinned-result-title")
+                            .grow(1.0)
+                            .min_w(130.0)
+                            .focusable(true)
+                            .focus_ring(2.0, 2.0, kit.c.border_focus),
                     )
                     .child(
-                        heading("Analysis result", kit)
-                            .key("studio-pinned-result-title")
-                            .focusable(true)
-                            .focus_ring(2.0, 2.0, kit.c.border_focus)
-                            .role("heading"),
+                        ActionButton::new("Back to Studio")
+                            .key("studio-pinned-result-back")
+                            .icon(&icons::CHEVRON_LEFT)
+                            .on_press_tx(State::dismiss_analysis_output)
+                            .build(kit, preferences, None),
                     ),
             )
             .child(body),
@@ -1104,12 +1174,12 @@ fn product_layout(
         .unwrap_or([shell_width, shell_height - 55.0]);
     let has_inspector = modal.view == ProductView::Evidence;
     let width = if inline {
-        (workspace_width - 24.0).max(240.0)
+        (workspace_width - 40.0).max(240.0)
     } else {
         (shell_width - 36.0).clamp(240.0, 760.0)
     };
     let body_height = if inline {
-        (workspace_height - 52.0).max(180.0)
+        (workspace_height - 68.0).max(140.0)
     } else {
         (shell_height - 112.0).clamp(156.0, 660.0)
     };
@@ -1173,7 +1243,7 @@ fn product_layout(
             }
             if run.findings.is_empty() {
                 content = content.child(quiet("No saved findings for this run.", kit));
-            } else if !has_inspector || inline {
+            } else if !has_inspector {
                 content = content.child(product_overview(
                     state,
                     run,
@@ -1212,7 +1282,13 @@ fn product_layout(
         Some(inspector) if !inline => inspector.h(body_height),
         evidence => {
             let body = content.children(evidence);
-            crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height)
+            let scroll =
+                crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height);
+            if inline {
+                material::glass_panel(scroll, preferences)
+            } else {
+                scroll
+            }
         }
     };
     Some((width, body, pickers))
@@ -1459,11 +1535,12 @@ fn product_overview(
     let follow_up = state
         .analysis_finding_assistant_source(run, finding)
         .map(|_| {
-            ActionButton::new("Ask Assistant about this finding")
+            ActionButton::new("Ask Assistant")
                 .key(analysis::ASK_PRODUCT)
                 .icon(&icons::ASSISTANT_EXPLAIN)
                 .on_press_tx(move |state: &mut State, tx| state.open_review_assistant(index, tx))
                 .build(kit, preferences, None)
+                .label("Ask Assistant about this finding")
         });
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
@@ -1555,13 +1632,40 @@ fn product_overview(
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
     }
-    let has_actions = supplement.is_some() || !finding.evidence.is_empty() || follow_up.is_some();
-    if has_actions {
-        summary = summary.child(actions.children(follow_up));
+    let has_evidence_actions = supplement.is_some() || !finding.evidence.is_empty();
+    let inline = state.analysis_pinned_product_visible();
+    if inline && has_evidence_actions {
+        summary = summary.child(panel(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .gap(4.0)
+                        .child(heading("Evidence", kit).role("heading"))
+                        .children(
+                            finding_coverage(run.lens, finding)
+                                .map(|label| quiet(label, kit).wrap()),
+                        ),
+                )
+                .child(actions),
+            preferences,
+        ));
+    } else if has_evidence_actions || (!inline && follow_up.is_some()) {
+        summary = summary.child(actions.children((!inline).then_some(follow_up.clone()).flatten()));
     }
     summary = summary
         .children(navigation)
         .child(brief::closing(finding, run.lens, mark, kit))
+        .children(
+            inline
+                .then(|| follow_up.map(|action| rune::row().w_full().justify_end().child(action)))
+                .flatten(),
+        )
         .child(crate::studio_workspace::review_action(
             state,
             run,

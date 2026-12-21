@@ -459,15 +459,29 @@ mod tests {
 
     #[test]
     fn scope_review_displays_only_selected_sources_without_starting() {
-        let mut state = fixture(Screen::Current);
-        state.network = false;
-        state.confirmation = Some(Confirm::Scope);
-        let mut runtime = Runtime::new(state, view::view, (640.0, 480.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("watch-scope-files").is_some());
-        assert!(runtime.find("watch-scope-network").is_none());
-        assert!(runtime.find("watch-cancel").is_some());
-        assert!(!runtime.state.reply.as_ref().unwrap().snapshot.enabled);
+        for size in [(640.0, 480.0), (1440.0, 844.0)] {
+            let mut state = fixture(Screen::Current);
+            state.network = false;
+            state.confirmation = Some(Confirm::Scope);
+            let mut runtime = Runtime::new(state, view::view, size, Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            runtime.frame(0.1);
+            assert!(runtime.find("watch-scope-files").is_some());
+            assert!(runtime.find("watch-scope-network").is_none());
+            assert!(runtime.find("watch-cancel").is_some());
+            if size.0 > 810.0 {
+                let (x, y) = runtime
+                    .find("watch-files")
+                    .expect("visible background tabs");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.2);
+                assert!(runtime.state.screen == Screen::Current);
+                assert!(matches!(runtime.state.confirmation, Some(Confirm::Scope)));
+            }
+            assert!(!runtime.state.reply.as_ref().unwrap().snapshot.enabled);
+        }
     }
 
     #[test]

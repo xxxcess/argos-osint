@@ -1456,6 +1456,7 @@ impl State {
                 if scene != "published-option" {
                     self.analysis.expanded.insert(0);
                     let evidence = scene == "product-evidence";
+                    self.analysis.product_inline = scene == "product-change";
                     self.analysis.product_modal = Some(ProductModal {
                         title: DatasetProduct::new(lens, ProductStatus::Available, String::new())
                             .title,

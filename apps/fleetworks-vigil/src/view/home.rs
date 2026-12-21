@@ -6,7 +6,7 @@ use rune::{El, Key, Mods, TextStyle, Tx};
 
 use super::{
     hex, kit, note, panel, request, title, Action, Confirm, Screen, WatchState, WindowReply,
-    WindowRequest, STATUS_WARN, SURFACE_RAISED, TEXT_PRIMARY, TEXT_SECONDARY,
+    WindowRequest, CARD_EDGE, MINT, STATUS_WARN, SURFACE_RAISED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub(super) const RECENT: usize = 3;
@@ -66,6 +66,31 @@ pub(super) fn primary(
     action(body, key, caption, activate)
 }
 
+pub(super) fn secondary(
+    key: &str,
+    caption: &str,
+    glyph: Glyph,
+    activate: impl Fn(&mut WatchState, &mut Tx) + 'static,
+) -> El {
+    action(
+        rune::row()
+            .min_h(42.0)
+            .px(14.0)
+            .gap(10.0)
+            .center()
+            .radius(8.0)
+            .fill(hex("#1A2735"))
+            .border(1.0, hex(CARD_EDGE))
+            .hover(hex("#253D4D"))
+            .press(hex("#2B4855"))
+            .child(super::label(caption, TEXT_PRIMARY).font(TextStyle::new(13.0, 650.0)))
+            .child(shell::glyph(glyph, 15.0, hex(MINT))),
+        key,
+        caption,
+        activate,
+    )
+}
+
 pub(super) fn monitoring(state: &WatchState, reply: &WindowReply, compact: bool) -> Option<El> {
     if reply.owned {
         let stop = |s: &mut WatchState, _: &mut Tx| s.send(WindowRequest::Stop);
@@ -80,7 +105,7 @@ pub(super) fn monitoring(state: &WatchState, reply: &WindowReply, compact: bool)
                 stop,
             )
         } else {
-            primary("watch-stop", "Stop Vigil", Glyph::Stop, stop)
+            secondary("watch-stop", "Stop Vigil", Glyph::Stop, stop)
         });
     }
     if reply.maintenance
@@ -128,7 +153,7 @@ impl Cover {
             height: if compact {
                 height.clamp(290.0, 350.0)
             } else {
-                216.0
+                220.0
             },
             compact,
         }
@@ -148,11 +173,6 @@ impl Cover {
         } else {
             42.0
         };
-        let art_width = if self.compact {
-            self.width
-        } else {
-            self.width * 0.63
-        };
         let mut content = rune::col()
             .size(
                 if self.compact {
@@ -167,7 +187,7 @@ impl Cover {
             .justify_end()
             .gap(9.0)
             .child(
-                rune::text("LOCAL SECURITY AWARENESS")
+                rune::text("LOCAL ACTIVITY")
                     .font(TextStyle {
                         tracking: 1.6,
                         ..TextStyle::new(11.0, 700.0)
@@ -201,8 +221,8 @@ impl Cover {
             .fill(hex(SURFACE_RAISED))
             .border(1.0, hex("#263947"))
             .child(
-                shell::hero(Glyph::Vigil, art_width, self.height)
-                    .absolute(self.width - art_width, 0.0)
+                shell::hero(Glyph::Vigil, self.width, self.height)
+                    .absolute(0.0, 0.0)
                     .inert()
                     .a11y_hidden(),
             )
@@ -365,12 +385,16 @@ pub(super) fn connected(
 pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
     let mut cover = Cover::new(size[0], size[1]);
     if !cover.compact {
-        cover.height = 238.0;
+        cover.height = 288.0;
     }
     let (status, caption, button) = if state.unregistered {
         (
             "Offline",
-            "Monitoring is off",
+            if cover.compact {
+                "Monitoring is off"
+            } else {
+                "Monitoring is off.\nThis window collects nothing and cannot read saved observations."
+            },
             Some(primary(
                 "watch-venture",
                 "Return to Venture",
@@ -402,10 +426,13 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
     };
     let aside = if state.unregistered {
         panel()
+            .gap(15.0)
             .child(title("Connect through Venture"))
-            .child(note(
-                "This window collects nothing and cannot read saved observations.",
-            ))
+            .children(
+                cover.compact.then(|| {
+                    note("This window collects nothing and cannot read saved observations.")
+                }),
+            )
             .child(step(
                 1,
                 "Start Embedded",
@@ -426,17 +453,30 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
             .child(title("Workspace access"))
             .child(note("Open Venture, connect the matching Embedded workspace and check activity access. Collection requires fresh confirmation after a disconnect."))
     };
-    let aside = aside.child(
-        super::button("watch-open-workstation", "Open Workstation", |s, _| {
+    let workstation = secondary(
+        "watch-open-workstation",
+        "Open Workstation",
+        Glyph::ArrowUpRight,
+        |s, _| {
             s.venture(Action::Workstation);
-        })
-        .self_start(),
+        },
     );
+    let aside = aside.child(if cover.compact {
+        workstation.self_start()
+    } else {
+        workstation.self_end()
+    });
     let hero = cover.render(status, caption, button);
     if cover.compact {
         cover.split(hero, aside)
     } else {
-        super::stack().gap(14.0).child(hero).child(aside)
+        super::stack()
+            .gap(14.0)
+            .child(hero)
+            .child(aside)
+            .children(state.unregistered.then(|| {
+                note("Live activity is unavailable until the Embedded workspace is connected and authorized.").self_end()
+            }))
     }
 }
 

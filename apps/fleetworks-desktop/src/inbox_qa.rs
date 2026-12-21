@@ -4817,6 +4817,8 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
             .label("Question for the Inbox assistant")
             .placeholder(if ready && product {
                 "Ask about this product"
+            } else if ready && inline && state.inbox_contextual_surface() {
+                "Ask a follow-up…"
             } else if ready || qa.displayed_active().is_some() {
                 "Ask a question"
             } else {
@@ -4873,6 +4875,13 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                 .build(kit, preferences, None)
         })
     };
+    let attached_job = !product
+        && inline
+        && input.is_some()
+        && qa
+            .source
+            .as_ref()
+            .is_some_and(|source| source.reference.kind == ChatSourceKind::Job);
     let message_row = rune::row()
         .w_full()
         .gap(7.0)
@@ -4914,7 +4923,12 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         };
         content = content.children(guidance.map(|text| hint(text, kit)));
     }
-    footer_layer(content.child(message_row), preferences)
+    footer_layer(
+        content
+            .children(attached_job.then(|| hint("Ask about this job", kit)))
+            .child(message_row),
+        preferences,
+    )
 }
 
 fn remove_source_button(kind: ChatSourceKind, label: &str, disabled: bool, kit: &Kit) -> El {

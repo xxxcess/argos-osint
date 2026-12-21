@@ -425,11 +425,17 @@ pub(super) fn view(
         {
             actions.extend(super::settings_action(state, kit, preferences));
         }
-        inline_issue(heading, &description, tone, actions, kit).children(
+        let worker_failed = worker.is_some();
+        let issue = inline_issue(heading, &description, tone, actions, kit).children(
             worker
                 .filter(|_| qa.details_open)
                 .map(|problem| centered_text(problem.details, kit).key(super::DETAILS)),
-        )
+        );
+        if worker_failed && state.inbox_uses_inline_assistant() {
+            crate::material::glass_panel(issue.padding(12.0).radius(10.0), preferences)
+        } else {
+            issue
+        }
     });
     let thread_status = super::threads::conversation_status(state, kit);
     if !submitted && issue.is_none() && in_progress.is_none() && thread_status.is_none() {

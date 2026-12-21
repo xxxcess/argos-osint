@@ -538,6 +538,7 @@ fn progress(
     let has_next_lens = can_choose_next_lens(state, exploration);
     let preview_next = !historical && lessons::follow_up_lenses(snapshot).next().is_some();
     let can_cancel = !historical && state.analysis_can_cancel(run.status);
+    let verifying = !historical && selected == Phase::Verify && can_cancel && reviewing.is_none();
     let can_restart = !historical
         && !has_next_lens
         && !crate::analysis::active(run)
@@ -719,18 +720,60 @@ fn progress(
         .key("analysis-studio-workspace")
         .w_full()
         .min_w(0.0)
-        .child(stage);
+        .child(stage)
+        .children(verifying.then(|| {
+            rune::row()
+                .key("analysis-runbook-footer")
+                .w_full()
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    ActionButton::new("Explore")
+                        .key("analysis-runbook-back")
+                        .icon(&icons::CHEVRON_LEFT)
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.select_analysis_stage(Phase::Explore, tx)
+                        })
+                        .build(kit, preferences, None),
+                )
+                .child(
+                    quiet("Verification in progress", kit)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    ActionButton::new("Products")
+                        .key("analysis-runbook-products")
+                        .disabled(true)
+                        .build(kit, preferences, None),
+                )
+        }));
     let title = rune::col()
         .min_w(146.0)
         .grow(1.0)
         .gap(3.0)
-        .child(title_label(&exploration.source_title, kit))
+        .child(if verifying {
+            crate::views::task_heading("Analysis runbook", kit)
+        } else {
+            title_label(&exploration.source_title, kit)
+        })
         .child(
             quiet(
                 format!(
                     "{} · {} · Revision {}",
-                    count_label(snapshot.context.rows_profiled, "row"),
-                    count_label(snapshot.context.observed_fields.len() as u64, "field"),
+                    if verifying {
+                        exploration.source_title.clone()
+                    } else {
+                        count_label(snapshot.context.rows_profiled, "row")
+                    },
+                    if verifying {
+                        run.lens.label().to_owned()
+                    } else {
+                        count_label(snapshot.context.observed_fields.len() as u64, "field")
+                    },
                     run.scope.revision
                 ),
                 kit,
@@ -826,7 +869,38 @@ fn progress(
             if can_cancel {
                 live_actions = live_actions.child(cancel_action(exploration, preferences, kit));
             }
-            live_actions.children(automatic_action(state, exploration, preferences, kit))
+            let actions =
+                live_actions.children(automatic_action(state, exploration, preferences, kit));
+            if verifying {
+                let read_progress = run
+                    .receipts
+                    .iter()
+                    .find(|receipt| {
+                        receipt.stage == Stage::Verify && receipt.status == StageStatus::Running
+                    })
+                    .and_then(|receipt| receipt.rows_total.map(|total| (receipt.rows_read, total)))
+                    .and_then(|(read, total)| {
+                        fleetworks_contracts::progress_percentage(read, total)
+                            .map(|percent| (read, total, percent))
+                    });
+                super::panel(
+                    rune::col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(actions)
+                        .children(read_progress.map(|(read, total, percent)| {
+                            rune_kit::Progress::new(Some(read as f32 / total as f32))
+                                .label(format!("{percent}% read for verification"))
+                                .build(kit)
+                                .key("analysis-runbook-read-progress")
+                                .label(format!("{percent}% read for verification"))
+                                .a11y_value(format!("{percent}%"))
+                        })),
+                    preferences,
+                )
+            } else {
+                actions
+            }
         };
         if exploration.studio.show_menu {
             super::panel(menu, preferences)
@@ -1526,9 +1600,7 @@ fn finding_step(
     let review = || crate::studio_workspace::review_action(state, run, finding, preferences, kit);
     let method = || details(exploration, snapshot, kit);
 
-    if phase == Phase::Verify {
-        content = content.child(lessons::verification(snapshot, finding, width, kit));
-    } else {
+    if phase != Phase::Verify {
         if width >= 540.0 && view.filter.is_none() && !view.compare_counts && !view.table {
             content = content.children(
                 finding
@@ -1603,6 +1675,46 @@ fn finding_step(
             }
         })
         .build(kit, preferences, None);
+    if phase == Phase::Verify {
+        let side_by_side = width >= 740.0 && !expanded;
+        let coverage_width = if side_by_side {
+            (width - 20.0) * 0.64 - 20.0
+        } else {
+            width
+        };
+        let verification = lessons::verification(snapshot, finding, coverage_width, kit);
+        if side_by_side {
+            return content
+                .child(
+                    rune::row()
+                        .w_full()
+                        .gap(10.0)
+                        .items_start()
+                        .child(
+                            super::panel(verification, preferences)
+                                .grow(1.66)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            super::panel(
+                                rune::col()
+                                    .key("analysis-runbook-evidence")
+                                    .gap(8.0)
+                                    .child(section_name("Evidence", kit))
+                                    .child(heading(&finding.title, kit).wrap_anywhere())
+                                    .child(support)
+                                    .child(evidence),
+                                preferences,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        ),
+                )
+                .child(review())
+                .child(method());
+        }
+        content = content.child(verification);
+    }
     content
         .child(if phase == Phase::Publish {
             lessons::result_footer(evidence, width, lens_focus.is_some(), preferences, kit)

@@ -13,7 +13,6 @@ use rune::ScrollSpec;
 use rune::TextEdit;
 use rune::Tx;
 use rune_kit::Cell;
-use rune_kit::Collapsible;
 use rune_kit::Kit;
 use rune_kit::Progress;
 use rune_kit::RollingText;
@@ -296,6 +295,8 @@ fn system_intro(state: &State, title: &str, detail: &str, kit: &Kit) -> El {
     let active = WorkspaceRoute::SYSTEM
         .iter()
         .position(|item| *item == route);
+    let mut tabs = kit.clone();
+    tabs.c.bg_base = theme::hex("#2d3e61");
     rune::col()
         .key("system-resource-intro")
         .w_full()
@@ -313,7 +314,8 @@ fn system_intro(state: &State, title: &str, detail: &str, kit: &Kit) -> El {
                         }
                     }
                 })
-                .build(kit)
+                .build(&tabs)
+                .self_start()
                 .key("system-resource-tabs"),
         )
 }
@@ -421,7 +423,7 @@ fn tool_card(state: &State, tool: &ToolDefinition, preferences: ViewPreferences,
             .description(tool.restrictions.clone())
             .gap(4.0)
             .w_full()
-            .padding(12.0)
+            .padding(14.0)
             .radius(8.0)
             .child(
                 rune::row()
@@ -430,31 +432,29 @@ fn tool_card(state: &State, tool: &ToolDefinition, preferences: ViewPreferences,
                     .center_y()
                     .flex_wrap()
                     .child(
+                        rune::icon(&icons::TOOLS, 19.0)
+                            .color(StatusTone::Accent.fg())
+                            .a11y_hidden(),
+                    )
+                    .child(
                         rune::col()
                             .grow(1.0)
                             .min_w(144.0)
                             .gap(4.0)
                             .child(
-                                rune::row()
-                                    .gap(8.0)
-                                    .center_y()
-                                    .flex_wrap()
-                                    .child(ui_components::status_dot(
-                                        StatusTone::Accent,
-                                        preferences,
-                                    ))
-                                    .child(
-                                        heading(&tool.name, kit)
-                                            .key(format!("tool-{}-name", tool.id))
-                                            .min_w(0.0)
-                                            .wrap_anywhere(),
-                                    )
-                                    .child(ui_components::status_pill(
-                                        "Advertised",
-                                        None,
-                                        StatusTone::Neutral,
-                                        kit,
-                                    )),
+                                heading(&tool.name, kit)
+                                    .key(format!("tool-{}-name", tool.id))
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                ui_components::status_pill(
+                                    "Advertised",
+                                    None,
+                                    StatusTone::Neutral,
+                                    kit,
+                                )
+                                .self_start(),
                             )
                             .child(
                                 quiet(avatar_description_preview(&tool.description), kit)
@@ -809,11 +809,35 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
         body = body.child(message);
     }
     if let Load::Ready(defaults) = &state.backend.models {
-        body = body.child(ui_components::status_pill(
-            format!("Configuration revision {}", defaults.configuration_revision),
-            Some(&icons::SHIELD_CHECK),
-            StatusTone::Info,
-            kit,
+        body = body.child(material::glass_panel(
+            rune::row()
+                .w_full()
+                .padding(10.0)
+                .center_y()
+                .gap(10.0)
+                .child(
+                    rune::icon(&icons::SHIELD_CHECK, 19.0)
+                        .color(StatusTone::Info.fg())
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::col()
+                        .gap(3.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(
+                            heading(
+                                format!(
+                                    "Configuration revision {}",
+                                    defaults.configuration_revision
+                                ),
+                                kit,
+                            )
+                            .wrap_anywhere(),
+                        )
+                        .child(quiet("Role assignments and capabilities", kit).wrap()),
+                ),
+            preferences,
         ));
         if editing {
             if defaults.roles.contains(role) {
@@ -903,23 +927,11 @@ fn model_role_row(
         .description(description.clone())
         .help(description)
         .on_key(move |state: &mut State, event, tx| press_on_return(state, event, tx, &open));
-    let row = rune::row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .flex_wrap()
-        .child(heading(role, kit).grow(1.0).min_w(110.0).wrap_anywhere())
-        .child(ui_components::status_pill(
-            avatar_description_preview(&primary),
-            None,
-            if assignment.is_some() {
-                StatusTone::Ok
-            } else {
-                StatusTone::Warn
-            },
-            kit,
-        ))
-        .child(configure);
+    let assignment_tone = if assignment.is_some() {
+        StatusTone::Ok
+    } else {
+        StatusTone::Warn
+    };
     let expanded = state.backend.role_disclosure.as_deref() == Some(role);
     let mut receipts = rune::col().gap(5.0).child(quiet(
         format!("Configuration revision {}", defaults.configuration_revision),
@@ -939,18 +951,43 @@ fn model_role_row(
         }
     }
     let key = format!("model-role-receipts-{role}");
-    let role = role.to_owned();
+    let disclose_role = role.to_owned();
+    let disclosure = ActionButton::new("Capabilities & receipts")
+        .key(key)
+        .finish(MetalFinish::ObsidianPill)
+        .on_press(move |state: &mut State| {
+            state.backend.role_disclosure = (!expanded).then(|| disclose_role.clone());
+        })
+        .build(kit, preferences, None)
+        .expanded(expanded)
+        .self_start();
+    let row = rune::row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(135.0)
+                .gap(2.0)
+                .child(heading(role, kit).wrap_anywhere())
+                .child(disclosure),
+        )
+        .child(ui_components::status_pill(
+            avatar_description_preview(&primary),
+            None,
+            assignment_tone,
+            kit,
+        ))
+        .child(configure);
     material::glass_panel(
-        rune::col().w_full().padding(8.0).child(row).child(
-            Collapsible::new("Capabilities & receipts", expanded)
-                .ghost()
-                .child(receipts)
-                .on_toggle(move |state: &mut State| {
-                    state.backend.role_disclosure = (!expanded).then(|| role.clone());
-                })
-                .build(kit)
-                .key(key),
-        ),
+        rune::col()
+            .w_full()
+            .padding(8.0)
+            .gap(5.0)
+            .child(row)
+            .children(expanded.then_some(receipts)),
         preferences,
     )
 }
@@ -1110,17 +1147,24 @@ fn loaded_status_button(
     kit: &Kit,
 ) -> El {
     let label = group.unwrap_or("All");
-    let mut action = ActionButton::new(format!("{label}  {count}"))
+    let action = ActionButton::new(format!("{label}  {count}"))
         .key(format!("jobs-loaded-{}", label.to_ascii_lowercase()))
-        .finish(MetalFinish::ObsidianPill)
+        .finish(if selected {
+            MetalFinish::Gunmetal
+        } else {
+            MetalFinish::ObsidianPill
+        })
         .on_press(move |state: &mut State| state.backend.jobs_filter.group = group);
-    if selected {
-        action = action.icon(&icons::CHECK);
-    }
-    action.build(kit, preferences, None).label(format!(
-        "{label}, {count} loaded{}",
-        if selected { ", selected" } else { "" }
-    ))
+    action
+        .build(kit, preferences, None)
+        .grow(1.0)
+        .min_w(96.0)
+        .h(34.0)
+        .checked(selected)
+        .label(format!(
+            "{label}, {count} loaded{}",
+            if selected { ", selected" } else { "" }
+        ))
 }
 
 fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit, columns: bool) -> El {
@@ -1326,6 +1370,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit, columns: bo
                 .key("jobs-status-bar")
                 .role("group")
                 .label("Loaded jobs by status")
+                .w_full()
                 .gap(5.0)
                 .flex_wrap()
                 .child(loaded_status_button(
@@ -1545,7 +1590,9 @@ fn job_row(
         .a11y_hidden();
     let row = rune::row()
         .w_full()
-        .padding(8.0)
+        .px(8.0)
+        .py(8.0)
+        .min_h(44.0)
         .gap(8.0)
         .center_y()
         .child(identity);

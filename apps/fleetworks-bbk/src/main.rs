@@ -1,5 +1,6 @@
 //! A standalone Classic player. The native window owns all session UI and history.
 mod capture;
+mod classic_icons;
 mod context;
 mod game;
 mod landing;

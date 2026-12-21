@@ -1779,7 +1779,7 @@ fn enter(el: El, preferences: ViewPreferences, transition: rune::Transition) -> 
 
 fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs: usize) -> El {
     let unread = state.inbox.unread();
-    let inline = state.inbox_uses_inline_assistant();
+    let labeled = state.inbox_is_docked() || state.inbox_uses_inline_assistant();
     let inactive_hover =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let mut tabs = rune::row()
@@ -1843,7 +1843,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
             .focus_ring(2.0, 2.0, kit.c.border_focus)
             .grow(1.0)
             .min_w(0.0)
-            .h(if inline { 34.0 } else { 26.0 })
+            .h(if labeled { 34.0 } else { 26.0 })
             .radius(8.0)
             .center()
             .gap(5.0)
@@ -1897,10 +1897,8 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                     _ => false,
                 }
             })
-            .children(
-                (!inline).then(|| rune::icon(tab.icon(), 14.0).color(icon_color).a11y_hidden()),
-            )
-            .children(inline.then(|| {
+            .child(rune::icon(tab.icon(), 14.0).color(icon_color).a11y_hidden())
+            .children((labeled && tab != DrawerTab::Services).then(|| {
                 rune::text(if tab == DrawerTab::Notifications {
                     "Inbox"
                 } else {
@@ -1927,7 +1925,11 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                             .color(theme::hex(theme::ON_ACCENT)),
                     )
             }));
-        tabs = tabs.child(button);
+        tabs = tabs.child(if labeled && tab == DrawerTab::Services {
+            button.grow(0.0).w(37.0)
+        } else {
+            button
+        });
     }
     rune::row()
         .key("inbox-tab-strip")
@@ -1956,6 +1958,21 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                     }
                     true
                 }),
+        )
+}
+
+pub(crate) fn workstation_context_title(state: &State, kit: &Kit) -> El {
+    let (health, tone) = crate::readiness_cards::connect_health(state);
+    rune::col()
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(crate::views::line("Workstation", kit).role("heading"))
+        .child(
+            rune::text(health)
+                .font(kit.ty.small)
+                .color(tone.fg())
+                .wrap(),
         )
 }
 
@@ -2238,9 +2255,9 @@ pub(crate) fn notification_rows(state: &State, kit: &Kit, preferences: ViewPrefe
     let mut last_section = "";
     for group in groups {
         let section = if state.clock - group.latest_item().at < DAY_SECONDS {
-            "PAST 24 HOURS"
+            "Past 24 hours"
         } else {
-            "EARLIER"
+            "Earlier"
         };
         if section != last_section {
             rows = rows.child(
@@ -2299,6 +2316,16 @@ fn body(
         DrawerTab::Notifications => {
             let rows = notification_rows(state, kit, preferences);
             let scroll_offset = Rc::clone(&inbox.notifications_scroll);
+            let mark_read = state.inbox_is_docked().then(|| {
+                Button::new("Mark read")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(state.inbox.unread() == 0)
+                    .on_press(State::mark_workstation_notices_read)
+                    .build(kit)
+                    .label("Mark all Workstation notices read")
+                    .key("inbox-mark-all-read")
+                    .self_start()
+            });
             let notifications = rune::col()
                 .key(NOTIFICATIONS_SCROLL)
                 .role("region")
@@ -2311,7 +2338,15 @@ fn body(
                 })
                 .scroll_anchor()
                 .on_scroll_offset(move |position| scroll_offset.set(position.offset[1]))
-                .child(rows.px(12.0).py(4.0));
+                .child(
+                    rune::col()
+                        .w_full()
+                        .px(12.0)
+                        .py(4.0)
+                        .gap(4.0)
+                        .children(mark_read)
+                        .child(rows),
+                );
             let notifications = if state.inbox_uses_inline_assistant() {
                 notifications
             } else {
@@ -2401,6 +2436,12 @@ fn body(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .children(state.inbox_is_docked().then(|| {
+                    workstation_context_title(state, kit)
+                        .px(14.0)
+                        .pt(10.0)
+                        .pb(6.0)
+                }))
                 .child(if state.inbox_contextual_surface() {
                     crate::inbox_qa::contextual_header(state, kit, preferences)
                 } else {
@@ -2434,11 +2475,12 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
     let mark_focus = toggle_key.clone();
     let latest = group.latest_item();
     let count = format!("{} unread", group.unread);
-    let label = format!(
-        "{}, {}, {}",
-        group.title,
-        count,
-        age_label(state.clock, latest.at)
+    let age = age_label(state.clock, latest.at);
+    let with_context = state.venture_notices_visible();
+    let summary = (with_context && latest.title != group.title).then_some(latest.title.as_str());
+    let label = summary.map_or_else(
+        || format!("{}, {count}, {age}", group.title),
+        |summary| format!("Workstation, {}, {summary}, {count}, {age}", group.title),
     );
     let hover_fill =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
@@ -2464,13 +2506,28 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         })
         .child(status_dot(latest.tone))
         .child(
-            rune::text(group.title.to_owned())
-                .font(kit.ty.small_medium)
-                .color(theme::hex(theme::TEXT_PRIMARY))
-                .wrap()
+            rune::col()
                 .min_w(0.0)
                 .grow(1.0)
-                .a11y_hidden(),
+                .gap(2.0)
+                .a11y_hidden()
+                .children(with_context.then(|| {
+                    rune::text("Workstation")
+                        .font(kit.ty.text_xsmall_medium)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                }))
+                .child(
+                    rune::text(group.title.to_owned())
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .children(summary.map(|summary| {
+                    rune::text(summary)
+                        .font(kit.ty.text_xsmall)
+                        .color(theme::hex(theme::TEXT_SECONDARY))
+                        .wrap()
+                })),
         )
         .child(
             rune::col()

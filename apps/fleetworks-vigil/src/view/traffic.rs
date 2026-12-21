@@ -2,11 +2,12 @@
 //! hours, and the retained observation list may cover less than the rollup.
 
 use fleetworks_contracts::watch::{Hour, Kind, Snapshot};
+use fleetworks_ui::shell::Glyph;
 use rune::El;
 
 use super::{
-    button, headline, hex, kicker, note, panel, row, split, stamp, title, STATUS_WARN,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    badge, button, headline, hex, icon_tile, kicker, note, panel, row, split, stamp, title,
+    CARD_EDGE, MINT, STATUS_WARN, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const HOUR_MS: u64 = 3_600_000;
@@ -23,6 +24,21 @@ pub(crate) struct Selection {
 
 fn size(rollup: &Hour) -> u128 {
     u128::from(rollup.sent) + u128::from(rollup.received)
+}
+
+fn bytes(value: u128) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut multiplier = 1_u128;
+    let mut unit = 0;
+    while value / multiplier >= 1024 && unit < units.len() - 1 {
+        multiplier *= 1024;
+        unit += 1;
+    }
+    if value.is_multiple_of(multiplier) {
+        format!("{} {}", value / multiplier, units[unit])
+    } else {
+        format!("{:.1} {}", value as f64 / multiplier as f64, units[unit])
+    }
 }
 
 fn sample_totals(rollup: &Hour) -> String {
@@ -74,9 +90,19 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
             .gap(6.0)
             .min_h(118.0)
             .center()
-            .border_sides([1.0, 0.0, 1.0, 0.0], hex("#263947"))
-            .child(title("No hourly traffic samples available."))
-            .child(note("No chart can be calculated yet."));
+            .border_sides([1.0, 0.0, 1.0, 0.0], hex(CARD_EDGE))
+            .child(
+                rune::row()
+                    .gap(12.0)
+                    .center_y()
+                    .child(icon_tile(Glyph::HostPulse, RECEIVED, "#192C40", 40.0))
+                    .child(
+                        rune::col()
+                            .gap(4.0)
+                            .child(title("No hourly traffic samples available."))
+                            .child(note("No chart can be calculated yet.")),
+                    ),
+            );
         let records = snapshot
             .observations
             .iter()
@@ -91,11 +117,12 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
             .count();
         let total = records.count();
         let summary = panel()
+            .min_h(if width >= 720.0 { 256.0 } else { 0.0 })
             .child(kicker("RETAINED NETWORK RECORDS", TEXT_SECONDARY))
             .child(
                 rune::col()
-                    .size(104.0, 104.0)
-                    .radius(52.0)
+                    .size(130.0, 130.0)
+                    .radius(65.0)
                     .center()
                     .self_center()
                     .border(6.0, hex(if warnings > 0 { STATUS_WARN } else { "#294B59" }))
@@ -110,7 +137,8 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
             );
         return split(
             width,
-            body.child(empty)
+            body.min_h(if width >= 720.0 { 256.0 } else { 0.0 })
+                .child(empty)
                 .child(note(
                     "Interface totals may overlap with tunnel and host traffic.",
                 ))
@@ -118,7 +146,7 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
                     note("Missing samples have no measured traffic value.").color(hex(STATUS_WARN)),
                 ),
             summary,
-            0.66,
+            0.67,
         );
     };
     let mut interfaces: Vec<&str> = available().map(|hour| hour.subject.as_str()).collect();
@@ -148,7 +176,7 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
         .and_then(|id| hours.iter().copied().find(|hour| hour.start_ms == id))
         .or_else(|| hours.first().copied());
 
-    let mut controls = row().child(note(format!("Interface · {interface}")));
+    let mut controls = row().child(badge(format!("Interface · {interface}"), MINT, "#1A3642"));
     for (key, caption, item) in [
         (
             "watch-interface-previous",
@@ -203,8 +231,8 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
     if !selection.table {
         body = body.child(
             row()
-                .child(note("● Sent").color(hex(SENT)))
-                .child(note("● Received").color(hex(RECEIVED))),
+                .child(note("● Received").color(hex(RECEIVED)))
+                .child(note("● Sent").color(hex(SENT))),
         );
     }
     let scale = hours.iter().map(|hour| size(hour)).max().unwrap_or(0);
@@ -263,9 +291,19 @@ pub(super) fn view(selection: &Selection, snapshot: &Snapshot, width: f32) -> El
     )
 }
 
-fn tall_chart(hours: &[&Hour], from: u64, scale: u128, selected: Option<u64>) -> El {
-    let scale_label = format!("Shared scale · 0 to {scale} B");
-    let mut chart = rune::row().w_full().min_w(0.0).gap(10.0).items_end();
+fn tall_chart(hours: &[&Hour], from: u64, maximum: u128, selected: Option<u64>) -> El {
+    let tick = if maximum == 0 {
+        0
+    } else {
+        maximum.div_ceil(3).next_power_of_two()
+    };
+    let scale = tick * 3;
+    let scale_label = format!("Shared scale · 0 to {} bytes", scale);
+    let mut chart = rune::row().min_w(0.0).grow(1.0).gap(10.0).items_end();
+    let mut axis = rune::col().h(168.0).justify_between();
+    for value in (0_u128..=3).rev().filter(|value| tick != 0 || *value == 0) {
+        axis = axis.child(note(bytes(value * tick)));
+    }
     for offset in 0..4 {
         let start = from.saturating_add(offset * HOUR_MS);
         let clock = i64::try_from(start)
@@ -280,11 +318,16 @@ fn tall_chart(hours: &[&Hour], from: u64, scale: u128, selected: Option<u64>) ->
             .w(0.0)
             .grow(1.0)
             .min_w(0.0)
-            .h(188.0)
+            .h(201.0)
             .items_center()
             .gap(5.0)
+            .radius(6.0)
+            .hover(hex("#1D3042"))
             .justify_end();
         if let Some(hour) = hour {
+            if selected == Some(start) && size(hour) > 0 {
+                column = column.child(badge(bytes(size(hour)), TEXT_PRIMARY, "#243747"));
+            }
             for (bytes, color) in [(hour.sent, SENT), (hour.received, RECEIVED)] {
                 if bytes > 0 {
                     let height = (145.0 * bytes as f64 / scale.max(1) as f64) as f32;
@@ -302,16 +345,23 @@ fn tall_chart(hours: &[&Hour], from: u64, scale: u128, selected: Option<u64>) ->
                 column = column.child(note("0 B"));
             }
             let label = format!("{} · {}", stamp(start), sample_totals(hour));
-            chart = chart.child(super::home::action(
-                column.child(note(clock).color(hex(if selected == Some(start) {
-                    "#63EDDB"
+            chart = chart.child(
+                super::home::action(
+                    column.child(note(clock).color(hex(if selected == Some(start) {
+                        "#63EDDB"
+                    } else {
+                        TEXT_PRIMARY
+                    }))),
+                    &format!("watch-hour-{start}"),
+                    &label,
+                    move |s, _| s.traffic.hour = Some(start),
+                )
+                .description(if selected == Some(start) {
+                    "Selected interval"
                 } else {
-                    TEXT_PRIMARY
-                }))),
-                &format!("watch-hour-{start}"),
-                &label,
-                move |s, _| s.traffic.hour = Some(start),
-            ));
+                    "Inspect interval"
+                }),
+            );
         } else {
             chart = chart.child(column.child(note("Not sampled")).child(note(clock)));
         }
@@ -319,8 +369,33 @@ fn tall_chart(hours: &[&Hour], from: u64, scale: u128, selected: Option<u64>) ->
     super::stack()
         .gap(3.0)
         .key("watch-hour-chart")
-        .child(note(scale_label))
-        .child(chart.border_sides([1.0, 0.0, 1.0, 0.0], hex("#263947")))
+        .description(scale_label)
+        .child(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .pt(8.0)
+                .items_start()
+                .child(axis)
+                .child(
+                    rune::row()
+                        .w(0.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(
+                            rune::col()
+                                .absolute(0.0, 11.0)
+                                .w_full()
+                                .h(149.0)
+                                .justify_between()
+                                .children(
+                                    (0..4).map(|_| rune::el().w_full().h(1.0).fill(hex(CARD_EDGE))),
+                                )
+                                .a11y_hidden(),
+                        )
+                        .child(chart),
+                ),
+        )
 }
 
 fn evidence(hour: &Hour, snapshot: &Snapshot) -> El {
@@ -331,9 +406,9 @@ fn evidence(hour: &Hour, snapshot: &Snapshot) -> El {
         .child(title(stamp(hour.start_ms)))
         .child(note(format!("Interface · {}", hour.subject)))
         .child(kicker("RECEIVED", RECEIVED))
-        .child(headline(format!("{} B", hour.received)))
+        .child(headline(bytes(u128::from(hour.received))))
         .child(kicker("SENT", SENT))
-        .child(headline(format!("{} B", hour.sent)))
+        .child(headline(bytes(u128::from(hour.sent))))
         .child(note(sample_totals(hour)))
         .child(note(format!("{} ms of sampled coverage", hour.duration_ms)));
     let mut count = 0;

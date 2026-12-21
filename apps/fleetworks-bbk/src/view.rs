@@ -8,22 +8,22 @@ use fleetworks_ui::shell::{self, Destination, Glyph};
 use fleetworks_ui::{button, icons, theme};
 use rune::{col, row, text, Cx, El, Key, Tx};
 
-use crate::context;
 use crate::game::Input;
-use crate::landing::{back, primary, secondary};
+use crate::landing::{activate, back, label, primary, primary_with_icon, secondary};
 use crate::store::{Position, PAGE};
+use crate::{classic_icons, context};
 use crate::{Screen, State};
 
 fn title(label: impl Into<String>) -> El {
-    text(label)
-        .role("heading")
-        .font(rune::TextStyle {
-            size: 23.0,
-            line_height: 30.0,
-            ..theme::kit().ty.body_medium
-        })
-        .color(theme::hex(theme::TEXT_PRIMARY))
-        .wrap()
+    heading(label, 20.)
+}
+
+fn heading(name: impl Into<String>, size: f32) -> El {
+    label(name, size, 720.).role("heading").wrap()
+}
+
+fn eyebrow(name: &str) -> El {
+    label(name, 13., 720.).color(shell::gold())
 }
 
 fn note(label: impl Into<String>) -> El {
@@ -58,9 +58,9 @@ fn action(key: &str, label: &str, f: impl Fn(&mut State, &mut Tx) -> Result<()> 
 
 fn icon(kind: UnitKind, team: Team, size: f32) -> El {
     let symbol = match kind {
-        UnitKind::Knight => &icons::KNIGHT_AVATAR,
-        UnitKind::Bomber => &icons::BOMBER_AVATAR,
-        UnitKind::Banner => &icons::BANNER_AVATAR,
+        UnitKind::Knight => &classic_icons::KNIGHT,
+        UnitKind::Bomber => &classic_icons::BOMBER,
+        UnitKind::Banner => &classic_icons::BANNER,
     };
     rune::icon(symbol, size).color(theme::hex(if team == Team::P1 {
         theme::ACCENT
@@ -73,9 +73,14 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
     cx.reduced_motion(state.reduced_motion || cx.system_reduced_motion());
     let [width, height] = cx.layout_size("bbk").unwrap_or([1280., 800.]);
     let kit = theme::kit();
-    let rail_width = shell::rail_width(width);
+    let rail_width = if width < 800. {
+        50.
+    } else {
+        shell::rail_width(width)
+    };
     let expanded = state.context.filter(|_| width >= context::DOCK_MIN_WINDOW);
-    let compact_context = width < 800. && matches!(state.screen, Screen::Live | Screen::Replay);
+    let arena = matches!(state.screen, Screen::Live | Screen::Replay);
+    let compact_context = width < 800. && arena;
     let dock_width = if expanded.is_some() {
         context::OPEN_WIDTH
     } else if compact_context {
@@ -85,8 +90,14 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
     };
     let display_width = width - rail_width - dock_width;
     let compact = display_width < 780.;
-    let gutter = if compact { 10. } else { 18. };
-    let body_width = display_width - 2. * gutter;
+    let (left_gutter, right_gutter, vertical_gutter) = if compact_context {
+        (5., 10., 5.)
+    } else if compact {
+        (10., 10., 10.)
+    } else {
+        (18., 18., 18.)
+    };
+    let body_width = display_width - left_gutter - right_gutter;
     let content_width = if body_width > 1000. {
         (body_width * 0.86).min(1046.)
     } else {
@@ -99,7 +110,9 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.)
         .items_center()
         .gap(16.)
-        .padding(gutter)
+        .pl(left_gutter)
+        .pr(right_gutter)
+        .py(vertical_gutter)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
@@ -150,9 +163,20 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(theme::hex("#090E18"))
         .child(
-            shell::artwork(Glyph::Bbk, display_width, height)
+            shell::artwork(Glyph::Bbk, width - rail_width, height)
                 .absolute(rail_width, 0.)
                 .opacity(0.08),
+        )
+        .child(
+            rune::el()
+                .size(width - rail_width, height)
+                .absolute(rail_width, 0.)
+                .gradient(
+                    theme::hex("#090E18").alpha(0.0),
+                    theme::hex("#090E18").alpha(0.86),
+                )
+                .inert()
+                .a11y_hidden(),
         )
         .child(shell::product_rail::<State>(
             Destination::Bbk,
@@ -214,19 +238,19 @@ impl SetupChoice {
     }
 }
 
-fn game_title(heading: &str, subtitle: Option<&str>) -> El {
+fn game_title(name: &str, subtitle: &str, compact: bool) -> El {
     row()
-        .center_y()
         .gap(16.)
+        .min_h(if compact { 50. } else { 84. })
         .child(
             col()
                 .grow(1.)
                 .min_w(0.)
-                .gap(4.)
-                .child(title(heading))
-                .children(subtitle.map(note)),
+                .gap(if compact { 4. } else { 7. })
+                .child(heading(name, if compact { 24. } else { 36. }))
+                .child(note(subtitle)),
         )
-        .child(back())
+        .child(back("Back").w(if compact { 88. } else { 128. }).h(47.))
 }
 
 fn unit_description(kind: UnitKind) -> &'static str {
@@ -237,19 +261,28 @@ fn unit_description(kind: UnitKind) -> &'static str {
     }
 }
 
-fn setup_field(state: &State, choice: SetupChoice, label: &str, glyph: Glyph) -> El {
+fn setup_field(state: &State, choice: SetupChoice, name: &str, content: El) -> El {
     let expanded = state.setup_choice == Some(choice);
     let key = choice.key();
-    secondary(&key, label, glyph, move |state, tx| {
-        if state.setup_choice == Some(choice) {
-            state.setup_choice = None;
-            tx.focus(choice.key(), true);
-        } else {
-            state.setup_choice = Some(choice);
-            tx.scroll_into_view("bbk-setup-choices");
-        }
-        Ok(())
-    })
+    activate(
+        content.child(
+            rune::icon(&icons::CHEVRON_DOWN, 14.)
+                .color(theme::hex(theme::TEXT_SECONDARY))
+                .a11y_hidden(),
+        ),
+        &key,
+        name,
+        move |state, tx| {
+            if state.setup_choice == Some(choice) {
+                state.setup_choice = None;
+                tx.focus(choice.key(), true);
+            } else {
+                state.setup_choice = Some(choice);
+                tx.scroll_into_view("bbk-setup-choices");
+            }
+            Ok(())
+        },
+    )
     .expanded(expanded)
 }
 
@@ -301,78 +334,109 @@ fn setup(state: &State, compact: bool) -> El {
         } else {
             shell::gold()
         };
-        let mut side = card().grow(1.).min_w(0.).child(
-            row()
-                .center_y()
-                .gap(8.)
-                .child(
-                    rune::el()
-                        .size(10., 10.)
-                        .radius(5.)
-                        .fill(accent)
-                        .a11y_hidden(),
-                )
-                .child(title(format!("Player {}", index + 1)).color(accent))
-                .child(rune::el().grow(1.))
-                .child(note(format!(
-                    "{} of {} units",
-                    roster.len(),
-                    rules.max_units
-                ))),
-        );
+        let header = row()
+            .h(58.)
+            .px(18.)
+            .center_y()
+            .gap(10.)
+            .fill(theme::hex("#142735"))
+            .child(
+                rune::el()
+                    .size(12., 12.)
+                    .radius(6.)
+                    .fill(accent)
+                    .a11y_hidden(),
+            )
+            .child(heading(format!("Player {}", index + 1), 22.).color(accent))
+            .child(rune::el().grow(1.))
+            .child(note(format!(
+                "{} of {} units",
+                roster.len(),
+                rules.max_units
+            )));
+        let mut roster_body = col().padding(16.).gap(10.);
         for (slot, entry) in roster.iter().enumerate() {
             let class = SetupChoice::Unit { team: index, slot };
             let controller = SetupChoice::Controller { team: index, slot };
-            let row = controls()
-                .padding(8.)
-                .radius(10.)
-                .fill(theme::hex("#0B1823"))
-                .border(1., theme::hex("#233B4C"))
-                .child(note(format!("{}.", slot + 1)))
-                .child(icon(entry.kind, team, 28.))
+            let field = row()
+                .center_y()
+                .min_w(0.)
+                .grow(1.)
+                .h(46.)
+                .radius(8.)
+                .px(6.)
+                .gap(13.)
+                .hover(theme::hex("#162C3A"))
+                .press(theme::hex("#1C3341"))
+                .child(icon(entry.kind, team, 29.))
                 .child(
                     col()
                         .grow(1.)
                         .min_w(0.)
                         .gap(2.)
-                        .child(setup_field(
-                            state,
-                            class,
-                            entry.kind.title(),
-                            Glyph::Applications,
-                        ))
-                        .child(note(unit_description(entry.kind))),
+                        .child(label(entry.kind.title(), 17., 720.))
+                        .child(
+                            label(unit_description(entry.kind), 12., 460.)
+                                .color(theme::hex(theme::TEXT_SECONDARY)),
+                        ),
+                );
+            let controller_name = if entry.autopilot {
+                "Local planner"
+            } else {
+                "Human"
+            };
+            let controller_field = row()
+                .center_y()
+                .h(40.)
+                .w(if compact { 122. } else { 170. })
+                .px(if compact { 8. } else { 14. })
+                .gap(5.)
+                .radius(9.)
+                .fill(theme::hex("#1E3343"))
+                .border(1., theme::hex("#2A414F"))
+                .hover(theme::hex("#294756"))
+                .press(theme::hex("#172A39"))
+                .child(label(controller_name, 14., 690.))
+                .child(rune::el().grow(1.));
+            let row = row()
+                .center_y()
+                .h(66.)
+                .px(if compact { 9. } else { 15. })
+                .gap(if compact { 7. } else { 15. })
+                .radius(10.)
+                .fill(theme::hex("#0B1823"))
+                .border(1., theme::hex("#233B4C"))
+                .child(
+                    label(format!("{}.", slot + 1), 14., 710.)
+                        .color(theme::hex(theme::TEXT_SECONDARY)),
                 )
+                .child(setup_field(state, class, entry.kind.title(), field))
+                .children((!compact).then(|| rune::el().size(1., 40.).fill(theme::divider())))
                 .child(setup_field(
                     state,
                     controller,
-                    if entry.autopilot {
-                        "Local planner"
-                    } else {
-                        "Human"
-                    },
-                    Glyph::Bot,
+                    controller_name,
+                    controller_field,
                 ));
-            side = side.child(row);
+            roster_body = roster_body.child(row);
             if let Some(choice) = state
                 .setup_choice
                 .filter(|choice| *choice == class || *choice == controller)
             {
-                side = side.child(setup_options(choice));
+                roster_body = roster_body.child(setup_options(choice));
             }
         }
         let mut options = controls();
         if roster.len() > 1 {
-            options = options.child(action(
-                &format!("remove-{index}"),
-                "Remove last",
-                move |s, tx| {
+            options = options.child(
+                action(&format!("remove-{index}"), "Remove last", move |s, tx| {
                     s.setup.teams[index].pop();
                     s.setup_choice = None;
                     tx.focus(format!("add-{index}"), true);
                     Ok(())
-                },
-            ));
+                })
+                .size(145., 40.),
+            );
         }
         if roster.len() < usize::from(rules.max_units) {
             options = options.child(action(&format!("add-{index}"), "Add unit", move |s, tx| {
@@ -386,11 +450,21 @@ fn setup(state: &State, compact: bool) -> El {
             }));
         }
         sides = sides.child(
-            side.child(
-                options
-                    .child(rune::el().grow(1.))
-                    .child(note("Local planner available")),
-            ),
+            card()
+                .padding(0.)
+                .gap(0.)
+                .clip_rounded(16.)
+                .grow(1.)
+                .min_w(0.)
+                .child(header)
+                .child(
+                    roster_body.child(
+                        options
+                            .mt(4.)
+                            .child(rune::el().grow(1.))
+                            .child(note("Local planner available")),
+                    ),
+                ),
         );
     }
     let guide = if compact { col() } else { row() };
@@ -429,34 +503,54 @@ fn setup(state: &State, compact: bool) -> El {
         .gap(18.)
         .child(game_title(
             "Set up Classic",
-            Some("14 × 14 · Noon start · Offline"),
+            "14 × 14 · Noon start · Offline",
+            compact,
         ))
         .child(sides)
-        .child(card().child(title("How to play")).child(guide))
+        .child(
+            card()
+                .min_h(if compact { 0. } else { 149. })
+                .child(title("How to play"))
+                .child(guide),
+        )
         .child(
             controls()
-                .child(note("Learned opponents are unavailable offline."))
+                .child(
+                    col()
+                        .gap(4.)
+                        .child(note("Learned opponents are unavailable offline."))
+                        .child(note(
+                            "Set the controller for each turn slot before starting.",
+                        )),
+                )
                 .child(rune::el().grow(1.))
-                .child(primary("start", "Start Classic", Glyph::Play, |s, tx| {
-                    s.start()?;
-                    s.setup_choice = None;
-                    tx.scroll_to_y("bbk-scroll", 0.);
-                    tx.focus("board", true);
-                    Ok(())
-                })),
+                .child(
+                    primary("start", "Start Classic", Glyph::Play, |s, tx| {
+                        s.start()?;
+                        s.setup_choice = None;
+                        tx.scroll_to_y("bbk-scroll", 0.);
+                        tx.focus("board", true);
+                        Ok(())
+                    })
+                    .size(
+                        if compact { 164. } else { 220. },
+                        if compact { 46. } else { 56. },
+                    ),
+                ),
         )
 }
 
 fn history(state: &State, compact: bool) -> El {
     let offset = state.offset;
     let resume = state.resume_only;
-    let mut page = col().gap(14.).child(game_title(
+    let mut page = col().gap(if compact { 14. } else { 18. }).child(game_title(
         if resume {
             "Resume a match"
         } else {
             "Match history"
         },
-        Some("BBK Studio"),
+        "BBK Studio",
+        compact,
     ));
     if state.history.is_empty() {
         return page
@@ -467,41 +561,74 @@ fn history(state: &State, compact: bool) -> El {
         let id_copy = id.clone();
         let mut buttons = if compact { row().flex_wrap() } else { col() }.gap(10.);
         if entry.resumable {
-            buttons = buttons.child(primary(
-                &format!("continue-{index}"),
-                "Resume",
-                Glyph::Play,
+            buttons = buttons.child(
+                primary(
+                    &format!("continue-{index}"),
+                    "Resume",
+                    Glyph::Play,
+                    move |s, tx| {
+                        s.show(&id_copy, None, false)?;
+                        tx.scroll_to_y("bbk-scroll", 0.);
+                        tx.focus("board", true);
+                        Ok(())
+                    },
+                )
+                .size(
+                    if compact { 164. } else { 198. },
+                    if compact { 46. } else { 52. },
+                ),
+            );
+        }
+        buttons = buttons.child(
+            secondary(
+                &format!("review-{index}"),
+                "Review match",
+                Glyph::ArrowUpRight,
                 move |s, tx| {
-                    s.show(&id_copy, None, false)?;
+                    s.show(&id, None, true)?;
                     tx.scroll_to_y("bbk-scroll", 0.);
                     tx.focus("board", true);
                     Ok(())
                 },
-            ));
-        }
-        buttons = buttons.child(secondary(
-            &format!("review-{index}"),
-            "Review match",
-            Glyph::ArrowUpRight,
-            move |s, tx| {
-                s.show(&id, None, true)?;
-                tx.scroll_to_y("bbk-scroll", 0.);
-                tx.focus("board", true);
-                Ok(())
-            },
-        ));
+            )
+            .size(
+                if compact { 148. } else { 198. },
+                if compact { 44. } else { 50. },
+            ),
+        );
         let detail = col()
             .grow(1.)
             .min_w(0.)
-            .gap(6.)
-            .child(note("CLASSIC").color(shell::gold()))
-            .child(title(if entry.resumable {
-                "In progress"
-            } else {
-                "Recorded"
-            }))
-            .child(note(format!("{} UTC", entry.created)))
-            .child(note("Saved locally").color(shell::mint()))
+            .gap(8.)
+            .child(eyebrow("CLASSIC"))
+            .child(heading(
+                if entry.resumable {
+                    "In progress"
+                } else {
+                    "Recorded"
+                },
+                if compact { 24. } else { 27. },
+            ))
+            .child(note(saved_time(&entry.created)))
+            .child(
+                row()
+                    .self_start()
+                    .center_y()
+                    .h(30.)
+                    .mt(if compact { 0. } else { 17. })
+                    .px(10.)
+                    .gap(7.)
+                    .radius(8.)
+                    .fill(theme::hex("#17313C"))
+                    .child(
+                        rune::el()
+                            .size(6., 6.)
+                            .radius(3.)
+                            .fill(shell::mint())
+                            .a11y_hidden(),
+                    )
+                    .child(label("Saved locally", 13., 710.).color(shell::mint())),
+            )
             .description(entry.id.clone());
         let item = if compact {
             col()
@@ -517,18 +644,20 @@ fn history(state: &State, compact: bool) -> El {
             row()
                 .center_y()
                 .gap(20.)
-                .child(shell::artwork(Glyph::Bbk, 226., 158.))
+                .child(shell::artwork(Glyph::Bbk, 228., 162.))
                 .child(detail)
-                .child(buttons)
+                .child(buttons.pr(15.))
         };
         page = page.child(card().padding(10.).child(item));
     }
     let visible = state.history.len().min(PAGE);
-    let mut nav = controls().child(note(if visible == 1 {
-        "1 match".into()
-    } else {
-        format!("{visible} matches")
-    }));
+    let mut nav = controls()
+        .mt(if compact { 0. } else { 18. })
+        .child(note(if visible == 1 {
+            "1 match".into()
+        } else {
+            format!("{visible} matches")
+        }));
     if offset > 0 {
         nav = nav.child(action("newer", "Newer", move |s, _| {
             s.history(offset.saturating_sub(PAGE), resume)
@@ -540,6 +669,21 @@ fn history(state: &State, compact: bool) -> El {
         }));
     }
     page.child(nav)
+}
+
+fn saved_time(created: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let format_time = || {
+        let (date, time) = created.split_once(' ')?;
+        let (year, month_day) = date.split_once('-')?;
+        let (month, day) = month_day.split_once('-')?;
+        let month: usize = month.parse().ok()?;
+        let name = MONTHS.get(month.checked_sub(1)?)?;
+        Some(format!("{day} {name} {year} · {time} UTC"))
+    };
+    format_time().unwrap_or_else(|| format!("{created} UTC"))
 }
 
 fn play(
@@ -556,10 +700,12 @@ fn play(
     let (view, events, receipt) = position.project(state.observer.as_deref())?;
     let rules = board_rules(&view);
     let side_by_side = !compact || width >= 500.;
-    let panel_width = if compact {
+    let panel_width = if compact_context && side_by_side {
+        (width * 0.4).clamp(188., 225.)
+    } else if compact {
         (width * 0.36).clamp(182., 220.)
     } else {
-        (width * 0.36).clamp(280., 382.)
+        (width * 0.365).clamp(280., 382.)
     };
     let gaps = if compact { 10. } else { 16. };
     let board_width = if side_by_side {
@@ -567,26 +713,37 @@ fn play(
     } else {
         width
     };
-    let inset = if compact { 0. } else { 17. };
+    let board_padding = if compact { 17. } else { 64. };
     let columns = f32::from(rules.board_size);
     let size = ((height - if compact { 120. } else { 210. }) / columns)
         .max(18.)
-        .min((board_width - 2. * inset - 19.) / columns)
+        .min((board_width - board_padding) / columns)
         .min(46.)
         .floor();
-    let left = board_panel(state, &view, size, compact, replay)
+    let left = board_panel(state, &view, size, compact, replay, position.summary.head)
         .w(board_width)
         .min_w(0.);
     let mut inspector = card()
         .w(if side_by_side { panel_width } else { width })
-        .padding(if compact { 10. } else { 18. })
-        .gap(if compact { 7. } else { 12. });
+        .padding(if compact { 12. } else { 22. })
+        .gap(if compact { 8. } else { 12. });
     if replay {
-        inspector = inspector.child(perspectives(state, position, &view));
+        inspector = inspector.child(perspectives(state, position, &view, compact));
     } else if let Some(outcome) = view.outcome {
-        inspector = inspector.child(match_result(&view, outcome));
+        inspector = inspector.child(match_result(&view, outcome, compact));
     } else {
-        inspector = inspector.child(note("ACTIVE UNIT").color(shell::gold()));
+        let position = view.active().and_then(|unit| {
+            let order = &view.order[unit.team.index()];
+            let slot = order.iter().position(|id| id == &unit.id)? + 1;
+            Some(format!("{} · slot {slot}", unit.team.label()))
+        });
+        inspector = inspector.child(
+            row()
+                .center_y()
+                .child(eyebrow("ACTIVE UNIT"))
+                .child(rune::el().grow(1.))
+                .children(position.filter(|_| !compact).map(note)),
+        );
     }
     if let Some(unit) = view.active() {
         inspector = inspector.child(unit_profile(
@@ -599,11 +756,11 @@ fn play(
         ));
     }
     if !replay && view.outcome.is_none() {
-        inspector = inspector.child(actions(state, position, &view));
+        inspector = inspector.child(actions(state, position, &view, compact));
     }
     let details = turn_details(state, position, &view, events, receipt);
     let footer = if replay {
-        timeline(position)
+        timeline(position, compact)
     } else if view.outcome.is_some() {
         let id = view.session.clone();
         col()
@@ -615,18 +772,32 @@ fn play(
                     tx.focus("board", true);
                     Ok(())
                 })
-                .w_full(),
+                .w_full()
+                .h(if compact { 46. } else { 55. }),
             )
             .child(
-                controls()
-                    .child(secondary("new", "New match", Glyph::Plus, |s, tx| {
-                        s.configure(None, tx);
-                        Ok(())
-                    }))
-                    .child(back()),
+                row()
+                    .gap(9.)
+                    .child(
+                        secondary("new", "New match", Glyph::Plus, |s, tx| {
+                            s.configure(None, tx);
+                            Ok(())
+                        })
+                        .grow(1.)
+                        .min_w(0.)
+                        .px(5.)
+                        .h(if compact { 40. } else { 52. }),
+                    )
+                    .child(
+                        back(if compact { "Back" } else { "Back to BBK" })
+                            .grow(1.)
+                            .min_w(0.)
+                            .px(5.)
+                            .h(if compact { 40. } else { 52. }),
+                    ),
             )
     } else {
-        col().children(end_turn(state, &view))
+        col().children(end_turn(state, &view, compact))
     };
     if compact {
         inspector = inspector.child(
@@ -645,7 +816,9 @@ fn play(
                     Ok(())
                 },
             )
-            .expanded(state.drawer),
+            .expanded(state.drawer)
+            .h(38.)
+            .fill(theme::hex("#233242")),
         );
     } else {
         inspector = inspector.child(details);
@@ -654,13 +827,14 @@ fn play(
         return Ok(col()
             .gap(10.)
             .child(row().gap(gaps).child(left).child(inspector))
-            .child(arena_navigation(replay, view.outcome.is_some())));
+            .child(arena_navigation(replay, view.outcome.is_some()).mt(20.)));
     }
     inspector = inspector.child(footer);
 
     let right = col()
         .w(if side_by_side { panel_width } else { width })
         .gap(8.)
+        .mt(if side_by_side { 31. } else { 0. })
         .child(inspector)
         .children(compact_context.then(context::compact_controls));
     let layout = if side_by_side { row() } else { col() };
@@ -672,12 +846,12 @@ fn play(
                 .drawer
                 .then(|| card().key("bbk-turn-details").child(details)),
         )
-        .child(arena_navigation(replay, view.outcome.is_some())))
+        .child(arena_navigation(replay, view.outcome.is_some()).mt(12.)))
 }
 
 fn arena_navigation(replay: bool, complete: bool) -> El {
     controls()
-        .children((!complete || replay).then(back))
+        .children((!complete || replay).then(|| back("Back")))
         .child(secondary(
             "studio",
             "Match history",
@@ -691,12 +865,40 @@ fn arena_navigation(replay: bool, complete: bool) -> El {
         ))
 }
 
-fn board_panel(state: &State, view: &SessionView, size: f32, compact: bool, replay: bool) -> El {
+fn board_panel(
+    state: &State,
+    view: &SessionView,
+    size: f32,
+    compact: bool,
+    replay: bool,
+    head: u64,
+) -> El {
     let team = view.active().map(|unit| unit.team);
-    let clock = view
-        .environment
-        .as_ref()
-        .map(|board| format!("{:02}:00 / Sight {}", board.hour, board.sight_radius));
+    let clock = view.environment.as_ref().map(|board| {
+        let accent = if (6..18).contains(&board.hour) {
+            shell::gold()
+        } else {
+            theme::hex("#BAC4FF")
+        };
+        row()
+            .center_y()
+            .gap(8.)
+            .children((!compact).then(|| {
+                rune::el()
+                    .size(10., 10.)
+                    .radius(5.)
+                    .fill(accent)
+                    .a11y_hidden()
+            }))
+            .child(
+                label(
+                    format!("{:02}:00 / Sight {}", board.hour, board.sight_radius),
+                    if compact { 11. } else { 16. },
+                    if compact { 450. } else { 700. },
+                )
+                .color(theme::hex(theme::TEXT_SECONDARY)),
+            )
+    });
     let public = view.public_view;
     let state_label = if view.outcome.is_some() {
         Some("Match complete".to_owned())
@@ -717,56 +919,80 @@ fn board_panel(state: &State, view: &SessionView, size: f32, compact: bool, repl
     } else {
         format!("Turn {}", view.turn)
     };
-    let legend = controls()
-        .child(note("Board"))
-        .children((!public).then(|| legend_item("Visible", "#285860")))
-        .children((!public).then(|| legend_item("Remembered", "#303D55")))
-        .children(public.then(|| legend_item("Recorded", "#263548")))
-        .children((!compact).then(|| legend_item("Structure", "#606F80")))
-        .children((!replay && view.outcome.is_none()).then(|| legend_item("Legal move", "#58DFD4")))
-        .child(rune::el().grow(1.))
-        .children((!compact && view.outcome.is_some()).then(|| note("Public final position")));
-    let header = controls()
-        .child(title(heading))
+    let legend = row()
+        .center_y()
+        .flex_wrap()
+        .gap(17.)
         .children(
-            (view.outcome.is_none())
-                .then_some(clock)
-                .flatten()
-                .map(note),
+            (!compact).then(|| label("Board", 12., 710.).color(theme::hex(theme::TEXT_SECONDARY))),
+        )
+        .children((!public).then(|| legend_item("Visible", "#285860", compact)))
+        .children((!public).then(|| legend_item("Remembered", "#303D55", compact)))
+        .children(public.then(|| legend_item("Recorded", "#263548", compact)))
+        .children((!compact).then(|| legend_item("Structure", "#606F80", compact)))
+        .children(
+            (!replay && view.outcome.is_none())
+                .then(|| legend_item("Legal move", "#58DFD4", compact)),
         )
         .child(rune::el().grow(1.))
+        .children((!compact && view.outcome.is_some()).then(|| {
+            label("Public final position", 12., 690.).color(theme::hex(theme::TEXT_SECONDARY))
+        }))
+        .children((!compact && replay && view.outcome.is_none()).then(|| {
+            label(format!("Revision {} of {head}", view.revision), 12., 690.)
+                .color(theme::hex(theme::TEXT_SECONDARY))
+        }));
+    let header = controls()
+        .gap(10.)
+        .pl(if compact { 14. } else { 0. })
+        .pr(if compact { 16. } else { 0. })
+        .child(label(heading, if compact { 17. } else { 28. }, 740.).role("heading"))
+        .children(compact.then(|| rune::el().grow(1.)))
+        .children((!compact && view.outcome.is_none()).then(|| rune::el().w(48.)))
+        .children((view.outcome.is_none()).then_some(clock).flatten())
+        .children((!compact).then(|| rune::el().grow(1.)))
         .children(
             (!compact)
                 .then_some(state_label)
                 .flatten()
-                .map(|label| note(label).color(shell::gold())),
+                .map(|status| label(status, 14., 710.).color(shell::gold())),
         );
     let body = if compact {
-        col().gap(3.)
+        col().gap(1.)
     } else {
         card()
-            .padding(17.)
-            .gap(6.)
+            .px(24.)
+            .pt(15.)
+            .pb(23.)
+            .gap(8.)
             .gradient(theme::hex("#162E38"), theme::hex("#101D29"))
     };
-    body.children((!compact).then(|| note("CLASSIC").color(shell::gold())))
-        .child(header)
-        .child(board(state, view, size).self_center())
-        .child(legend)
+    body.child(
+        col()
+            .gap(0.)
+            .children((!compact).then(|| eyebrow("CLASSIC")))
+            .child(header),
+    )
+    .child(board(state, view, size, compact).self_center())
+    .child(legend.mt(if compact { 16. } else { 14. }))
 }
 
-fn legend_item(name: &str, color: &str) -> El {
+fn legend_item(name: &str, color: &str, compact: bool) -> El {
+    let size = if compact { 6. } else { 14. };
     row()
         .center_y()
-        .gap(5.)
+        .gap(7.)
         .child(
             rune::el()
-                .size(9., 9.)
-                .radius(2.)
+                .size(size, size)
+                .radius(if compact { 3. } else { 2. })
                 .fill(theme::hex(color))
                 .a11y_hidden(),
         )
-        .child(note(name))
+        .child(
+            label(name, if compact { 10. } else { 12. }, 470.)
+                .color(theme::hex(theme::TEXT_SECONDARY)),
+        )
 }
 
 fn unit_profile(
@@ -795,45 +1021,69 @@ fn unit_profile(
             || controller.to_owned(),
             |slot| format!("{controller} · slot {slot}"),
         )
+    } else if replay && labels {
+        format!("{} · Player {}", unit.kind.title(), unit.team.index() + 1)
     } else if labels {
         format!("{} · {controller}", unit.kind.title())
     } else {
         controller.to_owned()
     };
-    let mut profile = col().gap(if compact { 5. } else { 9. }).child(
+    let portrait = if compact {
+        icon(unit.kind, unit.team, 23.)
+    } else {
+        let size = if replay { 60. } else { 73. };
+        row()
+            .size(size, size)
+            .radius(size * 0.5)
+            .center()
+            .fill(accent.alpha(0.13))
+            .border(1., accent.alpha(0.65))
+            .child(icon(unit.kind, unit.team, size * 0.75))
+    };
+    let mut profile = col().gap(if compact { 5. } else { 12. }).child(
         row()
             .center_y()
-            .gap(8.)
-            .child(
-                row()
-                    .size(
-                        if compact { 32. } else { 52. },
-                        if compact { 32. } else { 52. },
-                    )
-                    .radius(28.)
-                    .center()
-                    .fill(accent.alpha(0.13))
-                    .border(1., accent.alpha(0.65))
-                    .child(icon(unit.kind, unit.team, if compact { 23. } else { 37. })),
-            )
+            .gap(if compact { 7. } else { 12. })
+            .child(portrait)
             .child(
                 col()
                     .grow(1.)
                     .min_w(0.)
-                    .child(if compact && labels {
-                        note(format!("{} · {}", unit.id, unit.kind.title()))
-                            .color(theme::hex(theme::TEXT_PRIMARY))
+                    .gap(if compact { 4. } else { 5. })
+                    .child(if compact {
+                        let unit_label = if labels {
+                            format!("{} · {}", unit.id, unit.kind.title())
+                        } else {
+                            unit.id.clone()
+                        };
+                        label(unit_label, 14., 710.)
                     } else {
-                        title(&unit.id)
+                        heading(&unit.id, if replay { 24. } else { 27. })
                     })
-                    .child(note(info)),
-            ),
+                    .child(
+                        label(info, if compact { 12. } else { 14. }, 450.)
+                            .color(theme::hex(theme::TEXT_SECONDARY)),
+                    ),
+            )
+            .children((!compact && !replay).then(|| {
+                row()
+                    .size(60., 32.)
+                    .center()
+                    .radius(9.)
+                    .fill(accent.alpha(0.12))
+                    .border(1., accent.alpha(0.45))
+                    .child(label(unit.cell.to_string(), 13., 720.).color(accent))
+            })),
     );
     if replay {
-        return profile.child(note(format!(
-            "{} AP · {} health · {} shield",
-            unit.ap, unit.health, unit.shield
-        )));
+        return profile.child(label(
+            format!(
+                "{} AP · {} health · {} shield",
+                unit.ap, unit.health, unit.shield
+            ),
+            15.,
+            460.,
+        ));
     }
     let shield_max = if unit.kind == UnitKind::Knight {
         rules.knight_max_shield.max(unit.shield)
@@ -846,32 +1096,65 @@ fn unit_profile(
             unit.health,
             rules.start_health,
             accent,
+            compact,
         ))
-        .child(unit_meter("Shield", unit.shield, shield_max, shell::mint()))
-        .child(rune::el().h(1.).fill(theme::divider()))
+        .child(unit_meter(
+            "Shield",
+            unit.shield,
+            shield_max,
+            shell::mint(),
+            compact,
+        ))
+        .children((!compact).then(|| rune::el().h(1.).fill(theme::divider()).mt(5.)))
         .child(
             row()
                 .center_y()
-                .child(note("Action points"))
+                .child(label(
+                    "Action points",
+                    if compact { 14. } else { 19. },
+                    710.,
+                ))
                 .child(rune::el().grow(1.))
-                .child(note(format!("{} / {}", unit.ap, rules.turn_ap)).color(accent)),
+                .child(
+                    label(
+                        format!("{} / {}", unit.ap, rules.turn_ap),
+                        if compact { 13. } else { 19. },
+                        720.,
+                    )
+                    .color(accent),
+                ),
         )
         .child(
             meter(unit.ap, rules.turn_ap, accent)
+                .h(if compact { 6. } else { 12. })
+                .gap(if compact { 1. } else { 5. })
                 .role("status")
                 .label(format!("Action points: {} of {}", unit.ap, rules.turn_ap)),
         );
     profile
 }
 
-fn unit_meter(name: &str, value: u8, total: u8, accent: rune::Color) -> El {
+fn unit_meter(name: &str, value: u8, total: u8, accent: rune::Color, compact: bool) -> El {
     row()
         .center_y()
         .gap(4.)
         .role("status")
         .label(format!("{name}: {value} of {total}"))
-        .child(note(name).w(48.).a11y_hidden())
-        .child(meter(value, total, accent).grow(1.))
+        .child(
+            label(
+                name,
+                if compact { 11. } else { 14. },
+                if compact { 450. } else { 670. },
+            )
+            .color(theme::hex(theme::TEXT_SECONDARY))
+            .w(if compact { 72. } else { 104. })
+            .a11y_hidden(),
+        )
+        .child(
+            meter(value, total, accent)
+                .h(if compact { 7. } else { 12. })
+                .grow(1.),
+        )
 }
 
 fn meter(value: u8, total: u8, accent: rune::Color) -> El {
@@ -889,7 +1172,7 @@ fn meter(value: u8, total: u8, accent: rune::Color) -> El {
     }))
 }
 
-fn match_result(view: &SessionView, outcome: Outcome) -> El {
+fn match_result(view: &SessionView, outcome: Outcome, compact: bool) -> El {
     let status = match outcome {
         Outcome::Draw => "Draw".into(),
         Outcome::Winner { team } => format!("Player {} wins", team.index() + 1),
@@ -901,28 +1184,41 @@ fn match_result(view: &SessionView, outcome: Outcome) -> El {
             .find(|unit| unit.alive && unit.team == team),
         Outcome::Draw => None,
     };
-    col()
-        .gap(10.)
-        .child(note("MATCH RESULT").color(shell::gold()))
-        .child(
-            col()
-                .items_center()
-                .gap(8.)
-                .children(survivor.map(|unit| {
-                    row()
-                        .size(100., 100.)
-                        .radius(50.)
-                        .center()
-                        .fill(shell::gold().alpha(0.14))
-                        .border(2., shell::gold().alpha(0.50))
-                        .child(icon(unit.kind, unit.team, 67.))
-                }))
-                .child(title(status).color(shell::gold()))
-                .child(note(format!("Classic · Turn {}", view.turn))),
-        )
+    col().gap(10.).child(eyebrow("MATCH RESULT")).child(
+        col()
+            .items_center()
+            .mt(if compact { 0. } else { 7. })
+            .gap(if compact { 5. } else { 11. })
+            .children(survivor.map(|unit| {
+                let size = if compact { 67. } else { 134. };
+                row()
+                    .size(size, size)
+                    .radius(size * 0.5)
+                    .center()
+                    .fill(shell::gold().alpha(0.14))
+                    .border(1., shell::gold().alpha(0.50))
+                    .child(
+                        row()
+                            .size(size - 14., size - 14.)
+                            .radius(size * 0.5)
+                            .center()
+                            .border(1., shell::gold().alpha(0.35))
+                            .child(icon(unit.kind, unit.team, size * 0.71)),
+                    )
+            }))
+            .child(heading(status, if compact { 21. } else { 33. }).color(shell::gold()))
+            .child(
+                label(
+                    format!("Classic · Turn {}", view.turn),
+                    if compact { 13. } else { 16. },
+                    670.,
+                )
+                .color(theme::hex(theme::TEXT_SECONDARY)),
+            ),
+    )
 }
 
-fn end_turn(state: &State, view: &SessionView) -> Option<El> {
+fn end_turn(state: &State, view: &SessionView, compact: bool) -> Option<El> {
     if state.pending.is_some()
         || view
             .active()
@@ -933,11 +1229,17 @@ fn end_turn(state: &State, view: &SessionView) -> Option<El> {
     let id = view.session.clone();
     let revision = view.revision;
     Some(
-        primary("End turn", "End turn", Glyph::ArrowUpRight, move |s, tx| {
-            tx.focus("board", true);
-            s.submit(&id, revision, Input::Play(Command::EndTurn))
-        })
-        .w_full(),
+        primary_with_icon(
+            "End turn",
+            "End turn",
+            (!compact).then_some(Glyph::ArrowUpRight),
+            move |s, tx| {
+                tx.focus("board", true);
+                s.submit(&id, revision, Input::Play(Command::EndTurn))
+            },
+        )
+        .w_full()
+        .h(if compact { 36. } else { 51. }),
     )
 }
 
@@ -971,11 +1273,12 @@ fn action_cost(rules: &Ruleset, unit: &UnitView, action: ActionKind) -> u8 {
     }
 }
 
-fn board(state: &State, view: &SessionView, size: f32) -> El {
+fn board(state: &State, view: &SessionView, size: f32, compact: bool) -> El {
     let rules = board_rules(view);
     let width = rules.board_size;
     let extent = size * f32::from(width);
     let axis = 17.;
+    let axis_height = if compact { 10. } else { 17. };
     let env = view.environment.as_ref();
     let start = view.active().map_or(Cell::new(0, 0), |unit| unit.cell);
     let playing = state.screen == Screen::Live
@@ -988,7 +1291,7 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
         .focusable(true)
         .focus_ring(2., 3., theme::hex(theme::ACCENT))
         .label("Board. Use arrow keys to select a square, then Tab to choose an action.")
-        .size(extent + axis, extent + axis)
+        .size(extent + axis, extent + axis_height)
         .on_key(move |s: &mut State, event, _| {
             let mut cursor = s.selected.unwrap_or(start);
             match event.key {
@@ -1003,14 +1306,15 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
             true
         });
     let axis_labels = rune::TextStyle {
-        size: if size < 27. { 8.5 } else { 11. },
+        size: if compact { 7.5 } else { 12. },
+        weight: if compact { 570. } else { 650. },
         ..theme::kit().ty.small
     };
     grid = grid.child(
         row()
-            .child(rune::el().size(axis, axis))
+            .child(rune::el().size(axis, axis_height))
             .children((0..width).map(|x| {
-                row().size(size, axis).center().child(
+                row().size(size, axis_height).center().child(
                     text(char::from(b'A' + x).to_string())
                         .font(axis_labels)
                         .color(theme::hex(theme::TEXT_SECONDARY))
@@ -1053,7 +1357,7 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
                 .size(size, size)
                 .center()
                 .fill(theme::hex(fill))
-                .radius(3.)
+                .radius(if compact { 2. } else { 3. })
                 .border(0.6, theme::hex(theme::BACKGROUND));
             if let Some(unit) = view.occupant(cell) {
                 let accent = if unit.team == Team::P1 {
@@ -1071,18 +1375,34 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
                         .child(icon(unit.kind, unit.team, size * 0.68)),
                 );
                 if view.active_unit.as_ref() == Some(&unit.id) {
-                    tile = tile.border(1.7, accent);
+                    tile = tile.fill(theme::hex("#685332")).border(1.7, accent);
                 }
             } else if structure {
                 tile = tile.child(
                     row()
-                        .size(size * 0.55, size * 0.55)
-                        .border(1., theme::hex(theme::TEXT_MUTED)),
+                        .size(size * 0.77, size * 0.77)
+                        .center()
+                        .radius(2.)
+                        .border(1., theme::hex("#91A1B3"))
+                        .fill(theme::hex("#536275"))
+                        .child(
+                            rune::el()
+                                .size(size * 0.48, size * 0.48)
+                                .border(1., theme::hex("#67798C")),
+                        ),
                 );
             } else if let Some(contact) =
                 env.and_then(|b| b.last_seen.iter().find(|c| c.cell == cell && !visible))
             {
-                tile = tile.child(icon(contact.kind, contact.team, size * 0.6).opacity(0.4));
+                tile = tile.child(
+                    row()
+                        .size(size * 0.82, size * 0.82)
+                        .radius(size * 0.41)
+                        .center()
+                        .border(1., shell::gold().alpha(0.55))
+                        .opacity(0.52)
+                        .child(icon(contact.kind, contact.team, size * 0.64)),
+                );
             }
             if view.bombs.iter().any(|b| b.cell == cell) {
                 tile = tile.child(
@@ -1136,15 +1456,40 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
     }
     grid.child(
         rune::el()
-            .absolute(axis - 1., axis - 1.)
+            .absolute(axis - 1., axis_height - 1.)
             .size(extent + 2., extent + 2.)
             .border(1., shell::gold().alpha(0.68))
             .inert()
             .a11y_hidden(),
     )
+    .children(
+        [
+            (axis - 1., axis_height - 1.),
+            (axis + extent + 1., axis_height - 1.),
+            (axis - 1., axis_height + extent + 1.),
+            (axis + extent + 1., axis_height + extent + 1.),
+        ]
+        .map(|(x, y)| {
+            let corner = if compact { 4. } else { 7. };
+            row()
+                .absolute(x - corner * 0.5, y - corner * 0.5)
+                .size(corner, corner)
+                .center()
+                .child(
+                    text("◆")
+                        .font(rune::TextStyle {
+                            size: corner + 2.,
+                            ..axis_labels
+                        })
+                        .color(shell::gold()),
+                )
+                .inert()
+                .a11y_hidden()
+        }),
+    )
 }
 
-fn actions(state: &State, position: &Position, view: &SessionView) -> El {
+fn actions(state: &State, position: &Position, view: &SessionView, compact: bool) -> El {
     let Some(unit) = view.active() else {
         return note("No active unit");
     };
@@ -1195,7 +1540,7 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
             Command::FieldOn
         });
     }
-    let mut bar = controls();
+    let mut bar = row().flex_wrap().gap(8.);
     let mut enabled = Vec::new();
     let mut unavailable = Vec::new();
     for command in commands {
@@ -1224,16 +1569,24 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
         let name = action_name(kind);
         let label = format!("{name} · {cost} AP");
         let id = view.session.clone();
-        bar = bar.child(action(kind.title(), &label, move |s, tx| {
-            if s.confirm && kind.spends_ap() {
-                s.pending = Some(command.clone());
-                tx.focus("confirm", true);
-                Ok(())
-            } else {
-                tx.focus("board", true);
-                s.submit(&id, revision, Input::Play(command.clone()))
-            }
-        }));
+        bar = bar.child(
+            activate(
+                control_box(&label, if compact { 38. } else { 42. }),
+                kind.title(),
+                &label,
+                move |s, tx| {
+                    if s.confirm && kind.spends_ap() {
+                        s.pending = Some(command.clone());
+                        tx.focus("confirm", true);
+                        Ok(())
+                    } else {
+                        tx.focus("board", true);
+                        s.submit(&id, revision, Input::Play(command.clone()))
+                    }
+                },
+            )
+            .grow(1.),
+        );
     }
     let unavailable_kinds: &[ActionKind] = match unit.kind {
         UnitKind::Knight => &[ActionKind::Move, ActionKind::Attack],
@@ -1251,10 +1604,18 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
         .iter()
         .filter(|kind| !enabled.contains(kind))
     {
-        bar = bar.child(disabled_control(action_name(*kind)));
+        bar = bar
+            .child(disabled_control(action_name(*kind), if compact { 38. } else { 42. }).grow(1.));
     }
     let hint = state.selected.map_or_else(
-        || "Choose a legal tile.".to_string(),
+        || {
+            if compact {
+                "Choose a legal tile."
+            } else {
+                "Select a cyan square to enable Move."
+            }
+            .to_owned()
+        },
         |cell| {
             if !available_square(view, cell) {
                 return format!("Square {cell} is unavailable. Choose a visible, open square.");
@@ -1276,10 +1637,34 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
             )
         },
     );
-    col()
-        .gap(5.)
+    let group = if compact {
+        col().gap(8.)
+    } else {
+        col()
+            .padding(12.)
+            .gap(8.)
+            .radius(14.)
+            .fill(theme::hex("#0E1D28"))
+            .border(1., theme::hex("#283F4C"))
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.)
+                    .child(label("Actions", 15., 715.))
+                    .child(rune::el().grow(1.))
+                    .child(
+                        label("Select a legal tile", 12., 460.)
+                            .color(theme::hex(theme::TEXT_SECONDARY)),
+                    ),
+            )
+    };
+    group
         .child(bar)
-        .child(note(hint))
+        .child(
+            label(hint, if compact { 12. } else { 13. }, 450.)
+                .color(theme::hex(theme::TEXT_SECONDARY))
+                .wrap(),
+        )
         .children(unavailable)
 }
 
@@ -1291,24 +1676,32 @@ fn action_name(kind: ActionKind) -> &'static str {
     }
 }
 
-fn disabled_control(name: &str) -> El {
+fn control_box(name: &str, height: f32) -> El {
     row()
-        .h(34.)
-        .px(10.)
+        .h(height)
+        .px(8.)
         .center()
-        .radius(8.)
+        .radius(9.)
+        .fill(theme::hex("#1A2D3C"))
+        .border(1., theme::hex("#283F4E"))
+        .hover(theme::hex("#263E4F"))
+        .press(theme::hex("#152633"))
+        .child(label(name, 14., 710.).a11y_hidden())
+}
+
+fn disabled_control(name: &str, height: f32) -> El {
+    control_box(name, height)
         .role("button")
         .label(name)
         .disabled(true)
-        .fill(theme::hex("#132331"))
-        .border(1., theme::hex("#263A4A"))
-        .child(note(name).a11y_hidden())
+        .opacity(0.57)
 }
 
-fn timeline(position: &Position) -> El {
+fn timeline(position: &Position, compact: bool) -> El {
     let revision = position.frame.state.revision;
     let head = position.summary.head;
-    let mut nav = controls();
+    let height = if compact { 32. } else { 51. };
+    let mut nav = row().gap(if compact { 5. } else { 9. }).flex_wrap();
     for (label, to) in [
         ("First", Some(1)),
         ("Previous", position.previous),
@@ -1317,67 +1710,119 @@ fn timeline(position: &Position) -> El {
     ] {
         if let Some(to) = to.filter(|to| *to != revision && *to > 0 && *to <= head) {
             let id = position.summary.id.clone();
-            nav = nav.child(action(label, label, move |s, _| {
-                s.show(&id, Some(to), true)
-            }));
+            nav = nav.child(
+                activate(control_box(label, height), label, label, move |s, _| {
+                    s.show(&id, Some(to), true)
+                })
+                .grow(1.),
+            );
         } else if label != "Next" {
-            nav = nav.child(disabled_control(label));
+            nav = nav.child(disabled_control(label, height).grow(1.));
         }
     }
     let gap = position.previous.unwrap_or(0).saturating_add(1) < revision
         || position.next.unwrap_or(head) > revision.saturating_add(1);
-    let played = (revision as f32 / head.max(1) as f32).clamp(0., 1.);
+    let segments = head.clamp(1, 12);
+    let active = revision
+        .saturating_mul(segments)
+        .div_ceil(head.max(1))
+        .saturating_sub(1);
     col()
-        .gap(8.)
+        .gap(if compact { 6. } else { 10. })
         .child(rune::el().h(1.).fill(theme::divider()))
-        .child(note(format!("Replay · {revision} / {head}")))
+        .child(label(
+            format!("Replay · {revision} / {head}"),
+            if compact { 13. } else { 17. },
+            720.,
+        ))
         .child(
             row()
-                .h(6.)
-                .radius(3.)
-                .clip_rounded(3.)
-                .fill(theme::hex("#334454"))
+                .h(7.)
+                .gap(if compact { 4. } else { 7. })
                 .a11y_hidden()
-                .child(rune::el().grow(played).fill(shell::gold()))
-                .child(rune::el().grow(1. - played)),
+                .children((0..segments).map(|segment| {
+                    rune::el()
+                        .h_full()
+                        .grow(1.)
+                        .radius(3.)
+                        .fill(if segment == active {
+                            shell::gold()
+                        } else if segment < active {
+                            theme::hex("#4C6977")
+                        } else {
+                            theme::hex("#2B3C4D")
+                        })
+                })),
         )
-        .child(nav)
+        .child(nav.mt(if compact { 0. } else { 19. }))
         .children(gap.then(|| note("Recording gap · missing moves skipped")))
 }
 
-fn perspectives(state: &State, position: &Position, view: &SessionView) -> El {
-    let mut choices = col().gap(5.).child(
-        action("public", "Public", |s, _| {
-            s.observer = None;
-            s.explain = false;
-            Ok(())
-        })
+fn perspectives(state: &State, position: &Position, view: &SessionView, compact: bool) -> El {
+    let mut choices = col().gap(if compact { 5. } else { 7. }).child(
+        activate(
+            control_box("Public", if compact { 28. } else { 40. }),
+            "public",
+            "Public",
+            |s, _| {
+                s.observer = None;
+                s.explain = false;
+                Ok(())
+            },
+        )
         .checked(state.observer.is_none()),
     );
     for (index, order) in view.order.iter().enumerate() {
         if position.summary.perspectives & (1 << index) == 0 {
             continue;
         }
-        let mut team = controls();
+        let mut team = row().gap(if compact { 4. } else { 7. }).flex_wrap();
         for id in order {
             let id_copy = id.clone();
+            let selected = state.observer.as_ref() == Some(id);
+            let symbol = view
+                .units
+                .iter()
+                .find(|unit| &unit.id == id)
+                .map(|unit| icon(unit.kind, unit.team, 15.).a11y_hidden());
             team = team.child(
-                action(id, id, move |s, _| {
-                    s.observer = Some(id_copy.clone());
-                    s.explain = false;
-                    Ok(())
-                })
-                .checked(state.observer.as_ref() == Some(id)),
+                activate(
+                    row()
+                        .center_y()
+                        .px(if compact { 3. } else { 9. })
+                        .gap(4.)
+                        .h(if compact { 27. } else { 33. })
+                        .radius(8.)
+                        .fill(theme::hex(if selected { "#253D4C" } else { "#152735" }))
+                        .border(1., theme::hex("#263E4C"))
+                        .hover(theme::hex("#203846"))
+                        .children((!compact).then_some(symbol).flatten())
+                        .child(label(id, if compact { 11. } else { 13. }, 710.).a11y_hidden()),
+                    id,
+                    id,
+                    move |s, _| {
+                        s.observer = Some(id_copy.clone());
+                        s.explain = false;
+                        Ok(())
+                    },
+                )
+                .checked(selected)
+                .grow(1.),
             );
         }
         choices = choices.child(team);
     }
     col()
-        .gap(7.)
-        .child(note("PLAYBACK").color(shell::gold()))
-        .child(title("Perspective"))
+        .gap(if compact { 6. } else { 10. })
+        .child(eyebrow("PLAYBACK"))
+        .child(heading("Perspective", if compact { 20. } else { 23. }))
         .child(choices)
-        .child(rune::el().h(1.).fill(theme::divider()))
+        .child(
+            rune::el()
+                .h(1.)
+                .fill(theme::divider())
+                .mt(if compact { 0. } else { 8. }),
+        )
 }
 
 fn turn_details(
@@ -1387,9 +1832,23 @@ fn turn_details(
     events: Vec<EventRecord>,
     receipt: Option<String>,
 ) -> El {
-    let mut side = col().gap(8.);
-    side = side.child(title("Narration"));
+    let mut narration = if view.outcome.is_some() {
+        col()
+            .padding(15.)
+            .gap(6.)
+            .radius(12.)
+            .fill(theme::hex("#0B1723"))
+            .border(1., theme::hex("#253F4D"))
+    } else {
+        col().gap(8.)
+    };
+    narration = narration.child(title("Narration"));
     for event in events.iter().rev().take(6).rev() {
+        let color = if matches!(event.kind, EventKind::TurnStarted { .. }) {
+            shell::mint()
+        } else {
+            shell::gold()
+        };
         let text = match &event.kind {
             EventKind::Action {
                 unit,
@@ -1413,31 +1872,60 @@ fn turn_details(
             EventKind::UnitDefeated { unit } => format!("{unit} fell"),
             _ => continue,
         };
-        side = side.child(note(text));
+        narration = narration.child(
+            row()
+                .center_y()
+                .gap(9.)
+                .children(
+                    (view.outcome.is_none() && state.screen == Screen::Live)
+                        .then(|| rune::el().size(6., 6.).radius(3.).fill(color).a11y_hidden()),
+                )
+                .child(note(text).min_w(0.)),
+        );
     }
     if events.is_empty() {
-        side = side.child(note("No recorded events in this view."));
+        narration = narration.child(note("No recorded events in this view."));
     }
-    side = side.child(action("why", "Why this move?", |s, _| {
-        s.explain = !s.explain;
-        Ok(())
-    }));
+    let mut side = col().gap(11.).child(narration).child(
+        activate(
+            control_box("Why this move?", 40.).child(
+                row().absolute(11., 0.).h_full().center_y().child(
+                    rune::icon(&classic_icons::SPARKLE, 21.)
+                        .color(theme::hex(theme::TEXT_PRIMARY))
+                        .a11y_hidden(),
+                ),
+            ),
+            "why",
+            "Why this move?",
+            |s, _| {
+                s.explain = !s.explain;
+                Ok(())
+            },
+        )
+        .expanded(state.explain),
+    );
     if state.explain {
         side = side.child(note(receipt.unwrap_or_else(|| {
             "No decision receipt available for this perspective.".into()
         })));
     }
-    side = side.child(title("Recorded turns"));
+    side = side.child(title("Recorded turns").mt(4.));
     if position.turns.is_empty() {
-        return side.child(note("No completed turns in this window."));
+        return side.child(note("No completed turns yet."));
     }
     let mut turns = controls();
     for &(turn, revision) in position.turns.iter().rev() {
         let id = view.session.clone();
-        turns = turns.child(action(
-            &format!("turn-{turn}"),
-            &format!("{turn}"),
-            move |s, _| {
+        let current = view.outcome.is_some() && turn == view.turn;
+        let name = turn.to_string();
+        let button = control_box(&name, 34.).w(38.);
+        let button = if current {
+            button.fill(theme::hex("#604724")).border(1., shell::gold())
+        } else {
+            button
+        };
+        turns = turns.child(
+            activate(button, &format!("turn-{turn}"), &name, move |s, _| {
                 s.show(&id, Some(revision), true)?;
                 if let Some(frame) = s.position.as_mut().map(|p| &mut p.frame) {
                     if let Some(closed) = frame.closed.take() {
@@ -1446,8 +1934,9 @@ fn turn_details(
                     }
                 }
                 Ok(())
-            },
-        ));
+            })
+            .checked(current),
+        );
     }
     side.child(turns)
 }

@@ -11,7 +11,7 @@ use fleetworks_ui::{
 };
 use rune::{col, row, text, El, Key, Mods, Tx};
 
-use crate::{Position, Screen, Setup, State};
+use crate::{classic_icons, Position, Screen, Setup, State};
 
 pub(super) struct Featured {
     id: String,
@@ -127,36 +127,54 @@ impl State {
 }
 
 pub(super) fn header(compact: bool) -> El {
-    let kit = theme::kit();
     let accent = shell::gold();
     row()
         .key("bbk-header")
         .w_full()
         .center_y()
-        .px(if compact { 12. } else { 24. })
+        .px(if compact { 15. } else { 22. })
         .h(if compact { 42. } else { 78. })
         .gap(10.)
         .child(
-            rune::icon(&icons::KNIGHT_AVATAR, 26.)
+            rune::icon(&classic_icons::KNIGHT, 25.)
                 .color(accent)
                 .a11y_hidden(),
         )
-        .child(label("BBK", 25., 740.).description("Bombs, Banners & Knights"))
+        .child(
+            label("BBK", if compact { 19. } else { 27. }, 740.)
+                .description("Bombs, Banners & Knights"),
+        )
         .child(rune::el().grow(1.))
-        .child(shell::icon_button::<State>(
-            "settings",
-            "Settings",
-            Glyph::Settings,
-            false,
-            accent,
-            &kit,
-            |state, _| {
-                state.request_suite(Product::Venture, Action::Settings, Some("bbk".into()));
-            },
-        ))
+        .child(
+            activate(
+                row().size(48., 44.).center().child(
+                    row()
+                        .size(
+                            if compact { 34. } else { 48. },
+                            if compact { 34. } else { 48. },
+                        )
+                        .center()
+                        .radius(if compact { 9. } else { 14. })
+                        .fill(theme::hex("#151E2C"))
+                        .border(1., theme::hex("#324256"))
+                        .child(
+                            rune::icon(&icons::SETTINGS, if compact { 18. } else { 22. })
+                                .color(theme::hex("#DFE9F4"))
+                                .a11y_hidden(),
+                        ),
+                ),
+                "settings",
+                "Settings",
+                |state, _| {
+                    state.request_suite(Product::Venture, Action::Settings, Some("bbk".into()));
+                    Ok(())
+                },
+            )
+            .help("Settings"),
+        )
 }
 
-fn label(value: impl Into<String>, size: f32, weight: f32) -> El {
+pub(super) fn label(value: impl Into<String>, size: f32, weight: f32) -> El {
     text(value)
         .font(rune::TextStyle {
             size,
@@ -167,7 +185,7 @@ fn label(value: impl Into<String>, size: f32, weight: f32) -> El {
         .color(theme::hex("#F4F9F9"))
 }
 
-fn activate(
+pub(super) fn activate(
     el: El,
     key: &str,
     name: &str,
@@ -200,20 +218,42 @@ pub(super) fn primary(
     icon: Glyph,
     action: impl Fn(&mut State, &mut Tx) -> Result<()> + 'static,
 ) -> El {
+    primary_with_icon(key, name, Some(icon), action)
+}
+
+pub(super) fn primary_with_icon(
+    key: &str,
+    name: &str,
+    icon: Option<Glyph>,
+    action: impl Fn(&mut State, &mut Tx) -> Result<()> + 'static,
+) -> El {
     let ink = theme::hex("#081317");
     activate(
         row()
             .h(46.)
-            .px(21.)
-            .min_w(164.)
-            .gap(10.)
+            .px(26.)
             .center()
             .self_start()
-            .radius(6.)
-            .gradient(theme::hex("#FFD990"), theme::hex("#EFB456"))
+            .radius(10.)
+            .linear_gradient(
+                std::f32::consts::FRAC_PI_2,
+                [(0., theme::hex("#FFDD98")), (1., theme::hex("#EFB456"))],
+            )
             .hover(theme::hex("#FFDB8D"))
-            .child(shell::glyph(icon, 18., ink))
-            .child(label(name, 14., 720.).color(ink)),
+            .press(theme::hex("#E3A751"))
+            .children(icon.map(|kind| {
+                row().absolute(12., 0.).h_full().center_y().child(
+                    match kind {
+                        Glyph::Play => rune::icon(&classic_icons::PLAY, 19.).color(ink),
+                        Glyph::ArrowUpRight => {
+                            rune::icon(&classic_icons::ARROW_RIGHT, 19.).color(ink)
+                        }
+                        _ => shell::glyph(kind, 18., ink),
+                    }
+                    .a11y_hidden(),
+                )
+            }))
+            .child(label(name, 15., 720.).color(ink)),
         key,
         name,
         action,
@@ -237,6 +277,7 @@ pub(super) fn secondary(
             .fill(theme::hex("#1A2C3A"))
             .border(1., theme::hex("#253D4C"))
             .hover(theme::hex("#273E50"))
+            .press(theme::hex("#13222E"))
             .child(shell::glyph(icon, 16., theme::hex("#D8E1EC")))
             .child(label(name, 14., 700.)),
         key,
@@ -245,8 +286,8 @@ pub(super) fn secondary(
     )
 }
 
-pub(super) fn back() -> El {
-    secondary("home", "Back", Glyph::Back, |state, tx| {
+pub(super) fn back(name: &str) -> El {
+    secondary("home", name, Glyph::Back, |state, tx| {
         state.home()?;
         tx.scroll_to_y("bbk-scroll", 0.);
         tx.focus(state.home_action_key(), true);
@@ -272,36 +313,38 @@ fn tile(
     icon: Glyph,
     action: impl Fn(&mut State, &mut Tx) -> Result<()> + 'static,
 ) -> El {
-    let accent = if icon == Glyph::Studio {
-        shell::gold()
-    } else {
-        shell::mint()
+    let (mark, accent) = match icon {
+        Glyph::Studio => (&classic_icons::CLOCK, shell::gold()),
+        Glyph::Workstation => (&classic_icons::DISPLAY, shell::mint()),
+        _ => (&classic_icons::SPARKLE, shell::mint()),
     };
     activate(
         col()
             .grow(1.)
             .min_w(0.)
-            .padding(16.)
-            .gap(7.)
+            .padding(18.)
+            .min_h(174.)
+            .gap(8.)
             .radius(16.)
             .fill(theme::hex("#101D29"))
             .border(1., theme::hex("#26404F"))
             .hover(theme::hex("#192A37"))
             .child(
                 row()
-                    .size(40., 40.)
-                    .radius(20.)
+                    .size(44., 44.)
+                    .radius(22.)
                     .center()
                     .fill(theme::hex("#091927"))
                     .border(1., theme::hex("#26404F"))
-                    .child(shell::glyph(icon, 20., accent)),
+                    .child(rune::icon(mark, 23.).color(accent).a11y_hidden()),
             )
-            .child(label(name, 20., 720.).wrap())
+            .child(label(name, 22., 720.).wrap())
             .child(
                 label(detail, 13., 450.)
                     .color(theme::hex(theme::TEXT_SECONDARY))
                     .wrap(),
             )
+            .child(rune::el().grow(1.))
             .child(
                 row()
                     .center_y()
@@ -357,33 +400,40 @@ Your saved match is ready to resume."
         row()
             .gap(10.)
             .flex_wrap()
-            .child(primary(
-                "home-resume",
-                "Resume match",
-                Glyph::Play,
-                move |s, tx| {
+            .child(
+                primary("home-resume", "Resume match", Glyph::Play, move |s, tx| {
                     s.show(&id, None, false)?;
                     tx.scroll_to_y("bbk-scroll", 0.);
                     tx.focus("board", true);
                     Ok(())
-                },
-            ))
-            .child(secondary(
-                "home-review",
-                "View in Studio",
-                Glyph::ArrowUpRight,
-                move |s, tx| {
-                    s.show(&review, None, true)?;
-                    tx.scroll_to_y("bbk-scroll", 0.);
-                    tx.focus("board", true);
-                    Ok(())
-                },
-            ))
+                })
+                .w(if compact { 177. } else { 222. })
+                .h(if compact { 46. } else { 54. }),
+            )
+            .child(
+                secondary(
+                    "home-review",
+                    "View in Studio",
+                    Glyph::ArrowUpRight,
+                    move |s, tx| {
+                        s.show(&review, None, true)?;
+                        tx.scroll_to_y("bbk-scroll", 0.);
+                        tx.focus("board", true);
+                        Ok(())
+                    },
+                )
+                .w(if compact { 151. } else { 186. })
+                .h(if compact { 44. } else { 54. }),
+            )
     } else {
-        row().child(primary("home-new", "New match", Glyph::Play, |s, tx| {
-            s.configure(None, tx);
-            Ok(())
-        }))
+        row().child(
+            primary("home-new", "New match", Glyph::Play, |s, tx| {
+                s.configure(None, tx);
+                Ok(())
+            })
+            .w(if compact { 164. } else { 222. })
+            .h(if compact { 46. } else { 54. }),
+        )
     };
     let margin = if compact { 20. } else { 36. };
     let hero = col()
@@ -394,14 +444,34 @@ Your saved match is ready to resume."
         .border(1., theme::hex("#2A4350"))
         .child(shell::hero(Glyph::Bbk, width, hero_height).absolute(0., 0.))
         .child(
+            rune::el()
+                .size(width, hero_height)
+                .absolute(0., 0.)
+                .radius(18.)
+                .border(1., theme::hex("#2A4350"))
+                .inert()
+                .a11y_hidden(),
+        )
+        .child(
             col()
                 .w_full()
                 .h_full()
-                .padding(margin)
-                .gap(if compact { 12. } else { 16. })
-                .child(label(kicker, 12., 720.).color(shell::gold()).wrap())
+                .px(margin)
+                .pt(if compact { 20. } else { 49. })
+                .pb(if compact { 20. } else { 32. })
+                .gap(if compact { 12. } else { 15. })
+                .child(label(kicker, 13., 720.).color(shell::gold()).wrap())
                 .child(label(headline, if compact { 44. } else { 64. }, 760.).role("heading"))
-                .child(label(detail, if compact { 15. } else { 18. }, 450.).wrap())
+                .child(
+                    label(detail, if compact { 15. } else { 18. }, 430.)
+                        .font(rune::TextStyle {
+                            size: if compact { 15. } else { 18. },
+                            weight: 430.,
+                            line_height: if compact { 19. } else { 28. },
+                            ..theme::kit().ty.body
+                        })
+                        .wrap(),
+                )
                 .child(rune::el().grow(1.))
                 .child(actions)
                 .child(rune::el().grow(1.))
@@ -410,7 +480,9 @@ Your saved match is ready to resume."
                         .self_start()
                         .center_y()
                         .gap(8.)
-                        .padding(9.)
+                        .px(13.)
+                        .h(36.)
+                        .min_w(178.)
                         .radius(8.)
                         .fill(theme::hex("#102632"))
                         .border(1., theme::hex("#264554"))
@@ -424,7 +496,7 @@ Your saved match is ready to resume."
                         .child(label("Local play · Offline", 13., 690.)),
                 ),
         );
-    let choices = if width < 465. { col() } else { row() };
+    let choices = if width < 570. { col() } else { row() };
     col()
         .key("bbk-home-content")
         .w(width)

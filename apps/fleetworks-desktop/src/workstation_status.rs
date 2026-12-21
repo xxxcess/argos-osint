@@ -11,6 +11,8 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::ReadinessCheck;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
+use fleetworks_ui::shell;
+use fleetworks_ui::shell::Glyph;
 use rune::Cx;
 use rune::El;
 use rune::Key;
@@ -166,13 +168,14 @@ pub(crate) fn view(
                 kit,
             ))
             .child(
-                material::primary_action(
-                    Button::new("Open workstation setup").on_press_tx(|state: &mut State, tx| {
+                ui_components::ActionButton::new("Open workstation setup")
+                    .key("today-setup")
+                    .finish(material::MetalFinish::Fractured)
+                    .icon(&icons::CHEVRON_RIGHT)
+                    .on_press_tx(|state: &mut State, tx| {
                         state.open_workstation_setup_from(Some("today-setup"), tx)
-                    }),
-                    kit,
-                )
-                .key("today-setup"),
+                    })
+                    .build(kit, preferences, None),
             )
             .child(quiet("BBK can run offline when installed.", kit));
         return crate::views::scroll(
@@ -261,6 +264,12 @@ pub(crate) fn view(
             .min_w(0.0)
             .padding(14.0)
             .gap(9.0)
+            .children((needs_catalog && content_width >= 700.0).then(|| {
+                let art_width = content_width * 0.64;
+                shell::hero(Glyph::Workstation, art_width, 174.0)
+                    .absolute(content_width - art_width, 0.0)
+                    .a11y_hidden()
+            }))
             .children(needs_catalog.then(|| {
                 ui_components::status_pill(
                     "Attention needed",

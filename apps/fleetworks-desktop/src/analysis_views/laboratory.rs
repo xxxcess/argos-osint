@@ -176,9 +176,7 @@ fn lens_tile(
         ui_components::status_pill(product.status.label(), None, tone, kit)
     } else {
         let status = match &state.analysis.workspace {
-            Load::Ready(profile) if profile.status == RunStatus::Completed => {
-                "No profile recommendation"
-            }
+            Load::Ready(profile) if profile.status == RunStatus::Completed => "No recorded result",
             Load::Failed(_) => "Profile unavailable",
             _ => "Awaiting profile",
         };
@@ -199,13 +197,12 @@ fn lens_tile(
                     .grow(1.0)
                     .gap(4.0)
                     .child(heading(lens.label(), kit).wrap())
-                    .child(quiet(purpose, kit).wrap())
-                    .child(status.help(reason)),
+                    .child(quiet(purpose, kit).wrap()),
             )
+            .child(status.help(reason))
             .child(
-                ActionButton::new("Open")
+                ActionButton::icon_only(format!("Open {}", lens.label()), &icons::CHEVRON_RIGHT)
                     .key(format!("analysis-choose-{}-open", lens.id()))
-                    .icon(&icons::CHEVRON_RIGHT)
                     .disabled(!state.analysis_supported() || state.analysis.scope.is_none())
                     .on_press_tx(move |state: &mut State, tx| {
                         state.open_analysis_product(lens, false, tx);
@@ -236,6 +233,7 @@ fn receipt_tile(run: &AnalysisRun, preferences: ViewPreferences, kit: &Kit) -> E
             .key("analysis-laboratory-receipts")
             .gap(4.0)
             .child(heading("Stage receipts", kit))
+            .child(quiet("Open a lens to inspect its plan and source.", kit).wrap())
             .child(
                 quiet(
                     format!(

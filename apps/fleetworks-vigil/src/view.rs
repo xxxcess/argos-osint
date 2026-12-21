@@ -15,6 +15,9 @@ use rune::{Cx, El, ScrollSpec, TextStyle, Tx};
 use super::{Confirm, ReturnPoint, Screen, WatchState};
 
 const PAGE: usize = 12;
+const WORKSPACE_WIDTH: f32 = 1046.0;
+const MINT: &str = "#63EDDB";
+const CARD_EDGE: &str = "#2A3B4C";
 
 fn stamp(ms: u64) -> String {
     i64::try_from(ms)
@@ -31,10 +34,10 @@ fn row() -> El {
 }
 fn panel() -> El {
     stack()
-        .padding(16.0)
-        .fill(hex(SURFACE_RAISED))
+        .padding(19.0)
+        .fill(hex("#121D29"))
         .radius(12.0)
-        .border_gradient(1.0, hex(METAL_EDGE_TOP), hex(METAL_EDGE_BOTTOM))
+        .border(1.0, hex(CARD_EDGE))
 }
 fn label(value: impl Into<String>, color: &str) -> El {
     rune::text(value.into())
@@ -58,12 +61,41 @@ fn request(consent: Confirm) -> impl Fn(&mut WatchState, &mut Tx) {
         tx.scroll_to_y("watch-scroll", 0.0);
     }
 }
-fn scope_line(name: &str, details: &str, glyph: Glyph) -> El {
+fn badge(text: impl Into<String>, ink: &str, fill: &str) -> El {
+    rune::row()
+        .center_y()
+        .px(10.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(hex(fill))
+        .child(label(text, ink).font(TextStyle::new(12.0, 650.0)))
+}
+
+fn icon_tile(glyph: Glyph, ink: &str, fill: &str, size: f32) -> El {
+    rune::row()
+        .size(size, size)
+        .radius(8.0)
+        .center()
+        .fill(hex(fill))
+        .child(shell::glyph(glyph, size * 0.55, hex(ink)))
+        .a11y_hidden()
+}
+
+fn scope_line(name: &str, details: &str, glyph: Glyph, wide: bool) -> El {
+    let (ink, fill) = if matches!(glyph, Glyph::Network) {
+        ("#9BC5FF", "#20394E")
+    } else {
+        (MINT, "#20404B")
+    };
     row()
-        .padding(12.0)
-        .radius(9.0)
+        .items_start()
+        .min_h(if wide { 104.0 } else { 0.0 })
+        .padding(if wide { 17.0 } else { 11.0 })
+        .gap(12.0)
+        .radius(10.0)
         .fill(hex("#172B36"))
-        .child(shell::glyph(glyph, 22.0, shell::mint()))
+        .border(1.0, hex("#263D49"))
+        .child(icon_tile(glyph, ink, fill, 42.0))
         .child(
             stack()
                 .w(0.0)
@@ -72,24 +104,27 @@ fn scope_line(name: &str, details: &str, glyph: Glyph) -> El {
                 .child(title(name))
                 .child(note(details)),
         )
-        .child(label("Selected scope", "#63EDDB"))
+        .child(badge("Selected scope", MINT, "#22424C"))
 }
 
-fn confirmation(state: &WatchState, consent: &Confirm) -> El {
+fn confirmation(state: &WatchState, consent: &Confirm, wide: bool) -> El {
     let mut body = panel()
+        .padding(if wide { 26.0 } else { 15.0 })
         .gap(14.0)
-        .child(kicker("PERMISSION REVIEW", "#63EDDB"))
-        .child(headline("Review access"));
+        .child(kicker("PERMISSION REVIEW", MINT))
+        .child(
+            headline("Review access").font(TextStyle::new(if wide { 35.0 } else { 27.0 }, 730.0)),
+        );
     match consent {
         Confirm::Scope => {
             body = body
                 .child(note("Monitoring will start when you confirm the selected scope."))
-                .children(state.files.then(|| scope_line("Files", "File revisions and local checks inside the registered Embedded folder. Sensitive paths are excluded.", Glyph::Files).key("watch-scope-files")))
+                .children(state.files.then(|| scope_line("Files", "File revisions and local checks inside the registered Embedded folder. Sensitive paths are excluded.", Glyph::Files, wide).key("watch-scope-files")))
                 .children(state.network.then(|| scope_line("Network", if cfg!(target_os = "macos") {
                     "Interface counters and registered job send attempts. No packet bodies. Socket visibility is unavailable on macOS."
                 } else {
                     "Interface counters, available sockets and registered job send attempts. No packet bodies."
-                }, Glyph::Network).key("watch-scope-network")))
+                }, Glyph::Network, wide).key("watch-scope-network")))
                 .child(note("Samples every five seconds until you stop, close Vigil or lose authorization."))
                 .child(note("Retained observations remain available to this workspace. Adjust scope in Venture."));
         }
@@ -106,7 +141,12 @@ fn confirmation(state: &WatchState, consent: &Confirm) -> El {
     let actions = row()
         .pt(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], hex("#263947"))
-        .child(button("watch-cancel", "Cancel", WatchState::back))
+        .child(home::secondary(
+            "watch-cancel",
+            "Cancel",
+            Glyph::Close,
+            WatchState::back,
+        ))
         .child(rune::el().grow(1.0))
         .children((state.can_confirm() && !state.pending).then(|| {
             home::primary(
@@ -182,6 +222,46 @@ fn monitoring_status(reply: &WindowReply) -> El {
         .child(label(caption, ink).font(TextStyle::new(13.0, 650.0)))
 }
 
+fn instrument_tabs(state: &WatchState, compact: bool) -> El {
+    row().key("watch-instruments").children(
+        [
+            (
+                "watch-current-view",
+                "Current",
+                Glyph::Vigil,
+                Screen::Current,
+            ),
+            ("watch-files", "Files", Glyph::Files, Screen::Files),
+            ("watch-network", "Network", Glyph::Network, Screen::Network),
+            (
+                "watch-studio",
+                "Vigil Studio",
+                Glyph::Studio,
+                Screen::Patterns,
+            ),
+            ("watch-tools", "Tools", Glyph::Tools, Screen::Tools),
+        ]
+        .map(|(key, caption, glyph, screen)| {
+            destination(state, key, caption, glyph, screen, compact)
+        }),
+    )
+}
+
+fn platform_coverage() -> Option<El> {
+    cfg!(target_os = "macos").then(|| {
+        row()
+            .key("watch-platform-coverage")
+            .px(10.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(hex("#362E23"))
+            .child(label(
+                "Partial coverage on macOS · Socket visibility unavailable",
+                STATUS_WARN,
+            ))
+    })
+}
+
 // Anchor buckets to the latest retained observation, even when collection is stopped.
 fn activity_strip(reply: &WindowReply) -> El {
     let records = &reply.snapshot.observations;
@@ -247,7 +327,7 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
         context::RAIL_WIDTH
     };
     let size = [
-        width - rail_width - dock_width - 2.0 * pad,
+        (width - rail_width - dock_width - 2.0 * pad).clamp(0.0, WORKSPACE_WIDTH),
         height - header_height - 2.0 * pad,
     ];
     let compact_tabs = size[0] < 720.0;
@@ -274,58 +354,41 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
         )
         .child(title("Vigil").font(TextStyle::new(26.0, 700.0)))
         .child(rune::el().grow(1.0).h_full().window_drag());
-    let mut body = stack().padding(pad).gap(16.0);
+    let mut body = stack()
+        .key("watch-workspace")
+        .w(size[0] + 2.0 * pad)
+        .self_center()
+        .padding(pad)
+        .gap(14.0);
     if let Some(message) = &state.message {
         body = body.child(note(message));
     }
     if let Some(consent) = &state.confirmation {
         // Keep the consent flow isolated from app navigation and handoffs.
         rail = rail.inert().a11y_hidden();
-        body = body.child(confirmation(state, consent));
+        if !compact_tabs && matches!(consent, Confirm::Scope) {
+            body = body
+                .child(
+                    instrument_tabs(state, false)
+                        .pb(8.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], line)
+                        .child(rune::el().grow(1.0))
+                        .children(
+                            state
+                                .reply
+                                .as_ref()
+                                .filter(|_| !state.stale())
+                                .map(monitoring_status),
+                        )
+                        .inert()
+                        .a11y_hidden(),
+                )
+                .children(platform_coverage());
+        }
+        body = body.child(confirmation(state, consent, !compact_tabs));
     } else {
         if let Some(reply) = state.reply.as_ref().filter(|_| !state.stale()) {
-            let mut instruments = row()
-                .key("watch-instruments")
-                .child(destination(
-                    state,
-                    "watch-current-view",
-                    "Current",
-                    Glyph::Vigil,
-                    Screen::Current,
-                    compact_tabs,
-                ))
-                .child(destination(
-                    state,
-                    "watch-files",
-                    "Files",
-                    Glyph::Files,
-                    Screen::Files,
-                    compact_tabs,
-                ))
-                .child(destination(
-                    state,
-                    "watch-network",
-                    "Network",
-                    Glyph::Network,
-                    Screen::Network,
-                    compact_tabs,
-                ))
-                .child(destination(
-                    state,
-                    "watch-studio",
-                    "Vigil Studio",
-                    Glyph::Studio,
-                    Screen::Patterns,
-                    compact_tabs,
-                ))
-                .child(destination(
-                    state,
-                    "watch-tools",
-                    "Tools",
-                    Glyph::Tools,
-                    Screen::Tools,
-                    compact_tabs,
-                ));
+            let mut instruments = instrument_tabs(state, compact_tabs);
             if state.screen != Screen::Current && compact_tabs {
                 instruments = instruments.children(home::monitoring(state, reply, true));
                 body = body.child(note(&reply.snapshot.status));
@@ -356,37 +419,43 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                     "No monitoring scope selected. Choose files or network in Venture settings.",
                 ));
             }
-            if cfg!(target_os = "macos") {
-                body = body.child(
-                    row()
-                        .key("watch-platform-coverage")
-                        .px(10.0)
-                        .py(7.0)
-                        .radius(8.0)
-                        .fill(hex("#362E23"))
-                        .child(label(
-                            "Partial coverage on macOS · Socket visibility unavailable",
-                            STATUS_WARN,
-                        )),
-                );
-            }
+            body = body.children(platform_coverage());
             body = body.child(match state.screen {
-                Screen::Tools => tools(state, reply, size[0]),
+                Screen::Tools => tools(state, reply, size[0]).children(stopped_note(reply)),
                 Screen::Investigate | Screen::Graph | Screen::Replay => {
-                    detail(state, reply, size[0])
+                    detail(state, reply, size[0]).children(stopped_note(reply))
                 }
                 _ => history(state, reply, size),
             });
         } else {
+            if !compact_tabs && state.unregistered {
+                body = body.child(
+                    instrument_tabs(state, false)
+                        .pb(8.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], line)
+                        .child(rune::el().grow(1.0))
+                        .child(badge("Offline", STATUS_WARN, "#302A26"))
+                        .inert()
+                        .a11y_hidden(),
+                );
+            }
             body = body.child(home::disconnected(state, size));
         }
-        header = header.child(shell::icon_button::<WatchState>(
+        header = header.child(home::action(
+            rune::row()
+                .size(48.0, 48.0)
+                .center()
+                .radius(11.0)
+                .fill(hex("#141F2C"))
+                .border(1.0, hex(CARD_EDGE))
+                .hover(hex("#223444"))
+                .child(
+                    rune::icon(&fleetworks_ui::icons::SETTINGS, 22.0)
+                        .color(hex(TEXT_PRIMARY))
+                        .a11y_hidden(),
+                ),
             "watch-settings",
             "Settings",
-            Glyph::Settings,
-            false,
-            shell::mint(),
-            &k,
             |s, _| s.venture(Action::Settings),
         ));
     }
@@ -409,6 +478,14 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
             [width * 0.64, height * 0.83],
             [(0.0, hex("#10242A")), (1.0, hex("#090E17"))],
         )
+        .children((!compact).then(|| {
+            let art_width = (width * 0.86).min(1300.0);
+            shell::hero(Glyph::Vigil, art_width, 460.0)
+                .absolute(width - art_width, 0.0)
+                .opacity(0.12)
+                .inert()
+                .a11y_hidden()
+        }))
         .child(rail)
         .child(
             rune::col()
@@ -451,10 +528,12 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
         })
     });
     let policy = panel()
+        .min_h(if width >= 720.0 { 220.0 } else { 0.0 })
         .child(kicker("LOCAL POLICY", "#63EDDB"))
         .child(title("Independent local rules"))
         .child(note("Mandatory local rules continue when the local selector waits. A send attempt does not establish that a transfer succeeded."))
-        .children(policy_status.map(|status| note(status).key("watch-tools-policy-status")))
+        .children(policy_status.map(|status| note(status).key("watch-tools-policy-status")
+            .pt(9.0).border_sides([1.0, 0.0, 0.0, 0.0], hex(CARD_EDGE))))
         .children(policy_inventory);
     let feed = snapshot.feed.trim();
     let provider_status = if feed.is_empty() {
@@ -474,13 +553,14 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 },
             )
             .key("watch-tools-provider-status")
-            .font(TextStyle::new(19.0, 650.0)),
+            .font(TextStyle::new(25.0, 700.0)),
         )
         .child(note("Internet actions require permission."))
         .child(
-            button(
+            home::secondary(
                 "watch-provider-settings",
                 "Review provider access",
+                Glyph::ArrowUpRight,
                 |s, _| s.venture(Action::Settings),
             )
             .self_start(),
@@ -488,22 +568,23 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
     let authorized = state.providers && reply.maintenance;
     let checks = panel()
         .child(title("Additional checks"))
-        .child(row()
-            .child(shell::glyph(Glyph::Network, 28.0, hex("#83ACFF")))
+        .child(row().py(7.0)
+            .child(icon_tile(Glyph::Network, "#83ACFF", "#23374C", 44.0))
             .child(stack().w(0.0).grow(1.0).gap(4.0)
                 .child(label("Public IP lists", TEXT_PRIMARY))
                 .child(note("A refresh sends no observed addresses and requires one-time consent.")))
             .child(if authorized {
                 button("watch-refresh", "Refresh IP lists…", request(Confirm::Refresh))
             } else {
-                label("Permission required", STATUS_WARN)
+                badge("Permission required", STATUS_WARN, "#3A3129")
             }))
-        .child(row().pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], hex("#263947"))
-            .child(shell::glyph(Glyph::Files, 28.0, shell::mint()))
+        .child(row().py(11.0).border_sides([1.0, 0.0, 0.0, 0.0], hex(CARD_EDGE))
+            .child(icon_tile(Glyph::Files, MINT, "#20404B", 44.0))
             .child(stack().w(0.0).grow(1.0).gap(4.0)
                 .child(label("File digest lookup", TEXT_PRIMARY))
                 .child(note("Only the selected digest is shared after consent. A digest may identify a private file.")))
-            .child(note("Per-record consent")));
+            .child(badge("Per-record consent", TEXT_SECONDARY, "#233040")))
+        .child(note("Online checks run only after the applicable confirmation."));
     stack()
         .gap(14.0)
         .child(headline("Tools and policies"))
@@ -580,19 +661,55 @@ fn activity_by_source(rows: &[&fleetworks_contracts::watch::Observation]) -> El 
     ];
     panel()
         .child(kicker("OBSERVATIONS BY SOURCE", TEXT_SECONDARY))
-        .child(proportional_bar("watch-sources", "Sources", &sources, &kit()).h(16.0))
         .child(
-            row()
-                .child(button(
-                    "watch-file-count",
-                    &format!("Files · {files}"),
-                    |s, tx| s.open(Screen::Files, None, tx),
-                ))
-                .child(button(
-                    "watch-net-count",
-                    &format!("Network · {network}"),
-                    |s, tx| s.open(Screen::Network, None, tx),
-                )),
+            proportional_bar("watch-sources", "Sources", &sources, &kit())
+                .h(16.0)
+                .clip_rounded(6.0),
+        )
+        .child(
+            row().children(
+                [
+                    (
+                        "watch-file-count",
+                        "Files",
+                        files,
+                        Screen::Files,
+                        Glyph::Files,
+                        MINT,
+                    ),
+                    (
+                        "watch-net-count",
+                        "Network",
+                        network,
+                        Screen::Network,
+                        Glyph::Network,
+                        "#9BC5FF",
+                    ),
+                ]
+                .map(|(key, caption, count, screen, glyph, ink)| {
+                    home::action(
+                        rune::row()
+                            .w(0.0)
+                            .grow(1.0)
+                            .center_y()
+                            .gap(8.0)
+                            .radius(8.0)
+                            .hover(hex("#213342"))
+                            .child(icon_tile(glyph, ink, "#213848", 38.0))
+                            .child(
+                                stack()
+                                    .w(0.0)
+                                    .grow(1.0)
+                                    .gap(2.0)
+                                    .child(label(caption, TEXT_PRIMARY))
+                                    .child(note(count.to_string())),
+                            ),
+                        key,
+                        &format!("{caption} · {count}"),
+                        move |s, tx| s.open(screen, None, tx),
+                    )
+                }),
+            ),
         )
 }
 
@@ -680,6 +797,11 @@ fn file_activity(
     let classification = panel()
         .child(kicker("RECORD CLASSIFICATION", TEXT_SECONDARY))
         .child(headline(count_label(rows.len(), "file record")))
+        .child(note(if warnings == 0 {
+            "No file warnings in this filtered view."
+        } else {
+            "Unreviewed file warnings in this view."
+        }))
         .child(
             proportional_bar(
                 "watch-file-types",
@@ -793,7 +915,9 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                 &segments,
                 &kit(),
             ))
-            .child(note("Warnings are findings to review."))
+            .child(note(
+                "Warnings are findings to review. They do not establish malware.",
+            ))
             .child(controls);
         let overview = split(size[0], overview, activity_by_source(&rows), 0.60);
         list = list.child(home::connected(
@@ -814,7 +938,7 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                         .child(headline(heading))
                         .child(note(description)),
                 )
-                .child(controls.w(0.0).grow(0.58)),
+                .child(controls.w(0.0).grow(0.52).justify_end()),
         );
         if state.screen == Screen::Files {
             list = list.child(file_activity(&rows, warnings, size[0]));
@@ -842,7 +966,17 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
         return list.child(note("No matching observations retained in this view."));
     }
     let heads = rows.iter().skip(page * PAGE + shown).take(PAGE - shown);
-    let mut records = panel().child(title("Retained observations"));
+    let mut records = panel().child(
+        row()
+            .child(title("Retained observations"))
+            .child(rune::el().grow(1.0))
+            .child(note(format!(
+                "{}–{} of {}",
+                page * PAGE + shown + 1,
+                ((page + 1) * PAGE).min(rows.len()),
+                rows.len()
+            ))),
+    );
     for record in heads {
         let id = record.id;
         let key = format!("watch-observation-{id}");
@@ -853,6 +987,11 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             .border_sides([1.0, 0.0, 0.0, 0.0], hex("#263947"))
             .child(
                 row()
+                    .child(if state.screen == Screen::Files {
+                        icon_tile(Glyph::Files, MINT, "#20404B", 42.0)
+                    } else {
+                        icon_tile(Glyph::Network, "#9BC5FF", "#23374C", 42.0)
+                    })
                     .child(
                         stack()
                             .w(0.0)
@@ -931,12 +1070,12 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
         }
         list = list.child(pages);
     }
-    if !snapshot.enabled {
-        list = list.child(
-            note("Retained observations remain available while monitoring is off.").self_end(),
-        );
-    }
-    list
+    list.children(stopped_note(reply))
+}
+
+fn stopped_note(reply: &WindowReply) -> Option<El> {
+    (!reply.snapshot.enabled)
+        .then(|| note("Retained observations remain available while monitoring is off.").self_end())
 }
 
 fn switch_detail(
@@ -983,14 +1122,18 @@ fn observation_node(
 }
 
 fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
+    let wide = width >= 720.0;
     let back = if matches!(state.screen, Screen::Graph | Screen::Replay) {
         "Back to finding"
     } else {
         "Back to observations"
     };
-    let body = stack()
-        .gap(14.0)
-        .child(row().child(button("watch-back", back, WatchState::back)));
+    let body = stack().gap(14.0).child(row().child(home::secondary(
+        "watch-back",
+        back,
+        Glyph::Back,
+        WatchState::back,
+    )));
     let Some(record) = state.selected.and_then(|id| state.record(id)) else {
         return body.child(label(
             if state.pending {
@@ -1004,6 +1147,7 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
     let id = record.id;
     if state.screen == Screen::Investigate {
         let mut source = panel()
+            .min_h(if wide { 170.0 } else { 0.0 })
             .child(
                 row()
                     .child(
@@ -1015,14 +1159,11 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                             .child(headline(&record.subject)),
                     )
                     .children(record.warning.as_ref().map(|_| {
-                        label(
-                            if record.reviewed {
-                                "Reviewed"
-                            } else {
-                                "Needs review"
-                            },
-                            STATUS_WARN,
-                        )
+                        if record.reviewed {
+                            badge("Reviewed", TEXT_SECONDARY, "#243544")
+                        } else {
+                            badge("Needs review", STATUS_WARN, "#3A3129")
+                        }
                     })),
             )
             .child(note(format!("{} · {:?}", stamp(record.at_ms), record.kind)))
@@ -1038,7 +1179,9 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 record.duration_ms, record.sent, record.received
             )));
         }
-        let mut finding = panel().child(kicker("FINDING", STATUS_WARN));
+        let mut finding = panel()
+            .min_h(if wide { 185.0 } else { 0.0 })
+            .child(kicker("FINDING", STATUS_WARN));
         if let Some(decision) = &record.decision {
             finding = finding
                 .child(title(decision.selected.label()))
@@ -1050,9 +1193,10 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
             finding = finding.child(note(warning));
         }
         if record.kind == Kind::Request {
-            finding = finding.child(label(
+            finding = finding.child(badge(
                 "This evidence does not establish a data transfer.",
                 STATUS_WARN,
+                "#3A3129",
             ));
         }
         let fields = [
@@ -1067,7 +1211,9 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
             .children(fields.into_iter().filter_map(|(caption, value)| {
                 value.as_ref().map(|value| {
                     stack()
-                        .gap(2.0)
+                        .gap(3.0)
+                        .pb(7.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], hex(CARD_EDGE))
                         .child(note(caption))
                         .child(label(value, TEXT_PRIMARY))
                 })
@@ -1087,25 +1233,30 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 )
             }))
             .children(record.decision.as_ref().map(|_| {
-                button(
+                home::secondary(
                     "watch-replay",
                     "Replay",
+                    Glyph::Play,
                     switch_detail(id, Screen::Investigate, Screen::Replay, "watch-replay"),
                 )
             }))
-            .child(button("watch-view-studio", "View in Studio", |s, _| {
-                s.venture(Action::Studio)
-            }))
+            .child(home::secondary(
+                "watch-view-studio",
+                "View in Studio",
+                Glyph::ArrowUpRight,
+                |s, _| s.venture(Action::Studio),
+            ))
             .child(rune::el().grow(1.0));
         if reply.maintenance && record.warning.is_some() {
             let reviewed = record.reviewed;
-            actions = actions.child(button(
+            actions = actions.child(home::secondary(
                 "watch-review",
                 if reviewed {
                     "Mark unreviewed"
                 } else {
                     "Mark reviewed"
                 },
+                Glyph::ArrowUpRight,
                 move |s, _| {
                     s.send(WindowRequest::Review {
                         id,
@@ -1126,7 +1277,10 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 ));
             }
         }
-        return body.child(source).child(details).child(actions);
+        return body.child(source).child(details).child(actions)
+            .children((reply.maintenance && record.warning.is_some()).then(|| {
+                note("Review changes whether the finding needs attention. The retained evidence is preserved.")
+            }));
     }
     let Some(decision) = &record.decision else {
         return body
@@ -1146,9 +1300,10 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                         record.subject
                     ))),
             )
-            .child(label(
+            .child(badge(
                 count_label(decision.related.len(), "recorded relationship"),
-                "#63EDDB",
+                MINT,
+                "#1A3642",
             ));
         let mut graph = panel()
             .gap(14.0)
@@ -1159,6 +1314,7 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 .child(graph.child(note("No earlier evidence was linked.")));
         }
         let mut links = stack().gap(8.0);
+        let mut selected_node = Some(observation_node(Some(record), id, true));
         for &related in &decision.related {
             let key = format!("watch-link-{related}");
             let earlier = state.record(related);
@@ -1170,21 +1326,45 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                             && earlier.ip == record.ip)
                 })
                 .map_or(decision.selected.label(), |_| "Shared destination");
-            links = links
-                .child(
-                    observation_node(earlier, related, false).child(observation_link(
-                        &key,
-                        &format!("Open #{related}"),
-                        related,
-                    )),
-                )
-                .child(
+            let earlier_node = observation_node(earlier, related, false)
+                .child(observation_link(&key, &format!("Open #{related}"), related).self_start());
+            if wide && decision.related.len() == 1 {
+                let edge = stack()
+                    .w_frac(0.22)
+                    .self_center()
+                    .items_center()
+                    .gap(4.0)
+                    .child(badge(relation, MINT, "#1A3642"))
+                    .child(
+                        row()
+                            .gap(0.0)
+                            .child(rune::el().h(2.0).grow(1.0).fill(hex(MINT)))
+                            .child(label("›", MINT).a11y_hidden()),
+                    );
+                if let Some(selected) = selected_node.take() {
+                    links = links.child(
+                        rune::row()
+                            .w_full()
+                            .gap(0.0)
+                            .child(earlier_node.w(0.0).grow(1.0).min_h(190.0))
+                            .child(edge)
+                            .child(selected.w(0.0).grow(1.0).min_h(190.0)),
+                    );
+                }
+            } else {
+                links = links.child(earlier_node).child(
                     row()
                         .child(label(relation, "#63EDDB"))
                         .child(label("→", "#63EDDB").a11y_hidden()),
                 );
+            }
         }
-        graph = graph.child(split(width, links, observation_node(Some(record), id, true), 0.56))
+        let relationship = if let Some(selected) = selected_node {
+            split(width, links, selected, 0.56)
+        } else {
+            links
+        };
+        graph = graph.child(relationship)
             .child(stack().padding(10.0).radius(7.0).fill(hex("#26343E"))
                 .child(label("Evidence only", TEXT_PRIMARY))
                 .child(note(if record.kind == Kind::Request {
@@ -1235,6 +1415,7 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
         }
     }
     let mut rank = panel()
+        .min_h(if wide { 344.0 } else { 0.0 })
         .child(kicker("RANKED INPUTS", TEXT_SECONDARY))
         .children(
             decision
@@ -1249,13 +1430,21 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
         let selected = *action == decision.selected;
         rank = rank.child(
             row()
-                .padding(9.0)
+                .padding(12.0)
                 .radius(8.0)
                 .fill(hex(if selected { "#17383F" } else { "#172B36" }))
-                .child(label(
-                    (index + 1).to_string(),
-                    if selected { "#63EDDB" } else { TEXT_SECONDARY },
-                ))
+                .border(1.0, hex(if selected { "#3D7C7A" } else { CARD_EDGE }))
+                .child(
+                    rune::row()
+                        .size(28.0, 28.0)
+                        .radius(14.0)
+                        .center()
+                        .fill(hex(if selected { MINT } else { "#2B4253" }))
+                        .child(label(
+                            (index + 1).to_string(),
+                            if selected { "#071E23" } else { TEXT_SECONDARY },
+                        )),
+                )
                 .child(
                     stack()
                         .w(0.0)
@@ -1289,13 +1478,22 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
         ));
     }
     if record.kind == Kind::Request {
-        replay = replay.child(note("Transfer outcome unknown."));
+        replay = replay.child(
+            stack()
+                .gap(4.0)
+                .padding(12.0)
+                .radius(8.0)
+                .fill(hex("#26343E"))
+                .child(label("Transfer outcome unknown.", TEXT_PRIMARY))
+                .child(note("The retained record describes a send attempt.")),
+        );
     }
     let action = decision.selected;
     if record.eligible().contains(&action) {
-        replay = replay.child(row().child(button(
+        replay = replay.child(row().child(home::secondary(
             "watch-check",
             "Recheck retained evidence",
+            Glyph::ArrowUpRight,
             move |s, _| {
                 s.send(WindowRequest::Check { id, action });
             },

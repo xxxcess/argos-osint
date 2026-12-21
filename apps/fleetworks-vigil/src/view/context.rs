@@ -1,9 +1,12 @@
 //! Context controls for a window that has no authorized Inbox or Assistant provider.
 
 use fleetworks_ui::shell::{self, Glyph};
-use rune::{El, ScrollSpec};
+use rune::{El, ScrollSpec, TextStyle};
 
-use super::{button, hex, kicker, kit, note, panel, row, stack, title, BACKGROUND, TEXT_SECONDARY};
+use super::{
+    button, hex, kicker, kit, note, row, stack, title, BACKGROUND, CARD_EDGE, MINT, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
 use crate::{Action, ContextMode, WatchState};
 
 pub(super) const RAIL_WIDTH: f32 = 54.0;
@@ -42,39 +45,69 @@ fn readiness(state: &WatchState) -> &'static str {
 }
 
 pub(super) fn rail(state: &WatchState, compact: bool) -> El {
-    let mut rail = rune::col()
+    let mut links = rune::col()
+        .w(50.0)
+        .items_center()
+        .py(5.0)
+        .gap(5.0)
+        .radius(24.0)
+        .fill(hex("#151E2B"))
+        .border(1.0, hex(CARD_EDGE));
+    for (mode, icon, ink) in [
+        (
+            ContextMode::Inbox,
+            &fleetworks_ui::icons::INBOX,
+            TEXT_SECONDARY,
+        ),
+        (
+            ContextMode::Assistant,
+            &fleetworks_ui::icons::ASSISTANT,
+            "#C8B9FA",
+        ),
+    ] {
+        let body = rune::col()
+            .size(46.0, if compact { 48.0 } else { 62.0 })
+            .center()
+            .gap(4.0)
+            .radius(20.0)
+            .hover(hex("#233445"))
+            .press(hex("#2A4050"))
+            .child(rune::icon(icon, 22.0).color(hex(ink)).a11y_hidden())
+            .children((!compact).then(|| {
+                rune::text(name(mode))
+                    .font(TextStyle::new(9.0, 650.0))
+                    .color(hex(TEXT_SECONDARY))
+                    .a11y_hidden()
+            }));
+        links = links.child(super::home::action(
+            body,
+            mode.key(),
+            name(mode),
+            move |s, tx| s.toggle_context(mode, compact, tx),
+        ));
+    }
+    let status = rune::row()
+        .size(40.0, 40.0)
+        .center()
+        .role("status")
+        .label(readiness(state))
+        .help(readiness(state))
+        .child(shell::glyph(Glyph::HostPulse, 18.0, shell::mint()));
+    rune::col()
         .key("watch-context-rail")
         .w(RAIL_WIDTH)
         .min_w(RAIL_WIDTH)
         .h_full()
         .items_center()
-        .py(8.0)
-        .gap(5.0)
-        .fill(hex("#080C11"))
-        .border_sides([0.0, 0.0, 0.0, 1.0], hex("#233037"));
-    for (mode, glyph) in [
-        (ContextMode::Inbox, Glyph::Inbox),
-        (ContextMode::Assistant, Glyph::Bot),
-    ] {
-        rail = rail.child(shell::icon_button::<WatchState>(
-            mode.key(),
-            name(mode),
-            glyph,
-            false,
-            shell::mint(),
-            &kit(),
-            move |s, tx| s.toggle_context(mode, compact, tx),
-        ));
-    }
-    rail.child(rune::el().grow(1.0)).child(
-        rune::row()
-            .size(44.0, 44.0)
-            .center()
-            .role("status")
-            .label(readiness(state))
-            .help(readiness(state))
-            .child(shell::glyph(Glyph::HostPulse, 18.0, shell::mint())),
-    )
+        .child(
+            rune::col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .child(links),
+        )
+        .child(status)
 }
 
 pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: f32) -> El {
@@ -82,11 +115,24 @@ pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: 
     for tab in [ContextMode::Inbox, ContextMode::Assistant] {
         let selected = tab == mode;
         tabs = tabs.child(
-            button(tab_key(tab), name(tab), move |s, tx| {
-                if !selected {
-                    s.toggle_context(tab, compact, tx);
-                }
-            })
+            super::home::action(
+                rune::row()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_h(38.0)
+                    .center()
+                    .radius(7.0)
+                    .fill(hex(if selected { "#283549" } else { "#131D2A" }))
+                    .hover(hex("#303F54"))
+                    .child(super::label(name(tab), TEXT_PRIMARY).font(TextStyle::new(13.0, 650.0))),
+                tab_key(tab),
+                name(tab),
+                move |s, tx| {
+                    if !selected {
+                        s.toggle_context(tab, compact, tx);
+                    }
+                },
+            )
             .description(if selected { "Selected" } else { "Open panel" }),
         );
     }
@@ -106,10 +152,19 @@ pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: 
         body = body
             .child(kicker("SELECTED OBSERVATION", "#C8B9FA"))
             .child(
-                panel()
-                    .gap(2.0)
-                    .child(title(&selected.subject))
-                    .child(note(format!("Observation #{}", selected.id))),
+                row()
+                    .padding(11.0)
+                    .radius(8.0)
+                    .fill(hex("#232F40"))
+                    .child(super::icon_tile(Glyph::Vigil, MINT, "#233D48", 31.0))
+                    .child(
+                        stack()
+                            .w(0.0)
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(super::label(&selected.subject, TEXT_PRIMARY))
+                            .child(note(format!("Observation #{}", selected.id))),
+                    ),
             )
             .child(note(explanation))
             .child(super::home::primary(
@@ -120,7 +175,11 @@ pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: 
                     s.venture(Action::Studio);
                 },
             ))
-            .child(note("No authorized thread attached").color(hex(TEXT_SECONDARY)));
+            .child(super::badge(
+                "No authorized thread attached",
+                TEXT_SECONDARY,
+                "#232F40",
+            ));
     } else {
         body = body.child(note(explanation)).child(
             button("watch-context-workstation", "Open Workstation", |s, _| {
@@ -129,14 +188,13 @@ pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: 
             .self_start(),
         );
     }
-    stack()
+    let panel = stack()
         .key("watch-context-pane")
-        .w(width)
-        .min_w(width)
         .h_full()
         .padding(14.0)
-        .fill(hex("#121822"))
-        .border_sides([0.0, 0.0, 0.0, 1.0], hex("#233037"))
+        .fill(hex("#131D2A"))
+        .radius(if compact { 0.0 } else { 15.0 })
+        .border(1.0, hex(CARD_EDGE))
         .child(
             rune::row()
                 .center_y()
@@ -154,7 +212,20 @@ pub(super) fn pane(state: &WatchState, mode: ContextMode, compact: bool, width: 
         )
         .child(tabs)
         .child(body)
-        .child(note(readiness(state)).role("status"))
+        .child(
+            row()
+                .pt(10.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], hex(CARD_EDGE))
+                .child(shell::glyph(Glyph::HostPulse, 16.0, shell::mint()))
+                .child(note(readiness(state)).role("status")),
+        );
+    rune::col()
+        .w(width)
+        .min_w(width)
+        .h_full()
+        .px(if compact { 0.0 } else { 8.0 })
+        .pb(if compact { 0.0 } else { 14.0 })
+        .child(panel)
 }
 
 pub(super) fn sheet(state: &WatchState, mode: ContextMode) -> El {

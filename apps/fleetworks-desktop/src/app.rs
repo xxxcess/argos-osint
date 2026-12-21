@@ -1674,11 +1674,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         host_pulse_overlay(state, header, preferences, &kit, &mut layers);
         workstation_settings_fallback(state, cx, &kit, preferences, &mut layers);
         let shell = rune_kit::root(mark_fixture(state, &kit, library), layers);
-        return native_canvas(shell, cx, preferences, true);
+        return native_canvas(shell, cx, preferences, true, false);
     }
     if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
-        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
+        return native_canvas(
+            mark_fixture(state, &kit, startup),
+            cx,
+            preferences,
+            false,
+            false,
+        );
     }
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
     let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
@@ -1906,7 +1912,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         state.track_inbox_popout_room(rect, tx);
     });
     let analysis = route == WorkspaceRoute::Assistant;
-    native_canvas(shell, cx, preferences, analysis)
+    native_canvas(shell, cx, preferences, analysis, true)
 }
 
 fn workstation_settings_fallback(
@@ -1935,7 +1941,13 @@ fn workstation_settings_fallback(
     }
 }
 
-fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences, analysis: bool) -> El {
+fn native_canvas(
+    content: El,
+    cx: &Cx<State>,
+    preferences: ViewPreferences,
+    analysis: bool,
+    workstation: bool,
+) -> El {
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
     rune::el()
         .key("native-canvas")
@@ -1949,6 +1961,13 @@ fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences, anal
             height,
             analysis && !preferences.matte(),
         ))
+        .children(
+            (workstation && !preferences.matte() && width > 620.0).then(|| {
+                chrome_ui::artwork(Glyph::Workstation, width, height)
+                    .absolute(0.0, 0.0)
+                    .opacity(0.19)
+            }),
+        )
         .child(content)
         .on_window_focus(State::log_window_focus)
 }
@@ -1960,14 +1979,15 @@ fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
     rune::col()
         .w_full()
         .h_full()
+        .child(view.grow(1.0).min_h(0.0))
         .child(
             rune::text("Fixture — synthetic data, boundary effects disabled")
                 .key("fixture-marker")
                 .font(kit.ty.small)
                 .color(kit.c.info.fg)
-                .padding(6.0),
+                .absolute(96.0, 1.0)
+                .inert(),
         )
-        .child(view.grow(1.0).min_h(0.0))
 }
 
 pub(crate) const CONTEXT_RAIL_WIDTH: f32 = 54.0;
@@ -1981,20 +2001,37 @@ fn workstation_header(state: &State, kit: &rune_kit::Kit, inset: f32) -> El {
         .pl(inset + 16.0)
         .pr(12.0)
         .center_y()
-        .child(views::heading(Destination::Workstation.label(), kit))
+        .gap(9.0)
+        .child(
+            chrome_ui::glyph(Glyph::Workstation, 22.0, Destination::Workstation.accent())
+                .a11y_hidden(),
+        )
+        .child(
+            rune::text(Destination::Workstation.label())
+                .font(rune::TextStyle {
+                    size: 23.0,
+                    line_height: 28.0,
+                    ..kit.ty.body_medium
+                })
+                .color(kit.c.text_base),
+        )
         .child(rune::el().grow(1.0).h_full().window_drag())
-        .child(chrome_ui::icon_button::<State>(
-            "open-workstation-settings",
-            "Settings",
-            Glyph::Settings,
-            state.settings_open,
-            Destination::Workstation.accent(),
-            kit,
-            |state, _| {
-                state.host_pulse_open = false;
-                state.open_workstation_settings();
-            },
-        ))
+        .child(
+            chrome_ui::icon_button::<State>(
+                "open-workstation-settings",
+                "Settings",
+                Glyph::Settings,
+                state.settings_open,
+                Destination::Workstation.accent(),
+                kit,
+                |state, _| {
+                    state.host_pulse_open = false;
+                    state.open_workstation_settings();
+                },
+            )
+            .fill(theme::hex("#151e2d"))
+            .radius(10.0),
+        )
 }
 
 fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
@@ -2092,6 +2129,7 @@ fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPre
         .center_y()
         .flex_wrap()
         .child(nav)
+        .child(rune::el().grow(1.0))
         .child(actions)
 }
 
@@ -2182,11 +2220,28 @@ fn workstation_context_rail(
                 })),
         )
     };
+    let assistant_health = dock_width
+        .filter(|_| state.inbox.tab == crate::inbox::DrawerTab::Assistant)
+        .and_then(|_| state.assistant_health());
     let footer = rune::row()
         .center_y()
         .gap(6.0)
         .child(host_pulse(state, kit, preferences))
-        .children(dock_width.map(|_| views::quiet(backend_label(state), kit)));
+        .children(dock_width.map(|_| views::quiet(backend_label(state), kit).grow(1.0).min_w(0.0)))
+        .children(assistant_health.map(|health| {
+            rune::text(health.caption())
+                .label(format!("Assistant {}", health.caption()))
+                .font(kit.ty.text_xsmall_medium)
+                .color(health.tone().fg())
+        }));
+    let footer = if dock_width.is_some() {
+        footer
+            .w_full()
+            .px(9.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
+    } else {
+        footer
+    };
     material::glass(rail.child(footer), GlassSurface::Chrome, preferences).backdrop_blur(0.0)
 }
 
@@ -2483,7 +2538,7 @@ fn workspace_route_button(
 ) -> El {
     let active = state.workspace_route() == target && !state.showing_gateway_setup_page();
     let mut selected = kit.clone();
-    selected.c.pressed = theme::hex(theme::NAV_SELECTED);
+    selected.c.pressed = theme::hex("#25334b");
     selected.c.text_base = theme::hex(theme::NAV_INK);
     selected.c.icon_base = theme::hex(theme::NAV_MARK);
     let mut builder = SidebarRow::new(label)

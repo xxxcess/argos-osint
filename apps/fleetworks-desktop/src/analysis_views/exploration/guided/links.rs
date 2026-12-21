@@ -182,13 +182,14 @@ fn arc(a: [f32; 2], b: [f32; 2]) -> Path {
 }
 
 fn diagram(pair: &Pair<'_>, selected: usize, width: f32, kit: &Kit) -> El {
-    let span = (pair.matches.len() - 1) as f32 * 76.0;
-    let height = (span + 106.0).max(248.0);
+    let spacing = 66.0;
+    let span = (pair.matches.len() - 1) as f32 * spacing;
+    let height = (span + 94.0).max(194.0);
     let middle = height * 0.5;
     let margin = width * 0.039;
     let node_width = (width * 0.24).min(210.0);
     let center_left = (width - node_width) * 0.5;
-    let point = |index: usize| middle - span * 0.5 + 76.0 * index as f32;
+    let point = |index: usize| middle - span * 0.5 + spacing * index as f32;
     let node = |x, y: f32, label: &str, ink| {
         rune::row()
             .size(node_width, 45.0)

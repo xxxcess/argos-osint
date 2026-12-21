@@ -389,7 +389,12 @@ pub(super) fn detail(
                         .grow(1.0)
                         .gap(3.0)
                         .child(task_heading(&actor.display_name, kit).key("dossier-name"))
-                        .child(quiet(&actor.id, kit).wrap_anywhere()),
+                        .child(
+                            quiet(&actor.id, kit)
+                                .key("dossier-catalog-id")
+                                .label(format!("Catalog ID · {}", actor.id))
+                                .wrap_anywhere(),
+                        ),
                 )
                 .child(badges),
         )
@@ -462,13 +467,19 @@ fn profile(actor: &ActorDossier, width: f32, kit: &Kit) -> El {
                         .wrap_anywhere(),
                 )
         };
-        rune::col().w_full().gap(10.0).pt(10.0).child(row).child(
-            rune::el()
-                .w_full()
-                .h(1.0)
-                .fill(kit.c.border_muted)
-                .a11y_hidden(),
-        )
+        let spacing = if width < 420.0 { 8.0 } else { 12.0 };
+        rune::col()
+            .w_full()
+            .gap(spacing)
+            .pt(spacing)
+            .child(row)
+            .child(
+                rune::el()
+                    .w_full()
+                    .h(1.0)
+                    .fill(kit.c.border_muted)
+                    .a11y_hidden(),
+            )
     };
     let mut fields = rune::col()
         .key("actor-record-fields")
@@ -508,9 +519,10 @@ fn profile(actor: &ActorDossier, width: f32, kit: &Kit) -> El {
         )))
         .child(
             rune::col()
+                .key("actor-related-evidence")
                 .w_full()
                 .gap(8.0)
-                .pt(8.0)
+                .pt(12.0)
                 .child(
                     rune::text("Related evidence")
                         .role("heading")

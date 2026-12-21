@@ -327,7 +327,9 @@ fn main() -> Result<()> {
     let Some(instance) = Instance::start(Product::Bbk)? else {
         return Ok(());
     };
-    let app = App::new(spec())
+    let spec = spec();
+    let preferred = spec.size;
+    let app = App::new(spec)
         .tab_visits_controls(true)
         .on_focus(|s, focused, _| {
             if focused {
@@ -338,8 +340,6 @@ fn main() -> Result<()> {
     state.instance = Some(instance);
     state.handle = Some(app.handle());
     state.run(State::open);
-    app.init(move || state)
-        .args(Vec::new())
-        .try_run()
-        .map_err(anyhow::Error::msg)
+    let app = app.init(move || state);
+    fleetworks_ui::run_fitted(app, preferred).map_err(anyhow::Error::msg)
 }

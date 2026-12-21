@@ -2,7 +2,11 @@
 
 pub mod chart;
 pub mod icons;
+pub mod shell;
 pub mod theme;
+mod window;
+
+pub use window::run_fitted;
 
 use rune::{El, Key, Mods, Tx};
 use rune_kit::{Button, Kit};

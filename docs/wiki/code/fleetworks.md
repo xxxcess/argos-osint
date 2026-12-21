@@ -20,6 +20,10 @@ Open [Studio](dataset-analysis.md) from a finding or a dataset. Fresh results ke
 
 ## Build and connect the native app
 
+[Download Fleetworks Desktop](https://xxxcess.github.io/noziro/) for macOS (Apple silicon or Intel) or Linux x86_64. Check the [changelog](https://xxxcess.github.io/noziro/#changes) for highlights or browse the [engineering release archives](https://github.com/xxxcess/argos-osint/releases) for a specific build.
+
+When both stable catalogs are empty, **Download nightly** offers Nightly 2054 of the combined desktop. This preview comes as an unsigned macOS ZIP or a Linux `.tar.gz` archive. Open **Download details** to compare the SHA-256 checksum with your file before extracting it.
+
 The [native connection guide](native-connections.md#backend-types-and-parity) describes both backend types and their shared contracts. [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) distinguishes implemented behavior from pending runtime/platform evidence.
 
 On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Select a workstation folder and choose **Start Embedded** to launch the companion. Automation can explicitly select the default folder with `--start-embedded`. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)

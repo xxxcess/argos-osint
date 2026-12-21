@@ -481,18 +481,10 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
             "Manage local app packages and optional runtime packs.",
             kit,
         ));
+    let mut core_panel = None;
     for product in [Product::Bbk, Product::Vigil, Product::Venture] {
         let app = state.venture.app(product);
         let core = product == Product::Venture;
-        if core
-            && app.busy.is_none()
-            && app.failed.is_none()
-            && !app.paused
-            && app.status.staged.is_none()
-            && !app.status.update_available()
-        {
-            continue;
-        }
         let progress_active = matches!(
             app.busy,
             Some(Operation::Install | Operation::Update | Operation::Resume | Operation::Repair)
@@ -514,6 +506,17 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
         } else {
             None
         });
+        let version_summary = [
+            installed.map(|version| format!("Installed {version}")),
+            app.status
+                .available
+                .as_ref()
+                .map(|version| format!("Available {version}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
         let mut row = rune::col()
             .key(format!("venture-download-package-{product:?}"))
             .gap(7.0)
@@ -542,7 +545,9 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                                     .color(kit.c.text_base)
                                     .wrap(),
                             )
-                            .children(show_install.then(|| views::quiet("Available", kit))),
+                            .children(
+                                show_install.then(|| views::quiet(version_summary.clone(), kit)),
+                            ),
                     )
                     .children((app.status.staged.is_none() && !show_install).then(|| {
                         if app.failed.is_some() {
@@ -587,10 +592,8 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 )
             }))
             .children(
-                core.then(|| {
-                    installed.map(|version| views::quiet(format!("Installed {version}"), kit))
-                })
-                .flatten(),
+                (!show_install && !progress_active && !version_summary.is_empty())
+                    .then(|| views::quiet(version_summary, kit)),
             );
         if let Some(version) = app
             .status
@@ -722,11 +725,14 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
             };
             row = row.child(operation(product, Operation::Update, label, kit).self_start());
         }
-        list = list.child(
-            material::glass_panel(row, prefs)
-                .radius(13.0)
-                .fill(theme::hex("#141c2b")),
-        );
+        let panel = material::glass_panel(row, prefs)
+            .radius(13.0)
+            .fill(theme::hex("#141c2b"));
+        if core {
+            core_panel = Some(panel);
+        } else {
+            list = list.child(panel);
+        }
     }
     if state.venture.bundled {
         list = list.child(material::glass_panel(
@@ -748,7 +754,7 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 .fill(theme::hex("#141c2b")),
         );
     }
-    list.child(
+    list.children(core_panel).child(
         button::<State>("venture-check", "Check for updates", kit, |state, _| {
             state.refresh_venture_catalog()
         })

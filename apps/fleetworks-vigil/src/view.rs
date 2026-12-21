@@ -513,6 +513,15 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
 }
 
 fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
+    let compact = width < 720.0;
+    let summary_card = || {
+        let card = panel();
+        if compact {
+            card.padding(11.0).gap(6.0)
+        } else {
+            card
+        }
+    };
     let snapshot = &reply.snapshot;
     let model = snapshot.model.trim();
     let policy_status = (!model.is_empty()).then_some(model).or_else(|| {
@@ -527,13 +536,13 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
             None => "Policy unavailable · local mandatory rules only".into(),
         })
     });
-    let policy = panel()
-        .min_h(if width >= 720.0 { 220.0 } else { 0.0 })
+    let policy = summary_card()
+        .min_h(if compact { 0.0 } else { 220.0 })
         .child(kicker("LOCAL POLICY", "#63EDDB"))
         .child(title("Independent local rules"))
         .child(note("Mandatory local rules continue when the local selector waits. A send attempt does not establish that a transfer succeeded."))
         .children(policy_status.map(|status| note(status).key("watch-tools-policy-status")
-            .pt(9.0).border_sides([1.0, 0.0, 0.0, 0.0], hex(CARD_EDGE))))
+            .pt(if compact { 5.0 } else { 9.0 }).border_sides([1.0, 0.0, 0.0, 0.0], hex(CARD_EDGE))))
         .children(policy_inventory);
     let feed = snapshot.feed.trim();
     let provider_status = if feed.is_empty() {
@@ -541,7 +550,7 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
     } else {
         format!("Provider coverage · {feed}")
     };
-    let provider = panel()
+    let provider = summary_card()
         .child(kicker("PROVIDER COVERAGE", TEXT_SECONDARY))
         .child(
             label(
@@ -553,7 +562,7 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 },
             )
             .key("watch-tools-provider-status")
-            .font(TextStyle::new(25.0, 700.0)),
+            .font(TextStyle::new(if compact { 20.0 } else { 25.0 }, 700.0)),
         )
         .child(note("Internet actions require permission."))
         .child(
@@ -585,12 +594,22 @@ fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 .child(note("Only the selected digest is shared after consent. A digest may identify a private file.")))
             .child(badge("Per-record consent", TEXT_SECONDARY, "#233040")))
         .child(note("Online checks run only after the applicable confirmation."));
-    stack()
-        .gap(14.0)
-        .child(headline("Tools and policies"))
-        .child(note("Local checks and approved provider access"))
-        .child(split(width, policy, provider, 0.60))
-        .child(checks)
+    let heading = headline("Tools and policies");
+    let subtitle = note("Local checks and approved provider access");
+    if compact {
+        stack()
+            .gap(10.0)
+            .child(stack().gap(3.0).child(heading).child(subtitle))
+            .child(stack().gap(8.0).child(policy).child(provider))
+            .child(checks)
+    } else {
+        stack()
+            .gap(14.0)
+            .child(heading)
+            .child(subtitle)
+            .child(split(width, policy, provider, 0.60))
+            .child(checks)
+    }
 }
 
 fn split(width: f32, left: El, right: El, share: f32) -> El {

@@ -88,7 +88,9 @@ pub(super) fn view(state: &WatchState, _: &mut Cx<WatchState>) -> El {
         .child(rune::icon(&icons::WATCH, 24.0).color(hex(ACCENT)))
         .child(title("Vigil"))
         .child(rune::el().grow(1.0));
-    if let Some(reply) = &state.reply {
+    if state.unregistered {
+        bar = bar.child(label("Offline", TEXT_SECONDARY));
+    } else if let Some(reply) = &state.reply {
         bar = bar.child(label(
             &reply.snapshot.status,
             if reply.snapshot.enabled {
@@ -124,7 +126,21 @@ pub(super) fn view(state: &WatchState, _: &mut Cx<WatchState>) -> El {
     if let Some(message) = &state.message {
         body = body.child(note(message));
     }
-    if let Some(consent) = &state.confirmation {
+    if state.unregistered {
+        body = body
+            .child(panel()
+                .child(row()
+                    .child(rune::icon(&icons::SHIELD_CHECK, 22.0).color(hex(ACCENT)))
+                    .child(title("Monitoring is off")))
+                .child(label("Vigil can trace file changes and network activity in a registered Embedded workspace.", TEXT_PRIMARY))
+                .child(note("This window has no workspace connection. Vigil is not collecting activity or reading saved observations.")))
+            .child(panel()
+                .child(title("Connect through Venture"))
+                .child(label("1. In Venture, start the Embedded backend. If it is missing, check Applications → Downloads for workstation packs.", TEXT_PRIMARY))
+                .child(label("2. Register the workspace, then launch Vigil again from Venture so it opens with that workspace’s access.", TEXT_PRIMARY))
+                .child(note("Monitoring starts only after you review and confirm the scope in Vigil."))
+                .child(row().child(button("watch-venture", "Return to Venture", |s, _| s.venture(Action::Open)))));
+    } else if let Some(consent) = &state.confirmation {
         body = body.child(confirmation(state, consent));
     } else if let Some(reply) = &state.reply {
         let mut nav = row();

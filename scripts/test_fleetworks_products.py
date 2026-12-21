@@ -21,6 +21,27 @@ SHA = "a" * 40
 
 
 class ProductTests(unittest.TestCase):
+    @mock.patch("time.sleep")
+    @mock.patch("subprocess.run")
+    def test_retry_only_busy_disk_image(self, run, sleep):
+        with tempfile.TemporaryDirectory() as root:
+            image = Path(root) / "test.dmg"
+            busy = subprocess.CalledProcessError(1, "hdiutil", stderr="Resource busy")
+            run.side_effect = [busy, None]
+            products.create_dmg(Path(root), image, "Test")
+            self.assertEqual(run.call_count, 2)
+            sleep.assert_called_once_with(3)
+            run.reset_mock()
+            run.side_effect = subprocess.CalledProcessError(1, "hdiutil", stderr="Permission denied")
+            with self.assertRaisesRegex(RuntimeError, "Permission denied"):
+                products.create_dmg(Path(root), image, "Test")
+            self.assertEqual(run.call_count, 1)
+            run.reset_mock()
+            run.side_effect = busy
+            with self.assertRaisesRegex(RuntimeError, "Resource busy"):
+                products.create_dmg(Path(root), image, "Test")
+            self.assertEqual(run.call_count, 3)
+
     def test_trusted_scope_runs_from_scripts_only_archive(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

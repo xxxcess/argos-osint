@@ -2,6 +2,12 @@
 
 [Venture](fleetworks.md) keeps the desktop executable, settings and workstation connection. The historical terminal client remains retired. The suite is a development preview. A passing preview does not authorize publication.
 
+## Venture Nightly
+
+[Download Venture](https://xxxcess.github.io/noziro/) and select your platform. The Nightly suite includes two local archives. Venture embeds their inventory at compile time and checks the exact revision, platform, archive digest and executable digest before opening an app. Use the Applications library to install either one. There is no network catalog to configure for these packages. To change builds, download the newer Venture installer and install the matching apps from its library.
+
+The Nightly installers do not include Embedded or Assistant. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
+
 ## Local development
 
 Build the three native packages together for local development. In a debug build only, the launcher can discover the two fixed sibling binaries. Release builds require installed versions. No installation is required to run a locally built BBK binary.

@@ -103,6 +103,83 @@ impl Package {
         check_os(&self.minimum_os)
     }
 }
+/// A bundled catalog is a sealed pair for one Venture build. Unlike the
+/// multi-platform TUF inventory, unrelated packages must never be ignored.
+pub(super) fn companions(
+    bytes: &[u8],
+    product: Product,
+    version: &str,
+    revision: &str,
+) -> Result<Package> {
+    companions_for(
+        bytes,
+        product,
+        version,
+        revision,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub(super) fn companions_for(
+    bytes: &[u8],
+    product: Product,
+    version: &str,
+    revision: &str,
+    os: &str,
+    arch: &str,
+) -> Result<Package> {
+    let target = match (os, arch) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        _ => anyhow::bail!("Unsupported Nightly platform"),
+    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LocalInventory {
+        format: u8,
+        packages: Vec<serde_json::Map<String, serde_json::Value>>,
+    }
+    let inventory: LocalInventory = serde_json::from_slice(bytes)?;
+    ensure!(
+        inventory.format == 3 && inventory.packages.len() == 2,
+        "Invalid Nightly catalog"
+    );
+    let mut selected = None;
+    for mut row in inventory.packages {
+        // The launcher checks this additional pin before executing a bundled
+        // app. Keep the remote format strict and independent of local builds.
+        let pin = row
+            .remove("executable_sha256")
+            .context("Missing executable pin")?;
+        ensure!(
+            pin.as_str()
+                .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Invalid executable pin"
+        );
+        let p: Package = serde_json::from_value(serde_json::Value::Object(row))?;
+        ensure!(
+            p.product != Product::Venture
+                && p.version == version
+                && p.revision == revision
+                && p.os == os
+                && p.arch == arch
+                && p.format == "zip"
+                && p.signature == format!("{}-{version}-{target}.zip", p.product.name())
+                && p.sha256.len() == 64
+                && p.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Mismatched Nightly package"
+        );
+        p.check("nightly")?;
+        if p.product == product {
+            ensure!(selected.is_none(), "Duplicate Nightly product");
+            selected = Some(p);
+        }
+    }
+    selected.context("Missing Nightly product")
+}
+
 fn numeric(s: &str) -> Result<[u32; 3]> {
     let mut numbers = [0; 3];
     for (i, value) in s.trim().split('.').enumerate() {

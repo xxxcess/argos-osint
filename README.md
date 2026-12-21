@@ -4,7 +4,7 @@
   <img src="assets/brand/fleetworks-mark.svg" alt="Fleetworks symbol with a warm glass core and obsidian crescent" width="208">
 </p>
 
-**[Download Fleetworks Desktop](https://xxxcess.github.io/noziro/)** · [Changelog](https://xxxcess.github.io/noziro/#changes) · [Engineering release archives](https://github.com/xxxcess/argos-osint/releases)
+**[Download Venture](https://xxxcess.github.io/noziro/)** · [Changelog](https://xxxcess.github.io/noziro/#changes) · [Engineering release archives](https://github.com/xxxcess/argos-osint/releases)
 
 Fleetworks is a local-first AI intelligence workstation for exploring data, connecting evidence, and investigating security-relevant activity. Fleetworks Desktop runs on macOS and Linux x86_64. Its Embedded companion supports CSV analysis and a local Assistant. Connect a separately operated Distributed gateway for its configured services. [Product identity and availability](docs/wiki/concepts/product-identity.md)
 
@@ -16,7 +16,9 @@ The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines 
 
 ## Quick start
 
-Choose your operating system and processor on the [download page](https://xxxcess.github.io/noziro/). When both stable catalogs are empty, **Download nightly** offers the combined Fleetworks Desktop preview pinned to Nightly 2054. The macOS ZIP is unsigned. Linux x86_64 uses a `.tar.gz` archive.
+Choose your operating system and processor on the [download page](https://xxxcess.github.io/noziro/). Choose **Download Venture nightly** for a self-contained preview. On macOS 14 or later, open the DMG and drag Venture into Applications. Apple has not notarized this preview. On Linux x86_64 with glibc 2.39 or later, open the downloaded file with Python 3 and Tk, or run `python3 <downloaded-file>.run --install` as your regular user.
+
+Open **Applications** in Venture. Choose **Install** for BBK or Vigil, then **Open**. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. Keep the combined desktop for Embedded and Assistant. If the page still shows **Download nightly** with build 2054, that download is the older combined desktop.
 
 ### macOS with Embedded
 

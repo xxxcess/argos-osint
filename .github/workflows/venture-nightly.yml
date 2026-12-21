@@ -1,0 +1,117 @@
+name: Venture Nightly
+on:
+  pull_request:
+    branches: [nightly]
+    paths:
+      - '.github/workflows/venture-nightly.yml'
+      - 'scripts/fleetworks_nightly*'
+      - 'scripts/fleetworks_products.py'
+      - 'apps/fleetworks-*/**'
+      - 'crates/fleetworks-*/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+  push:
+    branches: [nightly]
+    paths:
+      - '.github/workflows/venture-nightly.yml'
+      - 'scripts/fleetworks_nightly*'
+      - 'scripts/fleetworks_products.py'
+      - 'apps/fleetworks-*/**'
+      - 'crates/fleetworks-*/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+permissions:
+  contents: read
+concurrency:
+  group: venture-nightly-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Installer / ${{ matrix.target }}
+    timeout-minutes: 120
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Prepare native host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          toolchain="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc -vV | grep -Fx "host: $TARGET"
+      - name: Install Linux graphics dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config binutils libclang-dev \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 libvulkan-dev vulkan-tools mesa-vulkan-drivers python3-tk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: venture-suite-${{ matrix.target }}
+          workspaces: . -> target/agents
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build installers with pinned companion archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -B scripts/fleetworks_nightly_publish.py version)"
+          python3 -B scripts/fleetworks_nightly_suite.py --head "$SOURCE" --version "$version" --output "$RUNNER_TEMP/nightly-suite"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export XDG_DATA_HOME="$RUNNER_TEMP/nightly-smoke"
+            python3 -I "$RUNNER_TEMP/nightly-suite/Venture-$version-$TARGET.run" --install
+            "$XDG_DATA_HOME/Fleetworks/applications/venture/current/bin/fleetworks-desktop" --version
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: venture-installer-${{ matrix.target }}
+          path: ${{ runner.temp }}/nightly-suite/Venture-*-${{ matrix.target }}.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.repository == 'xxxcess/argos-osint' && github.ref == 'refs/heads/nightly'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: venture-installer-*
+          path: ${{ runner.temp }}/packages
+      - name: Publish only this merged Nightly revision as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.sha }}
+        run: python3 -B scripts/fleetworks_nightly_publish.py "$RUNNER_TEMP/packages"

@@ -37,6 +37,7 @@ pub(crate) fn name(product: Product) -> &'static str {
 #[derive(Default)]
 pub(crate) struct Venture {
     pub(crate) open: bool,
+    pub(crate) bundled: bool,
     hub: Option<Product>,
     drawer: Option<Drawer>,
     confirm: Option<Operation>,
@@ -109,6 +110,7 @@ impl State {
             let open = self.venture.open;
             self.venture = Venture {
                 open,
+                bundled: self.venture.bundled,
                 primary: self.venture.primary.take(),
                 packs: std::mem::take(&mut self.venture.packs),
                 workspace: workspace.clone(),
@@ -252,6 +254,10 @@ impl State {
         self.venture.open = false;
         self.venture.confirm = None;
         self.venture.review_packs = false;
+        if self.startup.active() {
+            tx.focus("startup-applications", tx.by_keys() || tx.focus_visible());
+            return;
+        }
         let restore = self
             .venture
             .restore
@@ -412,6 +418,7 @@ impl State {
                 if state.venture.workspace != workspace {
                     return;
                 }
+                let bundled = state.venture.bundled;
                 let app = state.venture.app_mut(product);
                 if app.generation != generation {
                     return;
@@ -424,6 +431,9 @@ impl State {
                             status.installed = app.status.installed.clone();
                             status.refreshed_at = app.status.refreshed_at;
                         }
+                        if matches!(op, Operation::Install | Operation::Repair | Operation::Update | Operation::Uninstall) {
+                            app.launch_error = false;
+                        }
                         app.status = status;
                         app.paused = matches!(op, Operation::Pause);
                         if op == Operation::Uninstall {
@@ -432,13 +442,20 @@ impl State {
                     }
                     Err(error) => {
                         app.failed = Some(op);
-                        app.remedy = update_remedy(&error.to_string());
+                        app.remedy = update_remedy(&error.to_string()).or_else(|| {
+                            (bundled && op == Operation::Refresh).then_some(
+                                "Bundled package unavailable. Extract the complete Nightly archive again and reopen Venture.",
+                            )
+                        });
                         app.status.available = None;
                     }
                 }
                 if !matches!(op, Operation::Refresh | Operation::Pause) {
                     let failed = app.failed.is_some();
                     state.record_app_notice(product, op, failed);
+                    if bundled && !failed && op == Operation::Uninstall {
+                        state.app_operation(product, Operation::Refresh);
+                    }
                 }
             });
         });
@@ -453,14 +470,16 @@ impl State {
             return;
         }
         self.venture.open = true;
+        self.venture.bundled = matches!(scene, "bundled" | "bundled-installed");
         for product in PRODUCTS {
+            let bundled = self.venture.bundled;
             let app = self.venture.app_mut(product);
             app.status.available = Some("2.0.0".into());
-            app.status.download_bytes = 20 * 1024 * 1024;
+            app.status.download_bytes = if bundled { 0 } else { 20 * 1024 * 1024 };
             app.status.peak_bytes = 75 * 1024 * 1024;
             app.status.notes = "Synthetic package for native layout review.".into();
             match scene {
-                "installed" | "running" | "update" => {
+                "installed" | "running" | "update" | "bundled-installed" => {
                     app.installed = true;
                     app.status.installed =
                         Some(if scene == "update" { "1.0.0" } else { "2.0.0" }.into());
@@ -484,7 +503,7 @@ impl State {
         }
         match scene {
             "bbk" => self.venture.hub = Some(Product::Bbk),
-            "vigil" => self.venture.hub = Some(Product::Vigil),
+            "vigil" | "bundled-installed" => self.venture.hub = Some(Product::Vigil),
             "downloads" => self.venture.drawer = Some(Drawer::Downloads),
             "inbox" => {
                 self.venture.drawer = Some(Drawer::Inbox);
@@ -498,6 +517,7 @@ impl State {
 // Never pass untrusted network responses, paths, or verification diagnostics to Inbox.
 fn update_remedy(message: &str) -> Option<&'static str> {
     Some(match message {
+        "Bundled app missing or damaged. Reinstall Venture Nightly." | "Incompatible Nightly catalog. Reinstall Venture Nightly." => "Package unavailable or damaged. Extract the complete matching Venture Nightly archive again.",
         "Install an approved Venture release first" | "Missing Developer ID team" => "Install an approved Venture release to enable workstation packs.",
         "Embedded resources unavailable on this platform" => "No workstation packs are available for this OS and architecture.",
         "Resource installation in progress" => "Another installation is in progress. Wait for it to finish, then retry.",
@@ -525,6 +545,43 @@ fn update_remedy(message: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use rune::{Env, Mods, Runtime};
+
+    #[test]
+    fn bundled_apps_open_offline_and_offer_local_actions_only() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = State::fixture();
+            state.startup = crate::startup::Startup::cold_launch();
+            state.fixture_venture("bundled");
+            let mut rt = Runtime::new(state, crate::app::view, size, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(true);
+            for _ in 0..4 {
+                rt.frame(0.016);
+            }
+            assert!(rt.find("primary-Vigil").is_some());
+            assert!(rt.find("primary-BBK").is_some());
+            assert!(rt.find("venture-packs").is_none());
+            assert!(!rt.state.connected());
+            let tree = rt.accessibility_json().to_string();
+            assert!(tree.contains("Install these bundled apps offline"));
+            assert!(tree.contains("registered Embedded workstation"));
+            rt.update(|state, _| state.fixture_venture("bundled-installed"));
+            rt.frame(0.016);
+            assert!(rt.find("Vigil-Repair").is_some());
+            assert!(rt.find("Vigil-Rollback").is_none());
+            assert!(rt.find("venture-remove").is_some());
+            let tree = rt.accessibility_json().to_string();
+            assert!(tree.contains("Included with this Nightly"));
+            assert!(!tree.contains("Download 0.0 MiB"));
+            let (x, y) = rt.find("venture-workstation").expect("workstation chooser");
+            assert!(x > 0. && x < size.0 && y > 0. && y < size.1);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert!(!rt.state.venture.open);
+            assert!(rt.state.startup.active());
+            assert!(!rt.state.connected());
+        }
+    }
 
     #[test]
     fn applications_restore_the_invoking_page_and_keep_drawers_reachable() {

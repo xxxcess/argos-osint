@@ -20,9 +20,11 @@ Open [Studio](dataset-analysis.md) from a finding or a dataset. Fresh results ke
 
 ## Build and connect the native app
 
-[Download Fleetworks Desktop](https://xxxcess.github.io/noziro/) for macOS (Apple silicon or Intel) or Linux x86_64. Check the [changelog](https://xxxcess.github.io/noziro/#changes) for highlights or browse the [engineering release archives](https://github.com/xxxcess/argos-osint/releases) for a specific build.
+[Download Venture](https://xxxcess.github.io/noziro/) for macOS (Apple silicon or Intel) or Linux x86_64. Check the [changelog](https://xxxcess.github.io/noziro/#changes) for highlights or browse the [engineering release archives](https://github.com/xxxcess/argos-osint/releases) for a specific build.
 
-When both stable catalogs are empty, **Download nightly** offers Nightly 2054 of the combined desktop. This preview comes as an unsigned macOS ZIP or a Linux `.tar.gz` archive. Open **Download details** to compare the SHA-256 checksum with your file before extracting it.
+Choose **Download Venture nightly** for a self-contained preview. On macOS 14 or later, open the DMG and drag Venture into Applications. Apple has not notarized this preview. On Linux x86_64 with glibc 2.39 or later, open the downloaded file with Python 3 and Tk, or run `python3 <downloaded-file>.run --install` as your regular user.
+
+Open **Applications** in Venture. Choose **Install** for BBK or Vigil, then **Open**. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. Keep the combined desktop for Embedded and Assistant. If the page still shows **Download nightly** with build 2054, that download is the older combined desktop.
 
 The [native connection guide](native-connections.md#backend-types-and-parity) describes both backend types and their shared contracts. [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) distinguishes implemented behavior from pending runtime/platform evidence.
 

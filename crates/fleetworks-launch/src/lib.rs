@@ -9,8 +9,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod bundled;
 mod ipc;
 mod location;
+pub use bundled::BUNDLED_CATALOG;
 pub use ipc::{bridge_socket, launch, Instance};
 pub use location::{install_root, set_install_root, settings_lock, software, suite_config};
 
@@ -284,10 +286,14 @@ pub fn file_digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 pub fn installed(product: Product) -> bool {
-    registry(product).is_ok_and(|r| r.active.is_some()) || development(product).is_some()
+    registry(product).is_ok_and(|registry| {
+        registry
+            .active
+            .is_some_and(|release| bundled::authenticate(product, &release).is_ok())
+    }) || development(product).is_some()
 }
 fn development(product: Product) -> Option<PathBuf> {
-    if !cfg!(debug_assertions) || product == Product::Venture {
+    if BUNDLED_CATALOG.is_some() || !cfg!(debug_assertions) || product == Product::Venture {
         return None;
     }
     let path = std::env::current_exe()
@@ -296,6 +302,7 @@ fn development(product: Product) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
+    bundled::authenticate(product, release)?;
     ensure!(identifier(&release.directory), "Invalid installed identity");
     let base = software(product)?.canonicalize()?.join(&release.directory);
     let path = base.join(product.entry());
@@ -305,16 +312,23 @@ pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
     );
     #[cfg(target_os = "macos")]
     {
-        let team = option_env!("FLEETWORKS_TEAM_ID").context("No pinned developer team")?;
-        ensure!(
-            team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()),
-            "Invalid team ID"
-        );
-        let requirement=format!("anchor apple generic and identifier \"com.fleetworks.{}\" and certificate leaf[subject.OU] = \"{team}\"",product.name());
+        let requirement = if BUNDLED_CATALOG.is_some() {
+            // Ad hoc signatures are only accepted after the executable and
+            // archive match the pins compiled into this exact Nightly.
+            format!("identifier \"com.fleetworks.{}\"", product.name())
+        } else {
+            let team = option_env!("FLEETWORKS_TEAM_ID").context("No pinned developer team")?;
+            ensure!(
+                team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "Invalid team ID"
+            );
+            format!("anchor apple generic and identifier \"com.fleetworks.{}\" and certificate leaf[subject.OU] = \"{team}\"",product.name())
+        };
         let bundle = path.ancestors().nth(3).context("Invalid bundle")?;
         ensure!(
             std::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "--deep", "-R", &requirement])
+                .args(["--verify", "--strict", "--deep"])
+                .arg(format!("-R={requirement}"))
                 .arg(bundle)
                 .status()?
                 .success(),

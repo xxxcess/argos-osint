@@ -1,6 +1,6 @@
 # Fleetworks Venture native client
 
-[Download Fleetworks Desktop](https://xxxcess.github.io/noziro/) · [Changelog](https://xxxcess.github.io/noziro/#changes) · [Engineering release archives](https://github.com/xxxcess/argos-osint/releases)
+[Download Venture](https://xxxcess.github.io/noziro/) · [Changelog](https://xxxcess.github.io/noziro/#changes) · [Engineering release archives](https://github.com/xxxcess/argos-osint/releases)
 
 **Approved visual target:** [Glass Canvas design reference](../../docs/design/matte-canvas/README.md) (deep-space `#060709` backdrop, layered smoked/frosted glass across shell chrome, cards, controls and overlays, static liquid-metal rim highlights, warm molten-gold & cyan accents, and crescent-moon action textures, with opaque reduced-transparency fallbacks). The [native verification guide](../../docs/wiki/code/native-verification.md) describes how to review the production views and exact-head packages.
 
@@ -12,7 +12,9 @@ The native Work destinations are **Today**, **Inbox**, **Studio**, **Vigil** and
 
 ## Applications and the workstation
 
-**Applications** opens from the startup chooser or the workstation sidebar. Choosing it at startup leaves Embedded stopped. **Workstation** returns to the calling screen. **Details** shows platform, verified package availability, storage needs, release notes and permissions. At compact sizes use the **Inbox** and **Downloads** drawers. Escape closes the current disclosure before leaving Applications.
+The self-contained Nightly opens **Applications** first. Choose **Install** on BBK or Vigil to install from the matching archive included with Venture. Keep the complete bundle together for **Details → Repair**. **Launch** opens either app offline. BBK supports local play. Vigil needs a registered Embedded workstation for live activity and explicit confirmation before collection. This preview omits Embedded and Assistant.
+
+**Applications** also opens from the startup chooser or the workstation sidebar. Choosing it at startup leaves Embedded stopped. **Workstation** returns to the calling screen. **Details** shows platform, verified package availability, storage needs, release notes and permissions. At compact sizes use the **Inbox** and **Downloads** drawers. Escape closes the current disclosure before leaving Applications.
 
 The launcher keeps the existing desktop executable and workstation identity. A normal shortcut focuses Venture if it is already running. BBK and Vigil open in separate windows. The offline profile has its own records, separate from each registered deployment and workstation. **Settings → General** owns application defaults. A Vigil preference can propose scope but cannot authorize collection.
 
@@ -20,9 +22,9 @@ The launcher keeps the existing desktop executable and workstation identity. A n
 
 **Settings → General → Updates and storage** displays the current channel and install location. Before installing optional software, you can choose a parent directory you own without group or world write access. Venture creates a new private Fleetworks directory there. Close optional apps, remove their software and cancel partial downloads before changing the location. The development preview requires an explicit opt-in and a trusted preview root. Nightly builds keep a separate channel.
 
-New installs require a compatible signed target and a build with a pinned trust root. An unavailable catalog blocks installation. Previously installed applications can launch offline. Public preview graphics and the combined download catalog provide no release authority.
+Online installs require a compatible signed target and a build with a pinned trust root. The self-contained Nightly checks its included archives against an inventory built into Venture and never falls back to remote downloads. Previously installed applications can launch offline. Public preview graphics and the combined download catalog provide no release authority.
 
-For isolated native review, use the `venture-applications`, `venture-vigil`, `venture-bbk`, `venture-inbox`, `venture-downloads`, `venture-loading`, `venture-unavailable`, `venture-installed`, `venture-running`, `venture-cancelled`, `venture-stale` and `venture-update` scenes at 640×480 and 1280×800. These use synthetic values and disable package operations.
+For isolated native review, use the `venture-bundled`, `venture-bundled-installed`, `venture-applications`, `venture-vigil`, `venture-bbk`, `venture-inbox`, `venture-downloads`, `venture-loading`, `venture-unavailable`, `venture-installed`, `venture-running`, `venture-cancelled`, `venture-stale` and `venture-update` scenes at 640×480 and 1280×800. These use synthetic values and disable package operations.
 
 ## Build and provision
 

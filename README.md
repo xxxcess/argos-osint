@@ -4,15 +4,19 @@
   <img src="assets/brand/fleetworks-mark.svg" alt="Fleetworks symbol with a warm glass core and obsidian crescent" width="208">
 </p>
 
+**[Download Fleetworks Desktop](https://xxxcess.github.io/noziro/)** · [Changelog](https://xxxcess.github.io/noziro/#changes) · [Engineering release archives](https://github.com/xxxcess/argos-osint/releases)
+
 Fleetworks is a local-first AI intelligence workstation for exploring data, connecting evidence, and investigating security-relevant activity. Fleetworks Desktop runs on macOS and Linux x86_64. Its Embedded companion supports CSV analysis and a local Assistant. Connect a separately operated Distributed gateway for its configured services. [Product identity and availability](docs/wiki/concepts/product-identity.md)
 
-[Native app](apps/fleetworks-desktop/README.md) · [Connections](docs/wiki/code/native-connections.md) · [Setup and usage](docs/wiki/code/fleetworks.md) · [Deployment](deploy/README.md) · [Wiki](docs/index.md) · [Releases](docs/wiki/code/versioning.md)
+[Native app](apps/fleetworks-desktop/README.md) · [Connections](docs/wiki/code/native-connections.md) · [Setup and usage](docs/wiki/code/fleetworks.md) · [Deployment](deploy/README.md) · [Wiki](docs/index.md) · [Release policy](docs/wiki/code/versioning.md)
 
 ## Approved visual direction
 
 The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines the approved native/shared-web target, exact reproduction recipes, symbol-only branding, continuous-scroll and stable-loading behavior. It includes four reviewed concept mockups and the [Quiet Orbit motion contract](docs/design/matte-canvas/motion.md).
 
 ## Quick start
+
+Choose your operating system and processor on the [download page](https://xxxcess.github.io/noziro/). When both stable catalogs are empty, **Download nightly** offers the combined Fleetworks Desktop preview pinned to Nightly 2054. The macOS ZIP is unsigned. Linux x86_64 uses a `.tar.gz` archive.
 
 ### macOS with Embedded
 

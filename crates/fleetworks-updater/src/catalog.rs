@@ -177,7 +177,13 @@ pub(super) fn companions_for(
             selected = Some(p);
         }
     }
-    selected.context("Missing Nightly product")
+    let mut package = selected.context("Missing Nightly product")?;
+    // Keep the inventory source checks intact. Only the bundled installer
+    // publishes its release notes under a platform-specific tag.
+    package.notes = format!(
+        "https://github.com/xxxcess/argos-osint/releases/tag/venture-platform-{target}-v{version}"
+    );
+    Ok(package)
 }
 
 fn numeric(s: &str) -> Result<[u32; 3]> {

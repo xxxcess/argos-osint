@@ -77,20 +77,17 @@ mod tests {
     use std::os::unix::fs::symlink;
     use zip::{write::SimpleFileOptions, ZipWriter};
 
-    #[test]
-    fn only_the_complete_platform_pair_for_this_build_is_eligible() -> Result<()> {
-        let revision = "a".repeat(40);
-        let version = format!("1.0.1-nightly.24.g{revision}");
-        let os = std::env::consts::OS;
-        let arch = if os == "linux" {
-            "x86_64"
+    fn inventory(version: &str, revision: &str, os: &str, arch: &str) -> serde_json::Value {
+        let suffix = if os == "macos" {
+            "apple-darwin"
         } else {
-            std::env::consts::ARCH
+            "unknown-linux-gnu"
         };
-        let (suffix, minimum) = if cfg!(target_os = "macos") {
-            ("apple-darwin", "10.0")
+        // The OS prerequisite is checked on the host that executes the test.
+        let minimum = if cfg!(target_os = "macos") {
+            "10.0"
         } else {
-            ("unknown-linux-gnu", "glibc 2.17")
+            "glibc 2.17"
         };
         let row = |product: &str| {
             let signature = format!("{product}-{version}-{arch}-{suffix}.zip");
@@ -105,7 +102,45 @@ mod tests {
                 "minimum_os":minimum, "notes":format!("{base}/tag/v{version}"), "rollout":"active"
             })
         };
-        let valid = json!({"format":3,"packages":[row("bbk"),row("vigil")]});
+        json!({"format":3,"packages":[row("bbk"),row("vigil")]})
+    }
+
+    #[test]
+    fn bundled_notes_follow_the_verified_platform_release() -> Result<()> {
+        let revision = "a".repeat(40);
+        let version = format!("1.0.1-nightly.24.g{revision}");
+        for (os, arch, target) in [
+            ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
+            ("macos", "x86_64", "x86_64-apple-darwin"),
+            ("macos", "aarch64", "aarch64-apple-darwin"),
+        ] {
+            let bytes = inventory(&version, &revision, os, arch).to_string();
+            let package = catalog::companions_for(
+                bytes.as_bytes(),
+                Product::Vigil,
+                &version,
+                &revision,
+                os,
+                arch,
+            )?;
+            assert_eq!(package.notes, format!(
+                "https://github.com/xxxcess/argos-osint/releases/tag/venture-platform-{target}-v{version}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_complete_platform_pair_for_this_build_is_eligible() -> Result<()> {
+        let revision = "a".repeat(40);
+        let version = format!("1.0.1-nightly.24.g{revision}");
+        let os = std::env::consts::OS;
+        let arch = if os == "linux" {
+            "x86_64"
+        } else {
+            std::env::consts::ARCH
+        };
+        let valid = inventory(&version, &revision, os, arch);
         let read = |v: &serde_json::Value| {
             catalog::companions_for(
                 v.to_string().as_bytes(),
@@ -142,6 +177,7 @@ mod tests {
         for (key, value) in [
             ("channel", json!("stable")),
             ("signature", json!("../vigil.zip")),
+            ("notes", json!("https://example.org/release")),
             ("revision", json!("b".repeat(40))),
             ("arch", json!("wrong")),
             ("executable_sha256", serde_json::Value::Null),
@@ -151,8 +187,9 @@ mod tests {
             altered["packages"][1][key] = value;
             assert!(read(&altered).is_err(), "{key}");
         }
-        assert!(read(&json!({"format":3,"packages":[row("bbk"),row("bbk")]})).is_err());
-        assert!(serde_json::from_value::<Package>(row("bbk")).is_err());
+        let bbk = &valid["packages"][0];
+        assert!(read(&json!({"format":3,"packages":[bbk,bbk]})).is_err());
+        assert!(serde_json::from_value::<Package>(bbk.clone()).is_err());
         Ok(())
     }
 

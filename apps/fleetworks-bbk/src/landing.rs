@@ -1,10 +1,12 @@
 //! Local home and navigation. Opening a summary never resumes a paused game.
+use std::thread;
+
 use anyhow::Result;
 use fleetworks_bbk_contracts::{Controller, SessionStatus, Team};
 use fleetworks_launch::{Action, Intent, Product};
 use fleetworks_ui::{
     icons,
-    shell::{self, Glyph},
+    shell::{self, Destination, Glyph},
     theme,
 };
 use rune::{col, row, text, El, Key, Mods, Tx};
@@ -74,6 +76,52 @@ impl State {
         tx.scroll_to_y("bbk-scroll", 0.);
         tx.focus("new", tx.focus_visible());
     }
+
+    pub(super) fn open_suite_destination(&mut self, destination: Destination, _: &mut Tx) {
+        let (product, action) = match destination {
+            Destination::Home => (Product::Venture, Action::Home),
+            Destination::Workstation => (Product::Venture, Action::Workstation),
+            Destination::Vigil => (Product::Vigil, Action::Open),
+            _ => return,
+        };
+        self.request_suite(product, action, None);
+    }
+
+    fn request_suite(&mut self, product: Product, action: Action, record: Option<String>) {
+        if self.suite_launching {
+            return;
+        }
+        let (Some(instance), Some(handle)) = (&self.instance, self.handle.clone()) else {
+            self.suite_error = Some("Suite workspace unavailable".into());
+            return;
+        };
+        let intent = match Intent::new(product, instance.workspace(), action, record) {
+            Ok(intent) => intent.returning_to(Product::Bbk),
+            Err(error) => {
+                self.suite_error = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        self.suite_error = None;
+        self.suite_launching = true;
+        // Launch can wait for a verified installation to start its IPC endpoint.
+        // Keep Rune input and the offline board responsive in the meantime.
+        if let Err(error) = thread::Builder::new()
+            .name("bbk-suite-launch".into())
+            .spawn(move || {
+                let error = fleetworks_launch::launch(intent)
+                    .err()
+                    .map(|err| format!("{err:#}"));
+                handle.update(move |state, _| {
+                    state.suite_launching = false;
+                    state.suite_error = error;
+                });
+            })
+        {
+            self.suite_launching = false;
+            self.suite_error = Some(format!("Unable to start a suite request: {error}"));
+        }
+    }
 }
 
 pub(super) fn header(compact: bool) -> El {
@@ -97,19 +145,7 @@ pub(super) fn header(compact: bool) -> El {
             accent,
             &kit,
             |state, _| {
-                state.run(|s| {
-                    if let Some(instance) = &s.instance {
-                        let intent = Intent::new(
-                            Product::Venture,
-                            instance.workspace(),
-                            Action::Settings,
-                            Some("bbk".into()),
-                        )?
-                        .returning_to(Product::Bbk);
-                        fleetworks_launch::launch(intent)?;
-                    }
-                    Ok(())
-                })
+                state.request_suite(Product::Venture, Action::Settings, Some("bbk".into()));
             },
         ))
 }
@@ -302,8 +338,8 @@ pub(super) fn view(state: &State, width: f32, height: f32) -> El {
     let compact = width < 850. || height < 565.;
     let padding = if compact { 0. } else { 12. };
     let gap = if compact { 14. } else { 24. };
-    let available = (width - 36. - padding * 2. - gap).max(550.);
-    let w = (available * 0.61).min(available - 240.).floor();
+    let available = width - padding * 2. - gap;
+    let w = (available * 0.61).min(available - 184.).floor();
     let h = (height - if compact { 160. } else { 205. }).clamp(322., (w * 0.82).clamp(345., 560.));
     let feature = state.featured.as_ref();
     let headline = feature.map_or_else(|| "Classic".into(), |game| format!("Turn {}", game.turn));
@@ -348,7 +384,7 @@ pub(super) fn view(state: &State, width: f32, height: f32) -> El {
                 .w_full()
                 .h_full()
                 .justify_end()
-                .padding(if compact { 20. } else { 32. })
+                .padding(if compact { 14. } else { 32. })
                 .gap(if compact { 14. } else { 20. })
                 .child(
                     col()

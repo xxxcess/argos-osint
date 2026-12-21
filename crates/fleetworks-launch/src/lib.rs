@@ -57,6 +57,8 @@ impl Product {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Open,
+    Home,
+    Workstation,
     Studio,
     Review,
     /// Open the current live BBK head, never a recorded revision.
@@ -139,6 +141,9 @@ impl Intent {
         }
         let ok = match self.action {
             Action::Open => self.record.is_none(),
+            Action::Home | Action::Workstation => {
+                product == Product::Venture && self.record.is_none()
+            }
             Action::Studio => {
                 product != Product::Venture
                     || self
@@ -362,6 +367,22 @@ pub fn running(product: Product, workspace: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Action, Intent, Product};
+
+    #[test]
+    fn suite_navigation_accepts_only_recordless_venture_intents() -> anyhow::Result<()> {
+        for action in [Action::Home, Action::Workstation] {
+            let intent =
+                Intent::new(Product::Venture, "work", action, None)?.returning_to(Product::Bbk);
+            let received: Intent = serde_json::from_slice(&serde_json::to_vec(&intent)?)?;
+            assert_eq!(received.action, action);
+            received.validate(Product::Venture, "work")?;
+            assert!(received.validate(Product::Venture, "other").is_err());
+            assert!(Intent::new(Product::Venture, "work", action, Some("21".into())).is_err());
+            assert!(Intent::new(Product::Vigil, "work", action, None).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn venture_studio_requires_a_positive_observation_id() -> anyhow::Result<()> {
         let intent = Intent::new(Product::Venture, "work", Action::Studio, Some("21".into()))?

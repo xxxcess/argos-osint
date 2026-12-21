@@ -34,6 +34,9 @@ fn fixture(scene: &str) -> Result<State> {
         "resume" => state.home()?,
         "result" => finish(&mut state, id, Team::P1)?,
         "history" => state.history(0, false)?,
+        "noon-context" => {
+            state.context = Some(crate::context::Open::new(crate::context::Mode::Inbox))
+        }
         "midnight" | "replay" => {
             for revision in 1..=6 {
                 state.submit(id, revision, Input::Play(Command::EndTurn))?;
@@ -79,7 +82,15 @@ pub(crate) fn finish(state: &mut State, id: &str, team: Team) -> Result<()> {
 pub fn run(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     for scene in [
-        "home", "resume", "setup", "noon", "midnight", "result", "history", "replay",
+        "home",
+        "resume",
+        "setup",
+        "noon",
+        "noon-context",
+        "midnight",
+        "result",
+        "history",
+        "replay",
     ] {
         for (w, h) in [(640, 480), (1280, 800)] {
             let file = dir.join(format!("bbk-{scene}-{w}"));
@@ -123,6 +134,7 @@ mod tests {
     use rune::{Key, KeyEvent, Mods};
 
     fn click(rt: &mut Runtime<State>, key: &str, size: (f32, f32)) {
+        rt.update(|_, tx| tx.scroll_into_view(key));
         for _ in 0..6 {
             rt.frame(1. / 60.);
         }
@@ -130,6 +142,15 @@ mod tests {
         assert!(
             (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
             "{key} outside viewport at {x} {y}"
+        );
+        assert!(
+            rt.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key)
+                    && (element.visible[0]..element.visible[0] + element.visible[2]).contains(&x)
+                    && (element.visible[1]..element.visible[1] + element.visible[3]).contains(&y)
+                    && !element.exiting
+            }),
+            "{key} is clipped at {x} {y}"
         );
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -253,6 +274,33 @@ mod tests {
         let (_, dock) = rt.find("home").unwrap();
         let (x, y) = rt.find("End turn").unwrap();
         assert!(x > 0. && x < size.0 && settings < y && y < dock && dock < size.1);
+        Ok(())
+    }
+
+    #[test]
+    fn context_disclosure_keeps_the_live_board_and_restores_focus() -> Result<()> {
+        for size in [(640., 480.), (1280., 800.)] {
+            let state = fixture("noon")?;
+            let position = state.position.as_ref().unwrap();
+            let (view, _, _) = position.project(state.observer.as_deref())?;
+            let active = view.active().unwrap().cell;
+            let revision = view.revision;
+            let mut rt = Runtime::new(state, crate::view::render, size, Env::new(true, 1.));
+            click(&mut rt, &format!("square-{}-{}", active.x, active.y), size);
+            click(&mut rt, "suite-bbk", size);
+            click(&mut rt, "bbk-context-inbox", size);
+            click(&mut rt, "bbk-context-tab-assistant", size);
+            assert!(rt.state.context.is_some());
+            assert_eq!(rt.state.selected, Some(active));
+            click(&mut rt, "bbk-context-close", size);
+            assert!(rt.state.context.is_none());
+            assert!(rt.state.screen == Screen::Live);
+            assert_eq!(rt.state.selected, Some(active));
+            assert_eq!(rt.state.position.as_ref().unwrap().summary.head, revision);
+            assert!(rt.elements().iter().any(|el| {
+                el.key.as_deref() == Some("bbk-context-inbox") && el.focused && !el.exiting
+            }));
+        }
         Ok(())
     }
 

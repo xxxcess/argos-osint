@@ -1,5 +1,6 @@
 //! A standalone Classic player. The native window owns all session UI and history.
 mod capture;
+mod context;
 mod game;
 mod landing;
 mod sound;
@@ -44,6 +45,9 @@ struct State {
     pending: Option<Command>,
     explain: bool,
     drawer: bool,
+    context: Option<context::Open>,
+    suite_launching: bool,
+    suite_error: Option<String>,
     confirm: bool,
     labels: bool,
     reduced_motion: bool,
@@ -71,6 +75,9 @@ impl State {
             pending: None,
             explain: false,
             drawer: false,
+            context: None,
+            suite_launching: false,
+            suite_error: None,
             confirm: true,
             labels: true,
             reduced_motion: false,
@@ -167,6 +174,9 @@ impl State {
             }
             self.screen = Screen::Replay;
         } else {
+            if self.screen != Screen::Live {
+                self.context = None;
+            }
             self.observer = game.active_unit.clone();
             self.screen = Screen::Live;
         }
@@ -262,8 +272,24 @@ fn spec() -> AppSpec<State> {
         min_size: Some((640.0, 480.0)),
         poll: Some(poll),
         on_key: Some(|s, event, tx| {
+            if event.mods.alt
+                && (event.is_command('i')
+                    || ((event.mods.cmd || event.mods.ctrl) && tx.key_base() == Some('i')))
+            {
+                if !tx.key_repeat() {
+                    s.toggle_context(tx);
+                }
+                return true;
+            }
             if event.key != Key::Escape || tx.key_repeat() {
                 return false;
+            }
+            if s.context.is_some() {
+                s.close_context(tx);
+                return true;
+            }
+            if s.suite_error.take().is_some() {
+                return true;
             }
             if s.db.is_none() {
                 return false;

@@ -77,6 +77,7 @@ fn entries(connected: bool) -> Vec<Entry> {
         WorkspaceRoute::WORK
             .into_iter()
             .chain(WorkspaceRoute::LIBRARY)
+            .chain([WorkspaceRoute::Jobs])
             .chain(WorkspaceRoute::SYSTEM)
             .map(|route| Entry {
                 command: Command::Go(route),
@@ -952,7 +953,7 @@ mod tests {
             let pulse = bounds(&runtime, "toolbar-telemetry");
             let bell = bounds(&runtime, "inbox-toggle");
             assert!(search[0] + search[2] <= pulse[0]);
-            assert!(pulse[0] + pulse[2] <= bell[0]);
+            assert!(bell[1] + bell[3] <= pulse[1]);
             assert!(bell[0] + bell[2] <= width);
             let x = search[0] + search[2] / 2.0;
             let y = search[1] + search[3] / 2.0;

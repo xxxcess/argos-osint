@@ -1,12 +1,12 @@
 //! The featured action and application tiles use the same package and launch paths.
 
 use fleetworks_launch::Product;
-use fleetworks_ui::shell::{self, Glyph};
+use fleetworks_ui::shell::{self, Destination, Glyph};
 use fleetworks_updater::Operation;
 use rune::{Color, El, Key, Mods, TextStyle, Tx};
 use rune_kit::Kit;
 
-use super::{activate, chrome, open_hub, primary_label, status};
+use super::{activate, open_hub, primary_label, status};
 use crate::app::State;
 use crate::theme;
 use crate::venture::{name, App, PRODUCTS};
@@ -37,7 +37,7 @@ pub(super) fn glyph(product: Product) -> Glyph {
     match product {
         Product::Bbk => Glyph::Bbk,
         Product::Vigil => Glyph::Vigil,
-        Product::Venture => Glyph::Operator,
+        Product::Venture => Glyph::Workstation,
     }
 }
 
@@ -100,14 +100,9 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
     let app = state.venture.app(product);
     let accent = accent(product);
     let compact = height < 260.0;
-    let title_size = (width * 0.068).clamp(40.0, if compact { 46.0 } else { 68.0 });
+    let title_size = (width * 0.052).clamp(25.0, if compact { 40.0 } else { 58.0 });
     let color = theme::hex("#F4F9F9");
     let title = name(product);
-    let kicker = if app.installed {
-        "JUMP BACK IN"
-    } else {
-        "FEATURED APPLICATION"
-    };
     let subtitle = match product {
         Product::Bbk => "Classic · Local play",
         _ => "Local activity",
@@ -159,16 +154,7 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
                 .padding(pad)
                 .gap(if compact { 5.0 } else { 10.0 })
                 .child(
-                    rune::text(kicker)
-                        .font(TextStyle {
-                            size: 11.0,
-                            line_height: 14.0,
-                            ..kit.ty.small_medium
-                        })
-                        .color(accent),
-                )
-                .child(
-                    rune::text(title)
+                    rune::text("Fleetworks Venture")
                         .role("heading")
                         .font(TextStyle {
                             size: title_size,
@@ -178,7 +164,7 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
                         .color(color),
                 )
                 .child(
-                    rune::text(format!("{subtitle} · {short_status}"))
+                    rune::text(format!("{title} · {subtitle} · {short_status}"))
                         .font(kit.ty.body)
                         .color(color),
                 )
@@ -219,7 +205,7 @@ fn tile(state: &State, kit: &Kit, product: Product, compact: bool) -> El {
         let hint = if state.startup.active() {
             "Set up"
         } else {
-            "Open Studio"
+            "Open"
         };
         (
             "venture-workstation-tile".to_owned(),
@@ -244,7 +230,7 @@ fn tile(state: &State, kit: &Kit, product: Product, compact: bool) -> El {
     };
     let primary = action(&key, &help, kit, move |state, tx| {
         if workstation {
-            chrome::studio(state, tx);
+            state.select_suite_destination(Destination::Workstation, tx);
         } else {
             select(state, product, tx);
         }
@@ -318,4 +304,25 @@ pub(super) fn applications(state: &State, kit: &Kit, width: f32, height: f32) ->
         .child(heading)
         .child(tiles)
         .children(state.venture.bundled.then(|| views::quiet(preview, kit)))
+}
+
+pub(super) fn library(state: &State, kit: &Kit, width: f32) -> El {
+    let columns = width >= 690.0;
+    let cover_width = if columns { (width - 28.0) / 3.0 } else { width };
+    let cover_height = if columns { 144.0 } else { 104.0 };
+    let cards = [Product::Venture, Product::Bbk, Product::Vigil].map(|product| {
+        rune::col()
+            .w(cover_width)
+            .gap(6.0)
+            .child(
+                rune::el()
+                    .size(cover_width, cover_height)
+                    .radius(12.0)
+                    .fill(theme::hex("#141e27"))
+                    .child(shell::artwork(glyph(product), cover_width, cover_height)),
+            )
+            .child(rune::row().child(tile(state, kit, product, !columns)))
+    });
+    let shelf = if columns { rune::row() } else { rune::col() };
+    rune::col().child(shelf.gap(14.0).children(cards))
 }

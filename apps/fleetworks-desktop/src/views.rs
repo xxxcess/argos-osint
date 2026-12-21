@@ -2522,9 +2522,6 @@ mod tests {
             connected.update(|state, _| state.navigate(Page::Brain));
             clock += 1.0 / 60.0;
             connected.frame(clock);
-            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
-                click_within(&mut connected, "workspace-areas", size, &mut clock);
-            }
             assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
             assert!(connected.find("nav-today").is_some());
             click_within(&mut connected, "nav-today", size, &mut clock);
@@ -3294,25 +3291,18 @@ mod tests {
             clock += 1.0 / 60.0;
             rt.frame(clock);
 
-            assert!(rt.find("compact-icon-rail").is_none());
-            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
-                assert!(rt.find("nav-jobs").is_none());
-                assert!(rt.find("workspace-areas").is_some());
-                click_within(&mut rt, "workspace-areas", size, &mut clock);
-                assert!(rt.find("nav-today").is_some());
-                assert!(rt.find("nav-jobs").is_some());
-                rt.key(KeyEvent {
-                    key: Key::Escape,
-                    mods: Mods::default(),
-                });
-                clock += 1.0 / 60.0;
-                rt.frame(clock);
-                assert!(rt.find("workspace-areas-menu").is_none());
-            } else {
-                assert!(rt.find("workspace-areas").is_some());
-                assert!(rt.find("nav-today").is_some());
-                assert!(rt.find("nav-jobs").is_some());
-            }
+            assert!(rt.find("suite-product-rail").is_some());
+            assert!(rt.find("nav-today").is_some());
+            assert!(rt.find("nav-jobs").is_some());
+            click_within(&mut rt, "workspace-areas", size, &mut clock);
+            assert!(rt.find("nav-tools").is_some());
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            clock += 1.0 / 60.0;
+            rt.frame(clock);
+            assert!(rt.find("workspace-areas-menu").is_none());
             assert!(rt.find("inbox-toggle").is_some());
             let jobs_tree = rt.accessibility_json().to_string();
             assert!(jobs_tree.contains("1 job") && !jobs_tree.contains("1 jobs"));

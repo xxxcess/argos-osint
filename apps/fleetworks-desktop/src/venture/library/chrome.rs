@@ -1,170 +1,46 @@
-//! Keep navigation fixed while the selected application or drawer scrolls.
+//! Venture navigation and context controls. Workspace and package operations stay in State.
 
-use fleetworks_launch::Action;
-use fleetworks_ui::shell::{self, Glyph};
+use fleetworks_ui::shell::{self, Destination, Glyph};
 use fleetworks_ui::ViewPreferences;
-use rune::{Color, El, Tx};
+use rune::{El, Tx};
 use rune_kit::Kit;
 
-use super::{home, open_hub};
 use crate::app::State;
 use crate::theme;
-use crate::venture::{name, Drawer, PRODUCTS};
-use crate::workspace_navigation::WorkspaceRoute;
-use crate::workstation_settings::SettingsSection;
+use crate::venture::{Drawer, Tab, PRODUCTS};
+use crate::views;
 
-fn applications(state: &mut State, tx: &mut Tx) {
-    state.venture.hub = None;
-    state.venture.confirm = None;
-    state.venture.drawer = None;
-    state.venture.review_packs = false;
-    state.host_pulse_open = false;
-    tx.scroll_to("venture-main", 0.0, 0.0);
-}
+pub(super) const EDGE_WIDTH: f32 = 54.0;
+pub(super) const DOCK_WIDTH: f32 = 288.0;
 
-pub(super) fn studio(state: &mut State, tx: &mut Tx) {
-    state.return_to_workstation(tx);
-    if !state.startup.active() {
-        state.open_workspace_route(WorkspaceRoute::Studio, tx);
+pub(super) fn close_context(state: &mut State, tx: &mut Tx) {
+    if let Some(mode) = state.venture.drawer.take() {
+        state.host_pulse_open = false;
+        tx.focus(context_key(mode), tx.by_keys() || tx.focus_visible());
     }
 }
 
-fn toggle(state: &mut State, drawer: Drawer, tx: &mut Tx) {
-    state.host_pulse_open = false;
-    state.venture.confirm = None;
-    state.venture.review_packs = false;
-    state.venture.drawer = (state.venture.drawer != Some(drawer)).then_some(drawer);
-    let focus = match state.venture.drawer {
-        Some(_) => "venture-drawer-close",
-        None if drawer == Drawer::Inbox => "venture-inbox",
-        None => "venture-downloads",
-    };
-    tx.scroll_to("venture-main", 0.0, 0.0);
-    tx.focus(focus, tx.by_keys() || tx.focus_visible());
-}
-
-pub(super) fn close_drawer(drawer: Drawer, kit: &Kit) -> El {
-    shell::icon_button::<State>(
-        "venture-drawer-close",
-        "Close drawer",
-        Glyph::Close,
-        false,
-        shell::mint(),
-        kit,
-        move |state, tx| toggle(state, drawer, tx),
-    )
-}
-
-fn indicator(control: El, visible: bool, color: Color) -> El {
-    control.children(visible.then(|| {
-        rune::el()
-            .absolute(30.0, 5.0)
-            .size(10.0, 10.0)
-            .radius(5.0)
-            .fill(color)
-            .inert()
-            .a11y_hidden()
-    }))
-}
-
-pub(super) fn rail(state: &State, kit: &Kit, width: f32, inset: f32, accent: Color) -> El {
-    let active = state.venture.hub.is_none() && state.venture.drawer.is_none();
-    let top = if inset > 0.0 { 36.0 } else { 15.0 };
-    let mut rail = rune::col()
-        .w(width)
-        .min_w(width)
-        .h_full()
-        .items_center()
-        .pt(top)
-        .pb(16.0)
-        .gap(18.0)
-        .fill(theme::hex("#080C11"))
-        .children(active.then(|| {
-            rune::el()
-                .absolute(0.0, top + 9.0)
-                .size(3.0, 26.0)
-                .fill(accent)
-                .inert()
-                .a11y_hidden()
-        }))
-        .child(shell::icon_button::<State>(
-            "venture-brand",
-            "Venture home",
-            Glyph::Venture,
-            active,
-            accent,
-            kit,
-            applications,
-        ))
-        .child(rune::el().size(30.0, 1.0).fill(theme::divider()));
-    for product in PRODUCTS {
-        let label = if state.venture.app(product).installed {
-            format!("Open {}", name(product))
-        } else {
-            format!("{} details", name(product))
-        };
-        rail = rail.child(shell::icon_button::<State>(
-            &format!("quick-{}", name(product)),
-            &label,
-            home::glyph(product),
-            state.venture.hub == Some(product) && state.venture.drawer.is_none(),
-            home::accent(product),
-            kit,
-            move |state, tx| {
-                state.venture.featured = Some(product);
-                if state.venture.app(product).installed {
-                    state.launch_app(product, Action::Open, None);
-                } else {
-                    open_hub(state, product, tx);
-                }
-            },
-        ));
+fn context_key(mode: Drawer) -> &'static str {
+    match mode {
+        Drawer::Inbox => "venture-inbox",
+        Drawer::Assistant => "venture-assistant",
     }
-    let downloading = PRODUCTS.iter().any(|&product| {
-        let app = state.venture.app(product);
-        app.paused || app.busy.is_some()
-    });
-    let expanded = state.venture.drawer == Some(Drawer::Downloads);
-    let label = if downloading {
-        "Downloads · Activity in progress"
+}
+
+fn toggle_context(state: &mut State, mode: Drawer, tx: &mut Tx) {
+    if state.venture.confirm.is_some() || state.venture.review_packs {
+        return;
+    }
+    if state.venture.drawer == Some(mode) {
+        close_context(state, tx);
     } else {
-        "Downloads"
-    };
-    rail.child(shell::icon_button::<State>(
-        "venture-workstation",
-        "Workstation",
-        Glyph::Workstation,
-        false,
-        accent,
-        kit,
-        State::return_to_workstation,
-    ))
-    .child(rune::el().grow(1.0))
-    .child(indicator(
-        shell::icon_button::<State>(
-            "venture-downloads",
-            label,
-            Glyph::Downloads,
-            expanded,
-            accent,
-            kit,
-            |state, tx| toggle(state, Drawer::Downloads, tx),
-        )
-        .expanded(expanded),
-        downloading,
-        accent,
-    ))
+        state.host_pulse_open = false;
+        state.venture.drawer = Some(mode);
+        tx.focus("venture-drawer-close", tx.by_keys() || tx.focus_visible());
+    }
 }
 
-pub(super) fn header(
-    state: &State,
-    kit: &Kit,
-    prefs: ViewPreferences,
-    inset: f32,
-    height: f32,
-    accent: Color,
-) -> El {
-    let expanded = state.venture.drawer == Some(Drawer::Inbox);
+fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El {
     let unread = state
         .venture
         .preferences
@@ -172,81 +48,182 @@ pub(super) fn header(
         .iter()
         .filter(|notice| !notice.read)
         .count();
-    let label = if unread == 0 {
-        "Inbox".into()
-    } else {
-        format!("Inbox · {unread} unread")
+    let (key, label, glyph) = match mode {
+        Drawer::Inbox => (
+            if in_panel {
+                "venture-context-inbox"
+            } else {
+                context_key(mode)
+            },
+            if unread == 0 {
+                "Inbox".into()
+            } else {
+                format!("Inbox · {unread} unread")
+            },
+            Glyph::Inbox,
+        ),
+        Drawer::Assistant => (
+            if in_panel {
+                "venture-context-assistant"
+            } else {
+                context_key(mode)
+            },
+            "Assistant".into(),
+            Glyph::Bot,
+        ),
     };
-    let studio_label = if state.startup.active() {
-        "Set up Workstation for Studio"
-    } else {
-        "Open Studio"
-    };
+    let active = state.venture.drawer == Some(mode);
+    shell::icon_button::<State>(
+        key,
+        &label,
+        glyph,
+        active,
+        Destination::Home.accent(),
+        kit,
+        move |state, tx| {
+            if in_panel {
+                state.venture.drawer = Some(mode);
+            } else {
+                toggle_context(state, mode, tx);
+            }
+        },
+    )
+    .expanded(active)
+    .children((mode == Drawer::Inbox && unread > 0).then(|| {
+        rune::el()
+            .absolute(32.0, 7.0)
+            .size(8.0, 8.0)
+            .radius(4.0)
+            .fill(Destination::Home.accent())
+            .inert()
+            .a11y_hidden()
+    }))
+}
+
+pub(super) fn context_rail(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
+    rune::col()
+        .key("venture-context-rail")
+        .role("complementary")
+        .label("Venture context")
+        .w(EDGE_WIDTH)
+        .min_w(EDGE_WIDTH)
+        .h_full()
+        .py(8.0)
+        .items_center()
+        .fill(theme::hex("#0d1119"))
+        .child(context_button(state, Drawer::Inbox, false, kit))
+        .child(context_button(state, Drawer::Assistant, false, kit))
+        .child(rune::el().grow(1.0))
+        .child(crate::app::host_pulse(state, kit, prefs))
+}
+
+pub(super) fn context_panel(
+    state: &State,
+    body: El,
+    mode: Drawer,
+    kit: &Kit,
+    prefs: ViewPreferences,
+) -> El {
+    rune::col()
+        .key("venture-context-dock")
+        .role("complementary")
+        .label(match mode {
+            Drawer::Inbox => "Inbox",
+            Drawer::Assistant => "Assistant",
+        })
+        .w(DOCK_WIDTH)
+        .min_w(DOCK_WIDTH)
+        .min_h(0.0)
+        .fill(theme::hex("#0d1119"))
+        .child(
+            rune::row()
+                .center_y()
+                .px(8.0)
+                .gap(3.0)
+                .child(context_button(state, Drawer::Inbox, true, kit))
+                .child(context_button(state, Drawer::Assistant, true, kit))
+                .child(rune::el().grow(1.0))
+                .child(shell::icon_button::<State>(
+                    "venture-drawer-close",
+                    "Collapse context",
+                    Glyph::Close,
+                    false,
+                    Destination::Home.accent(),
+                    kit,
+                    close_context,
+                )),
+        )
+        .child(body)
+        .child(
+            rune::row()
+                .center_y()
+                .gap(6.0)
+                .px(10.0)
+                .child(crate::app::host_pulse(state, kit, prefs))
+                .child(views::quiet(
+                    crate::readiness_cards::connect_health(state).0,
+                    kit,
+                )),
+        )
+}
+
+pub(super) fn header(state: &State, kit: &Kit, inset: f32, height: f32) -> El {
     rune::row()
         .key("venture-header")
-        .gap(4.0)
+        .gap(10.0)
         .px(18.0)
         .pl(inset + 18.0)
         .center_y()
         .w_full()
-        .h(if height < 580.0 { 60.0 } else { 75.0 })
-        .child(shell::icon_button::<State>(
-            "venture-home",
-            "Applications",
-            Glyph::Applications,
-            false,
-            accent,
-            kit,
-            applications,
-        ))
-        .child(shell::icon_button::<State>(
-            "venture-open-studio",
-            studio_label,
-            Glyph::Studio,
-            false,
-            accent,
-            kit,
-            studio,
-        ))
+        .h(if height < 580.0 { 56.0 } else { 66.0 })
+        .child(views::task_heading("Venture", kit))
         .child(rune::el().grow(1.0).h_full().window_drag())
-        .child(crate::app::host_pulse(state, kit, prefs))
-        .child(indicator(
-            shell::icon_button::<State>(
-                "venture-inbox",
-                &label,
-                Glyph::Inbox,
-                expanded,
-                accent,
-                kit,
-                |state, tx| toggle(state, Drawer::Inbox, tx),
-            )
-            .expanded(expanded),
-            unread > 0,
-            accent,
-        ))
         .child(shell::icon_button::<State>(
             "open-workstation-settings",
             "Settings",
             Glyph::Settings,
-            false,
-            accent,
+            state.settings_open,
+            Destination::Home.accent(),
             kit,
-            |state, _| state.open_workstation_settings(),
+            |state, _| {
+                state.host_pulse_open = false;
+                state.open_workstation_settings();
+            },
         ))
-        .child(indicator(
-            shell::icon_button::<State>(
-                "venture-profile",
-                "Profile settings",
-                Glyph::Operator,
-                false,
-                accent,
-                kit,
-                |state, _| {
-                    state.select_settings_section(SettingsSection::General);
-                    state.open_workstation_settings();
-                },
-            ),
-            state.connected(),
-            theme::StatusTone::Ok.fg(),
-        ))
+}
+
+pub(super) fn tabs(state: &State, kit: &Kit) -> El {
+    let downloading = PRODUCTS.iter().any(|&product| {
+        let app = state.venture.app(product);
+        app.paused || app.busy.is_some()
+    });
+    rune::row()
+        .key("venture-tabs")
+        .role("navigation")
+        .label("Venture")
+        .center_y()
+        .px(20.0)
+        .gap(6.0)
+        .children(
+            [
+                (Tab::Home, "venture-home", "Home"),
+                (Tab::Apps, "venture-apps", "My apps"),
+                (Tab::Downloads, "venture-downloads", "Downloads"),
+            ]
+            .map(|(tab, key, label)| {
+                let active = state.venture.tab == tab;
+                let button = fleetworks_ui::button::<State>(key, label, kit, move |state, tx| {
+                    state.select_venture_tab(tab, tx)
+                });
+                if active {
+                    button
+                        .description("Selected")
+                        .fill(Destination::Home.accent().alpha(0.16))
+                } else if tab == Tab::Downloads && downloading {
+                    button.description("Activity in progress")
+                } else {
+                    button
+                }
+            }),
+        )
 }

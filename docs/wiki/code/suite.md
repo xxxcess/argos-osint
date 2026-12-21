@@ -4,13 +4,13 @@
 
 ## Venture Nightly
 
-[Download Venture](https://xxxcess.github.io/noziro/) and select your platform. The Nightly suite includes two local archives. Venture embeds their inventory at compile time and checks the exact revision, platform, archive digest and executable digest before opening an app. Use the Applications library to install either one. There is no network catalog to configure for these packages. To change builds, download the newer Venture installer and install the matching apps from its library.
+[Download Venture](https://xxxcess.github.io/noziro/) and select your platform. The Nightly suite includes two local archives. Venture embeds their inventory at compile time and checks the exact revision, platform, archive digest and executable digest before opening an app. Use **Home → My apps** to install either one. There is no network catalog to configure for these packages. To change builds, download the newer Venture installer and install the matching apps from My apps.
 
 The full Nightly build includes Embedded, the target-specific Assistant worker and GPT-2 Small, the pinned actor catalog, and Dense and Vigil model resources. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized these preview builds. Consult the platform instructions and checksums under **Download details**.
 
 ## Workstation and app records
 
-**Workstation → Work** contains **Today**, **Inbox** and **Studio**. Only Studio shows authorized BBK session data and Vigil observations. In Vigil, choose **View in Studio** to inspect an observation in Venture. Viewing these sources neither starts a game nor requests observation. For live controls and replay, use **Applications** to launch BBK or Vigil in its own window. Each app has its own Studio.
+The product rail gives direct access to **Home**, **Workstation**, **BBK** and **Vigil**. Workstation groups **Today**, **Data**, **Actors**, **Jobs** and **System**. Its context area holds Inbox, Assistant and readiness. Open **Data** for Studio’s authorized BBK session data and Vigil observations. In Vigil, choose **View in Studio** to inspect a retained observation in Workstation. Use the standalone BBK and Vigil windows for game controls, scoped monitoring and replay.
 
 ## Local development
 
@@ -46,7 +46,7 @@ Pause keeps partial bytes by signed digest. Cancel discards partial downloads. R
 
 ## Optional Embedded and Assistant installation
 
-In a minimal Venture release, open **Applications → Downloads → Review packs**. Confirm both downloads to add local analytics and the Assistant model. This does not start Embedded, enable collection or submit a request. Restart Venture and choose **Start Embedded Backend** when ready. A workstation that already has a bundled companion keeps using that companion. The standalone player needs neither download.
+In a minimal Venture release, open **Home → Downloads → Review packs**. Confirm both downloads to add local analytics and the Assistant model. This does not start Embedded, enable collection or submit a request. Restart Venture and choose **Start Embedded Backend** when ready. A workstation that already has a bundled companion keeps using that companion. The standalone player needs neither download.
 
 The [pack installer](../../../crates/fleetworks-updater/src/packs.rs) checks the signed channel inventory against Venture’s exact build and target, then validates the companion, model and dataset files in a new private directory. A single receipt switches future launches after both archives pass. A failed staging attempt leaves the previous receipt intact. Keep the old directory while a previous companion may still be running. Use the [release procedure](../../../scripts/PRODUCTS.md) for approval and signing.
 

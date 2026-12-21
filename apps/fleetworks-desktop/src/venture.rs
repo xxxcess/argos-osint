@@ -6,6 +6,7 @@ mod packs;
 mod preferences;
 
 use fleetworks_launch::{self as launch, Action, Instance, Intent, Product};
+use fleetworks_ui::shell::Destination;
 use fleetworks_updater::{Operation, Status};
 use rune::{Key, KeyEvent, Tx};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,7 @@ pub(crate) fn name(product: Product) -> &'static str {
 pub(crate) struct Venture {
     pub(crate) open: bool,
     pub(crate) bundled: bool,
+    tab: Tab,
     hub: Option<Product>,
     featured: Option<Product>,
     drawer: Option<Drawer>,
@@ -58,6 +60,14 @@ pub(crate) struct Venture {
 #[derive(Clone, Copy, PartialEq)]
 enum Drawer {
     Inbox,
+    Assistant,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Home,
+    Apps,
     Downloads,
 }
 
@@ -154,15 +164,17 @@ impl State {
                         && PRODUCTS.contains(&intent.return_to)
                         && !self.venture.review_packs
                         && !self.has_active_confirmation()
-                        && (intent.action == Action::Settings
-                            || (matches!(intent.action, Action::Studio | Action::Assistant)
-                                && intent.return_to == Product::Vigil
-                                && self.watch_supported()
-                                && intent
-                                    .record
-                                    .as_deref()
-                                    .and_then(|id| id.parse::<u64>().ok())
-                                    .is_some_and(|id| id > 0))))
+                        && (matches!(
+                            intent.action,
+                            Action::Home | Action::Workstation | Action::Settings
+                        ) || (matches!(intent.action, Action::Studio | Action::Assistant)
+                            && intent.return_to == Product::Vigil
+                            && self.watch_supported()
+                            && intent
+                                .record
+                                .as_deref()
+                                .and_then(|id| id.parse::<u64>().ok())
+                                .is_some_and(|id| id > 0))))
             })
         };
         let Some(intent) = self
@@ -184,6 +196,8 @@ impl State {
             ui.focus();
         }
         match intent.action {
+            Action::Home => self.select_suite_destination(Destination::Home, tx),
+            Action::Workstation => self.select_suite_destination(Destination::Workstation, tx),
             Action::Settings => {
                 self.venture.return_to = Some(intent.return_to);
                 self.open_product_settings(intent.return_to);
@@ -246,12 +260,58 @@ impl State {
             .into(),
         );
         self.venture.open = true;
+        self.venture.tab = Tab::Home;
         self.venture.hub = None;
-        self.venture.drawer = None;
         self.venture.confirm = None;
         self.venture.review_packs = false;
         self.refresh_venture_catalog();
-        tx.focus("venture-workstation", tx.by_keys() || tx.focus_visible());
+        tx.focus(Destination::Home.key(), tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn select_suite_destination(&mut self, destination: Destination, tx: &mut Tx) {
+        if self.has_active_confirmation()
+            || self.venture.confirm.is_some()
+            || self.venture.review_packs
+        {
+            return;
+        }
+        match destination {
+            Destination::Home if self.venture.open => self.select_venture_tab(Tab::Home, tx),
+            Destination::Home => self.show_applications(tx),
+            Destination::Workstation if self.venture.open => self.return_to_workstation(tx),
+            Destination::Workstation => {}
+            Destination::Bbk | Destination::Vigil => {
+                let product = if destination == Destination::Bbk {
+                    Product::Bbk
+                } else {
+                    Product::Vigil
+                };
+                self.venture.featured = Some(product);
+                if self.venture.app(product).installed {
+                    self.launch_app(product, Action::Open, None);
+                } else {
+                    if !self.venture.open {
+                        self.show_applications(tx);
+                    }
+                    library::open_hub(self, product, tx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select_venture_tab(&mut self, tab: Tab, tx: &mut Tx) {
+        let leave_detail = self.venture.hub.is_some()
+            && (tab == Tab::Home || (tab == Tab::Apps && self.venture.tab == Tab::Apps));
+        if self.venture.tab != tab || leave_detail {
+            if leave_detail {
+                self.venture.hub = None;
+            }
+            self.venture.tab = tab;
+            self.venture.confirm = None;
+            self.venture.review_packs = false;
+            tx.scroll_to("venture-main", 0.0, 0.0);
+        }
     }
 
     fn return_to_workstation(&mut self, tx: &mut Tx) {
@@ -287,15 +347,32 @@ impl State {
             tx.focus("venture-remove", true);
         } else if let Some(drawer) = self.venture.drawer.take() {
             tx.focus(
-                if drawer == Drawer::Inbox {
-                    "venture-inbox"
+                match drawer {
+                    Drawer::Inbox => "venture-inbox",
+                    Drawer::Assistant => "venture-assistant",
+                },
+                true,
+            );
+        } else if self.venture.tab == Tab::Downloads {
+            let tab = if self.venture.hub.is_some() {
+                Tab::Apps
+            } else {
+                Tab::Home
+            };
+            self.select_venture_tab(tab, tx);
+            tx.focus(
+                if tab == Tab::Apps {
+                    "venture-apps"
                 } else {
-                    "venture-downloads"
+                    "venture-home"
                 },
                 true,
             );
         } else if let Some(product) = self.venture.hub.take() {
             tx.focus(format!("details-{}", name(product)), true);
+        } else if self.venture.tab != Tab::Home {
+            self.select_venture_tab(Tab::Home, tx);
+            tx.focus("venture-home", true);
         } else {
             self.return_to_workstation(tx);
         }
@@ -320,6 +397,7 @@ impl State {
         app.intent = Some((action, record.clone()));
         if !app.installed {
             self.venture.open = true;
+            self.venture.tab = Tab::Apps;
             self.venture.hub = Some(product);
             self.app_operation(product, Operation::Refresh);
             return;
@@ -345,6 +423,7 @@ impl State {
                     app.intent = None;
                 } else {
                     state.venture.open = true;
+                    state.venture.tab = Tab::Apps;
                     state.venture.hub = Some(product);
                 }
             });
@@ -473,9 +552,15 @@ impl State {
             }
         }
         match scene {
-            "bbk" => self.venture.hub = Some(Product::Bbk),
-            "vigil" | "bundled-installed" => self.venture.hub = Some(Product::Vigil),
-            "downloads" => self.venture.drawer = Some(Drawer::Downloads),
+            "bbk" | "vigil" | "bundled-installed" => {
+                self.venture.tab = Tab::Apps;
+                self.venture.hub = Some(if scene == "bbk" {
+                    Product::Bbk
+                } else {
+                    Product::Vigil
+                });
+            }
+            "downloads" => self.venture.tab = Tab::Downloads,
             "inbox" => {
                 self.venture.drawer = Some(Drawer::Inbox);
                 self.record_app_notice(Product::Bbk, Operation::Update, false);
@@ -539,7 +624,7 @@ mod tests {
                 rt.frame(0.016);
             }
             let (x, y) = rt.find("toolbar-telemetry").unwrap();
-            assert!(x < rt.find("open-workstation-settings").unwrap().0 && x < size.0);
+            assert!(x > rt.find("open-workstation-settings").unwrap().0 && x < size.0);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.016);
@@ -595,7 +680,9 @@ mod tests {
             let tree = rt.accessibility_json().to_string();
             assert!(tree.contains("Included with this Nightly"));
             assert!(!tree.contains("Download 0.0 MiB"));
-            let (x, y) = rt.find("venture-workstation").expect("workstation chooser");
+            let (x, y) = rt
+                .find(Destination::Workstation.key())
+                .expect("workstation chooser");
             assert!(x > 0. && x < size.0 && y > 0. && y < size.1);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
@@ -619,6 +706,7 @@ mod tests {
             for (key, expected) in [
                 ("details-BBK", Some(Product::Bbk)),
                 ("venture-back", None),
+                ("venture-home", None),
                 ("venture-featured", Some(Product::Bbk)),
             ] {
                 rt.update(|_, tx| tx.focus(key, true));
@@ -635,7 +723,10 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.016);
             assert!(rt.find("venture-drawer-close").is_some());
-            assert!(rt.find("venture-back").is_none());
+            assert_eq!(rt.state.venture.hub, Some(Product::Bbk));
+            if size.0 >= 960.0 {
+                assert!(rt.find("venture-back").is_some());
+            }
             rt.update(|state, tx| {
                 state.application_key(
                     &KeyEvent {
@@ -675,12 +766,15 @@ mod tests {
                 "venture-featured",
                 "primary-BBK",
                 "details-Vigil",
-                "venture-profile",
+                "open-workstation-settings",
             ] {
                 let (x, y) = runtime.find(key).expect(key);
                 assert!(x > 0.0 && x < width && y > 0.0 && y < height, "{key}");
             }
-            let (x, y) = runtime.find("quick-Vigil").expect("Vigil quick launch");
+            assert!(runtime.find("venture-profile").is_none());
+            let (x, y) = runtime
+                .find(Destination::Vigil.key())
+                .expect("Vigil quick launch");
             assert!(x > 0.0 && x < width && y > 0.0 && y < height);
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);
@@ -704,10 +798,12 @@ mod tests {
                     mods: Mods::default(),
                 };
                 state.application_key(&escape, tx);
-                assert!(state.venture.drawer.is_none());
+                assert!(state.venture.tab == Tab::Apps);
                 assert_eq!(state.venture.hub, Some(Product::Vigil));
                 state.application_key(&escape, tx);
                 assert!(state.venture.hub.is_none());
+                state.application_key(&escape, tx);
+                assert!(state.venture.tab == Tab::Home);
                 state.application_key(&escape, tx);
             });
             assert!(!runtime.state.venture.open);

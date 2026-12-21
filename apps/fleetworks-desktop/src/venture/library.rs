@@ -4,12 +4,13 @@ mod chrome;
 mod home;
 
 use fleetworks_launch::{Action, Product};
+use fleetworks_ui::shell::{self, Destination};
 use fleetworks_ui::{button, ViewPreferences};
 use fleetworks_updater::Operation;
 use rune::{Cx, El, Tx};
 use rune_kit::Kit;
 
-use super::{name, App, Drawer, PRODUCTS};
+use super::{name, App, Drawer, Tab, PRODUCTS};
 use crate::app::State;
 use crate::workspace_navigation::WorkspaceRoute;
 use crate::{icons, material, theme, views};
@@ -31,11 +32,11 @@ fn summary(product: Product, bundled: bool) -> &'static str {
     }
 }
 
-fn open_hub(state: &mut State, product: Product, tx: &mut Tx) {
+pub(super) fn open_hub(state: &mut State, product: Product, tx: &mut Tx) {
     state.venture.review_packs = false;
     state.venture.featured = Some(product);
+    state.venture.tab = Tab::Apps;
     state.venture.hub = Some(product);
-    state.venture.drawer = None;
     state.venture.confirm = None;
     tx.scroll_to("venture-main", 0.0, 0.0);
     tx.focus("venture-back", tx.by_keys() || tx.focus_visible());
@@ -370,12 +371,11 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     )
 }
 
-fn inbox(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
+fn inbox(state: &State, kit: &Kit) -> El {
     let notices = &state.venture.preferences.notices;
     let unread = notices.iter().filter(|notice| !notice.read).count();
     let mut body = rune::col()
         .gap(10.0)
-        .padding(16.0)
         .child(views::heading("Inbox", kit))
         .child(views::quiet(
             if unread == 0 {
@@ -426,46 +426,123 @@ fn inbox(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 .map(|notice| views::line(notice.description(), kit)),
         );
     }
-    material::glass_panel(body, prefs)
+    body
 }
 
-pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferences) -> El {
+fn assistant(state: &State, kit: &Kit) -> El {
+    let mut body = rune::col().child(views::heading("Assistant", kit));
+    if !state.inbox_available() {
+        return body.child(views::quiet("Connect Workstation to use Assistant.", kit));
+    }
+    if state.guided_inbox() {
+        body = body.children(state.guided_starter_questions().map(|(key, prompt)| {
+            button::<State>(
+                &format!("venture-starter-{key}"),
+                prompt,
+                kit,
+                move |state, tx| {
+                    state.return_to_workstation(tx);
+                    state.open_workspace_route(WorkspaceRoute::Assistant, tx);
+                    state.activate_starter_question(key, prompt, tx);
+                },
+            )
+            .self_start()
+        }));
+    }
+    body.child(
+        button::<State>(
+            "venture-assistant-open",
+            "Open Workstation Assistant",
+            kit,
+            |state, tx| {
+                state.return_to_workstation(tx);
+                state.open_workspace_route(WorkspaceRoute::Assistant, tx);
+            },
+        )
+        .self_start(),
+    )
+}
+
+pub(crate) fn view(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    prefs: ViewPreferences,
+    layers: &mut Vec<El>,
+) -> El {
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640.0, 480.0]);
-    let rail_width = if width < 900.0 { 64.0 } else { 76.0 };
-    let main = if let Some(drawer) = state.venture.drawer {
-        let content = match drawer {
-            Drawer::Inbox => inbox(state, kit, prefs),
-            Drawer::Downloads => downloads(state, kit, prefs),
+    let rail_width = shell::rail_width(width);
+    let active_drawer = state.venture.drawer.filter(|_| {
+        !state.settings_open && !state.venture.review_packs && state.venture.confirm.is_none()
+    });
+    let mut context_width = chrome::EDGE_WIDTH;
+    let mut edge = None;
+    if let Some(mode) = active_drawer {
+        let body = match mode {
+            Drawer::Inbox => inbox(state, kit),
+            Drawer::Assistant => assistant(state, kit),
         };
-        rune::col()
-            .child(chrome::close_drawer(drawer, kit).self_start())
-            .child(content)
-    } else if let Some(product) = state.venture.hub {
-        rune::col().child(hub(state, product, kit, prefs))
-    } else {
-        home::applications(state, kit, width - rail_width - 40.0, height)
+        let context = chrome::context_panel(
+            state,
+            views::scroll(body, "venture-context-content"),
+            mode,
+            kit,
+            prefs,
+        );
+        if width >= 960.0 {
+            context_width = chrome::DOCK_WIDTH;
+            edge = Some(context);
+        } else {
+            edge = Some(rune::el().w(chrome::EDGE_WIDTH).min_w(chrome::EDGE_WIDTH));
+            layers.push(
+                context
+                    .pin(None, Some(8.0), Some(8.0), Some(8.0))
+                    .role("dialog")
+                    .modal_tx(true, chrome::close_context)
+                    .modal_click_outside(true),
+            );
+        }
+    }
+    let main_width = (width - rail_width - context_width - 40.0).max(240.0);
+    let main = match state.venture.tab {
+        Tab::Home => home::applications(state, kit, main_width, height),
+        Tab::Apps => match state.venture.hub {
+            Some(product) => rune::col().child(hub(state, product, kit, prefs)),
+            None => home::library(state, kit, main_width),
+        },
+        Tab::Downloads => downloads(state, kit, prefs),
     };
-    let accent = home::accent(home::featured(state));
+    let destination = match (state.venture.tab, state.venture.hub) {
+        (Tab::Apps, Some(Product::Bbk)) => Destination::Bbk,
+        (Tab::Apps, Some(Product::Vigil)) => Destination::Vigil,
+        _ => Destination::Home,
+    };
     let inset = cx.titlebar_inset();
     rune::row()
         .w_full()
         .h_full()
-        .fill(theme::hex("#0B1117"))
-        .child(chrome::rail(state, kit, rail_width, inset, accent))
+        .fill(theme::hex("#0B1117").alpha(if prefs.matte() { 1.0 } else { 0.78 }))
+        .child(shell::product_rail::<State>(
+            destination,
+            rail_width,
+            kit,
+            State::select_suite_destination,
+        ))
         .child(
             rune::col()
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
+                .min_h(0.0)
                 .child(chrome::header(
                     state,
                     kit,
-                    prefs,
                     (inset - rail_width).max(0.0),
                     height,
-                    accent,
                 ))
                 .child(rune::el().w_full().h(1.0).fill(theme::divider()))
+                .child(chrome::tabs(state, kit).pt(8.0))
                 .child(views::scroll(main, "venture-main")),
         )
+        .child(edge.unwrap_or_else(|| chrome::context_rail(state, kit, prefs)))
 }

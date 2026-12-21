@@ -1,13 +1,14 @@
 //! Rune renders only the selected projection and its permitted receipts.
 use anyhow::Result;
 use fleetworks_bbk_contracts::{
-    Cell, Command, EventKind, EventRecord, Outcome, RosterEntry, Ruleset, SessionView, Team,
-    UnitKind,
+    ActionKind, Cell, Command, Controller, EventKind, EventRecord, Outcome, RosterEntry, Ruleset,
+    SessionView, Team, UnitKind, UnitView,
 };
-use fleetworks_bbk_engine::rules;
+use fleetworks_ui::shell::{self, Destination};
 use fleetworks_ui::{button, icons, theme};
 use rune::{col, row, text, Cx, El, Key, Tx};
 
+use crate::context;
 use crate::game::Input;
 use crate::store::{Position, PAGE};
 use crate::{Screen, State};
@@ -70,16 +71,35 @@ fn icon(kind: UnitKind, team: Team, size: f32) -> El {
 pub fn render(state: &State, cx: &mut Cx<State>) -> El {
     cx.reduced_motion(state.reduced_motion || cx.system_reduced_motion());
     let [width, height] = cx.layout_size("bbk").unwrap_or([1280., 800.]);
-    let compact = width < 920.;
+    let kit = theme::kit();
+    let rail_width = shell::rail_width(width);
+    let expanded = state.context.filter(|_| width >= context::DOCK_MIN_WINDOW);
+    let dock_width = if expanded.is_some() {
+        context::OPEN_WIDTH
+    } else {
+        context::RAIL_WIDTH
+    };
+    let display_width = width - rail_width - dock_width;
+    let compact = display_width < 920.;
+    let gutter = if compact { 12. } else { 18. };
+    let body_width = display_width - 2. * gutter;
     let mut body = col()
         .key("bbk-scroll")
         .grow(1.)
         .min_h(0.)
+        .min_w(0.)
         .gap(16.)
-        .padding(18.)
+        .padding(gutter)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
+    if let Some(error) = state
+        .suite_error
+        .as_deref()
+        .filter(|_| state.context.is_none())
+    {
+        body = body.child(card().child(context::launch_error(error)));
+    }
     if let Some(error) = &state.error {
         body = body.child(
             card()
@@ -102,29 +122,59 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.db.is_some() {
         body = body.child(match state.screen {
-            Screen::Home => crate::landing::view(state, width, height),
+            Screen::Home => crate::landing::view(state, body_width, height),
             Screen::Setup => setup(state, compact),
             Screen::History => history(state),
-            _ => match play(state, compact, width, height) {
+            _ => match play(state, compact, body_width, height) {
                 Ok(board) => board,
                 Err(err) => note(format!("Recording unavailable · {err}")),
             },
         });
     }
-    col()
+    row()
         .key("bbk")
         .w_full()
         .h_full()
         .gradient(theme::hex("#151A1D"), theme::hex("#090E14"))
-        .child(crate::landing::header(compact))
-        .child(rune::el().w_full().h(1.).fill(theme::divider()))
+        .child(shell::product_rail::<State>(
+            Destination::Bbk,
+            rail_width,
+            &kit,
+            State::open_suite_destination,
+        ))
         .child(
             col()
-                .key("bbk-arena")
                 .grow(1.)
+                .min_w(0.)
                 .min_h(0.)
-                .child(body)
-                .child(crate::landing::game_dock(state)),
+                .child(crate::landing::header(compact))
+                .child(rune::el().w_full().h(1.).fill(theme::divider()))
+                .child(
+                    row()
+                        .grow(1.)
+                        .min_h(0.)
+                        .child(
+                            col()
+                                .key("bbk-arena")
+                                .grow(1.)
+                                .min_w(0.)
+                                .min_h(0.)
+                                .child(body)
+                                .child(crate::landing::game_dock(state)),
+                        )
+                        .child(match expanded {
+                            Some(open) => context::panel(open.mode, state.suite_error.as_deref())
+                                .role("complementary")
+                                .label("Workstation context"),
+                            None => context::rail(),
+                        }),
+                ),
+        )
+        .children(
+            state
+                .context
+                .filter(|_| expanded.is_none())
+                .map(|open| context::modal(open, state.suite_error.as_deref())),
         )
 }
 
@@ -266,6 +316,7 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
     };
     let replay = state.screen == Screen::Replay;
     let (view, events, receipt) = position.project(state.observer.as_deref())?;
+    let rules = board_rules(&view);
     let env = view.environment.as_ref();
     let clock = env.map_or_else(
         || format!("Legacy V{}", view.ruleset_version),
@@ -303,7 +354,7 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
             theme::MOLTEN_ACCENT
         });
         let mut energy = row().gap(3.).center_y().a11y_hidden();
-        for point in 0..5 {
+        for point in 0..rules.turn_ap {
             energy = energy.child(
                 rune::el()
                     .size(11., 8.)
@@ -328,9 +379,19 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
                 .child(energy),
         );
     }
-    let size = ((height - 316.) / 14.)
+    let side_by_side = compact && width >= 470. && height < 600.;
+    let detail_width = (width * 0.28).clamp(270., 420.);
+    let board_width = if side_by_side {
+        width - 172.
+    } else if compact {
+        width - 36.
+    } else {
+        width - detail_width - 52.
+    };
+    let columns = f32::from(rules.board_size);
+    let size = ((height - 316.) / columns)
         .clamp(20., 44.)
-        .min((width - 96.) / 14.)
+        .min(board_width / columns)
         .floor();
     let controls = if replay {
         Some(timeline(position))
@@ -340,7 +401,7 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
         None
     };
     let mut content = card().grow(1.).min_w(0.);
-    if compact && width >= 600. && height < 600. {
+    if side_by_side {
         let commands = col().grow(1.).min_w(0.).gap(12.).child(header);
         content = content.padding(10.).child(
             row()
@@ -374,10 +435,7 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
         }
         Ok(content)
     } else {
-        Ok(row()
-            .gap(16.)
-            .child(content)
-            .child(details.w((width * 0.28).clamp(270., 420.))))
+        Ok(row().gap(16.).child(content).child(details.w(detail_width)))
     }
 }
 
@@ -395,19 +453,33 @@ fn move_target(view: &SessionView, rules: &Ruleset, cell: Cell) -> bool {
             && available_square(view, cell)
             && view.occupant(cell).is_none()
             && !unit.field.as_ref().is_some_and(|field| field.active)
-            && (unit.ap >= rules.move_cost
-                || (unit.kind == UnitKind::Knight && unit.free_steps > 0))
+            && unit.ap >= action_cost(rules, unit, ActionKind::Move)
     })
 }
 
+fn board_rules(view: &SessionView) -> &'static Ruleset {
+    Ruleset::for_version(view.ruleset_version).unwrap_or(Ruleset::current())
+}
+
+fn action_cost(rules: &Ruleset, unit: &UnitView, action: ActionKind) -> u8 {
+    if action == ActionKind::Move && unit.kind == UnitKind::Knight && unit.free_steps > 0 {
+        0
+    } else {
+        rules.action_cost(action).unwrap_or(0)
+    }
+}
+
 fn board(state: &State, view: &SessionView, size: f32) -> El {
-    let rules = Ruleset::for_version(view.ruleset_version).unwrap_or(Ruleset::current());
+    let rules = board_rules(view);
     let width = rules.board_size;
     let extent = size * f32::from(width);
     let env = view.environment.as_ref();
     let start = view.active().map_or(Cell::new(0, 0), |unit| unit.cell);
-    let playing =
-        state.screen == Screen::Live && state.planner().is_none() && view.outcome.is_none();
+    let playing = state.screen == Screen::Live
+        && view.outcome.is_none()
+        && view
+            .active()
+            .is_some_and(|unit| unit.controller == Controller::Manual);
     let mut grid = col()
         .key("board")
         .focusable(true)
@@ -524,14 +596,13 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
 }
 
 fn actions(state: &State, position: &Position, view: &SessionView) -> El {
-    if state.planner().is_some() {
-        return note("Local planner is playing · learned opponent unavailable");
-    }
-    let game = &position.frame.state;
-    let Some(unit) = game.active() else {
+    let Some(unit) = view.active() else {
         return note("No active unit");
     };
-    let rules = Ruleset::for_version(game.ruleset).unwrap_or(Ruleset::current());
+    if unit.controller == Controller::Autopilot {
+        return note("Local planner is playing");
+    }
+    let rules = board_rules(view);
     let revision = view.revision;
     if let Some(command) = state.pending.clone() {
         let id = view.session.clone();
@@ -560,32 +631,46 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
                     });
                 }
             }
-            UnitKind::Bomber => {
-                commands.extend([Command::PlantBomb { cell }, Command::ThrowBomb { cell }]);
-            }
+            UnitKind::Bomber => match view.occupant(cell) {
+                None => commands.push(Command::PlantBomb { cell }),
+                Some(target) if target.id != unit.id => commands.push(Command::ThrowBomb { cell }),
+                Some(_) => {}
+            },
             UnitKind::Banner => {}
         }
     }
     if unit.kind == UnitKind::Banner {
-        commands.push(if unit.field_active {
+        commands.push(if unit.field.as_ref().is_some_and(|field| field.active) {
             Command::FieldOff
         } else {
             Command::FieldOn
         });
     }
-    // A selected square can be visible but out of range for a particular
-    // weapon. Reuse the non-persisting command path before offering it.
-    commands.retain(|command| {
-        matches!(
-            command,
-            Command::Move { .. } | Command::FieldOn | Command::FieldOff
-        ) || crate::game::transition(game, revision, Input::Play(command.clone())).is_ok()
-    });
     commands.push(Command::EndTurn);
     let mut bar = controls();
+    let mut unavailable = Vec::new();
     for command in commands {
         let kind = command.kind();
-        let cost = rules::preview_cost(rules, unit, kind);
+        let cost = action_cost(rules, unit, kind);
+        if unit.ap < cost {
+            unavailable.push(note(format!("{} needs {cost} AP.", kind.title())));
+            continue;
+        }
+        // Check a weapon's range, geometry and turn limits only for a target
+        // the authorized projection already exposed. The transition is not saved.
+        if matches!(
+            kind,
+            ActionKind::Attack | ActionKind::PlantBomb | ActionKind::ThrowBomb
+        ) {
+            if let Err(error) = crate::game::transition(
+                &position.frame.state,
+                revision,
+                Input::Play(command.clone()),
+            ) {
+                unavailable.push(note(format!("{} · {error}", kind.title())));
+                continue;
+            }
+        }
         let label = if kind.spends_ap() {
             format!("{} · {cost} AP", kind.title())
         } else {
@@ -626,7 +711,11 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
             )
         },
     );
-    col().gap(6.).child(note(hint)).child(bar)
+    col()
+        .gap(6.)
+        .child(note(hint))
+        .child(bar)
+        .children(unavailable)
 }
 
 fn timeline(position: &Position) -> El {
@@ -697,7 +786,11 @@ fn panel(
             .child(note(format!(
                 "{} AP   ·   {} health   ·   {} shield",
                 unit.ap, unit.health, unit.shield
-            )));
+            )))
+            .child(note(match unit.controller {
+                Controller::Manual => "Controller · Human",
+                Controller::Autopilot => "Controller · Local planner",
+            }));
         if state.labels {
             side = side.child(note(format!(
                 "{}   ·   {}",

@@ -34,7 +34,7 @@ fn runtime(page: Page, preferences: FixtureAccessibility) -> Runtime<State> {
 }
 
 #[test]
-fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access() {
+fn shell_keeps_context_rail_beside_the_workspace_and_settings_access() {
     for width in [1440.0, 640.0] {
         for page in [Page::Workstation, Page::Brain, Page::Jobs] {
             let mut state = crate::tests::registered_fixture();
@@ -50,21 +50,11 @@ fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access()
             );
             runtime.frame(0.0);
             runtime.frame(1.0 / 60.0);
-            assert!(runtime.find("context-rail").is_none(), "{page:?}");
-            assert_eq!(
-                runtime.presented("page-content").unwrap().0[2],
-                runtime.presented("workspace-body").unwrap().0[2],
-                "{page:?} uses the full workspace at {width}"
-            );
-            if width < crate::workspace_navigation::COMPACT_WIDTH {
-                assert!(runtime.find("open-workstation-settings").is_some());
-                let (x, y) = runtime
-                    .find("workspace-areas")
-                    .expect("Areas at compact width");
-                runtime.pointer_down(x, y);
-                runtime.pointer_up(x, y);
-                runtime.frame(0.1);
-            }
+            let rail = runtime.presented("context-rail").unwrap().0;
+            let page = runtime.presented("page-content").unwrap().0;
+            let workspace = runtime.presented("workspace-body").unwrap().0;
+            assert!((rail[2] - 54.0).abs() < 0.5);
+            assert!((page[2] + rail[2] - workspace[2]).abs() < 0.5);
             assert!(runtime.find("open-workstation-settings").is_some());
             assert!(runtime.find("nav-today").is_some());
         }

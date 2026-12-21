@@ -754,12 +754,12 @@ mod tests {
         assert!(!runtime.state.settings_open);
 
         let (x, y) = runtime
-            .find("workspace-group-system")
+            .find("workspace-areas")
             .expect("System in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
-        assert!(runtime.find("nav-roles").is_none());
+        assert!(runtime.find("nav-roles").is_some());
         let (x, y) = runtime.find("nav-tools").expect("Tools in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);

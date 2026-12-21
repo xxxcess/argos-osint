@@ -1,12 +1,14 @@
 //! The Studio reads retained decisions. Only the separately labelled recheck
 //! requests a new result, which never replaces the recorded one.
+mod context;
 mod home;
+pub(super) mod traffic;
 
 use chrono::DateTime;
 use fleetworks_contracts::watch::{Kind, WindowReply, WindowRequest};
 use fleetworks_launch::Action;
 use fleetworks_ui::chart::{proportional_bar, Segment};
-use fleetworks_ui::shell::{self, Glyph};
+use fleetworks_ui::shell::{self, Destination, Glyph};
 use fleetworks_ui::theme::*;
 use rune::{Cx, El, ScrollSpec, TextStyle, Tx};
 
@@ -86,8 +88,17 @@ fn confirmation(state: &WatchState, consent: &Confirm) -> El {
 }
 
 fn destination(state: &WatchState, key: &str, name: &str, glyph: Glyph, screen: Screen) -> El {
-    let active = state.screen == screen
-        || (screen == Screen::Patterns && matches!(state.screen, Screen::Graph | Screen::Replay));
+    let active = if matches!(
+        state.screen,
+        Screen::Investigate | Screen::Graph | Screen::Replay
+    ) {
+        state
+            .back
+            .first()
+            .map_or(Screen::Patterns, |point| point.screen)
+    } else {
+        state.screen
+    } == screen;
     shell::icon_button::<WatchState>(
         key,
         name,
@@ -96,10 +107,9 @@ fn destination(state: &WatchState, key: &str, name: &str, glyph: Glyph, screen: 
         shell::mint(),
         &kit(),
         move |s, tx| {
-            s.back.clear();
-            s.open(screen, None, tx);
-            if s.unregistered {
-                tx.focus("watch-venture", tx.focus_visible());
+            if s.screen != screen {
+                s.back.clear();
+                s.open(screen, None, tx);
             }
         },
     )
@@ -152,89 +162,60 @@ fn activity_strip(reply: &WindowReply) -> El {
 pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
     let [width, height] = cx.layout_size("vigil-shell").unwrap_or([640.0, 480.0]);
     let compact = width < 810.0;
-    let rail_width = if compact { 60.0 } else { 76.0 };
+    let rail_width = shell::rail_width(width);
     let header_height = if compact { 60.0 } else { 76.0 };
-    let pad = if compact { 16.0 } else { 26.0 };
+    let pad = if compact { 16.0 } else { 22.0 };
+    let compact_dock = width < 1010.0;
+    let dock_mode = state.context.filter(|_| state.confirmation.is_none());
+    let inline_mode = dock_mode.filter(|_| !compact_dock);
+    let sheet_mode = dock_mode.filter(|_| compact_dock && state.compact_context_open);
+    let dock_width = if inline_mode.is_some() {
+        context::OPEN_WIDTH
+    } else {
+        context::RAIL_WIDTH
+    };
     let size = [
-        width - rail_width - 2.0 * pad,
+        width - rail_width - dock_width - 2.0 * pad,
         height - header_height - 2.0 * pad,
     ];
     let k = kit();
     let line = hex("#233037");
-    let mut rail = rune::col()
-        .w(rail_width)
-        .h_full()
-        .items_center()
-        .gap(16.0)
-        .py((header_height - 44.0) * 0.5)
-        .fill(hex("#080C11"))
-        .border_sides([0.0, 1.0, 0.0, 0.0], line);
+    let mut rail = shell::product_rail::<WatchState>(
+        Destination::Vigil,
+        rail_width,
+        &k,
+        WatchState::select_product,
+    );
     let mut header = rune::row()
         .key("watch-header")
         .w_full()
         .h(header_height)
         .center_y()
         .px(pad)
-        .pl(pad + cx.titlebar_inset())
+        .pl(pad + (cx.titlebar_inset() - rail_width).max(0.0))
         .gap(5.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], line);
+        .border_sides([0.0, 0.0, 1.0, 0.0], line)
+        .child(title("Vigil"))
+        .child(rune::el().grow(1.0).h_full().window_drag());
     let mut body = stack().padding(pad).gap(16.0);
     if let Some(message) = &state.message {
         body = body.child(note(message));
     }
     if let Some(consent) = &state.confirmation {
         // Keep the consent flow isolated from app navigation and handoffs.
-        rail = rail.child(shell::avatar(Glyph::Vigil, 36.0).a11y_hidden());
-        header = header.child(shell::icon_button::<WatchState>(
-            "watch-dismiss",
-            "Cancel",
-            Glyph::Back,
-            false,
-            shell::mint(),
-            &k,
-            WatchState::back,
-        ));
+        rail = rail.inert().a11y_hidden();
         body = body.child(confirmation(state, consent));
     } else {
-        rail = rail
-            .child(shell::icon_button::<WatchState>(
-                "watch-venture-home",
-                "Return to Venture",
-                Glyph::Venture,
-                false,
-                shell::mint(),
-                &k,
-                |s, _| s.venture(Action::Open),
-            ))
-            .child(rune::el().size(30.0, 1.0).fill(line))
-            .child(destination(
-                state,
-                "watch-current-view",
-                "Current",
-                Glyph::Vigil,
-                Screen::Current,
-            ));
-        if state.screen == Screen::Current {
-            rail = rail.child(
-                rune::el()
-                    .absolute(0.0, (header_height - 44.0) * 0.5 + 86.0)
-                    .size(3.0, 26.0)
-                    .fill(shell::mint())
-                    .shadow(0.0, 14.0, shell::mint().alpha(0.48))
-                    .inert()
-                    .a11y_hidden(),
-            );
-        }
-        if let Some(reply) = &state.reply {
-            rail = rail.child(destination(
-                state,
-                "watch-studio",
-                "Vigil Studio",
-                Glyph::Studio,
-                Screen::Patterns,
-            ));
+        if let Some(reply) = state.reply.as_ref().filter(|_| !state.stale()) {
             let mut instruments = row()
                 .key("watch-instruments")
+                .child(destination(
+                    state,
+                    "watch-current-view",
+                    "Current",
+                    Glyph::Vigil,
+                    Screen::Current,
+                ))
                 .child(destination(
                     state,
                     "watch-files",
@@ -255,6 +236,13 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                     "Tools",
                     Glyph::Tools,
                     Screen::Tools,
+                ))
+                .child(destination(
+                    state,
+                    "watch-studio",
+                    "Vigil Studio",
+                    Glyph::Studio,
+                    Screen::Patterns,
                 ));
             if state.screen != Screen::Current {
                 instruments = instruments.children(home::monitoring(state, reply, true));
@@ -291,18 +279,15 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
         } else {
             body = body.child(home::disconnected(state, size));
         }
-        header = header
-            .child(title("Vigil"))
-            .child(rune::el().grow(1.0))
-            .child(shell::icon_button::<WatchState>(
-                "watch-settings",
-                "Settings",
-                Glyph::Operator,
-                false,
-                shell::mint(),
-                &k,
-                |s, _| s.venture(Action::Settings),
-            ));
+        header = header.child(shell::icon_button::<WatchState>(
+            "watch-settings",
+            "Settings",
+            Glyph::Settings,
+            false,
+            shell::mint(),
+            &k,
+            |s, _| s.venture(Action::Settings),
+        ));
     }
     let scroll = stack()
         .key("watch-scroll")
@@ -332,6 +317,14 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                 .child(header)
                 .child(scroll),
         )
+        .child(if let Some(mode) = inline_mode {
+            context::pane(state, mode, false, dock_width)
+        } else if state.confirmation.is_some() {
+            rune::el().w(dock_width).inert().a11y_hidden()
+        } else {
+            context::rail(state, compact_dock)
+        })
+        .children(sheet_mode.map(|mode| context::sheet(state, mode)))
 }
 
 fn tools(state: &WatchState, reply: &WindowReply) -> El {
@@ -423,6 +416,11 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             row()
                 .child(title(heading))
                 .child(rune::el().grow(1.0))
+                .children((!state.pending).then(|| {
+                    button("watch-refresh-status", "Refresh status", |s, _| {
+                        s.send(WindowRequest::Status);
+                    })
+                }))
                 .child(button(
                     "watch-filter",
                     if state.warnings_only {
@@ -494,52 +492,38 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                     )),
             );
     }
-    if matches!(
-        state.screen,
-        Screen::Current | Screen::Network | Screen::Patterns
-    ) && !state.warnings_only
-    {
-        summary = summary.child(title("Network traffic · latest hourly samples"));
-        if snapshot.hours.is_empty() {
-            summary = summary.child(note("No hourly traffic samples available."));
-        }
-        for (index, hour) in snapshot.hours.iter().rev().take(4).enumerate() {
-            let traffic = [
-                Segment::<WatchState> {
-                    key: "sent",
-                    label: "bytes sent",
-                    count: hour.sent,
-                    color: hex("#E5B869"),
-                    activate: None,
-                },
-                Segment {
-                    key: "received",
-                    label: "bytes received",
-                    count: hour.received,
-                    color: hex("#83ACFF"),
-                    activate: None,
-                },
-            ];
-            summary = summary.child(proportional_bar(
-                &format!("watch-traffic-{index}"),
-                "Sent and received bytes",
-                &traffic,
+    if state.screen == Screen::Files {
+        let classes = [
+            (Kind::File, "changed", "file revisions", shell::mint()),
+            (Kind::Removed, "removed", "removed entries", hex("#83ACFF")),
+            (Kind::Lookup, "lookup", "digest lookups", hex(ACCENT_DEEP)),
+        ];
+        let segments = classes.map(|(kind, key, label, color)| Segment::<WatchState> {
+            key,
+            label,
+            count: rows.iter().filter(|record| record.kind == kind).count() as u64,
+            color,
+            activate: None,
+        });
+        let labels = segments
+            .iter()
+            .map(|segment| format!("{} {}", segment.count, segment.label))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        summary = summary
+            .child(title("File activity by record type"))
+            .child(proportional_bar(
+                "watch-file-types",
+                "Retained file activity",
+                &segments,
                 &kit(),
-            ));
-            summary = summary.child(note(format!(
-                "{}   ·   {}   ·   {} B sent   ·   {} B received   ·   {} samples",
-                stamp(hour.start_ms),
-                hour.subject,
-                hour.sent,
-                hour.received,
-                hour.samples
-            )));
-        }
-        summary = summary.child(note(
-            "Hourly counters are per interface. Tunnel and host traffic may overlap.",
-        ));
+            ))
+            .child(note(labels));
     }
     list = list.child(summary);
+    if state.screen == Screen::Network && !state.warnings_only {
+        list = list.child(traffic::view(&state.traffic, snapshot));
+    }
     if rows.is_empty() {
         return list.child(note("No matching observations retained in this view."));
     }
@@ -621,7 +605,7 @@ fn detail(state: &WatchState, reply: &WindowReply) -> El {
     };
     let id = record.id;
     let heading = match state.screen {
-        Screen::Graph => "Threat graph",
+        Screen::Graph => "Evidence graph",
         Screen::Replay => "Replay",
         _ => "Investigate",
     };
@@ -638,6 +622,11 @@ fn detail(state: &WatchState, reply: &WindowReply) -> El {
     }
     if record.kind == Kind::Request {
         source = source.child(note("Registered send attempt · transfer outcome unknown"));
+    } else if record.kind == Kind::Interface {
+        source = source.child(note(format!(
+            "Observed over {} ms · {} B sent · {} B received",
+            record.duration_ms, record.sent, record.received,
+        )));
     }
     for (caption, value) in [
         ("Host", &record.host),
@@ -654,7 +643,7 @@ fn detail(state: &WatchState, reply: &WindowReply) -> El {
     if state.screen == Screen::Investigate {
         let mut actions = row();
         for (key, caption, target) in [
-            ("watch-graph", "Threat graph", Screen::Graph),
+            ("watch-graph", "Evidence graph", Screen::Graph),
             ("watch-replay", "Replay", Screen::Replay),
         ] {
             actions = actions.child(button(key, caption, move |s, tx| {
@@ -707,10 +696,14 @@ fn detail(state: &WatchState, reply: &WindowReply) -> El {
         return body.child(note("No decision was recorded for this observation."));
     };
     if state.screen == Screen::Graph {
-        let mut graph = panel().child(title("Recorded evidence links")).child(note("Each arrow leads from earlier evidence to the selected decision. Shared attributes alone do not establish causation."));
+        let graph = panel()
+            .child(title("Recorded evidence links"))
+            .child(note(format!("{} · {}", decision.selected.label(), decision.result)))
+            .child(note("Arrows connect earlier observations to this decision. Shared attributes alone do not establish causation."));
         if decision.related.is_empty() {
-            graph = graph.child(note("No earlier evidence was linked."));
+            return body.child(graph.child(note("No earlier evidence was linked.")));
         }
+        let mut links = stack().w(0.0).grow(1.0);
         for &related in &decision.related {
             let key = format!("watch-link-{related}");
             let opener = key.clone();
@@ -718,18 +711,68 @@ fn detail(state: &WatchState, reply: &WindowReply) -> El {
                 || "Outside this view · check retained history".to_owned(),
                 |r| r.subject.clone(),
             );
-            graph = graph
-                .child(
-                    row()
-                        .child(button(&key, &format!("#{related}"), move |s, tx| {
-                            s.investigate(related, opener.clone(), tx)
-                        }))
-                        .child(label(format!("→   #{id}"), ACCENT)),
-                )
-                .child(note(description));
+            links = links.child(
+                rune::row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        panel()
+                            .w(0.0)
+                            .grow(1.0)
+                            .child(
+                                button(&key, &format!("Evidence #{related}"), move |s, tx| {
+                                    s.investigate(related, opener.clone(), tx)
+                                })
+                                .self_start(),
+                            )
+                            .child(note(description)),
+                    )
+                    .child(label("→", ACCENT).a11y_hidden()),
+            );
         }
-        return body.child(graph);
+        let selected_node = panel()
+            .w(124.0)
+            .min_w(124.0)
+            .child(label(format!("Decision #{id}"), ACCENT))
+            .child(note(decision.selected.label()));
+        return body.child(
+            graph.child(
+                rune::row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(links)
+                    .child(selected_node),
+            ),
+        );
     }
+    let earlier = reply
+        .snapshot
+        .observations
+        .iter()
+        .filter(|candidate| candidate.id < id && candidate.decision.is_some())
+        .map(|candidate| candidate.id)
+        .max();
+    let later = reply
+        .snapshot
+        .observations
+        .iter()
+        .filter(|candidate| candidate.id > id && candidate.decision.is_some())
+        .map(|candidate| candidate.id)
+        .min();
+    let mut steps = row();
+    for (key, caption, target) in [
+        ("watch-previous-decision", "Previous decision", earlier),
+        ("watch-next-decision", "Next decision", later),
+    ] {
+        if let Some(target) = target {
+            steps = steps.child(button(key, caption, move |s, tx| {
+                s.open(Screen::Replay, Some(target), tx);
+                tx.focus("watch-back", tx.focus_visible());
+            }));
+        }
+    }
+    body = body.child(steps);
     let mut replay = panel()
         .child(title(decision.selected.label()))
         .child(label(&decision.result, TEXT_PRIMARY))

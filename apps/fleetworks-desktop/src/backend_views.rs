@@ -1149,6 +1149,9 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             "jobs-body",
         );
     }
+    if state.activity_tab == crate::logs::ActivityTab::Logs {
+        body = body.child(quiet("Select a job to review its logs.", kit).role("status"));
+    }
     if state.job_delete_completed() {
         body = body.child(
             line("Job and logs deleted", kit)

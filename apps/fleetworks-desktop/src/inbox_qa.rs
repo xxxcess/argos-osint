@@ -6063,7 +6063,7 @@ mod tests {
             assert!(runtime.find("inbox-scrim").is_none());
             let pane = runtime.presented("inbox-layer").unwrap().0;
             if size.0 == 640.0 {
-                assert!((pane[2] - size.0).abs() < 0.5);
+                assert!((pane[2] - inbox::DRAWER_WIDTH).abs() < 0.5);
                 assert!((pane[3] - size.1).abs() < 0.5);
             } else {
                 assert!(runtime.state.inbox_is_docked());
@@ -6312,7 +6312,7 @@ mod tests {
                 assert!((pane[2] - size.0).abs() < 0.5);
             } else {
                 assert!(runtime.state.inbox_is_docked());
-                assert!((pane[2] - 352.0).abs() < 0.5);
+                assert!((pane[2] - inbox::CONTEXT_DOCK_WIDTH).abs() < 0.5);
                 let workspace = runtime.presented("page-content").unwrap().0;
                 assert!(workspace[2] >= crate::assistant::MIN_CENTER);
                 assert!((workspace[0] + workspace[2] - pane[0]).abs() < 0.5);
@@ -6330,11 +6330,6 @@ mod tests {
             }
 
             if size.0 > 640.0 {
-                runtime.update(|state, _| {
-                    if state.sidebar.is_open() {
-                        state.sidebar.toggle();
-                    }
-                });
                 runtime.set_viewport((1040.0, 800.0), 1.0);
                 runtime.frame(2.0);
                 runtime.frame(2.25);
@@ -6345,7 +6340,7 @@ mod tests {
                     runtime.presented("page-content").unwrap().0[2] >= crate::assistant::MIN_CENTER
                 );
 
-                // With the rail hidden, the measured workspace can still dock at 1000 pt.
+                // Below the minimum content width, the same session appears in the drawer.
                 runtime.set_viewport((940.0, 800.0), 1.0);
                 runtime.frame(2.5);
                 runtime.frame(2.75);

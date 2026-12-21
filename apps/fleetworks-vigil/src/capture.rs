@@ -3,10 +3,14 @@
 use std::path::Path;
 
 use anyhow::{ensure, Result};
-use fleetworks_contracts::watch::{Action, Decision, Kind, Observation, Snapshot, WindowReply};
+use fleetworks_contracts::watch::{
+    Action, Decision, Hour, Kind, Observation, Snapshot, WindowReply,
+};
 use rune::{App, Env, Runtime};
 
-use super::{spec, view, Screen, WatchState};
+use super::{spec, view, Confirm, ContextMode, Screen, WatchState};
+
+const TRAFFIC_HOUR: u64 = 1_729_998_000_000;
 
 fn fixture(screen: Screen) -> WatchState {
     let rows = vec![
@@ -41,7 +45,8 @@ fn fixture(screen: Screen) -> WatchState {
     ];
     WatchState {
         screen,
-        selected: (screen != Screen::Current).then_some(21),
+        selected: matches!(screen, Screen::Investigate | Screen::Graph | Screen::Replay)
+            .then_some(21),
         retain_history: true,
         files: true,
         network: true,
@@ -57,6 +62,36 @@ fn fixture(screen: Screen) -> WatchState {
         }),
         ..Default::default()
     }
+}
+
+fn add_traffic_fixture(state: &mut WatchState) {
+    let snapshot = &mut state.reply.as_mut().unwrap().snapshot;
+    snapshot.hours = vec![
+        Hour {
+            start_ms: TRAFFIC_HOUR,
+            subject: "test0".into(),
+            sent: 0,
+            received: 0,
+            duration_ms: 5000,
+            samples: 1,
+        },
+        Hour {
+            start_ms: TRAFFIC_HOUR,
+            subject: "test1".into(),
+            sent: 8192,
+            received: 2048,
+            duration_ms: 5000,
+            samples: 1,
+        },
+    ];
+    snapshot.observations.push(Observation {
+        id: 22,
+        at_ms: TRAFFIC_HOUR + 5000,
+        kind: Kind::Interface,
+        subject: "test0".into(),
+        duration_ms: 5000,
+        ..Observation::default()
+    });
 }
 
 pub fn health_check() -> Result<()> {
@@ -98,16 +133,39 @@ pub fn write(directory: &Path) -> Result<()> {
     for (name, screen) in [
         ("offline", Screen::Current),
         ("current", Screen::Current),
+        ("monitoring", Screen::Current),
+        ("scope", Screen::Current),
+        ("context", Screen::Current),
+        ("files", Screen::Files),
+        ("network-empty", Screen::Network),
+        ("network-sampled", Screen::Network),
+        ("tools", Screen::Tools),
+        ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
     ] {
         for size in ["640x480", "1280x800"] {
             let stem = directory.join(format!("vigil-{name}-{size}"));
-            let state = if name == "offline" {
+            let mut state = if name == "offline" {
                 WatchState::for_workspace("default")?
             } else {
                 fixture(screen)
             };
+            match name {
+                "monitoring" => {
+                    let reply = state.reply.as_mut().unwrap();
+                    reply.owned = true;
+                    reply.snapshot.enabled = true;
+                    reply.snapshot.status = "Monitoring enabled".into();
+                }
+                "scope" => state.confirmation = Some(Confirm::Scope),
+                "context" => {
+                    state.context = Some(ContextMode::Inbox);
+                    state.compact_context_open = true;
+                }
+                "network-sampled" => add_traffic_fixture(&mut state),
+                _ => {}
+            }
             App::new(spec())
                 .init(move || state)
                 .args([
@@ -130,7 +188,6 @@ pub fn write(directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Confirm;
     use std::time::Instant;
 
     #[test]
@@ -215,7 +272,10 @@ mod tests {
                 rt.frame(i as f64 / 60.0);
             }
             for key in [
-                "watch-venture-home",
+                "suite-home",
+                "suite-workstation",
+                "suite-bbk",
+                "suite-vigil",
                 "watch-current-view",
                 "watch-files",
                 "watch-activity-strip",
@@ -234,6 +294,7 @@ mod tests {
                 );
             }
             let tree = rt.accessibility_json().to_string();
+            assert!(!tree.contains("Profile settings"));
             for label in [
                 "Recent observations",
                 "Catalog sync",
@@ -262,6 +323,59 @@ mod tests {
                 .any(|el| el.key.as_deref() == Some("watch-observation-21") && el.focused));
             assert!(rt.state.confirmation.is_none());
         }
+    }
+
+    #[test]
+    fn context_keeps_selected_observation_and_restores_the_opener() {
+        for (width, compact) in [(640.0, true), (1280.0, false)] {
+            let mut rt = Runtime::new(
+                fixture(Screen::Investigate),
+                view::view,
+                (width, 480.0),
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(0.0);
+            rt.update(|state, tx| state.toggle_context(ContextMode::Assistant, compact, tx));
+            rt.frame(0.1);
+            assert!(rt.find("watch-context-pane").is_some());
+            assert_eq!(rt.find("watch-context-sheet").is_some(), compact);
+            assert_eq!(rt.state.selected, Some(21));
+            assert!(rt.state.screen == Screen::Investigate);
+            rt.update(WatchState::dismiss_context);
+            rt.frame(0.2);
+            assert!(rt.find("watch-context-pane").is_none());
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|el| { el.key.as_deref() == Some("watch-dock-assistant") && el.focused }));
+            assert_eq!(rt.state.selected, Some(21));
+        }
+    }
+
+    #[test]
+    fn network_view_distinguishes_sampled_zero_and_missing_and_keeps_interfaces_separate() {
+        let mut rt = Runtime::new(
+            fixture(Screen::Network),
+            view::view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("No hourly traffic samples available"));
+        assert!(!tree.contains("0 B sent"));
+        rt.update(|state, _| add_traffic_fixture(state));
+        rt.frame(0.1);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("0 B sent · 0 B received · 1 samples"));
+        assert!(tree.contains("Inspect sample #22"));
+        assert!(!tree.contains("8192 B sent"));
     }
 
     #[test]

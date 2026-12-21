@@ -143,7 +143,7 @@ impl Cover {
             .justify_end()
             .gap(9.0)
             .child(
-                rune::text("LOCAL SECURITY")
+                rune::text("LOCAL SECURITY AWARENESS")
                     .font(TextStyle {
                         tracking: 1.6,
                         ..TextStyle::new(11.0, 700.0)
@@ -313,7 +313,18 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
                 "watch-venture",
                 "Return to Venture",
                 Glyph::ArrowUpRight,
-                |s, _| s.venture(Action::Open),
+                |s, _| s.venture(Action::Home),
+            )),
+        )
+    } else if state.snapshot_expired || state.stale() {
+        (
+            "Stale",
+            "The last activity status expired. Refresh to check current coverage.",
+            Some(primary(
+                "watch-retry",
+                "Refresh status",
+                Glyph::Back,
+                |s, _| s.send(WindowRequest::Status),
             )),
         )
     } else if state.failed {
@@ -338,6 +349,9 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
         rune::col().gap(12.0).pt(8.0)
             .child(title("Workspace access"))
             .child(note("Open Venture, connect the matching Embedded workspace and check activity access. Collection requires fresh confirmation after a disconnect."))
+            .child(super::button("watch-open-workstation", "Open Workstation", |s, _| {
+                s.venture(Action::Workstation);
+            }).self_start())
     };
     cover.split(cover.render(status, caption, button), aside)
 }

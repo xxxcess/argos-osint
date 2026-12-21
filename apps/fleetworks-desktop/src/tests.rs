@@ -20,37 +20,36 @@ use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_workstation::native::WorkspaceState;
 
 #[test]
-fn compact_logo_opens_areas_and_preserves_the_today_destination() {
-    let env = Env::new(true, 1.0);
-    let mut wide = Runtime::new(State::fixture(), app::view, (1180.0, 800.0), env);
-    wide.frame(0.0);
-    wide.frame(0.02);
-    assert!(wide.find("brand-mark").is_some());
-    let mut frame = 2;
-    for open in [false, true] {
-        focus_status_check(&mut wide, "workspace-areas", &mut frame);
-        press_status_check(&mut wide, &mut frame);
-        assert_eq!(wide.state.sidebar.is_open(), open);
-        assert!(wide.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
+fn system_disclosure_keeps_primary_navigation_anchored() {
+    for size in [(1180.0, 800.0), (640.0, 480.0)] {
+        let mut runtime = Runtime::new(State::fixture(), app::view, size, Env::new(true, 1.0));
+        runtime.on_key = app::spec().on_key;
+        runtime.frame(0.0);
+        runtime.frame(0.02);
+        let rail = runtime
+            .presented("suite-product-rail")
+            .expect("product rail");
+        let mut frame = 2;
+        focus_status_check(&mut runtime, "workspace-areas", &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.find("workspace-areas-menu").is_some());
+        assert!(runtime.find("nav-tools").is_some());
+        assert!(runtime.find("nav-today").is_some());
+        assert!(runtime
+            .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+            .is_some());
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        tick_status_checks(&mut runtime, &mut frame);
+        assert!(runtime.find("workspace-areas-menu").is_none());
+        assert_eq!(runtime.presented("suite-product-rail"), Some(rail));
+        assert_eq!(
+            runtime.state.workspace_route(),
+            crate::workspace_navigation::WorkspaceRoute::Today
+        );
     }
-
-    let mut narrow = Runtime::new(State::fixture(), app::view, (640.0, 480.0), env);
-    narrow.frame(0.0);
-    narrow.frame(0.02);
-    assert!(narrow.find("brand-mark").is_some());
-    assert!(narrow.find("compact-icon-rail").is_none());
-    assert_eq!(
-        status_check_element(&narrow, "workspace-areas")
-            .label
-            .as_deref(),
-        Some("Workspace areas"),
-    );
-    let mut frame = 2;
-    focus_status_check(&mut narrow, "workspace-areas", &mut frame);
-    press_status_check(&mut narrow, &mut frame);
-    assert!(narrow.find("workspace-areas-menu").is_some());
-    assert!(narrow.find("brand-mark").is_some());
-    assert!(narrow.find("nav-today").is_some());
 }
 
 #[test]
@@ -135,28 +134,28 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
         runtime.set_system_reduced_motion(reduced_motion);
         runtime.frame(0.0);
         runtime.frame(0.1);
-        let routes = WorkspaceRoute::WORK;
-        let anchors = routes.map(|route| {
-            let key = format!("nav-{}", route.key());
-            let element = status_check_element(&runtime, &key);
-            assert_eq!(element.label.as_deref(), Some(route.title()));
-            (key, element.rect)
-        });
-        assert_eq!(WorkspaceRoute::LIBRARY, [WorkspaceRoute::Actors]);
-        assert!(runtime.find("nav-actors").is_some());
+        let anchors = [
+            "suite-home",
+            "suite-workstation",
+            "suite-bbk",
+            "suite-vigil",
+        ]
+        .map(|key| (key, status_check_element(&runtime, key).rect));
+        for key in ["nav-today", "nav-studio", "nav-actors", "nav-jobs"] {
+            assert!(runtime.find(key).is_some());
+        }
         assert!(runtime.find("nav-datasets").is_none());
         assert!(runtime.find("nav-collections").is_none());
-        assert!(runtime.find("nav-jobs").is_none());
         assert_eq!(
-            status_check_element(&runtime, "workspace-group-system").expanded,
+            status_check_element(&runtime, "workspace-areas").expanded,
             Some(false)
         );
 
         let mut frame = 6;
         for route in [
-            WorkspaceRoute::Inbox,
             WorkspaceRoute::Studio,
             WorkspaceRoute::Actors,
+            WorkspaceRoute::Jobs,
         ] {
             let key = format!("nav-{}", route.key());
             click_shell_element(&mut runtime, &key, &mut frame);
@@ -164,25 +163,14 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
             let selected = status_check_element(&runtime, &key);
             assert_eq!(selected.role, "listitem");
             assert!(selected.item_selected, "{selected:?}");
-            assert!(runtime.find("workspace-route-title").is_none());
             for (key, rect) in &anchors {
                 assert_eq!(
                     runtime.presented(key).map(|(bounds, _)| bounds),
                     Some(*rect)
                 );
             }
-            assert!(runtime.find("context-rail").is_none());
+            assert!(runtime.find("context-rail").is_some());
         }
-        click_shell_element(&mut runtime, "workspace-group-system", &mut frame);
-        for route in WorkspaceRoute::SYSTEM {
-            let key = format!("nav-{}", route.key());
-            assert_eq!(
-                status_check_element(&runtime, &key).label.as_deref(),
-                Some(route.title())
-            );
-        }
-        click_shell_element(&mut runtime, "nav-jobs", &mut frame);
-        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Jobs);
         assert!(runtime.find("jobs-list-view").is_some());
 
         // Jobs keeps its detail and return inside the Jobs route.
@@ -202,7 +190,7 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
 }
 
 #[test]
-fn workstation_toolbar_has_named_icon_controls_and_keyboard_navigation() {
+fn workstation_header_has_settings_and_content_controls_remain_keyboard_accessible() {
     use crate::workspace_navigation::WorkspaceRoute;
     for size in [(640.0, 480.0), (1024.0, 600.0)] {
         let mut state = registered_fixture();
@@ -213,50 +201,45 @@ fn workstation_toolbar_has_named_icon_controls_and_keyboard_navigation() {
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
-        let mut right = 0.0;
+        let toolbar = assert_status_check_fully_visible(&runtime, "toolbar");
+        let settings = assert_status_check_fully_visible(&runtime, "open-workstation-settings");
+        assert_eq!(settings.label.as_deref(), Some("Settings"));
+        assert!(settings.path.starts_with(&toolbar.path));
+        let header_actions = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.focusable && element.path.starts_with(&toolbar.path))
+            .count();
+        assert_eq!(header_actions, 1);
         for key in [
             "workspace-areas",
             crate::views::WORKSTATION_FOLDER_TOGGLE,
-            "toolbar-applications",
-            "toolbar-studio",
             "workspace-command-trigger",
             "toolbar-telemetry",
             "inbox-toggle",
-            "open-workstation-settings",
-            "toolbar-profile",
         ] {
             let control = assert_status_check_fully_visible(&runtime, key);
             assert!(
                 control.focusable && control.label.is_some(),
                 "{key} at {size:?}"
             );
-            assert!(
-                control.rect[0] >= right - 0.5,
-                "{key} overlaps its neighbor at {size:?}"
-            );
-            right = control.rect[0] + control.rect[2];
-            assert!(
-                runtime
-                    .elements()
-                    .iter()
-                    .all(|part| !part.path.starts_with(&control.path) || part.text.is_none()),
-                "{key} contains inline text at {size:?}"
-            );
+            assert!(!control.path.starts_with(&toolbar.path));
+        }
+        for key in ["toolbar-profile", "toolbar-applications", "toolbar-studio"] {
+            assert!(runtime.find(key).is_none());
         }
         let mut frame = 6;
-        focus_status_check(&mut runtime, "toolbar-studio", &mut frame);
+        focus_status_check(&mut runtime, "nav-studio", &mut frame);
         press_status_check(&mut runtime, &mut frame);
         assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Studio);
-        assert!(runtime.find("nav-bbk").is_none());
-        assert!(runtime.find("nav-vigil").is_none());
-        focus_status_check(&mut runtime, "toolbar-profile", &mut frame);
+        focus_status_check(&mut runtime, "open-workstation-settings", &mut frame);
         press_status_check(&mut runtime, &mut frame);
         assert!(runtime.state.settings_open);
     }
 }
 
 #[test]
-fn host_pulse_and_unread_notices_share_the_toolbar_without_overlap() {
+fn host_pulse_and_unread_notices_share_the_context_rail_without_overlap() {
     use crate::workstation_dashboard::HostMetrics;
 
     for width in [640.0, 959.0, 960.0, 1180.0, 1440.0] {
@@ -281,15 +264,12 @@ fn host_pulse_and_unread_notices_share_the_toolbar_without_overlap() {
             .label
             .as_deref()
             .is_some_and(|label| label.contains("unread")));
-        assert!(metrics.path.split('/').any(|part| part == "toolbar"));
-        assert!(bell.path.split('/').any(|part| part == "toolbar"));
-        let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
-        assert!((center_y(metrics.rect) - center_y(bell.rect)).abs() < 0.5);
-        assert!(metrics.rect[0] + metrics.rect[2] <= bell.rect[0] + 0.5);
-        let settings = assert_status_check_fully_visible(&runtime, "open-workstation-settings");
-        assert_eq!(settings.label.as_deref(), Some("Settings"));
-        assert!((center_y(settings.rect) - center_y(bell.rect)).abs() < 0.5);
-        assert!(bell.rect[0] + bell.rect[2] <= settings.rect[0] + 0.5);
+        let rail = assert_status_check_fully_visible(&runtime, "context-rail");
+        assert!(metrics.path.starts_with(&rail.path));
+        assert!(bell.path.starts_with(&rail.path));
+        let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
+        assert!((center_x(metrics.rect) - center_x(bell.rect)).abs() < 0.5);
+        assert!(bell.rect[1] + bell.rect[3] <= metrics.rect[1] + 0.5);
         assert!(runtime.find("host-pulse-details").is_none());
 
         let mut frame = 6;
@@ -427,7 +407,7 @@ fn healthy_today_shows_a_compact_header_and_discloses_health_checks() {
 }
 
 #[test]
-fn compact_areas_open_studio_and_keep_dataset_search_focus_through_resize() {
+fn compact_data_navigation_keeps_dataset_search_focus_through_resize() {
     use crate::workspace_navigation::WorkspaceRoute;
 
     let mut state = registered_fixture();
@@ -439,14 +419,10 @@ fn compact_areas_open_studio_and_keep_dataset_search_focus_through_resize() {
     runtime.frame(0.0);
     runtime.frame(0.1);
     assert!(runtime.find("workspace-areas-menu").is_none());
-    assert!(runtime.find("nav-studio").is_none());
-
     let mut frame = 6;
-    focus_status_check(&mut runtime, "workspace-areas", &mut frame);
-    press_status_check(&mut runtime, &mut frame);
-    let destinations = assert_status_check_fully_visible(&runtime, "workspace-areas-menu");
+    let destinations = assert_status_check_fully_visible(&runtime, "workspace-navigation");
     let studio = assert_status_check_fully_visible(&runtime, "nav-studio");
-    assert_eq!(studio.label.as_deref(), Some("Studio"));
+    assert_eq!(studio.label.as_deref(), Some("Data"));
     assert!(studio.focusable && studio.path.starts_with(&destinations.path));
     assert!(runtime.find("nav-datasets").is_none());
     assert!(runtime.find("nav-collections").is_none());
@@ -722,7 +698,7 @@ fn workstation_switcher_requires_confirmation_before_stopping_embedded() {
     assert!(runtime.state.registration.context.is_none());
     assert!(!runtime.state.startup.active());
     assert!(runtime.find("inbox-toggle").is_none());
-    assert!(runtime.find("nav-inbox").is_some());
+    assert!(runtime.find("context-rail").is_some());
     if runtime.find(POWER).is_none() {
         focus_status_check(&mut runtime, WORKSTATION, &mut frame);
         press_status_check(&mut runtime, &mut frame);
@@ -748,14 +724,16 @@ fn offline_shell_keeps_destinations_discoverable_without_boundary_effects() {
     runtime.frame(0.0);
     runtime.frame(0.1);
     let mut frame = 6;
-    for route in WorkspaceRoute::WORK
-        .into_iter()
-        .chain(WorkspaceRoute::LIBRARY)
-    {
+    for (route, label) in [
+        (WorkspaceRoute::Today, "Today"),
+        (WorkspaceRoute::Studio, "Data"),
+        (WorkspaceRoute::Actors, "Actors"),
+        (WorkspaceRoute::Jobs, "Jobs"),
+    ] {
         let key = format!("nav-{}", route.key());
         assert_eq!(
             status_check_element(&runtime, &key).label.as_deref(),
-            Some(route.title())
+            Some(label)
         );
         click_shell_element(&mut runtime, &key, &mut frame);
         assert_eq!(runtime.state.workspace_route(), route);

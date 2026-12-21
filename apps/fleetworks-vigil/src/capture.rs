@@ -11,6 +11,7 @@ use rune::{App, Env, Runtime};
 use super::{spec, view, Confirm, ContextMode, Screen, WatchState};
 
 const TRAFFIC_HOUR: u64 = 1_729_998_000_000;
+const REVIEW_SIZE: &str = "1440x844";
 
 fn fixture(screen: Screen) -> WatchState {
     let rows = vec![
@@ -148,6 +149,14 @@ pub fn health_check() -> Result<()> {
 }
 
 pub fn write(directory: &Path) -> Result<()> {
+    write_scenes(directory, &["640x480", "1280x800", REVIEW_SIZE], false)
+}
+
+pub fn write_review(directory: &Path) -> Result<()> {
+    write_scenes(directory, &[REVIEW_SIZE], true)
+}
+
+fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<()> {
     std::fs::create_dir_all(directory)?;
     for (name, screen) in [
         ("offline", Screen::Current),
@@ -164,7 +173,10 @@ pub fn write(directory: &Path) -> Result<()> {
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
     ] {
-        for size in ["640x480", "1280x800", "1440x844"] {
+        if review_only && matches!(name, "context" | "network-sampled") {
+            continue;
+        }
+        for &size in sizes {
             let stem = directory.join(format!("vigil-{name}-{size}"));
             let mut state = if name == "offline" {
                 WatchState::for_workspace("default")?
@@ -185,8 +197,8 @@ pub fn write(directory: &Path) -> Result<()> {
                 }
                 "network-sampled" => add_traffic_fixture(&mut state),
                 "network-populated" => populated_traffic(&mut state),
-                "current" if size == "1440x844" => state.context = Some(ContextMode::Inbox),
-                "investigate" | "graph" | "replay" if size == "1440x844" => {
+                "current" if size == REVIEW_SIZE => state.context = Some(ContextMode::Inbox),
+                "investigate" | "graph" | "replay" if size == REVIEW_SIZE => {
                     state.context = Some(ContextMode::Assistant);
                 }
                 _ => {}

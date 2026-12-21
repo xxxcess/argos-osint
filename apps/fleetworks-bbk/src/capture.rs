@@ -96,43 +96,61 @@ pub fn run(dir: &Path) -> Result<()> {
         if scene == "midnight" {
             sizes.push((1364, 1024, 2));
         }
-        for (w, h, scale) in sizes {
-            let file = if scale == 1 {
-                dir.join(format!("bbk-{scene}-{w}"))
-            } else {
-                dir.join(format!("bbk-{scene}-{w}-{scale}x"))
-            };
-            let mut runtime = Runtime::new(
-                fixture(scene)?,
-                crate::view::render,
-                (w as f32, h as f32),
-                Env::new(true, scale as f32),
-            );
-            for _ in 0..4 {
-                runtime.frame(1. / 60.);
-            }
-            std::fs::write(
-                file.with_extension("json"),
-                serde_json::to_vec_pretty(&runtime.accessibility_json())?,
-            )?;
-            let state = fixture(scene)?;
-            App::new(crate::spec())
-                .init(move || state)
-                .args([
-                    "--size".into(),
-                    format!("{w}x{h}"),
-                    "--scale".into(),
-                    scale.to_string(),
-                    "--snap".into(),
-                    file.with_extension("png").to_string_lossy().into_owned(),
-                    "--at".into(),
-                    "0.2".into(),
-                ])
-                .try_run()
-                .map_err(anyhow::Error::msg)?;
+        for (width, height, scale) in sizes {
+            capture(dir, scene, width, height, scale, 60)?;
         }
     }
     Ok(())
+}
+
+/// Capture the nine Part 05 BBK Classic proposals at their reference viewport sizes.
+pub fn run_review(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    capture(dir, "midnight", 640, 480, 1, 5)?;
+    for scene in [
+        "noon", "midnight", "replay", "result", "setup", "history", "home", "resume",
+    ] {
+        capture(dir, scene, 1440, 844, 1, 5)?;
+    }
+    Ok(())
+}
+
+fn capture(dir: &Path, scene: &str, width: u32, height: u32, scale: u32, fps: u32) -> Result<()> {
+    let file = if scale == 1 {
+        dir.join(format!("bbk-{scene}-{width}"))
+    } else {
+        dir.join(format!("bbk-{scene}-{width}-{scale}x"))
+    };
+    let mut runtime = Runtime::new(
+        fixture(scene)?,
+        crate::view::render,
+        (width as f32, height as f32),
+        Env::new(true, scale as f32),
+    );
+    for _ in 0..4 {
+        runtime.frame(1. / 60.);
+    }
+    std::fs::write(
+        file.with_extension("json"),
+        serde_json::to_vec_pretty(&runtime.accessibility_json())?,
+    )?;
+    let state = fixture(scene)?;
+    App::new(crate::spec())
+        .init(move || state)
+        .args([
+            "--size".into(),
+            format!("{width}x{height}"),
+            "--scale".into(),
+            scale.to_string(),
+            "--snap".into(),
+            file.with_extension("png").to_string_lossy().into_owned(),
+            "--fps".into(),
+            fps.to_string(),
+            "--at".into(),
+            "0.2".into(),
+        ])
+        .try_run()
+        .map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]

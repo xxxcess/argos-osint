@@ -522,6 +522,9 @@ fn main() -> Result<()> {
         if flag == "--capture" {
             return capture::write(directory.as_ref());
         }
+        if flag == "--capture-review" {
+            return capture::write_review(directory.as_ref());
+        }
     }
     let Some(instance) = Instance::start(Product::Vigil)? else {
         return Ok(());

@@ -355,8 +355,10 @@ fn main() -> Result<()> {
         }
     }
     if let [option, dir] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        if option == "--capture" {
-            return capture::run(Path::new(dir));
+        match option.as_str() {
+            "--capture" => return capture::run(Path::new(dir)),
+            "--capture-review" => return capture::run_review(Path::new(dir)),
+            _ => {}
         }
     }
     let Some(instance) = Instance::start(Product::Bbk)? else {

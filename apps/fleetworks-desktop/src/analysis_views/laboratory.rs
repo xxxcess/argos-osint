@@ -7,7 +7,7 @@ use rune::El;
 use rune_kit::Kit;
 
 use super::{
-    analysis, avatar, back_button, counts, heading, icons, identity, panel, profile_summary, quiet,
+    avatar, back_button, counts, heading, icons, identity, panel, profile_summary, quiet,
     ui_components, verification_signal, ActionButton, Load, MetalFinish, State, StatusTone,
     ViewPreferences,
 };

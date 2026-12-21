@@ -112,7 +112,7 @@ pub(super) fn summary(actor: &ActorDossier, overview: bool, kit: &Kit) -> El {
         return summary.child(detail);
     }
     let mix = groups.map(
-        |(key, noun, count, kind)| crate::visual_primitives::Segment::<State> {
+        |(key, noun, count, kind)| crate::visual_primitives::Segment {
             key,
             label: noun,
             count: count as u64,

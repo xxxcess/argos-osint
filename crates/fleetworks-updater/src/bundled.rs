@@ -38,15 +38,15 @@ pub(super) fn archive(base: &Path, package: &Package) -> Result<File> {
 
 // A mounted distribution can change during installation. Verify and extract
 // the same anonymous private copy, and never modify the source or partials.
-fn snapshot(base: &Path, source: &Path, bytes: u64, expected: &str) -> Result<File> {
+pub(super) fn snapshot(base: &Path, source: &Path, bytes: u64, expected: &str) -> Result<File> {
     ensure!(
         source.symlink_metadata()?.is_file() && source.canonicalize()? == source,
-        "Invalid bundled archive path"
+        "Invalid package archive path"
     );
     let input = File::open(source)?;
     ensure!(
         input.metadata()?.len() == bytes,
-        "Incorrect bundled archive size"
+        "Incorrect package archive size"
     );
     let mut input = input.take(bytes + 1);
     let mut copy = tempfile::tempfile_in(base)?;
@@ -57,13 +57,13 @@ fn snapshot(base: &Path, source: &Path, bytes: u64, expected: &str) -> Result<Fi
         if n == 0 {
             break;
         }
-        ensure!(input.limit() > 0, "Bundled archive grew");
+        ensure!(input.limit() > 0, "Package archive grew");
         digest.update(&buffer[..n]);
         copy.write_all(&buffer[..n])?;
     }
     ensure!(
         input.limit() == 1 && format!("{:x}", digest.finalize()) == expected,
-        "Bundled archive verification failed"
+        "Package archive verification failed"
     );
     copy.rewind()?;
     Ok(copy)

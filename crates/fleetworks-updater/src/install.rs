@@ -248,6 +248,24 @@ fn switch(product: Product, base: &Path, active: Option<&Release>) -> Result<()>
     }
     Ok(())
 }
+
+pub(super) fn next_registry(old: &Registry, candidate: Release) -> Registry {
+    let previous = if old
+        .active
+        .as_ref()
+        .is_some_and(|active| active.version == candidate.version)
+    {
+        old.previous.clone()
+    } else {
+        old.active.clone()
+    };
+    Registry {
+        highest_schema: candidate.schema,
+        active: Some(candidate),
+        previous,
+    }
+}
+
 pub fn commit(product: Product, base: &Path, old: &Registry, next: &Registry) -> Result<()> {
     // Stage the receipt in the inactive directory. A single rename then
     // publishes both the shortcut target and the corresponding launch state.

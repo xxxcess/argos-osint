@@ -241,12 +241,17 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         );
     }
     if nightly
-        && matches!(
+        && (matches!(
             op,
-            Operation::Refresh | Operation::Update | Operation::Resume
-        )
+            Operation::Refresh | Operation::Update | Operation::Resume | Operation::Rollback
+        ) || (launch::nightly_activation_supported()
+            && matches!(op, Operation::Install | Operation::Repair)))
     {
-        return nightly::check_or_stage(product, op, &base, &old, status, progress);
+        if let Some(next) =
+            nightly::check_or_stage(product, op, &base, &old, status.clone(), &progress)?
+        {
+            return Ok(next);
+        }
     }
     ensure!(
         !nightly || bundled(),
@@ -286,7 +291,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         let fixture = std::env::var_os("FLEETWORKS_SIGNED_FIXTURE").map(PathBuf::from);
         #[cfg(not(test))]
         let fixture: Option<PathBuf> = None;
-        let (repo, p) = match fixture {
+        let verified = match fixture {
             #[cfg(test)]
             Some(dir) => {
                 let root = fs::read(dir.join("stable.root.json"))?;
@@ -300,7 +305,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
                 &launch::suite_config()?,
             ))?,
         };
-        (Some((runtime, repo)), p)
+        (Some((runtime, verified.repository)), verified.package)
     };
     ensure!(p.schema >= old.highest_schema, "Storage downgrade refused");
     if remote.is_some() {
@@ -414,20 +419,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     };
     install::health(&launch::verified_entry(product, &candidate)?)?;
     control(&base)?;
-    let previous = if old
-        .active
-        .as_ref()
-        .is_some_and(|a| a.version == candidate.version)
-    {
-        old.previous.clone()
-    } else {
-        old.active.clone()
-    };
-    let next = Registry {
-        active: Some(candidate),
-        previous,
-        highest_schema: p.schema,
-    };
+    let next = install::next_registry(&old, candidate);
     // Never let TempDir cleanup delete an activated release after an I/O error.
     let _ = stage.keep();
     install::commit(product, &base, &old, &next)?;

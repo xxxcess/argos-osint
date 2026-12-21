@@ -2696,10 +2696,12 @@ dependencies = [
  "dirs",
  "getrandom 0.4.3",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tough",
 ]
 
 [[package]]

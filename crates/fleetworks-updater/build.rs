@@ -3,7 +3,7 @@ use std::path::PathBuf;
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
     println!("cargo:rerun-if-changed=trust");
-    for channel in ["stable", "dev", "nightly"] {
+    for channel in ["stable", "dev"] {
         let name = format!("{channel}.root.json");
         let source = PathBuf::from("trust").join(&name);
         let root = if source.exists() {

@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-fleetworks-launch = { path = "../fleetworks-launch" }
+fleetworks-launch = { path = "../fleetworks-launch", features = ["nightly-authorization"] }
 futures-util.workspace = true
 reqwest.workspace = true
 semver = "1"

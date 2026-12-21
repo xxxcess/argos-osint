@@ -6,12 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+nightly-authorization = ["dep:semver", "dep:tough"]
+
 [dependencies]
 anyhow.workspace = true
 dirs.workspace = true
+semver = { version = "1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tough = { version = "0.24.1", optional = true }
 getrandom = "0.4"
 libc = "0.2"

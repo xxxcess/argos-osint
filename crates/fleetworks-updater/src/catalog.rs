@@ -1,9 +1,12 @@
 use anyhow::{ensure, Context, Result};
 use fleetworks_launch::{self as launch, Product};
+pub(super) use launch::nightly_revision;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tough::{IntoVec, Repository, RepositoryLoader, TargetName};
 
 #[derive(Deserialize)]
@@ -142,22 +145,6 @@ fn ascii_digest(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(super) fn nightly_revision(version: &Version) -> Option<&str> {
-    if !version.build.is_empty() {
-        return None;
-    }
-    let mut parts = version.pre.as_str().split('.');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("nightly"), Some(run), Some(revision), None)
-            if !run.is_empty() && run != "0" && run.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            let digest = revision.strip_prefix('g')?;
-            ascii_digest(digest, 40).then_some(digest)
-        }
-        _ => None,
-    }
-}
-
 fn nightly_target(os: &str, arch: &str) -> Result<&'static str> {
     match (os, arch) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
@@ -294,11 +281,40 @@ pub fn digest(repo: &Repository, name: &str) -> Result<String> {
     let bytes = target(repo, name)?.hashes.sha256;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-pub async fn refresh(
+
+pub(super) struct VerifiedPackage {
+    pub repository: Repository,
+    pub package: Package,
+    pub inventory: Vec<u8>,
+    checked_at: SystemTime,
+}
+
+impl VerifiedPackage {
+    pub fn ensure_current(&self) -> Result<()> {
+        let now = SystemTime::now();
+        let seconds = i64::try_from(now.duration_since(UNIX_EPOCH)?.as_secs())?;
+        let ages = [
+            self.repository.root().signed.expires,
+            self.repository.timestamp().signed.expires,
+            self.repository.snapshot().signed.expires,
+            self.repository.targets().signed.expires,
+        ];
+        ensure!(
+            now >= self.checked_at
+                && ages
+                    .iter()
+                    .all(|expiration| seconds < expiration.as_second()),
+            "Signed Nightly catalog expired during installation"
+        );
+        Ok(())
+    }
+}
+
+pub(super) async fn refresh(
     product: Product,
     channel: &str,
     base: &Path,
-) -> Result<(Repository, Package)> {
+) -> Result<VerifiedPackage> {
     let (root, url) = source(channel)?;
     load(product, channel, base, root, url).await
 }
@@ -307,7 +323,7 @@ pub(super) fn source(channel: &str) -> Result<(&'static [u8], url::Url)> {
     let root: &[u8] = match channel {
         "stable" => include_bytes!(concat!(env!("OUT_DIR"), "/stable.root.json")),
         "dev" => include_bytes!(concat!(env!("OUT_DIR"), "/dev.root.json")),
-        "nightly" => include_bytes!(concat!(env!("OUT_DIR"), "/nightly.root.json")),
+        "nightly" => launch::nightly_root(),
         _ => anyhow::bail!("Unknown channel"),
     };
     let url = url::Url::parse(&format!("https://xxxcess.github.io/noziro/tuf/{channel}/"))?;
@@ -320,7 +336,7 @@ pub(super) async fn load(
     base: &Path,
     root: &[u8],
     url: url::Url,
-) -> Result<(Repository, Package)> {
+) -> Result<VerifiedPackage> {
     let (repo, _lock) = repository(channel, base, root, url).await?;
     let name = "products.json";
     ensure!(
@@ -349,7 +365,12 @@ pub(super) async fn load(
             && digest(&repo, &package.signature)? == package.sha256,
         "Product metadata disagrees with signed target"
     );
-    Ok((repo, package))
+    Ok(VerifiedPackage {
+        repository: repo,
+        package,
+        inventory: bytes,
+        checked_at: SystemTime::now(),
+    })
 }
 
 pub(super) async fn repository(
@@ -366,10 +387,51 @@ pub(super) async fn repository(
     let guard = File::create(cache.join("refresh.lock"))?;
     guard.lock()?;
     let repo = RepositoryLoader::new(&root, url.join("metadata/")?, url.join("targets/")?)
-        .datastore(cache)
+        .datastore(&cache)
         .load()
         .await?;
+    let floor = MetadataFloor {
+        root: repo.root().signed.version.get(),
+        timestamp: repo.timestamp().signed.version.get(),
+        snapshot: repo.snapshot().signed.version.get(),
+        targets: repo.targets().signed.version.get(),
+    };
+    // The updater always starts from the compiled anchor. Tough can reset its
+    // role caches while replaying a cross-signed root rotation. Retain the
+    // last admitted versions separately so that replay cannot lower them.
+    tokio::task::spawn_blocking(move || floor.record(&cache)).await??;
     Ok((repo, guard))
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+struct MetadataFloor {
+    root: u64,
+    timestamp: u64,
+    snapshot: u64,
+    targets: u64,
+}
+
+impl MetadataFloor {
+    fn record(&self, cache: &Path) -> Result<()> {
+        let path = cache.join("approved-versions.json");
+        let previous: Self = match File::open(&path) {
+            Ok(file) => serde_json::from_reader(file.take(1024))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            self.root > previous.root
+                || (self.root == previous.root
+                    && self.timestamp >= previous.timestamp
+                    && self.snapshot >= previous.snapshot
+                    && self.targets >= previous.targets),
+            "Release catalog metadata is older than the last verified metadata"
+        );
+        if *self != previous {
+            launch::atomic_json(&path, self)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

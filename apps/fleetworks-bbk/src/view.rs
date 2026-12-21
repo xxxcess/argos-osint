@@ -5,7 +5,6 @@ use fleetworks_bbk_contracts::{
     UnitKind,
 };
 use fleetworks_bbk_engine::rules;
-use fleetworks_launch::{Action, Intent, Product};
 use fleetworks_ui::{button, icons, theme};
 use rune::{col, row, text, Cx, El, Key, Tx};
 
@@ -103,6 +102,7 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.db.is_some() {
         body = body.child(match state.screen {
+            Screen::Home => crate::landing::view(state, width, height),
             Screen::Setup => setup(state, compact),
             Screen::History => history(state),
             _ => match play(state, compact, width, height) {
@@ -111,45 +111,13 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
             },
         });
     }
-    let navigation = controls()
-        .padding(12.)
-        .child(icon(UnitKind::Knight, Team::P2, 32.))
-        .child(title("BBK").color(theme::hex(theme::MOLTEN_ACCENT)))
-        .child(action("new", "New game", |s, tx| {
-            s.screen = Screen::Setup;
-            s.refresh_preferences(true);
-            s.position = None;
-            s.pending = None;
-            tx.scroll_to_y("bbk-scroll", 0.);
-            Ok(())
-        }))
-        .child(action("resume", "Resume", |s, tx| {
-            tx.scroll_to_y("bbk-scroll", 0.);
-            s.history(0, true)
-        }))
-        .child(action("studio", "BBK Studio", |s, tx| {
-            tx.scroll_to_y("bbk-scroll", 0.);
-            s.history(0, false)
-        }))
-        .child(action("settings", "Settings", |s, _| {
-            if let Some(instance) = &s.instance {
-                let intent = Intent::new(
-                    Product::Venture,
-                    instance.workspace(),
-                    Action::Settings,
-                    Some("bbk".into()),
-                )?
-                .returning_to(Product::Bbk);
-                fleetworks_launch::launch(intent)?;
-            }
-            Ok(())
-        }));
     col()
         .key("bbk")
         .w_full()
         .h_full()
-        .fill(theme::hex(theme::BACKGROUND))
-        .child(navigation)
+        .gradient(theme::hex("#151A1D"), theme::hex("#090E14"))
+        .child(crate::landing::header(state, compact))
+        .child(rune::el().w_full().h(1.).fill(theme::divider()))
         .child(body)
 }
 
@@ -362,12 +330,33 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
     }
 }
 
+// Board hints and the action bar use the same projected squares. Never
+// probe hidden occupancy to decide what a player can select.
+fn available_square(view: &SessionView, cell: Cell) -> bool {
+    view.environment
+        .as_ref()
+        .is_none_or(|board| board.visible_cells.contains(&cell) && !board.is_structure(cell))
+}
+
+fn move_target(view: &SessionView, rules: &Ruleset, cell: Cell) -> bool {
+    view.active().is_some_and(|unit| {
+        unit.cell.is_adjacent(cell)
+            && available_square(view, cell)
+            && view.occupant(cell).is_none()
+            && !unit.field.as_ref().is_some_and(|field| field.active)
+            && (unit.ap >= rules.move_cost
+                || (unit.kind == UnitKind::Knight && unit.free_steps > 0))
+    })
+}
+
 fn board(state: &State, view: &SessionView, size: f32) -> El {
     let rules = Ruleset::for_version(view.ruleset_version).unwrap_or(Ruleset::current());
     let width = rules.board_size;
     let extent = size * f32::from(width);
     let env = view.environment.as_ref();
     let start = view.active().map_or(Cell::new(0, 0), |unit| unit.cell);
+    let playing =
+        state.screen == Screen::Live && state.planner().is_none() && view.outcome.is_none();
     let mut grid = col()
         .key("board")
         .focusable(true)
@@ -438,15 +427,36 @@ fn board(state: &State, view: &SessionView, size: f32) -> El {
                         .color(theme::hex(theme::STATUS_ERR)),
                 );
             }
+            let step = playing && move_target(view, rules, cell);
+            let selectable = !playing || available_square(view, cell);
+            let label = if step {
+                tile = tile.border(1.5, theme::hex(theme::ACCENT));
+                format!("Square {cell}, available move")
+            } else if !selectable {
+                format!("Square {cell}, unavailable")
+            } else {
+                format!("Square {cell}")
+            };
             if state.selected == Some(cell) {
-                tile = tile.border(2., theme::hex(theme::MOLTEN_ACCENT));
+                // The arrow-key cursor may cross blocked cells to reach a
+                // distant target. Distinguish it from an actionable target.
+                tile = tile.border(
+                    2.,
+                    theme::hex(if selectable {
+                        theme::MOLTEN_ACCENT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                );
+            }
+            if selectable {
+                tile = tile.hover(theme::hex(theme::ACCENT_DEEP));
             }
             line = line.child(
                 tile.key(format!("square-{x}-{y}"))
-                    .label(format!("Square {cell}"))
-                    .hover(theme::hex(theme::ACCENT_DEEP))
+                    .label(label)
                     .on_press_tx(move |s: &mut State, tx| {
-                        s.selected = Some(cell);
+                        s.selected = selectable.then_some(cell);
                         s.pending = None;
                         tx.focus("board", false);
                     })
@@ -483,8 +493,10 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
             }));
     }
     let mut commands = Vec::new();
-    if let Some(cell) = state.selected {
-        commands.push(Command::Move { to: cell });
+    if let Some(cell) = state.selected.filter(|&cell| available_square(view, cell)) {
+        if move_target(view, rules, cell) {
+            commands.push(Command::Move { to: cell });
+        }
         match unit.kind {
             UnitKind::Knight => {
                 if let Some(target) = view.occupant(cell).filter(|u| u.team != unit.team) {
@@ -506,6 +518,14 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
             Command::FieldOn
         });
     }
+    // A selected square can be visible but out of range for a particular
+    // weapon. Reuse the non-persisting command path before offering it.
+    commands.retain(|command| {
+        matches!(
+            command,
+            Command::Move { .. } | Command::FieldOn | Command::FieldOff
+        ) || crate::game::transition(game, revision, Input::Play(command.clone())).is_ok()
+    });
     commands.push(Command::EndTurn);
     let mut bar = controls();
     for command in commands {
@@ -529,10 +549,19 @@ fn actions(state: &State, position: &Position, view: &SessionView) -> El {
         }));
     }
     let hint = state.selected.map_or_else(
-        || "Select a square by pointer or arrow keys".to_string(),
+        || "Move one step to a cyan-outlined square. Use the pointer or arrow keys.".to_string(),
         |cell| {
+            if !available_square(view, cell) {
+                return format!("Square {cell} is unavailable. Choose a visible, open square.");
+            }
             view.occupant(cell).map_or_else(
-                || format!("Target {cell}"),
+                || {
+                    if move_target(view, rules, cell) {
+                        format!("Target {cell}")
+                    } else {
+                        format!("Square {cell} · Move one step to a cyan-outlined square.")
+                    }
+                },
                 |u| {
                     format!(
                         "{} at {cell} · {} health · {} shield",

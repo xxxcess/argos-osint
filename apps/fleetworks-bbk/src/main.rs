@@ -1,6 +1,7 @@
 //! A standalone Classic player. The native window owns all session UI and history.
 mod capture;
 mod game;
+mod landing;
 mod sound;
 mod store;
 mod studio_summary;
@@ -19,6 +20,7 @@ use store::{Position, Store, Summary};
 
 #[derive(PartialEq, Eq)]
 enum Screen {
+    Home,
     Setup,
     History,
     Live,
@@ -31,6 +33,7 @@ struct State {
     db: Option<Store>,
     error: Option<String>,
     screen: Screen,
+    featured: Option<landing::Featured>,
     setup: Setup,
     position: Option<Position>,
     history: Vec<Summary>,
@@ -56,7 +59,8 @@ impl State {
             handle: None,
             db: None,
             error: None,
-            screen: Screen::Setup,
+            screen: Screen::Home,
+            featured: None,
             setup: Setup::new(false),
             position: None,
             history: Vec::new(),
@@ -84,8 +88,7 @@ impl State {
             Store::open(&path)
                 .context("Unable to open saves. Keep the original database for recovery.")?,
         );
-        self.refresh_preferences(true);
-        Ok(())
+        self.home()
     }
 
     fn refresh_preferences(&mut self, setup: bool) {
@@ -277,9 +280,9 @@ fn spec() -> AppSpec<State> {
                 s.run(|s| s.history(s.offset, false));
                 tx.focus("studio", true);
             } else {
-                s.screen = Screen::Setup;
-                s.position = None;
-                tx.focus("new", true);
+                s.run(State::home);
+                tx.scroll_to_y("bbk-scroll", 0.);
+                tx.focus("home", true);
             }
             true
         }),

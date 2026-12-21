@@ -69,6 +69,32 @@ def _dependencies(manifest, directory, workspace):
                     yield _directory(base, spec["path"])
 
 
+def locked_graph(lock, root_name):
+    """Include all locked versions of each reachable dependency, even optional ones.
+
+    A launcher-only dependency edit must not evict the Embedded binary.
+    Fall back to the entire lockfile on an unknown layout or incomplete graph.
+    """
+    if not root_name or lock.get("version") != 4 or not isinstance(lock.get("package"), list):
+        return None
+    packages = {}
+    for entry in lock["package"]:
+        packages.setdefault(entry["name"], []).append(entry)
+    seen, pending = set(), [root_name]
+    while pending:
+        name = pending.pop()
+        if name not in packages:
+            return None
+        if name in seen:
+            continue
+        seen.add(name)
+        for item in packages[name]:
+            pending.extend(dep.split(" ", 1)[0] for dep in item.get("dependencies", ()))
+    selected = {k: v for k, v in lock.items() if k != "package"}
+    selected["package"] = [row for name in sorted(seen) for row in packages[name]]
+    return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+
+
 def fingerprints(revision, target, *, root=ROOT):
     """Return one SHA-256 key per component, independent of the CI host or run."""
     import tomllib
@@ -90,6 +116,10 @@ def fingerprints(revision, target, *, root=ROOT):
             raise ValueError(f"Missing build input {name}")
 
     manifests = {}
+    try:
+        lock = tomllib.loads(git("cat-file", "blob", entries["Cargo.lock"].split()[-1]).decode())
+    except tomllib.TOMLDecodeError:
+        lock = {}
 
     def read(directory):
         name = posixpath.join(directory, "Cargo.toml")
@@ -127,6 +157,10 @@ def fingerprints(revision, target, *, root=ROOT):
                 # A symlink can import bytes from outside this input set.
                 if not meta.startswith(("100644 blob ", "100755 blob ")):
                     raise ValueError(f"Unsupported build input {path}")
+                if path == "Cargo.lock":
+                    graph = locked_graph(lock, read(entry).get("package", {}).get("name"))
+                    if graph:
+                        meta = meta.rsplit(" ", 1)[0] + " " + graph
                 inputs.append((path, meta))
         # Git records name, file mode and blob ID even for deleted, renamed,
         # binary and LFS-backed resources. Never include the enclosing commit,

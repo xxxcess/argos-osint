@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from fleetworks_nightly_inputs import fingerprints
+from fleetworks_nightly_inputs import fingerprints, locked_graph
 
 LINUX = "x86_64-unknown-linux-gnu"
 
@@ -77,6 +77,25 @@ class NightlyInputs(unittest.TestCase):
                 self.assertEqual({k for k in latest if previous[k] != latest[k]}, expected)
                 previous = latest
         self.assertEqual(fingerprints(self.original, LINUX, root=self.root), self.baseline)
+
+    def test_locked_graph_keeps_shared_dependencies_and_disjoint_changes_separate(self):
+        shared = {"name": "runtime", "version": "1", "checksum": "first"}
+        app = {"name": "app", "dependencies": ["runtime 1", "ui"]}
+        engine = {"name": "backend", "dependencies": ["runtime 1"]}
+        ui = {"name": "ui", "checksum": "old"}
+        lock = {"version": 4, "package": [app, engine, shared, ui]}
+        previous = locked_graph(lock, "backend")
+        previous_app = locked_graph(lock, "app")
+        self.assertIsNotNone(previous)
+        ui["checksum"] = "updated"
+        self.assertNotEqual(locked_graph(lock, "app"), previous_app)
+        self.assertEqual(locked_graph(lock, "backend"), previous)
+        shared["checksum"] = "changed"
+        self.assertNotEqual(locked_graph(lock, "backend"), previous)
+        self.assertIsNone(locked_graph(lock, "absent"))
+        self.assertIsNone(locked_graph(dict(lock, version=5), "backend"))
+        lock["package"].remove(shared)
+        self.assertIsNone(locked_graph(lock, "backend"))
 
     def test_target_mode_rename_and_removal(self):
         other = fingerprints(self.original, "aarch64-apple-darwin", root=self.root)

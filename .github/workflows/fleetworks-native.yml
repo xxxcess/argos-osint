@@ -222,19 +222,15 @@ jobs:
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/pairing-local-review" \
             --scene pairing-waiting --local-review-fixture \
             --size 1440x860 --size 640x480 --scale 1
-      - name: Capture BBK confirmation, visibility, and replay
+      - name: Capture Applications and read-only Studio data
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f apps/fleetworks-desktop/examples/native/bbk_scenes.rs ]]; then
-            printf '%s\n' 'The selected revision predates the BBK fixtures.'
-            exit 0
-          fi
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
-            --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/bbk" \
-            --scene bbk-confirm --scene bbk-hidden-bomb-p2 --scene bbk-timeline \
-            --scene bbk-studio-why --scene bbk-studio-alternative --scene bbk-studio-unavailable \
-            --scene bbk-studio-laboratory --scene bbk-studio-results \
+            --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/studio-data" \
+            --scene venture-applications --scene venture-vigil --scene venture-bbk \
+            --scene venture-bundled --scene venture-bundled-installed \
+            --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
             --size 1280x800 --size 640x480 --scale 1
       - name: Capture Inbox QA production views
         if: inputs.inbox-qa

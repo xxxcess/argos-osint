@@ -94,10 +94,6 @@ pub enum Page {
     Workstation,
     Workspaces,
     Jobs,
-    /// BBK setup and play, opened from Workstation Status.
-    Bbk,
-    /// Vigil, opened from Workstation Status.
-    Watch,
 }
 
 impl Page {
@@ -121,8 +117,6 @@ impl Page {
             Self::Workstation => "Workstation Status",
             Self::Workspaces => "Workspaces",
             Self::Jobs => "Jobs",
-            Self::Bbk => "BBK",
-            Self::Watch => "Vigil",
         }
     }
 
@@ -137,8 +131,6 @@ impl Page {
             Self::Workstation => "workstation",
             Self::Workspaces => "workspaces",
             Self::Jobs => "jobs",
-            Self::Bbk => "bbk",
-            Self::Watch => "watch",
         }
     }
 
@@ -152,8 +144,6 @@ impl Page {
             Self::Models => &icons::ROLES,
             Self::Profile | Self::Workstation | Self::Workspaces => &icons::WORKSTATION,
             Self::Jobs => &icons::JOBS,
-            Self::Bbk => &icons::BBK,
-            Self::Watch => &icons::WATCH,
         }
     }
 
@@ -254,8 +244,7 @@ pub struct State {
     /// Observed job, readiness and connection transitions for this authority.
     pub inbox: crate::inbox::Inbox,
     pub(crate) inbox_qa: crate::inbox_qa::InboxQa,
-    /// Installed apps and the BBK game.
-    pub(crate) bbk: crate::bbk::BbkState,
+    /// Registered observations shared by Studio and the standalone Vigil bridge.
     pub(crate) watch: crate::watch::WatchState,
     pub(crate) analysis: crate::analysis::AnalysisState,
     pub(crate) data_catalog: crate::data_catalog::DataCatalog,
@@ -359,7 +348,6 @@ impl Default for State {
             fixture_catalog: false,
             inbox: crate::inbox::Inbox::default(),
             inbox_qa: crate::inbox_qa::InboxQa::default(),
-            bbk: crate::bbk::BbkState::default(),
             watch: Default::default(),
             analysis: crate::analysis::AnalysisState::default(),
             data_catalog: Default::default(),
@@ -489,8 +477,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
-        self.hide_vigil_assistant_on_navigation();
-        self.watch.leave();
+        self.reset_studio_app_data();
         let previous = self.page;
         self.workspace_destination = None;
         self.workspace_areas_open = false;
@@ -525,9 +512,6 @@ impl State {
         self.backend.animate_jobs_pane = false;
         if self.actor_catalog_open {
             self.close_actor_catalog();
-        }
-        if self.page != Page::Brain && self.bbk.data_open {
-            self.close_bbk_data();
         }
         self.sync_jobs_binding();
         self.sync_log_visibility();
@@ -1022,8 +1006,7 @@ impl State {
     }
 
     pub(crate) fn has_active_confirmation(&self) -> bool {
-        self.watch.confirming()
-            || self.stop_embedded_confirmation.is_some()
+        self.stop_embedded_confirmation.is_some()
             || self.maintenance.actor_seed_wizard_open()
             || (self.page == Page::Brain && self.analysis.builds.draft.is_some())
             || self.confirm_maintenance_dialog
@@ -1424,7 +1407,6 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs(2));
     }
     changed |= poll_jobs(state, now, tx);
-    changed |= state.poll_bbk(now, tx);
     changed |= state.poll_watch(now, tx);
     changed |= state.poll_analysis(now, tx);
     changed |= state.poll_workstation_active_jobs(now, tx);
@@ -1525,10 +1507,6 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.dismiss_maintenance_confirmation(tx);
             return true;
         }
-        if state.page == Page::Bbk && state.bbk_board_escape() {
-            tx.focus("bbk-board", false);
-            return true;
-        }
         if state.settings_open && !state.settings_window.installed() {
             state.close_workstation_settings();
             tx.focus("open-workstation-settings", false);
@@ -1565,13 +1543,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.toggle_workspace_inspector(tx);
             return true;
         }
-        if state.watch.visible() && !state.inbox_is_docked() {
-            if !tx.key_repeat() {
-                state.leave_watch(tx);
-            }
+        if state.dismiss_docked_inbox_on_escape(event, tx) {
             return true;
         }
-        if state.dismiss_docked_inbox_on_escape(event, tx) {
+        if !tx.key_repeat()
+            && state.workspace_route() == WorkspaceRoute::Studio
+            && !state.has_active_confirmation()
+            && state.close_studio_app_data(tx)
+        {
             return true;
         }
         if state.actor_search_open()
@@ -1686,7 +1665,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::material::configure_kit(&mut kit, preferences);
     if state.venture.open {
         let library = crate::venture::view(state, cx, &kit, preferences);
-        return native_canvas(mark_fixture(state, &kit, library), cx, preferences, true);
+        let header = cx
+            .layout_with("venture-header", |rect| rect[1] + rect[3])
+            .unwrap_or(60.0);
+        host_pulse_overlay(state, header, preferences, &kit, &mut layers);
+        let shell = rune_kit::root(mark_fixture(state, &kit, library), layers);
+        return native_canvas(shell, cx, preferences, true);
     }
     if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
@@ -1696,9 +1680,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
     let workspace_width = cx.layout_size("workspace-shell").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
-    let focused_board = state.bbk_canvas_focused();
-    let docked = !compact_shell && !focused_board && state.sidebar.is_open();
-    let sidebar_el = (!compact_shell && !focused_board).then(|| workspace_sidebar(state, &kit));
+    let docked = !compact_shell && state.sidebar.is_open();
+    let sidebar_el = (!compact_shell).then(|| workspace_sidebar(state, &kit));
     let inbox_dock_width = state
         .inbox_dock_width()
         .filter(|_| !state.has_active_confirmation() && !state.general_assistant_inline());
@@ -1953,10 +1936,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let shell = rune_kit::root(base, layers).on_layout_tx(|state: &mut State, rect, tx| {
         state.track_inbox_popout_room(rect, tx);
     });
-    let analysis = matches!(
-        route,
-        WorkspaceRoute::Vigil | WorkspaceRoute::Bbk | WorkspaceRoute::Assistant
-    );
+    let analysis = route == WorkspaceRoute::Assistant;
     native_canvas(shell, cx, preferences, analysis)
 }
 
@@ -2002,7 +1982,7 @@ fn header_controls(
     compact: bool,
 ) -> El {
     let toggle = move |state: &mut State| {
-        if compact || state.bbk_canvas_focused() {
+        if compact {
             state.workspace_areas_open = !state.workspace_areas_open;
         } else {
             state.sidebar.toggle();
@@ -2027,7 +2007,7 @@ fn header_controls(
                 .center()
                 .radius(17.0)
                 .hover(kit.c.pressed)
-                .expanded(if compact || state.bbk_canvas_focused() {
+                .expanded(if compact {
                     state.workspace_areas_open
                 } else {
                     state.sidebar.is_open()
@@ -2119,9 +2099,12 @@ fn workstation_toolbar(
         "Ctrl+K"
     });
     let mut trailing = rune::row().gap(6.0).center_y();
-    if state.connected() {
-        trailing = trailing.child(host_pulse(state, kit, preferences));
-    }
+    trailing = trailing.child(host_pulse(
+        state,
+        kit,
+        preferences,
+        !compact && !narrow_guide,
+    ));
     if state.inbox_available() {
         trailing = trailing.child(crate::inbox::bell(state, kit, preferences).w(
             if state.inbox.unread() == 0 {
@@ -2144,7 +2127,7 @@ fn workstation_toolbar(
             .key("open-workstation-settings"),
     );
     // Narrow walkthroughs already expose the inspector through Source and Method & records.
-    if state.workspace_can_inspect() && !state.bbk_canvas_focused() && !narrow_guide {
+    if state.workspace_can_inspect() && !narrow_guide {
         trailing = trailing.child(
             Button::new(if compact { "Inspect" } else { "Inspector" })
                 .variant(ButtonVariant::Ghost)
@@ -2170,31 +2153,64 @@ fn workstation_toolbar(
 
 impl State {
     fn workspace_can_inspect(&self) -> bool {
-        match self.workspace_route() {
-            WorkspaceRoute::Studio => self.studio_inspector_available(),
-            WorkspaceRoute::Vigil => self.vigil_inspector_available(),
-            _ => false,
-        }
+        self.workspace_route() == WorkspaceRoute::Studio
+            && !self.studio_app_data_open()
+            && self.studio_inspector_available()
     }
 
     fn workspace_inspector_open(&self) -> bool {
-        match self.workspace_route() {
-            WorkspaceRoute::Studio => self.studio_inspector_open(),
-            WorkspaceRoute::Vigil => self.vigil_inspector_open(),
-            _ => false,
-        }
+        self.workspace_route() == WorkspaceRoute::Studio
+            && !self.studio_app_data_open()
+            && self.studio_inspector_open()
     }
 
     fn toggle_workspace_inspector(&mut self, tx: &mut Tx) {
-        match self.workspace_route() {
-            WorkspaceRoute::Studio => self.studio_inspector_toggle(tx),
-            WorkspaceRoute::Vigil => self.toggle_vigil_inspector(tx),
-            _ => {}
+        if self.workspace_route() == WorkspaceRoute::Studio && !self.studio_app_data_open() {
+            self.studio_inspector_toggle(tx);
         }
     }
 }
 
-fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
+fn backend_label(state: &State) -> String {
+    let backend = if state.is_local_backend() {
+        "Embedded"
+    } else {
+        "Gateway"
+    };
+    let status = match state.connection.status {
+        ConnectionStatus::Connected => "online",
+        ConnectionStatus::Connecting => "connecting",
+        ConnectionStatus::Failed(_) => "unavailable",
+        ConnectionStatus::Disconnected => "offline",
+    };
+    format!("{backend} {status}")
+}
+
+pub(crate) fn host_pulse(
+    state: &State,
+    kit: &rune_kit::Kit,
+    preferences: ViewPreferences,
+    show_label: bool,
+) -> El {
+    let label = backend_label(state);
+    let tone = match state.connection.status {
+        ConnectionStatus::Connected => theme::StatusTone::Ok,
+        ConnectionStatus::Connecting => theme::StatusTone::Warn,
+        ConnectionStatus::Failed(_) => theme::StatusTone::Err,
+        ConnectionStatus::Disconnected => theme::StatusTone::Neutral,
+    };
+    let indicator = rune::row()
+        .key("workstation-backend-indicator")
+        .center_y()
+        .gap(6.0)
+        .role("status")
+        .label(label.clone())
+        .help(label.clone())
+        .child(ui_components::status_dot(tone, preferences))
+        .children(show_label.then(|| views::quiet(label.clone(), kit)));
+    if !state.connected() {
+        return indicator.px(8.0).h(28.0);
+    }
     let readings = state.host_resource_readings();
     let description = readings
         .iter()
@@ -2219,7 +2235,7 @@ fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) 
         .description(crate::workstation_dashboard::host_pressure_description(
             readings,
         ))
-        .help(description)
+        .help(format!("{label} · {description}"))
         .expanded(state.host_pulse_open)
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
@@ -2239,10 +2255,7 @@ fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) 
             }
             true
         })
-        .child(ui_components::status_dot(
-            crate::readiness_cards::connect_health(state).1,
-            preferences,
-        ))
+        .child(indicator)
         .children(readings.into_iter().map(|reading| {
             let fill = reading
                 .value
@@ -2262,6 +2275,91 @@ fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) 
                 .a11y_hidden()
         }));
     material::toolbar_action(pulse, preferences)
+}
+
+fn host_pulse_overlay(
+    state: &State,
+    header: f32,
+    preferences: ViewPreferences,
+    kit: &rune_kit::Kit,
+    layers: &mut Vec<El>,
+) {
+    if state.host_pulse_open && state.connected() {
+        let labels = ["CPU", "Memory", "Disk"];
+        let rows =
+            labels
+                .into_iter()
+                .zip(state.host_resource_readings())
+                .map(|(label, reading)| {
+                    let value = reading
+                        .value
+                        .map_or_else(|| "Unavailable".to_owned(), |value| format!("{value:.1}%"));
+                    views::line(format!("{label} · {value} · {}", reading.pressure().1), kit)
+                });
+        let snapshot_age = state.host_metrics_observed_at.map_or_else(
+            || "No successful host reading".to_owned(),
+            |at| format!("Last reading {}", crate::inbox::age_label(state.clock, at)),
+        );
+        let panel = rune::col()
+            .key("host-pulse-details")
+            .role("dialog")
+            .label("Host Pulse")
+            .w(270.0)
+            .padding(14.0)
+            .gap(8.0)
+            .radius(12.0)
+            .child(views::heading("Host Pulse", kit))
+            .child(views::line(backend_label(state), kit))
+            .children(rows)
+            .child(views::quiet(snapshot_age, kit))
+            .children(
+                state
+                    .host_metrics_stale_notice()
+                    .map(|notice| views::quiet(notice, kit)),
+            )
+            .child(views::quiet(
+                format!(
+                    "Connection · {}",
+                    crate::readiness_cards::connect_health(state).0
+                ),
+                kit,
+            ))
+            .child(views::quiet(
+                format!(
+                    "Assistant · {}",
+                    state
+                        .assistant_health()
+                        .map_or("Unavailable", |health| health.caption())
+                ),
+                kit,
+            ))
+            .child(
+                Button::new("Workstation health")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press_tx(|state: &mut State, tx| {
+                        state.venture.open = false;
+                        state.open_workspace_route(WorkspaceRoute::Today, tx);
+                        state.expand_today_health(tx);
+                    })
+                    .build(kit),
+            )
+            .child(
+                Button::new("Assistant readiness")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|state: &mut State| {
+                        state.host_pulse_open = false;
+                        state.open_workstation_settings();
+                    })
+                    .build(kit),
+            );
+        layers.push(
+            material::glass(panel, GlassSurface::Overlay, preferences)
+                .pin(None, Some(header + 4.0), Some(10.0), None)
+                .focus_return("toolbar-telemetry")
+                .modal(true, |state: &mut State| state.host_pulse_open = false)
+                .modal_click_outside(true),
+        );
+    }
 }
 
 fn workspace_overlays(
@@ -2296,80 +2394,7 @@ fn workspace_overlays(
                 .modal_click_outside(true),
         );
     }
-    if state.host_pulse_open && state.connected() {
-        let labels = ["CPU", "Memory", "Disk"];
-        let rows =
-            labels
-                .into_iter()
-                .zip(state.host_resource_readings())
-                .map(|(label, reading)| {
-                    let value = reading
-                        .value
-                        .map_or_else(|| "Unavailable".to_owned(), |value| format!("{value:.1}%"));
-                    views::line(format!("{label} · {value} · {}", reading.pressure().1), kit)
-                });
-        let snapshot_age = state.host_metrics_observed_at.map_or_else(
-            || "No successful host reading".to_owned(),
-            |at| format!("Last reading {}", crate::inbox::age_label(state.clock, at)),
-        );
-        let panel = rune::col()
-            .key("host-pulse-details")
-            .role("dialog")
-            .label("Host Pulse")
-            .w(270.0)
-            .padding(14.0)
-            .gap(8.0)
-            .radius(12.0)
-            .child(views::heading("Host Pulse", kit))
-            .children(rows)
-            .child(views::quiet(snapshot_age, kit))
-            .children(
-                state
-                    .host_metrics_stale_notice()
-                    .map(|notice| views::quiet(notice, kit)),
-            )
-            .child(views::quiet(
-                format!(
-                    "Connection · {}",
-                    crate::readiness_cards::connect_health(state).0
-                ),
-                kit,
-            ))
-            .child(views::quiet(
-                format!(
-                    "Assistant · {}",
-                    state
-                        .assistant_health()
-                        .map_or("Unavailable", |health| health.caption())
-                ),
-                kit,
-            ))
-            .child(
-                Button::new("Workstation health")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press_tx(|state: &mut State, tx| {
-                        state.open_workspace_route(WorkspaceRoute::Today, tx);
-                        state.expand_today_health(tx);
-                    })
-                    .build(kit),
-            )
-            .child(
-                Button::new("Assistant readiness")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|state: &mut State| {
-                        state.host_pulse_open = false;
-                        state.open_workstation_settings();
-                    })
-                    .build(kit),
-            );
-        layers.push(
-            material::glass(panel, GlassSurface::Overlay, preferences)
-                .pin(None, Some(header + 4.0), Some(10.0), None)
-                .focus_return("toolbar-telemetry")
-                .modal(true, |state: &mut State| state.host_pulse_open = false)
-                .modal_click_outside(true),
-        );
-    }
+    host_pulse_overlay(state, header, preferences, kit, layers);
     if state.workspace_shortcuts_open {
         let content = rune::col()
             .gap(8.0)
@@ -2517,7 +2542,7 @@ fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
         }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
-        Page::Watch | Page::Bbk | Page::Profile | Page::Workstation | Page::Workspaces => false,
+        Page::Profile | Page::Workstation | Page::Workspaces => false,
     };
     if busy {
         Some(RowStatus::Busy)

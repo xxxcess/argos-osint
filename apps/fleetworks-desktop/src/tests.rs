@@ -738,7 +738,7 @@ fn native_destination_shortcuts_follow_work_order_at_both_widths() {
         let mut runtime = Runtime::new(registered_fixture(), app::view, size, Env::new(true, 1.0));
         runtime.on_key = app::spec().on_key;
         runtime.frame(0.0);
-        for (index, (digit, route)) in ('1'..='5').zip(WorkspaceRoute::WORK).enumerate() {
+        for (index, (digit, route)) in ('1'..='3').zip(WorkspaceRoute::WORK).enumerate() {
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Command(digit),
                 mods: rune::Mods::default(),
@@ -750,12 +750,14 @@ fn native_destination_shortcuts_follow_work_order_at_both_widths() {
                 "shortcut {digit} at {size:?}"
             );
         }
-        runtime.key(rune::KeyEvent {
-            key: rune::Key::Command('6'),
-            mods: rune::Mods::default(),
-        });
-        runtime.frame(0.2);
-        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Bbk);
+        for digit in ['4', '5', '6'] {
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Command(digit),
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.2);
+            assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Studio);
+        }
     }
 }
 

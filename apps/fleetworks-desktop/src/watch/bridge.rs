@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
-use super::{RequestTask, State, Tx, WorkspaceRoute};
+use super::{RequestTask, State, Tx};
 
 /// Expose only the narrow bridge, and only to the currently installed Vigil.
 /// The same-directory override is strictly for local debug development.
@@ -165,73 +165,6 @@ impl State {
             inode,
         })
     }
-
-    pub(crate) fn open_vigil_handoff(&mut self, id: u64, _tx: &mut Tx) {
-        if id == 0
-            || !self.watch_supported()
-            || !self.supports_vigil_assistant()
-            || !self.can_start_inbox_explanation()
-        {
-            return;
-        }
-        let (Some(context), Some(services), Some(client)) = (
-            self.registration.context.clone(),
-            self.services.as_ref(),
-            self.client.as_ref(),
-        ) else {
-            return;
-        };
-        let (Some(ui), Ok(client)) = (
-            services.ui.get().cloned(),
-            client.with_registered_context(&context),
-        ) else {
-            return;
-        };
-        let epoch = self.connection.epoch;
-        let revision = self.watch.revision;
-        let task = services.runtime.spawn(async move {
-            // Never refresh the age or the scope of a previously cached snapshot
-            // based solely on a successful read of one observation.
-            let Ok(snapshot) = client.watch(&Command::Status).await else {
-                return;
-            };
-            let exact = if snapshot.observations.iter().any(|row| row.id == id) {
-                None
-            } else {
-                let Ok(row) = client.watch_observation(id).await else {
-                    return;
-                };
-                Some(row)
-            };
-            let received = std::time::Instant::now();
-            ui.update(move |state, tx| {
-                if state.connection.epoch != epoch
-                    || received.elapsed() >= Duration::from_secs_f64(super::STALE_SECONDS)
-                    || state.watch.revision != revision
-                    || state.registration.context.as_ref() != Some(&context)
-                    || !state.watch_supported()
-                    || !state.supports_vigil_assistant()
-                    || !state.can_start_inbox_explanation()
-                    || state.has_active_confirmation()
-                {
-                    return;
-                }
-                state.preserve_suspended_inbox(|state| {
-                    state.open_workspace_route(WorkspaceRoute::Assistant, tx);
-                    state.watch.reset_exact();
-                    state.watch.scope = Some(context.clone());
-                    state.watch.snapshot = Some(snapshot);
-                    state.watch.exact_observation = exact;
-                    state.watch.received_at = Some(state.clock);
-                    state.watch.error = None;
-                    if state.ask_vigil_assistant(id, tx) {
-                        state.focus_assistant_handoff(tx);
-                    }
-                });
-            });
-        });
-        self.watch.handoff = Some(RequestTask(task.abort_handle()));
-    }
 }
 
 struct Session<'a> {
@@ -323,7 +256,7 @@ pub(super) fn allowed(prefs: &serde_json::Value, key: &str) -> bool {
 
 /// Only an expired record is a coverage gap. A transport or permission
 /// failure after fetching the snapshot invalidates that whole reply.
-fn retained_record(
+pub(super) fn retained_record(
     record: Result<Observation, ClientError>,
 ) -> Result<Option<Observation>, ClientError> {
     match record {

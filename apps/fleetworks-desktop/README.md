@@ -6,7 +6,7 @@
 
 The Rune macOS and Linux x86_64 client supports **Embedded** and **Distributed**. Embedded launches the bundled companion over private Unix IPC on explicit action. Distributed connects to an operator-managed gateway. Backend engines run outside the desktop process.
 
-The native Work destinations are **Today**, **Inbox**, **Studio**, **Vigil** and **BBK**. Library opens **Datasets**, **Actors** and **Collections**. System groups **Jobs**, **Tools**, **Roles** and **Vault**. Use the labeled **Workstation** switcher for connection controls and the secondary **Settings** window for preferences and runtime details. [Native control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md)
+The native Work destinations are **Today**, **Inbox** and **Studio**. Library opens **Datasets**, **Actors** and **Collections**. System groups **Jobs**, **Tools**, **Roles** and **Vault**. Use the labeled **Workstation** switcher for connection controls and the secondary **Settings** window for preferences and runtime details. [Native control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md)
 
 [![Native routes and Inspector](../../docs/diagrams/native-workstation-layout.svg)](../../docs/diagrams/native-workstation-layout.html)
 
@@ -18,7 +18,7 @@ The self-contained Nightly opens **Applications** first. Choose **Install** on B
 
 The launcher keeps the existing desktop executable and workstation identity. A normal shortcut focuses Venture if it is already running. BBK and Vigil open in separate windows. The offline profile has its own records, separate from each registered deployment and workstation. **Settings → General** owns application defaults. A Vigil preference can propose scope but cannot authorize collection.
 
-**BBK → Details → Save management** requests transfer from an authorized Embedded owner. Close the player first. The workstation keeps its combined BBK route until the migration marker exists. After cutover, missing software opens the product hub with the pending request retained in memory. Removal of software keeps local records. Review any newer progress before returning ownership.
+**BBK → Details → Save management** requests transfer from an authorized Embedded owner. Close the player first. Save ownership determines which records can be transferred. Use **Applications** to install a missing player. Removal of software keeps local records. Review any newer progress before returning ownership.
 
 **Settings → General → Updates and storage** displays the current channel and install location. Before installing optional software, you can choose a parent directory you own without group or world write access. Venture creates a new private Fleetworks directory there. Close optional apps, remove their software and cancel partial downloads before changing the location. The development preview requires an explicit opt-in and a trusted preview root. Nightly builds keep a separate channel.
 
@@ -170,7 +170,7 @@ On Linux, use **Enter actor CSV path** to type an absolute path to a local `.csv
 
 After updating maintenance code, close an already running Fleetworks app, then run `python3 deploy/native_review.py up --name native-local` to coordinate schema 11 bootstrap/services and rebuild backend and native app. The helper's `--open` preserves an existing running instance, so leaving it open would retain the older app.
 
-**Datasets** filters ingested revisions and provides **Ingest CSV** when available. Open a result in **Studio** for profile and evidence. **Actors** opens authorized search and dossiers. **Collections** holds accessible member lists. Use **BBK** directly to start or resume a game. **Vault** opens masked key inputs, **Roles** manages assignments, **Tools** shows advertised capabilities, and **Jobs** keeps authorized actions and operational logs together. [Dataset Intelligence](../../docs/wiki/code/dataset-analysis.md)
+**Datasets** filters ingested revisions and provides **Ingest CSV** when available. Open a result in **Studio** for profile and evidence. **Actors** opens authorized search and dossiers. **Collections** holds accessible member lists. Use **Studio** for authorized BBK session data and Vigil observations. Start a game or confirm observation in the separate app from **Applications**. **Vault** opens masked key inputs, **Roles** manages assignments, **Tools** shows advertised capabilities, and **Jobs** keeps authorized actions and operational logs together. [Dataset Intelligence](../../docs/wiki/code/dataset-analysis.md)
 
 Durable acceptance is queued, not completed. Uncertain requests retain the exact request/body/context and original registration for read-only reconciliation. Changing a gateway fences old responses, caches and confirmations. Missing optional services disable only affected actions. Unknown values remain unavailable; app navigation never submits backend work.
 

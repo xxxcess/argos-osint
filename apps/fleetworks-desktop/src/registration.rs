@@ -62,7 +62,6 @@ impl State {
         self.workspace_return = None;
         self.commands.close();
         self.data_catalog = Default::default();
-        self.reset_bbk_authority();
         self.reveal = None;
         self.tool_key_dialog = false;
         self.registration.request = None;
@@ -170,7 +169,6 @@ impl State {
             self.workspace_return = None;
             self.commands.close();
             self.data_catalog = Default::default();
-            self.reset_bbk_authority();
         }
         match result {
             Ok(registered) => {

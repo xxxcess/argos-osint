@@ -267,6 +267,19 @@ def validate_product_captures(product, output):
                     raise ValueError(f"Unexpected BBK clock for {stem.name}")
 
 
+# Workstation can inspect saved records. Only standalone captures above should
+# expose observation controls or gameplay.
+STUDIO_DATA_SCENES = {
+    "studio-bbk-data": {"studio-bbk-data"},
+    "studio-vigil-data": {"studio-vigil-back", "studio-vigil-record-21"},
+    "studio-vigil-observation": {"studio-observation-jump-back"},
+}
+INTEGRATED_APP_CONTROLS = {
+    "nav-bbk", "nav-watch", "nav-vigil", "watch-start", "watch-stop",
+    "bbk-setup", "bbk-start", "bbk-public-board", "bbk-end-turn",
+}
+
+
 def validate_case(output, case):
     expected = tuple(int(value) * case["scale"] for value in case["size"].split("x"))
     if png_dimensions(output / case["png"]) != expected:
@@ -278,6 +291,12 @@ def validate_case(output, case):
     keys = tree_keys(value)
     if "fixture-marker" not in keys or (case.get("expected_key") and case["expected_key"] not in keys):
         raise ValueError("Fixture tree is missing the production-view marker or expected script key")
+    if forbidden := keys & INTEGRATED_APP_CONTROLS:
+        raise ValueError(f"Unexpected integrated application controls: {sorted(forbidden)}")
+    if not case.get("script"):
+        missing = STUDIO_DATA_SCENES.get(case.get("scene"), set()) - keys
+        if missing:
+            raise ValueError(f"Missing Studio data: {sorted(missing)}")
     records = []
     if case.get("trace"):
         lines = bounded_bytes(output / case["trace"], MAX_TRACE).splitlines()

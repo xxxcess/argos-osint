@@ -115,9 +115,11 @@ On guided companions, each explicit shortcut opens a fresh thread for the select
 
 ### Vigil observation admission
 
-The R3 capability accepts an exact, retained owner-scoped observation under an authorized registration. An interval aggregate can open Evidence for that interval. Ask requires a retained exact observation, with its registered capability and permission revalidated before and after resolving bounded evidence. A retained thread reopens by the exact owner and observation identity. Distinct observations have distinct conversations. Expiration and lost permission clear the visible source binding.
+The workstation Assistant neither opens nor lists Vigil observation threads. In standalone [Vigil](watch.md), choose **View in Studio** for an authorized observation. Viewing leaves collection, external lookups and review state under their existing explicit controls.
 
-A companion lacking the versioned capability leaves direct Evidence available and describes why the observation cannot be attached. History lists tolerate newer source kinds on older clients. Viewing or chatting leaves collection, external lookups and review state under their existing explicit controls. An exact published finding retains its established deterministic thread; guided Job and Readiness launches keep fresh instances.
+The companion API still accepts an exact retained observation under the versioned R3 capability. It revalidates the owner's registration and permission before and after resolving bounded evidence. The owner and observation ID identify the retained thread. An interval aggregate cannot identify a thread.
+
+An exact published finding retains its established deterministic thread; guided Job and Readiness launches keep fresh instances.
 
 ### Models and lifecycle
 

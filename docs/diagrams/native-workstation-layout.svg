@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" role="img" aria-labelledby="native-workstation-layout-title native-workstation-layout-desc">
 <title id="native-workstation-layout-title">Native workspace and progressive disclosure</title>
-<desc id="native-workstation-layout-desc">In the R3 design, Today, Inbox, Studio, Vigil and BBK share the same native shell. Studio opens with a source navigator and one result. The shared Inspector appears only on request. Compact Areas keeps one focused pane and named return. Settings opens in its own window.</desc>
+<desc id="native-workstation-layout-desc">Work contains Today, Inbox and Studio. Applications launches BBK and Vigil in separate windows. Studio opens with a source navigator and one result. The shared Inspector appears only on request. Compact Areas keeps one focused pane and named return. Settings opens in its own window.</desc>
 <style>text{font-family:Geist,Arial,sans-serif;fill:#242424}.zone{font-size:13px;letter-spacing:1px;fill:#666}.label{font-size:20px;font-weight:600}.note{font-size:15px;fill:#444}.node{fill:#fff;stroke:#aaa}.focus{fill:#fff4ee;stroke:#eb6c36}.rule{stroke:#bbb;fill:none}</style>
 <rect width="1200" height="520" fill="#fff"/>
 <text x="34" y="48" class="zone">WIDE STUDIO · INSPECTOR CLOSED</text>
@@ -12,7 +12,8 @@
 <text x="48" y="150" class="label">Workstation</text>
 <text x="48" y="181" class="zone">WORK</text>
 <text x="48" y="209" class="note">Today · Inbox</text>
-<text x="48" y="235" class="note">Studio · Vigil · BBK</text>
+<text x="48" y="235" class="note">Studio</text>
+<text x="48" y="261" class="note">Applications</text>
 <text x="48" y="286" class="note">Library</text>
 <text x="48" y="315" class="note">System ▸</text>
 <text x="48" y="411" class="note">Assistant · Settings</text>

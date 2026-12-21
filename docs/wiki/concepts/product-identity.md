@@ -11,7 +11,7 @@ Applied AI and AI systems engineering describe the field. Data intelligence and 
 - **Data and Dataset Studio** turn supported sources into findings with method, coverage, and source references. Data manages imports and collections. Studio is the workspace for reviewing a selected dataset or investigation. [Dataset Intelligence](../code/dataset-analysis.md)
 - **OSINT and investigative analysis** use sourced relationships, actor dossiers and configured provider tools. Native Data gives access to the actor catalog. [Fleetworks usage](usage.md) · [Architecture](../code/architecture.md)
 - **Fleetworks Vigil** provides local security awareness. Review what the device observed, which findings need attention, and where coverage is limited. [Vigil](#vigil)
-- **BBK** is a playable game and a controlled policy research and evaluation environment. BBK Studio provides retained session replay, while the Laboratory supports offline experiments. [BBK](../code/bbk.md)
+- **BBK** opens in a separate window from **Applications**. Play Classic offline and review saved turns in BBK Studio. Workstation Studio uses authorized session data for analysis. [BBK](../code/bbk.md)
 
 ## Vigil
 
@@ -25,7 +25,7 @@ Use **Vigil** in launcher, collection, tools, and navigation labels. The app use
 
 Vigil is the product name; `watch` remains the implementation identifier. Stable code, IPC and storage names identify the original records.
 
-On a registered Embedded workstation, open **Vigil** from **Workstation Status → Apps**. Review the selected scope and choose **Start Vigil** to begin this session. **Data → Collections** opens authorized retained observations, and **Tools** opens investigation controls. A retained finding can open its recorded observation and check history in Vigil Studio and return to the same warning. [Vigil operating guide](../code/watch.md)
+Open **Applications → Vigil** in Venture. Live activity requires a registered Embedded workstation. Choose **Start Vigil** and confirm the scope for each session. Investigate and replay retained checks in Vigil Studio. Workstation **Studio** provides access to authorized source data. [Vigil operating guide](../code/watch.md)
 
 ## Capabilities and evidence
 
@@ -37,7 +37,7 @@ Consult a release's source commit and package inventory for packaged availabilit
 | Evidence-bound Assistant | Registered native Embedded IPC with inference enabled and a matching worker and model | Nightly `5f58296` | The companion checks allowed evidence and renders a verified turn; the model explains that evidence. Check the package and its inference receipt separately. [Assistant contract](../code/assistant-chat-contract.md) · [Offline packs](../../../deploy/inbox-qa.md#verified-offline-packs) |
 | Actor discovery and OSINT tools | Registered native API; tool availability depends on the backend and configured provider | Nightly `5f58296` | Actor matches and relationships retain provenance and ambiguity. External requests use the configured account and permitted scope. [Actor catalog](../code/actor-catalog.md) · [Provider roles](providers.md) |
 | Vigil | Registered native Embedded private IPC with separately confirmed provider operations | Source implementation in [PR #132](https://github.com/xxxcess/argos-osint/pull/132) and its native review flow | Mandatory local rules warn independently. A bundled policy ranks eligible local read-only checks or Wait. Synthetic agreement measures that choice. File, interface, Linux TCP and registered send-attempt coverage each have limits. [Operating guide](../code/watch.md) |
-| BBK | Native Embedded IPC; trainer runs offline | Nightly `5f58296` | Live play and Studio replay use the stored ruleset and permitted perspective. Trainer results apply to their named BBK exercise. [BBK](../code/bbk.md) |
+| BBK | Standalone local player and separate offline trainer | [Player source](../../../apps/fleetworks-bbk) | Play and replay use saved rules and permitted perspectives. Trainer results apply to their named [BBK](../code/bbk.md) exercise. |
 
 A learned policy can select bounded eligible work. The relevant deterministic tool owns computation, source checks and publication. The Assistant explains permitted evidence and its limits. Dataset selectors, the Vigil policy, BBK rules and experiments, and configured language models have separate inputs, outputs and activation contracts. The [graph-policy prototype](../../../crates/argos-osint-core/src/graph_policy.rs) is a separate research surface. Keep source implementation, merge, packaged availability, installed behavior and model qualification independently traceable.
 

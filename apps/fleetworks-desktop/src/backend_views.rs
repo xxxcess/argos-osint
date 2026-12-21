@@ -296,12 +296,6 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .build(kit)
         .key("tool-search");
     let mut landing = search_landing(search, "tool-search-bar");
-    let device = state.watch_supported()
-        && "vigil tools device intelligence watch watcher"
-            .contains(&state.tool_search.text.trim().to_lowercase());
-    if device {
-        landing = landing.child(crate::watch::tools_entry(preferences, kit));
-    }
     if let Some(message) = catalog_load_view(
         state,
         &state.backend.tools,
@@ -339,8 +333,6 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .key("tool-box-grid")
                 .label("Tool catalog")
                 .children(tools.map(|tool| tool_card(state, tool, preferences, kit)))
-        } else if device {
-            rune::el()
         } else if catalog.tools.is_empty() {
             quiet("No tools are advertised by this gateway.", kit)
         } else {

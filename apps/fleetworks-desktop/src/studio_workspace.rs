@@ -1,9 +1,11 @@
 //! Studio source navigation, exact evidence, and registered finding review.
 
+mod bbk;
+mod vigil;
+
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::context::Permission;
-use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::studio::FindingRef;
 use fleetworks_contracts::studio::Review;
 use fleetworks_contracts::studio::ReviewPage;
@@ -14,7 +16,6 @@ use fleetworks_contracts::studio::CAPABILITY as LEGACY_REVIEW_CAPABILITY;
 use fleetworks_contracts::studio::MAX_PAGE_SIZE;
 use fleetworks_contracts::studio::REVIEW_LIST_CAPABILITY;
 use fleetworks_contracts::studio::REVIEW_PROGRESS_CAPABILITY;
-use fleetworks_contracts::watch::Observation;
 use fleetworks_contracts::ClientError;
 use rune::Cx;
 use rune::El;
@@ -34,7 +35,8 @@ const SOURCE_LAUNCH_KEY: &str = "studio-sources";
 
 #[derive(Default)]
 pub(crate) struct Workspace {
-    observation: Option<(RegisteredContext, Observation)>,
+    vigil: Option<vigil::History>,
+    bbk: bbk::History,
     review_request: Option<RequestTask>,
     review_generation: u64,
     review_read: Option<FindingRef>,
@@ -50,6 +52,30 @@ pub(crate) struct Workspace {
 const MAX_REVIEW_PROJECTION: usize = 96;
 
 impl State {
+    pub(crate) fn studio_app_data_open(&self) -> bool {
+        self.studio_vigil_open() || self.studio_workspace.bbk.open
+    }
+
+    pub(crate) fn studio_observation_open(&self) -> bool {
+        self.studio_app_data_open()
+    }
+
+    pub(crate) fn reset_studio_app_data(&mut self) {
+        self.studio_workspace.vigil = None;
+        self.studio_workspace.bbk = Default::default();
+    }
+
+    pub(crate) fn close_studio_app_data(&mut self, tx: &mut Tx) -> bool {
+        if self.studio_vigil_open() {
+            self.close_studio_vigil(tx);
+        } else if self.studio_workspace.bbk.open {
+            self.close_studio_bbk(tx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn studio_review_supported(&self) -> bool {
         self.permission(Permission::ReadWorkstationActivity)
             && self.registration.context.is_some()
@@ -86,7 +112,7 @@ impl State {
     }
 
     pub(crate) fn refresh_studio_workspace(&mut self) {
-        self.studio_workspace.observation = None;
+        self.reset_studio_app_data();
         self.refresh_analysis_catalog();
         self.refresh_active_studio_review();
         self.refresh_studio_review_queue();
@@ -116,7 +142,7 @@ impl State {
 
     pub(crate) fn open_studio_finding(&mut self, finding: FindingRef, tx: &mut Tx) {
         if self.analysis_supported() && self.permission(Permission::ReadWorkstationActivity) {
-            self.studio_workspace.observation = None;
+            self.reset_studio_app_data();
             let from = self.workspace_route();
             if from != WorkspaceRoute::Studio {
                 self.open_workspace_route(WorkspaceRoute::Studio, tx);
@@ -529,9 +555,16 @@ pub(crate) fn review_action(
 }
 
 fn source_launch(state: &State, kit: &Kit) -> El {
+    #[derive(Clone, Copy)]
+    enum Source {
+        Datasets,
+        Actors,
+        Vigil,
+        Bbk,
+    }
     let choices = [
         (
-            None,
+            Source::Datasets,
             "studio-source-datasets",
             "Browse datasets",
             "Search imported datasets and open a revision",
@@ -540,7 +573,7 @@ fn source_launch(state: &State, kit: &Kit) -> El {
             state.analysis_supported(),
         ),
         (
-            Some(WorkspaceRoute::Actors),
+            Source::Actors,
             "studio-source-actors",
             "Find an actor",
             "Trace relationships and evidence",
@@ -549,23 +582,35 @@ fn source_launch(state: &State, kit: &Kit) -> El {
             state.permission(Permission::ReadBackend),
         ),
         (
-            Some(WorkspaceRoute::Vigil),
+            Source::Vigil,
             "studio-source-vigil",
-            "Inspect observations",
-            "Investigate changes on this device",
+            "Vigil observations",
+            "Read retained activity and findings",
             &icons::WATCH,
             StatusTone::Warn,
             state.watch_supported(),
+        ),
+        (
+            Source::Bbk,
+            "studio-source-bbk",
+            "BBK history",
+            "Inspect recorded matches and results",
+            &icons::BBK,
+            StatusTone::Cyan,
+            state.studio_bbk_supported(),
         ),
     ];
     let sources = rune::row().w_full().gap(10.0).flex_wrap().children(
         choices.into_iter().filter(|choice| choice.6).map(
             |(route, key, label, detail, icon, tone, _)| {
-                let open = move |state: &mut State, tx: &mut Tx| {
-                    if let Some(route) = route {
-                        state.open_workspace_route(route, tx);
+                let open = move |state: &mut State, tx: &mut Tx| match route {
+                    Source::Actors => {
+                        state.open_workspace_route(WorkspaceRoute::Actors, tx);
                         state.set_workspace_return(WorkspaceRoute::Studio, key.to_owned());
-                    } else {
+                    }
+                    Source::Vigil => state.open_studio_vigil(tx),
+                    Source::Bbk => state.open_studio_bbk(tx),
+                    Source::Datasets => {
                         let filter = crate::data_catalog::FILTER;
                         tx.scroll_into_view(filter);
                         tx.focus(filter, tx.focus_visible());
@@ -595,7 +640,7 @@ fn source_launch(state: &State, kit: &Kit) -> El {
                             .child(rune::el().grow(1.0))
                             .child(
                                 rune::icon(
-                                    if route.is_some() {
+                                    if !matches!(route, Source::Datasets) {
                                         &icons::CHEVRON_RIGHT
                                     } else {
                                         &icons::CHEVRON_DOWN
@@ -639,107 +684,13 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    if let Some(observation) = state.studio_observation() {
-        return observation_view(observation, preferences, kit);
+    if state.studio_vigil_open() {
+        return vigil::view(state, preferences, kit);
+    }
+    if state.studio_workspace.bbk.open {
+        return bbk::view(state, preferences, kit);
     }
     crate::data_catalog::studio_catalog(state, preferences, kit, source_launch(state, kit))
-}
-
-fn observation_timestamp(at_ms: u64) -> Option<String> {
-    let timestamp = i64::try_from(at_ms).ok()?;
-    Some(crate::guided::local_time(timestamp))
-}
-
-impl State {
-    fn studio_observation(&self) -> Option<&Observation> {
-        let (context, observation) = self.studio_workspace.observation.as_ref()?;
-        let active = self.registration.context.as_ref()?;
-        (self.watch_supported() && context.same_request_context(active)).then_some(observation)
-    }
-
-    pub(crate) fn studio_observation_open(&self) -> bool {
-        self.studio_observation().is_some()
-    }
-
-    fn close_studio_observation(&mut self, tx: &mut Tx) {
-        self.studio_workspace.observation = None;
-        let can_return = self.workspace_return.as_ref().is_some_and(|point| {
-            point.route != WorkspaceRoute::Studio && point.authority == self.origin_revision()
-        });
-        if can_return {
-            self.return_to_workspace_route(tx);
-        } else {
-            self.open_workspace_route(WorkspaceRoute::Vigil, tx);
-        }
-    }
-
-    pub(crate) fn open_studio_observation(&mut self, id: u64, opener: &str, tx: &mut Tx) -> bool {
-        let Some(observation) = self.retained_watch_observation(id).cloned() else {
-            return false;
-        };
-        let Some(context) = self.registration.context.clone() else {
-            return false;
-        };
-        if self.handoff_app(WorkspaceRoute::Vigil, Some(id.to_string())) {
-            return true;
-        }
-        let origin = self.workspace_route();
-        self.open_workspace_route(WorkspaceRoute::Studio, tx);
-        self.studio_workspace.observation = Some((context, observation));
-        self.set_workspace_return(origin, opener.to_owned());
-        tx.focus("studio-observation-jump-back", tx.focus_visible());
-        true
-    }
-}
-
-fn observation_view(observation: &Observation, preferences: ViewPreferences, kit: &Kit) -> El {
-    let observed_at =
-        observation_timestamp(observation.at_ms).unwrap_or_else(|| "Time unavailable".to_owned());
-    let id = observation.id;
-    let body = rune::col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .child(
-            ActionButton::new("Back to Vigil")
-                .key("studio-observation-jump-back")
-                .icon(&icons::CHEVRON_LEFT)
-                .on_press_tx(State::close_studio_observation)
-                .build(kit, preferences, None),
-        )
-        .child(
-            views::heading(&observation.subject, kit)
-                .role("heading")
-                .wrap_anywhere(),
-        )
-        .child(
-            views::quiet(format!("Vigil · Observation {id} · {observed_at}"), kit).wrap_anywhere(),
-        )
-        .children(observation.warning.as_ref().map(|warning| {
-            views::quiet(
-                format!(
-                    "{} · {warning}",
-                    if observation.reviewed {
-                        "Reviewed"
-                    } else {
-                        "Needs review"
-                    }
-                ),
-                kit,
-            )
-            .wrap_anywhere()
-        }))
-        .child(views::line(&observation.detail, kit).wrap_anywhere())
-        .child(
-            ActionButton::new("Open in Vigil")
-                .key("studio-observation-open-vigil")
-                .icon(&icons::OBSERVE)
-                .on_press_tx(move |state: &mut State, tx| {
-                    state.open_retained_watch_observation(id, SOURCE_LAUNCH_KEY, tx);
-                })
-                .build(kit, preferences, None),
-        );
-    views::scroll(body, "studio-observation-scroll")
 }
 
 #[cfg(test)]
@@ -820,38 +771,6 @@ mod tests {
                     && element.visible[3] > 0.0
             }));
         }
-    }
-
-    #[test]
-    fn studio_observation_can_return_to_vigil_without_an_opener() {
-        let mut state = crate::tests::registered_fixture();
-        state.seed_watch_fixture("app");
-        let mut tx = Tx::default();
-        state.open_workspace_route(WorkspaceRoute::Vigil, &mut tx);
-        assert!(state.open_studio_observation(21, "watch-investigate-in-studio", &mut tx));
-        assert!(state.studio_observation_open());
-        state.open_workspace_route(WorkspaceRoute::Studio, &mut tx);
-        assert!(!state.studio_observation_open());
-
-        state.open_workspace_route(WorkspaceRoute::Vigil, &mut tx);
-        assert!(state.open_studio_observation(21, "watch-investigate-in-studio", &mut tx));
-        state.workspace_return = None;
-        let mut app = Runtime::new(
-            state,
-            crate::app::view,
-            (640.0, 480.0),
-            rune::Env::new(true, 1.0),
-        );
-        app.set_system_reduced_motion(true);
-        app.frame(0.0);
-        app.frame(0.1);
-        assert!(app.find("studio-observation-open-vigil").is_some());
-        let (x, y) = app.find("studio-observation-jump-back").unwrap();
-        app.pointer_down(x, y);
-        app.pointer_up(x, y);
-        app.frame(0.2);
-        assert_eq!(app.state.workspace_route(), WorkspaceRoute::Vigil);
-        assert!(!app.state.studio_observation_open());
     }
 
     #[test]

@@ -186,7 +186,6 @@ pub(crate) fn view(
         .as_ref()
         .filter(|_| active_work_authorized(state))
         .and_then(|page| page.matched_total);
-    let warning_count = state.unreviewed_watch_warnings().count();
     let (health, tone) = crate::readiness_cards::connect_health(state);
     let failure = actionable_health(state)
         .find(|check| {
@@ -223,8 +222,6 @@ pub(crate) fn view(
         )
     } else if assistant_issue {
         Some(Button::new("Assistant settings").on_press(State::open_assistant_settings))
-    } else if warning_count > 0 {
-        Some(Button::new("Review warnings").on_press_tx(open_attention_inbox))
     } else if active_count.is_some_and(|count| count > 0) {
         Some(Button::new("Track jobs").on_press_tx(view_jobs))
     } else {
@@ -424,28 +421,9 @@ impl State {
 
 fn continue_working(state: &State, preferences: ViewPreferences, kit: &Kit) -> Option<El> {
     let mut cards = Vec::new();
-    if state.apps_supported() {
-        if let Some(app) = crate::bbk::listed_apps(&state.bbk.apps)
-            .into_iter()
-            .find(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
-        {
-            if let Some(session) = app.resume_session {
-                cards.push(
-                    Button::new("Resume BBK · Board")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(&icons::BBK)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            state.open_bbk(Some(session.clone()), tx)
-                        })
-                        .build(kit)
-                        .key("workstation-app-resume"),
-                );
-            }
-        }
-    }
-    if cards.len() < 3 && state.analysis_supported() {
+    if state.analysis_supported() {
         if let crate::app::Load::Ready(datasets) = &state.analysis.datasets {
-            for dataset in datasets.iter().take(3 - cards.len()) {
+            for dataset in datasets.iter().take(3) {
                 let key = dataset.key.clone();
                 cards.push(
                     Button::new(format!("{} · Dataset", dataset.title))
@@ -841,30 +819,6 @@ fn needs_attention(
             kit,
             move |state, tx| {
                 state.repair_analysis_import_from_workstation(revision, opener.clone(), tx)
-            },
-        ));
-    }
-    for warning in state
-        .unreviewed_watch_warnings()
-        .take(ATTENTION_PREVIEW_LIMIT - count)
-    {
-        count += 1;
-        let id = warning.id;
-        let opener = format!("workstation-attention-watch-{id}");
-        panel = panel.child(attention_row(
-            "Vigil finding",
-            "A security finding needs review.",
-            "Investigate",
-            opener.clone(),
-            StatusTone::Warn,
-            kit,
-            move |state, tx| {
-                if state
-                    .unreviewed_watch_warnings()
-                    .any(|warning| warning.id == id)
-                {
-                    state.open_retained_watch_observation(id, &opener, tx);
-                }
             },
         ));
     }

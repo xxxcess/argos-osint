@@ -618,7 +618,6 @@ impl State {
             return;
         }
         self.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Studio, tx);
-        self.close_bbk_data();
         self.data_catalog.analysis_opener = Some(CatalogOpener::Ingest);
         self.analysis.data = Some(DataPage::Import);
         self.analysis.import_generation = self.analysis.import_generation.wrapping_add(1);
@@ -812,7 +811,6 @@ impl State {
         }
         use crate::workspace_navigation::WorkspaceRoute;
         self.open_workspace_route(WorkspaceRoute::Studio, tx);
-        self.close_bbk_data();
         self.data_catalog.analysis_opener = Some(CatalogOpener::Dataset(key.clone()));
         self.analysis.data = Some(DataPage::Profile);
         self.select_analysis_dataset(key);
@@ -1796,7 +1794,6 @@ impl State {
             return;
         }
         self.navigate_destination(Page::Brain, tx);
-        self.close_bbk_data();
         self.data_catalog.analysis_opener = None;
         self.analysis.data = Some(DataPage::OpeningJob);
         self.analysis.clear_workspace();
@@ -2090,16 +2087,17 @@ mod tests {
     #[test]
     fn analysis_catalog_and_ribbon_render_at_both_sizes_with_assistant_off() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut catalog = runtime("apps", size);
+            let mut catalog = runtime("data-collections", size);
             catalog.update(|state, tx| {
-                state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Bbk, tx);
+                state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Studio, tx);
             });
             catalog.frame(0.5);
-            assert!(catalog.find("bbk-destination-heading").is_some());
-            assert!(
-                catalog.find("workstation-app-open").is_some(),
-                "BBK stays playable from its Work destination"
-            );
+            press(&mut catalog, "studio-source-bbk");
+            assert!(catalog.find("studio-bbk-data").is_some());
+            assert!(catalog.find("bbk-destination-heading").is_none());
+            assert!(catalog.find("workstation-app-open").is_none());
+            press(&mut catalog, "studio-bbk-back");
+            assert!(catalog.find("studio-source-bbk").is_some());
             for lens in Lens::ALL {
                 assert!(catalog
                     .find(&format!("analysis-app-{}-open", lens.id()))
@@ -3950,9 +3948,12 @@ mod tests {
     #[test]
     fn bbk_collection_opens_the_builtin_dataset_without_launching_a_game() {
         let mut runtime = runtime("data-collections", (1280.0, 800.0));
-        runtime.update(|state, _| assert!(state.seed_bbk_fixture("sessions")));
+        runtime.update(|state, tx| {
+            state.open_workspace_route(crate::workspace_navigation::WorkspaceRoute::Studio, tx);
+        });
         runtime.frame(0.5);
-        press(&mut runtime, "analysis-bbk-collection");
+        press(&mut runtime, "studio-source-bbk");
+        press(&mut runtime, "studio-bbk-dataset");
         assert!(matches!(
             runtime
                 .state

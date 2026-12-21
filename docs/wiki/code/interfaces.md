@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Usage](../concepts/usage.md)
 
-The native macOS and Linux x86_64 desktop uses the explicitly started Embedded companion over private IPC or connects to a separately operated Distributed gateway. Sidebar destinations share the selected backend's resources within the caller's permissions. A protected installation identifies workstation request origin and activity. The brand avatar opens Workstation Status. **Settings → General → Backend** shows backend details. Direct Docker Compose owns backend deployment. Venture, the six terminal clients and legacy `argos` are retired; installed-app and matching-hardware evidence remain separate.
+The native macOS and Linux x86_64 desktop uses the explicitly started Embedded companion over private IPC or connects to a separately operated Distributed gateway. Sidebar destinations share the selected backend's resources within the caller's permissions. A protected installation identifies workstation request origin and activity. Venture opens the independent [BBK and Vigil apps](suite.md) from **Applications**. Workstation Studio exposes authorized data from these sources. **Settings → General → Backend** shows backend details. Direct Docker Compose owns backend deployment. The six terminal clients and legacy `argos` are retired. Installed-app and matching-hardware evidence remain separate.
 
 | Surface | Source | Contract |
 | --- | --- | --- |

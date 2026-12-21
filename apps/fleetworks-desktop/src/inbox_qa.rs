@@ -244,7 +244,7 @@ enum Request {
     Settings,
     Update(QaSettingsUpdate),
     Submit(Box<QaTurnRequest>),
-    Latest { include_vigil: bool },
+    Latest,
     History,
     Events(QaEventQuery),
     Cancel(QaCancelRequest),
@@ -256,7 +256,7 @@ impl Request {
             Self::Settings => Kind::Settings,
             Self::Update(_) => Kind::Update,
             Self::Submit(_) => Kind::Submit,
-            Self::Latest { .. } => Kind::Latest,
+            Self::Latest => Kind::Latest,
             Self::History => Kind::History,
             Self::Events(_) => Kind::Events,
             Self::Cancel(_) => Kind::Cancel,
@@ -318,7 +318,6 @@ impl HistoryDirection {
 pub(crate) enum ExplainOrigin {
     Job,
     Analysis,
-    Vigil,
     Notification,
 }
 
@@ -663,17 +662,31 @@ impl InboxQa {
                 .is_some_and(|task| task.kind == Kind::Update)
     }
 
-    fn retired_analysis_source(&self, source: &ChatSourceReference) -> bool {
-        source.kind == ChatSourceKind::Job && self.retired_analysis_sources.contains(&source.id)
+    fn excluded_source(&self, source: &ChatSourceReference) -> bool {
+        source.kind == ChatSourceKind::VigilObservation
+            || (source.kind == ChatSourceKind::Job
+                && self.retired_analysis_sources.contains(&source.id))
+    }
+
+    fn excluded_turn(&self, turn: &QaTurn) -> bool {
+        // Also reject legacy responses which carried a citation without
+        // a source-scoped thread. Never republish them in general history.
+        turn.thread
+            .as_ref()
+            .and_then(QaThreadScope::source)
+            .is_some_and(|source| self.excluded_source(source))
+            || turn
+                .thinking_sources
+                .iter()
+                .any(|source| source.kind == ChatSourceKind::VigilObservation)
+            || turn
+                .findings
+                .iter()
+                .any(|finding| finding.source.kind == ChatSourceKind::VigilObservation)
     }
 
     fn adopt(&mut self, mut turn: Option<QaTurn>) {
-        if turn
-            .as_ref()
-            .and_then(|turn| turn.thread.as_ref())
-            .and_then(QaThreadScope::source)
-            .is_some_and(|source| self.retired_analysis_source(source))
-        {
+        if turn.as_ref().is_some_and(|turn| self.excluded_turn(turn)) {
             return;
         }
         if let (Some(old), Some(next)) = (&self.latest, &turn) {
@@ -724,6 +737,9 @@ impl InboxQa {
     }
 
     fn adopt_events(&mut self, mut page: QaEventPage) -> bool {
+        if self.excluded_turn(&page.turn) {
+            return false;
+        }
         let Some(previous) = self.latest.as_ref().filter(|previous| {
             previous.turn_id == page.turn.turn_id
                 && previous.thread == page.turn.thread
@@ -861,6 +877,7 @@ impl InboxQa {
         let mut seen = HashSet::new();
         self.history.turns = turns
             .into_iter()
+            .filter(|turn| !self.excluded_turn(turn))
             .take(QA_MAX_RETAINED_TURNS)
             .filter(|turn| {
                 turn.state.is_terminal()
@@ -1572,7 +1589,7 @@ impl State {
             || self.inbox_qa.source.as_ref().is_some_and(|source| {
                 matches!(
                     source.origin,
-                    SourceOrigin::Explain(ExplainOrigin::Analysis | ExplainOrigin::Vigil)
+                    SourceOrigin::Explain(ExplainOrigin::Analysis)
                 )
             })
     }
@@ -1599,82 +1616,13 @@ impl State {
                 .is_some_and(|source| self.can_ask_about_inbox_source(source))
     }
 
-    pub(crate) fn supports_vigil_assistant(&self) -> bool {
-        self.watch_supported()
-            && self.supports_inbox_threads()
-            && self.inbox_qa_supports(fleetworks_contracts::chat::QA_VIGIL_OBSERVATIONS_FEATURE)
-    }
-
     pub(crate) fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
-        if self.inbox_qa.retired_analysis_source(source) {
+        if self.inbox_qa.excluded_source(source) {
             return false;
-        }
-        if source.kind == ChatSourceKind::VigilObservation {
-            return self.supports_vigil_assistant()
-                && self.permission(Permission::SubmitInteractive)
-                && source
-                    .id
-                    .parse()
-                    .is_ok_and(|id| self.vigil_source_ready(id));
         }
         matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
             && self.permits_chat_source(source)
             && (source.kind != ChatSourceKind::Job || !self.triage_job_is_shared(&source.id))
-    }
-
-    pub(crate) fn ask_vigil_assistant(&mut self, id: u64, tx: &mut Tx) -> bool {
-        if !self.supports_vigil_assistant() {
-            return false;
-        }
-        let Ok(source) = ChatSourceReference::new(ChatSourceKind::VigilObservation, id.to_string())
-        else {
-            return false;
-        };
-        self.explain_selected_source(
-            &source,
-            &format!("Vigil observation #{id}"),
-            ExplainOrigin::Vigil,
-            None,
-            tx,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn vigil_assistant_matches(&self, id: u64) -> bool {
-        self.inbox.open
-            && self.inbox_qa.source.as_ref().is_some_and(|source| {
-                source.origin == SourceOrigin::Explain(ExplainOrigin::Vigil)
-                    && source.reference.kind == ChatSourceKind::VigilObservation
-                    && source.reference.id == id.to_string()
-                    && self
-                        .inbox_qa
-                        .selected_thread()
-                        .and_then(QaThreadScope::source)
-                        == Some(&source.reference)
-            })
-    }
-
-    fn owns_vigil_assistant(&self) -> bool {
-        self.inbox_qa
-            .source
-            .as_ref()
-            .is_some_and(|source| source.origin == SourceOrigin::Explain(ExplainOrigin::Vigil))
-    }
-
-    pub(crate) fn close_vigil_assistant(&mut self, tx: &mut Tx) {
-        if self.owns_vigil_assistant() {
-            self.set_inbox_thread(QaThreadScope::General, None, None, self.clock);
-            self.close_inbox(tx);
-        }
-    }
-
-    pub(crate) fn hide_vigil_assistant_on_navigation(&mut self) {
-        if self.watch.visible() && self.owns_vigil_assistant() {
-            self.set_inbox_thread(QaThreadScope::General, None, None, self.clock);
-            self.inbox.close();
-            self.inbox_qa.reset_transcript_view();
-            self.inbox_qa.close_thread_list();
-        }
     }
 
     #[cfg(test)]
@@ -1877,14 +1825,11 @@ impl State {
         }
         let opened_here = !self.inbox.open
             && (matches!(origin, ExplainOrigin::Job | ExplainOrigin::Analysis)
-                && source.kind == ChatSourceKind::Job
-                || origin == ExplainOrigin::Vigil
-                    && source.kind == ChatSourceKind::VigilObservation)
+                && source.kind == ChatSourceKind::Job)
             && !self.has_active_confirmation();
         if opened_here {
             let opener = match origin {
                 ExplainOrigin::Analysis => crate::analysis::ASK_PRODUCT,
-                ExplainOrigin::Vigil => crate::watch::ASK_VIGIL,
                 _ => crate::activity_triage::JOB_EXPLAIN,
             };
             self.open_inbox_from(opener);
@@ -1926,8 +1871,7 @@ impl State {
                 tx.focus(inbox::CLOSE_TOGGLE, tx.focus_visible());
             }
         }
-        if !self.guided_inbox() && !matches!(origin, ExplainOrigin::Analysis | ExplainOrigin::Vigil)
-        {
+        if !self.guided_inbox() && !matches!(origin, ExplainOrigin::Analysis) {
             self.inbox_qa.queued_explanation = Some(source.clone());
             self.submit_queued_inbox_explanation(tx);
         }
@@ -1972,29 +1916,13 @@ impl State {
         }
     }
 
-    fn vigil_submission_allowed(&self, source: &ChatSourceReference) -> bool {
-        source.kind != ChatSourceKind::VigilObservation
-            || (self.general_assistant_inline()
-                && self.can_ask_about_inbox_source(source)
-                && self
-                    .inbox_qa
-                    .selected_thread()
-                    .and_then(QaThreadScope::source)
-                    == Some(source)
-                && self
-                    .inbox_qa
-                    .source
-                    .as_ref()
-                    .is_some_and(|selected| selected.reference == *source))
-    }
-
     pub(crate) fn can_send_inbox_qa(&self) -> bool {
         self.inbox_qa_visible()
             && self
                 .inbox_qa
                 .selected_thread()
                 .and_then(QaThreadScope::source)
-                .is_none_or(|source| self.vigil_submission_allowed(source))
+                .is_none_or(|source| !self.inbox_qa.excluded_source(source))
             && !self.inbox.transcript_collapsed
             && self.permission(Permission::SubmitInteractive)
             && self.inbox_generator_ready()
@@ -2243,9 +2171,7 @@ impl State {
             return changed;
         }
         let request = if qa.resume {
-            Some(Request::Latest {
-                include_vigil: self.supports_vigil_assistant(),
-            })
+            Some(Request::Latest)
         } else if let Some(pending) = &qa.pending {
             generator_ready.then(|| Request::Submit(Box::new(pending.request.clone())))
         } else if self.inbox.open
@@ -2989,7 +2915,7 @@ impl State {
         if request
             .source
             .as_ref()
-            .is_some_and(|source| !self.vigil_submission_allowed(source))
+            .is_some_and(|source| self.inbox_qa.excluded_source(source))
         {
             return false;
         }
@@ -3133,11 +3059,7 @@ impl GatewayEffects {
                     Reply::Update(client.update_qa_settings(&request).await)
                 }
                 Request::Submit(request) => Reply::Submit(client.submit_qa_turn(&request).await),
-                Request::Latest { include_vigil } => Reply::Latest(if include_vigil {
-                    client.latest_vigil_qa_turn().await
-                } else {
-                    client.latest_qa_turn().await
-                }),
+                Request::Latest => Reply::Latest(client.latest_qa_turn().await),
                 Request::History => Reply::History(client.qa_history().await),
                 Request::Events(request) => Reply::Events(client.qa_events(&request).await),
                 Request::Cancel(request) => Reply::Cancel(client.cancel_qa_turn(&request).await),
@@ -3673,24 +3595,6 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                         .font(kit.ty.text_xsmall)
                                         .color(kit.c.text_muted)
                                         .wrap_anywhere(),
-                                )
-                                .children(
-                                    (kind == ChatSourceKind::VigilObservation)
-                                        .then(|| finding.source.id.parse::<u64>().ok())
-                                        .flatten()
-                                        .map(|id| {
-                                            let key = format!("inbox-qa-citation-open-{index}");
-                                            let opener = key.clone();
-                                            rune_kit::Button::new("Open Vigil evidence")
-                                                .variant(rune_kit::ButtonVariant::Ghost)
-                                                .on_press_tx(move |state: &mut State, tx| {
-                                                    state.open_retained_watch_observation(
-                                                        id, &opener, tx,
-                                                    );
-                                                })
-                                                .build(kit)
-                                                .key(key)
-                                        }),
                                 );
                             if group_index > 0 {
                                 item.pt(6.0)
@@ -4261,7 +4165,6 @@ fn explanation_preview(
     let (glyph, glyph_key) = match origin {
         ExplainOrigin::Job => (&icons::JOBS, "inbox-qa-explain-job-icon"),
         ExplainOrigin::Analysis => (&icons::JOBS, "inbox-qa-explain-analysis-icon"),
-        ExplainOrigin::Vigil => (&icons::WATCH, "inbox-qa-explain-vigil-icon"),
         ExplainOrigin::Notification => (&icons::INBOX, "inbox-qa-explain-inbox-icon"),
     };
     let kind = if origin == ExplainOrigin::Analysis {
@@ -7038,7 +6941,7 @@ mod tests {
             assert_eq!(source.id, JOB_ID);
             let expected = match origin {
                 ExplainOrigin::Job => "How far along is it?",
-                ExplainOrigin::Analysis | ExplainOrigin::Vigil => {
+                ExplainOrigin::Analysis => {
                     unreachable!("this fixture covers legacy sources")
                 }
                 ExplainOrigin::Notification => "What happened with this job?",

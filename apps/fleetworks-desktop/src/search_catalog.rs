@@ -57,7 +57,7 @@ impl State {
     pub(crate) fn actor_search_open(&self) -> bool {
         self.page == Page::Brain
             && self.actor_catalog_open
-            && !self.bbk.data_open
+            && !self.studio_app_data_open()
             && (self.analysis.data.is_none()
                 || matches!(self.workspace_destination, Some(WorkspaceRoute::Actors)))
     }

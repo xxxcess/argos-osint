@@ -512,6 +512,7 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferen
         (width - 102.0 - aside - 16.0) * 0.5
     };
     let mut header = rune::row()
+        .key("venture-header")
         .gap(10.0)
         .padding(12.0)
         .pl(cx.titlebar_inset() + 14.0)
@@ -536,7 +537,8 @@ pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit, prefs: ViewPreferen
             State::return_to_workstation,
         ))
         .child(rune::el().grow(1.0).window_drag());
-    if !compact {
+    header = header.child(crate::app::host_pulse(state, kit, prefs, width >= 800.0));
+    if !compact && state.connected() {
         for (label, reading) in ["CPU", "Memory", "Disk"]
             .into_iter()
             .zip(state.host_resource_readings())

@@ -29,7 +29,6 @@ pub(crate) enum Command {
     Actor(String, u64),
     Job(String),
     Finding(FindingRef),
-    Observation(u64),
     OpenActorMaintenance,
     SetupGateway,
     OpenSettings,
@@ -47,7 +46,7 @@ impl Entry {
     fn record(command: Command, qualifier: &'static str, label: impl Into<String>) -> Self {
         Self {
             command,
-            group: "Runs & Observations",
+            group: "Records",
             label: label.into(),
             qualifier,
         }
@@ -184,17 +183,24 @@ impl State {
         let mut records = Vec::new();
         if self.analysis_supported() {
             if let Load::Ready(datasets) = &self.analysis.datasets {
-                records.extend(datasets.iter().take(MAX_RECORDS_PER_SOURCE).map(|dataset| {
-                    Entry::record(
-                        Command::Dataset(dataset.key.clone()),
-                        "Dataset",
-                        &dataset.title,
-                    )
-                }));
+                records.extend(
+                    datasets
+                        .iter()
+                        .filter(|dataset| !matches!(dataset.key, DatasetKey::Bbk { .. }))
+                        .take(MAX_RECORDS_PER_SOURCE)
+                        .map(|dataset| {
+                            Entry::record(
+                                Command::Dataset(dataset.key.clone()),
+                                "Dataset",
+                                &dataset.title,
+                            )
+                        }),
+                );
             }
             records.extend(
                 self.studio_finding_targets()
                     .into_iter()
+                    .filter(|(finding, _)| !matches!(finding.dataset, DatasetKey::Bbk { .. }))
                     .take(MAX_RECORDS_PER_SOURCE)
                     .map(|(finding, title)| {
                         Entry::record(Command::Finding(finding), "Finding", title)
@@ -237,17 +243,6 @@ impl State {
                     }),
             );
         }
-        records.extend(
-            self.unreviewed_watch_warnings()
-                .take(MAX_RECORDS_PER_SOURCE)
-                .map(|observation| {
-                    Entry::record(
-                        Command::Observation(observation.id),
-                        "Vigil",
-                        format!("Observation #{}", observation.id),
-                    )
-                }),
-        );
         records
     }
 
@@ -349,11 +344,6 @@ impl State {
                 self.open_job(&id);
             }
             Command::Finding(finding) => self.open_studio_finding(finding, tx),
-            Command::Observation(id) => {
-                if self.investigate_watch_warning(id, &opener, tx) {
-                    self.set_workspace_return(from, opener);
-                }
-            }
         }
     }
 
@@ -587,7 +577,9 @@ mod tests {
         let all = entries(true);
         for connected in [false, true] {
             assert_eq!(labels(&filter(entries(connected), "Act"))[0], "Actors");
-            assert!(filter(entries(connected), "roles").is_empty());
+            for query in ["roles", "vigil", "bbk"] {
+                assert!(filter(entries(connected), query).is_empty());
+            }
         }
         assert_eq!(
             labels(&filter(all.clone(), "actor maintenance"))[0],
@@ -601,6 +593,30 @@ mod tests {
             ["Actors"]
         );
         assert!(filter(all, "navigation nonsense").is_empty());
+    }
+
+    #[test]
+    fn app_datasets_are_only_listed_in_studio() {
+        use fleetworks_contracts::analysis::{DatasetRef, DATASET_ANALYSIS_FEATURE};
+
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .features
+            .push(DATASET_ANALYSIS_FEATURE.to_owned());
+        let dataset =
+            |key, name: &str| DatasetRef::new(key, name.to_owned(), "v1".into(), vec!["id".into()]);
+        state.analysis.datasets = Load::Ready(vec![
+            dataset(DatasetKey::Bbk { session_id: None }, "Battle history"),
+            dataset(DatasetKey::Actors, "Actor catalog"),
+        ]);
+        let records = state.command_records();
+        assert!(labels(&records).contains(&"Actor catalog"));
+        assert!(!labels(&records).contains(&"Battle history"));
     }
 
     #[test]

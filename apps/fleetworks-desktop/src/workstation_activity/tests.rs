@@ -264,7 +264,8 @@ fn activity_scroll_appends_five_then_the_remaining_older_rows() {
 #[test]
 fn tab_from_search_reveals_the_first_event_below_the_toolbar() {
     let mut state = activity_fixture(3, Source::Connection);
-    assert!(state.seed_bbk_fixture("workstation"));
+    state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+    state.page = crate::app::Page::Workstation;
     let mut runtime = status_runtime(state, (640.0, 480.0));
     runtime.set_full_keyboard_access(false);
     click_search(&mut runtime);

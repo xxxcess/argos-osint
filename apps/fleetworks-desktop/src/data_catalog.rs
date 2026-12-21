@@ -29,7 +29,6 @@ pub(crate) const FILTER: &str = "data-name-filter";
 #[cfg(test)]
 pub(crate) const FILTER_INPUT: &str = "data-name-filter/value/input";
 pub(crate) const INGEST: &str = "analysis-data-ingest";
-pub(crate) const VIGIL_COLLECTION: &str = "watch-collection";
 const SCROLL: &str = "data-catalog-scroll";
 
 pub(crate) enum CatalogOpener {
@@ -61,12 +60,6 @@ fn matches_name(name: &str, filter: &str) -> bool {
     filter.is_empty() || name.to_lowercase().contains(filter)
 }
 
-fn matches_vigil(filter: &str) -> bool {
-    ["Vigil", "Watch", "Watcher"]
-        .into_iter()
-        .any(|name| matches_name(name, filter))
-}
-
 fn csv_datasets(state: &State) -> impl Iterator<Item = (&str, &DatasetRef)> {
     let datasets = match &state.analysis.datasets {
         Load::Ready(datasets) if state.analysis_supported() => datasets.as_slice(),
@@ -92,9 +85,7 @@ impl State {
     pub(crate) fn data_catalog_open(&self) -> bool {
         self.page == Page::Brain
             && !self.actor_catalog_open
-            && !self.bbk.data_open
-            && !self.watch.visible()
-            && !self.studio_observation_open()
+            && !self.studio_app_data_open()
             && !self.analysis_product_visible()
             && (!self.analysis_supported() || self.analysis.data.is_none())
             && self.workspace_route() == WorkspaceRoute::Studio
@@ -107,10 +98,8 @@ impl State {
             Some(CatalogOpener::Dataset(DatasetKey::Actors)) if matches_name("Actors", &filter) => {
                 Some(ACTOR_CATALOG_TRIGGER.to_owned())
             }
-            Some(CatalogOpener::Dataset(DatasetKey::Bbk { .. }))
-                if self.apps_supported() && matches_name("BBK", &filter) =>
-            {
-                Some(crate::bbk_timeline::BBK_COLLECTION_TRIGGER.to_owned())
+            Some(CatalogOpener::Dataset(DatasetKey::Bbk { .. })) if self.studio_bbk_supported() => {
+                Some("studio-source-bbk".to_owned())
             }
             Some(CatalogOpener::Dataset(DatasetKey::Csv { id })) => csv_datasets(self)
                 .any(|(candidate, dataset)| {
@@ -127,17 +116,6 @@ impl State {
             tx.focus(FILTER, tx.focus_visible());
         }
     }
-
-    pub(crate) fn restore_watch_collection(&self, tx: &mut Tx) {
-        let filter = self.data_catalog.filter.text.trim().to_lowercase();
-        if self.watch_supported() && matches_vigil(&filter) {
-            tx.scroll_to_y(SCROLL, self.data_catalog.scroll.get());
-            tx.focus(VIGIL_COLLECTION, tx.focus_visible());
-        } else {
-            tx.scroll_into_view(FILTER);
-            tx.focus(FILTER, tx.focus_visible());
-        }
-    }
 }
 
 pub(crate) fn studio_catalog(
@@ -148,8 +126,6 @@ pub(crate) fn studio_catalog(
 ) -> El {
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
     let actors = matches_name("Actors", &filter);
-    let bbk = state.apps_supported() && matches_name("BBK", &filter);
-    let watch = state.watch_supported() && matches_vigil(&filter);
     let can_ingest = state.analysis_can_import();
     let toolbar = rune::row()
         .w_full()
@@ -255,28 +231,13 @@ pub(crate) fn studio_catalog(
         );
     }
 
-    if actors || bbk || watch {
-        let collections =
-            avatar_grid("Data collections")
-                .children(actors.then(|| {
-                    collection_card(actors_avatar(kit), "Actor records", preferences, kit)
-                }))
-                .children(bbk.then(|| {
-                    collection_card(
-                        crate::bbk_timeline::collection_avatar(kit),
-                        "Game sessions",
-                        preferences,
-                        kit,
-                    )
-                }))
-                .children(watch.then(|| {
-                    collection_card(
-                        crate::watch::collection(kit),
-                        "Retained observations",
-                        preferences,
-                        kit,
-                    )
-                }));
+    if actors {
+        let collections = avatar_grid("Data collections").child(collection_card(
+            actors_avatar(kit),
+            "Actor records",
+            preferences,
+            kit,
+        ));
         catalog = catalog.child(section(
             "data-collections",
             "Source collections",

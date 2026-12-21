@@ -490,7 +490,7 @@ jobs:
             --script-expect-key setup-connected-distributed-advanced-collapsed=backend-readiness-checks \
             --size 1280x800 --size 640x480 --scale 1
 
-      - name: Capture BBK app views (Lavapipe)
+      - name: Capture Applications and read-only Studio data (Lavapipe)
         if: inputs.capture-ui
         env:
           LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
@@ -503,41 +503,13 @@ jobs:
             export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
             export VK_DRIVER_FILES="$LAVAPIPE_ICD"
           fi
-          python3 scripts/fleetworks_verify.py timed --phase linux-native-bbk-fixtures -- \
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-studio-data -- \
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
-            --output "$RUNNER_TEMP/linux-native-evidence/ui/bbk" \
-            --scene bbk-workstation-apps \
-            --scene bbk-apps \
-            --scene bbk-apps-starting \
-            --scene bbk-setup \
-            --scene bbk-v4-setup \
-            --scene bbk-v4-noon \
-            --scene bbk-v4-midnight \
-            --scene bbk-v4-timeline \
-            --scene bbk-studio-why --scene bbk-studio-alternative --scene bbk-studio-unavailable \
-            --scene bbk-studio-laboratory --scene bbk-studio-results \
-            --scene bbk-game \
-            --scene bbk-trace \
-            --scene bbk-confirm \
-            --scene bbk-target \
-            --scene bbk-autopilot \
-            --scene bbk-hidden-bomb-p2 \
-            --scene bbk-ghost-entry \
-            --scene bbk-sessions \
-            --scene bbk-timeline \
-            --scene bbk-showcase \
-            --scene bbk-autopilot-io \
-            --scene bbk-autopilot-io-route \
-            --scene bbk-autopilot-execute \
-            --scene bbk-autopilot-published \
-            --scene bbk-autopilot-fallback \
-            --scene bbk-autopilot-opponent \
-            --scene bbk-autopilot-expanded \
-            --scene bbk-turn-transition \
-            --scene bbk-ghost-acquired \
-            --scene bbk-finished \
-            --scene bbk-autopilot-io-timeline \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/studio-data" \
+            --scene venture-applications --scene venture-vigil --scene venture-bbk \
+            --scene venture-bundled --scene venture-bundled-installed \
+            --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
             --size 1280x800 --size 640x480 --scale 1
 
       - name: Capture Dataset Intelligence views (Lavapipe)
@@ -557,19 +529,9 @@ jobs:
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
             --output "$RUNNER_TEMP/linux-native-evidence/ui/analysis" \
-            --scene watch-app \
-            --scene watch-files \
-            --scene watch-network \
-            --scene watch-investigation \
-            --scene watch-graph \
-            --scene watch-studio \
-            --scene watch-replay \
-            --scene watch-tools \
-            --scene watch-settings \
             --scene analysis-data-collections \
             --scene analysis-import \
             --scene analysis-profile \
-            --scene analysis-apps \
             --scene analysis-spectrum \
             --scene analysis-sentinel \
             --scene analysis-resolve \
@@ -622,13 +584,7 @@ jobs:
             --scene analysis-exploration-explore --scene analysis-exploration-verify \
             --scene analysis-studio-assistant --scene analysis-studio-explore \
             --scene analysis-product-text-review --scene analysis-product-spectrum-projection \
-            --scene watch-replay --scene bbk-studio-why --scene watch-studio --scene watch-graph \
-            --script "watch-replay=$scripts/guided-vigil.json" \
-            --script-expect-key watch-replay=guided-review \
-            --script "watch-studio=$scripts/guided-vigil.json" \
-            --script-expect-key watch-studio=guided-review \
-            --script "watch-graph=$scripts/guided-vigil.json" \
-            --script-expect-key watch-graph=guided-review
+            --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation
 
           sizes=(--size 1364x1024 --size 1280x800 --size 640x480)
           capture_guided_views histogram "${sizes[@]}" \

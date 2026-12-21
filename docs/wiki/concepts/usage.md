@@ -32,7 +32,7 @@ With Embedded connected, choose **Data → Ingest CSV** to add a supported sourc
 
 ## Vigil security awareness
 
-Open **Vigil** from **Workstation Status → Apps** on a registered Embedded workstation. Inspect the source coverage and select **Start Vigil** when you want to observe the selected folder and other permitted sources. Open retained findings through **Data → Collections** and investigation controls through **Tools**. Collection requires a separate start action. Stopping the companion or losing a valid registration stops collection, and restart requires a fresh opt-in. [Vigil scope](../code/watch.md)
+Open **Applications → Vigil** on a registered Embedded workstation. Review coverage, choose **Start Vigil** and confirm the scope. Losing registration or stopping the companion stops collection. Restart requires fresh consent. Review retained evidence in Vigil Studio. Venture’s **Studio** also offers authorized observations for analysis. [Vigil scope](../code/watch.md)
 
 ## State and recovery
 
@@ -40,4 +40,4 @@ Acceptance means queued, not completed. Unknown outcomes retain the original req
 
 The protected installation retains settings, credential references and unresolved journals. Existing child folders are historical and remain intact; backend deployment files/stores have separate ownership. [Identity](../code/native-workspaces.md) · [Storage](../code/storage.md)
 
-Venture, terminal clients and legacy `argos` are [retired](../../archive/cli-retirement.md). Their records are historical, not startup instructions.
+The terminal clients and legacy `argos` are [retired](../../archive/cli-retirement.md). Their records are historical, not startup instructions.

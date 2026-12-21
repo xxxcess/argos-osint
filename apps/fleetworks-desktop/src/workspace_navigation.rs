@@ -12,8 +12,6 @@ pub(crate) enum WorkspaceRoute {
     Today,
     Inbox,
     Studio,
-    Vigil,
-    Bbk,
     Actors,
     Jobs,
     Tools,
@@ -23,13 +21,7 @@ pub(crate) enum WorkspaceRoute {
 }
 
 impl WorkspaceRoute {
-    pub(crate) const WORK: [Self; 5] = [
-        Self::Today,
-        Self::Inbox,
-        Self::Studio,
-        Self::Vigil,
-        Self::Bbk,
-    ];
+    pub(crate) const WORK: [Self; 3] = [Self::Today, Self::Inbox, Self::Studio];
     pub(crate) const LIBRARY: [Self; 1] = [Self::Actors];
     pub(crate) const SYSTEM: [Self; 3] = [Self::Jobs, Self::Tools, Self::Vault];
 
@@ -37,8 +29,6 @@ impl WorkspaceRoute {
         match self {
             Self::Today | Self::Inbox | Self::Assistant => Page::Workstation,
             Self::Studio | Self::Actors => Page::Brain,
-            Self::Vigil => Page::Watch,
-            Self::Bbk => Page::Bbk,
             Self::Jobs => Page::Jobs,
             Self::Tools => Page::Tools,
             Self::Roles => Page::Models,
@@ -50,8 +40,6 @@ impl WorkspaceRoute {
         match page {
             Page::Workstation | Page::Workspaces | Page::Profile => Self::Today,
             Page::Brain | Page::Seed => Self::Studio,
-            Page::Watch => Self::Vigil,
-            Page::Bbk => Self::Bbk,
             Page::Jobs => Self::Jobs,
             Page::Tools => Self::Tools,
             Page::Models => Self::Roles,
@@ -64,8 +52,6 @@ impl WorkspaceRoute {
             Self::Today => "Today",
             Self::Inbox => "Inbox",
             Self::Studio => "Studio",
-            Self::Vigil => "Vigil",
-            Self::Bbk => "BBK",
             Self::Actors => "Actors",
             Self::Jobs => "Jobs",
             Self::Tools => "Tools",
@@ -80,8 +66,6 @@ impl WorkspaceRoute {
             Self::Today => "today",
             Self::Inbox => "inbox",
             Self::Studio => "studio",
-            Self::Vigil => "vigil",
-            Self::Bbk => "bbk",
             Self::Actors => "actors",
             Self::Jobs => "jobs",
             Self::Tools => "tools",
@@ -105,7 +89,7 @@ impl WorkspaceRoute {
         Self::WORK
             .iter()
             .position(|route| *route == self)
-            .map(|index| ['1', '2', '3', '4', '5'][index])
+            .map(|index| ['1', '2', '3'][index])
     }
 
     pub(crate) fn shortcut_hint(self) -> String {
@@ -174,26 +158,15 @@ impl State {
         self.workspace_destination
             .filter(|route| route.page() == self.page)
             .unwrap_or_else(|| {
-                if self.page == Page::Brain {
-                    if self.actor_catalog_open {
-                        return WorkspaceRoute::Actors;
-                    }
-                    if self.analysis.data.is_some() {
-                        return WorkspaceRoute::Studio;
-                    }
-                    if self.bbk.data_open {
-                        return WorkspaceRoute::Bbk;
-                    }
+                if self.page == Page::Brain && self.actor_catalog_open {
+                    WorkspaceRoute::Actors
+                } else {
+                    WorkspaceRoute::from_page(self.page)
                 }
-                WorkspaceRoute::from_page(self.page)
             })
     }
 
     pub(crate) fn open_workspace_route(&mut self, route: WorkspaceRoute, tx: &mut Tx) {
-        if self.handoff_app(route, None) {
-            self.workspace_areas_open = false;
-            return;
-        }
         let from_areas = self.workspace_areas_open;
         let nav_key = format!("nav-{}", route.key());
         let from_sidebar = tx.focused() == Some(nav_key.as_str());
@@ -217,8 +190,6 @@ impl State {
             }
             match route {
                 WorkspaceRoute::Actors => self.open_actor_catalog_from_library(tx),
-                WorkspaceRoute::Vigil => self.open_vigil_destination(tx),
-                WorkspaceRoute::Bbk => self.open_bbk_destination(tx),
                 WorkspaceRoute::Assistant => self.open_general_assistant_route(tx),
                 WorkspaceRoute::Studio => {
                     self.refresh_studio_workspace();
@@ -243,13 +214,20 @@ impl State {
         if !self.fixture {
             return false;
         }
-        let route = match route {
+        // Older review scenes used the app names as destination IDs.
+        let destination = match route {
             "inbox" => WorkspaceRoute::Inbox,
-            "vigil" => WorkspaceRoute::Vigil,
+            "studio" | "vigil" | "watch" | "bbk" => WorkspaceRoute::Studio,
             "assistant" => WorkspaceRoute::Assistant,
             _ => return false,
         };
-        self.open_workspace_route(route, &mut Tx::default());
+        let mut tx = Tx::default();
+        self.open_workspace_route(destination, &mut tx);
+        match route {
+            "vigil" | "watch" => self.open_studio_vigil(&mut tx),
+            "bbk" => self.open_studio_bbk(&mut tx),
+            _ => {}
+        }
         true
     }
 
@@ -276,6 +254,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_review_destinations_resolve_to_studio_without_launching_an_app() {
+        for key in ["bbk", "vigil", "watch"] {
+            let mut state = State::fixture();
+            state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+            assert!(state.fixture_open_review_workspace(key));
+            if key == "bbk" {
+                assert!(state.studio_app_data_open());
+            }
+            assert_eq!(state.workspace_route(), WorkspaceRoute::Studio);
+            assert_eq!(state.page, Page::Brain);
+            assert!(!state.venture.open);
+            assert!(state.intents.is_empty());
+        }
+    }
 
     #[test]
     fn inspector_splits_only_when_the_actual_content_fits() {

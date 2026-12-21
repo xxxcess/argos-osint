@@ -4,7 +4,6 @@
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::watch::Access;
 use fleetworks_contracts::watch::Action;
-use fleetworks_contracts::watch::Command;
 use fleetworks_contracts::watch::Decision;
 use fleetworks_contracts::watch::Hour;
 use fleetworks_contracts::watch::Kind;
@@ -12,7 +11,6 @@ use fleetworks_contracts::watch::Observation;
 use fleetworks_contracts::watch::Snapshot;
 use fleetworks_contracts::watch::WATCH_FEATURE;
 
-use super::Screen;
 use super::WatchState;
 use crate::app::State;
 
@@ -181,18 +179,6 @@ impl State {
         if !self.fixture {
             return;
         }
-        let screen = match scene {
-            "app" | "off" | "denied" | "stale" => Screen::Warnings,
-            "files" => Screen::Files,
-            "network" => Screen::Network,
-            "investigation" | "missing-evidence" => Screen::Investigation,
-            "graph" => Screen::Graph,
-            "studio" | "studio-finding" => Screen::Studio,
-            "replay" => Screen::Replay,
-            "tools" => Screen::Tools,
-            "settings" => Screen::Settings,
-            _ => return,
-        };
         self.backend_kind = fleetworks_workstation::native::BackendKind::Local;
         self.advertise_watch_fixture();
         self.local_backend.state_dir = Some("/fixture/disposable-workstation".into());
@@ -216,75 +202,9 @@ impl State {
                 .retain(|record| ![9, 10].contains(&record.id));
         }
         self.watch = WatchState {
-            screen: Some(screen),
             scope: self.registration.context.clone(),
-            selected: (scene == "studio-finding"
-                || matches!(
-                    screen,
-                    Screen::Investigation | Screen::Graph | Screen::Replay | Screen::Tools
-                ))
-            .then_some(21),
             snapshot: Some(snapshot),
-            received_at: Some(if scene == "stale" {
-                -super::STALE_SECONDS
-            } else {
-                self.clock
-            }),
             ..Default::default()
         };
-        if scene == "studio-finding" {
-            self.watch.return_path.push(super::ReturnPoint {
-                screen: Screen::Investigation,
-                selected: Some(21),
-                offset: 0,
-                scroll: 0.0,
-                opener: "watch-open-studio".into(),
-            });
-        }
-        self.page = screen.page();
-    }
-}
-
-impl WatchState {
-    pub(super) fn simulate(&mut self, command: Command, now: f64) {
-        let snapshot = self.snapshot.get_or_insert_with(sample);
-        self.received_at = Some(now);
-        self.result = None;
-        match command {
-            Command::WindowPulse { .. }
-            | Command::WindowStop { .. }
-            | Command::WindowRefresh
-            | Command::WindowLookup { .. }
-            | Command::Status => {}
-            Command::WindowStart { .. } | Command::Start => {
-                if !snapshot.enabled {
-                    snapshot.session_after_id =
-                        Some(snapshot.observations.last().map_or(0, |row| row.id));
-                    snapshot.enabled = true;
-                }
-            }
-            Command::Stop => {
-                snapshot.session_after_id = None;
-                snapshot.enabled = false;
-                snapshot.status = "Monitoring off".into();
-            }
-            Command::Configure { access } => snapshot.access = access,
-            Command::Review { id, reviewed } => {
-                if let Some(record) = snapshot
-                    .observations
-                    .iter_mut()
-                    .find(|record| record.id == id)
-                {
-                    record.reviewed = reviewed;
-                }
-            }
-            Command::Lookup { .. } | Command::Refresh => {
-                self.result =
-                    Some("Preview complete. Synthetic scenes make no provider requests.".into())
-            }
-            Command::Run { id, action } => {
-                self.result = Some(format!("{} · simulated check for #{id}", action.label()))
-            }
-        }
     }
 }

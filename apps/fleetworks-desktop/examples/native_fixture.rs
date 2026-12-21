@@ -3,7 +3,6 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native {
     mod appearance_scenes;
-    mod bbk_scenes;
     mod connection_profile_scenes;
     mod job_action_scenes;
     mod jobs_scenes;
@@ -1608,11 +1607,6 @@ mod native {
                 ("analysis-product-spectrum-projection", |state| {
                     analysis_scene(state, "product-spectrum-projection-selected")
                 }),
-                // Preserve hosted scene selectors for direct destinations.
-                ("analysis-apps", |state| {
-                    analysis_scene(state, "apps");
-                    state.page = Page::Bbk;
-                }),
                 ("analysis-spectrum", |state| {
                     analysis_scene(state, "spectrum")
                 }),
@@ -1655,128 +1649,25 @@ mod native {
                 }),
                 ("revamp-inbox", |state| {
                     readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("investigation");
                     state.seed_inbox_drawer_fixture();
                     assert!(state.fixture_open_review_workspace("inbox"));
-                }),
-                ("revamp-vigil", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("investigation");
-                    assert!(state.fixture_open_review_workspace("vigil"));
                 }),
                 ("revamp-assistant", |state| {
                     inbox_qa_general_starters(state);
                     assert!(state.fixture_open_review_workspace("assistant"));
                 }),
-                ("watch-app", |state| {
+                ("studio-vigil-data", |state| {
                     readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("app");
+                    state.seed_studio_vigil_fixture(false);
                 }),
-                ("watch-off", |state| {
+                ("studio-vigil-observation", |state| {
                     readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("off");
+                    state.seed_studio_vigil_fixture(true);
                 }),
-                ("watch-denied", |state| {
+                ("studio-bbk-data", |state| {
                     readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("denied");
+                    state.seed_studio_bbk_fixture();
                 }),
-                ("watch-stale", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("stale");
-                }),
-                ("watch-files", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("files");
-                }),
-                ("watch-network", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("network");
-                }),
-                ("watch-investigation", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("investigation");
-                }),
-                ("watch-missing-evidence", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("missing-evidence");
-                }),
-                ("watch-graph", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("graph");
-                }),
-                ("watch-studio", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("studio");
-                }),
-                ("watch-studio-finding", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("studio-finding");
-                }),
-                ("watch-replay", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("replay");
-                }),
-                ("watch-tools", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("tools");
-                }),
-                ("watch-settings", |state| {
-                    readiness_scenes::embedded_status_checks(state);
-                    state.seed_watch_fixture("settings");
-                }),
-                ("bbk-workstation-apps", |state| {
-                    bbk_scenes::workstation_apps(state);
-                    state.page = Page::Bbk;
-                }),
-                ("bbk-apps", |state| {
-                    bbk_scenes::workstation_apps(state);
-                    state.page = Page::Bbk;
-                }),
-                ("bbk-apps-starting", |state| {
-                    bbk_scenes::apps_starting(state);
-                    state.page = Page::Bbk;
-                }),
-                ("bbk-setup", bbk_scenes::setup),
-                ("bbk-v4-setup", bbk_scenes::simulation_setup),
-                ("bbk-v4-noon", bbk_scenes::simulation_noon),
-                ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
-                ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
-                ("bbk-studio-replay", bbk_scenes::studio_replay),
-                ("bbk-studio-why", bbk_scenes::studio_why),
-                ("bbk-studio-long-name", bbk_scenes::studio_long_name),
-                ("bbk-studio-alternative", bbk_scenes::studio_alternative),
-                ("bbk-studio-unavailable", bbk_scenes::studio_unavailable),
-                ("bbk-studio-laboratory", bbk_scenes::studio_laboratory),
-                ("bbk-studio-results", bbk_scenes::studio_results),
-                (
-                    "bbk-v4-player-timeline",
-                    bbk_scenes::simulation_player_timeline,
-                ),
-                ("bbk-v4-public", bbk_scenes::simulation_public),
-                ("bbk-game", bbk_scenes::game),
-                ("bbk-trace", bbk_scenes::trace),
-                ("bbk-confirm", bbk_scenes::confirm),
-                ("bbk-target", bbk_scenes::target),
-                ("bbk-autopilot", bbk_scenes::autopilot),
-                ("bbk-hidden-bomb-p2", bbk_scenes::hidden_bomb_p2),
-                ("bbk-ghost-entry", bbk_scenes::ghost_entry),
-                ("bbk-sessions", bbk_scenes::sessions),
-                ("bbk-timeline", bbk_scenes::timeline),
-                ("bbk-showcase", bbk_scenes::showcase),
-                ("bbk-autopilot-io", bbk_scenes::autopilot_io),
-                ("bbk-autopilot-io-route", bbk_scenes::autopilot_io_route),
-                ("bbk-autopilot-execute", bbk_scenes::autopilot_execute),
-                ("bbk-autopilot-published", bbk_scenes::autopilot_published),
-                ("bbk-autopilot-fallback", bbk_scenes::autopilot_fallback),
-                ("bbk-autopilot-opponent", bbk_scenes::autopilot_opponent),
-                ("bbk-autopilot-expanded", bbk_scenes::autopilot_expanded),
-                ("bbk-turn-transition", bbk_scenes::turn_transition),
-                ("bbk-ghost-acquired", bbk_scenes::ghost_acquired),
-                ("bbk-finished", bbk_scenes::finished),
-                (
-                    "bbk-autopilot-io-timeline",
-                    bbk_scenes::autopilot_io_timeline,
-                ),
                 ("backend-choice", startup_scenes::folders),
                 ("backend-choice-opening", |state| {
                     state.fixture_show_backend_choice();

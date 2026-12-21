@@ -8,7 +8,7 @@ Dataset Intelligence is the Embedded data intelligence workflow in [Fleetworks](
 
 ## Analyze a dataset
 
-Connect an Embedded workstation and open **Studio**. **Start with a source** offers shortcuts across the top. Choose **Browse datasets** or press Command+F (Ctrl+F on Linux) to focus search. Filter ingested datasets and source collections by name, select a dataset for guided analysis, or use **Ingest CSV**. Search covers the loaded catalog of up to 100 ingested CSVs. **BBK** also opens directly from Work.
+Connect an Embedded workstation and open **Studio**. **Start with a source** offers shortcuts across the top. Choose **Browse datasets** or press Command+F (Ctrl+F on Linux) to focus search. Filter ingested datasets and source collections by name, select a dataset for guided analysis, or use **Ingest CSV**. Search covers the loaded catalog of up to 100 ingested CSVs. Select a permitted BBK or Vigil source for analysis. Use **Applications** for the standalone player and monitoring controls.
 
 **Open guided analysis** previews the lenses suggested by the completed profile. The first run confirms the available choices for this revision. Follow **Ingest**, **Understand**, **Explore**, **Verify** and **Products** for each lens. The stages show what was read, which fields were used, what changed and how the result was checked.
 
@@ -177,4 +177,4 @@ A completed profile introduces the source, individual fields and a question to i
 
 Open a result for a visual brief. Read the finding alongside its verification state and coverage, then inspect the chart or table and the limitations below. The source references stay bound to the saved revision. In Assistant, expand an answered turn for a short walkthrough of its observations. Measurement bars use typed values from the reply. Moving through the explanation makes no new request.
 
-For native visual review use the synthetic scenes `analysis-profile`, `analysis-product-change`, `analysis-studio-explore`, `watch-replay` and `inbox-qa-measurement`. These demonstrate presentation only.
+For native visual review use the synthetic scenes `analysis-profile`, `analysis-product-change`, `analysis-studio-explore`, `studio-vigil-observation` and `inbox-qa-measurement`. These demonstrate presentation only.

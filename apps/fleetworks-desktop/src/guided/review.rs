@@ -67,7 +67,6 @@ pub(crate) fn button(
 #[derive(Default, Clone)]
 pub(crate) struct Selection {
     pub open: bool,
-    pub secondary: bool,
     pub selected: Option<String>,
     tab: usize,
     focus: bool,
@@ -78,8 +77,6 @@ pub(crate) struct Selection {
 #[derive(Clone, Copy)]
 pub(crate) enum Surface {
     Studio,
-    Vigil,
-    Bbk,
 }
 
 impl Surface {
@@ -90,8 +87,6 @@ impl Surface {
                     f(&mut e.studio.guide)
                 }
             }
-            Self::Vigil => f(&mut s.watch.guide),
-            Self::Bbk => f(&mut s.bbk.guide),
         }
     }
     pub(crate) fn advance(
@@ -101,10 +96,6 @@ impl Surface {
         kit: &Kit,
         action: impl Fn(&mut State, &mut Tx) + 'static,
     ) -> El {
-        let accent = match self {
-            Self::Studio | Self::Vigil => ACCENT,
-            Self::Bbk => "#FFCA77",
-        };
         rune::row()
             .key(key.to_string())
             .role("button")
@@ -113,7 +104,7 @@ impl Surface {
             .focus_ring(2.0, 2.0, kit.c.border_focus)
             .cursor(rune::Cursor::Pointer)
             .on_press_tx(action)
-            .fill(hex(accent))
+            .fill(hex(ACCENT))
             .radius(7.0)
             .px(13.0)
             .min_h(37.0)
@@ -128,11 +119,6 @@ impl Surface {
                     ..Default::default()
                 }
             });
-            if matches!(self, Self::Bbk) {
-                if let Some(t) = &mut s.bbk.timeline {
-                    t.playing = false;
-                }
-            }
             tx.focus("review-close", tx.focus_visible());
             tx.scroll_into_view("review-close");
         })
@@ -205,20 +191,6 @@ impl Review<'_> {
                 ACCENT,
                 SELECTED,
                 &["Ingest", "Understand", "Explore", "Verify", "Products"],
-            ),
-            Surface::Vigil => (
-                "VIGIL",
-                "OBSERVATIONS",
-                ACCENT,
-                SELECTED,
-                &["Current", "Patterns", "Investigate", "Replay"],
-            ),
-            Surface::Bbk => (
-                "BBK STUDIO",
-                "RECORDS",
-                "#FFCA77",
-                "#342B20",
-                &["Sessions", "Replay", "Decisions", "Laboratory"],
             ),
         };
         let v = self.selection;

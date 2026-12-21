@@ -56,6 +56,28 @@ class ProductCaptureTests(unittest.TestCase):
                 native.validate_product_captures("bbk", directory)
 
 
+    def test_studio_captures_require_data_without_gameplay_or_observation_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            (output / "scene.png").write_bytes(png(640, 480))
+            for scene, required in native.STUDIO_DATA_SCENES.items():
+                case = {"scene": scene, "size": "640x480", "scale": 1, "tree": "scene.json", "png": "scene.png"}
+
+                def capture(keys):
+                    value = {"viewport": [640, 480], "scale": 1, "elements": [{"key": "fixture-marker"}],
+                             "accessibility": {"children": [{"key": key} for key in keys]}}
+                    (output / "scene.json").write_text(json.dumps(value))
+                    native.validate_case(output, case)
+
+                with self.subTest(scene=scene):
+                    capture(required)
+                    with self.assertRaisesRegex(ValueError, "Missing Studio data"):
+                        capture(set())
+                    for key in ("nav-vigil", "nav-bbk", "watch-start", "bbk-end-turn"):
+                        with self.assertRaisesRegex(ValueError, "integrated application"):
+                            capture(required | {key})
+
+
 class NativeSelectionTests(unittest.TestCase):
     def test_studio_assistant_defaults_to_settled_layout_with_first_frame_override(self):
         scenes = ("--scene", "analysis-studio-assistant", "--scene", "analysis-studio-delivery")
@@ -366,6 +388,18 @@ class NativeEvidenceTests(unittest.TestCase):
 
 class WorkflowAndGuiContractTests(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[1]
+
+    def test_workstation_and_product_workflows_capture_studio_and_applications(self):
+        required = set(native.STUDIO_DATA_SCENES) | {"venture-applications", "venture-vigil", "venture-bbk"}
+        fixture = (self.REPO_ROOT / "apps/fleetworks-desktop/examples/native_fixture.rs").read_text()
+        for scene in required:
+            self.assertIn(f'("{scene}",', fixture)
+        for workflow in ("fleetworks-native", "fleetworks-native-linux", "fleetworks-products"):
+            text = (self.REPO_ROOT / ".github/workflows" / (workflow + ".yml")).read_text()
+            scenes = set(re.findall(r"--scene ([a-z0-9-]+)", text))
+            self.assertTrue(required <= scenes, (workflow, required - scenes))
+            self.assertFalse({scene for scene in scenes if scene.startswith(("watch-", "bbk-"))
+                              or scene in {"analysis-apps", "revamp-vigil"}})
 
     def test_native_workflows_stay_within_capture_batch_cap(self):
         workflows = sorted((self.REPO_ROOT / ".github/workflows").glob("fleetworks-native*.yml"))

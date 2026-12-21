@@ -503,9 +503,7 @@ impl State {
                 self.poll_maintenance_receipt_jobs();
                 self.backend_read(ReadRequest::Profile);
                 self.refresh_host_metrics();
-                self.refresh_apps();
             }
-            Page::Bbk => self.refresh_apps(),
             _ => {}
         }
     }

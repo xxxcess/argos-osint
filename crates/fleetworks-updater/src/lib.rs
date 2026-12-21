@@ -1,6 +1,8 @@
-//! Venture-only package operations. All executable inputs must be TUF targets.
+//! Venture-only package operations. Remote executables must be TUF targets.
 //! Run on a blocking worker. Launching installed software never needs a catalog.
+mod bundled;
 mod catalog;
+pub use bundled::bundled;
 mod install;
 pub mod packs;
 use anyhow::{ensure, Context, Result};
@@ -124,6 +126,12 @@ async fn download(
     Ok(path)
 }
 
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
 pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Result<Status> {
     ensure!(
         product != Product::Venture,
@@ -170,43 +178,56 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         status.message = "Removed. History retained".into();
         return Ok(status);
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let channel = channel()?;
-    #[cfg(test)]
-    let fixture = std::env::var_os("FLEETWORKS_SIGNED_FIXTURE").map(PathBuf::from);
-    #[cfg(not(test))]
-    let fixture: Option<PathBuf> = None;
-    let (repo, p) = match fixture {
+    let (remote, p) = if bundled() {
+        (
+            None,
+            bundled::package(product)
+                .context("Incompatible Nightly catalog. Reinstall Venture Nightly.")?,
+        )
+    } else {
+        let runtime = runtime()?;
+        let channel = channel()?;
         #[cfg(test)]
-        Some(dir) => {
-            let root = fs::read(dir.join("stable.root.json"))?;
-            let url = url::Url::from_directory_path(dir.join("repo"))
-                .map_err(|_| anyhow::anyhow!("Invalid test feed"))?;
-            runtime.block_on(catalog::load(product, "stable", &base, &root, url))?
-        }
-        _ => runtime.block_on(catalog::refresh(
-            product,
-            &channel,
-            &launch::suite_config()?,
-        ))?,
+        let fixture = std::env::var_os("FLEETWORKS_SIGNED_FIXTURE").map(PathBuf::from);
+        #[cfg(not(test))]
+        let fixture: Option<PathBuf> = None;
+        let (repo, p) = match fixture {
+            #[cfg(test)]
+            Some(dir) => {
+                let root = fs::read(dir.join("stable.root.json"))?;
+                let url = url::Url::from_directory_path(dir.join("repo"))
+                    .map_err(|_| anyhow::anyhow!("Invalid test feed"))?;
+                runtime.block_on(catalog::load(product, "stable", &base, &root, url))?
+            }
+            _ => runtime.block_on(catalog::refresh(
+                product,
+                &channel,
+                &launch::suite_config()?,
+            ))?,
+        };
+        (Some((runtime, repo)), p)
     };
     ensure!(p.schema >= old.highest_schema, "Storage downgrade refused");
     status.refreshed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     launch::atomic_json(&refreshed, &status.refreshed_at)?;
     status.available = Some(p.version.clone());
-    status.download_bytes = p.bytes;
+    status.download_bytes = if bundled() { 0 } else { p.bytes };
     status.peak_bytes = p.peak();
     status.notes = p.notes.clone();
     if op == Operation::Refresh {
+        if bundled() {
+            status.message = "Included with Venture Nightly".into();
+        }
         return Ok(status);
     }
     if op == Operation::Rollback {
+        let (_, repo) = remote
+            .as_ref()
+            .context("Bundled Nightly apps can only be repaired")?;
         let previous = old.previous.as_ref().context("No previous version")?;
         ensure!(
             previous.schema >= old.highest_schema
-                && catalog::digest(&repo, &previous.target)? == previous.archive,
+                && catalog::digest(repo, &previous.target)? == previous.archive,
             "Previous release is no longer authorized"
         );
         let _running = install::exclusive(&base)?;
@@ -241,33 +262,42 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         "Insufficient space for staged installation"
     );
     control(&base)?;
-    status.message = "Downloading".into();
-    progress(status.clone());
-    let archive = runtime.block_on(download(
-        &base,
-        &p.signature,
-        &p.sha256,
-        p.bytes,
-        p.mirror(),
-        |fraction| {
-            status.fraction = fraction;
-            progress(status.clone());
-        },
-    ))?;
+    let archive = if let Some((runtime, _)) = remote {
+        status.message = "Downloading".into();
+        progress(status.clone());
+        let archive = runtime.block_on(download(
+            &base,
+            &p.signature,
+            &p.sha256,
+            p.bytes,
+            p.mirror(),
+            |fraction| {
+                status.fraction = fraction;
+                progress(status.clone());
+            },
+        ))?;
+        control(&base)?;
+        status.message = "Verifying".into();
+        progress(status.clone());
+        if launch::file_digest(&archive)? != p.sha256 {
+            fs::remove_file(archive)?;
+            anyhow::bail!("Archive verification failed")
+        }
+        File::open(archive)?
+    } else {
+        status.message = "Verifying bundled app".into();
+        progress(status.clone());
+        bundled::archive(&base, &p)
+            .context("Bundled app missing or damaged. Reinstall Venture Nightly.")?
+    };
     control(&base)?;
-    status.message = "Verifying".into();
-    progress(status.clone());
-    if launch::file_digest(&archive)? != p.sha256 {
-        fs::remove_file(archive)?;
-        anyhow::bail!("Archive verification failed")
-    }
     let _running = install::exclusive(&base)?;
     status.message = "Installing".into();
     progress(status.clone());
     let stage = tempfile::Builder::new()
         .prefix("release-")
         .tempdir_in(&base)?;
-    install::extract(&archive, stage.path(), p.unpacked_bytes, &product.entry())?;
+    install::extract(archive, stage.path(), p.unpacked_bytes, &product.entry())?;
     let candidate = Release {
         version: p.version.clone(),
         directory: stage

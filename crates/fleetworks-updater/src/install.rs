@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub fn extract(archive: &Path, root: &Path, budget: u64, entry: &Path) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+pub fn extract(archive: File, root: &Path, budget: u64, entry: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(archive)?;
     ensure!(zip.len() <= 4096, "Too many files");
     let mut left = budget;
     for i in 0..zip.len() {
@@ -381,13 +381,19 @@ mod tests {
             }
             writer.finish()?;
             assert_eq!(
-                extract(&archive, stage.path(), size, Path::new("bin/app")).is_ok(),
+                extract(
+                    File::open(&archive)?,
+                    stage.path(),
+                    size,
+                    Path::new("bin/app")
+                )
+                .is_ok(),
                 ok
             );
             assert!(!temp.path().join("escape").exists());
         }
         fs::write(&archive, "damaged")?;
-        assert!(extract(&archive, temp.path(), 4, Path::new("bin/app")).is_err());
+        assert!(extract(File::open(&archive)?, temp.path(), 4, Path::new("bin/app")).is_err());
         Ok(())
     }
 

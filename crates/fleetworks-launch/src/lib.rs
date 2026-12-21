@@ -327,7 +327,8 @@ pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
         let bundle = path.ancestors().nth(3).context("Invalid bundle")?;
         ensure!(
             std::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "--deep", "-R", &requirement])
+                .args(["--verify", "--strict", "--deep"])
+                .arg(format!("-R={requirement}"))
                 .arg(bundle)
                 .status()?
                 .success(),

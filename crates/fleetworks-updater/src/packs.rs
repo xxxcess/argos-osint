@@ -194,7 +194,8 @@ fn check(root: &Path, receipt: &Receipt) -> Result<PathBuf> {
             ensure!(
                 binary.canonicalize()? == *binary
                     && std::process::Command::new("/usr/bin/codesign")
-                        .args(["--verify", "--strict", "-R", &requirement])
+                        .args(["--verify", "--strict"])
+                        .arg(format!("-R={requirement}"))
                         .arg(binary)
                         .status()?
                         .success(),

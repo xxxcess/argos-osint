@@ -698,6 +698,7 @@ fn play(
     };
     let replay = state.screen == Screen::Replay;
     let (view, events, receipt) = position.project(state.observer.as_deref())?;
+    let compact_live = compact && !replay && view.outcome.is_none();
     let rules = board_rules(&view);
     let side_by_side = !compact || width >= 500.;
     let panel_width = if compact_context && side_by_side {
@@ -818,6 +819,7 @@ fn play(
             )
             .expanded(state.drawer)
             .h(38.)
+            .mt(if compact_live { 4. } else { 0. })
             .fill(theme::hex("#233242")),
         );
     } else {
@@ -829,7 +831,7 @@ fn play(
             .child(row().gap(gaps).child(left).child(inspector))
             .child(arena_navigation(replay, view.outcome.is_some()).mt(20.)));
     }
-    inspector = inspector.child(footer);
+    inspector = inspector.child(footer.mt(if compact_live { 5. } else { 0. }));
 
     let right = col()
         .w(if side_by_side { panel_width } else { width })
@@ -1040,41 +1042,58 @@ fn unit_profile(
             .border(1., accent.alpha(0.65))
             .child(icon(unit.kind, unit.team, size * 0.75))
     };
-    let mut profile = col().gap(if compact { 5. } else { 12. }).child(
-        row()
-            .center_y()
-            .gap(if compact { 7. } else { 12. })
-            .child(portrait)
-            .child(
-                col()
-                    .grow(1.)
-                    .min_w(0.)
-                    .gap(if compact { 4. } else { 5. })
-                    .child(if compact {
-                        let unit_label = if labels {
-                            format!("{} · {}", unit.id, unit.kind.title())
+    let compact_live = compact && !replay && view.outcome.is_none();
+    let mut profile = col()
+        .gap(if compact_live {
+            9.
+        } else if compact {
+            5.
+        } else {
+            12.
+        })
+        .child(
+            row()
+                .center_y()
+                .gap(if compact { 7. } else { 12. })
+                .mt(if compact_live { 4. } else { 0. })
+                .child(portrait)
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(if compact { 4. } else { 5. })
+                        .child(if compact {
+                            let unit_label = if labels {
+                                format!("{} · {}", unit.id, unit.kind.title())
+                            } else {
+                                unit.id.clone()
+                            };
+                            label(unit_label, 14., 710.)
                         } else {
-                            unit.id.clone()
-                        };
-                        label(unit_label, 14., 710.)
-                    } else {
-                        heading(&unit.id, if replay { 24. } else { 27. })
-                    })
-                    .child(
-                        label(info, if compact { 12. } else { 14. }, 450.)
-                            .color(theme::hex(theme::TEXT_SECONDARY)),
-                    ),
-            )
-            .children((!compact && !replay).then(|| {
-                row()
-                    .size(60., 32.)
-                    .center()
-                    .radius(9.)
-                    .fill(accent.alpha(0.12))
-                    .border(1., accent.alpha(0.45))
-                    .child(label(unit.cell.to_string(), 13., 720.).color(accent))
-            })),
-    );
+                            heading(&unit.id, if replay { 24. } else { 27. })
+                        })
+                        .child(
+                            label(info, if compact { 12. } else { 14. }, 450.)
+                                .color(theme::hex(theme::TEXT_SECONDARY)),
+                        ),
+                )
+                .children((!compact && !replay).then(|| {
+                    row()
+                        .size(60., 32.)
+                        .center()
+                        .radius(9.)
+                        .fill(accent.alpha(0.12))
+                        .border(1., accent.alpha(0.45))
+                        .child(
+                            label(
+                                format!("{}{}", column_name(unit.cell.x), unit.cell.y + 1),
+                                13.,
+                                720.,
+                            )
+                            .color(accent),
+                        )
+                })),
+        );
     if replay {
         return profile.child(label(
             format!(
@@ -1091,13 +1110,10 @@ fn unit_profile(
         unit.shield
     };
     profile = profile
-        .child(unit_meter(
-            "Health",
-            unit.health,
-            rules.start_health,
-            accent,
-            compact,
-        ))
+        .child(
+            unit_meter("Health", unit.health, rules.start_health, accent, compact)
+                .mt(if compact_live { 10. } else { 0. }),
+        )
         .child(unit_meter(
             "Shield",
             unit.shield,
@@ -1273,6 +1289,10 @@ fn action_cost(rules: &Ruleset, unit: &UnitView, action: ActionKind) -> u8 {
     }
 }
 
+fn column_name(column: u8) -> char {
+    char::from(b'A' + column)
+}
+
 fn board(state: &State, view: &SessionView, size: f32, compact: bool) -> El {
     let rules = board_rules(view);
     let width = rules.board_size;
@@ -1315,7 +1335,7 @@ fn board(state: &State, view: &SessionView, size: f32, compact: bool) -> El {
             .child(rune::el().size(axis, axis_height))
             .children((0..width).map(|x| {
                 row().size(size, axis_height).center().child(
-                    text(char::from(b'A' + x).to_string())
+                    text(column_name(x).to_string())
                         .font(axis_labels)
                         .color(theme::hex(theme::TEXT_SECONDARY))
                         .a11y_hidden(),

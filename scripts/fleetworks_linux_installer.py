@@ -20,7 +20,19 @@ SHORTCUT = "share/applications/fleetworks-desktop.desktop"
 def unpack(archive, stage):
     receipt = json.loads(archive.read("inventory.json"))
     files = receipt["files"]
-    if set(files) != {BINARY, ICON, SHORTCUT} or receipt["product"] != "venture":
+    expected = {BINARY, ICON, SHORTCUT}
+    if receipt.get("profile") == "nightly-suite":
+        revision, version = receipt["revision"], receipt["version"]
+        if (receipt["target"] != "x86_64-unknown-linux-gnu"
+                or not re.fullmatch(r"[0-9a-f]{40}", revision)
+                or not re.fullmatch(rf"[0-9]+\.[0-9]+\.[0-9]+-nightly\.[1-9][0-9]*\.g{revision}", version)):
+            raise ValueError("Invalid Nightly installer identity.")
+        expected.update(f"share/fleetworks/catalog/{product}-{version}-{receipt['target']}.zip"
+                        for product in ("bbk", "vigil"))
+        members = archive.namelist()
+        if len(members) != len(expected) + 2 or set(members) != expected | {"__main__.py", "inventory.json"}:
+            raise ValueError("Unexpected Nightly archive members.")
+    if set(files) != expected or receipt["product"] != "venture":
         raise ValueError("Unexpected Venture installer contents.")
     if sum(row["bytes"] for row in files.values()) > shutil.disk_usage(stage).free:
         raise OSError("Free up disk space to install Venture.")
@@ -74,7 +86,7 @@ def install(source, data):
                 if destination.is_symlink() or any(
                     (destination / name).is_symlink() or
                     (destination / name).read_bytes() != (stage / name).read_bytes()
-                    for name in (BINARY, SHORTCUT, ICON)
+                    for name in receipt["files"]
                 ):
                     raise OSError("An existing installation is damaged. Preserve it for recovery.")
             else:
@@ -88,13 +100,21 @@ def install(source, data):
 
 
 def main():
+    with zipfile.ZipFile(sys.argv[0]) as archive:
+        nightly = json.loads(archive.read("inventory.json")).get("profile") == "nightly-suite"
+    if nightly and sys.argv[1:] == ["--install"]:
+        install(sys.argv[0], Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")))
+        print("Venture Nightly installed. Launch Venture from Applications.")
+        return
     import tkinter as tk
     from tkinter import messagebox
     window = tk.Tk()
     try:
         window.withdraw()
-        if not messagebox.askokcancel("Install Venture", "Install Venture for this account? "
-                                      "Existing records and settings will be kept."):
+        prompt = ("Install Venture Nightly with BBK and Vigil for this account? "
+                  "This testing build replaces the active per-user Venture shortcut. "
+                  if nightly else "Install Venture for this account? ")
+        if not messagebox.askokcancel("Install Venture", prompt + "Existing records and settings will be kept."):
             return
         try:
             data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))

@@ -46,13 +46,18 @@ class NightlySuiteTests(unittest.TestCase):
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_bytes(b"fixture")
         qa = suite.candidate.qa_pack
+        library = "lib/libtorch" + qa.TARGETS[target][2]
         for path in (*qa.EXECUTABLES, qa.MANIFEST, *qa.MODEL, *qa.GENERATOR_FILES["gpt2-small"],
-                     "lib/libtorch.so.1", "licenses/torch-LICENSE"):
+                     library, "licenses/torch-LICENSE"):
             file = pack / path
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_bytes(b"fixture")
             file.chmod(0o700 if path in qa.EXECUTABLES else 0o600)
-        return [], {"relative_path": pack.relative_to(bundle).as_posix()}
+        return [], {
+            "relative_path": pack.relative_to(bundle).as_posix(),
+            "manifest_sha256": suite.candidate.sha256(pack / qa.MANIFEST),
+            "model_target": "gpt2-small", "archive_sha256": "d" * 64,
+        }
 
     def test_stage_workstation_uses_native_paths_and_locked_companion(self):
         candidate = suite.candidate
@@ -155,6 +160,19 @@ class NightlySuiteTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(archive.read(binary)).hexdigest(), item["executable_sha256"])
                 self.assertEqual(sum(i.file_size for i in archive.infolist()), item["unpacked_bytes"])
 
+    def check_workstation_manifest(self, bundle, target):
+        candidate = suite.candidate
+        path = bundle / candidate.embedded_manifest_path(target)
+        manifest = json.loads(path.read_bytes())
+        self.assertEqual(manifest["format"], candidate.NATIVE_FORMAT)
+        self.assertEqual((manifest["target"], manifest["version"], manifest["revision"]), (target, VERSION, HEAD))
+        pack = manifest["inbox_qa_pack"]
+        self.assertEqual(pack["relative_path"], candidate._inbox_pack_path(target))
+        self.assertEqual(manifest["files"][pack["relative_path"] + "/manifest.json"], pack["manifest_sha256"])
+        self.assertEqual(manifest["companion"]["sha256"], manifest["files"][manifest["companion"]["relative_path"]])
+        for name, expected in manifest["files"].items():
+            self.assertEqual(candidate.sha256(bundle / name), expected)
+
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
                          and shutil.which("strip") and shutil.which("readelf"), "Linux x86_64 ELF tools")
     def test_zipapp_install_reinstall_and_integrity(self):
@@ -172,6 +190,8 @@ class NightlySuiteTests(unittest.TestCase):
         with zipfile.ZipFile(updates / rows[0]["signature"]) as core:
             self.assertEqual(core.read(suite.installer.HOST), b"host")
             self.assertIn(suite.installer.PACK + "bin/fleetworks-assistant-bert", core.namelist())
+            self.assertEqual(hashlib.sha256(core.read(suite.installer.NATIVE_MANIFEST)).hexdigest(),
+                             receipt["files"][suite.installer.NATIVE_MANIFEST]["sha256"])
             for row in rows[1:]:
                 name = row["signature"]
                 self.assertEqual(core.read("share/fleetworks/catalog/" + name), (updates / name).read_bytes())
@@ -181,6 +201,7 @@ class NightlySuiteTests(unittest.TestCase):
             subprocess.run([sys.executable, "-I", run, "--install"], check=True, env=dict(os.environ, XDG_DATA_HOME=str(data)))
         with mock.patch("os.geteuid", return_value=1000):
             suite.installer.install(run, data)
+            self.check_workstation_manifest(current, LINUX)
             self.verify_pack.assert_called_once()
             for name in suite.installer.WORKERS | {suite.installer.HOST}:
                 self.assertTrue(os.access(current / name, os.X_OK))
@@ -189,6 +210,8 @@ class NightlySuiteTests(unittest.TestCase):
             files = set(receipt["files"])
             with self.assertRaisesRegex(ValueError, "Incomplete"):
                 suite.installer.workstation_files(files - {suite.installer.HOST})
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                suite.installer.workstation_files(files - {suite.installer.NATIVE_MANIFEST})
             for name in ("../escape", "bin/unexpected", "model/../escape", "lib/../../escape.so"):
                 bad = suite.installer.PACK + name
                 self.assertNotIn(bad, suite.installer.workstation_files(files | {bad}))
@@ -240,6 +263,7 @@ class NightlySuiteTests(unittest.TestCase):
                     if app.name == "Venture.app":
                         self.assertEqual(len(list((app / "Contents/Resources/catalog").glob("*.zip"))), 2)
                         self.assertFalse((app / "Contents/MacOS/nightly_verify").exists())
+                        self.check_workstation_manifest(app, target)
                 elif command[:2] == ["hdiutil", "create"]:
                     command[-1].write_bytes(b"image")
                 elif command[:2] == ["hdiutil", "attach"]:

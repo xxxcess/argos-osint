@@ -20,6 +20,7 @@ SHORTCUT = "share/applications/fleetworks-desktop.desktop"
 
 
 RESOURCES = "share/fleetworks/resources/"
+NATIVE_MANIFEST = "share/fleetworks/fleetworks-manifest.json"
 PACK = RESOURCES + "inbox-qa-pack/"
 WORKERS = {PACK + "bin/fleetworks-assistant-bert" + suffix for suffix in ("", "-listener")}
 HOST = "bin/argos-api-host"
@@ -33,7 +34,8 @@ VERSION_LINE = re.compile(
 
 
 def workstation_files(files):
-    required = {PACK + "bin/fleetworks-assistant-bert", HOST, PACK + "manifest.json", RESOURCES + "datasets/native-defaults.json",
+    required = {NATIVE_MANIFEST, PACK + "bin/fleetworks-assistant-bert", HOST,
+                          PACK + "manifest.json", RESOURCES + "datasets/native-defaults.json",
                           RESOURCES + "datasets/argos_actors.csv", RESOURCES + "models/vigil/v1.json",
                           RESOURCES + "models/dense/analysis-deep-sets.json"}
     required.update(PACK + "model/generator/" + name for name in

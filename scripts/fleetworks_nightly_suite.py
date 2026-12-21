@@ -164,6 +164,34 @@ def stage_workstation(bundle, target, revision, pack_dir):
     return libraries, pack
 
 
+def write_workstation_manifest(bundle, target, version, revision, pack, libraries):
+    """Pin the companion and its resources in the runtime's native manifest."""
+    mac = target in DARWIN_NATIVE_TARGETS
+    host = ("Contents/MacOS/" if mac else "bin/") + candidate.COMPANION_BINARY
+    resources = Path(candidate._inbox_pack_path(target)).parent.as_posix() + "/"
+    staged = products.inventory(bundle, "venture", version)
+    # The complete installer receipt is generated after outer signing. The
+    # runtime manifest pins only files that are final at this point.
+    files = {name: row["sha256"] for name, row in staged.items()
+             if name == host or name.startswith(resources)}
+    models = {model: resources + candidate.MODEL_RESOURCES[model] for model in candidate.COMPILED_MODELS}
+    manifest = {
+        "format": candidate.NATIVE_FORMAT, "platform": "macos" if mac else "linux",
+        "profile": "release", "channel": "nightly", "dirty": False,
+        "target": target, "architecture": NATIVE_TARGETS[target], "version": version, "revision": revision,
+        "bundle_identifier": products.BUNDLE_IDS["venture"],
+        "companion": {"name": candidate.COMPANION_BINARY, "relative_path": host,
+                      "architecture": NATIVE_TARGETS[target], "libraries": libraries, "sha256": files[host]},
+        "default_datasets": candidate._read_dataset_pins(),
+        "model_assets": {model: {"relative_path": name, "sha256": files[name]} for model, name in models.items()},
+        "inbox_qa_pack": pack, "files": files,
+    }
+    candidate._verified_inbox_pack_metadata(manifest, target, {name: row["bytes"] for name, row in staged.items()})
+    destination = bundle / candidate.embedded_manifest_path(target)
+    candidate._write_json(destination, manifest)
+    destination.chmod(0o644)
+
+
 def package(output, target, version, revision, *, pack_dir=None, update_candidates=None):
     require_nightly(version, revision)
     if target not in NATIVE_TARGETS or output.exists() or output.is_symlink():
@@ -202,6 +230,7 @@ def package(output, target, version, revision, *, pack_dir=None, update_candidat
                 raise ValueError("Bundled ZIP changed after compiling the catalog")
         verify_companions(bundle, target, version, revision, catalog)
         libraries["embedded"], pack = stage_workstation(bundle, target, revision, pack_dir)
+        write_workstation_manifest(bundle, target, version, revision, pack, libraries["embedded"])
         if mac:
             sign_nightly(bundle)
         package = staged / f"Venture-{version}-{target}.{'dmg' if mac else 'run'}"

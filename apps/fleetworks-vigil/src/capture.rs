@@ -277,33 +277,71 @@ mod tests {
     #[test]
     fn opening_and_reviewing_recorded_decisions_does_not_start_monitoring() {
         health_check().unwrap();
+        let (width, height) = (1280.0, 800.0);
         let mut rt = Runtime::new(
             fixture(Screen::Current),
             view::view,
-            (1280.0, 800.0),
+            (width, height),
             Env {
                 system_dark: true,
                 scale: 1.0,
             },
         );
+        rt.set_system_reduced_motion(true);
         rt.frame(0.0);
-        let tap = |rt: &mut Runtime<WatchState>, key: &str| {
+        let mut time = 0.0;
+        let mut tap = |rt: &mut Runtime<WatchState>, key: &str| {
+            rt.update(|_, tx| tx.scroll_into_view(key));
+            time += 0.1;
+            rt.frame(time);
             let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            let [left, top, visible_width, visible_height] = rt
+                .elements()
+                .into_iter()
+                .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+                .expect("Missing control bounds")
+                .visible;
+            assert!(
+                (0.0..width).contains(&x)
+                    && (0.0..height).contains(&y)
+                    && (left..left + visible_width).contains(&x)
+                    && (top..top + visible_height).contains(&y),
+                "{key} is outside its visible hit area at {x},{y}"
+            );
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(0.016);
+            time += 0.1;
+            rt.frame(time);
+        };
+        let stays_stopped = |rt: &Runtime<WatchState>| {
+            assert!(!rt.state.reply.as_ref().unwrap().snapshot.enabled);
+            assert!(!rt.state.pending);
+            assert!(rt.find("watch-stop").is_none());
         };
         tap(&mut rt, "watch-observation-21");
-        for key in ["watch-graph", "watch-replay"] {
+        assert!(rt.state.screen == Screen::Investigate);
+        for (key, screen) in [
+            ("watch-graph", Screen::Graph),
+            ("watch-replay", Screen::Replay),
+        ] {
             tap(&mut rt, key);
+            assert!(rt.state.screen == screen);
             assert_eq!(rt.state.selected, Some(21));
+            assert!(rt.state.confirmation.is_none());
+            stays_stopped(&rt);
             tap(&mut rt, "watch-back");
             assert!(rt.state.screen == Screen::Investigate);
             assert_eq!(rt.state.selected, Some(21));
         }
+        assert!(rt.find("watch-start").is_none());
+        assert!(rt.state.confirmation.is_none());
+        stays_stopped(&rt);
+        tap(&mut rt, "watch-current-view");
+        assert!(rt.state.screen == Screen::Current);
         tap(&mut rt, "watch-start");
         assert!(matches!(rt.state.confirmation, Some(Confirm::Scope)));
-        assert!(!rt.state.reply.as_ref().unwrap().snapshot.enabled);
+        assert!(rt.find("watch-confirm").is_some());
+        stays_stopped(&rt);
     }
 
     #[test]

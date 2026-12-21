@@ -36,7 +36,7 @@ class ProductCaptureTests(unittest.TestCase):
     def test_requires_all_views_and_rejects_live_replay_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for width, height in ((640, 480), (1280, 800)):
+            for width, height in native.PRODUCT_VIEWPORTS:
                 image = png(width, height)
                 for scene, keys in native.PRODUCT_SCENES["bbk"].items():
                     stem = directory / f"bbk-{scene}-{width}"
@@ -54,6 +54,27 @@ class ProductCaptureTests(unittest.TestCase):
             (directory / "bbk-setup-640.png").unlink()
             with self.assertRaisesRegex(ValueError, "Missing"):
                 native.validate_product_captures("bbk", directory)
+
+    def test_vigil_requires_scoped_start_on_home_and_review_stays_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for width, height in native.PRODUCT_VIEWPORTS:
+                image = png(width, height)
+                for scene, required in native.PRODUCT_SCENES["vigil"].items():
+                    stem = directory / f"vigil-{scene}-{width}x{height}"
+                    keys = required | ({"watch-start"} if scene == "current" else set())
+                    tree = {"bounds": [0, 0, width, height],
+                            "children": [{"key": key} for key in keys]}
+                    stem.with_suffix(".json").write_text(json.dumps({"accessibility": tree}))
+                    stem.with_suffix(".png").write_bytes(image)
+            native.validate_product_captures("vigil", directory)
+            current = directory / "vigil-current-1440x844.json"
+            value = json.loads(current.read_text())
+            tree = value["accessibility"]
+            tree["children"] = [child for child in tree["children"] if child["key"] != "watch-start"]
+            current.write_text(json.dumps(value))
+            with self.assertRaisesRegex(ValueError, "offer scoped Start"):
+                native.validate_product_captures("vigil", directory)
 
 
     def test_studio_captures_require_data_without_gameplay_or_observation_controls(self):

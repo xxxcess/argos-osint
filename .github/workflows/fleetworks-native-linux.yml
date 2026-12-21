@@ -74,8 +74,9 @@ jobs:
     needs: inbox_qa_pack
     if: ${{ !cancelled() && (needs.inbox_qa_pack.result == 'success' || needs.inbox_qa_pack.result == 'skipped') }}
     runs-on: ubuntu-24.04
-    # Both profiles render the UI, package the companion and verify HTTP/IPC parity.
-    timeout-minutes: 90
+    # Cold release builds can spend 89 minutes compiling and rendering before
+    # the catalog download, bundle checks and HTTP/IPC parity tests start.
+    timeout-minutes: ${{ inputs.profile == 'release' && 150 || 90 }}
     strategy:
       fail-fast: false
       matrix:

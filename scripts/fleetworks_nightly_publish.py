@@ -1,11 +1,12 @@
-"""Publish a self-contained Venture preview separately from stable metadata."""
+"""Publish exactly one tested Venture Nightly installer, independently of other targets."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
+import tempfile
 
 REPO = "xxxcess/argos-osint"
 TARGETS = {
@@ -16,7 +17,7 @@ TARGETS = {
 
 
 def version(base, number, source):
-    if not (re.fullmatch(r"\d+\.\d+\.\d+", base)
+    if not (re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", base)
             and re.fullmatch("[1-9][0-9]*", number)
             and re.fullmatch("[a-f0-9]{40}", source)):
         raise ValueError("Invalid build identity")
@@ -24,62 +25,136 @@ def version(base, number, source):
     return f"{major}.{minor}.{int(patch) + 1}-nightly.{number}.g{source}"
 
 
-def inventory(root, value, source):
-    packages, files = [], []
-    for target, suffix in TARGETS.items():
-        name = f"Venture-{value}-{target}.{suffix}"
-        path = root / f"venture-installer-{target}" / name
-        if not path.is_file() or path.is_symlink() or not path.stat().st_size:
-            raise ValueError(f"Missing {name}")
-        with path.open("rb") as file:
-            digest = hashlib.file_digest(file, "sha256").hexdigest()
-        packages.append(dict(target=target, name=name, bytes=path.stat().st_size, sha256=digest))
-        files.append(path)
-    return dict(format=1, channel="nightly", version=value, revision=source, packages=packages), files
+def inventory(root, value, source, target):
+    if (target not in TARGETS or not re.fullmatch("[a-f0-9]{40}", source)
+            or not re.fullmatch(rf"[0-9]+\.[0-9]+\.[0-9]+-nightly\.[1-9][0-9]*\.g{source}", value)):
+        raise ValueError("Invalid target or Nightly version")
+    path = root / f"Venture-{value}-{target}.{TARGETS[target]}"
+    if root.is_symlink() or not path.is_file() or path.is_symlink() or not path.stat().st_size:
+        raise ValueError(f"Missing {path.name}")
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    package = dict(target=target, name=path.name, bytes=path.stat().st_size, sha256=digest.hexdigest())
+    return dict(format=1, channel="nightly", version=value, revision=source, packages=[package]), path
 
 
-def publish(root, value, source):
+def inspect(root, value, source, target):
+    data, path = inventory(root, value, source, target)
+    item = data["packages"][0]
+    receipt = json.loads((root / f"nightly-{target}.json").read_bytes())
+    if (receipt["profile"] != "nightly-suite" or receipt["channel"] != "nightly"
+            or receipt["version"] != value or receipt["revision"] != source or receipt["target"] != target
+            or receipt["packages"] != {path.name: {"bytes": item["bytes"], "sha256": item["sha256"]}}):
+        raise ValueError("Installer differs from the native build receipt")
+    print(f"path={path}\nsha256={item['sha256']}")
+
+
+def lookup(tag):
+    # gh release view also finds unpublished drafts owned by this repository.
+    result = subprocess.run(["gh", "release", "view", tag, "--repo", REPO, "--json", "apiUrl", "--jq", ".apiUrl"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        if "release not found" in result.stderr.lower():
+            return None
+        raise ValueError("Cannot establish existing release identity")
+    url = result.stdout.strip()
+    if not re.fullmatch(rf"https://api.github.com/repos/{REPO}/releases/[0-9]+", url):
+        raise ValueError("Unexpected release API URL")
+    return url
+
+
+def verify_tag(tag, source, *, optional):
+    ref = subprocess.run(["gh", "api", f"repos/{REPO}/git/ref/tags/{tag}"], text=True, capture_output=True)
+    if ref.returncode:
+        if optional and "HTTP 404" in ref.stderr:
+            return
+        raise ValueError("Cannot establish release tag identity")
+    obj = json.loads(ref.stdout)["object"]
+    if obj["type"] != "commit" or obj["sha"] != source:
+        raise ValueError("Tag points to a different revision")
+
+
+def check_release(url, tag, source, expected):
+    info = json.loads(subprocess.check_output(["gh", "api", url]))
+    if (info["tag_name"] != tag or info["target_commitish"] != source or not info["prerelease"]
+            or type(info["draft"]) is not bool):
+        raise ValueError("Release does not match the Nightly build")
+    missing = expected.copy()
+    for asset in info["assets"]:
+        if (asset.get("state") != "uploaded"
+                or missing.pop(asset["name"], None) != (asset["size"], asset.get("digest"))):
+            raise ValueError("Unexpected asset or mismatched release bytes")
+    if missing and not info["draft"]:
+        raise ValueError("Incomplete published release")
+    return info["draft"], missing
+
+
+def publish(root, value, source, target, digest):
     if (os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_EVENT_NAME") != "push"
             or os.environ.get("GITHUB_REF") != "refs/heads/nightly" or os.environ.get("GITHUB_SHA") != source
-            or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != source):
+            or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != source
+            or value != version(Path("version.txt").read_text().strip(), os.environ["GITHUB_RUN_NUMBER"], source)):
         raise ValueError("Expected a verified Nightly branch build")
-    data, files = inventory(root, value, source)
-    catalog = root / "suite.json"
-    catalog.write_text(json.dumps(data, indent=2) + "\n")
-    tag = "venture-suite-v" + value
-    notes = """Open Venture → Applications to install BBK and Fleetworks Vigil from the bundled archives.
+    data, path = inventory(root, value, source, target)
+    if list(root.iterdir()) != [path] or data["packages"][0]["sha256"] != digest:
+        raise ValueError("Downloaded installer differs from the selected build")
+
+    tag = f"venture-platform-{target}-v{value}"
+    raw = (json.dumps(data, indent=2) + "\n").encode()
+    expected = {path.name: (path.stat().st_size, "sha256:" + digest),
+                "suite.json": (len(raw), "sha256:" + hashlib.sha256(raw).hexdigest())}
+    verify_tag(tag, source, optional=True)
+    url = lookup(tag)
+    if url is None:
+        install = ("Open the DMG and copy Venture to Applications. Apple has not notarized this preview."
+                   if path.suffix == ".dmg" else
+                   "Run the downloaded installer with python3. The graphical installer requires Tk.")
+        notes = f"""{install}
+
+Open Venture → Applications to install BBK and Fleetworks Vigil from the bundled archives.
 BBK works offline. Vigil needs a registered Embedded workstation to collect activity.
 This preview does not include Embedded or Assistant. Keep your existing workstation for those services.
-
-macOS: open the DMG and copy the app to Applications. Apple has not notarized this preview.
-Linux x86_64: run the downloaded installer with python3. The graphical installer requires Tk.
-Use suite.json to check the SHA-256 digest of the selected download.
+Use suite.json to check the SHA-256 digest of this download.
 """
-    cli = ["gh", "release"]
-    subprocess.run([*cli, "create", tag, "--repo", REPO, "--target", source, "--draft", "--prerelease",
-                    "--title", "Venture Nightly " + os.environ["GITHUB_RUN_NUMBER"],
-                    "--notes", notes, *files, catalog], check=True)
-    # The CLI's formatted assets may omit digests. Read the Releases API directly.
-    api = subprocess.check_output(
-        [*cli, "view", tag, "--repo", REPO, "--json", "apiUrl", "--jq", ".apiUrl"],
-        text=True).strip()
-    if not re.fullmatch(rf"https://api.github.com/repos/{REPO}/releases/[0-9]+", api):
-        raise ValueError("Unexpected release API URL")
-    draft = json.loads(subprocess.check_output(["gh", "api", api]))
-    expected = {p["name"]: "sha256:" + p["sha256"] for p in data["packages"]}
-    expected[catalog.name] = "sha256:" + hashlib.sha256(catalog.read_bytes()).hexdigest()
-    if (not draft["draft"] or not draft["prerelease"] or draft["target_commitish"] != source
-            or draft["tag_name"] != tag or len(draft["assets"]) != len(expected)
-            or {a["name"]: a.get("digest") for a in draft["assets"]} != expected):
-        raise ValueError("Draft identity or uploaded bytes differ")
-    subprocess.run(["gh", "api", "--silent", "-X", "PATCH", api, "-F", "draft=false",
-                    "-F", "prerelease=true", "-f", "make_latest=false"], check=True)
+        subprocess.run(["gh", "release", "create", tag, "--repo", REPO, "--target", source, "--draft",
+                        "--prerelease", "--title", f"Venture Nightly {os.environ['GITHUB_RUN_NUMBER']} · {target}",
+                        "--notes", notes], check=True)
+        url = lookup(tag)
+        if not url:
+            raise ValueError("New draft unavailable")
+
+    draft, missing = check_release(url, tag, source, expected)
+    if draft:
+        if missing:
+            with tempfile.TemporaryDirectory() as tmp:
+                catalog = Path(tmp) / "suite.json"
+                catalog.write_bytes(raw)
+                subprocess.run(["gh", "release", "upload", tag, "--repo", REPO,
+                                *[p for p in (catalog, path) if p.name in missing]], check=True)
+            if check_release(url, tag, source, expected) != (True, {}):
+                raise ValueError("Incomplete or changed draft")
+        verify_tag(tag, source, optional=True)
+        subprocess.run(["gh", "api", "--silent", "-X", "PATCH", url, "-F", "draft=false",
+                        "-F", "prerelease=true", "-f", "make_latest=false"], check=True)
+        if check_release(url, tag, source, expected) != (False, {}):
+            raise ValueError("Prerelease publication failed")
+    verify_tag(tag, source, optional=False)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("version", "inspect", "publish"))
+    parser.add_argument("directory", nargs="?", type=Path)
+    args = parser.parse_args()
     sha = os.environ["SOURCE"]
     build = version(Path("version.txt").read_text().strip(), os.environ["GITHUB_RUN_NUMBER"], sha)
-    if sys.argv[1] == "version":
+    if args.command == "version":
         print(build)
+    elif args.directory is None:
+        parser.error("An installer directory is required")
+    elif args.command == "inspect":
+        inspect(args.directory, build, sha, os.environ["TARGET"])
     else:
-        publish(Path(sys.argv[1]), build, sha)
+        publish(args.directory, build, sha, os.environ["TARGET"], os.environ["INSTALLER_SHA256"])

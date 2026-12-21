@@ -6,7 +6,9 @@ The combined format-2 desktop stays available during cutover. Product previews a
 
 The `venture-nightly.yml` workflow builds the installer on three native runners. The two companion archives are built first. Venture embeds the matching catalog and verifies the ZIPs and entry points against it. A temporary probe tests installation, damage detection, repair and removal before packaging. The probe is excluded from the installer.
 
-Only pushes to the protected Nightly branch can publish a suite prerelease. The publisher requires all three archives, checks uploaded hashes before publication, and leaves the standard release aliases and remote update metadata alone. Noziro verifies the workflow revision, release identity, manifest and installers before listing them. Each Nightly ships its own companions. No Developer ID or notarization credentials are used in this workflow.
+Only a push to the protected `nightly` branch can publish. Each read-only native build passes one artifact ID and its installer SHA-256 to its own `Publish / <target>` job. A slow or failed build does not delay the other platforms. Pull requests can build installers but cannot publish them.
+
+Each successful platform receives its own prerelease at `venture-platform-<target>-v<version>`. All targets use the parent run number and full commit SHA. The two assets are the installer and a format-1 `suite.json` with one package. The publisher verifies the source, upload sizes and SHA-256 digests before and after publication. Retry the failed publisher to complete a partial draft from the matching original build. A retry accepts identical published bytes and refuses replacements. Noziro evaluates each platform independently. Stable release aliases and remote update metadata stay unchanged. No Developer ID or notarization credentials are used.
 
 ## Build and review
 

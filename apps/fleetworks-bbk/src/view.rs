@@ -312,7 +312,7 @@ fn setup(state: &State, compact: bool) -> El {
                         .fill(accent)
                         .a11y_hidden(),
                 )
-                .child(title(&format!("Player {}", index + 1)).color(accent))
+                .child(title(format!("Player {}", index + 1)).color(accent))
                 .child(rune::el().grow(1.))
                 .child(note(format!(
                     "{} of {} units",

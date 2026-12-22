@@ -6240,6 +6240,7 @@ mod tests {
         let mut runtime = qa_drawer(size, None);
         runtime.update(|state, _| {
             assert!(state.seed_analysis_fixture("product-change"));
+            state.analysis.fixture_use_modal_product();
             if let Some(key) = &dataset {
                 let crate::app::Load::Ready(datasets) = &state.analysis.datasets else {
                     panic!("expected the fixture catalog");

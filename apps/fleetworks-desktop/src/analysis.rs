@@ -232,6 +232,15 @@ impl AnalysisState {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_use_modal_product(&mut self) {
+        assert!(
+            self.product_modal.is_some(),
+            "expected a published product fixture"
+        );
+        self.product_inline = false;
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture_next_publication(&mut self, job_id: &str) {
         let Load::Ready(current) = &self.profile else {
             panic!("expected the published dataset profile");

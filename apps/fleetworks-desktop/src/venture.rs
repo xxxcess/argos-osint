@@ -710,8 +710,11 @@ mod tests {
             assert!(rt.find("Vigil-Repair").is_some());
             assert!(rt.find("Vigil-Rollback").is_none());
             assert!(rt.find("venture-remove").is_some());
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Bundled")));
             let tree = rt.accessibility_json().to_string();
-            assert!(tree.contains("Included with this Nightly"));
             assert!(!tree.contains("Download 0.0 MiB"));
             let (x, y) = rt
                 .find(Destination::Workstation.key())

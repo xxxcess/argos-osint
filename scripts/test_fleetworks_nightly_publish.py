@@ -176,3 +176,7 @@ class NightlyRelease(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/nightly'", notify)
         self.assertIn("gh workflow run distribute.yml --repo xxxcess/noziro --ref master -f redeploy=false", notify)
         self.assertNotIn("actions/checkout", notify)
+        self.assertEqual(parent.count("NOZIRO_DISPATCH_TOKEN: ${{ secrets.NOZIRO_DISPATCH_TOKEN }}"), 3)
+        self.assertNotIn("secrets: inherit", parent)
+        self.assertIn("permissions: {}", notify)
+        self.assertIn("continue-on-error: true", notify)

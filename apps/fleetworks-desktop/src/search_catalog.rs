@@ -426,10 +426,22 @@ mod tests {
         assert_eq!(runtime.scroll_at_bottom(RESULTS), Some(false));
         assert_eq!(browse_requests(&runtime.state), 1);
 
-        let (x, y) = runtime.find(RESULTS).expect("catalog scroll viewport");
-        runtime.wheel(x, y, -1000.0);
-        runtime.frame(0.06);
-        runtime.frame(0.08);
+        let wheel_to_end = |runtime: &mut Runtime<State>, time: f64| {
+            let viewport = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(RESULTS))
+                .expect("catalog scroll viewport");
+            let [left, top, width, height] = viewport.visible;
+            assert!(width > 0.0 && height > 0.0, "catalog viewport is clipped");
+            let x = left + width * 0.5;
+            let y = top + height * 0.5;
+            assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y));
+            runtime.wheel(x, y, -1000.0);
+            runtime.frame(time);
+            runtime.frame(time + 0.02);
+        };
+        wheel_to_end(&mut runtime, 0.06);
         assert_eq!(runtime.scroll_at_bottom(RESULTS), Some(true));
         assert_eq!(browse_requests(&runtime.state), 2);
         assert!(runtime.state.actor_catalog.busy);
@@ -443,14 +455,13 @@ mod tests {
         runtime.frame(0.14);
         assert_eq!(runtime.state.actor_catalog.rows.len(), 20);
         assert_eq!(browse_requests(&runtime.state), 2);
-        assert!(runtime
-            .elements()
-            .into_iter()
-            .any(|element| { element.key.as_deref() == Some(last_seen) && element.focused }));
+        assert!(runtime.elements().into_iter().any(|element| {
+            element.key.as_deref() == Some(last_seen)
+                && element.focused
+                && element.visible == element.rect
+        }));
 
-        runtime.wheel(x, y, -1000.0);
-        runtime.frame(0.16);
-        runtime.frame(0.18);
+        wheel_to_end(&mut runtime, 0.16);
         assert_eq!(browse_requests(&runtime.state), 3);
         assert_eq!(
             runtime.state.actor_catalog.next.as_deref(),

@@ -670,11 +670,6 @@ fn local_backend_setup_card(
             } else {
                 registration_status(state, preferences, kit)
             })
-            .children(crate::readiness_cards::setup_primary_issue(
-                state,
-                preferences,
-                kit,
-            ))
             .child(state_dir)
             .children(diagnostics);
         if let Some(capabilities) = &state.connection.capabilities {
@@ -1044,7 +1039,7 @@ fn setup_gateway_content(
                 kit,
             )
         }));
-    if state.connected() && !state.is_local_backend() {
+    if state.connected() {
         body = body.children(crate::readiness_cards::setup_primary_issue(
             state,
             preferences,
@@ -2237,9 +2232,10 @@ pub(crate) fn actors_view(
                     .child(scroll(rune::col().child(pane), "actor-studio-scroll")),
             )
     };
+    // Carry the screen's allocated height through the centered wrapper to the scroll view.
     rune::col()
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
         .px(SECTION_MARGIN)
         .pt(12.0)
@@ -2248,7 +2244,7 @@ pub(crate) fn actors_view(
             rune::col()
                 .w_full()
                 .max_w(MAX_SECTION_WIDTH)
-                .h_full()
+                .grow(1.0)
                 .min_h(0.0)
                 .self_center()
                 .gap(PANE_GAP)
@@ -2843,7 +2839,10 @@ mod tests {
             })
         };
         let glass = surfaces(&runtime);
-        assert!(glass.iter().all(|(_, alpha)| *alpha > 0.0 && *alpha < 0.25));
+        assert!(
+            glass.iter().all(|(_, alpha)| (0.70..=0.74).contains(alpha)),
+            "Both cards should retain the readable glass tint over the canvas: {glass:?}"
+        );
         let tree = runtime.accessibility_json();
 
         runtime.update(|state, _| {

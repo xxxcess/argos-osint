@@ -1964,6 +1964,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
 pub(crate) fn workstation_context_title(state: &State, kit: &Kit) -> El {
     let (health, tone) = crate::readiness_cards::connect_health(state);
     rune::col()
+        .key("inbox-workstation-context-title")
         .w_full()
         .min_w(0.0)
         .gap(3.0)
@@ -3996,9 +3997,19 @@ mod tests {
             let (filter, _) = runtime
                 .presented("inbox-filter")
                 .expect("Notifications search");
+            let header_bottom = if runtime.state.inbox_is_docked() {
+                let (header, _) = runtime
+                    .presented("inbox-workstation-context-title")
+                    .expect("Workstation status above dock tabs");
+                assert!((header[1] - drawer[1]).abs() < 0.5 && header[3] > 0.0);
+                header[1] + header[3]
+            } else {
+                assert!(runtime.find("inbox-workstation-context-title").is_none());
+                drawer[1]
+            };
             assert!(
-                (tabs[1] - drawer[1]).abs() < 0.5,
-                "tabs start at the top of the drawer"
+                (tabs[1] - header_bottom).abs() < 0.5,
+                "tabs {tabs:?} must follow the header or start at the drawer top {header_bottom}"
             );
             assert!(
                 (footer[1] + footer[3] - drawer[1] - drawer[3]).abs() < 0.5,

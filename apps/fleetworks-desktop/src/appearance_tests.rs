@@ -181,6 +181,12 @@ fn set_scoped_readiness(state: &mut State, observed: &str, checks: Vec<Readiness
 
 #[test]
 fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
+    for (size, wide) in [((880.0, 800.0), false), ((1280.0, 800.0), true)] {
+        assert_actual_readiness_view(size, wide);
+    }
+}
+
+fn assert_actual_readiness_view(size: (f32, f32), wide: bool) {
     let mut state = crate::tests::registered_fixture();
     state.page = Page::Workstation;
     state.accessibility.fixture_override = Some(FixtureAccessibility::default());
@@ -188,7 +194,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     let mut runtime = Runtime::new(
         state,
         app::view,
-        (1280.0, 800.0),
+        size,
         Env {
             system_dark: true,
             scale: 1.0,
@@ -217,7 +223,8 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.reduced_motion = true;
     runtime.frame(0.0);
     assert!(runtime.find("readiness-trigger-gateway").is_none());
-    assert!(runtime.find("today-check-summary").is_some());
+    assert_eq!(runtime.find("today-check-summary").is_some(), !wide);
+    assert_eq!(runtime.find("today-service-health").is_some(), wide);
 
     let (x, y) = runtime
         .find("today-health-details")
@@ -242,8 +249,16 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.frame(3.0 / 60.0);
     let collapsed = runtime.accessibility_json().to_string();
     assert!(collapsed.contains("Health · Checks unresolved"));
-    assert!(collapsed.contains("0 of 2 checks ready"));
-    assert!(collapsed.contains("Gateway · Stale"));
+    if wide {
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains("/today-check-gateway/")
+                && element.text.as_deref() == Some("Stale")
+                && element.visible[3] > 0.0
+        }));
+    } else {
+        assert!(collapsed.contains("0 of 2 checks ready"));
+        assert!(collapsed.contains("Gateway · Stale"));
+    }
     assert!(runtime.find("readiness-trigger-gateway").is_none());
     runtime.key(space());
     runtime.frame(4.0 / 60.0);
@@ -256,6 +271,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         .expect("unsynced glyph for the last gateway observation");
     assert!(unsynced_glyph.visible[2] > 0.0 && unsynced_glyph.visible[3] > 0.0);
     assert!(runtime.find("today-check-summary").is_none());
+    assert!(runtime.find("today-service-health").is_none());
     assert!(tree.contains("Gateway: Last ready"));
     assert!(tree.contains("Gateway observation unsynced."));
     assert!(!tree.contains("Gateway: Ready"));

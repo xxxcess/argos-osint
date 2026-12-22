@@ -2418,7 +2418,7 @@ mod tests {
                 report.columns.truncate(1);
             });
             profile.frame(0.5);
-            for expected in ["CSV · 1 field · 1 record", "1 of 1 row profiled"] {
+            for expected in ["CSV · 1 record · 1 field", "1 of 1 row profiled"] {
                 assert!(
                     profile
                         .elements()

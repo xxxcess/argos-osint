@@ -51,6 +51,9 @@ dialog and viewport before judging spacing. Keep the main-shell account circle
 out of the captures and report any differences due to real fixture data or a
 platform-specific control. Record each installed or private IPC handoff alongside
 the visual review, including which package and revision the test exercised.
+Replay pointer and keyboard selection on wide charts and compact controls. Check
+that scrollable result lists have a visible viewport and retain keyboard focus
+when loading another batch.
 The standalone BBK and Vigil binaries accept `--capture-review <directory>` for
 the numbered review scenes. Keep using `--capture <directory>` for the full
 responsive and alternate-state sweep.

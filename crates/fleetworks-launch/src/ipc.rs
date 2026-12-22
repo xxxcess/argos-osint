@@ -225,7 +225,10 @@ impl Drop for Instance {
         let _ = fs::remove_file(&self.socket);
     }
 }
-fn spawn(path: &Path, workspace: &str) -> Result<()> {
+fn product_command(
+    path: &Path,
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(path);
     cmd.env_clear()
@@ -240,6 +243,15 @@ fn spawn(path: &Path, workspace: &str) -> Result<()> {
         "LC_ALL",
         "DISPLAY",
         "WAYLAND_DISPLAY",
+        // Standalone windows need the same explicit Vulkan driver selection
+        // as Venture. The driver must resolve without LD_LIBRARY_PATH, e.g.
+        // via an absolute library_path in the manifest.
+        #[cfg(target_os = "linux")]
+        "VK_DRIVER_FILES",
+        #[cfg(target_os = "linux")]
+        "VK_ICD_FILENAMES",
+        #[cfg(target_os = "linux")]
+        "VK_ADD_DRIVER_FILES",
         "XDG_RUNTIME_DIR",
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
@@ -249,10 +261,14 @@ fn spawn(path: &Path, workspace: &str) -> Result<()> {
         "DBUS_SESSION_BUS_ADDRESS",
         "TMPDIR",
     ] {
-        if let Some(value) = env::var_os(name) {
+        if let Some(value) = lookup(name) {
             cmd.env(name, value);
         }
     }
+    cmd
+}
+fn spawn(path: &Path, workspace: &str) -> Result<()> {
+    let mut cmd = product_command(path, |name| env::var_os(name));
     let mut child = cmd.env("FLEETWORKS_WORKSPACE", workspace).spawn()?;
     thread::spawn(move || {
         let _ = child.wait();
@@ -296,4 +312,27 @@ pub fn launch(intent: Intent) -> Result<()> {
 }
 pub fn bridge_socket(product: Product, workspace: &str) -> Result<PathBuf> {
     Ok(endpoint(product, workspace)?.with_extension("v1"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn product_command_preserves_vulkan_manifests_without_loader_overrides() {
+        let cmd = product_command(Path::new("product"), |name| {
+            Some(format!("/drivers/{name}.json:/drivers/second.json").into())
+        });
+        let vars: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for name in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"] {
+            let value = format!("/drivers/{name}.json:/drivers/second.json");
+            assert_eq!(vars[OsStr::new(name)], Some(OsStr::new(&value)));
+        }
+        for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_LAYER_PATH", "GH_TOKEN"] {
+            assert!(!vars.contains_key(OsStr::new(name)));
+        }
+        let empty = product_command(Path::new("product"), |_| None);
+        assert_eq!(empty.get_envs().count(), 0);
+    }
 }

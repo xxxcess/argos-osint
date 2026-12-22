@@ -160,6 +160,7 @@ pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
     if let Some(AssistantHealth::Failed(reason)) = assistant {
         let label = match reason {
             QaAvailabilityReason::PackMissing => "Assistant pack missing",
+            QaAvailabilityReason::SandboxUnsupported => "Assistant sandbox unavailable",
             _ => "Assistant health check failed",
         };
         return (label, StatusTone::Err);
@@ -1503,7 +1504,15 @@ mod tests {
             ("Workstation ready", StatusTone::Ok)
         );
 
-        let mut off = QaSettings::new(false, QaPhase::Off, 3, 2, true);
+        let mut blocked = QaSettings::new(true, QaPhase::Unavailable, 3, 2, true);
+        blocked.availability_reason = Some(QaAvailabilityReason::SandboxUnsupported);
+        state.seed_inbox_qa_fixture(blocked, None);
+        assert_eq!(
+            connect_health(&state),
+            ("Assistant sandbox unavailable", StatusTone::Err)
+        );
+
+        let mut off = QaSettings::new(false, QaPhase::Off, 4, 3, true);
         off.availability_reason = Some(QaAvailabilityReason::PackMissing);
         state.seed_inbox_qa_fixture(off, None);
         state.clock = 2.0;

@@ -308,7 +308,10 @@ pub(super) fn view(state: &State, width: f32, preferences: ViewPreferences, kit:
                                 .gap(4.0)
                                 .child(views::line(date, kit).font(kit.ty.body_medium))
                                 .child(views::quiet(
-                                    format!("Turn {} · Revision {}", row.turn, row.revision),
+                                    format!(
+                                        "Last recorded turn {} · Revision {}",
+                                        row.turn, row.revision
+                                    ),
                                     kit,
                                 )),
                         )

@@ -1537,7 +1537,7 @@ fn assistant_settings(state: &SettingsWindowState, kit: &Kit, preferences: ViewP
             .children(
                 snapshot
                     .assistant
-                    .and_then(AssistantHealth::detail)
+                    .and_then(AssistantHealth::diagnostics)
                     .map(|detail| hint(detail, kit)),
             )
             .child(hint(
@@ -2026,6 +2026,22 @@ mod tests {
                 assert!(runtime.accessibility_json().to_string().contains(label));
             }
         }
+    }
+
+    #[test]
+    fn computer_diagnostics_explain_the_linux_sandbox_requirement() {
+        use fleetworks_contracts::chat::QaAvailabilityReason;
+        let mut state = SettingsWindowState::default();
+        settings_fixture(&mut state, SettingsSection::Resources);
+        state.snapshot.assistant = Some(AssistantHealth::Failed(
+            QaAvailabilityReason::SandboxUnsupported,
+        ));
+        state.diagnostics_open = true;
+        let mut runtime = Runtime::new(state, view, (640.0, 480.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let text = runtime.accessibility_json().to_string();
+        assert!(text.contains("Landlock ABI 3"));
+        assert!(text.contains("connect to a workstation"));
     }
 
     #[test]

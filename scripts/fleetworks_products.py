@@ -146,7 +146,11 @@ def linux_run(bundle, installer, receipt):
             archive.write(Path(__file__).with_name("fleetworks_linux_installer.py"), "__main__.py")
             archive.writestr("inventory.json", json.dumps(receipt))
             for relative in receipt["files"]:
-                archive.write(bundle / relative, relative)
+                # The offline companion ZIPs are already compressed and pinned.
+                if relative.startswith("share/fleetworks/catalog/") and relative.endswith(".zip"):
+                    archive.write(bundle / relative, relative, compress_type=zipfile.ZIP_STORED)
+                else:
+                    archive.write(bundle / relative, relative)
     installer.chmod(0o755)
 
 

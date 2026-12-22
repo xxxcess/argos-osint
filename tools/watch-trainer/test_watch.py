@@ -62,6 +62,23 @@ class WatchTests(unittest.TestCase):
         self.assertEqual([action for action, yes in zip(ACTIONS, eligible(empty)) if yes], ["wait"])
         np.testing.assert_array_equal(encode([request, omitted]), encode([dict(request, **optional), empty]))
 
+    def test_sparse_event_batch_matches_individual_logits_and_gradients(self):
+        model = json.loads((MODEL / "v1.json").read_text())
+        weights = {name: np.array(value) for name, value in model["weights"].items()}
+        x = np.stack([encode(episode("train", i)["observations"]) for i in range(32)])
+        x[0] = 0
+        x[1::2] = x[1::2, :, ::-1].copy()
+        delta = np.random.default_rng(SEED).normal(size=(len(x), len(ACTIONS)))
+        logits, trace = forward(x, weights)
+        expected = {name: np.zeros_like(value) for name, value in weights.items()}
+        for i in range(len(x)):
+            single, cache = forward(x[i:i + 1], weights)
+            np.testing.assert_allclose(logits[i], single[0], rtol=1e-12, atol=1e-12)
+            for name, value in gradients(weights, cache, delta[i:i + 1]).items():
+                expected[name] += value
+        for name, value in gradients(weights, trace, delta).items():
+            np.testing.assert_allclose(value, expected[name], rtol=1e-12, atol=1e-12)
+
     def test_each_layer_gradient(self):
         events = [episode("train", i)["observations"] for i in range(12)]
         x = np.stack([encode(e) for e in events])

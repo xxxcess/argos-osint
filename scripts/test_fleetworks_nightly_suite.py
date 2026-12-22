@@ -187,6 +187,13 @@ class NightlySuiteTests(unittest.TestCase):
         self.assertEqual([row["product"] for row in rows], list(suite.update.PRODUCTS))
         for row in rows:
             self.assertIn(f"venture-update-platform-{LINUX}-v{VERSION}", row["url"])
+        with zipfile.ZipFile(run) as bootstrap:
+            self.assertEqual(bootstrap.getinfo(suite.installer.BINARY).compress_type, zipfile.ZIP_DEFLATED)
+            for row in rows[1:]:
+                name = row["signature"]
+                entry = bootstrap.getinfo("share/fleetworks/catalog/" + name)
+                self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(bootstrap.read(entry), (updates / name).read_bytes())
         with zipfile.ZipFile(updates / rows[0]["signature"]) as core:
             self.assertEqual(core.read(suite.installer.HOST), b"host")
             self.assertIn(suite.installer.PACK + "bin/fleetworks-assistant-bert", core.namelist())

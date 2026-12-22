@@ -73,6 +73,33 @@ class Selection(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Inconsistent"):
                 plan.pin_baseline(5)
 
+    def test_metadata_is_shared_only_within_one_platform_snapshot(self):
+        old, last = run(), run(2)
+        indices, components = [], []
+        for target in plan.TARGETS:
+            for part in ("index", *plan.PARTS):
+                owner = last if part == "index" else old
+                row = artifact(part, owner)
+                row["name"] = plan.name(part, target, plan.origin(owner))
+                (indices if part == "index" else components).append(row)
+        responses = {
+            "runs/102/artifacts?per_page=100": {"artifacts": indices},
+            "runs/101": old,
+            "runs/101/artifacts?per_page=100": {"artifacts": components},
+        }
+        with patch.object(plan, "baseline", return_value=last), \
+                patch.object(plan, "api", side_effect=lambda path: json.dumps(responses[path])) as fetch, \
+                patch.object(plan, "read_index", side_effect=lambda *_: select(select(), 2)) as read:
+            first = plan.pin_baseline(3)
+            self.assertEqual(fetch.call_count, len(responses))
+            self.assertEqual(read.call_count, len(plan.TARGETS))
+            components[0]["expired"] = True
+            second = plan.pin_baseline(3)
+            self.assertEqual(fetch.call_count, 2 * len(responses))
+            for i, target in enumerate(plan.TARGETS):
+                self.assertEqual(first[target]["sources"]["bbk"], plan.origin(old))
+                self.assertEqual(second[target]["sources"]["bbk"], plan.origin(old) if i else None)
+
     def test_preserve_original_release_when_bootstrap_replaces_an_expired_binary(self):
         prior = select(select(), 2, bbk="b" * 64)
         prior["sources"]["bbk"] = None

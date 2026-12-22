@@ -6,6 +6,7 @@ index carries original run identities forward, even across no-op pushes.
 """
 
 import argparse
+from functools import cache
 import hashlib
 import io
 import json
@@ -51,8 +52,9 @@ def name(part, target, producer):
     return f"venture-{part}-{target}-{run}.{attempt}"
 
 
-def artifacts(run):
-    rows = json.loads(api(f"runs/{run['id']}/artifacts?per_page=100"))["artifacts"]
+def artifacts(run, *, fetch=None):
+    fetch = fetch or api
+    rows = json.loads(fetch(f"runs/{run['id']}/artifacts?per_page=100"))["artifacts"]
     return {a["name"]: a for a in rows if not a["expired"] and a["workflow_run"]["id"] == run["id"]
             and a["workflow_run"]["head_sha"] == run["head_sha"]
             and re.fullmatch("sha256:[a-f0-9]{64}", a.get("digest") or "")}
@@ -86,13 +88,14 @@ def baseline(before):
     return max(accepted, key=lambda r: r["run_number"], default=None)
 
 
-def previous(target, before, *, pinned=None):
+def previous(target, before, *, pinned=None, fetch=None):
+    fetch = fetch or api
     run = pinned or baseline(before)
     if not run:
         return None
     if not trusted(run, before):
         raise ValueError("Invalid Venture baseline")
-    found = {run["id"]: artifacts(run)}
+    found = {run["id"]: artifacts(run, fetch=fetch)}
     origins = {run["id"]: origin(run)}
     index = found[run["id"]].get(name("index", target, origin(run)))
     if index is None:
@@ -103,11 +106,11 @@ def previous(target, before, *, pinned=None):
             continue
         run_id = int(producer["run_id"])
         if run_id not in found:
-            parent = json.loads(api(f"runs/{run_id}"))
+            parent = json.loads(fetch(f"runs/{run_id}"))
             if (not trusted(parent, run["run_number"]) or parent["id"] != run_id
                     or parent["workflow_id"] != run["workflow_id"]):
                 raise ValueError("Untrusted retained Venture component")
-            found[run_id] = artifacts(parent)
+            found[run_id] = artifacts(parent, fetch=fetch)
             origins[run_id] = origin(parent)
         expected = origins[run_id]
         # Re-running failed jobs leaves the successful legs on an earlier
@@ -159,7 +162,10 @@ def output(plan):
 def pin_baseline(before):
     # Take a single snapshot so platforms never compare against different pushes.
     run = baseline(before)
-    prior = {target: previous(target, before, pinned=run) for target in TARGETS} if run else {}
+    # Share raw run metadata only for this snapshot. Each target still checks
+    # its own index, producer identities, attempts and artifact membership.
+    fetch = cache(api)
+    prior = {target: previous(target, before, pinned=run, fetch=fetch) for target in TARGETS} if run else {}
     if not prior or not all(prior.values()):
         return {}
     if len({tuple(sorted(data["revisions"].items())) for data in prior.values()}) != 1:

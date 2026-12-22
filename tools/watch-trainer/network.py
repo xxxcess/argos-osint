@@ -18,9 +18,19 @@ def backward(x, delta, weight, gradient):
 def forward(x, w, pooling="sqrt"):
     # All-zero vectors are padding. Real rows always include a kind.
     n, times, slots, features = x.shape
-    encoded = np.tanh(affine(x.reshape(-1, features), w["event"]))
-    encoded = encoded.reshape(n, times, slots, WIDTH)
     present = np.any(x != 0, axis=-1, keepdims=True)
+    rows = x.reshape(-1, features)
+    # Avoid running the encoder on padding in sparse batches. Dense or tiny
+    # batches use a single matrix multiply without gather/scatter overhead.
+    if n >= 32 and np.count_nonzero(present) * 2 < len(rows):
+        active = np.flatnonzero(present)
+        values = np.tanh(affine(rows[active], w["event"]))
+        encoded = np.zeros((len(rows), WIDTH), dtype=values.dtype)
+        encoded[active] = values
+        del active, values
+    else:
+        encoded = np.tanh(affine(rows, w["event"]))
+    encoded = encoded.reshape(n, times, slots, WIDTH)
     counts = present.sum(axis=2, keepdims=True)
     denominator = np.maximum(1, counts)
     if pooling != "mean_count":

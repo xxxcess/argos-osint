@@ -94,8 +94,9 @@ fn studio_catalog_presents_shortcuts_datasets_and_collections_once() {
                 .unwrap()
                 .rect[1]
         };
-        assert!(y("studio-sources") < y("data-catalog-toolbar"));
-        assert!(y("data-catalog-toolbar") < y("analysis-ingested-datasets"));
+        assert!(y("data-catalog-toolbar") < y(FILTER));
+        assert!(y(FILTER) < y("studio-sources"));
+        assert!(y("studio-sources") < y("analysis-ingested-datasets"));
         assert!(y("analysis-ingested-datasets") < y("data-collections"));
 
         runtime.update(|state, tx| state.open_workspace_route(WorkspaceRoute::Actors, tx));
@@ -141,16 +142,18 @@ fn filter_matches_only_dataset_names_and_keeps_top_right_ingest_at_both_widths()
         assert!(runtime.find(ACTOR_SEARCH_INPUT).is_none());
         key(&mut runtime, Key::Command('f'), 0.02);
         assert!(focused(&runtime, FILTER_INPUT));
-        let [filter_x, filter_y, filter_w, filter_h] = runtime.presented(FILTER).unwrap().0;
+        let [_, filter_y, _, _] = runtime.presented(FILTER).unwrap().0;
         let [ingest_x, ingest_y, ingest_w, ingest_h] = runtime.presented(INGEST).unwrap().0;
         let [left, _, width, _] = runtime.presented("data-catalog-toolbar").unwrap().0;
         assert!(
             (left + width - ingest_x - ingest_w).abs() < 1.0,
             "Ingest aligns to the right edge at {size:?}"
         );
-        assert!(ingest_w > ingest_h, "Ingest CSV is a labelled button");
-        assert!(ingest_x >= filter_x + filter_w - 0.5);
-        assert!(((filter_y + filter_h / 2.0) - (ingest_y + ingest_h / 2.0)).abs() < 1.0);
+        assert!(ingest_w > ingest_h, "Import CSV is a labelled button");
+        assert!(
+            ingest_y + ingest_h <= filter_y,
+            "Import stays above the filter at {size:?}"
+        );
 
         key(&mut runtime, Key::Text("  WAREHOUSE  ".into()), 0.03);
         key(&mut runtime, Key::Enter, 0.30);

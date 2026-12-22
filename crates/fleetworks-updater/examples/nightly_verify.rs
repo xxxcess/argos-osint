@@ -32,16 +32,14 @@ fn main() -> Result<()> {
             base.starts_with(&home) && !launch::installed(product),
             "Not an isolated install"
         );
-        let status = operate(product, Operation::Refresh, |_| {})?;
-        ensure!(
-            status.available.as_deref() == Some(version) && status.download_bytes == 0,
-            "Missing offline product"
-        );
         let mut missing = None;
         for operation in [Operation::Install, Operation::Repair] {
             let status = operate(product, operation, |_| {})?;
             ensure!(
-                status.installed.as_deref() == Some(version) && launch::installed(product),
+                status.installed.as_deref() == Some(version)
+                    && status.bundled_version.as_deref() == Some(version)
+                    && status.download_bytes == 0
+                    && launch::installed(product),
                 "Installation failed"
             );
             let release = launch::registry(product)?.active.context("No active app")?;

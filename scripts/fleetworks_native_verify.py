@@ -240,12 +240,13 @@ PRODUCT_SCENES = {
         "replay": {"watch-back", "watch-check"},
     },
 }
+PRODUCT_VIEWPORTS = ((640, 480), (1280, 800), (1440, 844))
 
 
 def validate_product_captures(product, output):
     """Check image dimensions and accessible controls for each selected product state."""
     for scene, expected in PRODUCT_SCENES[product].items():
-        for width, height in ((640, 480), (1280, 800)):
+        for width, height in PRODUCT_VIEWPORTS:
             suffix = str(width) if product == "bbk" else f"{width}x{height}"
             stem = output / f"{product}-{scene}-{suffix}"
             if png_dimensions(stem.with_suffix(".png")) != (width, height):
@@ -257,8 +258,11 @@ def validate_product_captures(product, output):
             keys = tree_keys(tree)
             if not expected <= keys:
                 raise ValueError(f"Missing controls in {stem.name}: {sorted(expected - keys)}")
-            if product == "vigil" and ("watch-start" not in keys or "watch-stop" in keys):
-                raise ValueError("Vigil review must open with observation off")
+            if product == "vigil":
+                if "watch-stop" in keys:
+                    raise ValueError("Vigil review must open with observation off")
+                if scene == "current" and "watch-start" not in keys:
+                    raise ValueError("The stopped Vigil overview must offer scoped Start")
             if product == "bbk":
                 if scene in {"result", "replay"} and "End turn" in keys:
                     raise ValueError("BBK review cannot advance the game")

@@ -11,7 +11,7 @@ Applied AI and AI systems engineering describe the field. Data intelligence and 
 - **Data and Dataset Studio** turn supported sources into findings with method, coverage, and source references. Data manages imports and collections. Studio is the workspace for reviewing a selected dataset or investigation. [Dataset Intelligence](../code/dataset-analysis.md)
 - **OSINT and investigative analysis** use sourced relationships, actor dossiers and configured provider tools. Native Data gives access to the actor catalog. [Fleetworks usage](usage.md) · [Architecture](../code/architecture.md)
 - **Fleetworks Vigil** provides local security awareness. Review what the device observed, which findings need attention, and where coverage is limited. [Vigil](#vigil)
-- **BBK** opens in a separate window from **Applications**. Play Classic offline and review saved turns in BBK Studio. Workstation Studio uses authorized session data for analysis. [BBK](../code/bbk.md)
+- **BBK** opens in a separate window from the **BBK** product tab. Play Classic offline and review saved turns in BBK Studio. Workstation Studio uses authorized session data for analysis. [BBK](../code/bbk.md)
 
 ## Vigil
 
@@ -25,7 +25,7 @@ Use **Vigil** in launcher, collection, tools, and navigation labels. The app use
 
 Vigil is the product name; `watch` remains the implementation identifier. Stable code, IPC and storage names identify the original records.
 
-Open **Applications → Vigil** in Venture. Live activity requires a registered Embedded workstation. Choose **Start Vigil** and confirm the scope for each session. Investigate and replay retained checks in Vigil Studio. Workstation **Studio** provides access to authorized source data. [Vigil operating guide](../code/watch.md)
+Open **Vigil** from the Venture product rail. Live activity requires a registered Embedded workstation. Choose **Start Vigil** and confirm the scope for each session. Investigate and replay retained checks in Vigil Studio. Workstation **Studio** provides access to authorized source data. [Vigil operating guide](../code/watch.md)
 
 ## Capabilities and evidence
 

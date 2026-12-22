@@ -77,6 +77,7 @@ fn entries(connected: bool) -> Vec<Entry> {
         WorkspaceRoute::WORK
             .into_iter()
             .chain(WorkspaceRoute::LIBRARY)
+            .chain([WorkspaceRoute::Jobs])
             .chain(WorkspaceRoute::SYSTEM)
             .map(|route| Entry {
                 command: Command::Go(route),
@@ -577,7 +578,8 @@ mod tests {
         let all = entries(true);
         for connected in [false, true] {
             assert_eq!(labels(&filter(entries(connected), "Act"))[0], "Actors");
-            for query in ["roles", "vigil", "bbk"] {
+            assert_eq!(labels(&filter(entries(connected), "roles")), ["Roles"]);
+            for query in ["vigil", "bbk"] {
                 assert!(filter(entries(connected), query).is_empty());
             }
         }
@@ -928,11 +930,12 @@ mod tests {
 
     #[test]
     fn shell_controls_fit_and_palette_restores_its_trigger_at_supported_widths() {
+        let height = 800.0;
         for width in [640.0, 959.0, 960.0, 1180.0, 1440.0] {
             let mut runtime = rune::Runtime::new(
                 crate::tests::registered_fixture(),
                 crate::app::view,
-                (width, 800.0),
+                (width, height),
                 rune::Env::new(true, 1.0),
             );
             runtime.set_system_reduced_motion(true);
@@ -946,14 +949,30 @@ mod tests {
                     .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
                     .unwrap_or_else(|| panic!("missing {key} at {width}"));
                 assert_eq!(element.rect, element.visible, "{key} at {width}");
+                let [left, top, control_width, control_height] = element.rect;
+                assert!(
+                    left >= 0.0
+                        && top >= 0.0
+                        && control_width > 0.0
+                        && control_height > 0.0
+                        && left + control_width <= width
+                        && top + control_height <= height,
+                    "{key} is outside the viewport at {width}: {:?}",
+                    element.rect
+                );
                 element.rect
             };
             let search = bounds(&runtime, "workspace-command-trigger");
             let pulse = bounds(&runtime, "toolbar-telemetry");
             let bell = bounds(&runtime, "inbox-toggle");
-            assert!(search[0] + search[2] <= pulse[0]);
-            assert!(pulse[0] + pulse[2] <= bell[0]);
-            assert!(bell[0] + bell[2] <= width);
+            assert!(
+                search[1] + search[3] <= bell[1],
+                "Search overlaps Inbox at {width}"
+            );
+            assert!(
+                bell[1] + bell[3] <= pulse[1],
+                "Inbox overlaps Host Pulse at {width}"
+            );
             let x = search[0] + search[2] / 2.0;
             let y = search[1] + search[3] / 2.0;
             runtime.pointer_down(x, y);

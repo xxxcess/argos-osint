@@ -11,13 +11,13 @@ Revision 3 defines the native workspace target for macOS and Linux. Each route o
 | Today | A suggested next action, one mark per applicable health check, a count of current ready checks, scoped queue counts and up to three attention items. | Up to three resumable items, collapsed recent activity, and exact health and resource telemetry in Host Pulse. |
 | Inbox | Loaded counts distinguish attention, active and reviewed queues. The source chart and its selectable legend filter loaded items across Studio, Jobs and workstation notices. Today and Inbox exclude BBK session data and Vigil observations. | Focus expands a row and exposes its available review, notice-read, inspect or Assistant action. |
 | Studio | Start with an authorized dataset, actor, BBK session source or Vigil observation. Findings and Sources beside one result canvas. Show source/revision/run, takeaway and material limits. | Supported Chart, Graph, Timeline and Table views share the exact selection. Open Method & receipts or the shared Inspector. Cases show source availability first and preserve ownership. |
-| Applications | Install or launch BBK and Vigil in separate windows. | Open the app’s Studio for replay. Workstation Studio keeps the source data available for analysis. |
+| Venture | Open Workstation or a selected standalone app from Home. My apps exposes Workstation, BBK and Vigil covers. Downloads shows package state and runtime components. | Inspect package versions, release notes and available maintenance. Play and replay stay in BBK. Scope approval, monitoring and investigation stay in Vigil. Workstation Studio displays the authorized source collections. |
 | Library | Datasets, Actors and Collections. | Dataset revisions and ingest receipts, authoritative actor dossier and maintenance, ordered authorized collection members. |
-| System | Collapsed group containing Jobs, Tools and Vault. | Loaded job status counts and recorded progress, scoped logs, tool configuration and guarded keys. |
+| System | Tools, Roles and Vault use a shared resource navigation row. Jobs retains its own Workstation destination. | Loaded job status and progress, scoped logs, configured inference roles, tool configuration and guarded keys. |
 | Assistant | Contextual actions on supported sources. | The shared source-scoped conversation opens from an admitted source. |
 | Settings | Secondary native window with General and Workstation tabs. General keeps display preferences collapsed. | Workstation resource and Assistant settings, bounded diagnostics and an attached pairing draft. |
 
-The header logo toggles the sidebar or opens navigation in a compact window. The adjacent Workstation dropdown controls folder selection and deliberate start/stop. The toolbar keeps one command entry, Host Pulse, the notification bell, the Settings cog immediately to its right and a contextual Inspector toggle. Cmd/Ctrl+1–3 follow the Work order. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
+The centered product rail opens Home, Workstation, BBK and Vigil. The header identifies the product and opens Settings. Workstation’s in-display controls handle folder selection and deliberate start/stop. The right dock contains Inbox, Assistant and Host Pulse. The shell omits the account circle. Cmd/Ctrl+K opens the command palette and leaves the current destination in view. Cmd+Option+I on macOS or Ctrl+Alt+I on Linux toggles the Inspector where available.
 
 ## Scope and continuity
 
@@ -28,7 +28,7 @@ The header logo toggles the sidebar or opens navigation in a compact window. The
 
 ## Measured layouts
 
-Use a rail and at most two working panes by default. Measure available result width after chrome, padding and dividers. Keep the result at least 440 logical pixels and prefer 520 or more where it fits. On request, add a 280–360 logical pixel Inspector, collapsing the Findings & Sources navigator first if necessary. At 640×480, use the header logo to open navigation and show one focused pane with a named Back control, pinned source and reachable composer. Keep selection and focus through resize, wrap critical text and contain table scrolling.
+Use a rail and at most two working panes by default. Measure available result width after chrome, padding and dividers. Keep the result at least 440 logical pixels and prefer 520 or more where it fits. On request, add a 280–360 logical pixel Inspector, collapsing the Findings & Sources navigator first if necessary. At 640×480, keep the product rail and use an explicit drawer for context, or show one focused evidence pane with a named Back control, pinned source and reachable composer. Keep selection and focus through resize, wrap critical text and contain table scrolling.
 
 Use production controls and approved colors. Keyboard focus reaches the same actions as pointer input. Reduced Motion removes pane transitions and Reduced Transparency preserves geometry with opaque surfaces.
 

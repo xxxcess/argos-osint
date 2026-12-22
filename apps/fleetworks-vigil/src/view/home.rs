@@ -5,13 +5,13 @@ use fleetworks_ui::shell::{self, Glyph};
 use rune::{El, Key, Mods, TextStyle, Tx};
 
 use super::{
-    hex, kit, note, request, title, Action, Confirm, Screen, WatchState, WindowReply,
-    WindowRequest, STATUS_WARN, TEXT_PRIMARY, TEXT_SECONDARY,
+    hex, kit, note, panel, request, title, Action, Confirm, Screen, WatchState, WindowReply,
+    WindowRequest, CARD_EDGE, MINT, STATUS_WARN, SURFACE_RAISED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub(super) const RECENT: usize = 3;
 
-fn action(
+pub(super) fn action(
     element: El,
     key: &str,
     label: &str,
@@ -40,7 +40,7 @@ fn action(
         })
 }
 
-fn primary(
+pub(super) fn primary(
     key: &str,
     caption: &str,
     glyph: Glyph,
@@ -66,6 +66,31 @@ fn primary(
     action(body, key, caption, activate)
 }
 
+pub(super) fn secondary(
+    key: &str,
+    caption: &str,
+    glyph: Glyph,
+    activate: impl Fn(&mut WatchState, &mut Tx) + 'static,
+) -> El {
+    action(
+        rune::row()
+            .min_h(42.0)
+            .px(14.0)
+            .gap(10.0)
+            .center()
+            .radius(8.0)
+            .fill(hex("#1A2735"))
+            .border(1.0, hex(CARD_EDGE))
+            .hover(hex("#253D4D"))
+            .press(hex("#2B4855"))
+            .child(super::label(caption, TEXT_PRIMARY).font(TextStyle::new(13.0, 650.0)))
+            .child(shell::glyph(glyph, 15.0, hex(MINT))),
+        key,
+        caption,
+        activate,
+    )
+}
+
 pub(super) fn monitoring(state: &WatchState, reply: &WindowReply, compact: bool) -> Option<El> {
     if reply.owned {
         let stop = |s: &mut WatchState, _: &mut Tx| s.send(WindowRequest::Stop);
@@ -80,7 +105,7 @@ pub(super) fn monitoring(state: &WatchState, reply: &WindowReply, compact: bool)
                 stop,
             )
         } else {
-            primary("watch-stop", "Stop Vigil", Glyph::Stop, stop)
+            secondary("watch-stop", "Stop Vigil", Glyph::Stop, stop)
         });
     }
     if reply.maintenance
@@ -120,8 +145,16 @@ impl Cover {
     fn new(width: f32, height: f32) -> Self {
         let compact = width < 720.0;
         Self {
-            width: (width * if compact { 0.51 } else { 0.58 }).round(),
-            height: height.clamp(290.0, 350.0),
+            width: if compact {
+                (width * 0.51).round()
+            } else {
+                width
+            },
+            height: if compact {
+                height.clamp(290.0, 350.0)
+            } else {
+                220.0
+            },
             compact,
         }
     }
@@ -134,16 +167,27 @@ impl Cover {
             .child(aside.w(0.0).min_w(0.0).grow(1.0))
     }
     fn render(&self, status: &str, caption: &str, button: Option<El>) -> El {
-        let pad = if self.compact { 17.0 } else { 30.0 };
-        let size = (self.width * 0.103).clamp(34.0, 58.0);
+        let pad = if self.compact { 17.0 } else { 22.0 };
+        let size = if self.compact {
+            (self.width * 0.103).clamp(34.0, 58.0)
+        } else {
+            42.0
+        };
         let mut content = rune::col()
-            .size(self.width, self.height)
+            .size(
+                if self.compact {
+                    self.width
+                } else {
+                    self.width * 0.58
+                },
+                self.height,
+            )
             .padding(pad)
             .items_start()
             .justify_end()
             .gap(9.0)
             .child(
-                rune::text("LOCAL SECURITY")
+                rune::text("LOCAL ACTIVITY")
                     .font(TextStyle {
                         tracking: 1.6,
                         ..TextStyle::new(11.0, 700.0)
@@ -173,7 +217,9 @@ impl Cover {
             .key("watch-cover")
             .size(self.width, self.height)
             .radius(13.0)
-            .fill(hex("#07191D"))
+            .clip_rounded(13.0)
+            .fill(hex(SURFACE_RAISED))
+            .border(1.0, hex("#263947"))
             .child(
                 shell::hero(Glyph::Vigil, self.width, self.height)
                     .absolute(0.0, 0.0)
@@ -230,7 +276,7 @@ fn recent(record: &Observation, compact: bool) -> El {
     let item = rune::row()
         .w_full()
         .min_w(0.0)
-        .h(if compact { 61.0 } else { 72.0 })
+        .h(if compact { 61.0 } else { 52.0 })
         .px(4.0)
         .center_y()
         .gap(if compact { 7.0 } else { 12.0 })
@@ -239,6 +285,10 @@ fn recent(record: &Observation, compact: bool) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], hex("#29363D"))
         .child(shell::avatar(portrait, if compact { 30.0 } else { 38.0 }).a11y_hidden())
         .child(pair)
+        .children(
+            (!compact && record.warning.is_some() && !record.reviewed)
+                .then(|| note(format!("Investigate #{id}")).color(shell::mint())),
+        )
         .child(shell::glyph(Glyph::ArrowUpRight, 16.0, hex(TEXT_PRIMARY)).a11y_hidden());
     action(
         item,
@@ -253,33 +303,56 @@ pub(super) fn connected(
     reply: &WindowReply,
     rows: &[&Observation],
     size: [f32; 2],
+    overview: El,
 ) -> El {
     let cover = Cover::new(size[0], size[1]);
-    let status = if reply.snapshot.enabled {
-        "Observing"
-    } else {
-        "Stopped"
-    };
-    let hero = cover.render(
-        status,
-        &reply.snapshot.status,
-        monitoring(state, reply, false),
-    );
-    let mut aside = rune::col()
-        .pt(8.0)
-        .gap(0.0)
-        .child(
-            title(if state.warnings_only {
-                "Recent warnings"
+    let (status, caption) = if reply.snapshot.enabled {
+        (
+            if cover.compact {
+                "Observing"
             } else {
-                "Recent observations"
-            })
-            .font(TextStyle::new(
-                if cover.compact { 17.0 } else { 21.0 },
-                700.0,
-            )),
+                "Monitoring active"
+            },
+            if reply.owned {
+                "Scoped observations are collected every five seconds."
+            } else {
+                reply.snapshot.status.as_str()
+            },
         )
-        .child(rune::el().h(10.0));
+    } else {
+        (
+            "Stopped",
+            "Monitoring is off. Retained history is available.",
+        )
+    };
+    let hero = cover.render(status, caption, monitoring(state, reply, false));
+    let heading = title(if state.warnings_only {
+        "Recent warnings"
+    } else {
+        "Recent observations"
+    });
+    let open_studio = |s: &mut WatchState, tx: &mut Tx| {
+        s.back.clear();
+        s.open(Screen::Patterns, None, tx);
+        tx.focus("watch-studio", tx.focus_visible());
+    };
+    let mut aside = if cover.compact {
+        rune::col()
+            .pt(8.0)
+            .gap(4.0)
+            .child(heading.font(TextStyle::new(17.0, 700.0)))
+    } else {
+        panel().gap(4.0).child(
+            super::row()
+                .child(heading)
+                .child(rune::el().grow(1.0))
+                .child(super::button(
+                    "watch-home-studio",
+                    "Vigil Studio",
+                    open_studio,
+                )),
+        )
+    };
     if rows.is_empty() {
         aside = aside.child(note(if state.warnings_only {
             "No matching warnings."
@@ -290,30 +363,54 @@ pub(super) fn connected(
     for record in rows.iter().take(RECENT) {
         aside = aside.child(recent(record, cover.compact));
     }
-    aside = aside.child(rune::el().h(20.0)).child(primary(
-        "watch-home-studio",
-        "Vigil Studio",
-        Glyph::Studio,
-        |s, tx| {
-            s.back.clear();
-            s.open(Screen::Patterns, None, tx);
-            tx.focus("watch-studio", tx.focus_visible());
-        },
-    ));
-    cover.split(hero, aside)
+    if cover.compact {
+        aside = aside.child(rune::el().h(12.0)).child(primary(
+            "watch-home-studio",
+            "Vigil Studio",
+            Glyph::Studio,
+            open_studio,
+        ));
+        super::stack()
+            .child(cover.split(hero, aside))
+            .child(overview)
+    } else {
+        super::stack()
+            .gap(14.0)
+            .child(hero)
+            .child(overview)
+            .child(aside)
+    }
 }
 
 pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
-    let cover = Cover::new(size[0], size[1]);
+    let mut cover = Cover::new(size[0], size[1]);
+    if !cover.compact {
+        cover.height = 288.0;
+    }
     let (status, caption, button) = if state.unregistered {
         (
             "Offline",
-            "Monitoring is off",
+            if cover.compact {
+                "Monitoring is off"
+            } else {
+                "Monitoring is off.\nThis window collects nothing and cannot read saved observations."
+            },
             Some(primary(
                 "watch-venture",
                 "Return to Venture",
                 Glyph::ArrowUpRight,
-                |s, _| s.venture(Action::Open),
+                |s, _| s.venture(Action::Home),
+            )),
+        )
+    } else if state.snapshot_expired || state.stale() {
+        (
+            "Stale",
+            "The last activity status expired. Refresh to check current coverage.",
+            Some(primary(
+                "watch-retry",
+                "Refresh status",
+                Glyph::Back,
+                |s, _| s.send(WindowRequest::Status),
             )),
         )
     } else if state.failed {
@@ -328,16 +425,79 @@ pub(super) fn disconnected(state: &WatchState, size: [f32; 2]) -> El {
         ("Connecting", "Checking this workspace’s access…", None)
     };
     let aside = if state.unregistered {
-        rune::col().gap(13.0).pt(8.0)
+        panel()
+            .gap(15.0)
             .child(title("Connect through Venture"))
-            .child(note("Vigil can trace file changes and network activity. This window collects nothing and cannot read saved observations."))
-            .child(note("1. Open Workstation in Venture and start Embedded."))
-            .child(note("2. Register the workspace, then launch Vigil again from Venture."))
-            .child(note("Monitoring starts only after you review and confirm the scope in Vigil."))
+            .children(
+                cover.compact.then(|| {
+                    note("This window collects nothing and cannot read saved observations.")
+                }),
+            )
+            .child(step(
+                1,
+                "Start Embedded",
+                "Use an installation that includes the companion backend.",
+            ))
+            .child(step(
+                2,
+                "Register the workspace",
+                "Launch Vigil again after authorization is available.",
+            ))
+            .child(step(
+                3,
+                "Review scope",
+                "Confirm the selected files or network sources before monitoring starts.",
+            ))
     } else {
-        rune::col().gap(12.0).pt(8.0)
+        panel()
             .child(title("Workspace access"))
             .child(note("Open Venture, connect the matching Embedded workspace and check activity access. Collection requires fresh confirmation after a disconnect."))
     };
-    cover.split(cover.render(status, caption, button), aside)
+    let workstation = secondary(
+        "watch-open-workstation",
+        "Open Workstation",
+        Glyph::ArrowUpRight,
+        |s, _| {
+            s.venture(Action::Workstation);
+        },
+    );
+    let aside = aside.child(if cover.compact {
+        workstation.self_start()
+    } else {
+        workstation.self_end()
+    });
+    let hero = cover.render(status, caption, button);
+    if cover.compact {
+        cover.split(hero, aside)
+    } else {
+        super::stack()
+            .gap(14.0)
+            .child(hero)
+            .child(aside)
+            .children(state.unregistered.then(|| {
+                note("Live activity is unavailable until the Embedded workspace is connected and authorized.").self_end()
+            }))
+    }
+}
+
+fn step(number: u8, heading: &'static str, description: &'static str) -> El {
+    rune::row()
+        .gap(8.0)
+        .items_start()
+        .child(
+            rune::row()
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .fill(hex("#1B3B43"))
+                .center()
+                .child(note(number.to_string()).color(shell::mint()).a11y_hidden()),
+        )
+        .child(
+            super::stack()
+                .gap(2.0)
+                .w(0.0)
+                .grow(1.0)
+                .child(super::label(heading, TEXT_PRIMARY))
+                .child(note(description)),
+        )
 }

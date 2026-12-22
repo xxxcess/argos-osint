@@ -43,7 +43,20 @@ python3 scripts/fleetworks_verify.py native-ui --agent \
   --output .agent-scratch/native-ui/brain-review
 ```
 
-Check the workstation sources and Applications library separately. Work must contain only Today, Inbox and Studio. Confirm that selecting a source neither starts a game nor activates collection. Verify play and monitoring in the standalone windows.
+Check Venture My apps and the Workstation Data source collections separately. The Workstation navigation offers Today, Data, Actors, Jobs and System. Confirm that opening a source preserves its authorization and leaves the game and monitoring state idle. Verify play and consented collection in the standalone windows.
+
+For the Venture review book, use its page numbers to pair each proposed design
+with the matching production Rune scene. Match the open dock, selected source,
+dialog and viewport before judging spacing. Keep the main-shell account circle
+out of the captures and report any differences due to real fixture data or a
+platform-specific control. Record each installed or private IPC handoff alongside
+the visual review, including which package and revision the test exercised.
+Replay pointer and keyboard selection on wide charts and compact controls. Check
+that scrollable result lists have a visible viewport and retain keyboard focus
+when loading another batch.
+The standalone BBK and Vigil binaries accept `--capture-review <directory>` for
+the numbered review scenes. Keep using `--capture <directory>` for the full
+responsive and alternate-state sweep.
 
 ```sh
 python3 scripts/fleetworks_verify.py native-ui --agent \
@@ -115,6 +128,13 @@ Record commands, nonzero test counts, inspected artifacts and separate
 platform results. A pre-change capture cannot close an R3 case.
 
 ## Read the evidence correctly
+
+When reviewing the numbered Venture screen pairs, record the PDF page, baseline
+Rune scene, target revision and inspected capture dimensions. The prospective panel
+shows a layout and the baseline panel shows an earlier build with its own fixture
+values. Compare the same state where possible, and explain any unavailable feature
+or differing data. Follow with production input and focus checks, then installed
+launcher/IPC, package manifest and signing checks on the supported platforms.
 
 The manifest records source SHA/dirty state, pinned Rune revision, toolchain,
 physical/process architecture, target mode, Cargo.lock and executable hashes,

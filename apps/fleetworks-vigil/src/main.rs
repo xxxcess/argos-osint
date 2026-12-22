@@ -3,13 +3,14 @@ mod capture;
 mod connection;
 mod view;
 
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use connection::Connection;
 use fleetworks_contracts::watch::{Observation, WindowFrame, WindowReply, WindowRequest};
 use fleetworks_launch::{launch, preferences, Action, Instance, Intent, Product};
+use fleetworks_ui::shell::Destination;
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Tx};
 
 const MAX_AGE: Duration = Duration::from_secs(6);
@@ -32,6 +33,21 @@ enum Confirm {
     Scope,
     Refresh,
     Lookup { id: u64, sha256: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextMode {
+    Inbox,
+    Assistant,
+}
+
+impl ContextMode {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Inbox => "watch-dock-inbox",
+            Self::Assistant => "watch-dock-assistant",
+        }
+    }
 }
 
 impl Confirm {
@@ -69,13 +85,18 @@ struct WatchState {
     pending_id: Option<u64>,
     stop_when_idle: bool,
     failed: bool,
+    snapshot_expired: bool,
     message: Option<String>,
+    launch_reply: Option<mpsc::Receiver<String>>,
     result: Option<(u64, String)>,
     files: bool,
     network: bool,
     providers: bool,
     retain_history: bool,
     warnings_only: bool,
+    context: Option<ContextMode>,
+    compact_context_open: bool,
+    traffic: view::traffic::Selection,
 }
 
 impl WatchState {
@@ -146,6 +167,7 @@ impl WatchState {
         self.message = None;
         self.read_at = None;
         self.failed = true;
+        self.snapshot_expired = false;
         self.pending = false;
         self.pending_id = None;
         self.stop_when_idle = false;
@@ -186,10 +208,12 @@ impl WatchState {
         // A reply may have sat in the queue while the window was suspended.
         if received.elapsed() >= MAX_AGE {
             self.disconnect();
+            self.snapshot_expired = true;
             return;
         }
         self.pending = false;
         self.failed = false;
+        self.snapshot_expired = false;
         self.read_at = Some(received);
         let matches = self.pending_id.take() == self.selected;
         // Activity such as reviewing several warnings must not postpone renewal.
@@ -277,12 +301,10 @@ impl WatchState {
     }
 
     fn back(&mut self, tx: &mut Tx) {
-        if self.unregistered {
-            tx.focus("watch-venture", tx.focus_visible());
-            return;
-        }
         if let Some(request) = self.confirmation.take() {
             tx.focus(request.opener(), tx.focus_visible());
+        } else if self.unregistered {
+            tx.focus("watch-venture", tx.focus_visible());
         } else if let Some(point) = self.back.pop() {
             let selected = matches!(
                 point.screen,
@@ -299,10 +321,36 @@ impl WatchState {
         }
     }
 
-    fn venture(&mut self, action: Action) {
-        let Some(instance) = &self.instance else {
+    fn toggle_context(&mut self, mode: ContextMode, compact: bool, tx: &mut Tx) {
+        if self.context == Some(mode) && (!compact || self.compact_context_open) {
+            self.dismiss_context(tx);
+        } else {
+            self.context = Some(mode);
+            self.compact_context_open = compact;
+            tx.focus("watch-dock-close", tx.focus_visible());
+        }
+    }
+
+    fn dismiss_context(&mut self, tx: &mut Tx) {
+        self.compact_context_open = false;
+        if let Some(mode) = self.context.take() {
+            tx.focus(mode.key(), tx.focus_visible());
+        }
+    }
+
+    fn select_product(&mut self, destination: Destination, _: &mut Tx) {
+        if self.confirmation.is_some() {
             return;
-        };
+        }
+        match destination {
+            Destination::Home => self.venture(Action::Home),
+            Destination::Workstation => self.venture(Action::Workstation),
+            Destination::Bbk => self.venture(Action::OpenBbk),
+            _ => {}
+        }
+    }
+
+    fn venture(&mut self, action: Action) {
         let record = if action == Action::Studio {
             let Some(id) = self.selected.filter(|id| self.record(*id).is_some()) else {
                 return;
@@ -311,16 +359,35 @@ impl WatchState {
         } else {
             None
         };
-        let outcome = Intent::new(Product::Venture, instance.workspace(), action, record)
-            .and_then(|intent| launch(intent.returning_to(Product::Vigil)));
-        self.message = Some(
-            if outcome.is_ok() {
-                "Continue in Venture."
-            } else {
-                "Open Venture in this workspace and retry."
-            }
-            .into(),
-        );
+        let Some(instance) = &self.instance else {
+            return;
+        };
+        if self.launch_reply.is_some() || self.confirmation.is_some() {
+            return;
+        }
+        let recovery = "Open Venture for this workspace and retry.";
+        let workspace = instance.workspace().to_owned();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        // A cross-window acknowledgement can take seconds. Keep servicing the
+        // Vigil lease and confirmation UI while the typed launch is in flight.
+        let worker = std::thread::Builder::new()
+            .name("vigil-handoff".into())
+            .spawn(move || {
+                let result = Intent::new(Product::Venture, &workspace, action, record)
+                    .and_then(|intent| launch(intent.returning_to(Product::Vigil)));
+                let message = if result.is_ok() {
+                    "Venture accepted the request.".into()
+                } else {
+                    recovery.into()
+                };
+                let _ = sender.send(message);
+            });
+        if worker.is_ok() {
+            self.launch_reply = Some(receiver);
+            self.message = Some("Contacting Venture…".into());
+        } else {
+            self.message = Some(recovery.into());
+        }
     }
 }
 
@@ -330,7 +397,38 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
     };
     tx.wake_after(Duration::from_millis(if state.pending { 80 } else { 300 }));
     let mut changed = false;
-    if let Some(intent) = instance.poll() {
+    let intent = instance.poll_if(|intent| {
+        intent.action == Action::Open
+            || (!state.unregistered
+                && state.confirmation.is_none()
+                && intent.return_to == Product::Venture
+                && match intent.action {
+                    Action::Studio => intent
+                        .record
+                        .as_ref()
+                        .is_none_or(|id| valid_observation(id)),
+                    Action::Review => intent
+                        .record
+                        .as_ref()
+                        .is_some_and(|id| valid_observation(id)),
+                    _ => false,
+                })
+    });
+    if let Some(reply) = &state.launch_reply {
+        let message = match reply.try_recv() {
+            Ok(message) => Some(message),
+            Err(TryRecvError::Disconnected) => {
+                Some("The application did not respond. Retry from Venture.".into())
+            }
+            Err(TryRecvError::Empty) => None,
+        };
+        if let Some(message) = message {
+            state.launch_reply = None;
+            state.message = Some(message);
+            changed = true;
+        }
+    }
+    if let Some(intent) = intent {
         if let Some(handle) = &state.handle {
             handle.open();
         }
@@ -373,6 +471,7 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
         state.confirmation = None;
         state.result = None;
         state.read_at = None;
+        state.snapshot_expired = true;
         changed = true;
     }
     if !state.pending && !state.failed && state.next_refresh.is_none_or(|time| now >= time) {
@@ -382,9 +481,17 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn valid_observation(id: &str) -> bool {
+    id.parse::<u64>().is_ok_and(|value| value > 0) && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn on_key(state: &mut WatchState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape && !tx.key_repeat() {
-        state.back(tx);
+        if state.confirmation.is_none() && state.context.is_some() {
+            state.dismiss_context(tx);
+        } else {
+            state.back(tx);
+        }
         return true;
     }
     false
@@ -414,6 +521,9 @@ fn main() -> Result<()> {
     if let [flag, directory] = std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
         if flag == "--capture" {
             return capture::write(directory.as_ref());
+        }
+        if flag == "--capture-review" {
+            return capture::write_review(directory.as_ref());
         }
     }
     let Some(instance) = Instance::start(Product::Vigil)? else {

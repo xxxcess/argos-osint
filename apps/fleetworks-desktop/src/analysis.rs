@@ -232,6 +232,15 @@ impl AnalysisState {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_use_modal_product(&mut self) {
+        assert!(
+            self.product_modal.is_some(),
+            "expected a published product fixture"
+        );
+        self.product_inline = false;
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture_next_publication(&mut self, job_id: &str) {
         let Load::Ready(current) = &self.profile else {
             panic!("expected the published dataset profile");
@@ -523,7 +532,7 @@ impl State {
         match &self.analysis.import_return {
             Some(ImportReturn::Inbox(_)) => "Back to Inbox",
             Some(ImportReturn::Workstation(_)) => "Back to Workstation",
-            None => "Back to Studio",
+            None => "Back to Data",
         }
     }
 
@@ -1003,10 +1012,21 @@ impl State {
     pub(crate) fn close_analysis_product(&mut self, tx: &mut Tx) {
         self.analysis.retry_run = None;
         if matches!(self.analysis.profile, Load::Ready(_)) {
+            let catalog_opener = self
+                .analysis
+                .show_all_products
+                .then(|| self.analysis.current_lens())
+                .flatten()
+                .map(|lens| format!("analysis-choose-{}-open", lens.id()));
             self.analysis.data = Some(DataPage::Profile);
             self.analysis.stage();
             self.refresh_dataset_profile();
-            tx.focus("analysis-data-back", tx.focus_visible());
+            if let Some(opener) = catalog_opener {
+                tx.scroll_into_view(opener.clone());
+                tx.focus(opener, tx.focus_visible());
+            } else {
+                tx.focus("analysis-data-back", tx.focus_visible());
+            }
         } else {
             self.close_analysis_data(tx);
         }
@@ -1023,7 +1043,7 @@ impl State {
             .analysis
             .product(lens)
             .map_or_else(|| lens.label().to_owned(), |product| product.title.clone());
-        self.show_analysis_output(
+        self.show_studio_analysis_output(
             ProductModal {
                 title,
                 run: Load::Loading,
@@ -1161,6 +1181,14 @@ impl State {
 
     fn show_analysis_output(&mut self, modal: ProductModal, tx: &mut Tx) {
         self.show_analysis_output_with_pin(modal, None, false, tx);
+    }
+
+    fn show_studio_analysis_output(&mut self, modal: ProductModal, tx: &mut Tx) {
+        self.show_analysis_output(modal, tx);
+        if self.workspace_route() == crate::workspace_navigation::WorkspaceRoute::Studio {
+            self.analysis.product_inline = true;
+            tx.focus("studio-pinned-result-title", tx.focus_visible());
+        }
     }
 
     fn show_analysis_output_with_pin(
@@ -1307,6 +1335,7 @@ impl State {
     }
 
     pub(crate) fn dismiss_analysis_output(&mut self, tx: &mut Tx) {
+        let inline = self.analysis.product_inline;
         let from_inbox = self
             .analysis
             .product_modal
@@ -1315,6 +1344,11 @@ impl State {
         self.close_analysis_output();
         if from_inbox && self.restore_suspended_inbox(tx) {
             self.analysis.restore_product_focus = None;
+        } else if inline {
+            if let Some(opener) = self.analysis.restore_product_focus.take() {
+                tx.scroll_into_view(&opener);
+                tx.focus(opener, tx.focus_visible());
+            }
         }
     }
 
@@ -1367,6 +1401,7 @@ impl State {
             .unwrap_or_else(|| modal.title.clone());
         let route = self.workspace_route();
         if self.open_analysis_assistant_route(&source, &scope, &title, Some((&id, &selection)), tx)
+            && self.workspace_route() != route
         {
             self.analysis.product_route = Some(route);
             self.set_workspace_return(route, ASK_PRODUCT.to_owned());
@@ -1657,6 +1692,39 @@ impl State {
         }
     }
 
+    pub(crate) fn laboratory_full_run_available(&self) -> bool {
+        self.analysis_can_run()
+            && self.analysis.profile_completed()
+            && self.analysis.scope.is_some()
+            && !self.analysis.submitting
+            && !self.analysis.job_reading
+            && !self.analysis.run.as_ref().is_some_and(active)
+    }
+
+    pub(crate) fn open_laboratory_run_all(&mut self, tx: &mut Tx) {
+        if self.analysis.data != Some(DataPage::Profile)
+            || !self.analysis.show_all_products
+            || !self.laboratory_full_run_available()
+        {
+            return;
+        }
+        self.open_analysis_product(Lens::Spectrum, false, tx);
+        if self.analysis.current_lens() == Some(Lens::Spectrum) {
+            self.confirm_full_analysis();
+        }
+    }
+
+    fn confirm_full_analysis(&mut self) {
+        if !self.analysis.target_confirmed {
+            // A measure chosen for another lens never implies an Oracle target.
+            if let Some(scope) = &mut self.analysis.scope {
+                scope.target_field = None;
+            }
+        }
+        self.analysis.confirmation = true;
+        self.reveal_control("analysis-full-confirmation");
+    }
+
     pub(crate) fn submit_analysis_run(&mut self, mode: RunMode) {
         if !self.analysis_can_run()
             || self.analysis.submitting
@@ -1690,14 +1758,7 @@ impl State {
             self.analysis.retry_run = None;
         }
         if mode == RunMode::Full && !self.analysis.confirmation {
-            if !self.analysis.target_confirmed {
-                // The measure for these lenses never implies an Oracle target.
-                if let Some(scope) = &mut self.analysis.scope {
-                    scope.target_field = None;
-                }
-            }
-            self.analysis.confirmation = true;
-            self.reveal_control("analysis-full-confirmation");
+            self.confirm_full_analysis();
             return;
         }
         self.analysis.confirmation = false;
@@ -2085,6 +2146,55 @@ mod tests {
     }
 
     #[test]
+    fn laboratory_opens_the_gated_full_run_confirmation_for_the_same_source() {
+        let mut runtime = runtime("laboratory", (1280.0, 800.0));
+        assert!(runtime.find("analysis-laboratory").is_some());
+        assert!(runtime.find("analysis-laboratory-finding").is_some());
+        assert!(runtime.find("analysis-laboratory-receipts").is_some());
+        let original = runtime.state.analysis.scope.clone().expect("fixture scope");
+        press(&mut runtime, "analysis-laboratory-run-all");
+        assert_eq!(
+            runtime.state.analysis.data,
+            Some(DataPage::Lens(Lens::Spectrum))
+        );
+        assert!(runtime.state.analysis.confirmation);
+        let scope = runtime
+            .state
+            .analysis
+            .scope
+            .as_ref()
+            .expect("retained scope");
+        assert_eq!(scope.dataset, original.dataset);
+        assert_eq!(scope.revision, original.revision);
+        assert!(runtime.state.analysis.last_request.is_none());
+        assert!(runtime.find("analysis-full-confirm").is_some());
+        press(&mut runtime, "analysis-app-back");
+        assert!(runtime.find("analysis-laboratory").is_some());
+    }
+
+    #[test]
+    fn laboratory_rejects_run_all_without_interactive_submission_permission() {
+        let mut runtime = runtime("laboratory", (640.0, 480.0));
+        runtime.update(|state, tx| {
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .permissions
+                .retain(|permission| {
+                    *permission != fleetworks_contracts::context::Permission::SubmitInteractive
+                });
+            state.open_laboratory_run_all(tx);
+        });
+        runtime.frame(0.5);
+        assert_eq!(runtime.state.analysis.data, Some(DataPage::Profile));
+        assert!(runtime.find("analysis-laboratory").is_some());
+        assert!(runtime.find("analysis-full-confirm").is_none());
+        assert!(runtime.state.analysis.last_request.is_none());
+    }
+
+    #[test]
     fn analysis_catalog_and_ribbon_render_at_both_sizes_with_assistant_off() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut catalog = runtime("data-collections", size);
@@ -2193,29 +2303,60 @@ mod tests {
     fn clean_import_shows_tentative_products_and_profile_confirms_build() {
         let size = (1280.0, 800.0);
         for viewport in [size, (640.0, 480.0)] {
-            let preflight = runtime("import", viewport);
+            const SCROLL: &str = "analysis-data-scroll";
+            const SUGGESTION: &str = "analysis-product-pulse-status";
+            const SUBMIT: &str = "analysis-import-submit";
+            const CANCEL: &str = "analysis-import-back";
+            let mut preflight = runtime("import", viewport);
+            preflight.set_system_reduced_motion(true);
+            preflight.frame(0.2);
             assert!(preflight.find("analysis-selected-csv").is_some());
-            assert!(preflight.find("analysis-product-pulse-status").is_some());
             assert!(preflight.find("analysis-product-pulse-open").is_none());
+            let (before, _) = preflight.presented(SUBMIT).expect("import action");
+            preflight.update(|_, tx| {
+                tx.scroll_into_view_in(SCROLL, SUGGESTION);
+                tx.focus(SUBMIT, true);
+            });
+            preflight.frame(0.2);
+            preflight.frame(0.2);
             let elements = preflight.elements();
             let ingest = elements
                 .iter()
-                .find(|element| element.key.as_deref() == Some("analysis-import-submit"))
+                .find(|element| element.key.as_deref() == Some(SUBMIT))
                 .expect("the CSV form should have its Ingest button");
-            let suggestions = elements
+            let suggestion = elements
                 .iter()
-                .find(|element| element.key.as_deref() == Some("analysis-product-list"))
+                .find(|element| element.key.as_deref() == Some(SUGGESTION))
                 .expect("the valid CSV should still have suggestions");
-            assert_eq!(ingest.label.as_deref(), Some("Ingest"));
-            assert!(ingest.focusable && ingest.rect[3] > 0.0);
+            let [left, top, width, height] = preflight.presented(SCROLL).expect("import scroll").0;
+            let [x, y, w, h] = suggestion.rect;
+            assert_eq!(
+                suggestion.visible, suggestion.rect,
+                "suggestion at {viewport:?}"
+            );
+            assert!(w > 0.0 && h > 0.0 && x >= left && x + w <= left + width + 0.5);
+            assert!(y >= top - 0.5 && y + h <= top + height + 0.5 && y + h <= ingest.rect[1]);
+            assert_eq!(ingest.label.as_deref(), Some("Import dataset"));
+            assert!(ingest.focusable && ingest.focused && ingest.rect[3] > 0.0);
+            assert_eq!(ingest.rect, before, "import action moved at {viewport:?}");
             assert_eq!(
                 ingest.visible, ingest.rect,
-                "Ingest is clipped at {viewport:?}"
+                "import action clipped at {viewport:?}"
             );
-            assert!(
-                ingest.rect[1] + ingest.rect[3] <= suggestions.rect[1],
-                "Ingest should be above the suggestions at {viewport:?}",
+            let cancel = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(CANCEL))
+                .expect("cancel action");
+            assert_eq!(
+                cancel.visible, cancel.rect,
+                "cancel action clipped at {viewport:?}"
             );
+            let (x, y) = preflight.find(CANCEL).expect("cancel action hit point");
+            assert!(x >= 0.0 && x < viewport.0 && y >= top + height && y < viewport.1);
+            preflight.pointer_down(x, y);
+            preflight.pointer_up(x, y);
+            preflight.frame(0.2);
+            assert!(preflight.state.analysis.data.is_none());
         }
 
         let profiling = runtime("profiling", size);
@@ -2277,7 +2418,7 @@ mod tests {
                 report.columns.truncate(1);
             });
             profile.frame(0.5);
-            for expected in ["CSV · 1 field · 1 record", "1 of 1 row profiled"] {
+            for expected in ["CSV · 1 record · 1 field", "1 of 1 row profiled"] {
                 assert!(
                     profile
                         .elements()
@@ -2453,13 +2594,13 @@ mod tests {
 
     #[test]
     fn ready_product_opens_and_dismisses_saved_findings_in_data() {
-        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+        for size in [(1440.0, 844.0), (1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("published-option", size);
-            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime.find("studio-pinned-result").is_none());
             press(&mut runtime, "analysis-product-pulse-open");
             assert_eq!(runtime.state.page, Page::Brain);
             assert_eq!(runtime.state.analysis.data, Some(DataPage::Profile));
-            assert!(runtime.find("analysis-product-dialog").is_some());
+            assert!(runtime.find("studio-pinned-result").is_some());
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some("analysis-product-coverage")
                     && element.rect[3] > 0.0
@@ -2486,7 +2627,7 @@ mod tests {
                 mods: rune::Mods::default(),
             });
             runtime.frame(0.6);
-            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime.find("studio-pinned-result").is_none());
             assert!(runtime
                 .elements()
                 .iter()
@@ -3428,13 +3569,18 @@ mod tests {
                 press(&mut runtime, "analysis-studio-more");
             }
             press(&mut runtime, opener);
-            assert!(runtime.find("analysis-product-dialog").is_some());
+            let surface = if opener == PRODUCT_KEY {
+                "studio-pinned-result"
+            } else {
+                "analysis-product-dialog"
+            };
+            assert!(runtime.find(surface).is_some());
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Escape,
                 mods: rune::Mods::default(),
             });
             runtime.frame(1.0);
-            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime.find(surface).is_none());
             assert_visible_focus(&runtime, opener);
         }
     }
@@ -3636,8 +3782,9 @@ mod tests {
             let [x, _, width, height] = element.rect;
             assert!(
                 height > 25.0 && x >= panel_x && x + width <= panel_x + panel_width,
-                "long CSV text should wrap inside its panel: {:?}",
-                element.rect
+                "long CSV text should wrap inside its panel: {:?} ({})",
+                element.rect,
+                value.chars().take(20).collect::<String>()
             );
         }
     }
@@ -3699,39 +3846,68 @@ mod tests {
 
     #[test]
     fn saved_lessons_navigate_without_launching_analysis() {
+        let visible_element = |view: &rune::Runtime<State>, key: &str| {
+            let element = view
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                .unwrap_or_else(|| panic!("Missing {key}"));
+            let [x, y, width, height] = element.rect;
+            let [left, top, viewport_width, viewport_height] =
+                view.presented("analysis-exploration-scroll").unwrap().0;
+            assert_eq!(element.visible, element.rect, "{key} is clipped");
+            assert!(
+                width > 0.0
+                    && height > 0.0
+                    && x >= left
+                    && x + width <= left + viewport_width
+                    && y >= top
+                    && y + height <= top + viewport_height,
+                "{key} at {:?} lies outside the Studio scroll viewport [{left}, {top}, {viewport_width}, {viewport_height}]",
+                element.rect
+            );
+            (x + width * 0.5, y + height * 0.5)
+        };
         for size in [(640.0, 480.0), (1280.0, 800.0), (1364.0, 1024.0)] {
             let mut view = runtime("exploration-numeric", size);
             assert!(view.find("studio-profile-coverage").is_some());
             press(&mut view, "studio-lesson-next");
             assert!(view.find("studio-profile-histogram").is_some());
             press(&mut view, "studio-lesson-next");
-            // Users should be able to read the whole pair plot and navigate
-            // without having to scroll between the heading and the buttons.
-            let [_, _, _, available] = view.presented("analysis-exploration-scroll").unwrap().0;
-            let [_, top, _, _] = view.presented("studio-profile-scatter").unwrap().0;
-            for key in ["studio-lesson-back", "studio-lesson-next"] {
-                let [_, y, _, height] = view.presented(key).unwrap().0;
-                assert!(y + height - top <= available, "{key} at {size:?}");
+            let [_, plot_top, _, _] = view.presented("studio-profile-scatter").unwrap().0;
+            if size.0 < 800.0 {
+                let [_, top, _, height] = view.presented("studio-lesson-navigation").unwrap().0;
+                assert!(top + height <= plot_top);
+                view.update(|_, tx| tx.scroll_into_view("studio-profile-scatter-notes"));
+                view.frame(0.5);
+                visible_element(&view, "studio-profile-scatter-notes");
+            } else {
+                let [_, _, _, available] = view.presented("analysis-exploration-scroll").unwrap().0;
+                let [_, top, _, height] = view.presented("studio-lesson-navigation").unwrap().0;
+                assert!(top + height - plot_top <= available);
             }
-            press(&mut view, "studio-lesson-back");
+            for key in ["studio-lesson-back", "studio-lesson-next"] {
+                visible_element(&view, key);
+            }
+            let (x, y) = visible_element(&view, "studio-lesson-back");
+            view.pointer_down(x, y);
+            view.pointer_up(x, y);
+            view.frame(0.5);
             assert!(view.find("studio-profile-histogram").is_some());
             press(&mut view, "studio-profile-map");
             for key in ["studio-profile-map", "studio-lesson-back"] {
-                assert!(
-                    view.elements().iter().any(|element| {
-                        element.key.as_deref() == Some(key) && element.visible == element.rect
-                    }),
-                    "{key} clipped at {size:?}"
-                );
+                visible_element(&view, key);
             }
             assert!(view.state.analysis.last_request.is_none());
             let mut published = runtime("exploration-publish", size);
-            // The keyboard helper scrolls before it presses. Check the initial viewport first.
-            if size.0 >= 1280.0 {
-                for key in ["analysis-studio-open-evidence", "analysis-studio-questions"] {
-                    let [x, y, w, h] = published.presented(key).unwrap().0;
-                    assert!(x >= 0.0 && x + w <= size.0 && y >= 0.0 && y + h <= size.1);
-                }
+            // The result footer follows the chart and can begin below the viewport.
+            for key in [
+                super::exploration::EVIDENCE_KEY,
+                "analysis-studio-questions",
+            ] {
+                published.update(|_, tx| tx.scroll_into_view(key));
+                published.frame(0.5);
+                visible_element(&published, key);
             }
             press(&mut published, "analysis-studio-questions");
             assert!(published.find("analysis-question-fields").is_some());

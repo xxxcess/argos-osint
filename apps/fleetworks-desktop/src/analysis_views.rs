@@ -56,6 +56,7 @@ pub(crate) mod build;
 mod counts;
 mod exploration;
 mod guide;
+mod laboratory;
 pub(crate) mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -120,51 +121,6 @@ fn glyph_label(icon: &'static Icon, label: El, kit: &Kit) -> El {
         .child(label.min_w(0.0))
 }
 
-fn lens_row(
-    state: &State,
-    lens: Lens,
-    prefix: &str,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    let (icon, purpose, requires) = identity(lens);
-    let ready_scope = state.analysis.scope.as_ref();
-    let resuming = state.analysis.current_run(lens).is_some();
-    let requirement =
-        if let Some(reason) = ready_scope.and_then(|scope| analysis::prerequisite(lens, scope)) {
-            reason
-        } else {
-            requires
-        };
-    panel(
-        rune::row()
-            .role("listitem")
-            .key(format!("{prefix}-{}", lens.id()))
-            .min_w(0.0)
-            .gap(9.0)
-            .center_y()
-            .child(avatar(icon, kit))
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(heading(lens.label(), kit))
-                    .child(quiet(format!("{purpose} · {requirement}"), kit).wrap()),
-            )
-            .child(
-                ActionButton::new(if resuming { "Resume" } else { "Open" })
-                    .key(format!("{prefix}-{}-open", lens.id()))
-                    .icon(&icons::CHEVRON_RIGHT)
-                    .on_press_tx(move |state: &mut State, tx| {
-                        state.open_analysis_product(lens, false, tx)
-                    })
-                    .build(kit, preferences, None),
-            ),
-        preferences,
-    )
-}
-
 pub(crate) fn source_analyze(
     key: DatasetKey,
     id: &str,
@@ -223,7 +179,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let content = match state.analysis.data {
-        Some(DataPage::Import) => import_page(state, preferences, kit),
+        Some(DataPage::Import) => return import_page(state, cx, preferences, kit),
         Some(DataPage::Profile) => {
             if let Some(journey) = exploration::page(state, cx, preferences, kit) {
                 return journey;
@@ -292,8 +248,12 @@ const DELIMITERS: [CsvDelimiter; 4] = [
     CsvDelimiter::Semicolon,
 ];
 
-fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn import_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let csv = &state.analysis.csv;
+    let wide = cx
+        .layout_size("analysis-data-scroll")
+        .is_some_and(|size| size[0] >= 600.0);
+    let columns_per_row = if wide { 3 } else { 2 };
     let selected = DELIMITERS
         .iter()
         .position(|value| value == &csv.delimiter)
@@ -303,35 +263,51 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .as_ref()
         .and_then(|path| path.file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    let mut options = rune::col()
-        .key("analysis-import-options")
+    let choose = ActionButton::new(if name.is_some() {
+        "Choose another file"
+    } else {
+        "Choose file"
+    })
+    .key("analysis-choose-csv")
+    .icon(&icons::PAPERCLIP)
+    .disabled(csv.uploading)
+    .on_press_tx(State::choose_analysis_csv)
+    .build(kit, preferences, None);
+    let preview_status = match &csv.headers {
+        Load::Ready(headers) => Some(quiet(
+            format!("{} detected", count_label(headers.len() as u64, "column")),
+            kit,
+        )),
+        Load::Loading => Some(quiet("Reading file headers…", kit).role("status")),
+        Load::Failed(error) => Some(quiet(error, kit).role("status").wrap_anywhere()),
+        _ => None,
+    };
+    let filename = match name {
+        Some(name) => heading(name, kit)
+            .key("analysis-selected-csv")
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere(),
+        None => heading("No file selected", kit),
+    };
+    let file = rune::col()
         .min_w(0.0)
         .gap(10.0)
-        .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap())
         .child(
             rune::row()
+                .w_full()
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
                 .child(
-                    ActionButton::new(if name.is_some() {
-                        "Choose another file"
-                    } else {
-                        "Choose file"
-                    })
-                    .key("analysis-choose-csv")
-                    .icon(&icons::PAPERCLIP)
-                    .disabled(csv.uploading)
-                    .on_press_tx(State::choose_analysis_csv)
-                    .build(kit, preferences, None),
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(132.0)
+                        .gap(3.0)
+                        .child(glyph_label(&icons::PAPERCLIP, filename, kit).w_full())
+                        .children(preview_status),
                 )
-                .children(name.map(|name| {
-                    line(name, kit)
-                        .key("analysis-selected-csv")
-                        .min_w(0.0)
-                        .shrink()
-                        .wrap_anywhere()
-                })),
+                .child(choose),
         )
         .child(
             rune::row()
@@ -349,94 +325,183 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         .build(kit),
                 ),
         );
-    let preview_status = match &csv.headers {
-        Load::Ready(headers) => Some(glyph_label(
-            &icons::MODELS,
-            quiet(
-                format!("{} detected", count_label(headers.len() as u64, "column")),
-                kit,
-            ),
-            kit,
-        )),
-        Load::Loading => Some(quiet("Reading file headers…", kit).role("status")),
-        Load::Failed(error) => Some(quiet(error, kit).role("status").wrap_anywhere()),
-        _ => None,
-    };
-    options = options.children(preview_status).child(
-        ActionButton::new(if csv.uploading {
-            "Ingesting…"
-        } else {
-            "Ingest"
-        })
-        .key("analysis-import-submit")
-        .icon(&icons::PLUS)
-        .finish(MetalFinish::Fractured)
-        .busy(csv.uploading)
-        .disabled(csv.path.is_none())
-        .on_press(State::submit_analysis_csv)
-        .build(kit, preferences, None),
-    );
-    if csv.uploading {
-        options = options.child(
+    let mut options = rune::col()
+        .key("analysis-import-options")
+        .w_full()
+        .gap(10.0)
+        .child(
             rune::row()
+                .w_full()
                 .gap(8.0)
-                .flex_wrap()
                 .center_y()
+                .flex_wrap()
                 .child(
-                    glyph_label(
-                        &icons::STOPWATCH,
-                        quiet("Validating file…", kit).role("status"),
-                        kit,
-                    )
-                    .key("analysis-import-progress"),
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(180.0)
+                        .gap(4.0)
+                        .child(crate::views::task_heading("Import CSV", kit))
+                        .child(
+                            quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap(),
+                        ),
                 )
-                .child(
-                    ActionButton::new("Cancel import")
-                        .key("analysis-import-cancel")
-                        .finish(MetalFinish::Gunmetal)
-                        .on_press_tx(State::cancel_analysis_csv)
-                        .build(kit, preferences, None),
-                ),
+                .child(back_button(
+                    state.analysis_data_back_label(),
+                    "analysis-data-back",
+                    State::close_analysis_data,
+                    preferences,
+                    kit,
+                )),
+        )
+        .child(panel(file, preferences));
+    if let Some(error) = &csv.error {
+        options = options.child(
+            glyph_label(
+                &icons::ALERT,
+                line(error, kit)
+                    .role("alert")
+                    .key("analysis-import-error")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+                kit,
+            )
+            .w_full(),
         );
     }
-    if let Some(error) = &csv.error {
-        options = options.child(glyph_label(
-            &icons::ALERT,
-            line(error, kit)
-                .role("alert")
-                .key("analysis-import-error")
-                .shrink()
-                .wrap_anywhere(),
-            kit,
-        ));
-    }
     if let Load::Ready(headers) = &csv.headers {
-        options = options.child(field_chips(headers, kit));
+        let columns = headers.chunks(columns_per_row).map(|headers| {
+            rune::row()
+                .w_full()
+                .gap(6.0)
+                .children(headers.iter().map(|field| {
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(7.0)
+                        .py(4.0)
+                        .radius(4.0)
+                        .fill(kit.c.layer_02)
+                        .child(quiet(field, kit).w_full().min_w(0.0).wrap_anywhere())
+                }))
+        });
+        options = options.child(panel(
+            rune::col()
+                .key("analysis-import-columns")
+                .gap(6.0)
+                .child(heading("Detected columns", kit).role("heading"))
+                .children(columns),
+            preferences,
+        ));
         let products = fleetworks_contracts::analysis::tentative_products(headers);
         if !products.is_empty() {
-            options = options
-                .child(heading("Possible products", kit).role("heading"))
-                .child(
-                    product_list("analysis-product-list").children(
-                        products
-                            .iter()
-                            .map(|product| product_row(None, product, preferences, kit)),
-                    ),
-                );
+            let groups = products.chunks(columns_per_row).map(|products| {
+                rune::row()
+                    .w_full()
+                    .gap(6.0)
+                    .role("group")
+                    .children(products.iter().map(|product| {
+                        let (status, tone) = product_signal(product.status);
+                        rune::row()
+                            .key(format!("analysis-product-{}", product.lens.id()))
+                            .role("listitem")
+                            .description(counts::reason(&product.reason))
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .center_y()
+                            .flex_wrap()
+                            .gap(5.0)
+                            .px(7.0)
+                            .py(4.0)
+                            .radius(4.0)
+                            .fill(kit.c.layer_02)
+                            .child(
+                                heading(&product.title, kit)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                ui_components::status_pill(status, None, tone, kit)
+                                    .key(format!("analysis-product-{}-status", product.lens.id())),
+                            )
+                    }))
+            });
+            options = options.child(panel(
+                rune::col()
+                    .gap(6.0)
+                    .child(heading("Possible products", kit).role("heading"))
+                    .child(
+                        quiet(
+                            "Header matches stay tentative until profiling completes.",
+                            kit,
+                        )
+                        .wrap(),
+                    )
+                    .child(product_list("analysis-product-list").children(groups)),
+                preferences,
+            ));
         }
     }
+    let actions = rune::row()
+        .key("analysis-import-actions")
+        .w_full()
+        .px(20.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .children(csv.uploading.then(|| {
+            glyph_label(
+                &icons::STOPWATCH,
+                quiet("Validating file…", kit).role("status"),
+                kit,
+            )
+            .key("analysis-import-progress")
+        }))
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .children((wide && !csv.uploading).then(|| {
+                    quiet(
+                        "Confirm the file and detected columns before importing.",
+                        kit,
+                    )
+                    .wrap()
+                })),
+        )
+        .child(if csv.uploading {
+            ActionButton::new("Cancel import")
+                .key("analysis-import-cancel")
+                .on_press_tx(State::cancel_analysis_csv)
+                .build(kit, preferences, None)
+        } else {
+            ActionButton::new("Cancel")
+                .key("analysis-import-back")
+                .on_press_tx(State::close_analysis_data)
+                .build(kit, preferences, None)
+        })
+        .child(
+            ActionButton::new(if csv.uploading {
+                "Importing…"
+            } else {
+                "Import dataset"
+            })
+            .key("analysis-import-submit")
+            .finish(MetalFinish::Fractured)
+            .busy(csv.uploading)
+            .disabled(csv.path.is_none())
+            .on_press(State::submit_analysis_csv)
+            .build(kit, preferences, None),
+        );
     rune::col()
         .key("analysis-import")
         .w_full()
-        .gap(9.0)
-        .child(data_header(
-            state,
-            "Ingest CSV",
-            &icons::PAPERCLIP,
-            preferences,
-            kit,
-        ))
-        .child(panel(options, preferences))
+        .h_full()
+        .min_h(0.0)
+        .child(crate::views::scroll(options, "analysis-data-scroll"))
+        .child(actions)
 }
 
 fn field_chips(fields: &[String], kit: &Kit) -> El {
@@ -654,10 +719,24 @@ fn profile_progress(
     kit: &Kit,
 ) -> El {
     let id = profile.job_id.clone();
-    let count = format!(
-        "{} profiled",
-        count_with_total(profile.rows_profiled, profile.total_rows, "row")
-    );
+    let rows = counts::grouped_count(profile.rows_profiled);
+    let total = profile.total_rows.filter(|total| *total > 0);
+    let unit = if total.unwrap_or(profile.rows_profiled) == 1 {
+        "row"
+    } else {
+        "rows"
+    };
+    let count = match total {
+        Some(total) => format!("{rows} of {} {unit} profiled", counts::grouped_count(total)),
+        None => format!("{rows} {unit} profiled"),
+    };
+    let (status, tone) = match profile.status {
+        RunStatus::Queued => ("Profile queued", StatusTone::Info),
+        RunStatus::Running => ("Profiling stored data", StatusTone::Accent),
+        RunStatus::Completed => ("Profile complete", StatusTone::Ok),
+        RunStatus::Failed => ("Profile failed", StatusTone::Err),
+        _ => ("Profile stopped", StatusTone::Neutral),
+    };
     let mut report = rune::col()
         .key("analysis-workspace-progress")
         .gap(7.0)
@@ -667,19 +746,8 @@ fn profile_progress(
                 .gap(7.0)
                 .center_y()
                 .flex_wrap()
-                .child(
-                    heading(
-                        match profile.status {
-                            RunStatus::Queued => "Profile queued",
-                            RunStatus::Running => "Profiling stored data",
-                            RunStatus::Completed => "Profile complete",
-                            RunStatus::Failed => "Profile failed",
-                            _ => "Profile stopped",
-                        },
-                        kit,
-                    )
-                    .wrap(),
-                )
+                .child(ui_components::status_pill(status, None, tone, kit))
+                .child(rune::el().grow(1.0))
                 .child(
                     quiet(count, kit)
                         .key("analysis-profile-count")
@@ -726,7 +794,7 @@ fn profile_progress(
             kit,
         ));
     }
-    panel(report, preferences)
+    report
 }
 
 fn profile_columns(
@@ -738,7 +806,7 @@ fn profile_columns(
     let mut columns = rune::col().gap(6.0).w_full().child(disclosure_header(
         "analysis-profile-columns",
         &icons::MODELS,
-        format!("Columns · {}", profile.columns.len()),
+        format!("All {} columns", profile.columns.len()),
         state.analysis.fields_open,
         |state: &mut State| state.analysis.fields_open = !state.analysis.fields_open,
         kit,
@@ -766,27 +834,15 @@ fn profile_columns(
     panel(columns, preferences)
 }
 
-fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+    let size = cx.layout_size("page-content").unwrap_or([1000.0, 800.0]);
+    let compact = size[0] < 560.0;
     let actors = matches!(&state.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors);
     let refreshing = state.analysis.profile_pending();
-    let mut body = rune::col()
+    let body = rune::col()
         .key("analysis-profile")
         .w_full()
-        .gap(8.0)
-        .child(
-            data_header(state, "Dataset Studio", &icons::DATA, preferences, kit).children(
-                actors.then(|| {
-                    ActionButton::new("Refresh dataset")
-                        .key("analysis-refresh-actors")
-                        .icon(&icons::REFRESH)
-                        .finish(MetalFinish::Gunmetal)
-                        .busy(refreshing)
-                        .disabled(refreshing)
-                        .on_press(State::refresh_actor_dataset)
-                        .build(kit, preferences, None)
-                }),
-            ),
-        )
+        .gap(12.0)
         .children(state.analysis.profile_refresh_error.as_ref().map(|error| {
             line(format!("Could not refresh the dataset. {error}"), kit)
                 .role("alert")
@@ -800,88 +856,128 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
     let dataset = match &state.analysis.profile {
         Load::Ready(dataset) => dataset,
         Load::Failed(error) => {
-            return body.child(status_retry(
-                "analysis-profile-error",
-                error,
-                "Retry dataset",
-                State::retry_analysis_profile,
-                preferences,
-                kit,
-            ));
+            return body
+                .child(data_header(
+                    state,
+                    "Dataset Studio",
+                    &icons::DATA,
+                    preferences,
+                    kit,
+                ))
+                .child(status_retry(
+                    "analysis-profile-error",
+                    error,
+                    "Retry dataset",
+                    State::retry_analysis_profile,
+                    preferences,
+                    kit,
+                ));
         }
         _ => {
-            return body.child(
-                quiet("Opening dataset…", kit)
-                    .key("analysis-profile-loading")
-                    .role("status"),
-            );
+            return body
+                .child(data_header(
+                    state,
+                    "Dataset Studio",
+                    &icons::DATA,
+                    preferences,
+                    kit,
+                ))
+                .child(
+                    quiet("Opening dataset…", kit)
+                        .key("analysis-profile-loading")
+                        .role("status"),
+                );
         }
     };
-    body = body.child(
-        rune::row()
-            .min_w(0.0)
-            .gap(9.0)
-            .center_y()
-            .child(avatar(source_kind(&dataset.key).0, kit))
-            .child(
-                rune::col()
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .gap(2.0)
-                    .child(
-                        heading(dataset.title.clone(), kit)
-                            .key("analysis-profile-title")
-                            .role("heading")
-                            .wrap(),
-                    )
-                    .child(quiet(profile_summary(dataset), kit).wrap())
-                    .child(
+    if state.analysis.show_all_products {
+        return body.child(laboratory::view(state, dataset, size[0], preferences, kit));
+    }
+
+    let mut summary = quiet(profile_summary(dataset), kit).wrap();
+    if let Some(rows) = dataset.row_count {
+        summary = quiet(
+            format!(
+                "{} · {} {} · {}",
+                source_kind(&dataset.key).1,
+                counts::grouped_count(rows),
+                if rows == 1 { "record" } else { "records" },
+                count_label(dataset.fields.len() as u64, "field"),
+            ),
+            kit,
+        )
+        .wrap();
+    }
+    let header = rune::row()
+        .center_y()
+        .gap(12.0)
+        .flex_wrap()
+        .w_full()
+        .child(
+            rune::col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(4.0)
+                .child(
+                    crate::presentation::lesson_heading(&dataset.title, kit)
+                        .key("analysis-profile-title")
+                        .role("heading")
+                        .wrap(),
+                )
+                .child(
+                    rune::row().gap(7.0).flex_wrap().child(summary).child(
                         quiet(format!("Revision {}", dataset.revision), kit)
                             .key("analysis-profile-revision")
                             .wrap(),
                     ),
-            ),
-    );
-
-    let mut manual = rune::col()
-        .gap(6.0)
-        .min_w(0.0)
-        .w_full()
-        .child(disclosure_header(
-            "analysis-profile-analyze",
-            &icons::APPS,
-            "Choose analysis".to_owned(),
-            state.analysis.show_all_products,
-            |state: &mut State| {
-                state.analysis.show_all_products = !state.analysis.show_all_products
-            },
+                ),
+        )
+        .children(actors.then(|| {
+            ActionButton::new("Refresh dataset")
+                .key("analysis-refresh-actors")
+                .icon(&icons::REFRESH)
+                .finish(MetalFinish::Gunmetal)
+                .busy(refreshing)
+                .disabled(refreshing)
+                .on_press(State::refresh_actor_dataset)
+                .build(kit, preferences, None)
+        }))
+        .child(back_button(
+            state.analysis_data_back_label(),
+            "analysis-data-back",
+            State::close_analysis_data,
+            preferences,
             kit,
         ));
-    if state.analysis.show_all_products {
-        let list = Lens::ALL.into_iter().fold(
-            rune::col().gap(5.0).min_w(0.0).w_full().role("list"),
-            |list, lens| list.child(lens_row(state, lens, "analysis-choose", preferences, kit)),
-        );
-        manual = manual.child(list);
-    }
-    let manual = panel(manual, preferences);
+    let mut body = body.child(header);
+    let laboratory = laboratory::entry(state, preferences, kit);
     match &state.analysis.workspace {
         Load::Ready(profile) => {
-            body = body.child(profile_progress(
+            let report = profile_progress(
                 profile,
                 state.analysis.workspace_error.as_deref(),
                 preferences,
                 kit,
-            ));
+            );
             if profile.status == RunStatus::Completed {
-                body = body.child(guide::view(state, profile, preferences, kit));
-            }
-            body = body.child(profile_columns(state, profile, preferences, kit));
-            if state.analysis_exploration_available() {
-                body = body.child(exploration::entry(preferences, kit));
+                body = body.child(profile_stages(compact, kit)).child(guide::view(
+                    state,
+                    profile,
+                    compact,
+                    report,
+                    preferences,
+                    kit,
+                ));
+            } else {
+                body = body.child(panel(report, preferences));
             }
             body.child(studio_products(state, &profile.products, preferences, kit))
-                .child(manual)
+                .child(profile_columns(state, profile, preferences, kit))
+                .children(
+                    state
+                        .analysis_exploration_available()
+                        .then(|| exploration::entry(preferences, kit)),
+                )
+                .child(laboratory)
         }
         Load::Failed(error) => body
             .child(status_retry(
@@ -896,11 +992,69 @@ fn profile_page(state: &State, _cx: &Cx<State>, preferences: ViewPreferences, ki
                 preferences,
                 kit,
             ))
-            .child(manual),
+            .child(laboratory),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
-            .child(manual),
+            .child(laboratory),
     }
+}
+
+fn profile_stages(compact: bool, kit: &Kit) -> El {
+    let mut rail = rune::row()
+        .key("analysis-profile-stages")
+        .w_full()
+        .center_y()
+        .gap(if compact { 4.0 } else { 10.0 })
+        .role("group")
+        .label("Guided analysis stages");
+    for (index, (name, status, tone)) in [
+        ("Ingest", "Complete", StatusTone::Ok),
+        ("Understand", "Current", StatusTone::Accent),
+        ("Explore", "Next", StatusTone::Neutral),
+        ("Verify", "After exploration", StatusTone::Neutral),
+        ("Products", "After verification", StatusTone::Neutral),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            rail = rail.child(
+                rune::el()
+                    .h(1.0)
+                    .grow(1.0)
+                    .fill(kit.c.border_base)
+                    .a11y_hidden(),
+            );
+        }
+        let badge = rune::row()
+            .size(24.0, 24.0)
+            .center()
+            .radius(12.0)
+            .fill(tone.bg())
+            .border(1.0, tone.border());
+        let badge = if index == 0 {
+            badge.child(rune::icon(&icons::CHECK, 13.0).color(tone.fg()))
+        } else {
+            badge.child(
+                rune::text((index + 1).to_string())
+                    .font(kit.ty.small_medium)
+                    .color(tone.fg()),
+            )
+        };
+        let step = if compact {
+            rune::col().center()
+        } else {
+            rune::row().center_y()
+        };
+        rail = rail.child(
+            step.role("status")
+                .label(format!("{name} · {status}"))
+                .gap(if compact { 4.0 } else { 7.0 })
+                .child(badge.a11y_hidden())
+                .child(quiet(name, kit).color(tone.fg()).a11y_hidden()),
+        );
+    }
+    rail
 }
 
 fn opening_job(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -948,6 +1102,10 @@ pub(crate) fn published_dialog(
     layers.extend(pickers);
 }
 
+// The chart uses a bounded plot, so a wide workspace centers the review instead
+// of passing an unsupported width and falling back to the table.
+const MAX_INLINE_PRODUCT_WIDTH: f32 = 1072.0;
+
 pub(crate) fn pinned_product_workspace(
     state: &State,
     cx: &Cx<State>,
@@ -961,34 +1119,48 @@ pub(crate) fn pinned_product_workspace(
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let (_, body, pickers) = product_layout(state, cx, preferences, kit, true)?;
+    let modal = state.analysis.product_modal.as_ref()?;
     layers.extend(pickers);
-    let back = "Back to Studio";
     Some(
         rune::col()
             .key("studio-pinned-result")
             .min_w(0.0)
             .min_h(0.0)
             .w_full()
-            .gap(8.0)
-            .px(12.0)
+            .max_w(MAX_INLINE_PRODUCT_WIDTH + 40.0)
+            .self_center()
+            .gap(10.0)
+            .px(20.0)
+            .pt(10.0)
+            .on_key(|state: &mut State, event, tx| {
+                if event.key != rune::Key::Escape || event.mods != rune::Mods::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    state.dismiss_analysis_output(tx);
+                }
+                true
+            })
             .child(
                 rune::row()
+                    .w_full()
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
                     .child(
-                        ActionButton::new(back)
-                            .key("studio-pinned-result-back")
-                            .icon(&icons::CHEVRON_LEFT)
-                            .on_press(State::close_analysis_output)
-                            .build(kit, preferences, None),
+                        crate::views::task_heading(&modal.title, kit)
+                            .key("studio-pinned-result-title")
+                            .grow(1.0)
+                            .min_w(130.0)
+                            .focusable(true)
+                            .focus_ring(2.0, 2.0, kit.c.border_focus),
                     )
                     .child(
-                        heading("Analysis result", kit)
-                            .key("studio-pinned-result-title")
-                            .focusable(true)
-                            .focus_ring(2.0, 2.0, kit.c.border_focus)
-                            .role("heading"),
+                        ActionButton::new("Back to Studio")
+                            .key("studio-pinned-result-back")
+                            .icon(&icons::CHEVRON_LEFT)
+                            .on_press_tx(State::dismiss_analysis_output)
+                            .build(kit, preferences, None),
                     ),
             )
             .child(body),
@@ -1012,12 +1184,12 @@ fn product_layout(
         .unwrap_or([shell_width, shell_height - 55.0]);
     let has_inspector = modal.view == ProductView::Evidence;
     let width = if inline {
-        (workspace_width - 24.0).max(240.0)
+        (workspace_width - 40.0).clamp(240.0, MAX_INLINE_PRODUCT_WIDTH)
     } else {
         (shell_width - 36.0).clamp(240.0, 760.0)
     };
     let body_height = if inline {
-        (workspace_height - 52.0).max(180.0)
+        (workspace_height - 68.0).max(140.0)
     } else {
         (shell_height - 112.0).clamp(156.0, 660.0)
     };
@@ -1081,7 +1253,7 @@ fn product_layout(
             }
             if run.findings.is_empty() {
                 content = content.child(quiet("No saved findings for this run.", kit));
-            } else if !has_inspector || inline {
+            } else if !has_inspector {
                 content = content.child(product_overview(
                     state,
                     run,
@@ -1120,7 +1292,13 @@ fn product_layout(
         Some(inspector) if !inline => inspector.h(body_height),
         evidence => {
             let body = content.children(evidence);
-            crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height)
+            let scroll =
+                crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height);
+            if inline {
+                material::glass_panel(scroll, preferences)
+            } else {
+                scroll
+            }
         }
     };
     Some((width, body, pickers))
@@ -1367,11 +1545,12 @@ fn product_overview(
     let follow_up = state
         .analysis_finding_assistant_source(run, finding)
         .map(|_| {
-            ActionButton::new("Ask Assistant about this finding")
+            ActionButton::new("Ask Assistant")
                 .key(analysis::ASK_PRODUCT)
                 .icon(&icons::ASSISTANT_EXPLAIN)
                 .on_press_tx(move |state: &mut State, tx| state.open_review_assistant(index, tx))
                 .build(kit, preferences, None)
+                .label("Ask Assistant about this finding")
         });
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
@@ -1463,13 +1642,40 @@ fn product_overview(
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
     }
-    let has_actions = supplement.is_some() || !finding.evidence.is_empty() || follow_up.is_some();
-    if has_actions {
-        summary = summary.child(actions.children(follow_up));
+    let has_evidence_actions = supplement.is_some() || !finding.evidence.is_empty();
+    let inline = state.analysis_pinned_product_visible();
+    if inline && has_evidence_actions {
+        summary = summary.child(panel(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .gap(4.0)
+                        .child(heading("Evidence", kit).role("heading"))
+                        .children(
+                            finding_coverage(run.lens, finding)
+                                .map(|label| quiet(label, kit).wrap()),
+                        ),
+                )
+                .child(actions),
+            preferences,
+        ));
+    } else if has_evidence_actions || (!inline && follow_up.is_some()) {
+        summary = summary.child(actions.children((!inline).then_some(follow_up.clone()).flatten()));
     }
     summary = summary
         .children(navigation)
         .child(brief::closing(finding, run.lens, mark, kit))
+        .children(
+            inline
+                .then(|| follow_up.map(|action| rune::row().w_full().justify_end().child(action)))
+                .flatten(),
+        )
         .child(crate::studio_workspace::review_action(
             state,
             run,

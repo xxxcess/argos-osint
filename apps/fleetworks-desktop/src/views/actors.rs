@@ -12,6 +12,7 @@ use rune_kit::Kit;
 use super::heading;
 use super::line;
 use super::quiet;
+use super::task_heading;
 use crate::accessibility::ViewPreferences;
 use crate::app::DossierFacet;
 use crate::app::Load;
@@ -277,7 +278,7 @@ pub(super) fn directory_entry(hit: &ActorSearchHit, directory: bool, kit: &Kit) 
     rune::col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(4.0)
         .child(name.wrap_anywhere())
         .children((!detail.is_empty()).then(|| quiet(detail, kit).wrap_anywhere()))
 }
@@ -291,10 +292,10 @@ fn control(key: &str, label: &str, active: bool, kit: &Kit) -> El {
         .focusable(true)
         .focus_ring(2.0, 0.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
-        .radius(7.0)
-        .px(10.0)
-        .py(8.0)
-        .center_y()
+        .radius(9.0)
+        .px(13.0)
+        .min_h(40.0)
+        .center()
         .fill(if active {
             StatusTone::Cyan.bg()
         } else {
@@ -305,7 +306,7 @@ fn control(key: &str, label: &str, active: bool, kit: &Kit) -> El {
             if active {
                 StatusTone::Cyan.border()
             } else {
-                rune::Color::TRANSPARENT
+                kit.c.border_muted
             },
         )
         .hover(kit.c.hover)
@@ -325,22 +326,15 @@ pub(super) fn detail(
     state: &State,
     actor: &ActorDossier,
     width: f32,
+    inline: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let mut tabs = rune::row().gap(6.0).flex_wrap();
-    if let Some(id) = state.brain.selected_actor.clone() {
-        tabs = tabs.child(
-            control("actor-tab-Catalog", "Catalog", false, kit).on_press_tx(
-                move |state: &mut State, tx| {
-                    state.toggle_actor_record(id.clone(), state.brain.highlighted);
-                    let key = format!("actor-hit-{id}");
-                    tx.scroll_into_view(key.clone());
-                    tx.focus(key, tx.focus_visible());
-                },
-            ),
-        );
-    }
+    let mut tabs = rune::row()
+        .key("actor-dossier-tabs")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap();
     for (key, label, tab) in [
         ("Dossier", "Overview", DossierFacet::Overview),
         ("Connections", "Graph", DossierFacet::Associations),
@@ -348,40 +342,62 @@ pub(super) fn detail(
         ("Brief", "Evidence", DossierFacet::Brief),
         ("Compare", "Compare", DossierFacet::Compare),
     ] {
-        tabs = tabs.child(
-            control(
-                &format!("actor-tab-{key}"),
-                label,
-                tab == state.brain_facet,
+        let button = control(
+            &format!("actor-tab-{key}"),
+            label,
+            tab == state.brain_facet,
+            kit,
+        )
+        .on_press(move |state: &mut State| state.brain_facet = tab);
+        tabs = tabs.child(if width >= 490.0 {
+            button.grow(1.0)
+        } else {
+            button
+        });
+    }
+    let identity = match actor.identity_state.as_str() {
+        "active" => "Active",
+        value => available(Some(value)),
+    };
+    let badges = rune::row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            status_pill(
+                available(Some(&actor.subtype)),
+                None,
+                StatusTone::Violet,
                 kit,
             )
-            .on_press(move |state: &mut State| state.brain_facet = tab),
-        );
-    }
+            .radius(7.0),
+        )
+        .child(status_pill(identity, None, StatusTone::Cyan, kit).radius(7.0));
     let mut card = rune::col()
         .w_full()
-        .padding(12.0)
-        .gap(10.0)
+        .min_w(0.0)
+        .gap(14.0)
         .child(
             rune::row()
-                .gap(8.0)
+                .w_full()
+                .gap(10.0)
                 .flex_wrap()
-                .center_y()
                 .child(
-                    heading(&actor.display_name, kit)
-                        .key("dossier-name")
+                    rune::col()
                         .max_w(width)
-                        .wrap_anywhere(),
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(task_heading(&actor.display_name, kit).key("dossier-name"))
+                        .child(
+                            quiet(&actor.id, kit)
+                                .key("dossier-catalog-id")
+                                .label(format!("Catalog ID · {}", actor.id))
+                                .wrap_anywhere(),
+                        ),
                 )
-                .child(status_pill(&actor.subtype, None, StatusTone::Violet, kit))
-                .child(status_pill(
-                    &actor.identity_state,
-                    None,
-                    StatusTone::Cyan,
-                    kit,
-                )),
+                .child(badges),
         )
-        .child(quiet(&actor.id, kit).wrap_anywhere())
         .child(tabs);
     if actor.truncated {
         card = card.child(
@@ -400,11 +416,30 @@ pub(super) fn detail(
                 .wrap_anywhere(),
         );
     }
-    match state.brain_facet {
+    let mut card = match state.brain_facet {
         DossierFacet::Overview => card.child(profile(actor, width, kit)),
         DossierFacet::Compare => card.child(compare(state, actor, width, preferences, kit)),
         _ => card.child(evidence::view(state, actor, width, preferences, kit)),
+    };
+    if let Some(id) = state
+        .brain
+        .selected_actor
+        .as_ref()
+        .filter(|_| inline)
+        .cloned()
+    {
+        card = card.child(
+            control("actor-tab-Catalog", "Back to catalog", false, kit).on_press_tx(
+                move |state: &mut State, tx| {
+                    state.toggle_actor_record(id.clone(), state.brain.highlighted);
+                    let key = format!("actor-hit-{id}");
+                    tx.scroll_into_view(key.clone());
+                    tx.focus(key, tx.focus_visible());
+                },
+            ),
+        );
     }
+    card
 }
 
 fn attribute(label: &str, value: &str, kit: &Kit) -> El {
@@ -416,26 +451,43 @@ fn attribute(label: &str, value: &str, kit: &Kit) -> El {
 
 fn profile(actor: &ActorDossier, width: f32, kit: &Kit) -> El {
     let field_row = |label: &str, value: &str| {
-        if width < 420.0 {
-            return attribute(label, value, kit);
-        }
-        rune::row()
+        let row = if width < 420.0 {
+            attribute(label, value, kit)
+        } else {
+            rune::row()
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .child(quiet(label, kit).w_frac(0.31).wrap_anywhere())
+                .child(
+                    line(value, kit)
+                        .font(kit.ty.body_medium)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+        };
+        let spacing = if width < 420.0 { 8.0 } else { 12.0 };
+        rune::col()
             .w_full()
-            .gap(12.0)
-            .child(quiet(label, kit).w(156.0).wrap_anywhere())
-            .child(line(value, kit).grow(1.0).min_w(0.0).wrap_anywhere())
+            .gap(spacing)
+            .pt(spacing)
+            .child(row)
+            .child(
+                rune::el()
+                    .w_full()
+                    .h(1.0)
+                    .fill(kit.c.border_muted)
+                    .a11y_hidden(),
+            )
     };
-    let mut body = rune::col()
-        .gap(10.0)
-        .children(
-            nonempty(actor.description.as_deref())
-                .map(|description| line(description, kit).wrap_anywhere()),
-        )
-        .child(heading("Record details", kit));
-    let mut fields = panel(kit).child(field_row(
-        "Aliases",
-        available(Some(&actor.aliases.join(" · "))),
-    ));
+    let mut fields = rune::col()
+        .key("actor-record-fields")
+        .w_full()
+        .child(field_row(
+            "Aliases",
+            available(Some(&actor.aliases.join(" · "))),
+        ));
     for (key, label) in [
         ("country_of_origin", "Country of origin"),
         ("countries_operated_in", "Operating countries"),
@@ -458,12 +510,31 @@ fn profile(actor: &ActorDossier, width: f32, kit: &Kit) -> El {
             ));
         }
     }
-    body = body.child(fields.child(field_row(
-        "Catalog source ID",
-        available(actor.catalog_source_id.as_deref()),
-    )));
-    body.child(heading("Related evidence", kit))
-        .child(evidence::counts(actor, kit))
+    rune::col()
+        .w_full()
+        .gap(14.0)
+        .child(fields.child(field_row(
+            "Catalog source",
+            available(actor.catalog_source_id.as_deref()),
+        )))
+        .child(
+            rune::col()
+                .key("actor-related-evidence")
+                .w_full()
+                .gap(8.0)
+                .pt(12.0)
+                .child(
+                    rune::text("Related evidence")
+                        .role("heading")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_muted),
+                )
+                .child(evidence::summary(actor, true, kit)),
+        )
+        .children(
+            nonempty(actor.description.as_deref())
+                .map(|description| attribute("Description", description, kit)),
+        )
 }
 
 fn projected(row: &ActorSearchHit, kit: &Kit) -> El {

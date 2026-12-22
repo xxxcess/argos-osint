@@ -12,9 +12,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod bundled;
 mod ipc;
 mod location;
+#[cfg(feature = "nightly-authorization")]
+mod nightly;
 pub use bundled::BUNDLED_CATALOG;
 pub use ipc::{bridge_socket, launch, Instance};
 pub use location::{install_root, set_install_root, settings_lock, software, suite_config};
+#[cfg(feature = "nightly-authorization")]
+pub use nightly::{
+    nightly_activation_supported, nightly_revision, nightly_root, NIGHTLY_AUTHORIZATION_DIR,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,6 +63,10 @@ impl Product {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Open,
+    Home,
+    Workstation,
+    OpenBbk,
+    OpenVigil,
     Studio,
     Review,
     /// Open the current live BBK head, never a recorded revision.
@@ -139,6 +149,9 @@ impl Intent {
         }
         let ok = match self.action {
             Action::Open => self.record.is_none(),
+            Action::Home | Action::Workstation | Action::OpenBbk | Action::OpenVigil => {
+                product == Product::Venture && self.record.is_none()
+            }
             Action::Studio => {
                 product != Product::Venture
                     || self
@@ -294,13 +307,18 @@ pub fn file_digest(path: &Path) -> Result<String> {
 }
 pub fn installed(product: Product) -> bool {
     registry(product).is_ok_and(|registry| {
-        registry
-            .active
-            .is_some_and(|release| bundled::authenticate(product, &release).is_ok())
+        registry.active.is_some_and(|release| {
+            release_path(product, &release)
+                .and_then(|base| authorize(product, &release, &base))
+                .is_ok()
+        })
     }) || development(product).is_some()
 }
 fn development(product: Product) -> Option<PathBuf> {
-    if BUNDLED_CATALOG.is_some() || !cfg!(debug_assertions) || product == Product::Venture {
+    if option_env!("FLEETWORKS_CHANNEL") == Some("nightly")
+        || !cfg!(debug_assertions)
+        || product == Product::Venture
+    {
         return None;
     }
     let path = std::env::current_exe()
@@ -309,9 +327,85 @@ fn development(product: Product) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
-    bundled::authenticate(product, release)?;
+    let base = release_path(product, release)?;
+    let platform_pin = authorize(product, release, &base)?;
+    verify_entry_path(product, release, &base, platform_pin)
+}
+
+fn release_path(product: Product, release: &Release) -> Result<PathBuf> {
     ensure!(identifier(&release.directory), "Invalid installed identity");
-    let base = software(product)?.canonicalize()?.join(&release.directory);
+    Ok(software(product)?.canonicalize()?.join(&release.directory))
+}
+
+enum PlatformPin {
+    BundledNightly,
+    Signed,
+}
+
+fn authorize(product: Product, release: &Release, base: &Path) -> Result<PlatformPin> {
+    if option_env!("FLEETWORKS_CHANNEL") != Some("nightly") {
+        return Ok(PlatformPin::Signed);
+    }
+    if BUNDLED_CATALOG.is_some() && bundled::authenticate(product, release).is_ok() {
+        return Ok(PlatformPin::BundledNightly);
+    }
+    #[cfg(feature = "nightly-authorization")]
+    {
+        nightly::verify_nightly_authorization(
+            &base.join(NIGHTLY_AUTHORIZATION_DIR),
+            product,
+            release,
+            nightly_root(),
+        )?;
+        Ok(PlatformPin::Signed)
+    }
+    #[cfg(not(feature = "nightly-authorization"))]
+    {
+        let _ = base;
+        anyhow::bail!("This Nightly has no signed companion launch authority")
+    }
+}
+
+/// Verifies a candidate already admitted by a fresh Nightly catalog, before
+/// activation. `trusted_root` must be the trusted channel root, never package data.
+#[cfg(feature = "nightly-authorization")]
+pub fn verified_nightly_candidate(
+    product: Product,
+    release: &Release,
+    stage: &Path,
+    trusted_root: &[u8],
+) -> Result<PathBuf> {
+    nightly::verify_nightly_authorization(
+        &stage.join(NIGHTLY_AUTHORIZATION_DIR),
+        product,
+        release,
+        trusted_root,
+    )?;
+    let entry = verify_entry_path(product, release, stage, PlatformPin::Signed)?;
+    #[cfg(target_os = "macos")]
+    ensure!(
+        std::process::Command::new("/usr/sbin/spctl")
+            .args(["--assess", "--type", "execute"])
+            .arg(entry.ancestors().nth(3).context("Invalid bundle")?)
+            .output()?
+            .status
+            .success(),
+        "macOS did not approve this signed Nightly companion"
+    );
+    Ok(entry)
+}
+
+#[cfg(any(feature = "nightly-authorization", target_os = "macos"))]
+fn valid_team_id(team: &str) -> bool {
+    team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn verify_entry_path(
+    product: Product,
+    release: &Release,
+    base: &Path,
+    platform_pin: PlatformPin,
+) -> Result<PathBuf> {
     let path = base.join(product.entry());
     ensure!(
         path.canonicalize()? == path && file_digest(&path)? == release.digest,
@@ -319,17 +413,19 @@ pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
     );
     #[cfg(target_os = "macos")]
     {
-        let requirement = if BUNDLED_CATALOG.is_some() {
+        let requirement = if matches!(platform_pin, PlatformPin::BundledNightly) {
             // Ad hoc signatures are only accepted after the executable and
             // archive match the pins compiled into this exact Nightly.
             format!("identifier \"com.fleetworks.{}\"", product.name())
         } else {
             let team = option_env!("FLEETWORKS_TEAM_ID").context("No pinned developer team")?;
-            ensure!(
-                team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()),
-                "Invalid team ID"
-            );
-            format!("anchor apple generic and identifier \"com.fleetworks.{}\" and certificate leaf[subject.OU] = \"{team}\"",product.name())
+            ensure!(valid_team_id(team), "Invalid team ID");
+            let developer_id = if option_env!("FLEETWORKS_CHANNEL") == Some("nightly") {
+                " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+            } else {
+                ""
+            };
+            format!("anchor apple generic and identifier \"com.fleetworks.{}\" and certificate leaf[subject.OU] = \"{team}\"{developer_id}", product.name())
         };
         let bundle = path.ancestors().nth(3).context("Invalid bundle")?;
         ensure!(
@@ -342,6 +438,8 @@ pub fn verified_entry(product: Product, release: &Release) -> Result<PathBuf> {
             "Invalid bundle identity"
         );
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = platform_pin;
     Ok(path)
 }
 
@@ -362,6 +460,26 @@ pub fn running(product: Product, workspace: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Action, Intent, Product};
+
+    #[test]
+    fn suite_navigation_accepts_only_recordless_venture_intents() -> anyhow::Result<()> {
+        for (action, source) in [
+            (Action::Home, Product::Bbk),
+            (Action::Workstation, Product::Vigil),
+            (Action::OpenBbk, Product::Vigil),
+            (Action::OpenVigil, Product::Bbk),
+        ] {
+            let intent = Intent::new(Product::Venture, "work", action, None)?.returning_to(source);
+            let received: Intent = serde_json::from_slice(&serde_json::to_vec(&intent)?)?;
+            assert_eq!(received.action, action);
+            received.validate(Product::Venture, "work")?;
+            assert!(received.validate(Product::Venture, "other").is_err());
+            assert!(Intent::new(Product::Venture, "work", action, Some("21".into())).is_err());
+            assert!(Intent::new(Product::Vigil, "work", action, None).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn venture_studio_requires_a_positive_observation_id() -> anyhow::Result<()> {
         let intent = Intent::new(Product::Venture, "work", Action::Studio, Some("21".into()))?

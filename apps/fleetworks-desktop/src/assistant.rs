@@ -940,10 +940,13 @@ mod render_tests {
     fn when_enabled_it_docks_with_room_and_floats_only_when_asked() {
         let wide = runtime(1600.0, true, Preference::Auto);
         assert!(wide.find("assistant-dock").is_some());
-        let narrow = runtime(1180.0, true, Preference::Auto);
+        let intermediate = runtime(1180.0, true, Preference::Auto);
+        assert!(intermediate.find("assistant-dock").is_some());
+        assert!(intermediate.presented("page-content").unwrap().0[2] >= MIN_CENTER);
+        let narrow = runtime(960.0, true, Preference::Auto);
         assert!(narrow.find("assistant-dock").is_none());
         assert!(narrow.find("nav-assistant").is_none());
-        let asked = runtime(1180.0, true, Preference::Open);
+        let asked = runtime(960.0, true, Preference::Open);
         assert!(asked.find("assistant-overlay").is_some());
         assert!(asked.find("assistant-dock").is_some());
         let closed = runtime(1600.0, true, Preference::Closed);

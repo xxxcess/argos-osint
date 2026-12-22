@@ -34,6 +34,9 @@ fn fixture(scene: &str) -> Result<State> {
         "resume" => state.home()?,
         "result" => finish(&mut state, id, Team::P1)?,
         "history" => state.history(0, false)?,
+        "noon-context" => {
+            state.context = Some(crate::context::Open::new(crate::context::Mode::Inbox))
+        }
         "midnight" | "replay" => {
             for revision in 1..=6 {
                 state.submit(id, revision, Input::Play(Command::EndTurn))?;
@@ -79,41 +82,75 @@ pub(crate) fn finish(state: &mut State, id: &str, team: Team) -> Result<()> {
 pub fn run(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     for scene in [
-        "home", "resume", "setup", "noon", "midnight", "result", "history", "replay",
+        "home",
+        "resume",
+        "setup",
+        "noon",
+        "noon-context",
+        "midnight",
+        "result",
+        "history",
+        "replay",
     ] {
-        for (w, h) in [(640, 480), (1280, 800)] {
-            let file = dir.join(format!("bbk-{scene}-{w}"));
-            let mut runtime = Runtime::new(
-                fixture(scene)?,
-                crate::view::render,
-                (w as f32, h as f32),
-                Env::new(true, 1.),
-            );
-            for _ in 0..4 {
-                runtime.frame(1. / 60.);
-            }
-            std::fs::write(
-                file.with_extension("json"),
-                serde_json::to_vec_pretty(&runtime.accessibility_json())?,
-            )?;
-            let state = fixture(scene)?;
-            App::new(crate::spec())
-                .init(move || state)
-                .args([
-                    "--size".into(),
-                    format!("{w}x{h}"),
-                    "--scale".into(),
-                    "1".into(),
-                    "--snap".into(),
-                    file.with_extension("png").to_string_lossy().into_owned(),
-                    "--at".into(),
-                    "0.2".into(),
-                ])
-                .try_run()
-                .map_err(anyhow::Error::msg)?;
+        let mut sizes = vec![(640, 480, 1), (1280, 800, 1), (1440, 844, 1)];
+        if scene == "midnight" {
+            sizes.push((1364, 1024, 2));
+        }
+        for (width, height, scale) in sizes {
+            capture(dir, scene, width, height, scale, 60)?;
         }
     }
     Ok(())
+}
+
+/// Capture the nine Part 05 BBK Classic proposals at their reference viewport sizes.
+pub fn run_review(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    capture(dir, "midnight", 640, 480, 1, 5)?;
+    for scene in [
+        "noon", "midnight", "replay", "result", "setup", "history", "home", "resume",
+    ] {
+        capture(dir, scene, 1440, 844, 1, 5)?;
+    }
+    Ok(())
+}
+
+fn capture(dir: &Path, scene: &str, width: u32, height: u32, scale: u32, fps: u32) -> Result<()> {
+    let file = if scale == 1 {
+        dir.join(format!("bbk-{scene}-{width}"))
+    } else {
+        dir.join(format!("bbk-{scene}-{width}-{scale}x"))
+    };
+    let mut runtime = Runtime::new(
+        fixture(scene)?,
+        crate::view::render,
+        (width as f32, height as f32),
+        Env::new(true, scale as f32),
+    );
+    for _ in 0..4 {
+        runtime.frame(1. / 60.);
+    }
+    std::fs::write(
+        file.with_extension("json"),
+        serde_json::to_vec_pretty(&runtime.accessibility_json())?,
+    )?;
+    let state = fixture(scene)?;
+    App::new(crate::spec())
+        .init(move || state)
+        .args([
+            "--size".into(),
+            format!("{width}x{height}"),
+            "--scale".into(),
+            scale.to_string(),
+            "--snap".into(),
+            file.with_extension("png").to_string_lossy().into_owned(),
+            "--fps".into(),
+            fps.to_string(),
+            "--at".into(),
+            "0.2".into(),
+        ])
+        .try_run()
+        .map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]
@@ -123,6 +160,7 @@ mod tests {
     use rune::{Key, KeyEvent, Mods};
 
     fn click(rt: &mut Runtime<State>, key: &str, size: (f32, f32)) {
+        rt.update(|_, tx| tx.scroll_into_view(key));
         for _ in 0..6 {
             rt.frame(1. / 60.);
         }
@@ -130,6 +168,15 @@ mod tests {
         assert!(
             (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
             "{key} outside viewport at {x} {y}"
+        );
+        assert!(
+            rt.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key)
+                    && (element.visible[0]..element.visible[0] + element.visible[2]).contains(&x)
+                    && (element.visible[1]..element.visible[1] + element.visible[3]).contains(&y)
+                    && !element.exiting
+            }),
+            "{key} is clipped at {x} {y}"
         );
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -197,6 +244,31 @@ mod tests {
     }
 
     #[test]
+    fn setup_choices_update_the_selected_slot_without_starting_a_match() -> Result<()> {
+        for size in [(640., 480.), (1440., 844.)] {
+            let mut rt = Runtime::new(
+                fixture("setup")?,
+                crate::view::render,
+                size,
+                Env::new(true, 1.),
+            );
+            click(&mut rt, "unit-0-0", size);
+            click(&mut rt, "select-Banner", size);
+            click(&mut rt, "auto-1-0", size);
+            click(&mut rt, "select-planner", size);
+            assert!(rt.state.screen == Screen::Setup);
+            assert_eq!(rt.state.setup.teams[0][0].kind, UnitKind::Banner);
+            assert!(rt.state.setup.teams[1][0].autopilot);
+            assert!(rt.state.setup.teams[1]
+                .iter()
+                .skip(1)
+                .all(|slot| !slot.autopilot));
+            assert!(rt.state.store()?.history(0, false)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn opener_only_offers_a_move_for_a_visible_unoccupied_step() -> Result<()> {
         let size = (1280., 800.);
         let state = fixture("noon")?;
@@ -222,11 +294,17 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view::render, size, Env::new(true, 1.));
         click(&mut rt, &format!("square-{}-{}", hidden.x, hidden.y), size);
         assert!(rt.state.selected.is_none());
-        assert!(rt.find("Move").is_none());
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|node| node.key.as_deref() == Some("Move")));
         // Reproduce the reported target, which is never adjacent to a
         // standard opening Knight, even when a different seed exposes it.
         click(&mut rt, "square-2-10", size);
-        assert!(rt.find("Move").is_none());
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|node| node.key.as_deref() == Some("Move")));
         assert!(rt.find("confirm").is_none());
         click(&mut rt, &format!("square-{}-{}", step.x, step.y), size);
         click(&mut rt, "Move", size);
@@ -250,9 +328,61 @@ mod tests {
             rt.frame(1. / 60.);
         }
         let (_, settings) = rt.find("settings").unwrap();
-        let (_, dock) = rt.find("home").unwrap();
+        let (_, details) = rt.find("drawer").unwrap();
         let (x, y) = rt.find("End turn").unwrap();
-        assert!(x > 0. && x < size.0 && settings < y && y < dock && dock < size.1);
+        assert!(x > 0. && x < size.0 && settings < details && details < y && y < size.1);
+        assert!(rt.elements().iter().any(|node| {
+            node.key.as_deref() == Some("End turn")
+                && (node.visible[1]..node.visible[1] + node.visible[3]).contains(&y)
+        }));
+        for key in [
+            "square-13-13",
+            "drawer",
+            "bbk-context-inbox",
+            "bbk-context-assistant",
+        ] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            assert!(
+                (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+                "{key} outside the compact match at {x} {y}",
+            );
+            assert!(
+                rt.elements().iter().any(|node| {
+                    node.key.as_deref() == Some(key)
+                        && (node.visible[0]..node.visible[0] + node.visible[2]).contains(&x)
+                        && (node.visible[1]..node.visible[1] + node.visible[3]).contains(&y)
+                        && !node.exiting
+                }),
+                "{key} is clipped in the compact match"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_disclosure_keeps_the_live_board_and_restores_focus() -> Result<()> {
+        for size in [(640., 480.), (1280., 800.)] {
+            let state = fixture("noon")?;
+            let position = state.position.as_ref().unwrap();
+            let (view, _, _) = position.project(state.observer.as_deref())?;
+            let active = view.active().unwrap().cell;
+            let revision = view.revision;
+            let mut rt = Runtime::new(state, crate::view::render, size, Env::new(true, 1.));
+            click(&mut rt, &format!("square-{}-{}", active.x, active.y), size);
+            click(&mut rt, "suite-bbk", size);
+            click(&mut rt, "bbk-context-inbox", size);
+            click(&mut rt, "bbk-context-tab-assistant", size);
+            assert!(rt.state.context.is_some());
+            assert_eq!(rt.state.selected, Some(active));
+            click(&mut rt, "bbk-context-close", size);
+            assert!(rt.state.context.is_none());
+            assert!(rt.state.screen == Screen::Live);
+            assert_eq!(rt.state.selected, Some(active));
+            assert_eq!(rt.state.position.as_ref().unwrap().summary.head, revision);
+            assert!(rt.elements().iter().any(|el| {
+                el.key.as_deref() == Some("bbk-context-inbox") && el.focused && !el.exiting
+            }));
+        }
         Ok(())
     }
 
@@ -293,7 +423,10 @@ mod tests {
             });
             rt.frame(1. / 60.);
             assert!(rt.state.selected.is_some());
-            rt.update(|_, tx| tx.focus("studio", true));
+            rt.update(|_, tx| {
+                tx.scroll_into_view("studio");
+                tx.focus("studio", true);
+            });
             rt.frame(1. / 60.);
             rt.key(KeyEvent {
                 key: Key::Enter,

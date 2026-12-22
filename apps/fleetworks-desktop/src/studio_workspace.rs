@@ -17,6 +17,8 @@ use fleetworks_contracts::studio::MAX_PAGE_SIZE;
 use fleetworks_contracts::studio::REVIEW_LIST_CAPABILITY;
 use fleetworks_contracts::studio::REVIEW_PROGRESS_CAPABILITY;
 use fleetworks_contracts::ClientError;
+use fleetworks_ui::shell;
+use fleetworks_ui::shell::Glyph;
 use rune::Cx;
 use rune::El;
 use rune::Tx;
@@ -26,6 +28,7 @@ use crate::accessibility::ViewPreferences;
 use crate::app::State;
 use crate::connection::RequestTask;
 use crate::icons;
+use crate::material;
 use crate::theme::StatusTone;
 use crate::ui_components::ActionButton;
 use crate::views;
@@ -554,7 +557,7 @@ pub(crate) fn review_action(
     )
 }
 
-fn source_launch(state: &State, kit: &Kit) -> El {
+fn source_launch(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     #[derive(Clone, Copy)]
     enum Source {
         Datasets,
@@ -566,40 +569,46 @@ fn source_launch(state: &State, kit: &Kit) -> El {
         (
             Source::Datasets,
             "studio-source-datasets",
-            "Browse datasets",
-            "Search imported datasets and open a revision",
+            "Imported datasets",
+            "CSV and TSV",
             &icons::DATA,
-            StatusTone::Cyan,
+            StatusTone::Violet,
             state.analysis_supported(),
         ),
         (
             Source::Actors,
             "studio-source-actors",
-            "Find an actor",
-            "Trace relationships and evidence",
+            "Actors",
+            "Actor records",
             &icons::PERSON,
             StatusTone::Violet,
             state.permission(Permission::ReadBackend),
         ),
         (
-            Source::Vigil,
-            "studio-source-vigil",
-            "Vigil observations",
-            "Read retained activity and findings",
-            &icons::WATCH,
-            StatusTone::Warn,
-            state.watch_supported(),
-        ),
-        (
             Source::Bbk,
             "studio-source-bbk",
             "BBK history",
-            "Inspect recorded matches and results",
+            "Recorded matches",
             &icons::BBK,
-            StatusTone::Cyan,
+            StatusTone::Warn,
             state.studio_bbk_supported(),
         ),
+        (
+            Source::Vigil,
+            "studio-source-vigil",
+            "Vigil observations",
+            "Retained activity",
+            &icons::WATCH,
+            StatusTone::Cyan,
+            state.watch_supported(),
+        ),
     ];
+    let width = cx
+        .layout_size("data-catalog")
+        .or_else(|| cx.layout_size("page-content"))
+        .map_or(500.0, |size| size[0]);
+    let count = choices.iter().filter(|choice| choice.6).count().max(1) as f32;
+    let cover_width = ((width - 40.0 - 10.0 * (count - 1.0)) / count).clamp(144.0, 440.0);
     let sources = rune::row().w_full().gap(10.0).flex_wrap().children(
         choices.into_iter().filter(|choice| choice.6).map(
             |(route, key, label, detail, icon, tone, _)| {
@@ -617,47 +626,55 @@ fn source_launch(state: &State, kit: &Kit) -> El {
                     }
                 };
                 let keyboard = open;
-                rune::col()
+                let glyph = match route {
+                    Source::Datasets | Source::Actors => Glyph::Workstation,
+                    Source::Bbk => Glyph::Bbk,
+                    Source::Vigil => Glyph::Vigil,
+                };
+                let selected = matches!(route, Source::Datasets);
+                let tile = rune::col()
                     .key(key)
                     .role("button")
                     .label(label)
                     .description(detail)
-                    .w(160.0)
-                    .min_w(0.0)
+                    .w(174.0)
+                    .min_w(144.0)
                     .grow(1.0)
-                    .gap(9.0)
-                    .padding(12.0)
-                    .radius(12.0)
-                    .fill(tone.fg().alpha(0.055))
+                    .gap(7.0)
+                    .padding(10.0)
                     .hover(kit.c.hover)
                     .focusable(true)
                     .focus_ring(2.0, 2.0, kit.c.border_focus)
                     .child(
                         rune::row()
+                            .w_full()
+                            .h(64.0)
+                            .radius(5.0)
+                            .clip_rounded(5.0)
+                            .fill(tone.bg())
+                            .child(shell::artwork(glyph, cover_width, 64.0).absolute(0.0, 0.0))
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::row()
                             .center_y()
-                            .gap(8.0)
-                            .child(rune::icon(icon, 22.0).color(tone.fg()).a11y_hidden())
-                            .child(rune::el().grow(1.0))
+                            .gap(5.0)
+                            .child(rune::icon(icon, 15.0).color(tone.fg()).a11y_hidden())
+                            .child(views::heading(label, kit).grow(1.0).min_w(0.0))
                             .child(
                                 rune::icon(
-                                    if !matches!(route, Source::Datasets) {
-                                        &icons::CHEVRON_RIGHT
-                                    } else {
+                                    if matches!(route, Source::Datasets) {
                                         &icons::CHEVRON_DOWN
+                                    } else {
+                                        &icons::CHEVRON_RIGHT
                                     },
-                                    14.0,
+                                    12.0,
                                 )
                                 .color(kit.c.icon_muted)
                                 .a11y_hidden(),
                             ),
                     )
-                    .child(views::heading(label, kit))
-                    .child(
-                        rune::text(detail)
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted)
-                            .wrap(),
-                    )
+                    .child(views::quiet(detail, kit).wrap())
                     .on_press_tx(open)
                     .on_key(move |state: &mut State, event, tx| {
                         if event.key != rune::Key::Enter || event.mods != rune::Mods::default() {
@@ -667,30 +684,83 @@ fn source_launch(state: &State, kit: &Kit) -> El {
                             keyboard(state, tx);
                         }
                         true
-                    })
+                    });
+                let tile = crate::material::glass_panel(tile, preferences);
+                if selected {
+                    tile.border(1.0, StatusTone::Accent.border())
+                } else {
+                    tile
+                }
             },
         ),
     );
     rune::col()
         .key(SOURCE_LAUNCH_KEY)
-        .gap(14.0)
+        .role("group")
+        .label("Data sources")
         .w_full()
-        .pb(12.0)
-        .child(views::task_heading("Start with a source", kit))
         .child(sources)
+}
+
+fn collection_banner(
+    glyph: Glyph,
+    accent: rune::Color,
+    name: &str,
+    text: &str,
+    width: f32,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let artwork = if width < 520.0 {
+        [126.0, 104.0]
+    } else {
+        [244.0, 148.0]
+    };
+    material::glass_panel(
+        rune::row()
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(18.0)
+            .padding(12.0)
+            .radius(14.0)
+            .child(shell::artwork(glyph, artwork[0], artwork[1]))
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        rune::text("Scoped collection")
+                            .font(kit.ty.small_medium)
+                            .color(accent),
+                    )
+                    .child(views::heading(name, kit).role("heading").wrap_anywhere())
+                    .child(views::quiet(text, kit).wrap_anywhere()),
+            ),
+        preferences,
+    )
 }
 
 pub(crate) fn view(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
+    let width = cx
+        .layout_size("page-content")
+        .map_or(480.0, |[width, _]| width - 40.0);
     if state.studio_vigil_open() {
-        return vigil::view(state, preferences, kit);
+        return vigil::view(state, width, preferences, kit);
     }
     if state.studio_workspace.bbk.open {
-        return bbk::view(state, preferences, kit);
+        return bbk::view(state, width, preferences, kit);
     }
-    crate::data_catalog::studio_catalog(state, preferences, kit, source_launch(state, kit))
+    crate::data_catalog::studio_catalog(
+        state,
+        preferences,
+        kit,
+        source_launch(state, cx, preferences, kit),
+    )
 }
 
 #[cfg(test)]

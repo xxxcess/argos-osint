@@ -287,19 +287,48 @@ fn backend_mode_card(
             .focus_ring(2.0, 2.0, kit.c.border_focus)
             .grow(1.0)
             .min_w(0.0)
-            .padding(if compact { 9.0 } else { 12.0 })
-            .gap(4.0)
+            .min_h(if compact { 0.0 } else { 102.0 })
+            .padding(if compact { 9.0 } else { 16.0 })
+            .gap(if compact { 4.0 } else { 8.0 })
             .child(
-                rune::icon(glyph, 16.0)
-                    .color(if selected {
-                        kit.c.bg_accent
+                rune::row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .a11y_hidden()
+                    .child(rune::icon(glyph, 18.0).color(if selected {
+                        StatusTone::Cyan.fg()
                     } else {
                         kit.c.icon_muted
-                    })
-                    .a11y_hidden(),
+                    }))
+                    .child(
+                        heading(title, kit)
+                            .font(rune::TextStyle {
+                                size: if compact { 14.0 } else { 18.0 },
+                                line_height: if compact { 18.0 } else { 23.0 },
+                                ..kit.ty.body_medium
+                            })
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
+                    .child(
+                        rune::el()
+                            .size(9.0, 9.0)
+                            .radius(4.5)
+                            .fill(if selected {
+                                StatusTone::Cyan.fg()
+                            } else {
+                                rune::Color::TRANSPARENT
+                            })
+                            .border(1.0, StatusTone::Neutral.border()),
+                    ),
             )
-            .child(heading(title, kit).a11y_hidden())
-            .child(quiet(description, kit).selectable(false).a11y_hidden());
+            .child(
+                quiet(description, kit)
+                    .wrap_anywhere()
+                    .selectable(false)
+                    .a11y_hidden(),
+            );
         if !busy {
             option = option
                 .hover(kit.c.layer_03)
@@ -307,22 +336,7 @@ fn backend_mode_card(
         }
         options = options.child(material::choice_tile(option, selected, preferences));
     }
-    material::responsive_card(
-        rune::col()
-            .padding(if compact { 8.0 } else { 16.0 })
-            .gap(10.0)
-            .child(ui_components::section_header(
-                &icons::SERVER,
-                "Backend type",
-                None,
-                None,
-                None,
-                kit,
-            ))
-            .child(options),
-        compact,
-        preferences,
-    )
+    options.role("group").label("Backend type")
 }
 
 fn local_capabilities_summary(
@@ -564,7 +578,11 @@ fn local_backend_setup_card(
         .key("local-backend-card")
         .child(ui_components::section_header(
             &icons::WORKSTATION,
-            "Embedded backend",
+            if state.connected() {
+                "Embedded backend"
+            } else {
+                "Local connection"
+            },
             Some(&state.connection.origin.text),
             Some(ui_components::status_pill(
                 if state.connected() {
@@ -588,17 +606,15 @@ fn local_backend_setup_card(
             )),
             None,
             kit,
-        ))
-        .child(
-            quiet(
-                format!(
-                    "Private 0700 state directory: {}",
-                    state.local_state_dir_label()
-                ),
-                kit,
-            )
-            .key("local-state-dir"),
-        );
+        ));
+    let state_dir = quiet(
+        format!(
+            "Private 0700 state directory: {}",
+            state.local_state_dir_label()
+        ),
+        kit,
+    )
+    .key("local-state-dir");
 
     let (title, detail, tone) = match &state.local_backend.binary_status {
         BinaryDiscoveryStatus::Ready(path) => (
@@ -632,17 +648,30 @@ fn local_backend_setup_card(
     if state.connected() {
         body = body
             .child(binary_strip)
-            .children(diagnostics)
             .child(ui_components::async_status_strip(
                 "connection-status",
-                "Connected to the embedded backend",
                 "Private Unix socket verified",
+                "Connected to the embedded backend",
                 false,
                 StatusTone::Ok,
                 preferences,
                 kit,
             ))
-            .child(registration_status(state, preferences, kit));
+            .child(if state.registration.context.is_some() {
+                ui_components::async_status_strip(
+                    "workstation-registered",
+                    "Registered on this workstation",
+                    "",
+                    false,
+                    StatusTone::Ok,
+                    preferences,
+                    kit,
+                )
+            } else {
+                registration_status(state, preferences, kit)
+            })
+            .child(state_dir)
+            .children(diagnostics);
         if let Some(capabilities) = &state.connection.capabilities {
             body = body.child(local_capabilities_summary(capabilities, preferences, kit));
         }
@@ -685,8 +714,8 @@ fn local_backend_setup_card(
             "Start Embedded Backend"
         })
         .key("connect-local")
-        .icon(&icons::WORKSTATION)
-        .finish(MetalFinish::GoldCta)
+        .icon(&icons::CHEVRON_RIGHT)
+        .finish(MetalFinish::Fractured)
         .busy(connecting || saving_resources)
         .disabled(connecting || saving_resources)
         .on_press(|state: &mut State| state.connect_local())
@@ -696,10 +725,26 @@ fn local_backend_setup_card(
         } else {
             rune::row().w_full().gap(8.0)
         }
+        .flex_wrap()
         .child(start_btn)
-        .child(switch_to_distributed(state, preferences, kit));
+        .children(state.shows_workstation_pack_review().then(|| {
+            workstation_button(
+                ActionButton::new("Review packs")
+                    .key("local-review-packs")
+                    .finish(MetalFinish::Gunmetal),
+                preferences,
+                kit,
+                State::open_workstation_pack_review_from_settings,
+            )
+        }));
         body = body
+            .child(quiet(
+                "Start the bundled companion over a private local socket.",
+                kit,
+            ))
             .child(actions)
+            .child(switch_to_distributed(state, preferences, kit).self_start())
+            .child(state_dir)
             .child(binary_strip)
             .children(diagnostics);
         if let ConnectionStatus::Failed(error) = &state.connection.status {
@@ -734,7 +779,10 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     } else {
         setup_gateway_content(state, kit, preferences, size, false)
     };
-    scroll(body, "gateway-setup-body")
+    scroll(
+        rune::col().items_center().child(body.w_full().max_w(940.0)),
+        "gateway-setup-body",
+    )
 }
 
 pub(crate) fn workstation_backend_dialogs(
@@ -894,17 +942,17 @@ fn distributed_setup_surface(content: El, preferences: ViewPreferences) -> El {
     } else {
         // Keep the native canvas visible through the form and its nested approval code panel.
         content
-            .fill(theme::hex(theme::SURFACE).alpha(0.20))
+            .fill(theme::hex(theme::WORK_SURFACE).alpha(0.72))
             .border_gradient(
                 1.0,
-                theme::hex(theme::LIGHT_SURFACE_GLOW).alpha(0.05),
-                theme::hex(theme::BORDER_SUBTLE).alpha(0.28),
+                theme::hex(theme::LIGHT_SURFACE_GLOW).alpha(0.08),
+                theme::hex(theme::BORDER_SUBTLE).alpha(0.60),
             )
     }
 }
 
 fn switch_to_distributed(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    ActionButton::new("Switch to Distributed")
+    ActionButton::new("Pair Distributed…")
         .key("switch-remote-gateway")
         .disabled(
             state.connection.status == ConnectionStatus::Connecting || state.local_backend.stopping,
@@ -928,7 +976,16 @@ fn setup_gateway_content(
     let busy = state.pairing.busy()
         || state.connection.status == ConnectionStatus::Connecting
         || state.local_backend.stopping;
-    let active_step = if state.connected() {
+    let waiting = !state.connected()
+        && !state.is_local_backend()
+        && matches!(state.pairing.stage, PairingStage::Waiting(_));
+    let active_step = if state.is_local_backend() && state.connected() {
+        if state.registration.context.is_some() {
+            3
+        } else {
+            2
+        }
+    } else if state.connected() {
         2
     } else if (state.is_local_backend() && state.connection.status == ConnectionStatus::Connecting)
         || matches!(
@@ -941,66 +998,47 @@ fn setup_gateway_content(
         0
     };
 
-    let header = ui_components::section_header(
-        &icons::KEY,
-        "Setup Gateway",
-        Some(if state.is_local_backend() {
-            "Start the bundled companion to connect over a private local socket."
-        } else if cfg!(target_os = "macos") {
-            "Pair once via macOS Keychain. Accepted jobs persist independently."
+    let heading = if waiting {
+        "Pair Distributed…"
+    } else {
+        "Workstation setup"
+    };
+    let description = if waiting {
+        "Pair with an operator-managed workstation gateway."
+    } else if state.is_local_backend() {
+        if state.connected() {
+            "Embedded backend connected."
         } else {
-            "Pair once via your system keyring or for this session. Accepted jobs persist independently."
-        }),
-        Some(ui_components::status_pill(
-            match active_step {
-                2 => {
-                    if state.is_local_backend() {
-                        "Ready"
-                    } else {
-                        "Paired"
-                    }
-                }
-                1 => {
-                    if state.is_local_backend() {
-                        "Starting"
-                    } else {
-                        "Pairing"
-                    }
-                }
-                _ => {
-                    if state.is_local_backend() {
-                        "Embedded setup"
-                    } else {
-                        "Origin Setup"
-                    }
-                }
-            },
-            None,
-            match active_step {
-                2 => StatusTone::Ok,
-                1 => StatusTone::Accent,
-                _ => StatusTone::Neutral,
-            },
-            kit,
-        )),
-        None,
-        kit,
-    );
+            "Choose the backend for this workstation."
+        }
+    } else if cfg!(target_os = "macos") {
+        "Pair once via macOS Keychain. Accepted jobs persist independently."
+    } else {
+        "Pair once via your system keyring or for this session. Accepted jobs persist independently."
+    };
+    let header = rune::col()
+        .key("gateway-setup-title")
+        .w_full()
+        .gap(5.0)
+        .child(task_heading(heading, kit).role("heading"))
+        .child(quiet(description, kit));
 
     let mut body = rune::col()
         .gap(14.0)
         .children((!in_dialog).then_some(header))
-        .child(ui_components::stage_stepper(
-            "gateway-setup-stepper",
-            if state.is_local_backend() {
-                &["Embedded backend", "IPC handshake", "Backend ready"]
-            } else {
-                &["Origin URL", "Workstation Pair", "Gateway Ready"]
-            },
-            active_step,
-            preferences,
-            kit,
-        ));
+        .children((!waiting).then(|| {
+            ui_components::stage_stepper(
+                "gateway-setup-stepper",
+                if state.is_local_backend() {
+                    &["Backend", "Connection", "Registration"]
+                } else {
+                    &["Origin URL", "Workstation Pair", "Gateway Ready"]
+                },
+                active_step,
+                preferences,
+                kit,
+            )
+        }));
     if state.connected() {
         body = body.children(crate::readiness_cards::setup_primary_issue(
             state,
@@ -1008,7 +1046,7 @@ fn setup_gateway_content(
             kit,
         ));
     }
-    let backend_mode = (!in_dialog && !state.startup.active()).then(|| {
+    let backend_mode = (!waiting && !in_dialog && !state.startup.active()).then(|| {
         backend_mode_card(state, compact, busy, preferences, kit).key("gateway-backend-type-card")
     });
 
@@ -1041,13 +1079,13 @@ fn setup_gateway_content(
 
         let url_card = distributed_setup_surface(
             rune::col()
-                .padding(24.0)
+                .padding(if waiting && compact { 10.0 } else { 24.0 })
                 .radius(20.0)
-                .gap(10.0)
+                .gap(if waiting { 5.0 } else { 10.0 })
                 .child(ui_components::section_header(
                     &icons::SERVER,
                     "Gateway URL",
-                    Some(if cfg!(target_os = "macos") {
+                    (!waiting).then_some(if cfg!(target_os = "macos") {
                         "Target API origin for keychain-bound requests"
                     } else {
                         "Target API origin for keyring-bound requests"
@@ -1056,19 +1094,28 @@ fn setup_gateway_content(
                     None,
                     kit,
                 ))
-                .child(origin),
+                .child(if waiting {
+                    line(state.connection.origin.text.clone(), kit)
+                        .key("pairing-current-origin")
+                        .label(format!("Gateway URL · {}", state.connection.origin.text))
+                        .wrap_anywhere()
+                } else {
+                    origin
+                }),
             preferences,
         )
         .key("gateway-url-card");
         let access = pairing_status(
             state,
             compact,
-            pairing_first.then_some(state.connection.origin.text.as_str()),
+            (pairing_first && !waiting).then_some(state.connection.origin.text.as_str()),
             in_dialog,
             preferences,
             kit,
         );
-        body = if pairing_first {
+        body = if waiting {
+            body.child(url_card).child(access)
+        } else if pairing_first {
             body.child(access).children(backend_mode).child(url_card)
         } else if compact && !state.connected() {
             body.child(url_card).children(backend_mode).child(access)
@@ -1096,22 +1143,25 @@ fn pairing_status(
     kit: &Kit,
 ) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
+    let waiting = !state.connected() && matches!(state.pairing.stage, PairingStage::Waiting(_));
     let mut body = rune::col()
-        .padding(24.0)
+        .padding(if waiting && compact { 12.0 } else { 24.0 })
         .radius(20.0)
-        .gap(12.0)
+        .gap(if waiting && compact { 7.0 } else { 12.0 })
         .key("pairing-status-card")
         .child(
             rune::col()
                 .gap(4.0)
-                .child(ui_components::section_header(
-                    &icons::SHIELD_CHECK,
-                    "Gateway access",
-                    None,
-                    None,
-                    None,
-                    kit,
-                ))
+                .children((!waiting).then(|| {
+                    ui_components::section_header(
+                        &icons::SHIELD_CHECK,
+                        "Gateway access",
+                        None,
+                        None,
+                        None,
+                        kit,
+                    )
+                }))
                 .children(gateway_origin.map(|origin| {
                     quiet(format!("Gateway URL · {origin}"), kit).key("pairing-current-origin")
                 })),
@@ -1179,41 +1229,68 @@ fn pairing_status(
                 preferences,
                 kit,
             )),
-            PairingStage::Waiting(challenge) => body
-                .child(ui_components::async_status_strip(
-                    "pairing-waiting",
-                    "Waiting for gateway approval",
-                    if crate::pairing::local_review_handoff_configured(
-                        &state.connection.origin.text,
-                    ) {
-                        "Confirm the matching values in the local approval prompt."
-                    } else {
-                        "Share this approval code with your gateway operator."
-                    },
-                    true,
-                    StatusTone::Warn,
-                    preferences,
-                    kit,
-                ))
-                .child(distributed_setup_surface(
-                    rune::col()
-                        .padding(12.0)
-                        .gap(6.0)
-                        .radius(8.0)
-                        .child(quiet("Approval code", kit))
-                        .child(
-                            rune::text(challenge.approval_code.clone())
-                                .key("pairing-approval-code")
-                                .font(kit.ty.body_medium)
-                                .color(theme::hex(theme::ACCENT_HIGHLIGHT))
-                                .selectable(true),
+            PairingStage::Waiting(challenge) => {
+                let request = challenge.pairing_id.clone();
+                let origin = state.connection.origin.text.clone();
+                let epoch = state.connection.epoch;
+                let copy = ActionButton::new("Copy code")
+                    .key("pairing-copy-code")
+                    .finish(MetalFinish::Gunmetal)
+                    .disabled(state.pairing.paused)
+                    .on_press_tx(move |state: &mut State, tx| {
+                        if state.connection.epoch != epoch
+                            || state.pairing.paused
+                            || state.connection.origin.text != origin
+                        {
+                            return;
+                        }
+                        if let PairingStage::Waiting(current) = &state.pairing.stage {
+                            if current.pairing_id == request {
+                                tx.copy(current.approval_code.clone());
+                            }
+                        }
+                    })
+                    .build(kit, preferences, None);
+                body
+                    .child(
+                        ui_components::status_pill(
+                            "Waiting for gateway approval",
+                            Some(&icons::SHIELD_CHECK),
+                            StatusTone::Warn,
+                            kit,
                         )
-                        .child(quiet("Pairing request", kit))
-                        .child(quiet(challenge.pairing_id.clone(), kit).key("pairing-request-id")),
-                    preferences,
-                ))
-                .child(
-                    rune::row().child(
+                        .key("pairing-waiting")
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .self_start(),
+                    )
+                    .child(
+                        heading("Request approval from your operator", kit)
+                            .font(rune::TextStyle {
+                                size: if compact { 16.0 } else { 22.0 },
+                                line_height: if compact { 20.0 } else { 28.0 },
+                                ..kit.ty.body_medium
+                            })
+                            .role("heading"),
+                    )
+                    .child(quiet(
+                        if crate::pairing::local_review_handoff_configured(
+                            &state.connection.origin.text,
+                        ) {
+                            "Confirm the matching values in the local approval prompt."
+                        } else {
+                            "Share this approval code and gateway URL with your operator."
+                        },
+                        kit,
+                    ))
+                    .child(pairing_approval_card(
+                        &challenge.approval_code,
+                        &challenge.pairing_id,
+                        copy,
+                        preferences,
+                        kit,
+                    ))
+                    .child(rune::row().gap(8.0).flex_wrap().child(
                         ActionButton::new("Pair again")
                             .key("pairing-restart-waiting")
                             .icon(&icons::REFRESH)
@@ -1223,8 +1300,23 @@ fn pairing_status(
                                 reveal_compact_pairing(compact, state, tx);
                             })
                             .build(kit, preferences, pointer_ref),
-                    ),
-                ),
+                    ).child(
+                        workstation_button(
+                            ActionButton::new("Cancel")
+                                .key("pairing-change-origin")
+                                .finish(MetalFinish::Gunmetal),
+                            preferences,
+                            kit,
+                            move |state, tx| {
+                                if in_dialog {
+                                    state.dismiss_distributed_dialog(tx);
+                                } else {
+                                    edit_gateway_origin(state, tx);
+                                }
+                            },
+                        ),
+                    ))
+            },
             PairingStage::Failed(failure) => {
                 let restart = matches!(
                     failure,
@@ -1308,22 +1400,66 @@ fn pairing_status(
             )),
         };
     }
-    if !matches!(state.pairing.stage, PairingStage::Idle) || state.connected() {
+    if !waiting && (!matches!(state.pairing.stage, PairingStage::Idle) || state.connected()) {
         body = body.child(
             ActionButton::new("Change gateway URL")
                 .key("pairing-change-origin")
                 .finish(MetalFinish::Gunmetal)
-                .on_press_tx(|state: &mut State, tx| {
-                    state.disconnect();
-                    // Reveal on the next poll, after the URL card returns to its edit position.
-                    state.reveal_control("gateway-origin");
-                    tx.wake_after(Duration::ZERO);
-                    tx.focus("gateway-origin", tx.by_keys());
-                })
+                .on_press_tx(edit_gateway_origin)
                 .build(kit, preferences, pointer_ref),
         );
     }
     distributed_setup_surface(body, preferences)
+}
+
+fn edit_gateway_origin(state: &mut State, tx: &mut rune::Tx) {
+    state.disconnect();
+    // Reveal on the next poll, after the URL card returns to its edit position.
+    state.reveal_control("gateway-origin");
+    tx.wake_after(Duration::ZERO);
+    tx.focus("gateway-origin", tx.by_keys());
+}
+
+pub(crate) fn pairing_approval_card(
+    code: &str,
+    request: &str,
+    copy: El,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    material::glass_panel(
+        rune::col()
+            .w_full()
+            .min_w(0.0)
+            .padding(11.0)
+            .gap(6.0)
+            .radius(10.0)
+            .child(
+                rune::row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(quiet("Approval code", kit).grow(1.0).min_w(0.0))
+                    .child(copy),
+            )
+            .child(
+                rune::text(code.to_owned())
+                    .key("pairing-approval-code")
+                    .font(rune::TextStyle {
+                        size: 17.0,
+                        line_height: 22.0,
+                        ..kit.ty.body_medium
+                    })
+                    .color(kit.c.text_base)
+                    .selectable(true)
+                    .wrap_anywhere(),
+            )
+            .child(
+                quiet(format!("Request · {request}"), kit)
+                    .key("pairing-request-id")
+                    .wrap_anywhere(),
+            ),
+        preferences,
+    )
 }
 
 fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1905,15 +2041,6 @@ fn index_state_label(state: IndexState) -> (&'static str, StatusTone) {
     }
 }
 
-pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
-    rune::col()
-        .w_full()
-        .items_center()
-        .pt(32.0)
-        .gap(18.0)
-        .child(rune::col().key(bar_key).w_frac(0.5).child(search))
-}
-
 mod actors;
 
 pub(crate) fn actors_view(
@@ -1922,6 +2049,10 @@ pub(crate) fn actors_view(
     kit: &Kit,
     from_collection: bool,
 ) -> El {
+    const SECTION_MARGIN: f32 = 20.0;
+    const MAX_SECTION_WIDTH: f32 = 1046.0;
+    const PANE_GAP: f32 = 14.0;
+
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
@@ -1934,15 +2065,29 @@ pub(crate) fn actors_view(
             .build(kit, preferences, None)
     });
     let browsing = matches!(state.brain.results, Load::Idle);
-    let width = cx.layout_size("page-content").map_or(440.0, |size| size[0]);
-    let compact = (width < 810.0).then_some(width);
+    let page_width = cx.layout_size("page-content").map_or(440.0, |size| size[0]);
+    let width = (page_width - 2.0 * SECTION_MARGIN).clamp(0.0, MAX_SECTION_WIDTH);
+    let compact = (page_width < 810.0).then_some((width - 64.0).max(0.0));
+    let graph_open =
+        state.brain.showing_detail && state.brain_facet == crate::app::DossierFacet::Associations;
     let header = rune::row()
         .w_full()
         .center_y()
         .gap(8.0)
         .flex_wrap()
         .children(back)
-        .child(heading("Actors", kit).role("heading").grow(1.0))
+        .child(
+            rune::col()
+                .grow(1.0)
+                // Wrap the actions before the heading gets squeezed into a tall column.
+                .min_w(if compact.is_some() { 180.0 } else { 0.0 })
+                .gap(3.0)
+                .child(task_heading("Actors", kit))
+                .child(quiet(
+                    "Search the scoped actor catalog and inspect related evidence.",
+                    kit,
+                )),
+        )
         .children(browsing.then(|| {
             ActionButton::new("Refresh records")
                 .key("actor-catalog-refresh")
@@ -1972,16 +2117,32 @@ pub(crate) fn actors_view(
                 })
                 .build(kit, preferences, None)
         }));
-    let search = TextInput::new(&state.brain.query)
+    let mut search = TextInput::new(&state.brain.query)
         .label("Search actors")
         .placeholder("Search actors")
         .width(None)
+        .height(46.0)
+        .text_style(kit.ty.body)
         .leading_icon(kit.glyph.search)
         .on_edit(|state: &mut State| &mut state.brain.query)
         .on_change(|state: &mut State, tx| state.query_edited(tx))
         .on_key(|state: &mut State, event, tx| state.search_key(event, tx.key_repeat()))
-        .on_submit(|state: &mut State, _| state.search_now())
+        .on_submit(|state: &mut State, _| state.search_now());
+    if let Load::Ready(response) = &state.brain.results {
+        if response.index.state == IndexState::Ready
+            && !response.truncated
+            && state.brain.showing_detail
+            && (!graph_open || compact.is_some())
+        {
+            let count = response.rows.len();
+            let label = if count == 1 { "match" } else { "matches" };
+            search = search.trailing(quiet(format!("{count} {label}"), kit).pr(8.0));
+        }
+    }
+    let search = search
         .build(kit)
+        .radius(11.0)
+        .border(1.0, kit.c.border_muted)
         .key(crate::search_catalog::ACTOR_SEARCH);
     let records = if browsing {
         actor_catalog_records(state, preferences, kit, compact)
@@ -2029,36 +2190,70 @@ pub(crate) fn actors_view(
     let body = if compact.is_some() || !state.brain.showing_detail {
         list
     } else {
-        let rail = (width * 0.29).clamp(260.0, 344.0);
-        let pane = dossier(state, preferences, kit, width - rail);
+        let rail_width = (width * 0.27).clamp(220.0, 282.0);
+        let pane = dossier(
+            state,
+            preferences,
+            kit,
+            (width - rail_width - PANE_GAP - 40.0).max(0.0),
+            false,
+        );
+        let surface = |key| {
+            rune::col()
+                .key(key)
+                .h_full()
+                .min_h(0.0)
+                .radius(16.0)
+                .fill(kit.c.surface_base)
+                .border(1.0, kit.c.border_muted)
+        };
         rune::row()
             .w_full()
             .min_h(0.0)
             .grow(1.0)
-            .child(rune::col().w(rail).h_full().child(list))
+            .gap(PANE_GAP)
             .child(
-                rune::col()
+                surface("actor-catalog-pane")
+                    .w(rail_width)
+                    .child(list)
+                    .children(graph_open.then(|| {
+                        quiet(
+                            format!("{} loaded", count_label(rows.len() as u64, "record")),
+                            kit,
+                        )
+                        .key("actor-catalog-count")
+                        .role("status")
+                        .padding(16.0)
+                    })),
+            )
+            .child(
+                surface("actor-detail-pane")
                     .grow(1.0)
                     .min_w(0.0)
-                    .h_full()
                     .child(scroll(rune::col().child(pane), "actor-studio-scroll")),
             )
     };
+    // Carry the screen's allocated height through the centered wrapper to the scroll view.
     rune::col()
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
+        .px(SECTION_MARGIN)
+        .pt(12.0)
+        .pb(SECTION_MARGIN)
         .child(
             rune::col()
                 .w_full()
-                .px(20.0)
-                .pt(18.0)
-                .gap(10.0)
+                .max_w(MAX_SECTION_WIDTH)
+                .grow(1.0)
+                .min_h(0.0)
+                .self_center()
+                .gap(PANE_GAP)
                 .child(header)
                 .child(search)
-                .children(actor_seed_notice(state, preferences, kit)),
+                .children(actor_seed_notice(state, preferences, kit))
+                .child(body),
         )
-        .child(body)
 }
 
 pub(crate) fn actor_seed_notice(
@@ -2189,17 +2384,29 @@ fn actor_record(
     let id = hit.actor_id.clone();
     let key_id = id.clone();
     let directory = compact.is_none() && !state.brain.showing_detail;
+    let split = compact.is_none() && state.brain.showing_detail;
     let tile = rune::row()
         .w_full()
+        .min_h(if split { 68.0 } else { 0.0 })
         .padding(8.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(9.0)
         .fill(if selected {
+            StatusTone::Cyan.bg()
+        } else if split {
             kit.c.layer_02
         } else {
             rune::Color::TRANSPARENT
         })
+        .border(
+            if split { 1.0 } else { 0.0 },
+            if selected {
+                StatusTone::Cyan.border()
+            } else {
+                kit.c.border_muted
+            },
+        )
         .hover(kit.c.hover)
         .child(ui_components::status_dot(
             if selected {
@@ -2265,7 +2472,15 @@ fn actor_record(
         .gap(8.0)
         .child(tile);
     if let Some(width) = compact.filter(|_| expanded) {
-        record = record.child(dossier(state, preferences, kit, width));
+        record = record.child(
+            rune::col()
+                .w_full()
+                .padding(12.0)
+                .radius(12.0)
+                .fill(kit.c.surface_base)
+                .border(1.0, kit.c.border_muted)
+                .child(dossier(state, preferences, kit, width, true)),
+        );
     }
     record
 }
@@ -2324,7 +2539,7 @@ fn actor_catalog_records(
     list
 }
 
-fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
+fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32, inline: bool) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let body = match &state.brain.dossier {
         Load::Idle => quiet("Select an actor to open their dossier.", kit).role("status"),
@@ -2341,9 +2556,7 @@ fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -
                     })
                     .build(kit, preferences, pointer_ref),
             ),
-        Load::Ready(actor) => {
-            actors::detail(state, actor, (width - 112.0).max(0.0), preferences, kit)
-        }
+        Load::Ready(actor) => actors::detail(state, actor, width, inline, preferences, kit),
     };
     rune::col()
         .key("actor-dossier")
@@ -2475,6 +2688,14 @@ mod tests {
             click_within(&mut offline, "today-setup", size, &mut clock);
             assert!(offline.state.startup.active());
             assert!(offline.state.intents.is_empty());
+            offline.update(|state, tx| assert!(state.dismiss_workstation_setup(tx)));
+            clock += 1.0 / 60.0;
+            offline.frame(clock);
+            assert!(offline.elements().iter().any(|element| {
+                element.key.as_deref() == Some("today-setup")
+                    && element.focused
+                    && element.visible == element.rect
+            }));
             let mut offline = runtime(Page::Workstation, false, size);
             offline.set_system_reduced_motion(true);
             offline.frame(0.0);
@@ -2522,9 +2743,6 @@ mod tests {
             connected.update(|state, _| state.navigate(Page::Brain));
             clock += 1.0 / 60.0;
             connected.frame(clock);
-            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
-                click_within(&mut connected, "workspace-areas", size, &mut clock);
-            }
             assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
             assert!(connected.find("nav-today").is_some());
             click_within(&mut connected, "nav-today", size, &mut clock);
@@ -2622,7 +2840,10 @@ mod tests {
             })
         };
         let glass = surfaces(&runtime);
-        assert!(glass.iter().all(|(_, alpha)| *alpha > 0.0 && *alpha < 0.25));
+        assert!(
+            glass.iter().all(|(_, alpha)| (0.70..=0.74).contains(alpha)),
+            "Both cards should retain the readable glass tint over the canvas: {glass:?}"
+        );
         let tree = runtime.accessibility_json();
 
         runtime.update(|state, _| {
@@ -2771,6 +2992,12 @@ mod tests {
                 .is_some_and(|text| text.contains(&challenge.approval_code)),
             "the actual approval code must be selectable for sharing"
         );
+        click(&mut runtime, "pairing-copy-code", &mut clock);
+        assert_eq!(
+            runtime.state.pairing.stage,
+            PairingStage::Waiting(challenge)
+        );
+        assert!(runtime.state.intents.is_empty());
         let epoch = runtime.state.connection.epoch;
         click(&mut runtime, "pairing-change-origin", &mut clock);
         assert_eq!(runtime.state.pairing.stage, PairingStage::Idle);
@@ -3294,25 +3521,18 @@ mod tests {
             clock += 1.0 / 60.0;
             rt.frame(clock);
 
-            assert!(rt.find("compact-icon-rail").is_none());
-            if size.0 < crate::workspace_navigation::COMPACT_WIDTH {
-                assert!(rt.find("nav-jobs").is_none());
-                assert!(rt.find("workspace-areas").is_some());
-                click_within(&mut rt, "workspace-areas", size, &mut clock);
-                assert!(rt.find("nav-today").is_some());
-                assert!(rt.find("nav-jobs").is_some());
-                rt.key(KeyEvent {
-                    key: Key::Escape,
-                    mods: Mods::default(),
-                });
-                clock += 1.0 / 60.0;
-                rt.frame(clock);
-                assert!(rt.find("workspace-areas-menu").is_none());
-            } else {
-                assert!(rt.find("workspace-areas").is_some());
-                assert!(rt.find("nav-today").is_some());
-                assert!(rt.find("nav-jobs").is_some());
-            }
+            assert!(rt.find("suite-product-rail").is_some());
+            assert!(rt.find("nav-today").is_some());
+            assert!(rt.find("nav-jobs").is_some());
+            click_within(&mut rt, "workspace-areas", size, &mut clock);
+            assert!(rt.find("nav-tools").is_some());
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            clock += 1.0 / 60.0;
+            rt.frame(clock);
+            assert!(rt.find("workspace-areas-menu").is_none());
             assert!(rt.find("inbox-toggle").is_some());
             let jobs_tree = rt.accessibility_json().to_string();
             assert!(jobs_tree.contains("1 job") && !jobs_tree.contains("1 jobs"));
@@ -3339,7 +3559,10 @@ mod tests {
             let mut rt = runtime(Page::Workstation, true, size);
             let mut clock = 0.0;
             rt.frame(clock);
-            assert!(rt.find("backend-mode").is_some());
+            assert!(
+                rt.find("gateway-backend-type-card").is_some(),
+                "missing backend chooser at {size:?}"
+            );
             let elements = rt.elements();
             for (key, label) in [
                 ("backend-mode-local", "Embedded"),
@@ -3375,6 +3598,11 @@ mod tests {
                 (0.0..size.0).contains(&cx) && (0.0..size.1).contains(&cy),
                 "connect-local ({cx}, {cy}) outside viewport {size:?}"
             );
+            assert!(rt.elements().iter().any(|element| {
+                element.key.as_deref() == Some("connect-local")
+                    && element.focused
+                    && element.visible == element.rect
+            }));
 
             click_within(&mut rt, "switch-remote-gateway", size, &mut clock);
             assert_eq!(rt.state.backend_kind, BackendKind::Remote);

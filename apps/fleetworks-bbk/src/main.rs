@@ -1,5 +1,7 @@
 //! A standalone Classic player. The native window owns all session UI and history.
 mod capture;
+mod classic_icons;
+mod context;
 mod game;
 mod landing;
 mod sound;
@@ -35,6 +37,7 @@ struct State {
     screen: Screen,
     featured: Option<landing::Featured>,
     setup: Setup,
+    setup_choice: Option<view::SetupChoice>,
     position: Option<Position>,
     history: Vec<Summary>,
     offset: usize,
@@ -44,6 +47,9 @@ struct State {
     pending: Option<Command>,
     explain: bool,
     drawer: bool,
+    context: Option<context::Open>,
+    suite_launching: bool,
+    suite_error: Option<String>,
     confirm: bool,
     labels: bool,
     reduced_motion: bool,
@@ -62,6 +68,7 @@ impl State {
             screen: Screen::Home,
             featured: None,
             setup: Setup::new(false),
+            setup_choice: None,
             position: None,
             history: Vec::new(),
             offset: 0,
@@ -71,6 +78,9 @@ impl State {
             pending: None,
             explain: false,
             drawer: false,
+            context: None,
+            suite_launching: false,
+            suite_error: None,
             confirm: true,
             labels: true,
             reduced_motion: false,
@@ -167,6 +177,9 @@ impl State {
             }
             self.screen = Screen::Replay;
         } else {
+            if self.screen != Screen::Live {
+                self.context = None;
+            }
             self.observer = game.active_unit.clone();
             self.screen = Screen::Live;
         }
@@ -236,7 +249,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         if state.position.is_some() {
                             "board"
                         } else {
-                            "studio"
+                            "home"
                         },
                         true,
                     );
@@ -262,8 +275,24 @@ fn spec() -> AppSpec<State> {
         min_size: Some((640.0, 480.0)),
         poll: Some(poll),
         on_key: Some(|s, event, tx| {
+            if event.mods.alt
+                && (event.is_command('i')
+                    || ((event.mods.cmd || event.mods.ctrl) && tx.key_base() == Some('i')))
+            {
+                if !tx.key_repeat() {
+                    s.toggle_context(tx);
+                }
+                return true;
+            }
             if event.key != Key::Escape || tx.key_repeat() {
                 return false;
+            }
+            if s.context.is_some() {
+                s.close_context(tx);
+                return true;
+            }
+            if s.suite_error.take().is_some() {
+                return true;
             }
             if s.db.is_none() {
                 return false;
@@ -273,16 +302,19 @@ fn spec() -> AppSpec<State> {
             }
             if s.pending.take().is_some() {
                 tx.focus("board", true);
+            } else if let Some(choice) = s.setup_choice.take() {
+                tx.focus(choice.key(), true);
             } else if s.drawer {
                 s.drawer = false;
                 tx.focus("drawer", true);
             } else if s.screen == Screen::Replay {
                 s.run(|s| s.history(s.offset, false));
-                tx.focus("studio", true);
+                tx.scroll_to_y("bbk-scroll", 0.);
+                tx.focus("review-0", true);
             } else {
                 s.run(State::home);
                 tx.scroll_to_y("bbk-scroll", 0.);
-                tx.focus("home", true);
+                tx.focus(s.home_action_key(), true);
             }
             true
         }),
@@ -323,8 +355,10 @@ fn main() -> Result<()> {
         }
     }
     if let [option, dir] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        if option == "--capture" {
-            return capture::run(Path::new(dir));
+        match option.as_str() {
+            "--capture" => return capture::run(Path::new(dir)),
+            "--capture-review" => return capture::run_review(Path::new(dir)),
+            _ => {}
         }
     }
     let Some(instance) = Instance::start(Product::Bbk)? else {

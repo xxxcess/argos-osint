@@ -93,7 +93,9 @@ pub fn set_install_root(parent: &Path) -> Result<()> {
             .context("Close optional applications before changing folders")?;
         guards.push(running);
         ensure!(
-            registry(product)?.active.is_none() && !old.join("partial").try_exists()?,
+            registry(product)?.active.is_none()
+                && !old.join("partial").try_exists()?
+                && !old.join("nightly-partial").try_exists()?,
             "Remove optional software and cancel partial downloads before changing folders"
         );
     }

@@ -12,6 +12,14 @@ Only a push to the protected `nightly` branch can publish. Each read-only native
 
 Each successful platform receives its own prerelease at `venture-platform-<target>-v<version>`. All targets use the parent run number and full commit SHA. The two assets are the installer and a format-1 `suite.json` with one package. The publisher verifies the source, upload sizes and SHA-256 digests before and after publication. Retry the failed publisher to complete a partial draft from the matching original build. A retry accepts identical published bytes and refuses replacements. Noziro evaluates each platform independently. Stable release aliases and remote update metadata stay unchanged. No Developer ID or notarization credentials are used.
 
+The native build also writes a separate update-candidate artifact with three ZIPs and an exact-head receipt. The Venture ZIP contains the shared Workstation core and its matched Embedded and Assistant payload. BBK and Vigil have independent ZIPs. The standalone bootstrap installer and its existing Noziro release links use the original artifact.
+
+The shared core and the full bootstrap carry the native `fleetworks-manifest.json` alongside the runtime resources. Build it before signing and package inventory generation. Embedded finds the Assistant pack through that manifest on Linux and in the app resources on macOS. A release check should start Embedded from the installed artifact and exercise the bundled Assistant through private IPC. A successful preview of the combined Desktop artifact exercises a different package layout.
+
+Use `fleetworks_nightly_update.py` to assemble the offline inventory from independently reviewed platform receipts. The approval input pins the engineering revision, all three platform receipt digests, and the Apple Developer ID team. The offline signer checks both `--approved-digest` and `--approved-nightly-update-digest` against the approved inventory and review record. Standard Nightly Mac candidates use ad hoc signatures. The approved update inputs require independently verified Developer ID signing and notarization receipts for the matching team.
+
+The update inventory names immutable assets on `venture-update-platform-<target>-v<version>`. Protected publication must establish those exact assets before changing the signed catalog. Keep the approved Nightly root in both the product and distribution trust stores. Qualify installed-to-installed activation and recovery on each target before offering in-app installation of the shared core. A verified download in Venture represents a staged candidate.
+
 ## Build and review
 
 For a clean release build, use the checked-out engineering revision on each native host. Use the selected product name `venture`, `bbk` or `vigil` and the matching SemVer from the approved channel release plan. A preview omits `--release-version` and cannot enter the public payload. Write outputs to a fresh directory outside the checkout.

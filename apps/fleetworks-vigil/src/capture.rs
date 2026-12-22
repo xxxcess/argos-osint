@@ -3,10 +3,15 @@
 use std::path::Path;
 
 use anyhow::{ensure, Result};
-use fleetworks_contracts::watch::{Action, Decision, Kind, Observation, Snapshot, WindowReply};
+use fleetworks_contracts::watch::{
+    Action, Decision, Hour, Kind, Observation, Snapshot, WindowReply,
+};
 use rune::{App, Env, Runtime};
 
-use super::{spec, view, Screen, WatchState};
+use super::{spec, view, Confirm, ContextMode, Screen, WatchState};
+
+const TRAFFIC_HOUR: u64 = 1_729_998_000_000;
+const REVIEW_SIZE: &str = "1440x844";
 
 fn fixture(screen: Screen) -> WatchState {
     let rows = vec![
@@ -41,7 +46,8 @@ fn fixture(screen: Screen) -> WatchState {
     ];
     WatchState {
         screen,
-        selected: (screen != Screen::Current).then_some(21),
+        selected: matches!(screen, Screen::Investigate | Screen::Graph | Screen::Replay)
+            .then_some(21),
         retain_history: true,
         files: true,
         network: true,
@@ -57,6 +63,55 @@ fn fixture(screen: Screen) -> WatchState {
         }),
         ..Default::default()
     }
+}
+
+fn add_traffic_fixture(state: &mut WatchState) {
+    let snapshot = &mut state.reply.as_mut().unwrap().snapshot;
+    snapshot.hours = vec![
+        Hour {
+            start_ms: TRAFFIC_HOUR,
+            subject: "test0".into(),
+            sent: 0,
+            received: 0,
+            duration_ms: 5000,
+            samples: 1,
+        },
+        Hour {
+            start_ms: TRAFFIC_HOUR,
+            subject: "test1".into(),
+            sent: 8192,
+            received: 2048,
+            duration_ms: 5000,
+            samples: 1,
+        },
+    ];
+    snapshot.observations.push(Observation {
+        id: 22,
+        at_ms: TRAFFIC_HOUR + 5000,
+        kind: Kind::Interface,
+        subject: "test0".into(),
+        duration_ms: 5000,
+        ..Observation::default()
+    });
+}
+
+fn populated_traffic(state: &mut WatchState) {
+    let reply = state.reply.as_mut().unwrap();
+    reply.owned = true;
+    reply.snapshot.enabled = true;
+    reply.snapshot.status = "Monitoring enabled".into();
+    reply.snapshot.hours = [(1, 3), (2, 5), (3, 8), (2, 6)]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, (sent, received))| Hour {
+            start_ms: TRAFFIC_HOUR + offset as u64 * 3_600_000,
+            subject: "fixture0".into(),
+            sent: sent * 1_048_576,
+            received: received * 1_048_576,
+            duration_ms: 3_600_000,
+            samples: 720,
+        })
+        .collect();
 }
 
 pub fn health_check() -> Result<()> {
@@ -94,20 +149,60 @@ pub fn health_check() -> Result<()> {
 }
 
 pub fn write(directory: &Path) -> Result<()> {
+    write_scenes(directory, &["640x480", "1280x800", REVIEW_SIZE], false)
+}
+
+pub fn write_review(directory: &Path) -> Result<()> {
+    write_scenes(directory, &[REVIEW_SIZE], true)
+}
+
+fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<()> {
     std::fs::create_dir_all(directory)?;
     for (name, screen) in [
         ("offline", Screen::Current),
         ("current", Screen::Current),
+        ("monitoring", Screen::Current),
+        ("scope", Screen::Current),
+        ("context", Screen::Current),
+        ("files", Screen::Files),
+        ("network-empty", Screen::Network),
+        ("network-sampled", Screen::Network),
+        ("network-populated", Screen::Network),
+        ("tools", Screen::Tools),
+        ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
     ] {
-        for size in ["640x480", "1280x800"] {
+        if review_only && matches!(name, "context" | "network-sampled") {
+            continue;
+        }
+        for &size in sizes {
             let stem = directory.join(format!("vigil-{name}-{size}"));
-            let state = if name == "offline" {
+            let mut state = if name == "offline" {
                 WatchState::for_workspace("default")?
             } else {
                 fixture(screen)
             };
+            match name {
+                "monitoring" => {
+                    let reply = state.reply.as_mut().unwrap();
+                    reply.owned = true;
+                    reply.snapshot.enabled = true;
+                    reply.snapshot.status = "Monitoring enabled".into();
+                }
+                "scope" => state.confirmation = Some(Confirm::Scope),
+                "context" => {
+                    state.context = Some(ContextMode::Inbox);
+                    state.compact_context_open = true;
+                }
+                "network-sampled" => add_traffic_fixture(&mut state),
+                "network-populated" => populated_traffic(&mut state),
+                "current" if size == REVIEW_SIZE => state.context = Some(ContextMode::Inbox),
+                "investigate" | "graph" | "replay" if size == REVIEW_SIZE => {
+                    state.context = Some(ContextMode::Assistant);
+                }
+                _ => {}
+            }
             App::new(spec())
                 .init(move || state)
                 .args([
@@ -130,8 +225,33 @@ pub fn write(directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Confirm;
     use std::time::Instant;
+
+    #[test]
+    fn compact_tools_reports_unavailable_policy_and_provider_coverage() {
+        let mut runtime = Runtime::new(
+            fixture(Screen::Tools),
+            view::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Policy status unavailable"));
+        assert!(tree.contains("Provider coverage unavailable"));
+        let elements = runtime.elements();
+        for key in ["watch-tools-policy-status", "watch-tools-provider-status"] {
+            let element = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .expect("Missing Tools status");
+            assert_eq!(element.visible, element.rect, "Clipped {key}");
+            assert!(element.rect[2] > 0.0 && element.rect[3] > 0.0);
+        }
+    }
 
     #[test]
     fn unregistered_window_has_no_session_or_collection_actions() {
@@ -169,33 +289,71 @@ mod tests {
     #[test]
     fn opening_and_reviewing_recorded_decisions_does_not_start_monitoring() {
         health_check().unwrap();
+        let (width, height) = (1280.0, 800.0);
         let mut rt = Runtime::new(
             fixture(Screen::Current),
             view::view,
-            (1280.0, 800.0),
+            (width, height),
             Env {
                 system_dark: true,
                 scale: 1.0,
             },
         );
+        rt.set_system_reduced_motion(true);
         rt.frame(0.0);
-        let tap = |rt: &mut Runtime<WatchState>, key: &str| {
+        let mut time = 0.0;
+        let mut tap = |rt: &mut Runtime<WatchState>, key: &str| {
+            rt.update(|_, tx| tx.scroll_into_view(key));
+            time += 0.1;
+            rt.frame(time);
             let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            let [left, top, visible_width, visible_height] = rt
+                .elements()
+                .into_iter()
+                .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+                .expect("Missing control bounds")
+                .visible;
+            assert!(
+                (0.0..width).contains(&x)
+                    && (0.0..height).contains(&y)
+                    && (left..left + visible_width).contains(&x)
+                    && (top..top + visible_height).contains(&y),
+                "{key} is outside its visible hit area at {x},{y}"
+            );
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(0.016);
+            time += 0.1;
+            rt.frame(time);
+        };
+        let stays_stopped = |rt: &Runtime<WatchState>| {
+            assert!(!rt.state.reply.as_ref().unwrap().snapshot.enabled);
+            assert!(!rt.state.pending);
+            assert!(rt.find("watch-stop").is_none());
         };
         tap(&mut rt, "watch-observation-21");
-        for key in ["watch-graph", "watch-replay"] {
+        assert!(rt.state.screen == Screen::Investigate);
+        for (key, screen) in [
+            ("watch-graph", Screen::Graph),
+            ("watch-replay", Screen::Replay),
+        ] {
             tap(&mut rt, key);
+            assert!(rt.state.screen == screen);
             assert_eq!(rt.state.selected, Some(21));
+            assert!(rt.state.confirmation.is_none());
+            stays_stopped(&rt);
             tap(&mut rt, "watch-back");
             assert!(rt.state.screen == Screen::Investigate);
             assert_eq!(rt.state.selected, Some(21));
         }
+        assert!(rt.find("watch-start").is_none());
+        assert!(rt.state.confirmation.is_none());
+        stays_stopped(&rt);
+        tap(&mut rt, "watch-current-view");
+        assert!(rt.state.screen == Screen::Current);
         tap(&mut rt, "watch-start");
         assert!(matches!(rt.state.confirmation, Some(Confirm::Scope)));
-        assert!(!rt.state.reply.as_ref().unwrap().snapshot.enabled);
+        assert!(rt.find("watch-confirm").is_some());
+        stays_stopped(&rt);
     }
 
     #[test]
@@ -215,10 +373,17 @@ mod tests {
                 rt.frame(i as f64 / 60.0);
             }
             for key in [
-                "watch-venture-home",
+                "suite-home",
+                "suite-workstation",
+                "suite-bbk",
+                "suite-vigil",
                 "watch-current-view",
                 "watch-files",
-                "watch-activity-strip",
+                if width < 800.0 {
+                    "watch-activity-strip"
+                } else {
+                    "watch-monitoring-status"
+                },
                 "watch-network",
                 "watch-tools",
                 "watch-studio",
@@ -227,6 +392,10 @@ mod tests {
                 "watch-observation-21",
                 "watch-home-studio",
             ] {
+                if width >= 800.0 && matches!(key, "watch-observation-21" | "watch-home-studio") {
+                    rt.update(|_, tx| tx.scroll_into_view(key));
+                    rt.frame(0.06);
+                }
                 let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
                 assert!(
                     (0.0..width).contains(&x) && (0.0..height).contains(&y),
@@ -234,6 +403,7 @@ mod tests {
                 );
             }
             let tree = rt.accessibility_json().to_string();
+            assert!(!tree.contains("Profile settings"));
             for label in [
                 "Recent observations",
                 "Catalog sync",
@@ -244,7 +414,10 @@ mod tests {
             ] {
                 assert!(tree.contains(label), "{label} missing");
             }
-            rt.update(|_, tx| tx.focus("watch-observation-21", true));
+            rt.update(|_, tx| {
+                tx.scroll_into_view("watch-observation-21");
+                tx.focus("watch-observation-21", true);
+            });
             rt.frame(0.1);
             rt.key(rune::KeyEvent {
                 key: rune::Key::Enter,
@@ -262,6 +435,88 @@ mod tests {
                 .any(|el| el.key.as_deref() == Some("watch-observation-21") && el.focused));
             assert!(rt.state.confirmation.is_none());
         }
+    }
+
+    #[test]
+    fn context_keeps_selected_observation_and_restores_the_opener() {
+        for (width, compact) in [(640.0, true), (1280.0, false)] {
+            let mut rt = Runtime::new(
+                fixture(Screen::Investigate),
+                view::view,
+                (width, 480.0),
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(0.0);
+            rt.update(|state, tx| state.toggle_context(ContextMode::Assistant, compact, tx));
+            rt.frame(0.1);
+            assert!(rt.find("watch-context-pane").is_some());
+            assert!(rt.find("watch-context-studio").is_some());
+            assert!(rt.find("watch-context-workstation").is_none());
+            assert_eq!(rt.find("watch-context-sheet").is_some(), compact);
+            assert_eq!(rt.state.selected, Some(21));
+            assert!(rt.state.screen == Screen::Investigate);
+            rt.update(WatchState::dismiss_context);
+            rt.frame(0.2);
+            assert!(rt.find("watch-context-pane").is_none());
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|el| { el.key.as_deref() == Some("watch-dock-assistant") && el.focused }));
+            assert_eq!(rt.state.selected, Some(21));
+        }
+    }
+
+    #[test]
+    fn scope_review_displays_only_selected_sources_without_starting() {
+        for size in [(640.0, 480.0), (1440.0, 844.0)] {
+            let mut state = fixture(Screen::Current);
+            state.network = false;
+            state.confirmation = Some(Confirm::Scope);
+            let mut runtime = Runtime::new(state, view::view, size, Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            runtime.frame(0.1);
+            assert!(runtime.find("watch-scope-files").is_some());
+            assert!(runtime.find("watch-scope-network").is_none());
+            assert!(runtime.find("watch-cancel").is_some());
+            if size.0 > 810.0 {
+                let (x, y) = runtime
+                    .find("watch-files")
+                    .expect("visible background tabs");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.2);
+                assert!(runtime.state.screen == Screen::Current);
+                assert!(matches!(runtime.state.confirmation, Some(Confirm::Scope)));
+            }
+            assert!(!runtime.state.reply.as_ref().unwrap().snapshot.enabled);
+        }
+    }
+
+    #[test]
+    fn network_view_distinguishes_sampled_zero_and_missing_and_keeps_interfaces_separate() {
+        let mut rt = Runtime::new(
+            fixture(Screen::Network),
+            view::view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("No hourly traffic samples available"));
+        assert!(!tree.contains("0 B sent"));
+        rt.update(|state, _| add_traffic_fixture(state));
+        rt.frame(0.1);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("0 B sent · 0 B received · 1 sample"));
+        assert!(tree.contains("Inspect sample #22"));
+        assert!(!tree.contains("8192 B sent"));
     }
 
     #[test]

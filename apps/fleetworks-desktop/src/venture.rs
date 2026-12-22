@@ -6,6 +6,7 @@ mod packs;
 mod preferences;
 
 use fleetworks_launch::{self as launch, Action, Instance, Intent, Product};
+use fleetworks_ui::shell::Destination;
 use fleetworks_updater::{Operation, Status};
 use rune::{Key, KeyEvent, Tx};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,7 @@ pub(crate) use library::view;
 pub(crate) use preferences::{PackageChange, Preferences, OPTIONS};
 
 const PRODUCTS: [Product; 2] = [Product::Vigil, Product::Bbk];
+const CATALOG_CHECK_INTERVAL: f64 = 30.0 * 60.0;
 
 fn index(product: Product) -> usize {
     match product {
@@ -37,10 +39,12 @@ pub(crate) fn name(product: Product) -> &'static str {
 pub(crate) struct Venture {
     pub(crate) open: bool,
     pub(crate) bundled: bool,
+    tab: Tab,
     hub: Option<Product>,
     featured: Option<Product>,
     drawer: Option<Drawer>,
     confirm: Option<Operation>,
+    release_notes_open: bool,
     packs: packs::Packs,
     review_packs: bool,
     restore: Option<String>,
@@ -49,6 +53,8 @@ pub(crate) struct Venture {
     pub(crate) primary: Option<Instance>,
     listener: Option<Instance>,
     check_running_at: f64,
+    check_catalog_at: f64,
+    core: App,
     products: [App; 2],
     pub(crate) preferences: Preferences,
     pub(crate) migration_request: Option<crate::connection::RequestTask>,
@@ -58,6 +64,14 @@ pub(crate) struct Venture {
 #[derive(Clone, Copy, PartialEq)]
 enum Drawer {
     Inbox,
+    Assistant,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Home,
+    Apps,
     Downloads,
 }
 
@@ -79,11 +93,17 @@ struct App {
 
 impl Venture {
     fn app(&self, product: Product) -> &App {
-        &self.products[index(product)]
+        match product {
+            Product::Venture => &self.core,
+            _ => &self.products[index(product)],
+        }
     }
 
     fn app_mut(&mut self, product: Product) -> &mut App {
-        &mut self.products[index(product)]
+        match product {
+            Product::Venture => &mut self.core,
+            _ => &mut self.products[index(product)],
+        }
     }
 }
 
@@ -129,15 +149,17 @@ impl State {
                 self.venture.app_mut(product).installed = launch::installed(product);
             }
             self.refresh_migration_marker();
-            if open {
-                self.refresh_venture_catalog();
-            }
+            self.refresh_venture_catalog();
             return true;
         }
         if self.venture.listener.is_some() || self.venture.primary.is_some() {
             tx.wake_after(std::time::Duration::from_millis(250));
         }
         let mut changed = false;
+        if self.clock >= self.venture.check_catalog_at {
+            self.refresh_venture_catalog();
+            changed = true;
+        }
         if self.venture.open && self.clock >= self.venture.check_running_at {
             self.venture.check_running_at = self.clock + 1.0;
             for product in PRODUCTS {
@@ -152,17 +174,23 @@ impl State {
                 intent.action == Action::Open
                     || (intent.workspace == workspace
                         && PRODUCTS.contains(&intent.return_to)
+                        && self.venture.confirm.is_none()
                         && !self.venture.review_packs
                         && !self.has_active_confirmation()
-                        && (intent.action == Action::Settings
-                            || (matches!(intent.action, Action::Studio | Action::Assistant)
-                                && intent.return_to == Product::Vigil
-                                && self.watch_supported()
-                                && intent
-                                    .record
-                                    .as_deref()
-                                    .and_then(|id| id.parse::<u64>().ok())
-                                    .is_some_and(|id| id > 0))))
+                        && (matches!(
+                            intent.action,
+                            Action::Home | Action::Workstation | Action::Settings
+                        ) || matches!(
+                            (intent.action, intent.return_to),
+                            (Action::OpenBbk, Product::Vigil) | (Action::OpenVigil, Product::Bbk)
+                        ) || (matches!(intent.action, Action::Studio | Action::Assistant)
+                            && intent.return_to == Product::Vigil
+                            && self.watch_supported()
+                            && intent
+                                .record
+                                .as_deref()
+                                .and_then(|id| id.parse::<u64>().ok())
+                                .is_some_and(|id| id > 0))))
             })
         };
         let Some(intent) = self
@@ -184,6 +212,10 @@ impl State {
             ui.focus();
         }
         match intent.action {
+            Action::Home => self.select_suite_destination(Destination::Home, tx),
+            Action::Workstation => self.select_suite_destination(Destination::Workstation, tx),
+            Action::OpenBbk => self.select_suite_destination(Destination::Bbk, tx),
+            Action::OpenVigil => self.select_suite_destination(Destination::Vigil, tx),
             Action::Settings => {
                 self.venture.return_to = Some(intent.return_to);
                 self.open_product_settings(intent.return_to);
@@ -227,7 +259,8 @@ impl State {
     }
 
     fn refresh_venture_catalog(&mut self) {
-        for product in PRODUCTS {
+        self.venture.check_catalog_at = self.clock + CATALOG_CHECK_INTERVAL;
+        for product in [Product::Venture, Product::Bbk, Product::Vigil] {
             if !self.venture.app(product).paused {
                 self.app_operation(product, Operation::Refresh);
             }
@@ -237,21 +270,61 @@ impl State {
     pub(crate) fn show_applications(&mut self, tx: &mut Tx) {
         self.workspace_areas_open = false;
         self.host_pulse_open = false;
-        self.venture.restore = Some(
-            match tx.focused() {
-                Some("toolbar-applications") => "toolbar-applications",
-                Some("nav-applications") if self.sidebar.is_open() => "nav-applications",
-                _ => "workspace-areas",
-            }
-            .into(),
-        );
+        self.venture.restore = Some(tx.focused().unwrap_or(Destination::Home.key()).to_owned());
         self.venture.open = true;
+        self.venture.tab = Tab::Home;
         self.venture.hub = None;
-        self.venture.drawer = None;
         self.venture.confirm = None;
         self.venture.review_packs = false;
         self.refresh_venture_catalog();
-        tx.focus("venture-workstation", tx.by_keys() || tx.focus_visible());
+        tx.focus(Destination::Home.key(), tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn select_suite_destination(&mut self, destination: Destination, tx: &mut Tx) {
+        if self.has_active_confirmation()
+            || self.venture.confirm.is_some()
+            || self.venture.review_packs
+        {
+            return;
+        }
+        match destination {
+            Destination::Home if self.venture.open => self.select_venture_tab(Tab::Home, tx),
+            Destination::Home => self.show_applications(tx),
+            Destination::Workstation if self.venture.open => self.return_to_workstation(tx),
+            Destination::Workstation => {}
+            Destination::Bbk | Destination::Vigil => {
+                let product = if destination == Destination::Bbk {
+                    Product::Bbk
+                } else {
+                    Product::Vigil
+                };
+                self.venture.featured = Some(product);
+                if self.venture.app(product).installed {
+                    self.launch_app(product, Action::Open, None);
+                } else {
+                    if !self.venture.open {
+                        self.show_applications(tx);
+                    }
+                    library::open_hub(self, product, tx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select_venture_tab(&mut self, tab: Tab, tx: &mut Tx) {
+        let leave_detail = self.venture.hub.is_some()
+            && (tab == Tab::Home || (tab == Tab::Apps && self.venture.tab == Tab::Apps));
+        if self.venture.tab != tab || leave_detail {
+            if leave_detail {
+                self.venture.hub = None;
+            }
+            self.venture.tab = tab;
+            self.venture.confirm = None;
+            self.venture.release_notes_open = false;
+            self.venture.review_packs = false;
+            tx.scroll_to("venture-main", 0.0, 0.0);
+        }
     }
 
     fn return_to_workstation(&mut self, tx: &mut Tx) {
@@ -267,7 +340,7 @@ impl State {
             .venture
             .restore
             .take()
-            .unwrap_or_else(|| "workspace-areas".into());
+            .unwrap_or_else(|| Destination::Workstation.key().into());
         tx.focus(restore, tx.by_keys() || tx.focus_visible());
     }
 
@@ -285,17 +358,28 @@ impl State {
             self.cancel_pack_review(tx);
         } else if self.venture.confirm.take().is_some() {
             tx.focus("venture-remove", true);
-        } else if let Some(drawer) = self.venture.drawer.take() {
+        } else if self.venture.drawer.is_some() {
+            library::dismiss_context(self, tx);
+        } else if self.venture.tab == Tab::Downloads {
+            let tab = if self.venture.hub.is_some() {
+                Tab::Apps
+            } else {
+                Tab::Home
+            };
+            self.select_venture_tab(tab, tx);
             tx.focus(
-                if drawer == Drawer::Inbox {
-                    "venture-inbox"
+                if tab == Tab::Apps {
+                    "venture-apps"
                 } else {
-                    "venture-downloads"
+                    "venture-home"
                 },
                 true,
             );
         } else if let Some(product) = self.venture.hub.take() {
             tx.focus(format!("details-{}", name(product)), true);
+        } else if self.venture.tab != Tab::Home {
+            self.select_venture_tab(Tab::Home, tx);
+            tx.focus("venture-home", true);
         } else {
             self.return_to_workstation(tx);
         }
@@ -320,6 +404,7 @@ impl State {
         app.intent = Some((action, record.clone()));
         if !app.installed {
             self.venture.open = true;
+            self.venture.tab = Tab::Apps;
             self.venture.hub = Some(product);
             self.app_operation(product, Operation::Refresh);
             return;
@@ -345,6 +430,7 @@ impl State {
                     app.intent = None;
                 } else {
                     state.venture.open = true;
+                    state.venture.tab = Tab::Apps;
                     state.venture.hub = Some(product);
                 }
             });
@@ -353,6 +439,18 @@ impl State {
 
     fn app_operation(&mut self, product: Product, op: Operation) {
         if self.fixture || self.venture.preferences.package_change {
+            return;
+        }
+        if product == Product::Venture
+            && !matches!(
+                op,
+                Operation::Refresh
+                    | Operation::Update
+                    | Operation::Pause
+                    | Operation::Resume
+                    | Operation::Cancel
+            )
+        {
             return;
         }
         let Some(services) = &self.services else {
@@ -384,7 +482,7 @@ impl State {
                     }
                 });
             });
-            let installed = launch::installed(product);
+            let installed = product == Product::Venture || launch::installed(product);
             ui.update(move |state, _| {
                 if state.venture.workspace != workspace {
                     return;
@@ -399,8 +497,13 @@ impl State {
                 match result {
                     Ok(mut status) => {
                         if matches!(op, Operation::Pause | Operation::Cancel) {
-                            status.installed = app.status.installed.clone();
-                            status.refreshed_at = app.status.refreshed_at;
+                            let message = status.message;
+                            status = app.status.clone();
+                            status.message = message;
+                            if op == Operation::Cancel {
+                                status.staged = None;
+                                status.fraction = 0.0;
+                            }
                         }
                         if matches!(op, Operation::Install | Operation::Repair | Operation::Update | Operation::Uninstall) {
                             app.launch_error = false;
@@ -414,14 +517,16 @@ impl State {
                     Err(error) => {
                         app.failed = Some(op);
                         app.remedy = update_remedy(&error.to_string()).or_else(|| {
-                            (bundled && op == Operation::Refresh).then_some(
+                            (product == Product::Venture && op == Operation::Refresh).then_some(
+                                "The signed core catalog is unavailable. Check for updates again when Venture can reach the update service.",
+                            ).or_else(|| (bundled && op == Operation::Refresh).then_some(
                                 "Bundled package unavailable. Extract the complete Nightly archive again and reopen Venture.",
-                            )
+                            ))
                         });
                         app.status.available = None;
                     }
                 }
-                if !matches!(op, Operation::Refresh | Operation::Pause) {
+                if product != Product::Venture && !matches!(op, Operation::Refresh | Operation::Pause) {
                     let failed = app.failed.is_some();
                     state.record_app_notice(product, op, failed);
                     if bundled && !failed && op == Operation::Uninstall {
@@ -441,7 +546,8 @@ impl State {
             return;
         }
         self.venture.open = true;
-        self.venture.bundled = matches!(scene, "bundled" | "bundled-installed");
+        self.venture.bundled = matches!(scene, "bundled" | "bundled-installed" | "bbk-installed");
+        self.venture.core.status.installed = Some("1.0.0".into());
         for product in PRODUCTS {
             let bundled = self.venture.bundled;
             let app = self.venture.app_mut(product);
@@ -450,13 +556,14 @@ impl State {
             app.status.peak_bytes = 75 * 1024 * 1024;
             app.status.notes = "Synthetic package for native layout review.".into();
             match scene {
-                "installed" | "running" | "update" | "bundled-installed" => {
+                "installed" | "apps-library" | "running" | "update" | "bundled-installed"
+                | "bbk-installed" => {
                     app.installed = true;
                     app.status.installed =
                         Some(if scene == "update" { "1.0.0" } else { "2.0.0" }.into());
                     app.ready = scene == "running";
                 }
-                "downloads" if product == Product::Bbk => {
+                "downloads" | "downloads-inbox" if product == Product::Bbk => {
                     app.busy = Some(Operation::Install);
                     app.status.message = "Downloading".into();
                     app.status.fraction = 0.4;
@@ -473,10 +580,20 @@ impl State {
             }
         }
         match scene {
-            "bbk" => self.venture.hub = Some(Product::Bbk),
-            "vigil" | "bundled-installed" => self.venture.hub = Some(Product::Vigil),
-            "downloads" => self.venture.drawer = Some(Drawer::Downloads),
-            "inbox" => {
+            "bbk" | "bbk-installed" | "vigil" | "bundled-installed" => {
+                self.venture.tab = Tab::Apps;
+                self.venture.hub = Some(if matches!(scene, "bbk" | "bbk-installed") {
+                    Product::Bbk
+                } else {
+                    Product::Vigil
+                });
+            }
+            "apps-library" => self.venture.tab = Tab::Apps,
+            "downloads" => self.venture.tab = Tab::Downloads,
+            "inbox" | "downloads-inbox" => {
+                if scene == "downloads-inbox" {
+                    self.venture.tab = Tab::Downloads;
+                }
                 self.venture.drawer = Some(Drawer::Inbox);
                 self.record_app_notice(Product::Bbk, Operation::Update, false);
             }
@@ -488,6 +605,7 @@ impl State {
 // Never pass untrusted network responses, paths, or verification diagnostics to Inbox.
 fn update_remedy(message: &str) -> Option<&'static str> {
     Some(match message {
+        "Venture is managed by the platform installer" => "Core updates on this channel use the platform installer.",
         "Bundled app missing or damaged. Reinstall Venture Nightly." | "Incompatible Nightly catalog. Reinstall Venture Nightly." => "Package unavailable or damaged. Extract the complete matching Venture Nightly archive again.",
         "Install an approved Venture release first" | "Missing Developer ID team" => "Install an approved Venture release to enable workstation packs.",
         "Embedded resources unavailable on this platform" => "No workstation packs are available for this OS and architecture.",
@@ -539,7 +657,7 @@ mod tests {
                 rt.frame(0.016);
             }
             let (x, y) = rt.find("toolbar-telemetry").unwrap();
-            assert!(x < rt.find("open-workstation-settings").unwrap().0 && x < size.0);
+            assert!(x > rt.find("open-workstation-settings").unwrap().0 && x < size.0);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.016);
@@ -592,10 +710,15 @@ mod tests {
             assert!(rt.find("Vigil-Repair").is_some());
             assert!(rt.find("Vigil-Rollback").is_none());
             assert!(rt.find("venture-remove").is_some());
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Bundled")));
             let tree = rt.accessibility_json().to_string();
-            assert!(tree.contains("Included with this Nightly"));
             assert!(!tree.contains("Download 0.0 MiB"));
-            let (x, y) = rt.find("venture-workstation").expect("workstation chooser");
+            let (x, y) = rt
+                .find(Destination::Workstation.key())
+                .expect("workstation chooser");
             assert!(x > 0. && x < size.0 && y > 0. && y < size.1);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
@@ -619,6 +742,7 @@ mod tests {
             for (key, expected) in [
                 ("details-BBK", Some(Product::Bbk)),
                 ("venture-back", None),
+                ("venture-home", None),
                 ("venture-featured", Some(Product::Bbk)),
             ] {
                 rt.update(|_, tx| tx.focus(key, true));
@@ -635,7 +759,10 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.016);
             assert!(rt.find("venture-drawer-close").is_some());
-            assert!(rt.find("venture-back").is_none());
+            assert_eq!(rt.state.venture.hub, Some(Product::Bbk));
+            if size.0 >= 960.0 {
+                assert!(rt.find("venture-back").is_some());
+            }
             rt.update(|state, tx| {
                 state.application_key(
                     &KeyEvent {
@@ -657,6 +784,7 @@ mod tests {
             let mut state = State::fixture();
             state.page = crate::Page::Tools;
             state.fixture_venture("applications");
+            state.venture.open = false;
             let mut runtime = Runtime::new(
                 state,
                 crate::app::view,
@@ -670,17 +798,24 @@ mod tests {
             for i in 0..4 {
                 runtime.frame(i as f64 / 60.0);
             }
+            runtime.update(|_, tx| tx.focus("nav-jobs", true));
+            runtime.frame(0.07);
+            runtime.update(|state, tx| state.show_applications(tx));
+            runtime.frame(0.08);
             assert!(runtime.find("venture-check").is_none());
             for key in [
                 "venture-featured",
                 "primary-BBK",
                 "details-Vigil",
-                "venture-profile",
+                "open-workstation-settings",
             ] {
                 let (x, y) = runtime.find(key).expect(key);
                 assert!(x > 0.0 && x < width && y > 0.0 && y < height, "{key}");
             }
-            let (x, y) = runtime.find("quick-Vigil").expect("Vigil quick launch");
+            assert!(runtime.find("venture-profile").is_none());
+            let (x, y) = runtime
+                .find(Destination::Vigil.key())
+                .expect("Vigil quick launch");
             assert!(x > 0.0 && x < width && y > 0.0 && y < height);
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);
@@ -704,14 +839,74 @@ mod tests {
                     mods: Mods::default(),
                 };
                 state.application_key(&escape, tx);
-                assert!(state.venture.drawer.is_none());
+                assert!(state.venture.tab == Tab::Apps);
                 assert_eq!(state.venture.hub, Some(Product::Vigil));
                 state.application_key(&escape, tx);
                 assert!(state.venture.hub.is_none());
                 state.application_key(&escape, tx);
+                assert!(state.venture.tab == Tab::Home);
+                state.application_key(&escape, tx);
             });
             assert!(!runtime.state.venture.open);
             assert_eq!(runtime.state.page, crate::Page::Tools);
+            runtime.frame(0.25);
+            runtime.update(|_, tx| assert_eq!(tx.focused(), Some("nav-jobs")));
         }
+    }
+
+    #[test]
+    fn downloads_show_a_verified_core_candidate_without_a_restart_action() {
+        let mut state = State::fixture();
+        state.fixture_venture("downloads");
+        let candidate = "2.0.0-nightly.2";
+        state.venture.core.status.available = Some(candidate.into());
+        state.venture.core.status.staged = Some(candidate.into());
+        state.venture.core.status.catalog = fleetworks_updater::CatalogStatus::Verified;
+        let mut runtime = Runtime::new(state, crate::app::view, (1280., 800.), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        for _ in 0..4 {
+            runtime.frame(0.016);
+        }
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Venture + Workstation"));
+        assert!(tree.contains(&format!("{candidate} downloaded and verified")));
+        assert!(runtime.find("Venture-Cancel").is_some());
+        assert!(runtime.find("Venture-Update").is_none());
+    }
+
+    #[test]
+    fn venture_home_and_package_studio_reach_real_workspace_routes() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        assert!(state.studio_bbk_supported());
+        state.fixture_venture("installed");
+        let mut runtime = Runtime::new(state, crate::app::view, (1280., 800.), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.016);
+        let click = |view: &mut Runtime<State>, key: &str| {
+            let position = view.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+            view.pointer_down(position.0, position.1);
+            view.pointer_up(position.0, position.1);
+            view.frame(0.016);
+        };
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Open Workstation"));
+        click(&mut runtime, "venture-featured");
+        assert!(!runtime.state.venture.open);
+        runtime.update(|state, tx| state.show_applications(tx));
+        runtime.frame(0.016);
+        click(&mut runtime, "venture-manage-apps");
+        assert!(runtime.find("venture-workstation-tile").is_some());
+        click(&mut runtime, "details-BBK");
+        assert_eq!(runtime.state.venture.hub, Some(Product::Bbk));
+        click(&mut runtime, "venture-studio");
+        assert!(!runtime.state.venture.open);
+        assert_eq!(
+            runtime.state.workspace_route(),
+            crate::workspace_navigation::WorkspaceRoute::Studio
+        );
+        assert!(runtime.accessibility_json().to_string().contains("BBK"));
     }
 }

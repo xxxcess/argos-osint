@@ -46,13 +46,18 @@ class NightlySuiteTests(unittest.TestCase):
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_bytes(b"fixture")
         qa = suite.candidate.qa_pack
+        library = "lib/libtorch" + qa.TARGETS[target][2]
         for path in (*qa.EXECUTABLES, qa.MANIFEST, *qa.MODEL, *qa.GENERATOR_FILES["gpt2-small"],
-                     "lib/libtorch.so.1", "licenses/torch-LICENSE"):
+                     library, "licenses/torch-LICENSE"):
             file = pack / path
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_bytes(b"fixture")
             file.chmod(0o700 if path in qa.EXECUTABLES else 0o600)
-        return [], {"relative_path": pack.relative_to(bundle).as_posix()}
+        return [], {
+            "relative_path": pack.relative_to(bundle).as_posix(),
+            "manifest_sha256": suite.candidate.sha256(pack / qa.MANIFEST),
+            "model_target": "gpt2-small", "archive_sha256": "d" * 64,
+        }
 
     def test_stage_workstation_uses_native_paths_and_locked_companion(self):
         candidate = suite.candidate
@@ -155,21 +160,48 @@ class NightlySuiteTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(archive.read(binary)).hexdigest(), item["executable_sha256"])
                 self.assertEqual(sum(i.file_size for i in archive.infolist()), item["unpacked_bytes"])
 
+    def check_workstation_manifest(self, bundle, target):
+        candidate = suite.candidate
+        path = bundle / candidate.embedded_manifest_path(target)
+        manifest = json.loads(path.read_bytes())
+        self.assertEqual(manifest["format"], candidate.NATIVE_FORMAT)
+        self.assertEqual((manifest["target"], manifest["version"], manifest["revision"]), (target, VERSION, HEAD))
+        pack = manifest["inbox_qa_pack"]
+        self.assertEqual(pack["relative_path"], candidate._inbox_pack_path(target))
+        self.assertEqual(manifest["files"][pack["relative_path"] + "/manifest.json"], pack["manifest_sha256"])
+        self.assertEqual(manifest["companion"]["sha256"], manifest["files"][manifest["companion"]["relative_path"]])
+        for name, expected in manifest["files"].items():
+            self.assertEqual(candidate.sha256(bundle / name), expected)
+
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
                          and shutil.which("strip") and shutil.which("readelf"), "Linux x86_64 ELF tools")
     def test_zipapp_install_reinstall_and_integrity(self):
         self.use_fixture()
+        updates = self.base / "updates"
         with mock.patch.object(suite, "compile_product", side_effect=self.compile):
-            receipt = suite.package(self.output, LINUX, VERSION, HEAD, pack_dir=self.base)
+            receipt = suite.package(self.output, LINUX, VERSION, HEAD, pack_dir=self.base, update_candidates=updates)
         run = self.output / f"Venture-{VERSION}-{LINUX}.run"
         self.assertEqual(suite.candidate.sha256(run), receipt["packages"][run.name]["sha256"])
         self.assertEqual(len(list(self.output.iterdir())), 2)
+        rows, _ = suite.update.verify_candidate(updates, LINUX, VERSION, HEAD, exact=True)
+        self.assertEqual([row["product"] for row in rows], list(suite.update.PRODUCTS))
+        for row in rows:
+            self.assertIn(f"venture-update-platform-{LINUX}-v{VERSION}", row["url"])
+        with zipfile.ZipFile(updates / rows[0]["signature"]) as core:
+            self.assertEqual(core.read(suite.installer.HOST), b"host")
+            self.assertIn(suite.installer.PACK + "bin/fleetworks-assistant-bert", core.namelist())
+            self.assertEqual(hashlib.sha256(core.read(suite.installer.NATIVE_MANIFEST)).hexdigest(),
+                             receipt["files"][suite.installer.NATIVE_MANIFEST]["sha256"])
+            for row in rows[1:]:
+                name = row["signature"]
+                self.assertEqual(core.read("share/fleetworks/catalog/" + name), (updates / name).read_bytes())
         data = self.base / "Data Directory"
         current = data / "Fleetworks/applications/venture/current"
         if os.geteuid() != 0:
             subprocess.run([sys.executable, "-I", run, "--install"], check=True, env=dict(os.environ, XDG_DATA_HOME=str(data)))
         with mock.patch("os.geteuid", return_value=1000):
             suite.installer.install(run, data)
+            self.check_workstation_manifest(current, LINUX)
             self.verify_pack.assert_called_once()
             for name in suite.installer.WORKERS | {suite.installer.HOST}:
                 self.assertTrue(os.access(current / name, os.X_OK))
@@ -178,6 +210,8 @@ class NightlySuiteTests(unittest.TestCase):
             files = set(receipt["files"])
             with self.assertRaisesRegex(ValueError, "Incomplete"):
                 suite.installer.workstation_files(files - {suite.installer.HOST})
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                suite.installer.workstation_files(files - {suite.installer.NATIVE_MANIFEST})
             for name in ("../escape", "bin/unexpected", "model/../escape", "lib/../../escape.so"):
                 bad = suite.installer.PACK + name
                 self.assertNotIn(bad, suite.installer.workstation_files(files | {bad}))
@@ -193,10 +227,27 @@ class NightlySuiteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "file size"):
                 suite.installer.install(bad, data)
 
+    @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
+                         and shutil.which("strip") and shutil.which("readelf"), "Linux x86_64 ELF tools")
+    def test_update_candidate_failure_preserves_verified_bootstrap(self):
+        self.use_fixture()
+        updates = self.base / "updates"
+        with mock.patch.object(suite, "compile_product", side_effect=self.compile), \
+                mock.patch.object(suite.update, "write_candidate", side_effect=OSError("staging failed")):
+            with self.assertRaisesRegex(OSError, "staging failed"):
+                suite.package(
+                    self.output, LINUX, VERSION, HEAD, pack_dir=self.base, update_candidates=updates,
+                )
+        installer = self.output / f"Venture-{VERSION}-{LINUX}.run"
+        receipt = json.loads((self.output / f"nightly-{LINUX}.json").read_text())
+        self.assertEqual(suite.candidate.sha256(installer), receipt["packages"][installer.name]["sha256"])
+        self.assertFalse(updates.exists())
+
     def test_mac_sign_after_staging_and_before_hashing(self):
         self.use_fixture()
         for target in suite.DARWIN_NATIVE_TARGETS:
             output = self.base / target
+            updates = self.base / f"{target}-updates"
             signed = []
 
             def mac_command(command, **kwargs):
@@ -212,6 +263,7 @@ class NightlySuiteTests(unittest.TestCase):
                     if app.name == "Venture.app":
                         self.assertEqual(len(list((app / "Contents/Resources/catalog").glob("*.zip"))), 2)
                         self.assertFalse((app / "Contents/MacOS/nightly_verify").exists())
+                        self.check_workstation_manifest(app, target)
                 elif command[:2] == ["hdiutil", "create"]:
                     command[-1].write_bytes(b"image")
                 elif command[:2] == ["hdiutil", "attach"]:
@@ -228,8 +280,13 @@ class NightlySuiteTests(unittest.TestCase):
                     mock.patch.object(suite.candidate, "_strip_debug_symbols"), \
                     mock.patch.object(suite.candidate, "inspect_native_binary", return_value=[]), \
                     mock.patch.object(suite.subprocess, "run", side_effect=mac_command):
-                receipt = suite.package(output, target, VERSION, HEAD, pack_dir=self.base)
+                receipt = suite.package(output, target, VERSION, HEAD, pack_dir=self.base,
+                                        update_candidates=updates)
             self.assertEqual(signed, ["BBK.app", "Vigil.app", "nightly_verify", "Venture.app"])
             self.assertIn(f"Venture-{VERSION}-{target}.dmg", receipt["packages"])
             self.assertIn("ad hoc", receipt["warning"])
             self.assertIsNone(receipt["notarized_team"])
+            packages, _ = suite.update.verify_candidate(updates, target, VERSION, HEAD, exact=True)
+            self.assertEqual([row["product"] for row in packages], list(suite.update.PRODUCTS))
+            with self.assertRaisesRegex(ValueError, "notarization"):
+                suite.update.verify_candidate(updates, target, VERSION, HEAD, team="A1B2C3D4E5")

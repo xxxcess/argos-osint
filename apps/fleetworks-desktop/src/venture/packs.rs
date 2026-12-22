@@ -1,6 +1,7 @@
 //! Optional machine-local workstation components. Downloading these packs
 //! never starts Embedded or submits an Assistant request.
 use fleetworks_ui::button;
+use fleetworks_ui::shell;
 use rune::{El, Tx};
 use rune_kit::Kit;
 
@@ -48,6 +49,23 @@ fn pack_remedy(message: &str) -> &'static str {
 }
 
 impl State {
+    pub(crate) fn shows_workstation_pack_review(&self) -> bool {
+        !self.venture.bundled
+    }
+
+    pub(crate) fn open_workstation_pack_review_from_settings(&mut self, tx: &mut Tx) {
+        if !self.shows_workstation_pack_review() || self.has_active_confirmation() {
+            return;
+        }
+        self.close_workstation_settings();
+        self.show_applications(tx);
+        self.select_venture_tab(super::Tab::Downloads, tx);
+        self.review_workstation_packs(tx);
+        if !self.venture.review_packs {
+            tx.scroll_into_view("venture-packs-status");
+        }
+    }
+
     pub(super) fn cancel_pack_review(&mut self, tx: &mut Tx) {
         self.venture.review_packs = false;
         tx.focus("venture-packs", true);
@@ -104,11 +122,29 @@ impl State {
 }
 
 pub(super) fn panel(state: &State, kit: &Kit) -> El {
-    let mut body = rune::col()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(views::heading("Embedded and Assistant", kit));
+    let mut body = rune::col().w_full().min_w(0.0).gap(8.0).child(
+        rune::row()
+            .center_y()
+            .gap(9.0)
+            .child(
+                shell::glyph(
+                    shell::Glyph::Workstation,
+                    24.0,
+                    shell::Destination::Home.accent(),
+                )
+                .a11y_hidden(),
+            )
+            .child(
+                rune::text("Embedded & Assistant")
+                    .font(rune::TextStyle {
+                        size: 22.0,
+                        line_height: 27.0,
+                        ..kit.ty.body_medium
+                    })
+                    .color(kit.c.text_base)
+                    .wrap(),
+            ),
+    );
     if state.venture.review_packs {
         return body.child(rune::col().key("venture-packs-review").gap(8.0)
             .child(views::line("Install both workstation packs?",kit))
@@ -118,40 +154,69 @@ pub(super) fn panel(state: &State, kit: &Kit) -> El {
                 .child(button::<State>("venture-packs-install","Install both",kit,State::confirm_workstation_packs))));
     }
     let description = match &state.venture.packs {
-        Packs::Idle => "Optional packs for local analysis and Assistant answers.",
+        Packs::Idle => "Verified companion, platform worker and model pack.",
         Packs::Installing(progress) => progress.as_str(),
         Packs::Failed(reason) => *reason,
         Packs::Ready => "Packs installed. Restart Venture, then choose Start Embedded Backend when you’re ready.",
     };
-    body = body.child(
+    let mut details = rune::col().min_w(0.0).grow(1.0).gap(6.0).child(
         views::quiet(description, kit)
             .wrap_anywhere()
             .key("venture-packs-status")
             .focusable(state.venture.packs.busy())
             .focus_ring(2.0, 2.0, kit.c.border_focus),
     );
+    if matches!(state.venture.packs, Packs::Idle) {
+        details = details.child(views::quiet(
+            "Review requirements and disk usage before enabling local analysis.",
+            kit,
+        ));
+    }
+    let mut row = rune::row().gap(12.0).center_y().flex_wrap().child(details);
     if state.venture.packs.can_install() {
         if state.venture.preferences.package_change {
-            body = body.child(views::quiet(
+            row = row.child(views::quiet(
                 "Waiting for package settings to finish saving…",
                 kit,
             ));
         } else {
-            body = body.child(
-                button::<State>(
+            let label = if matches!(state.venture.packs, Packs::Failed(_)) {
+                "Retry packs"
+            } else {
+                "Review packs"
+            };
+            row = row.child(
+                super::library::home::action(
                     "venture-packs",
-                    if matches!(state.venture.packs, Packs::Failed(_)) {
-                        "Retry packs"
-                    } else {
-                        "Review packs"
-                    },
+                    label,
                     kit,
                     State::review_workstation_packs,
                 )
-                .self_start(),
+                .h(45.0)
+                .min_w(135.0)
+                .center()
+                .gap(9.0)
+                .px(16.0)
+                .radius(10.0)
+                .fill(shell::Destination::Home.accent())
+                .hover(crate::theme::hex("#e4d8ff"))
+                .child(
+                    rune::text(label)
+                        .font(kit.ty.body_medium)
+                        .color(crate::theme::hex("#111528")),
+                )
+                .child(
+                    shell::glyph(
+                        shell::Glyph::ArrowUpRight,
+                        15.0,
+                        crate::theme::hex("#111528"),
+                    )
+                    .a11y_hidden(),
+                ),
             );
         }
     }
+    body = body.child(row);
     body
 }
 

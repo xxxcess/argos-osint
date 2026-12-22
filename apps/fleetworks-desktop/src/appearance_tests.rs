@@ -34,7 +34,7 @@ fn runtime(page: Page, preferences: FixtureAccessibility) -> Runtime<State> {
 }
 
 #[test]
-fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access() {
+fn shell_keeps_context_rail_beside_the_workspace_and_settings_access() {
     for width in [1440.0, 640.0] {
         for page in [Page::Workstation, Page::Brain, Page::Jobs] {
             let mut state = crate::tests::registered_fixture();
@@ -50,21 +50,11 @@ fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access()
             );
             runtime.frame(0.0);
             runtime.frame(1.0 / 60.0);
-            assert!(runtime.find("context-rail").is_none(), "{page:?}");
-            assert_eq!(
-                runtime.presented("page-content").unwrap().0[2],
-                runtime.presented("workspace-body").unwrap().0[2],
-                "{page:?} uses the full workspace at {width}"
-            );
-            if width < crate::workspace_navigation::COMPACT_WIDTH {
-                assert!(runtime.find("open-workstation-settings").is_some());
-                let (x, y) = runtime
-                    .find("workspace-areas")
-                    .expect("Areas at compact width");
-                runtime.pointer_down(x, y);
-                runtime.pointer_up(x, y);
-                runtime.frame(0.1);
-            }
+            let rail = runtime.presented("context-rail").unwrap().0;
+            let page = runtime.presented("page-content").unwrap().0;
+            let workspace = runtime.presented("workspace-body").unwrap().0;
+            assert!((rail[2] - 54.0).abs() < 0.5);
+            assert!((page[2] + rail[2] - workspace[2]).abs() < 0.5);
             assert!(runtime.find("open-workstation-settings").is_some());
             assert!(runtime.find("nav-today").is_some());
         }
@@ -121,17 +111,19 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         matte.frame(0.0);
         assert!(satin.find("nav-seed").is_none());
         assert!(matte.find("nav-seed").is_none());
-        let page_tab = format!("nav-{}", WorkspaceRoute::from_page(page).key());
-        for key in ["inbox-toggle".to_owned(), "nav-today".to_owned()]
-            .into_iter()
-            .chain((page != Page::Models).then_some(page_tab))
-        {
+        let route = WorkspaceRoute::from_page(page);
+        let page_tab = if WorkspaceRoute::SYSTEM.contains(&route) {
+            "workspace-areas".to_owned()
+        } else {
+            format!("nav-{}", route.key())
+        };
+        for key in ["inbox-toggle", "nav-today", "suite-workstation", &page_tab] {
             let satin_box = satin
-                .presented(&key)
-                .expect("production control in satin mode");
+                .presented(key)
+                .unwrap_or_else(|| panic!("{key} missing on {page:?} in satin mode"));
             let matte_box = matte
-                .presented(&key)
-                .expect("same production control in matte mode");
+                .presented(key)
+                .unwrap_or_else(|| panic!("{key} missing on {page:?} in matte mode"));
             assert_eq!(
                 satin_box, matte_box,
                 "{key} paint mode cannot alter geometry or opacity on {page:?}"
@@ -189,6 +181,12 @@ fn set_scoped_readiness(state: &mut State, observed: &str, checks: Vec<Readiness
 
 #[test]
 fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
+    for (size, wide) in [((880.0, 800.0), false), ((1280.0, 800.0), true)] {
+        assert_actual_readiness_view(size, wide);
+    }
+}
+
+fn assert_actual_readiness_view(size: (f32, f32), wide: bool) {
     let mut state = crate::tests::registered_fixture();
     state.page = Page::Workstation;
     state.accessibility.fixture_override = Some(FixtureAccessibility::default());
@@ -196,7 +194,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     let mut runtime = Runtime::new(
         state,
         app::view,
-        (1280.0, 800.0),
+        size,
         Env {
             system_dark: true,
             scale: 1.0,
@@ -225,7 +223,8 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.reduced_motion = true;
     runtime.frame(0.0);
     assert!(runtime.find("readiness-trigger-gateway").is_none());
-    assert!(runtime.find("today-check-summary").is_some());
+    assert_eq!(runtime.find("today-check-summary").is_some(), !wide);
+    assert_eq!(runtime.find("today-service-health").is_some(), wide);
 
     let (x, y) = runtime
         .find("today-health-details")
@@ -250,8 +249,16 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.frame(3.0 / 60.0);
     let collapsed = runtime.accessibility_json().to_string();
     assert!(collapsed.contains("Health · Checks unresolved"));
-    assert!(collapsed.contains("0 of 2 checks ready"));
-    assert!(collapsed.contains("Gateway · Stale"));
+    if wide {
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains("/today-check-gateway/")
+                && element.text.as_deref() == Some("Stale")
+                && element.visible[3] > 0.0
+        }));
+    } else {
+        assert!(collapsed.contains("0 of 2 checks ready"));
+        assert!(collapsed.contains("Gateway · Stale"));
+    }
     assert!(runtime.find("readiness-trigger-gateway").is_none());
     runtime.key(space());
     runtime.frame(4.0 / 60.0);
@@ -264,6 +271,7 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         .expect("unsynced glyph for the last gateway observation");
     assert!(unsynced_glyph.visible[2] > 0.0 && unsynced_glyph.visible[3] > 0.0);
     assert!(runtime.find("today-check-summary").is_none());
+    assert!(runtime.find("today-service-health").is_none());
     assert!(tree.contains("Gateway: Last ready"));
     assert!(tree.contains("Gateway observation unsynced."));
     assert!(!tree.contains("Gateway: Ready"));

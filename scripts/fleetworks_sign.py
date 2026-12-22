@@ -19,6 +19,7 @@ import re
 import tempfile
 import zipfile
 
+import fleetworks_nightly_update as nightly
 import fleetworks_packs as packs
 import fleetworks_qa_pack as qa
 
@@ -195,13 +196,26 @@ def pack_targets(channel, folders):
     return data, targets
 
 
-def release_targets(channel, assets, approved_digest):
+def release_targets(channel, assets, approved_digest, *, approved_nightly_update_digest=None):
     data = (assets / "products.json").read_bytes()
     if len(data) > 1024 * 1024 or hashlib.sha256(data).hexdigest() != approved_digest:
         raise ValueError("Inventory does not match review approval")
-    inventory = json.loads(data)
+    inventory = json.loads(data, object_pairs_hook=qa.unique_pairs)
     if inventory["format"] != 3 or not inventory["packages"]:
         raise ValueError("A complete format-3 inventory is required")
+    managed = channel == "nightly" and any(
+        (item.get("product") == "venture" and item.get("format") == "zip")
+        or item.get("url", "").startswith(nightly.RELEASES + "/download/venture-update-platform-")
+        for item in inventory["packages"]
+    )
+    if managed:
+        if not qa.is_digest(approved_nightly_update_digest):
+            raise ValueError("Approved Nightly update review digest is required")
+        if inventory != {"format": 3, "packages": nightly.approved_rows(
+                assets, approved_nightly_update_digest)}:
+            raise ValueError("Inventory differs from the reviewed Nightly update candidates")
+    elif approved_nightly_update_digest is not None:
+        raise ValueError("Nightly update approval requires the managed Nightly inventory")
     result = {"products.json": TargetFile.from_data("products.json", data, ["sha256"])}
     groups = {}
     for item in inventory["packages"]:
@@ -227,7 +241,7 @@ def release_targets(channel, assets, approved_digest):
         result[name] = target
     for product, group in groups.items():
         version, revision, *_ = next(iter(group))
-        mac, linux = ("dmg", ("deb", "run")) if product == "venture" else ("zip", ("zip",))
+        mac, linux = ("dmg", ("deb", "run")) if product == "venture" and not managed else ("zip", ("zip",))
         if group != {(version, revision, "macos", arch, mac) for arch in ("x86_64", "aarch64")} | {
                 (version, revision, "linux", "x86_64", ext) for ext in linux}:
             raise ValueError("Missing or mixed platform packages")
@@ -257,14 +271,16 @@ def retain_targets(root, previous, names, targets, channel, version):
 
 
 def prepare(channel, assets, approved_digest, keys, version, output, rotations=(), trust=TRUST,
-            previous=None, retain=(), *, pack_dirs=(), approved_packs_digest=None):
+            previous=None, retain=(), *, pack_dirs=(), approved_packs_digest=None,
+            approved_nightly_update_digest=None):
     if os.environ.get("GITHUB_ACTIONS") or channel not in {"stable", "dev", "nightly"}:
         raise ValueError("Use the offline channel signer outside GitHub Actions")
     if output.exists() or version < 1:
         raise ValueError("Use a fresh output directory and positive metadata version")
     roots = dict(root_chain((trust / f"{channel}.root.json").read_bytes(), rotations))
     root = Metadata.from_bytes(roots[max(roots)])
-    inventory, targets = release_targets(channel, assets, approved_digest)
+    inventory, targets = release_targets(channel, assets, approved_digest,
+                                         approved_nightly_update_digest=approved_nightly_update_digest)
     inventories = {"products.json": inventory}
     if pack_dirs or approved_packs_digest is not None:
         if not pack_dirs or not qa.is_digest(approved_packs_digest):
@@ -315,11 +331,13 @@ if __name__ == "__main__":
     parser.add_argument("--retain", action="append", default=[], help="approved rollback package basename")
     parser.add_argument("--pack-dir", action="append", default=[], type=Path)
     parser.add_argument("--approved-packs-digest")
+    parser.add_argument("--approved-nightly-update-digest")
     parser.add_argument("--write-pack-inventory", type=Path)
     args = parser.parse_args()
     signing = (args.assets, args.approved_digest, args.keys, args.version, args.output)
     if args.write_pack_inventory:
         if (any(value is not None for value in signing) or args.approved_packs_digest is not None
+                or args.approved_nightly_update_digest is not None
                 or args.rotation or args.previous_targets or args.retain):
             parser.error("Review mode does not accept signing options")
         data, _ = pack_targets(args.channel, args.pack_dir)
@@ -331,4 +349,5 @@ if __name__ == "__main__":
         parser.error("Signing requires --assets --approved-digest --keys --version --output")
     prepare(args.channel, args.assets, args.approved_digest, args.keys, args.version, args.output, args.rotation,
             previous=args.previous_targets, retain=args.retain, pack_dirs=args.pack_dir,
-            approved_packs_digest=args.approved_packs_digest)
+            approved_packs_digest=args.approved_packs_digest,
+            approved_nightly_update_digest=args.approved_nightly_update_digest)

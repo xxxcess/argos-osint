@@ -509,7 +509,11 @@ impl State {
     }
 
     pub fn select_job(&mut self, id: &str) {
-        self.select_activity_tab(crate::logs::ActivityTab::Jobs);
+        let show_logs = self.backend.selected_job.is_none()
+            && self.activity_tab == crate::logs::ActivityTab::Logs;
+        if !show_logs {
+            self.select_activity_tab(crate::logs::ActivityTab::Jobs);
+        }
         let switching = self.backend.selected_job.as_deref() != Some(id);
         if switching {
             self.job_actions.confirmation = None;
@@ -529,6 +533,9 @@ impl State {
         self.selected_log_job_changed(id);
         self.backend.logs = Load::Idle;
         self.backend_read(ReadRequest::JobDetail { id: id.to_owned() });
+        if show_logs {
+            self.reveal_operational_logs();
+        }
     }
 
     /// Leave the job log view without resetting the bounded job list or any submitted action.

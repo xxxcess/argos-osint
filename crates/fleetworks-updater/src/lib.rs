@@ -4,6 +4,7 @@ mod bundled;
 mod catalog;
 pub use bundled::bundled;
 mod install;
+mod nightly;
 pub mod packs;
 use anyhow::{ensure, Context, Result};
 use fleetworks_launch::{self as launch, Product, Registry, Release};
@@ -29,12 +30,44 @@ pub enum Operation {
 pub struct Status {
     pub installed: Option<String>,
     pub available: Option<String>,
+    /// The offline bootstrap version, independent of the channel's current target.
+    pub bundled_version: Option<String>,
+    /// A verified downloaded candidate. Download alone never authorizes activation.
+    pub staged: Option<String>,
+    pub catalog: CatalogStatus,
     pub download_bytes: u64,
     pub peak_bytes: u64,
     pub notes: String,
     pub message: String,
     pub fraction: f32,
     pub refreshed_at: u64,
+}
+
+/// Result of checking the signed remote catalog for this product and platform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogStatus {
+    #[default]
+    Unchecked,
+    Verified,
+    Unavailable,
+}
+
+impl Status {
+    /// True when a fresh, verified remote catalog offers a newer compatible version.
+    pub fn update_available(&self) -> bool {
+        self.catalog == CatalogStatus::Verified
+            && self
+                .installed
+                .as_deref()
+                .and_then(|version| semver::Version::parse(version).ok())
+                .zip(
+                    self.available
+                        .as_deref()
+                        .and_then(|version| semver::Version::parse(version).ok()),
+                )
+                .is_some_and(|(installed, available)| available > installed)
+    }
 }
 fn control(base: &Path) -> Result<()> {
     match fs::read_to_string(base.join("control")) {
@@ -44,8 +77,11 @@ fn control(base: &Path) -> Result<()> {
         _ => Ok(()),
     }
 }
-fn remove_partial(base: &Path) -> Result<()> {
-    let path = base.join("partial");
+const DEFAULT_PARTIAL: &str = "partial";
+const NIGHTLY_PARTIAL: &str = "nightly-partial";
+
+fn remove_partial(base: &Path, name: &str) -> Result<()> {
+    let path = base.join(name);
     if path.try_exists()? {
         fs::remove_dir_all(path)?;
     }
@@ -53,6 +89,7 @@ fn remove_partial(base: &Path) -> Result<()> {
 }
 async fn download(
     base: &Path,
+    partial: &str,
     signature: &str,
     hash: &str,
     bytes: u64,
@@ -60,13 +97,29 @@ async fn download(
     mut report: impl FnMut(f32),
 ) -> Result<PathBuf> {
     ensure!(
-        signature.ends_with(".zip") && !signature.contains(['/', '\\']),
+        signature.ends_with(".zip")
+            && !signature.contains(['/', '\\'])
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Invalid ZIP target"
     );
-    let dir = launch::private_dir(base.join("partial"))?;
+    let dir = launch::private_dir(base.join(partial))?;
     let path = dir.join(hash);
-    let mut out = File::options().create(true).append(true).open(&path)?;
-    let offset = out.metadata()?.len();
+    use rustix::fs::{Mode, OFlags};
+    let handle = rustix::fs::open(
+        &path,
+        OFlags::CREATE
+            | OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let mut out = File::from(handle);
+    let metadata = out.metadata()?;
+    ensure!(metadata.is_file(), "Invalid partial archive");
+    let offset = metadata.len();
     ensure!(offset <= bytes, "Invalid partial archive");
     if offset == bytes {
         return Ok(path);
@@ -133,12 +186,32 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Result<Status> {
+    let _settings = launch::settings_lock(false)?;
+    let channel = channel()?;
+    let nightly = channel == "nightly";
     ensure!(
-        product != Product::Venture,
+        product != Product::Venture
+            || (nightly
+                && matches!(
+                    op,
+                    Operation::Refresh
+                        | Operation::Update
+                        | Operation::Pause
+                        | Operation::Resume
+                        | Operation::Cancel
+                )),
         "Venture is managed by the platform installer"
     );
-    let _settings = launch::settings_lock(false)?;
-    let base = launch::software(product)?;
+    let base = if product == Product::Venture {
+        nightly::core_cache()?
+    } else {
+        launch::software(product)?
+    };
+    let partial = if nightly {
+        NIGHTLY_PARTIAL
+    } else {
+        DEFAULT_PARTIAL
+    };
     let lock = File::create(base.join("operation.lock"))?;
     let mut status = Status::default();
     if matches!(op, Operation::Cancel | Operation::Pause) {
@@ -146,7 +219,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         fs::write(base.join("control"), if pause { "pause" } else { "cancel" })?;
         lock.lock()?;
         if !pause {
-            remove_partial(&base)?;
+            remove_partial(&base, partial)?;
         }
         status.message = if pause { "Paused" } else { "Cancelled" }.into();
         return Ok(status);
@@ -154,8 +227,36 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     lock.try_lock()
         .context("Another app operation is running")?;
     fs::write(base.join("control"), "")?;
-    let old = launch::registry(product)?;
+    let old = if product == Product::Venture {
+        Registry::default()
+    } else {
+        launch::registry(product)?
+    };
     status.installed = old.active.as_ref().map(|r| r.version.clone());
+    if let Some(installed) = &status.installed {
+        let version = semver::Version::parse(installed)?;
+        ensure!(
+            catalog::nightly_revision(&version).is_some() == nightly,
+            "Current installation belongs to a different release channel"
+        );
+    }
+    if nightly
+        && (matches!(
+            op,
+            Operation::Refresh | Operation::Update | Operation::Resume | Operation::Rollback
+        ) || (launch::nightly_activation_supported()
+            && matches!(op, Operation::Install | Operation::Repair)))
+    {
+        if let Some(next) =
+            nightly::check_or_stage(product, op, &base, &old, status.clone(), &progress)?
+        {
+            return Ok(next);
+        }
+    }
+    ensure!(
+        !nightly || bundled(),
+        "This Nightly build has no authenticated bootstrap packages"
+    );
     let refreshed = base.join("refreshed.json");
     status.refreshed_at = fs::read_to_string(&refreshed)
         .ok()
@@ -173,7 +274,7 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
                 ..Default::default()
             },
         )?;
-        remove_partial(&base)?;
+        remove_partial(&base, partial)?;
         status.installed = None;
         status.message = "Removed. History retained".into();
         return Ok(status);
@@ -186,12 +287,11 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         )
     } else {
         let runtime = runtime()?;
-        let channel = channel()?;
         #[cfg(test)]
         let fixture = std::env::var_os("FLEETWORKS_SIGNED_FIXTURE").map(PathBuf::from);
         #[cfg(not(test))]
         let fixture: Option<PathBuf> = None;
-        let (repo, p) = match fixture {
+        let verified = match fixture {
             #[cfg(test)]
             Some(dir) => {
                 let root = fs::read(dir.join("stable.root.json"))?;
@@ -205,11 +305,16 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
                 &launch::suite_config()?,
             ))?,
         };
-        (Some((runtime, repo)), p)
+        (Some((runtime, verified.repository)), verified.package)
     };
     ensure!(p.schema >= old.highest_schema, "Storage downgrade refused");
-    status.refreshed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    launch::atomic_json(&refreshed, &status.refreshed_at)?;
+    if remote.is_some() {
+        status.refreshed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        launch::atomic_json(&refreshed, &status.refreshed_at)?;
+        status.catalog = CatalogStatus::Verified;
+    } else {
+        status.bundled_version = Some(p.version.clone());
+    }
     status.available = Some(p.version.clone());
     status.download_bytes = if bundled() { 0 } else { p.bytes };
     status.peak_bytes = p.peak();
@@ -267,10 +372,11 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
         progress(status.clone());
         let archive = runtime.block_on(download(
             &base,
+            partial,
             &p.signature,
             &p.sha256,
             p.bytes,
-            p.mirror(),
+            p.download_url(),
             |fraction| {
                 status.fraction = fraction;
                 progress(status.clone());
@@ -313,24 +419,11 @@ pub fn operate(product: Product, op: Operation, progress: impl Fn(Status)) -> Re
     };
     install::health(&launch::verified_entry(product, &candidate)?)?;
     control(&base)?;
-    let previous = if old
-        .active
-        .as_ref()
-        .is_some_and(|a| a.version == candidate.version)
-    {
-        old.previous.clone()
-    } else {
-        old.active.clone()
-    };
-    let next = Registry {
-        active: Some(candidate),
-        previous,
-        highest_schema: p.schema,
-    };
+    let next = install::next_registry(&old, candidate);
     // Never let TempDir cleanup delete an activated release after an I/O error.
     let _ = stage.keep();
     install::commit(product, &base, &old, &next)?;
-    remove_partial(&base)?;
+    remove_partial(&base, partial)?;
     status.installed = Some(p.version);
     status.fraction = 1.;
     status.message = "Ready to launch".into();

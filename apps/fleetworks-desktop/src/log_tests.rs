@@ -574,7 +574,6 @@ fn fake_reply(state: &mut crate::app::State, intent: &crate::app::Intent) {
 fn actual_shell_log_disclosure_reads_safe_logs_and_fences_hidden_replies() {
     let mut state = shell();
     state.back_to_jobs();
-    state.workspace_system_open = true;
     state.fixture_effect = Some(fake_reply);
     let mut runtime = Runtime::new(
         state,
@@ -641,9 +640,11 @@ fn actual_shell_log_disclosure_reads_safe_logs_and_fences_hidden_replies() {
         .scoped_logs
         .follow()
         .expect("visible finite follow");
-    let (x, y) = runtime
-        .find("nav-tools")
-        .expect("current sidebar navigation");
+    let (x, y) = runtime.find("workspace-areas").expect("System");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.72);
+    let (x, y) = runtime.find("nav-tools").expect("Tools in System");
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     runtime.frame(0.75);
@@ -1672,19 +1673,14 @@ fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
         if !reduced_motion {
             let elements = runtime.elements();
             let sequence = [
-                "jobs-group-running",
+                "jobs-list-columns",
                 "activity-job-fixture-job",
                 "activity-job-job-running",
-                "jobs-group-queued",
                 "activity-job-job-queued",
                 "activity-job-job-retry",
-                "jobs-group-paused",
                 "activity-job-job-paused",
-                "jobs-group-failed",
                 "activity-job-job-failed",
-                "jobs-group-completed",
                 "activity-job-job-done",
-                "jobs-group-other",
                 "activity-job-job-cancelled",
             ];
             let positions = sequence.map(|key| {

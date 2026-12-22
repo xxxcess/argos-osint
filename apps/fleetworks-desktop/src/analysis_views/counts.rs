@@ -8,6 +8,18 @@ use fleetworks_contracts::analysis::Stage;
 
 use crate::views::count_label;
 
+pub(super) fn grouped_count(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 /// Selection samples and profile size are distinct from execution coverage.
 pub(super) fn selection_coverage(profiled: u64, receipt: Option<&SelectionReceipt>) -> String {
     let profile = count_label(profiled, "row");

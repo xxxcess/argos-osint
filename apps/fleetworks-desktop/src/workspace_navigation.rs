@@ -23,7 +23,7 @@ pub(crate) enum WorkspaceRoute {
 impl WorkspaceRoute {
     pub(crate) const WORK: [Self; 3] = [Self::Today, Self::Inbox, Self::Studio];
     pub(crate) const LIBRARY: [Self; 1] = [Self::Actors];
-    pub(crate) const SYSTEM: [Self; 3] = [Self::Jobs, Self::Tools, Self::Vault];
+    pub(crate) const SYSTEM: [Self; 3] = [Self::Tools, Self::Roles, Self::Vault];
 
     pub(crate) fn page(self) -> Page {
         match self {
@@ -178,11 +178,8 @@ impl State {
         self.host_pulse_open = false;
         self.navigate_destination(route.page(), tx);
         self.workspace_destination = Some(route);
-        if WorkspaceRoute::LIBRARY.contains(&route) {
-            self.workspace_library_open = true;
-        }
-        if WorkspaceRoute::SYSTEM.contains(&route) {
-            self.workspace_system_open = true;
+        if route == WorkspaceRoute::Jobs {
+            self.select_activity_tab(crate::logs::ActivityTab::Jobs);
         }
         if self.connected() {
             if matches!(route, WorkspaceRoute::Today | WorkspaceRoute::Inbox) {

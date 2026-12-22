@@ -1224,6 +1224,7 @@ impl State {
             | "product-evidence" => Lens::Pulse,
             "oracle" => Lens::Oracle,
             "spectrum"
+            | "laboratory"
             | "inline-evidence"
             | "jobs-running"
             | "jobs-failed"
@@ -1397,6 +1398,11 @@ impl State {
             self.seed_inbox_qa_fixture(settings, None);
         }
         match scene {
+            "laboratory" => {
+                self.page = Page::Brain;
+                self.analysis.data = Some(DataPage::Profile);
+                self.analysis.show_all_products = true;
+            }
             "jobs-running" | "jobs-failed" | "jobs-resource-wait" => {
                 self.page = Page::Jobs;
                 let job = match scene {
@@ -1450,6 +1456,7 @@ impl State {
                 if scene != "published-option" {
                     self.analysis.expanded.insert(0);
                     let evidence = scene == "product-evidence";
+                    self.analysis.product_inline = scene == "product-change";
                     self.analysis.product_modal = Some(ProductModal {
                         title: DatasetProduct::new(lens, ProductStatus::Available, String::new())
                             .title,

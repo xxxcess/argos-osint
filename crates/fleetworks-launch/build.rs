@@ -1,6 +1,21 @@
-use std::{env, path::Path};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_NIGHTLY_AUTHORIZATION").is_some() {
+        let trust = Path::new("../fleetworks-updater/trust");
+        println!("cargo:rerun-if-changed={}", trust.display());
+        let root = trust.join("nightly.root.json");
+        let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+        let contents = if root.exists() {
+            fs::read(root).expect("Unreadable pinned Nightly root")
+        } else {
+            Vec::new()
+        };
+        fs::write(output.join("nightly.root.json"), contents).expect("Cannot embed Nightly root");
+    }
     println!("cargo:rustc-check-cfg=cfg(bundled_catalog)");
     println!("cargo:rerun-if-env-changed=FLEETWORKS_BUNDLED_CATALOG");
     println!("cargo:rerun-if-env-changed=FLEETWORKS_CHANNEL");

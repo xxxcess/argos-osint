@@ -31,6 +31,160 @@ pub enum Glyph {
     Plus,
 }
 
+/// A navigation destination in the native suite. Each app owns what selection does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Destination {
+    Home,
+    Workstation,
+    Bbk,
+    Vigil,
+}
+
+impl Destination {
+    const ORDER: [Self; 4] = [Self::Home, Self::Workstation, Self::Bbk, Self::Vigil];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Workstation => "Workstation",
+            Self::Bbk => "BBK",
+            Self::Vigil => "Vigil",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Home => "suite-home",
+            Self::Workstation => "suite-workstation",
+            Self::Bbk => "suite-bbk",
+            Self::Vigil => "suite-vigil",
+        }
+    }
+
+    fn glyph(self) -> Glyph {
+        match self {
+            Self::Home => Glyph::Applications,
+            Self::Workstation => Glyph::Workstation,
+            Self::Bbk => Glyph::Bbk,
+            Self::Vigil => Glyph::Vigil,
+        }
+    }
+
+    pub fn accent(self) -> Color {
+        match self {
+            Self::Home => hex("#c8b9fa"),
+            Self::Workstation => hex("#bac4ff"),
+            Self::Bbk => gold(),
+            Self::Vigil => mint(),
+        }
+    }
+}
+
+/// Allow the work surface to retain more width on compact native windows.
+pub fn rail_width(viewport_width: f32) -> f32 {
+    if viewport_width < 800.0 {
+        68.0
+    } else {
+        88.0
+    }
+}
+
+/// Keep the destinations centered relative to the viewport, outside the caller's scrolling content.
+pub fn product_rail<S: 'static>(
+    active: Destination,
+    width: f32,
+    kit: &Kit,
+    on_select: impl Fn(&mut S, Destination, &mut Tx) + 'static,
+) -> El {
+    let select = Rc::new(on_select);
+    let links = rune::col()
+        .gap(6.0)
+        .items_center()
+        .children(Destination::ORDER.map(|destination| {
+            let selected = destination == active;
+            let label = destination.label();
+            let accent = destination.accent();
+            let pointer = Rc::clone(&select);
+            let keyboard = Rc::clone(&select);
+            let item = rune::col()
+                .key(destination.key())
+                .role("button")
+                .label(label)
+                .help(label)
+                .size(width - 8.0, 56.0)
+                .center()
+                .gap(4.0)
+                .radius(12.0)
+                .fill(if selected {
+                    accent.alpha(0.13)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(Color::WHITE.alpha(0.09))
+                .press(Color::WHITE.alpha(0.15))
+                .focusable(true)
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .on_press_tx(move |state: &mut S, tx| pointer(state, destination, tx))
+                .on_key(move |state: &mut S, event, tx| {
+                    if event.mods != Mods::default()
+                        || !(event.key == Key::Enter
+                            || matches!(&event.key, Key::Text(s) if s == " "))
+                    {
+                        return false;
+                    }
+                    if !tx.key_repeat() {
+                        keyboard(state, destination, tx);
+                    }
+                    true
+                })
+                .child(glyph(
+                    destination.glyph(),
+                    23.0,
+                    if selected { accent } else { kit.c.icon_base },
+                ))
+                .child(
+                    rune::text(label)
+                        .font(rune::TextStyle {
+                            size: 10.0,
+                            line_height: 13.0,
+                            ..kit.ty.small_medium
+                        })
+                        .color(if selected { accent } else { kit.c.text_muted })
+                        .inert()
+                        .a11y_hidden(),
+                );
+            if selected {
+                item.description("Selected").child(
+                    rune::el()
+                        .absolute(0.0, 14.0)
+                        .size(3.0, 28.0)
+                        .radius(1.5)
+                        .fill(accent)
+                        .inert()
+                        .a11y_hidden(),
+                )
+            } else {
+                item
+            }
+        }));
+    rune::col()
+        .key("suite-product-rail")
+        .role("navigation")
+        .label("Fleetworks products")
+        .w(width)
+        .min_w(width)
+        .h_full()
+        .center()
+        .fill(hex("#080c13"))
+        .child(
+            avatar(Glyph::Venture, 32.0)
+                .key("brand-mark")
+                .absolute((width - 32.0) / 2.0, 28.0),
+        )
+        .child(links)
+}
+
 pub fn mint() -> Color {
     hex("#63eddb")
 }
@@ -52,6 +206,15 @@ thread_local! {
         let _ = image.wait();
         image.pixels().clone()
     };
+    static HORIZON: rune::Pixels = load_artwork(include_bytes!("venture-horizon.webp"));
+    static WORKSTATION_COVER: rune::Pixels = load_artwork(include_bytes!("workstation-cover.webp"));
+}
+
+fn load_artwork(bytes: &'static [u8]) -> rune::Pixels {
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let image = cache.load(bytes);
+    let _ = image.wait();
+    image.pixels().clone()
 }
 
 // Noziro Venture preview (xxxcess/noziro 1c78865, site/assets/venture.webp).
@@ -75,6 +238,24 @@ fn illustration(kind: Glyph, width: f32, height: f32, portrait: bool) -> El {
         .clip_rounded(radius)
         .inert()
         .a11y_hidden();
+    let cover = match kind {
+        Glyph::Venture => Some(&HORIZON),
+        Glyph::Workstation => Some(&WORKSTATION_COVER),
+        _ => None,
+    };
+    if let Some(cover) = cover {
+        return frame.child(cover.with(|pixels| {
+            let (source_width, source_height) = pixels.size();
+            let source_width = source_width.max(1) as f32;
+            let source_height = source_height.max(1) as f32;
+            let scale = (width / source_width).max(height / source_height);
+            let (scaled_width, scaled_height) = (source_width * scale, source_height * scale);
+            rune::el()
+                .absolute((width - scaled_width) * 0.5, (height - scaled_height) * 0.5)
+                .size(scaled_width, scaled_height)
+                .pixels(pixels)
+        }));
+    }
     if !matches!(kind, Glyph::Vigil | Glyph::Bbk) {
         return frame.center().child(glyph(kind, width.min(height), mint()));
     }

@@ -41,9 +41,11 @@ Turn states are `queued`, `running`, `retrying`, `final` and `failed`. V1 is a s
 
 ## Inbox QA V2
 
-The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) uses the Embedded companion's inherited Unix socket. Distributed retains authorized notices. **Settings → Workstation → Assistant** controls Embedded inference and shows startup or recovery details. Today and Host Pulse keep deterministic diagnostics reachable. Open contextual Assistant through a supported source action. General offers supported starters, and the free-form composer requires an admitted exact source. Direct evidence stays available independent of inference.
+The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) uses the Embedded companion's inherited Unix socket. Distributed retains authorized notices. **Settings → Computer → Assistant & Runtime** controls Embedded inference and shows startup or recovery details. Today and Host Pulse keep deterministic diagnostics reachable. Open contextual Assistant through a supported source action. General offers supported starters, and the free-form composer requires an admitted exact source. Direct evidence stays available independent of inference.
 
-The inspector pins the attached source identity and current selection. A mark change within one finding retains its admitted conversation and draft; replies keep their original context. Changing source, revision, owner, registration or authority retires the old visible binding. Each accepted callback must match the current authority and selection. Send is available with nonempty content and admitted source and thread.
+The **Assistant** tab in Venture opens the shared conversation dock beside the current screen. Workstation docks reflow Today, setup, and Studio on wider windows. On compact windows, the dock is a drawer. **Computer settings** opens recovery details while preserving the selected conversation and draft. A failed worker disables sending until it is ready.
+
+The inspector pins the attached source identity and current selection. **Ask Assistant** on an inline published Studio result opens the conversation dock beside that result. **Review product** closes the dock and returns focus to the result. A mark change within one finding retains its admitted conversation and draft, and replies keep their original context. Changing source, revision, owner, registration or authority retires the old visible binding. Each accepted callback must match the current authority and selection. Send is available with nonempty content and admitted source and thread.
 
 ### Prompt flow
 
@@ -98,6 +100,8 @@ The live turn store keeps up to 16 turns per registration for 15 minutes. Reusab
 ### Jobs and Inbox triage
 
 In Inbox, **View status** on a readiness notification opens the current check. **Open Job Logs** on a job notification opens the selected job and its log view in **Jobs**. Navigation uses the ordinary destination authorization.
+
+Venture and Workstation show the same authorized workstation notification groups. The Venture dock also lists local application update notices and links to **Downloads**. Searching or marking a notice read leaves the current destination in place. Explicit actions on workstation notices open the authorized Workstation destination.
 
 The native Inbox retains notifications for jobs it observes running or failing. They return when the same registered workstation reconnects to that backend. Select the **X** in a notification’s action area to delete that saved notification permanently.
 

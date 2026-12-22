@@ -13,7 +13,6 @@ use rune::ScrollSpec;
 use rune::TextEdit;
 use rune::Tx;
 use rune_kit::Cell;
-use rune_kit::Collapsible;
 use rune_kit::Kit;
 use rune_kit::Progress;
 use rune_kit::RollingText;
@@ -48,12 +47,16 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 use crate::views::scroll;
-use crate::views::search_landing;
+use crate::workspace_navigation::WorkspaceRoute;
 
 const TOOL_TILE_WIDTH: f32 = 168.0;
 const VAULT_TILE_WIDTH: f32 = 138.0;
 const ROLE_TILE_WIDTH: f32 = 168.0;
 const AVATAR_DESCRIPTION_LIMIT: usize = 96;
+const JOB_COLUMNS_MIN_WIDTH: f32 = 700.0;
+const JOB_APP_WIDTH: f32 = 122.0;
+const JOB_STATE_WIDTH: f32 = 172.0;
+const JOB_DETAILS_WIDTH: f32 = 62.0;
 
 fn card(state: &State, preferences: ViewPreferences, tone: StatusTone, body: El) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
@@ -287,6 +290,36 @@ fn open_tool_credential_editor(state: &mut State, provider: &str) {
     state.tool_key_dialog = true;
 }
 
+fn system_intro(state: &State, title: &str, detail: &str, kit: &Kit) -> El {
+    let route = state.workspace_route();
+    let active = WorkspaceRoute::SYSTEM
+        .iter()
+        .position(|item| *item == route);
+    let mut tabs = kit.clone();
+    tabs.c.bg_base = theme::hex("#2d3e61");
+    rune::col()
+        .key("system-resource-intro")
+        .w_full()
+        .gap(8.0)
+        .child(crate::views::task_heading(title, kit))
+        .child(quiet(detail, kit).wrap())
+        .child(
+            SegmentedControl::new(&["Tools", "Models", "Vault"], active)
+                .fit()
+                .label("System resources")
+                .on_pick(|state: &mut State, index, tx| {
+                    if let Some(&next) = WorkspaceRoute::SYSTEM.get(index) {
+                        if state.workspace_route() != next {
+                            state.open_workspace_route(next, tx);
+                        }
+                    }
+                })
+                .build(&tabs)
+                .self_start()
+                .key("system-resource-tabs"),
+        )
+}
+
 fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let search = TextInput::new(&state.tool_search)
         .label("Search tools")
@@ -295,7 +328,16 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .on_edit(|state: &mut State| &mut state.tool_search)
         .build(kit)
         .key("tool-search");
-    let mut landing = search_landing(search, "tool-search-bar");
+    let mut landing = rune::col()
+        .w_full()
+        .gap(10.0)
+        .child(system_intro(
+            state,
+            "Tools catalog",
+            "Backend-wide · Advertised tool integrations",
+            kit,
+        ))
+        .child(rune::col().key("tool-search-bar").w_full().child(search));
     if let Some(message) = catalog_load_view(
         state,
         &state.backend.tools,
@@ -381,42 +423,57 @@ fn tool_card(state: &State, tool: &ToolDefinition, preferences: ViewPreferences,
             .description(tool.restrictions.clone())
             .gap(4.0)
             .w_full()
-            .padding(12.0)
+            .padding(14.0)
             .radius(8.0)
             .child(
                 rune::row()
+                    .w_full()
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
-                    .child(ui_components::status_dot(StatusTone::Accent, preferences))
                     .child(
-                        heading(&tool.name, kit)
-                            .key(format!("tool-{}-name", tool.id))
-                            .wrap_anywhere(),
+                        rune::icon(&icons::TOOLS, 19.0)
+                            .color(StatusTone::Accent.fg())
+                            .a11y_hidden(),
                     )
-                    .child(ui_components::status_pill(
-                        "Advertised",
-                        None,
-                        StatusTone::Neutral,
-                        kit,
-                    )),
+                    .child(
+                        rune::col()
+                            .grow(1.0)
+                            .min_w(144.0)
+                            .gap(4.0)
+                            .child(
+                                heading(&tool.name, kit)
+                                    .key(format!("tool-{}-name", tool.id))
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                ui_components::status_pill(
+                                    "Advertised",
+                                    None,
+                                    StatusTone::Neutral,
+                                    kit,
+                                )
+                                .self_start(),
+                            )
+                            .child(
+                                quiet(avatar_description_preview(&tool.description), kit)
+                                    .key(format!("tool-{}-description", tool.id))
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(
+                        ActionButton::new("Configure & limits")
+                            .key(format!("tool-{}-configure", tool.id))
+                            .on_press(move |state: &mut State| {
+                                state.backend.tool_disclosure = (!expanded).then(|| id.clone());
+                            })
+                            .build(kit, preferences, None)
+                            .expanded(expanded)
+                            .description(format!("Configuration and limits for {}", tool.name)),
+                    ),
             )
-            .child(
-                quiet(avatar_description_preview(&tool.description), kit)
-                    .key(format!("tool-{}-description", tool.id))
-                    .w_full()
-                    .wrap_anywhere()
-                    .wrap(),
-            )
-            .child(
-                Collapsible::new("Configure & limits", expanded)
-                    .child(details)
-                    .on_toggle(move |state: &mut State| {
-                        state.backend.tool_disclosure = (!expanded).then(|| id.clone());
-                    })
-                    .build(kit)
-                    .key(format!("tool-{}-configure", tool.id)),
-            ),
+            .children(expanded.then_some(details)),
         preferences,
     )
 }
@@ -429,7 +486,16 @@ fn vault(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut Ve
         .on_edit(|state: &mut State| &mut state.vault_search)
         .build(kit)
         .key("vault-search");
-    let mut landing = search_landing(search, "vault-search-bar");
+    let mut landing = rune::col()
+        .w_full()
+        .gap(10.0)
+        .child(system_intro(
+            state,
+            "Vault",
+            "Backend-wide · Provider keys and access",
+            kit,
+        ))
+        .child(rune::col().key("vault-search-bar").w_full().child(search));
     if !state.tool_key_dialog {
         landing = landing.children(catalog_load_view(
             state,
@@ -716,12 +782,10 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
                     .wrap_anywhere(),
             )
     } else {
-        ui_components::section_header(
-            Page::Models.icon(),
-            Page::Models.title(),
-            Some("Assign primary and fallback models"),
-            None,
-            None,
+        system_intro(
+            state,
+            "Model roles",
+            "Backend-wide · Configure primary and fallback models",
             kit,
         )
     };
@@ -745,11 +809,35 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
         body = body.child(message);
     }
     if let Load::Ready(defaults) = &state.backend.models {
-        body = body.child(ui_components::status_pill(
-            format!("Configuration revision {}", defaults.configuration_revision),
-            Some(&icons::SHIELD_CHECK),
-            StatusTone::Info,
-            kit,
+        body = body.child(material::glass_panel(
+            rune::row()
+                .w_full()
+                .padding(10.0)
+                .center_y()
+                .gap(10.0)
+                .child(
+                    rune::icon(&icons::SHIELD_CHECK, 19.0)
+                        .color(StatusTone::Info.fg())
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::col()
+                        .gap(3.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(
+                            heading(
+                                format!(
+                                    "Configuration revision {}",
+                                    defaults.configuration_revision
+                                ),
+                                kit,
+                            )
+                            .wrap_anywhere(),
+                        )
+                        .child(quiet("Role assignments and capabilities", kit).wrap()),
+                ),
+            preferences,
         ));
         if editing {
             if defaults.roles.contains(role) {
@@ -772,12 +860,9 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
                     .key("model-role-grid")
                     .role("group")
                     .label("Role assignments")
-                    .children(
-                        defaults
-                            .roles
-                            .iter()
-                            .map(|role| model_role_row(state, role, defaults, can_configure, kit)),
-                    ),
+                    .children(defaults.roles.iter().map(|role| {
+                        model_role_row(state, role, defaults, can_configure, preferences, kit)
+                    })),
             );
         }
     }
@@ -807,6 +892,7 @@ fn model_role_row(
     role: &str,
     defaults: &ModelDefaults,
     can_configure: bool,
+    preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
     let assignment = defaults.assignment(role);
@@ -822,54 +908,29 @@ fn model_role_row(
         Some(fallbacks) => format!("{primary}. {fallbacks}."),
         None => primary.clone(),
     };
-    let tile = rune::row()
-        .w_full()
-        .padding(10.0)
-        .gap(10.0)
-        .radius(8.0)
-        .fill(kit.c.surface_base)
-        .center_y()
-        .flex_wrap()
+    let role_name = role.to_owned();
+    let open = move |state: &mut State, tx: &mut Tx| {
+        if state.page != Page::Models || !state.permission(Permission::ManageConfiguration) {
+            return;
+        }
+        state.edit_model_role(&role_name);
+        if state.configuration.role.text == role_name {
+            tx.focus(ROLE_EDITOR_BACK, tx.focus_visible());
+        }
+    };
+    let configure = ActionButton::new("Configure")
         .key(model_role_key(role))
-        .role("button")
+        .disabled(!can_configure)
+        .on_press_tx(open.clone())
+        .build(kit, preferences, None)
         .label(format!("Edit assignment for {role}"))
         .description(description.clone())
         .help(description)
-        .disabled(!can_configure)
-        .child(
-            heading(role, kit)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap_anywhere()
-                .a11y_hidden(),
-        )
-        .child(
-            ui_components::status_pill(
-                avatar_description_preview(&primary),
-                None,
-                StatusTone::Neutral,
-                kit,
-            )
-            .a11y_hidden(),
-        );
-    let row = if can_configure {
-        let role = role.to_owned();
-        let open = move |state: &mut State, tx: &mut Tx| {
-            if state.page != Page::Models || !state.permission(Permission::ManageConfiguration) {
-                return;
-            }
-            state.edit_model_role(&role);
-            if state.configuration.role.text == role {
-                tx.focus(ROLE_EDITOR_BACK, tx.focus_visible());
-            }
-        };
-        tile.focusable(true)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .hover(kit.c.layer_02)
-            .on_press_tx(open.clone())
-            .on_key(move |state: &mut State, event, tx| press_on_return(state, event, tx, &open))
+        .on_key(move |state: &mut State, event, tx| press_on_return(state, event, tx, &open));
+    let assignment_tone = if assignment.is_some() {
+        StatusTone::Ok
     } else {
-        tile
+        StatusTone::Warn
     };
     let expanded = state.backend.role_disclosure.as_deref() == Some(role);
     let mut receipts = rune::col().gap(5.0).child(quiet(
@@ -890,15 +951,44 @@ fn model_role_row(
         }
     }
     let key = format!("model-role-receipts-{role}");
-    let role = role.to_owned();
-    rune::col().w_full().child(row).child(
-        Collapsible::new("Capabilities & receipts", expanded)
-            .child(receipts)
-            .on_toggle(move |state: &mut State| {
-                state.backend.role_disclosure = (!expanded).then(|| role.clone());
-            })
-            .build(kit)
-            .key(key),
+    let disclose_role = role.to_owned();
+    let disclosure = ActionButton::new("Capabilities & receipts")
+        .key(key)
+        .finish(MetalFinish::ObsidianPill)
+        .on_press(move |state: &mut State| {
+            state.backend.role_disclosure = (!expanded).then(|| disclose_role.clone());
+        })
+        .build(kit, preferences, None)
+        .expanded(expanded)
+        .self_start();
+    let row = rune::row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(135.0)
+                .gap(2.0)
+                .child(heading(role, kit).wrap_anywhere())
+                .child(disclosure),
+        )
+        .child(ui_components::status_pill(
+            avatar_description_preview(&primary),
+            None,
+            assignment_tone,
+            kit,
+        ))
+        .child(configure);
+    material::glass_panel(
+        rune::col()
+            .w_full()
+            .padding(8.0)
+            .gap(5.0)
+            .child(row)
+            .children(expanded.then_some(receipts)),
+        preferences,
     )
 }
 
@@ -1015,7 +1105,11 @@ fn jobs(state: &State, preferences: ViewPreferences, kit: &Kit, log_width: f32) 
             job_logs(state, preferences, kit, log_width),
         )
     } else {
-        ("jobs-list-view", -48.0, jobs_list(state, preferences, kit))
+        (
+            "jobs-list-view",
+            -48.0,
+            jobs_list(state, preferences, kit, log_width >= JOB_COLUMNS_MIN_WIDTH),
+        )
     };
     // Destination navigation supplies the entrance when Jobs first opens.
     let transition = if state.backend.animate_jobs_pane {
@@ -1053,20 +1147,27 @@ fn loaded_status_button(
     kit: &Kit,
 ) -> El {
     let label = group.unwrap_or("All");
-    let mut action = ActionButton::new(format!("{label}  {count}"))
+    let action = ActionButton::new(format!("{label}  {count}"))
         .key(format!("jobs-loaded-{}", label.to_ascii_lowercase()))
-        .finish(MetalFinish::ObsidianPill)
+        .finish(if selected {
+            MetalFinish::Gunmetal
+        } else {
+            MetalFinish::ObsidianPill
+        })
         .on_press(move |state: &mut State| state.backend.jobs_filter.group = group);
-    if selected {
-        action = action.icon(&icons::CHECK);
-    }
-    action.build(kit, preferences, None).label(format!(
-        "{label}, {count} loaded{}",
-        if selected { ", selected" } else { "" }
-    ))
+    action
+        .build(kit, preferences, None)
+        .grow(1.0)
+        .min_w(96.0)
+        .h(34.0)
+        .checked(selected)
+        .label(format!(
+            "{label}, {count} loaded{}",
+            if selected { ", selected" } else { "" }
+        ))
 }
 
-fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit, columns: bool) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let header_count = match (&state.scoped_jobs.page, state.scoped_jobs.status) {
         (Some(page), crate::jobs_query::JobsLoad::Ready) => {
@@ -1113,14 +1214,19 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     } else {
         None
     };
-    let mut body = rune::col().gap(6.0).child(ui_components::section_header(
-        Page::Jobs.icon(),
-        Page::Jobs.title(),
-        None,
-        count_pill,
-        None,
-        kit,
-    ));
+    let mut body = rune::col().gap(8.0).child(
+        rune::col()
+            .gap(5.0)
+            .child(crate::views::task_heading("Jobs", kit))
+            .child(
+                rune::row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(quiet("Workstation activity", kit))
+                    .children(count_pill),
+            ),
+    );
     let Some(context) = &state.registration.context else {
         return scroll(
             body.child(ui_components::async_status_strip(
@@ -1148,6 +1254,9 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             )),
             "jobs-body",
         );
+    }
+    if state.activity_tab == crate::logs::ActivityTab::Logs {
+        body = body.child(quiet("Select a job to review its logs.", kit).role("status"));
     }
     if state.job_delete_completed() {
         body = body.child(
@@ -1249,7 +1358,8 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             }
             let search = TextInput::new(&filter.search)
                 .label("Search loaded jobs by name or app")
-                .placeholder("By name or app")
+                .placeholder("Search loaded jobs by name or app")
+                .leading_icon(kit.glyph.search)
                 .width(None)
                 .on_edit(|state: &mut State| &mut state.backend.jobs_filter.search)
                 .build(kit)
@@ -1260,6 +1370,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .key("jobs-status-bar")
                 .role("group")
                 .label("Loaded jobs by status")
+                .w_full()
                 .gap(5.0)
                 .flex_wrap()
                 .child(loaded_status_button(
@@ -1283,21 +1394,41 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 }
             }
             body = body
-                .child(quiet("Search loaded jobs", kit).key("jobs-loaded-search-label"))
                 .child(material::glass_control(search, preferences))
                 .child(statuses);
             let mut any_visible = false;
-            // Keep every row under the same parent when refreshed jobs move between groups.
+            let mut listing = rune::col().key("jobs-loaded-results").w_full().gap(6.0);
+            // Keep every row under the same parent when refreshed jobs move between states.
             for (label, rows) in groups.into_iter().filter(|(label, rows)| {
                 !rows.is_empty() && filter.group.is_none_or(|selected| selected == *label)
             }) {
+                if columns && !any_visible {
+                    listing = listing.child(
+                        rune::row()
+                            .key("jobs-list-columns")
+                            .w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .gap(8.0)
+                            .radius(5.0)
+                            .fill(kit.c.layer_02)
+                            .child(quiet("Name", kit).grow(1.0).min_w(0.0))
+                            .child(quiet("App", kit).w(JOB_APP_WIDTH))
+                            .child(quiet("State", kit).w(JOB_STATE_WIDTH))
+                            .child(quiet("Details", kit).w(JOB_DETAILS_WIDTH)),
+                    );
+                }
                 any_visible = true;
-                body = body.child(jobs_group_heading(label, rows.len(), kit));
+                if !columns {
+                    listing = listing.child(jobs_group_heading(label, rows.len(), kit));
+                }
                 for job in rows {
-                    body = body.child(job_row(state, job, preferences, kit));
+                    listing = listing.child(job_row(state, job, preferences, kit, columns));
                 }
             }
-            if !any_visible {
+            if any_visible {
+                body = body.child(listing);
+            } else {
                 body = body.child(quiet("No loaded jobs match these filters.", kit).role("status"));
             }
         }
@@ -1355,6 +1486,7 @@ fn job_row(
     job: &crate::backend::ActivityJob,
     preferences: ViewPreferences,
     kit: &Kit,
+    columns: bool,
 ) -> El {
     let id = job.id.clone();
     let hovered_id = id.clone();
@@ -1404,9 +1536,10 @@ fn job_row(
     } else {
         None
     };
-    let row = rune::row()
-        .w_full()
-        .padding(7.0)
+    let app = quiet(format!("{}{visibility}", job.app), kit).wrap_anywhere();
+    let identity = rune::row()
+        .grow(1.0)
+        .min_w(0.0)
         .gap(8.0)
         .center_y()
         .child(ui_components::status_dot(tone, preferences))
@@ -1423,7 +1556,9 @@ fn job_row(
                         .color(theme::hex(theme::TEXT_PRIMARY))
                         .wrap_anywhere(),
                 )
-                .child(quiet(format!("{}{visibility}", job.app), kit).wrap()),
+                .children(
+                    (!columns).then(|| quiet(format!("{}{visibility}", job.app), kit).wrap()),
+                ),
         )
         .children(duration.map(|duration| quiet(duration, kit)))
         .children(progress.map(|percent| {
@@ -1448,13 +1583,31 @@ fn job_row(
                         ),
                 )
                 .child(quiet(format!("{percent}%"), kit).a11y_hidden())
-        }))
-        .child(ui_components::status_pill(activity, None, tone, kit))
-        .child(
-            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(kit.c.text_muted)
-                .a11y_hidden(),
-        );
+        }));
+    let indicator = ui_components::status_pill(activity, None, tone, kit);
+    let details = rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+        .color(kit.c.text_muted)
+        .a11y_hidden();
+    let row = rune::row()
+        .w_full()
+        .px(8.0)
+        .py(8.0)
+        .min_h(44.0)
+        .gap(8.0)
+        .center_y()
+        .child(identity);
+    let row = if columns {
+        row.child(app.w(JOB_APP_WIDTH))
+            .child(rune::row().w(JOB_STATE_WIDTH).child(indicator))
+            .child(
+                rune::row()
+                    .w(JOB_DETAILS_WIDTH)
+                    .justify_end()
+                    .child(details),
+            )
+    } else {
+        row.child(indicator).child(details)
+    };
     let mut tile_content = rune::col().w_full().child(row);
     if private && expanded {
         tile_content = tile_content.child(
@@ -1466,8 +1619,7 @@ fn job_row(
                 .child(quiet(timeline.unwrap_or(metadata), kit).wrap_anywhere()),
         );
     }
-    tile_content
-        .radius(6.0)
+    material::glass_panel(tile_content, preferences)
         .hover(kit.c.hover)
         .key(activity_job_key(&job.id))
         .role("button")
@@ -1864,6 +2016,7 @@ fn run_monitor(
 
 fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
+    let wide = detail_width >= JOB_COLUMNS_MIN_WIDTH;
     let back = ActionButton::new("Back to jobs")
         .key("jobs-back-to-list")
         .icon(&icons::CHEVRON_LEFT)
@@ -1890,6 +2043,8 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         .center_y();
     let mut action_feedback = Vec::new();
     let mut detail_col = rune::col().gap(12.0);
+    let mut wide_title = None;
+    let mut wide_progress = None;
     if let Some(message) = load_view(
         &state.backend.detail,
         "No details have been observed for the selected job.",
@@ -1921,14 +2076,18 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         };
         let phase = job.visible_phase().trim();
         let error_summary = job_error_summary(&detail.job);
-        let mut details = rune::col().gap(10.0).child(ui_components::section_header(
-            Page::Jobs.icon(),
-            detail_title,
-            Some(&detail.job.id),
-            Some(ui_components::status_pill(label, None, tone, kit)),
-            None,
-            kit,
-        ));
+        let title = rune::col()
+            .key("job-detail-title")
+            .gap(4.0)
+            .min_w(160.0)
+            .child(crate::views::task_heading(detail_title, kit))
+            .child(quiet(format!("{} · Workstation activity", job.id), kit).wrap_anywhere());
+        let status = ui_components::status_pill(label, None, tone, kit).self_start();
+        let mut progress = rune::col()
+            .key("job-recorded-progress")
+            .w_full()
+            .gap(5.0)
+            .child(status);
         let measured_progress =
             job.progress_done
                 .zip(job.progress_total)
@@ -1940,13 +2099,22 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         if let Some((done, total, percent)) = measured_progress {
             let frac = done as f32 / total as f32;
             let prefix = if phase.is_empty() { "Progress" } else { phase };
-            details = details.child(
-                Progress::new(Some(frac))
-                    .label(format!("{prefix} · {done} / {total} ({percent}%)"))
-                    .build(kit)
-                    .a11y_value(format!("{percent}%"))
-                    .w_full(),
-            );
+            let description = format!("{prefix} · {done} / {total} ({percent}%)");
+            let meter = Progress::new(Some(frac));
+            let meter = if wide {
+                progress = progress.child(
+                    rune::row()
+                        .gap(9.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(crate::views::task_heading(format!("{percent}%"), kit).a11y_hidden())
+                        .child(quiet(format!("{done} / {total} · {prefix}"), kit).a11y_hidden()),
+                );
+                meter.build(kit).label(description)
+            } else {
+                meter.label(description).build(kit)
+            };
+            progress = progress.child(meter.a11y_value(format!("{percent}%")).w_full());
         } else {
             let known_done = detail.job.progress_done.filter(|done| *done >= 0);
             let progress_label = match (phase.is_empty(), known_done) {
@@ -1959,8 +2127,15 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 || known_done.is_some()
                 || !phase.is_empty()
             {
-                details = details.child(quiet(progress_label, kit).role("status"));
+                progress = progress.child(quiet(progress_label, kit).role("status"));
             }
+        }
+        let mut details = rune::col().gap(10.0);
+        if wide {
+            wide_title = Some(title);
+            wide_progress = Some(progress);
+        } else {
+            details = details.child(title).child(progress);
         }
         if !detail.private_details_available
             || !detail.job.private_details_available
@@ -2384,6 +2559,38 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         }
         detail_col = detail_col.child(card(state, preferences, tone, details));
     }
+    let mut toolbar = rune::col().key("job-logs-toolbar").w_full().gap(8.0);
+    if let (Some(title), Some(progress)) = (wide_title, wide_progress) {
+        toolbar = toolbar
+            .child(
+                rune::row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(title.grow(1.0))
+                    .child(back),
+            )
+            .child(material::glass_panel(
+                rune::col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(7.0)
+                    .child(progress)
+                    .child(actions.w_full().justify_end()),
+                preferences,
+            ));
+    } else {
+        toolbar = toolbar.child(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(back)
+                .child(rune::spacer())
+                .child(actions),
+        );
+    }
     rune::col()
         .w_full()
         .grow(1.0)
@@ -2394,16 +2601,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 .px(20.0)
                 .pt(12.0)
                 .gap(8.0)
-                .child(
-                    rune::row()
-                        .key("job-logs-toolbar")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(back)
-                        .child(rune::spacer())
-                        .child(actions),
-                )
+                .child(toolbar)
                 .children(action_feedback),
         )
         .child(scroll(detail_col, "jobs-logs-body"))
@@ -2496,8 +2694,8 @@ fn safe_log_table(
         })
         .build(state, kit)
         .w_full()
-        .h(320.0)
-        .min_h(320.0)
+        .h(224.0)
+        .min_h(224.0)
         .grow(0.0)
         .fill(kit.c.surface_base)
         .drawn_rect_into(&table_rect);
@@ -2510,7 +2708,11 @@ fn safe_log_table(
     let mut marker = rune::row()
         .key("logs-unread")
         .w_full()
-        .min_h(44.0)
+        .min_h(if state.scoped_logs.following || unread > 0 {
+            44.0
+        } else {
+            0.0
+        })
         .gap(8.0)
         .center_y();
     if unread > 0 {
@@ -2537,7 +2739,10 @@ fn safe_log_table(
             );
     }
     body = body.child(marker);
-    body = body.child(table);
+    body = body.child(table).child(quiet(
+        count_label(state.scoped_logs.rows.len() as u64, "loaded log entry"),
+        kit,
+    ));
     if let Some(selected) = state
         .scoped_logs
         .table
@@ -3822,8 +4027,7 @@ mod workflow_tests {
         let mut runtime = render(state, (640.0, 480.0));
         assert!(runtime.find("activity-job-restricted-row").is_none());
         assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some("jobs-loaded-search-label")
-                && element.text.as_deref() == Some("Search loaded jobs")
+            element.key.as_deref() == Some("jobs-loaded-search") && element.visible[3] > 0.0
         }));
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains(r#""name":"Search loaded jobs by name or app""#));

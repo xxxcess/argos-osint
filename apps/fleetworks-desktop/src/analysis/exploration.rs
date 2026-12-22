@@ -757,7 +757,8 @@ impl State {
             &title,
             Some((&selection.0, &selection.1)),
             tx,
-        ) {
+        ) && self.workspace_route() != route
+        {
             self.set_workspace_return(route, crate::analysis::ASK_PRODUCT.to_owned());
         }
     }
@@ -1253,7 +1254,11 @@ impl State {
             lens: Some(publication.lens),
             opener: opener.to_owned(),
         };
-        self.show_analysis_output(modal, tx);
+        if opener == PRODUCT_KEY {
+            self.show_studio_analysis_output(modal, tx);
+        } else {
+            self.show_analysis_output(modal, tx);
+        }
     }
 
     pub(crate) fn open_analysis_exploration_job(&mut self, tx: &mut Tx) {

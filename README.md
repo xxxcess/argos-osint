@@ -18,7 +18,7 @@ The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines 
 
 Check the suggested operating system and processor on the [download page](https://xxxcess.github.io/noziro/). You can change either before downloading. Choose **Download Venture nightly** for a self-contained preview. On macOS 14 or later, open the DMG and drag Venture into Applications. Apple has not notarized this preview. On Linux x86_64 with glibc 2.39 or later, open the downloaded file with Python 3 and Tk, or run `python3 <downloaded-file>.run --install` as your regular user.
 
-In Venture, select the BBK or Vigil avatar in the left rail. Choose **Install**, then **Launch**. Use **Focus** to return to a running app. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. In full Nightly builds, open Workstation, choose a workspace and start Embedded. Enable Assistant in Settings when ready. Older previews may still require the combined desktop.
+In Venture, select BBK or Vigil in the product rail. Choose **Install**, then **Launch**. Use **Focus** to return to a running app. Both installers are included. BBK works offline. Vigil can open offline but requires a registered Embedded workstation for live activity. In full Nightly builds, open Workstation, choose a workspace and start Embedded. Enable Assistant in Settings when ready. Older previews may still require the combined desktop.
 
 ### macOS with Embedded
 
@@ -95,7 +95,7 @@ Provision provider credentials, the Atlas worker, private NLP and a Rust-BERT mo
 
 ## Applications and services
 
-In Venture, **Work** contains **Today**, **Inbox** and **Studio**. Open **Studio** to analyze authorized BBK session data and Vigil observations. Use **Applications** to launch either app in its own window. Each app has its own Studio for replay.
+In Venture, **Workstation** opens **Today**, **Data**, **Actors**, **Jobs** and **System**. Open **Data** for Studio and its authorized BBK session data and Vigil observations. Use the product rail to launch **BBK** and **Vigil** in their own windows. Each app has its own replay tools.
 
 | Area                                 | What you can do                                                                                                                                                              |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

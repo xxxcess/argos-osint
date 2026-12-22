@@ -10,7 +10,6 @@ use rune::El;
 use rune::Icon;
 use rune::TextEdit;
 use rune::Tx;
-use rune_kit::Collapsible;
 use rune_kit::Kit;
 use rune_kit::TextInput;
 
@@ -127,45 +126,65 @@ pub(crate) fn studio_catalog(
     let filter = state.data_catalog.filter.text.trim().to_lowercase();
     let actors = matches_name("Actors", &filter);
     let can_ingest = state.analysis_can_import();
+    let count = csv_datasets(state).count();
     let toolbar = rune::row()
         .w_full()
         .flex_wrap()
         .center_y()
         .gap(8.0)
         .key("data-catalog-toolbar")
-        .child(views::heading("Datasets", kit).role("heading"))
-        .child(rune::spacer())
+        .child(
+            rune::col()
+                .gap(4.0)
+                .grow(1.0)
+                .min_w(156.0)
+                .child(views::task_heading("Data collections", kit))
+                .child(
+                    views::quiet("Start with a source or continue an imported dataset.", kit)
+                        .wrap(),
+                ),
+        )
+        .children(can_ingest.then(|| {
+            ActionButton::new("Import CSV")
+                .key(INGEST)
+                .icon(&icons::PLUS)
+                .on_press_tx(State::open_analysis_import)
+                .build(kit, preferences, None)
+        }));
+    let filters = rune::row()
+        .key("data-catalog-filters")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
         .child(
             rune::col()
                 .grow(1.0)
                 .min_w(156.0)
-                .max_w(300.0)
+                .max_w(360.0)
                 .child(name_filter(state, kit)),
         )
-        .children(can_ingest.then(|| {
-            ActionButton::new("Ingest CSV")
-                .key(INGEST)
-                .icon(&icons::PAPERCLIP)
-                .on_press_tx(State::open_analysis_import)
-                .build(kit, preferences, None)
+        .child(rune::spacer())
+        .children(matches!(state.analysis.datasets, Load::Ready(_)).then(|| {
+            views::quiet(views::count_label(count as u64, "imported dataset"), kit)
+                .key("data-catalog-count")
         }));
     let mut catalog = rune::col()
         .w_full()
         .min_w(0.0)
         .gap(12.0)
-        .child(shortcuts)
-        .child(toolbar);
+        .child(toolbar)
+        .child(filters)
+        .child(shortcuts);
 
-    let mut count = 0;
     let mut visible = 0;
     let mut datasets = rune::col()
         .key("analysis-ingested-datasets")
         .w_full()
-        .gap(4.0)
+        .gap(7.0)
         .role("list")
-        .label("Ingested datasets");
+        .label("Imported datasets");
     for (id, dataset) in csv_datasets(state) {
-        count += 1;
         if matches_name(&dataset.title, &filter) {
             visible += 1;
             datasets = datasets.child(csv_row(id, dataset, state, preferences, kit));
@@ -182,14 +201,19 @@ pub(crate) fn studio_catalog(
     }
     if state.analysis_supported() {
         if visible > 0 {
-            catalog = catalog.child(datasets);
+            catalog = catalog.child(section(
+                "data-catalog-imported",
+                "Imported datasets",
+                datasets,
+                kit,
+            ));
         } else if filter.is_empty() && matches!(state.analysis.datasets, Load::Ready(_)) {
             catalog = catalog.child(
                 views::empty_workspace(
                     &icons::DATA,
-                    "No ingested datasets yet",
+                    "No imported datasets yet",
                     if can_ingest {
-                        "Select Ingest CSV to add a dataset."
+                        "Select Import CSV to add a dataset."
                     } else {
                         ""
                     },
@@ -271,7 +295,7 @@ pub(crate) fn studio_catalog(
 fn name_filter(state: &State, kit: &Kit) -> El {
     let field = TextInput::new(&state.data_catalog.filter)
         .label("Filter datasets and collections by name")
-        .placeholder("Filter by name")
+        .placeholder("Filter datasets by name")
         .leading_icon(kit.glyph.search)
         .width(None)
         .on_edit(|state: &mut State| &mut state.data_catalog.filter)
@@ -355,78 +379,78 @@ fn csv_row(
         |count| views::count_label(count, "row"),
     );
     let fields = views::count_label(dataset.fields.len() as u64, "field");
-    let open = rune::row()
-        .key(csv_row_key(id))
-        .role("button")
-        .label(dataset.title.clone())
-        .description(format!(
-            "{rows}, {fields}. Revision {}. Open in Studio",
-            dataset.revision
-        ))
-        .help(dataset.title.clone())
-        .focusable(true)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .w_full()
-        .center_y()
-        .padding(10.0)
-        .gap(12.0)
-        .radius(8.0)
-        .fill(kit.c.surface_base)
-        .hover(kit.c.layer_02)
-        .child(
-            rune::icon(&icons::PAPERCLIP, 16.0)
-                .color(StatusTone::Accent.fg())
-                .a11y_hidden(),
-        )
-        .child(
-            rune::col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(views::heading(&dataset.title, kit).wrap_anywhere())
-                .child(
-                    rune::row()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(views::quiet(rows, kit))
-                        .child(views::quiet(fields, kit)),
-                )
-                .a11y_hidden(),
-        )
-        .child(
-            crate::ui_components::status_pill("Open in Studio", None, StatusTone::Neutral, kit)
-                .a11y_hidden(),
-        )
-        .child(
-            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(kit.c.text_muted)
-                .a11y_hidden(),
-        )
-        .on_press_tx(move |state: &mut State, tx| state.open_analysis_profile(key.clone(), tx));
-    let mut schema = rune::col()
-        .w_full()
-        .gap(5.0)
-        .child(views::quiet(format!("Revision {}", dataset.revision), kit).wrap_anywhere());
-    for field in &dataset.fields {
-        schema = schema.child(views::line(field, kit).wrap_anywhere());
-    }
     let expanded = state.data_catalog.revision_open.as_deref() == Some(id);
     let selected = id.to_owned();
     let entry = rune::col()
         .w_full()
-        .padding(3.0)
+        .padding(10.0)
         .role("listitem")
-        .child(open)
         .child(
-            Collapsible::new("Revision & schema", expanded)
-                .ghost()
-                .child(schema)
-                .on_toggle(move |state: &mut State| {
-                    state.data_catalog.revision_open = (!expanded).then(|| selected.clone());
-                })
-                .build(kit)
-                .key(format!("analysis-dataset-{id}-schema")),
-        );
+            rune::row()
+                .w_full()
+                .center_y()
+                .flex_wrap()
+                .gap(8.0)
+                .child(
+                    rune::row()
+                        .grow(1.0)
+                        .min_w(144.0)
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            rune::icon(&icons::PAPERCLIP, 16.0)
+                                .color(StatusTone::Accent.fg())
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            rune::col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(views::heading(&dataset.title, kit).wrap_anywhere())
+                                .child(
+                                    rune::row()
+                                        .gap(8.0)
+                                        .flex_wrap()
+                                        .child(views::quiet(rows, kit))
+                                        .child(views::quiet(fields, kit)),
+                                ),
+                        ),
+                )
+                .child(
+                    ActionButton::new("Revision & schema")
+                        .key(format!("analysis-dataset-{id}-schema"))
+                        .on_press(move |state: &mut State| {
+                            state.data_catalog.revision_open =
+                                (!expanded).then(|| selected.clone());
+                        })
+                        .build(kit, preferences, None)
+                        .expanded(expanded)
+                        .description(format!("Revision and schema for {}", dataset.title)),
+                )
+                .child(
+                    ActionButton::new("Open in Studio")
+                        .key(csv_row_key(id))
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.open_analysis_profile(key.clone(), tx)
+                        })
+                        .build(kit, preferences, None)
+                        .description(format!("Open {} in Studio", dataset.title)),
+                ),
+        )
+        .children(expanded.then(|| {
+            rune::col()
+                .w_full()
+                .pt(8.0)
+                .gap(5.0)
+                .child(views::quiet(format!("Revision {}", dataset.revision), kit).wrap_anywhere())
+                .children(
+                    dataset
+                        .fields
+                        .iter()
+                        .map(|field| views::line(field, kit).wrap_anywhere()),
+                )
+        }));
     crate::material::glass_panel(entry, preferences)
 }
 

@@ -31,44 +31,53 @@ pub(crate) const PRODUCT_NAME: &str = "Fleetworks Venture";
 pub(crate) enum SettingsSection {
     #[default]
     General,
+    Appearance,
+    Workstation,
     Resources,
+    Applications,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 2] = [Self::General, Self::Resources];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Workstation,
+        Self::Resources,
+        Self::Applications,
+    ];
+    const FALLBACK: [Self; 2] = [Self::General, Self::Resources];
 
-    pub(crate) fn toolbar_title(self) -> &'static str {
-        match self {
-            Self::Resources => "Workstation",
-            _ => self.title(),
-        }
-    }
-
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Workstation => "Workstation",
             Self::Resources => "Computer",
+            Self::Applications => "Applications",
         }
     }
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::General => "settings-category-general",
+            Self::Appearance => "settings-category-appearance",
+            Self::Workstation => "settings-category-workstation",
             Self::Resources => "settings-category-resources",
+            Self::Applications => "settings-category-applications",
         }
     }
 
     fn icon(self) -> &'static Icon {
         match self {
-            Self::General => &icons::SETTINGS,
-            Self::Resources => &icons::WORKSTATION,
+            Self::Resources | Self::Workstation => &icons::WORKSTATION,
+            _ => &icons::SETTINGS,
         }
     }
 
     fn summary(self) -> Option<&'static str> {
         match self {
             Self::General => Some("About and workstation readiness"),
-            Self::Resources => None,
+            _ => None,
         }
     }
 }
@@ -361,6 +370,14 @@ fn computer_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
                 .then(|| crate::inbox_qa::settings_assistant_card(state, kit, preferences)),
         )
         .child(resource_settings(state, preferences, kit).key("settings-computer-resources"))
+        .children(state.shows_workstation_pack_review().then(|| {
+            ActionButton::new("Review packs")
+                .key("settings-review-packs")
+                .finish(MetalFinish::Gunmetal)
+                .on_press_tx(State::open_workstation_pack_review_from_settings)
+                .build(kit, preferences, None)
+                .self_start()
+        }))
 }
 
 fn backend_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -401,7 +418,8 @@ fn section_content(
     kit: &Kit,
 ) -> El {
     match section {
-        SettingsSection::General => rune::col()
+        SettingsSection::Resources => computer_settings(state, preferences, kit),
+        _ => rune::col()
             .w_full()
             .gap(22.0)
             .child(setting_group(
@@ -453,7 +471,6 @@ fn section_content(
                 kit,
             ))
             .child(backend_settings(state, preferences, kit)),
-        SettingsSection::Resources => computer_settings(state, preferences, kit),
     }
 }
 
@@ -478,7 +495,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .gap(4.0)
         .fill(kit.c.surface_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme::divider());
-    for section in SettingsSection::ALL {
+    for section in SettingsSection::FALLBACK {
         let selected = current_section == section;
         let ink = theme::hex(if selected {
             theme::MOLTEN_ACCENT
@@ -754,12 +771,12 @@ mod tests {
         assert!(!runtime.state.settings_open);
 
         let (x, y) = runtime
-            .find("workspace-group-system")
+            .find("workspace-areas")
             .expect("System in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
-        assert!(runtime.find("nav-roles").is_none());
+        assert!(runtime.find("nav-roles").is_some());
         let (x, y) = runtime.find("nav-tools").expect("Tools in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);

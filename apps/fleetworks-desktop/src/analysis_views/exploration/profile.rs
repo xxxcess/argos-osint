@@ -13,22 +13,12 @@ use super::{
     line, next_stage_action, quiet, section_name, title_label, visuals, ActionButton, MetalFinish,
     Phase, State, StudioView, ViewPreferences,
 };
-use crate::theme::hex;
+use crate::theme::{hex, SURFACE_RAISED};
 use crate::visual_primitives::{self, Segment, CYAN, GOLD};
 
 const PAGE: usize = 6;
 
-pub(super) fn number(count: u64) -> String {
-    let digits = count.to_string();
-    let mut result = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
-}
+pub(in crate::analysis_views) use crate::analysis_views::counts::grouped_count as number;
 
 fn readout(value: String, label: &str, accent: &str, kit: &Kit) -> El {
     rune::col()
@@ -200,10 +190,29 @@ pub(super) fn view(
     }
     let field = &fields[selected];
     let graph_width = (width - if wide { 246.0 } else { 48.0 }).max(220.0);
+    let source_map = ActionButton::new("Source map")
+        .key("studio-profile-map")
+        .on_press_tx(go_to(selected, map, "studio-lesson-back"))
+        .build(kit, preferences, None);
+    let navigation = navigation(slide, map + 1, selected, next_phase, preferences, kit);
+    let (leading, trailing) = if wide {
+        options = options.child(source_map);
+        (None, Some(navigation))
+    } else {
+        // Keep the lesson controls reachable while a long chart or map scrolls under them.
+        let header = navigation
+            .child(source_map)
+            .sticky_top(4.0)
+            .padding(4.0)
+            .radius(8.0)
+            .fill(hex(SURFACE_RAISED));
+        (Some(header), None)
+    };
     let mut detail = rune::col()
         .key("studio-profile-detail")
         .min_w(0.0)
-        .gap(if wide { 18.0 } else { 10.0 });
+        .gap(if wide { 18.0 } else { 10.0 })
+        .children(leading);
     if slide == map {
         let question = "Which fields belong to this source?";
         detail = detail.child(if wide {
@@ -244,20 +253,7 @@ pub(super) fn view(
             kit,
         ));
     }
-    detail = detail.child(navigation(
-        slide,
-        map + 1,
-        selected,
-        next_phase,
-        preferences,
-        kit,
-    ));
-    options = options.child(
-        ActionButton::new("Source map")
-            .key("studio-profile-map")
-            .on_press_tx(go_to(selected, map, "studio-lesson-back"))
-            .build(kit, preferences, None),
-    );
+    detail = detail.children(trailing);
     let fields_panel = rune::col()
         .gap(8.0)
         .min_w(0.0)
@@ -409,6 +405,7 @@ fn navigation(
             .build(kit, preferences, None)
     };
     rune::row()
+        .key("studio-lesson-navigation")
         .w_full()
         .center_y()
         .flex_wrap()

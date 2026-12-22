@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_launch::{self as launch, Product};
+use fleetworks_ui::shell::{self, Glyph};
 use rune::{El, Tx};
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
 use crate::app::{Load, State};
+use crate::material::{self, MetalFinish};
 use crate::ui_components::ActionButton;
 use crate::views;
 use crate::workspace_navigation::WorkspaceRoute;
@@ -206,7 +208,7 @@ impl State {
     }
 }
 
-pub(super) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(super) fn view(state: &State, width: f32, preferences: ViewPreferences, kit: &Kit) -> El {
     let history = &state.studio_workspace.bbk;
     let mut body = rune::col()
         .min_w(0.)
@@ -216,11 +218,13 @@ pub(super) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             ActionButton::new("Back to Studio")
                 .key(BACK)
                 .icon(&crate::icons::CHEVRON_LEFT)
+                .finish(MetalFinish::ObsidianPill)
                 .on_press_tx(State::close_studio_bbk)
-                .build(kit, preferences, None),
+                .build(kit, preferences, None)
+                .self_start(),
         )
         .child(
-            views::task_heading("BBK data", kit)
+            views::task_heading("BBK Studio", kit)
                 .key("studio-bbk-data")
                 .role("heading"),
         );
@@ -236,39 +240,33 @@ pub(super) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             "studio-bbk-scroll",
         );
     }
-    if state.analysis_supported() {
-        body = body.child(views::heading("Workstation datasets", kit));
-        if let Load::Ready(datasets) = &state.analysis.datasets {
-            for (i, dataset) in datasets.iter().enumerate() {
-                let DatasetKey::Bbk { session_id } = &dataset.key else {
-                    continue;
-                };
-                let key = if session_id.is_none() {
-                    "studio-bbk-dataset".to_owned()
-                } else {
-                    format!("studio-bbk-session-{i}")
-                };
-                let dataset_key = dataset.key.clone();
-                body = body.child(
-                    ActionButton::new(dataset.title.clone())
-                        .key(key)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            state.studio_workspace.bbk = History::default();
-                            state.open_analysis_profile(dataset_key.clone(), tx);
-                        })
-                        .build(kit, preferences, None)
-                        .self_start(),
-                );
-            }
-        }
-    }
     body = body
+        .child(views::quiet(
+            "Retained matches and exported turn records.",
+            kit,
+        ))
+        .child(super::collection_banner(
+            Glyph::Bbk,
+            shell::gold(),
+            "BBK data collection",
+            "Read local match summaries or open an exported Workstation dataset.",
+            width,
+            preferences,
+            kit,
+        ));
+    let mut matches = rune::col()
+        .key("studio-bbk-matches")
+        .w_full()
+        .gap(10.0)
+        .padding(14.0)
+        .radius(14.0)
         .child(
             rune::row()
+                .w_full()
                 .center_y()
                 .flex_wrap()
                 .gap(10.)
-                .child(views::heading("Local match history", kit))
+                .child(views::heading("Recent matches", kit).grow(1.0))
                 .child(
                     ActionButton::new("Refresh")
                         .key("studio-bbk-refresh")
@@ -283,7 +281,7 @@ pub(super) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     match &history.rows {
         Load::Ready(rows) => {
             if rows.is_empty() {
-                body = body.child(views::quiet("No saved matches on this page.", kit));
+                matches = matches.child(views::quiet("No saved matches on this page.", kit));
             }
             for row in rows.iter().take(LIMIT) {
                 let date = row.created.as_deref().unwrap_or("Date unavailable");
@@ -292,15 +290,29 @@ pub(super) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                 } else {
                     "Archived"
                 };
-                body = body.child(
+                matches = matches.child(
                     rune::row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
                         .flex_wrap()
                         .gap(10.)
-                        .child(views::line(date, kit))
-                        .child(views::quiet(
-                            format!("Turn {} · Revision {} · {status}", row.turn, row.revision),
-                            kit,
-                        )),
+                        .padding(10.0)
+                        .radius(9.0)
+                        .fill(kit.c.surface_base)
+                        .child(shell::glyph(Glyph::Bbk, 26.0, shell::gold()).a11y_hidden())
+                        .child(
+                            rune::col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(views::line(date, kit).font(kit.ty.body_medium))
+                                .child(views::quiet(
+                                    format!("Turn {} · Revision {}", row.turn, row.revision),
+                                    kit,
+                                )),
+                        )
+                        .child(views::quiet(status, kit)),
                 );
             }
             let mut paging = rune::row().flex_wrap().gap(8.);
@@ -329,10 +341,44 @@ pub(super) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                     );
                 }
             }
-            body = body.child(paging);
+            matches = matches.child(paging);
         }
-        Load::Failed(error) => body = body.child(views::quiet(error, kit)),
-        _ => body = body.child(views::quiet("Reading local matches…", kit)),
+        Load::Failed(error) => matches = matches.child(views::quiet(error, kit)),
+        _ => matches = matches.child(views::quiet("Reading local matches…", kit)),
+    }
+    body = body.child(material::glass_panel(matches, preferences));
+    if state.analysis_supported() {
+        let mut datasets_card = rune::col()
+            .w_full()
+            .gap(9.0)
+            .padding(14.0)
+            .radius(14.0)
+            .child(views::heading("Workstation datasets", kit));
+        if let Load::Ready(datasets) = &state.analysis.datasets {
+            let mut links = rune::row().w_full().flex_wrap().gap(8.0);
+            for (i, dataset) in datasets.iter().enumerate() {
+                let DatasetKey::Bbk { session_id } = &dataset.key else {
+                    continue;
+                };
+                let key = if session_id.is_none() {
+                    "studio-bbk-dataset".to_owned()
+                } else {
+                    format!("studio-bbk-session-{i}")
+                };
+                let dataset_key = dataset.key.clone();
+                links = links.child(
+                    ActionButton::new(dataset.title.clone())
+                        .key(key)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.studio_workspace.bbk = History::default();
+                            state.open_analysis_profile(dataset_key.clone(), tx);
+                        })
+                        .build(kit, preferences, None),
+                );
+            }
+            datasets_card = datasets_card.child(links);
+        }
+        body = body.child(material::glass_panel(datasets_card, preferences));
     }
     views::scroll(body, "studio-bbk-scroll")
 }

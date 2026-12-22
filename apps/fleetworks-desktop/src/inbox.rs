@@ -64,17 +64,16 @@ const MAX_SEEN_JOB_EVENTS: usize = 200;
 /// Bounded map of tracked job states across pagination and filtering.
 pub(crate) const MAX_TRACKED_JOBS: usize = 512;
 const DAY_SECONDS: f64 = 24.0 * 60.0 * 60.0;
-pub(crate) const DRAWER_WIDTH: f32 = 440.0;
-const LEGACY_DOCK_WIDTH: f32 = 480.0;
-const ASSISTANT_DOCK_MIN_WIDTH: f32 = 320.0;
-const ASSISTANT_DOCK_WIDTH: f32 = 360.0;
+pub(crate) const DRAWER_WIDTH: f32 = 360.0;
+pub(crate) const CONTEXT_DOCK_WIDTH: f32 = 288.0;
 const ASSISTANT_DOCK_RADIUS: f32 = 14.0;
 const FLOATING_DRAWER_MIN_HEIGHT: f32 = 600.0;
 const FLOATING_DRAWER_GAP: f32 = 12.0;
 const FLOATING_DRAWER_RADIUS: f32 = 16.0;
 const MIN_DOCK_HEIGHT: f32 = FLOATING_DRAWER_MIN_HEIGHT - TOOLBAR_HEIGHT;
 const CHAT_POPOUT_WIDTH: f32 = 400.0;
-const CHAT_POPOUT_MIN_WIDTH: f32 = DRAWER_WIDTH + CHAT_POPOUT_WIDTH + 60.0;
+const MIN_CHAT_BACKDROP_WIDTH: f32 = 140.0;
+const CHAT_POPOUT_MIN_WIDTH: f32 = DRAWER_WIDTH + CHAT_POPOUT_WIDTH + MIN_CHAT_BACKDROP_WIDTH;
 const CHAT_POPOUT_HEIGHT: f32 = 420.0;
 const SERVICES_SCROLL: &str = "inbox-services-scroll";
 const SHORT_DRAWER_HEIGHT: f32 = 520.0;
@@ -83,6 +82,7 @@ const TAB_ENTRY_DISTANCE: f32 = 12.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
 pub(crate) const CLOSE_TOGGLE: &str = "inbox-toggle-close";
+pub(crate) const ASSISTANT_TOGGLE: &str = "context-assistant-toggle";
 pub(crate) const CHAT_POPOUT_CLOSE: &str = "inbox-chat-popout-close";
 pub(crate) const WORKSTATION_QA_TRIGGER: &str = "inbox-assistant-workstation-qa";
 const BELL: Icon = Icon {
@@ -263,8 +263,7 @@ pub struct Inbox {
     pub(crate) transcript_at_bottom: bool,
     side_chat_available: bool,
     chat_popout: Option<ChatPopoutOpener>,
-    legacy_dock_width: Option<f32>,
-    inline_dock_width: Option<f32>,
+    dock_width: Option<f32>,
     focus_on_open: bool,
     focus_return: Option<&'static str>,
     destination_return: Option<InboxReturn>,
@@ -321,6 +320,10 @@ impl Inbox {
 
     pub(crate) fn unread(&self) -> usize {
         self.items.iter().filter(|item| !item.read).count()
+    }
+
+    pub(crate) fn search_query(&self) -> &str {
+        self.query.text.trim()
     }
 
     pub(crate) fn assistant_notifications(
@@ -393,7 +396,7 @@ impl Inbox {
     }
 
     fn filtered_groups(&self) -> Vec<Group<'_>> {
-        let query = self.query.text.trim().to_lowercase();
+        let query = self.search_query().to_lowercase();
         let mut groups = self.groups();
         if !query.is_empty() {
             groups.retain(|group| {
@@ -529,11 +532,9 @@ impl Inbox {
     }
 
     fn notice_matches(&self, id: u64, topic: &Topic) -> bool {
-        self.open
-            && self
-                .items
-                .iter()
-                .any(|item| item.id == id && &item.topic == topic)
+        self.items
+            .iter()
+            .any(|item| item.id == id && &item.topic == topic)
     }
 
     fn record_known_job(&mut self, id: String, state: String) {
@@ -862,11 +863,7 @@ impl State {
         if !self.inbox.open || self.general_assistant_inline() {
             return None;
         }
-        if self.inbox_uses_inline_assistant() {
-            self.inbox.inline_dock_width
-        } else {
-            self.inbox.legacy_dock_width
-        }
+        self.inbox.dock_width
     }
 
     pub(crate) fn inbox_is_docked(&self) -> bool {
@@ -879,18 +876,14 @@ impl State {
 
     pub(crate) fn track_inbox_dock_room(&mut self, [_, _, width, height]: [f32; 4], tx: &mut Tx) {
         let available = width - crate::assistant::MIN_CENTER;
-        let dock_width = |minimum, preferred: f32| {
-            (available >= minimum && height >= MIN_DOCK_HEIGHT).then(|| available.min(preferred))
-        };
-        let legacy = dock_width(DRAWER_WIDTH, LEGACY_DOCK_WIDTH);
-        let inline = dock_width(ASSISTANT_DOCK_MIN_WIDTH, ASSISTANT_DOCK_WIDTH);
-        if (self.inbox.legacy_dock_width, self.inbox.inline_dock_width) == (legacy, inline) {
+        let dock_width = (available >= CONTEXT_DOCK_WIDTH && height >= MIN_DOCK_HEIGHT)
+            .then_some(CONTEXT_DOCK_WIDTH);
+        if self.inbox.dock_width == dock_width {
             tx.live_only();
             return;
         }
         let previously_docked = self.inbox_is_docked();
-        self.inbox.legacy_dock_width = legacy;
-        self.inbox.inline_dock_width = inline;
+        self.inbox.dock_width = dock_width;
         self.inbox.tab_entry_offset = 0.0;
         if self.inbox.open
             && previously_docked != self.inbox_is_docked()
@@ -925,6 +918,20 @@ impl State {
         }
     }
 
+    pub(crate) fn mark_workstation_notices_read(&mut self) {
+        if !self.inbox_available() {
+            return;
+        }
+        for item in &mut self.inbox.items {
+            self.inbox.history.mark_read(item);
+        }
+        self.drive_job_notice_history();
+    }
+
+    fn visible_inbox_notice(&self, id: u64, topic: &Topic) -> bool {
+        (self.inbox.open || self.venture_notices_visible()) && self.inbox.notice_matches(id, topic)
+    }
+
     pub(crate) fn open_inbox(&mut self) {
         if self.inbox_available() {
             self.open_inbox_from("inbox-toggle");
@@ -933,10 +940,14 @@ impl State {
     }
 
     pub(crate) fn open_inbox_from(&mut self, trigger: &'static str) {
+        self.inbox_qa.reset_transcript_view();
+        self.reopen_context_dock(trigger);
+    }
+
+    fn reopen_context_dock(&mut self, trigger: &'static str) {
         if self.inbox.destination_return.is_some() {
             self.inbox.close();
         }
-        self.inbox_qa.reset_transcript_view();
         self.inbox.open = true;
         self.inbox.focus_return = Some(trigger);
         self.inbox_qa.request_resume();
@@ -948,9 +959,43 @@ impl State {
 
     pub(crate) fn inbox_focus_return(&self) -> &'static str {
         match self.inbox.focus_return.unwrap_or("inbox-toggle") {
-            "inbox-toggle" if !self.inbox_available() => crate::views::WORKSTATION_FOLDER_TOGGLE,
+            "inbox-toggle" | ASSISTANT_TOGGLE if !self.inbox_available() => {
+                crate::views::WORKSTATION_FOLDER_TOGGLE
+            }
             trigger => trigger,
         }
+    }
+
+    pub(crate) fn toggle_context_dock(&mut self, trigger: &'static str, tx: &mut Tx) {
+        if self.inbox.open {
+            self.collapse_context_dock(tx);
+            return;
+        }
+        if !self.inbox_available()
+            || self.has_active_confirmation()
+            || self.settings_modal_open()
+            || self.commands.open
+        {
+            return;
+        }
+        self.host_pulse_open = false;
+        self.reopen_context_dock(trigger);
+        self.inbox.focus_on_open = true;
+        if trigger == ASSISTANT_TOGGLE {
+            self.select_inbox_tab(DrawerTab::Assistant, tx);
+        }
+        self.restore_inbox_tab_scroll(tx);
+        tx.focus(CLOSE_TOGGLE, tx.by_keys() || tx.focus_visible());
+    }
+
+    fn collapse_context_dock(&mut self, tx: &mut Tx) {
+        let trigger = self.inbox_focus_return();
+        self.inbox.open = false;
+        self.inbox.tab_entry_offset = 0.0;
+        self.inbox.focus_on_open = false;
+        self.inbox.clear_chat_popout();
+        self.inbox.clear_focus_return();
+        tx.focus(trigger, tx.focus_visible());
     }
 
     pub(crate) fn close_inbox(&mut self, tx: &mut Tx) {
@@ -1051,7 +1096,7 @@ impl State {
         tx.focus(CHAT_POPOUT_CLOSE, tx.by_keys() || tx.focus_visible());
     }
 
-    fn chat_popout_active(&self) -> bool {
+    pub(crate) fn chat_popout_active(&self) -> bool {
         !self.inbox_uses_inline_assistant()
             && self.inbox.side_chat_available
             && self.inbox.chat_popout.is_some()
@@ -1125,7 +1170,7 @@ impl State {
         }
     }
 
-    fn dismiss_inbox_detail(&mut self, tx: &mut Tx) -> bool {
+    pub(crate) fn dismiss_inbox_detail(&mut self, tx: &mut Tx) -> bool {
         let popout_visible = self.chat_popout_active();
         let transcript_visible = popout_visible || self.inline_inbox_transcript_visible();
         let inline_library_visible = transcript_visible && self.inbox_threads_open();
@@ -1147,7 +1192,7 @@ impl State {
             self.close_inbox_chat_popout(tx);
             return;
         }
-        self.close_inbox(tx);
+        self.collapse_context_dock(tx);
     }
 
     pub(crate) fn dismiss_assistant_workspace_detail(
@@ -1315,7 +1360,7 @@ impl State {
         &self,
         notice_id: u64,
     ) -> Option<(ChatSourceReference, &str)> {
-        if !self.inbox.open {
+        if !self.inbox.open && !self.venture_notices_visible() {
             return None;
         }
         let item = self.inbox.items.iter().find(|item| item.id == notice_id)?;
@@ -1449,7 +1494,6 @@ fn inbox_finding(finding: &fleetworks_contracts::studio::FindingRef) -> bool {
 }
 
 pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
-    // The bell moves between the toolbar and navigation row as the window resizes.
     let unread = state.inbox.unread();
     let action = if state.inbox.open {
         "Close Inbox"
@@ -1462,15 +1506,7 @@ pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         format!("{action}, {unread} unread")
     };
     let toggle = |state: &mut State, tx: &mut Tx| {
-        if state.inbox.open {
-            state.close_inbox(tx);
-        } else if !state.has_active_confirmation()
-            && !state.settings_modal_open()
-            && !state.commands.open
-        {
-            state.open_inbox();
-            tx.focus(CLOSE_TOGGLE, tx.by_keys() || tx.focus_visible());
-        }
+        state.toggle_context_dock("inbox-toggle", tx);
     };
     let bell = IconButton::new(&BELL)
         .control_size(ControlSize::ExtraLarge)
@@ -1530,42 +1566,6 @@ pub(crate) fn drawer(
         return None;
     }
     let [window_width, window_height] = cx.layout_size("kit-root").unwrap_or([640.0, 480.0]);
-    if state.inbox_uses_inline_assistant() {
-        return Some(
-            rune::el()
-                .key("inbox-layer")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .transition(rune::Transition::none())
-                .instant_changes()
-                .role("dialog")
-                .label(if state.inbox.tab == DrawerTab::Assistant {
-                    "Assistant"
-                } else {
-                    "Inbox"
-                })
-                .focus_return(state.inbox_focus_return())
-                .modal_tx(false, State::dismiss_inbox)
-                .fill(theme::hex(theme::BACKGROUND))
-                .child(
-                    material::inbox_surface(
-                        panel(
-                            state,
-                            cx,
-                            kit,
-                            preferences,
-                            window_height,
-                            0.0,
-                            window_width,
-                        ),
-                        false,
-                        preferences,
-                    )
-                    .w_full(),
-                ),
-        );
-    }
     let wide = window_width >= 820.0;
     let floating = wide && window_height >= FLOATING_DRAWER_MIN_HEIGHT;
     let (edge_inset, top_inset, corner_radius) = if floating {
@@ -1577,6 +1577,7 @@ pub(crate) fn drawer(
     } else {
         (0.0, 0.0, 0.0)
     };
+    let panel_width = DRAWER_WIDTH.min(window_width - edge_inset * 2.0);
     let panel = panel(
         state,
         cx,
@@ -1584,7 +1585,7 @@ pub(crate) fn drawer(
         preferences,
         window_height - top_inset - edge_inset,
         corner_radius,
-        DRAWER_WIDTH,
+        panel_width,
     );
     let panel = material::inbox_surface(panel, false, preferences);
     let position = rune::row()
@@ -1608,7 +1609,7 @@ pub(crate) fn drawer(
         .a11y_hidden();
     let popout = state
         .chat_popout_active()
-        .then(|| chat_popout(state, cx, kit, preferences, DRAWER_WIDTH + edge_inset));
+        .then(|| chat_popout(state, cx, kit, preferences, panel_width + edge_inset));
     Some(
         rune::el()
             .key("inbox-layer")
@@ -1650,8 +1651,7 @@ pub(crate) fn dock(
         .unwrap_or(MIN_DOCK_HEIGHT);
     let inline = state.inbox_uses_inline_assistant();
     let radius = if inline { ASSISTANT_DOCK_RADIUS } else { 0.0 };
-    let panel_width = if inline { width - 8.0 } else { width };
-    let panel = panel(state, cx, kit, preferences, height, radius, panel_width);
+    let panel = panel(state, cx, kit, preferences, height, radius, width);
     let panel = material::inbox_surface(panel, !inline, preferences);
     let dock = rune::col()
         .key("inbox-layer")
@@ -1665,7 +1665,7 @@ pub(crate) fn dock(
         .h_full()
         .min_h(0.0);
     if inline {
-        dock.pr(8.0).pb(8.0).child(panel.clip_rounded(radius))
+        dock.child(panel.clip_rounded(radius))
     } else {
         dock.child(panel).children(
             state
@@ -1758,7 +1758,7 @@ fn dismiss_area(key: &'static str) -> El {
         .key(key)
         .a11y_hidden()
         .tab_index(-1)
-        .on_press_tx(State::close_inbox)
+        .on_press_tx(State::collapse_context_dock)
 }
 
 pub(crate) fn enter_from_below(el: El, preferences: ViewPreferences) -> El {
@@ -1779,7 +1779,7 @@ fn enter(el: El, preferences: ViewPreferences, transition: rune::Transition) -> 
 
 fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs: usize) -> El {
     let unread = state.inbox.unread();
-    let inline = state.inbox_uses_inline_assistant();
+    let labeled = state.inbox_is_docked() || state.inbox_uses_inline_assistant();
     let inactive_hover =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let mut tabs = rune::row()
@@ -1843,7 +1843,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
             .focus_ring(2.0, 2.0, kit.c.border_focus)
             .grow(1.0)
             .min_w(0.0)
-            .h(if inline { 34.0 } else { 26.0 })
+            .h(if labeled { 34.0 } else { 26.0 })
             .radius(8.0)
             .center()
             .gap(5.0)
@@ -1897,10 +1897,8 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                     _ => false,
                 }
             })
-            .children(
-                (!inline).then(|| rune::icon(tab.icon(), 14.0).color(icon_color).a11y_hidden()),
-            )
-            .children(inline.then(|| {
+            .child(rune::icon(tab.icon(), 14.0).color(icon_color).a11y_hidden())
+            .children((labeled && tab != DrawerTab::Services).then(|| {
                 rune::text(if tab == DrawerTab::Notifications {
                     "Inbox"
                 } else {
@@ -1927,7 +1925,11 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                             .color(theme::hex(theme::ON_ACCENT)),
                     )
             }));
-        tabs = tabs.child(button);
+        tabs = tabs.child(if labeled && tab == DrawerTab::Services {
+            button.grow(0.0).w(37.0).min_w(37.0)
+        } else {
+            button
+        });
     }
     rune::row()
         .key("inbox-tab-strip")
@@ -1943,7 +1945,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .label("Close Inbox")
-                .on_press_tx(State::close_inbox)
+                .on_press_tx(State::collapse_context_dock)
                 .build(kit)
                 .key(CLOSE_TOGGLE)
                 .autofocus()
@@ -1952,10 +1954,26 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs
                         return false;
                     }
                     if !tx.key_repeat() {
-                        state.close_inbox(tx);
+                        state.collapse_context_dock(tx);
                     }
                     true
                 }),
+        )
+}
+
+pub(crate) fn workstation_context_title(state: &State, kit: &Kit) -> El {
+    let (health, tone) = crate::readiness_cards::connect_health(state);
+    rune::col()
+        .key("inbox-workstation-context-title")
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(crate::views::line("Workstation", kit).role("heading"))
+        .child(
+            rune::text(health)
+                .font(kit.ty.small)
+                .color(tone.fg())
+                .wrap(),
         )
 }
 
@@ -2201,6 +2219,62 @@ fn services_panel(
         )
 }
 
+pub(crate) fn notification_search(state: &State) -> rune_kit::TextInput {
+    rune_kit::TextInput::new(&state.inbox.query)
+        .label("Filter notifications")
+        .placeholder("Search Inbox")
+        .on_edit(|state: &mut State| &mut state.inbox.query)
+}
+
+pub(crate) fn notification_rows(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    let inbox = &state.inbox;
+    let mut rows = rune::col().key("inbox-list").gap(6.0);
+    if let Some(error) = inbox.history.error {
+        rows = rows.child(
+            rune::text(error)
+                .key("inbox-notification-error")
+                .role("alert")
+                .font(kit.ty.small)
+                .color(StatusTone::Err.fg())
+                .wrap(),
+        );
+    }
+    let groups = inbox.filtered_groups();
+    if groups.is_empty() {
+        rows = rows.child(
+            rune::text(if inbox.search_query().is_empty() {
+                "Job, readiness and connection changes appear here."
+            } else {
+                "No notifications match this search."
+            })
+            .key("inbox-empty")
+            .font(kit.ty.small)
+            .color(theme::hex(theme::TEXT_MUTED))
+            .wrap(),
+        );
+    }
+    let mut last_section = "";
+    for group in groups {
+        let section = if state.clock - group.latest_item().at < DAY_SECONDS {
+            "Past 24 hours"
+        } else {
+            "Earlier"
+        };
+        if section != last_section {
+            rows = rows.child(
+                rune::text(section)
+                    .key(format!("inbox-time-{}", group.topic.key()))
+                    .role("heading")
+                    .font(kit.ty.small_medium)
+                    .color(theme::hex(theme::TEXT_MUTED)),
+            );
+            last_section = section;
+        }
+        rows = rows.child(group_view(&group, state, kit, preferences));
+    }
+    rows
+}
+
 fn body(
     state: &State,
     cx: &Cx<State>,
@@ -2216,13 +2290,7 @@ fn body(
         .collect();
     let active_job_count = active_jobs.len();
     let filter = match inbox.tab {
-        DrawerTab::Notifications => Some((
-            rune_kit::TextInput::new(&inbox.query)
-                .label("Filter notifications")
-                .placeholder("Search Inbox")
-                .on_edit(|state: &mut State| &mut state.inbox.query),
-            "inbox-filter",
-        )),
+        DrawerTab::Notifications => Some((notification_search(state), "inbox-filter")),
         DrawerTab::Services => Some((
             rune_kit::TextInput::new(&inbox.services_query)
                 .label("Filter jobs and services")
@@ -2247,51 +2315,18 @@ fn body(
     });
     let (content, bottom) = match inbox.tab {
         DrawerTab::Notifications => {
-            let mut rows = rune::col().key("inbox-list").gap(6.0);
-            if let Some(error) = inbox.history.error {
-                rows = rows.child(
-                    rune::text(error)
-                        .key("inbox-notification-error")
-                        .role("alert")
-                        .font(kit.ty.small)
-                        .color(StatusTone::Err.fg())
-                        .wrap(),
-                );
-            }
-            let groups = inbox.filtered_groups();
-            if groups.is_empty() {
-                rows = rows.child(
-                    rune::text(if inbox.query.text.trim().is_empty() {
-                        "Job, readiness and connection changes appear here."
-                    } else {
-                        "No notifications match this search."
-                    })
-                    .key("inbox-empty")
-                    .font(kit.ty.small)
-                    .color(theme::hex(theme::TEXT_MUTED))
-                    .wrap(),
-                );
-            }
-            let mut last_section = "";
-            for group in groups {
-                let section = if state.clock - group.latest_item().at < DAY_SECONDS {
-                    "PAST 24 HOURS"
-                } else {
-                    "EARLIER"
-                };
-                if section != last_section {
-                    rows = rows.child(
-                        rune::text(section)
-                            .key(format!("inbox-time-{}", group.topic.key()))
-                            .role("heading")
-                            .font(kit.ty.small_medium)
-                            .color(theme::hex(theme::TEXT_MUTED)),
-                    );
-                    last_section = section;
-                }
-                rows = rows.child(group_view(&group, state, kit, preferences));
-            }
+            let rows = notification_rows(state, kit, preferences);
             let scroll_offset = Rc::clone(&inbox.notifications_scroll);
+            let mark_read = state.inbox_is_docked().then(|| {
+                Button::new("Mark read")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(state.inbox.unread() == 0)
+                    .on_press(State::mark_workstation_notices_read)
+                    .build(kit)
+                    .label("Mark all Workstation notices read")
+                    .key("inbox-mark-all-read")
+                    .self_start()
+            });
             let notifications = rune::col()
                 .key(NOTIFICATIONS_SCROLL)
                 .role("region")
@@ -2304,7 +2339,15 @@ fn body(
                 })
                 .scroll_anchor()
                 .on_scroll_offset(move |position| scroll_offset.set(position.offset[1]))
-                .child(rows.px(12.0).py(4.0));
+                .child(
+                    rune::col()
+                        .w_full()
+                        .px(12.0)
+                        .py(4.0)
+                        .gap(4.0)
+                        .children(mark_read)
+                        .child(rows),
+                );
             let notifications = if state.inbox_uses_inline_assistant() {
                 notifications
             } else {
@@ -2329,7 +2372,12 @@ fn body(
                         }))
                         .child(crate::inbox_qa::transcript_header(state, kit))
                         .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
-                        .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
+                        .children(crate::inbox_qa::transcript_footer(
+                            state,
+                            cx,
+                            kit,
+                            preferences,
+                        ))
                 });
             let content = rune::col()
                 .w_full()
@@ -2389,6 +2437,12 @@ fn body(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .children(state.inbox_is_docked().then(|| {
+                    workstation_context_title(state, kit)
+                        .px(14.0)
+                        .pt(10.0)
+                        .pb(6.0)
+                }))
                 .child(if state.inbox_contextual_surface() {
                     crate::inbox_qa::contextual_header(state, kit, preferences)
                 } else {
@@ -2422,11 +2476,12 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
     let mark_focus = toggle_key.clone();
     let latest = group.latest_item();
     let count = format!("{} unread", group.unread);
-    let label = format!(
-        "{}, {}, {}",
-        group.title,
-        count,
-        age_label(state.clock, latest.at)
+    let age = age_label(state.clock, latest.at);
+    let with_context = state.venture_notices_visible();
+    let summary = (with_context && latest.title != group.title).then_some(latest.title.as_str());
+    let label = summary.map_or_else(
+        || format!("{}, {count}, {age}", group.title),
+        |summary| format!("Workstation, {}, {summary}, {count}, {age}", group.title),
     );
     let hover_fill =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
@@ -2452,13 +2507,28 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         })
         .child(status_dot(latest.tone))
         .child(
-            rune::text(group.title.to_owned())
-                .font(kit.ty.small_medium)
-                .color(theme::hex(theme::TEXT_PRIMARY))
-                .wrap()
+            rune::col()
                 .min_w(0.0)
                 .grow(1.0)
-                .a11y_hidden(),
+                .gap(2.0)
+                .a11y_hidden()
+                .children(with_context.then(|| {
+                    rune::text("Workstation")
+                        .font(kit.ty.text_xsmall_medium)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                }))
+                .child(
+                    rune::text(group.title.to_owned())
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .children(summary.map(|summary| {
+                    rune::text(summary)
+                        .font(kit.ty.text_xsmall)
+                        .color(theme::hex(theme::TEXT_SECONDARY))
+                        .wrap()
+                })),
         )
         .child(
             rune::col()
@@ -2575,6 +2645,10 @@ fn view_status_button(notice_id: u64, check: ReadinessCheckId, kit: &Kit) -> El 
         .label("View status")
         .help("View this readiness check")
         .on_press_tx(move |state: &mut State, tx| {
+            if !state.visible_inbox_notice(notice_id, &Topic::Readiness(check)) {
+                return;
+            }
+            state.enter_workstation_notice(tx);
             state.close_inbox(tx);
             state.open_readiness_notice(check, tx);
         })
@@ -2589,15 +2663,13 @@ fn open_job_logs_button(notice_id: u64, job: String, kit: &Kit) -> El {
         .label("Open job logs")
         .help("View this job’s operational logs")
         .on_press_tx(move |state: &mut State, tx| {
-            if !state.inbox.open
+            if !state.visible_inbox_notice(notice_id, &Topic::Job(job.clone()))
                 || state.registration.context.is_none()
                 || !state.permission(Permission::ReadWorkstationActivity)
-                || !state.inbox.items.iter().any(|item| {
-                    item.id == notice_id && matches!(&item.topic, Topic::Job(id) if id == &job)
-                })
             {
                 return;
             }
+            state.enter_workstation_notice(tx);
             state.close_inbox(tx);
             state.setup_gateway = false;
             state.open_job(&job);
@@ -2631,7 +2703,8 @@ fn contextual_action(
     let key = format!("inbox-item-{id}-{suffix}");
     let opener = key.clone();
     let activate = move |state: &mut State, tx: &mut Tx| {
-        if state.inbox.notice_matches(id, &topic) {
+        if state.visible_inbox_notice(id, &topic) {
+            state.enter_workstation_notice(tx);
             run(state, &opener, tx);
         }
     };
@@ -3343,6 +3416,26 @@ mod tests {
     }
 
     #[test]
+    fn venture_inbox_shares_workstation_notices_without_opening_another_route() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture_venture("inbox");
+            state.seed_inbox_drawer_fixture();
+            let route = state.workspace_route();
+            assert!(state.inbox_available());
+            assert!(state.inbox.unread() > 0);
+            let mut runtime = runtime(state, size);
+            assert!(runtime.find("inbox-filter").is_some());
+            assert!(runtime.find("inbox-list").is_some());
+            click_notification(&mut runtime, "venture-read", 0.2);
+            assert_eq!(runtime.state.inbox.unread(), 0);
+            assert_eq!(runtime.state.workspace_route(), route);
+            assert!(runtime.state.venture.open);
+            assert!(runtime.find("venture-read").is_none());
+        }
+    }
+
+    #[test]
     fn new_notification_rises_above_older_notifications() {
         for reduced_motion in [false, true] {
             let mut state = crate::tests::registered_fixture();
@@ -3388,11 +3481,13 @@ mod tests {
         state.inbox.observe(0.0, obs(1, Link::Connecting));
         state.inbox.observe(1.0, obs(1, Link::Connected));
         let mut runtime = runtime(state, (640.0, 480.0));
-        let (toolbar, _) = runtime.presented("toolbar").expect("toolbar geometry");
+        let (rail, _) = runtime
+            .presented("context-rail")
+            .expect("context rail geometry");
         let (bell, _) = runtime
             .presented("inbox-toggle")
             .expect("Inbox bell geometry");
-        assert!(bell[0] >= toolbar[0] && bell[0] + bell[2] <= toolbar[0] + toolbar[2]);
+        assert!(bell[0] >= rail[0] && bell[0] + bell[2] <= rail[0] + rail[2]);
 
         for (step, close) in [CLOSE_TOGGLE, "Enter", "Escape", "inbox-backdrop-left"]
             .into_iter()
@@ -3401,7 +3496,10 @@ mod tests {
             let now = 1.0 + step as f64 * 2.0;
             click(&mut runtime, "inbox-toggle", now);
             runtime.frame(now + 0.3);
-            assert!(runtime.state.inbox.open, "The toolbar bell opens Inbox");
+            assert!(
+                runtime.state.inbox.open,
+                "The context rail bell opens Inbox"
+            );
             assert_eq!(runtime.state.inbox.unread(), 1);
             assert!(focused(&runtime, CLOSE_TOGGLE));
             assert!(runtime.elements().iter().any(|element| {
@@ -3414,7 +3512,7 @@ mod tests {
             }));
             assert!(runtime.find("inbox-header").is_none());
             assert!(runtime.find("inbox-helper").is_none());
-            assert!(runtime.find("assistant-dock").is_some());
+            assert!(runtime.find("assistant-dock").is_none());
             assert!(runtime.find("screen-workstation").is_some());
             let (panel, _) = runtime.presented("inbox-body").expect("drawer geometry");
             for (coordinate, expected) in
@@ -3500,7 +3598,7 @@ mod tests {
             ((640.0, 480.0), false),
             ((640.0, 800.0), false),
             ((1280.0, 480.0), false),
-            ((1040.0, 800.0), true),
+            ((1000.0, 800.0), true),
         ] {
             let mut runtime = runtime(crate::tests::registered_fixture(), size);
             let (header, _) = runtime.presented("toolbar").expect("toolbar geometry");
@@ -3580,30 +3678,50 @@ mod tests {
                 let mut runtime = runtime(state, size);
                 let rail = |runtime: &rune::Runtime<State>| {
                     runtime
-                        .presented("workspace-areas")
-                        .or_else(|| runtime.presented("sidebar-pane"))
-                        .expect("navigation rail")
+                        .presented("suite-product-rail")
+                        .expect("product rail")
                 };
                 let rail_at_rest = rail(&runtime);
-                click(&mut runtime, "inbox-toggle", 0.0);
+                click(&mut runtime, "inbox-toggle", 1.0);
                 let panel = runtime.presented("inbox-body").expect("Inbox panel");
                 let tabs = runtime.presented("inbox-tab-strip").expect("Inbox tabs");
                 assert_eq!(rail(&runtime), rail_at_rest);
-                runtime.frame(0.3);
+                runtime.frame(1.3);
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
                 assert_eq!(panel.1, 1.0);
+                let expected_width = if size.0 == 640.0 {
+                    DRAWER_WIDTH
+                } else {
+                    CONTEXT_DOCK_WIDTH
+                };
+                assert!((panel.0[2] - expected_width).abs() < 0.5);
+                assert!((panel.0[0] + panel.0[2] - size.0).abs() < 0.5);
+                assert!(panel.0[1] >= 0.0 && panel.0[1] + panel.0[3] <= size.1 + 0.5);
 
                 let notifications_search = runtime.presented("inbox-filter").unwrap().0;
+                let (services_tab, _) = runtime
+                    .presented(DrawerTab::Services.key())
+                    .expect("Services tab geometry");
+                assert!(services_tab[2] >= 24.0, "Services tab: {services_tab:?}");
+                // Runtime frames take elapsed time. Sample the start of the entrance.
                 click(&mut runtime, DrawerTab::Services.key(), 0.0);
                 let key = "inbox-tab-services-content";
                 let entering = runtime.presented(key).expect("Services tab content");
+                let visible = runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                    .expect("Visible Services tab content")
+                    .visible;
+                assert!(visible[0] >= panel.0[0] - 0.5);
+                assert!(visible[0] + visible[2] <= panel.0[0] + panel.0[2] + 0.5);
                 let services_search = runtime.presented("inbox-services-filter").unwrap().0;
                 assert_eq!(services_search, notifications_search);
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
                 assert!(runtime.find(NOTIFICATIONS_SCROLL).is_none());
-                runtime.frame(0.25);
+                runtime.frame(0.3);
                 let settled = runtime.presented(key).unwrap();
                 if reduced_motion {
                     assert_eq!(entering, settled);
@@ -3618,7 +3736,7 @@ mod tests {
                     runtime.presented("inbox-services-filter").unwrap().0,
                     services_search
                 );
-                click(&mut runtime, CLOSE_TOGGLE, 0.0);
+                click(&mut runtime, CLOSE_TOGGLE, 1.8);
                 assert!(runtime.find("inbox-body").is_none());
                 assert!(runtime
                     .presented("inbox-body")
@@ -3709,7 +3827,11 @@ mod tests {
             assert!(focused(&runtime, CLOSE_TOGGLE));
             assert!(center[2] >= crate::assistant::MIN_CENTER);
             assert!((center[0] + center[2] - panel[0]).abs() < 0.5);
-            assert!((open_bounds[2] - center[2] - LEGACY_DOCK_WIDTH).abs() < 0.5);
+            assert!(
+                (open_bounds[2] - center[2] - CONTEXT_DOCK_WIDTH + crate::app::CONTEXT_RAIL_WIDTH)
+                    .abs()
+                    < 0.5
+            );
             assert!((panel[0] + panel[2] - main[0] - main[2]).abs() < 0.5);
             assert_eq!(page(&runtime).path, before.path);
             assert!((page(&runtime).scrolled[1] - before.scrolled[1]).abs() < 0.5);
@@ -3748,8 +3870,7 @@ mod tests {
                 .to_string()
                 .contains("fixture dataset"));
             assert!(runtime.state.brain.query.text.is_empty());
-            click(&mut runtime, "workspace-group-system", 4.0);
-            click(&mut runtime, "nav-jobs", 4.1);
+            click(&mut runtime, "nav-jobs", 4.0);
             assert_eq!(runtime.state.page, Page::Jobs);
             assert!(runtime.state.inbox.open);
             assert!(runtime.find("inbox-scrim").is_none());
@@ -3810,10 +3931,10 @@ mod tests {
             "retained contextual draft"
         );
         let center = runtime.presented("page-content").unwrap().0;
-        let assistant = runtime.presented("assistant-dock").unwrap().0;
+        assert!(runtime.find("assistant-dock").is_none());
         let inbox = runtime.presented("inbox-body").unwrap().0;
         assert!(center[2] >= crate::assistant::MIN_CENTER);
-        assert!((assistant[0] + assistant[2] - inbox[0]).abs() < 0.5);
+        assert!((center[0] + center[2] - inbox[0]).abs() < 0.5);
 
         click(&mut runtime, "inbox-filter/value/input", 3.5);
         runtime.key(rune::KeyEvent {
@@ -3843,16 +3964,11 @@ mod tests {
             };
             let glass = build(false);
             let opaque = build(true);
-            let rail = if size.0 < 960.0 {
-                "workspace-areas"
-            } else {
-                "sidebar"
-            };
             for key in [
-                "toolbar-glass",
-                rail,
+                "toolbar",
+                "suite-product-rail",
                 "toolbar-telemetry",
-                "inbox-toggle",
+                "context-rail",
                 "inbox-body",
                 "inbox-filter",
             ] {
@@ -3881,9 +3997,19 @@ mod tests {
             let (filter, _) = runtime
                 .presented("inbox-filter")
                 .expect("Notifications search");
+            let header_bottom = if runtime.state.inbox_is_docked() {
+                let (header, _) = runtime
+                    .presented("inbox-workstation-context-title")
+                    .expect("Workstation status above dock tabs");
+                assert!((header[1] - drawer[1]).abs() < 0.5 && header[3] > 0.0);
+                header[1] + header[3]
+            } else {
+                assert!(runtime.find("inbox-workstation-context-title").is_none());
+                drawer[1]
+            };
             assert!(
-                (tabs[1] - drawer[1]).abs() < 0.5,
-                "tabs start at the top of the drawer"
+                (tabs[1] - header_bottom).abs() < 0.5,
+                "tabs {tabs:?} must follow the header or start at the drawer top {header_bottom}"
             );
             assert!(
                 (footer[1] + footer[3] - drawer[1] - drawer[3]).abs() < 0.5,
@@ -3949,7 +4075,7 @@ mod tests {
     }
 
     #[test]
-    fn inbox_filter_keeps_unread_totals_and_restores_all_groups_on_reopen() {
+    fn inbox_filter_and_unread_totals_survive_collapse_and_reopen() {
         let mut state = crate::tests::registered_fixture();
         state.seed_inbox_drawer_fixture();
         let mut runtime = runtime(state, (1280.0, 800.0));
@@ -3970,7 +4096,30 @@ mod tests {
 
         click(&mut runtime, CLOSE_TOGGLE, 1.5);
         click(&mut runtime, "inbox-toggle", 1.75);
+        assert_eq!(runtime.state.inbox.query.text, "WARMING UP");
+        assert!(runtime.find("inbox-group-readiness-Actor search").is_some());
+        assert!(runtime.find("inbox-group-job-fixture-index-job").is_none());
+        assert!(runtime.find("inbox-group-connection").is_none());
+        assert_eq!(runtime.state.inbox.unread(), 3);
+
+        click(&mut runtime, "inbox-filter/value/input", 2.0);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: cfg!(not(target_os = "macos")),
+                ..rune::Mods::default()
+            },
+        });
+        runtime.frame(2.1);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Backspace,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(2.25);
+        assert!(runtime.state.inbox.query.text.is_empty());
         assert!(runtime.find("inbox-group-job-fixture-index-job").is_some());
+        assert!(runtime.find("inbox-group-connection").is_some());
         assert_eq!(runtime.state.inbox.unread(), 3);
     }
 
@@ -4279,7 +4428,7 @@ mod tests {
     }
 
     #[test]
-    fn drawer_tabs_switch_with_clicks_and_roving_arrows_and_reset_on_close() {
+    fn drawer_tabs_switch_with_clicks_and_roving_arrows_and_survive_collapse() {
         let mut state = crate::tests::registered_fixture();
         state.seed_inbox_drawer_fixture();
         for id in 0..24 {
@@ -4362,8 +4511,11 @@ mod tests {
         assert_eq!(runtime.state.inbox.tab, DrawerTab::Services);
         click(&mut runtime, CLOSE_TOGGLE, 1.8);
         assert!(!runtime.state.inbox.open);
-        assert_eq!(runtime.state.inbox.tab, DrawerTab::Notifications);
+        assert_eq!(runtime.state.inbox.tab, DrawerTab::Services);
         assert!(runtime.state.inbox.chat_popout.is_none());
+        click(&mut runtime, "inbox-toggle", 1.9);
+        assert_eq!(runtime.state.inbox.tab, DrawerTab::Services);
+        assert!(runtime.find(SERVICES_SCROLL).is_some());
     }
 
     #[test]

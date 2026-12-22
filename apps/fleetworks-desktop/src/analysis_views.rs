@@ -720,11 +720,15 @@ fn profile_progress(
 ) -> El {
     let id = profile.job_id.clone();
     let rows = counts::grouped_count(profile.rows_profiled);
-    let count = match profile.total_rows {
-        Some(total) if total > 0 => {
-            format!("{rows} of {} rows profiled", counts::grouped_count(total),)
-        }
-        _ => format!("{rows} rows profiled"),
+    let total = profile.total_rows.filter(|total| *total > 0);
+    let unit = if total.unwrap_or(profile.rows_profiled) == 1 {
+        "row"
+    } else {
+        "rows"
+    };
+    let count = match total {
+        Some(total) => format!("{rows} of {} {unit} profiled", counts::grouped_count(total)),
+        None => format!("{rows} {unit} profiled"),
     };
     let (status, tone) = match profile.status {
         RunStatus::Queued => ("Profile queued", StatusTone::Info),

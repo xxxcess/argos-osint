@@ -2079,7 +2079,8 @@ pub(crate) fn actors_view(
         .child(
             rune::col()
                 .grow(1.0)
-                .min_w(0.0)
+                // Wrap the actions before the heading gets squeezed into a tall column.
+                .min_w(if compact.is_some() { 180.0 } else { 0.0 })
                 .gap(3.0)
                 .child(task_heading("Actors", kit))
                 .child(quiet(

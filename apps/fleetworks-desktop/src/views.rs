@@ -3559,7 +3559,10 @@ mod tests {
             let mut rt = runtime(Page::Workstation, true, size);
             let mut clock = 0.0;
             rt.frame(clock);
-            assert!(rt.find("backend-mode").is_some());
+            assert!(
+                rt.find("gateway-backend-type-card").is_some(),
+                "missing backend chooser at {size:?}"
+            );
             let elements = rt.elements();
             for (key, label) in [
                 ("backend-mode-local", "Embedded"),

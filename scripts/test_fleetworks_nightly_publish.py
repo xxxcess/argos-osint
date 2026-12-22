@@ -164,3 +164,15 @@ class NightlyRelease(unittest.TestCase):
             self.assertIn(f"needs.build_{job}.outputs.artifact-id", block)
             self.assertIn(f"needs.build_{job}.outputs.sha256", block)
             self.assertNotIn("pattern:", block)
+
+    def test_refresh_follows_each_successful_publisher_independently(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        parent = (workflows / "venture-nightly.yml").read_text()
+        for job in ("linux", "apple", "intel"):
+            self.assertIn(f"  refresh_{job}:\n    needs: publish_{job}\n    permissions: {{}}\n"
+                          "    uses: ./.github/workflows/notify-venture-downloads.yml", parent)
+        notify = (workflows / "notify-venture-downloads.yml").read_text()
+        self.assertIn("github.event_name == 'push'", notify)
+        self.assertIn("github.ref == 'refs/heads/nightly'", notify)
+        self.assertIn("gh workflow run distribute.yml --repo xxxcess/noziro --ref master -f redeploy=false", notify)
+        self.assertNotIn("actions/checkout", notify)

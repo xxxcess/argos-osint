@@ -1,0 +1,31 @@
+name: Refresh Venture downloads
+on:
+  workflow_call:
+    secrets:
+      NOZIRO_DISPATCH_TOKEN:
+        required: true
+permissions: {}
+jobs:
+  refresh:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/nightly' && github.repository == 'xxxcess/argos-osint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    # Delivery failures must not invalidate the reusable native build.
+    continue-on-error: true
+    steps:
+      - name: Request verified distribution on Noziro
+        env:
+          GH_TOKEN: ${{ secrets.NOZIRO_DISPATCH_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Missing NOZIRO_DISPATCH_TOKEN. Scheduled verification remains enabled."
+            exit 1
+          fi
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if gh workflow run distribute.yml --repo xxxcess/noziro --ref master -f redeploy=false; then
+              exit 0
+            fi
+          done
+          echo "::error::Could not request distribution. Check Noziro Actions access."
+          exit 1

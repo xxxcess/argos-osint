@@ -210,3 +210,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ github.sha }}
         run: python3 -IB scripts/fleetworks_nightly_publish.py publish "$RUNNER_TEMP/installer"
+
+  refresh_linux:
+    needs: publish_linux
+    permissions: {}
+    uses: ./.github/workflows/notify-venture-downloads.yml
+    secrets:
+      NOZIRO_DISPATCH_TOKEN: ${{ secrets.NOZIRO_DISPATCH_TOKEN }}
+
+  refresh_apple:
+    needs: publish_apple
+    permissions: {}
+    uses: ./.github/workflows/notify-venture-downloads.yml
+    secrets:
+      NOZIRO_DISPATCH_TOKEN: ${{ secrets.NOZIRO_DISPATCH_TOKEN }}
+
+  refresh_intel:
+    needs: publish_intel
+    permissions: {}
+    uses: ./.github/workflows/notify-venture-downloads.yml
+    secrets:
+      NOZIRO_DISPATCH_TOKEN: ${{ secrets.NOZIRO_DISPATCH_TOKEN }}

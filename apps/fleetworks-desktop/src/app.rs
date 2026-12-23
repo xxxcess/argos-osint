@@ -2161,6 +2161,7 @@ pub(crate) fn venture_action_rail(
         .w(width)
         .min_w(width)
         .h_full()
+        .pb(TOOLBAR_HEIGHT)
         .center()
         .child(material::glass(controls, GlassSurface::Chrome, preferences).backdrop_blur(0.0))
 }

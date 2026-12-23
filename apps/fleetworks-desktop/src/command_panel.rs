@@ -987,7 +987,6 @@ mod tests {
             let search = bounds(&runtime, "workspace-command-trigger");
             let backend = bounds(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
             let bell = bounds(&runtime, "inbox-toggle");
-            let header = bounds(&runtime, "toolbar");
             let tabs = bounds(&runtime, "workspace-navigation");
             let rail = bounds(&runtime, "venture-actions");
             assert!(
@@ -999,7 +998,7 @@ mod tests {
                 "Search overlaps the backend control at {width}"
             );
             assert!((tabs[0] + tabs[2] / 2.0 - width / 2.0).abs() < 1.0);
-            assert!((rail[1] + rail[3] / 2.0 - (height + header[3]) / 2.0).abs() < 1.0);
+            assert!((rail[1] + rail[3] / 2.0 - height / 2.0).abs() < 1.0);
             let x = search[0] + search[2] / 2.0;
             let y = search[1] + search[3] / 2.0;
             runtime.pointer_down(x, y);

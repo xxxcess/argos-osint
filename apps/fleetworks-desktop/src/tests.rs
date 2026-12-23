@@ -287,7 +287,7 @@ fn centered_context_rail_keeps_host_pulse_in_backend_actions() {
         assert!(actions.path.starts_with(&rail.path));
         let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
         let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
-        assert!((center_y(actions.rect) - center_y(rail.rect)).abs() < 0.5);
+        assert!((center_y(actions.rect) - size.1 / 2.0).abs() < 0.5);
         for control in [&bell, &search, &backend] {
             assert!(control.path.starts_with(&actions.path));
             assert!((center_x(control.rect) - center_x(actions.rect)).abs() < 0.5);

@@ -658,9 +658,10 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                             }
                             let app = state.venture.app_mut(Product::Venture);
                             if let Some(preview) = &app.status.preview_installer {
-                                if tx.open_url(&preview.download_url).is_err() {
-                                    app.remedy = Some("Could not open the preview download.");
-                                }
+                                app.remedy = tx
+                                    .open_url(&preview.download_url)
+                                    .err()
+                                    .map(|_| "Could not open the preview download.");
                             }
                         },
                     )

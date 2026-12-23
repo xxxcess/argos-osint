@@ -168,6 +168,20 @@ impl CommandPanel {
 
 impl State {
     fn command_entries(&self) -> Vec<Entry> {
+        if self.startup.active() {
+            return filter(
+                entries(false)
+                    .into_iter()
+                    .filter(|entry| {
+                        matches!(
+                            &entry.command,
+                            Command::SetupGateway | Command::OpenSettings
+                        )
+                    })
+                    .collect(),
+                &self.commands.query.text,
+            );
+        }
         let mut all = if self.commands.query.text.trim().is_empty() {
             Vec::new()
         } else {
@@ -264,14 +278,19 @@ impl State {
 
     /// Open from Cmd/Ctrl+K while keeping the underlying route and its anchors.
     pub(crate) fn open_command_panel(&mut self) {
-        if self.startup.active() || self.has_active_confirmation() {
+        if (self.startup.active() && !self.venture.open)
+            || self.has_active_confirmation()
+            || self.venture_search_blocked()
+        {
             return;
         }
         if !self.settings_window.installed() {
             self.settings_open = false;
         }
         self.workspace_areas_open = false;
+        self.workstation_menu = None;
         self.host_pulse_open = false;
+        self.clear_venture_context_for_search();
         if !self.general_assistant_inline() {
             self.inbox.open = false;
         }
@@ -325,6 +344,9 @@ impl State {
             .clone()
             .unwrap_or_else(|| self.shell_focus_anchor().to_owned());
         self.dismiss_command_panel(tx);
+        if self.venture.open && !matches!(&command, Command::OpenSettings) {
+            self.return_to_workstation(tx);
+        }
         match command {
             Command::Go(route) => self.open_workspace_route(route, tx),
             Command::SetupGateway => self.open_workstation_setup(tx),
@@ -391,8 +413,8 @@ pub(crate) fn view(
     }
     let entries = state.command_entries();
     let search = rune_kit::TextInput::new(&state.commands.query)
-        .label("Search commands")
-        .placeholder("Type to filter")
+        .label("Search Workstation")
+        .placeholder("Search or jump to Workstation data and views")
         .on_edit(|state: &mut State| &mut state.commands.query)
         .on_change(|state: &mut State, _| state.commands.active = 0)
         .on_key(on_field_key)
@@ -474,7 +496,7 @@ pub(crate) fn view(
         .items_start()
         .child(
             rune::col().grow(1.0).child(
-                rune::text("Commands")
+                rune::text("Jump to Workstation")
                     .font(kit.ty.ui_medium.lh(16.0))
                     .color(kit.c.text_base),
             ),
@@ -494,7 +516,7 @@ pub(crate) fn view(
     let mut panel = rune::col()
         .key("command-panel-dialog")
         .role("dialog")
-        .label("Commands")
+        .label("Jump to Workstation")
         .w_full()
         .max_w(460.0)
         .radius(10.0)
@@ -963,16 +985,21 @@ mod tests {
                 element.rect
             };
             let search = bounds(&runtime, "workspace-command-trigger");
-            let pulse = bounds(&runtime, "toolbar-telemetry");
+            let backend = bounds(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
             let bell = bounds(&runtime, "inbox-toggle");
+            let header = bounds(&runtime, "toolbar");
+            let tabs = bounds(&runtime, "workspace-navigation");
+            let rail = bounds(&runtime, "venture-actions");
             assert!(
-                search[1] + search[3] <= bell[1],
-                "Search overlaps Inbox at {width}"
+                bell[1] + bell[3] <= search[1],
+                "Inbox overlaps Search at {width}"
             );
             assert!(
-                bell[1] + bell[3] <= pulse[1],
-                "Inbox overlaps Host Pulse at {width}"
+                search[1] + search[3] <= backend[1],
+                "Search overlaps the backend control at {width}"
             );
+            assert!((tabs[0] + tabs[2] / 2.0 - width / 2.0).abs() < 1.0);
+            assert!((rail[1] + rail[3] / 2.0 - (height + header[3]) / 2.0).abs() < 1.0);
             let x = search[0] + search[2] / 2.0;
             let y = search[1] + search[3] / 2.0;
             runtime.pointer_down(x, y);
@@ -989,6 +1016,48 @@ mod tests {
                 element.key.as_deref() == Some("workspace-command-trigger") && element.focused
             }));
         }
+    }
+
+    #[test]
+    fn home_search_and_backend_disclosure_share_the_workstation_rail() {
+        let mut state = crate::tests::registered_fixture();
+        state.fixture_venture("applications");
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.on_key = crate::app::spec().on_key;
+        runtime.poll = crate::app::spec().poll;
+        runtime.frame(0.0);
+        runtime.frame(0.05);
+        let (x, y) = runtime
+            .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+            .unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(0.1);
+        let (option_x, option_y) = runtime.find("workstation-folder-choose").unwrap();
+        runtime.pointer_move(option_x, option_y);
+        runtime.frame(0.35);
+        assert!(runtime.find("workstation-status-actions").is_some());
+        runtime.pointer_move(80.0, 80.0);
+        runtime.frame(0.6);
+        assert!(runtime.find("workstation-status-actions").is_none());
+
+        let home_rail = runtime.presented("venture-actions").unwrap().0;
+        let (search_x, search_y) = runtime.find("workspace-command-trigger").unwrap();
+        runtime.pointer_down(search_x, search_y);
+        runtime.pointer_up(search_x, search_y);
+        runtime.frame(0.7);
+        assert!(runtime.find("command-panel-dialog").is_some());
+        runtime.update(|state, tx| state.run_command(Command::Go(WorkspaceRoute::Studio), tx));
+        runtime.frame(0.8);
+        runtime.frame(0.9);
+        assert!(!runtime.state.venture.open);
+        assert_eq!(runtime.state.workspace_route(), WorkspaceRoute::Studio);
+        assert_eq!(runtime.presented("venture-actions").unwrap().0, home_rail);
     }
 
     #[test]

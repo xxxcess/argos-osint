@@ -170,7 +170,7 @@ impl State {
             }
         }
 
-        // Host Pulse lives in the shared toolbar. Its read cadence is independent of
+        // Host Pulse belongs to the shared shell. Its read cadence is independent of
         // workspace routing and whether the operator has opened its details.
         if self.scoped_logs.window_focused && self.host_metrics_request.is_none() {
             if now >= self.host_metrics_refresh_at {
@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_toolbar_refreshes_on_tools_with_details_closed_or_open() {
+    async fn host_metrics_refresh_on_tools_with_details_closed_or_open() {
         let (client_stream, mut companion) = tokio::io::duplex(16 * 1024);
         let handshake = tokio::spawn(async move {
             assert!(matches!(
@@ -347,7 +347,10 @@ mod tests {
         }
 
         runtime.frame(0.0);
-        assert!(runtime.find("toolbar-telemetry").is_some());
+        assert!(runtime
+            .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+            .is_some());
+        assert!(runtime.find("toolbar-telemetry").is_none());
         assert!(!runtime.state.host_pulse_open);
         expect_read(&mut companion).await;
         runtime.update(|state, tx| complete_sample(state, tx.clock(), Ok(sample(10.0))));

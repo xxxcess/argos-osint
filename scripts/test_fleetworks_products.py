@@ -1,14 +1,17 @@
 """Packaging contracts with synthetic receipts and an inert ELF fixture."""
 
+import base64
 import json
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 import zipfile
 
 import fleetworks_candidate as candidate
@@ -81,8 +84,9 @@ class ProductTests(unittest.TestCase):
                 products.verify_dependencies("bbk", listing + name + " v1.0.0")
 
     def test_bundle_identity(self):
+        icons = set()
         for product, name in products.PRODUCTS.items():
-            with tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(product=product), tempfile.TemporaryDirectory() as tmp:
                 target = "aarch64-apple-darwin"
                 app = Path(tmp) / candidate.native_bundle_name(target, product=product)
                 executable = products.stage(app, Path(__file__), product, target, "1.2.3", release=False)
@@ -91,12 +95,20 @@ class ProductTests(unittest.TestCase):
                 self.assertEqual(info["CFBundleIdentifier"], products.BUNDLE_IDS[product])
                 self.assertEqual(info["CFBundleExecutable"], name)
                 self.assertEqual(info["CFBundleShortVersionString"], "1.2.3")
+                icon_name = "Fleetworks.icns" if product == "venture" else f"{name}.icns"
+                self.assertEqual(info["CFBundleIconFile"], icon_name)
+                icon = (app / "Contents/Resources" / icon_name).read_bytes()
+                self.assertEqual(icon[:4], b"icns")
+                self.assertEqual(struct.unpack(">I", icon[4:8])[0], len(icon))
+                self.assertNotIn(icon, icons)
+                icons.add(icon)
 
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
                          and shutil.which("readelf"), "requires Linux ELF tools")
     def test_real_archives_contain_only_selected_runtime(self):
+        icons = set()
         for product in ("bbk", "vigil"):
-            with tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(product=product), tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 receipt = products.package(folder, Path("/usr/bin/true"), product, LINUX, "1.0.0", SHA)
                 path = next(folder.glob("*.zip"))
@@ -104,8 +116,22 @@ class ProductTests(unittest.TestCase):
                     files = {i.filename: i.file_size for i in archive.infolist() if not i.is_dir()}
                     self.assertEqual(files, {k: v["bytes"] for k, v in receipt["files"].items()})
                     self.assertEqual(len(files), 3)
-                    self.assertIn(f"bin/fleetworks-{product}", files)
-                    self.assertTrue(all(f"fleetworks-{product}" in key for key in files))
+                    executable = f"fleetworks-{product}"
+                    self.assertIn(f"bin/{executable}", files)
+                    self.assertTrue(all(executable in key for key in files))
+                    entry = archive.read(f"share/applications/{executable}.desktop").decode().splitlines()
+                    self.assertIn(f"Icon={executable}", entry)
+                    self.assertIn(f"StartupWMClass={executable}", entry)
+                    svg = ElementTree.fromstring(archive.read(f"share/icons/hicolor/scalable/apps/{executable}.svg"))
+                    image = svg.find("{http://www.w3.org/2000/svg}image")
+                    url = image.attrib["{http://www.w3.org/1999/xlink}href"]
+                    prefix = "data:image/png;base64,"
+                    self.assertTrue(url.startswith(prefix))
+                    icon = base64.b64decode(url[len(prefix):], validate=True)
+                    self.assertEqual(icon[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack(">II", icon[16:24]), (256, 256))
+                    self.assertNotIn(icon, icons)
+                    icons.add(icon)
                 self.assertEqual(candidate.sha256(path), receipt["packages"][path.name]["sha256"])
 
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"

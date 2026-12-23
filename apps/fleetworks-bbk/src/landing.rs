@@ -6,7 +6,7 @@ use fleetworks_bbk_contracts::{Controller, SessionStatus, Team};
 use fleetworks_launch::{Action, Intent, Product};
 use fleetworks_ui::{
     icons,
-    shell::{self, Destination, Glyph},
+    shell::{self, Glyph},
     theme,
 };
 use rune::{col, row, text, El, Key, Mods, Tx};
@@ -79,17 +79,7 @@ impl State {
         tx.focus("unit-0-0", tx.focus_visible());
     }
 
-    pub(super) fn open_suite_destination(&mut self, destination: Destination, _: &mut Tx) {
-        let action = match destination {
-            Destination::Home => Action::Home,
-            Destination::Workstation => Action::Workstation,
-            Destination::Vigil => Action::OpenVigil,
-            _ => return,
-        };
-        self.request_suite(Product::Venture, action, None);
-    }
-
-    fn request_suite(&mut self, product: Product, action: Action, record: Option<String>) {
+    fn open_settings(&mut self) {
         if self.suite_launching {
             return;
         }
@@ -97,7 +87,12 @@ impl State {
             self.suite_error = Some("Suite workspace unavailable".into());
             return;
         };
-        let intent = match Intent::new(product, instance.workspace(), action, record) {
+        let intent = match Intent::new(
+            Product::Venture,
+            instance.workspace(),
+            Action::Settings,
+            Some("bbk".into()),
+        ) {
             Ok(intent) => intent.returning_to(Product::Bbk),
             Err(error) => {
                 self.suite_error = Some(format!("{error:#}"));
@@ -126,52 +121,21 @@ impl State {
     }
 }
 
-pub(super) fn header(compact: bool) -> El {
-    let accent = shell::gold();
+pub(super) fn header(compact: bool, inset: f32) -> El {
     row()
         .key("bbk-header")
         .w_full()
         .center_y()
         .px(if compact { 15. } else { 22. })
-        .h(if compact { 42. } else { 78. })
-        .gap(10.)
-        .child(
-            rune::icon(&classic_icons::KNIGHT, 25.)
-                .color(accent)
-                .a11y_hidden(),
-        )
-        .child(
-            label("BBK", if compact { 19. } else { 27. }, 740.)
-                .description("Bombs, Banners & Knights"),
-        )
-        .child(rune::el().grow(1.))
-        .child(
-            activate(
-                row().size(48., 44.).center().child(
-                    row()
-                        .size(
-                            if compact { 34. } else { 48. },
-                            if compact { 34. } else { 48. },
-                        )
-                        .center()
-                        .radius(if compact { 9. } else { 14. })
-                        .fill(theme::hex("#151E2C"))
-                        .border(1., theme::hex("#324256"))
-                        .child(
-                            rune::icon(&icons::SETTINGS, if compact { 18. } else { 22. })
-                                .color(theme::hex("#DFE9F4"))
-                                .a11y_hidden(),
-                        ),
-                ),
-                "settings",
-                "Settings",
-                |state, _| {
-                    state.request_suite(Product::Venture, Action::Settings, Some("bbk".into()));
-                    Ok(())
-                },
-            )
-            .help("Settings"),
-        )
+        .pl(inset + 15.)
+        .h(if compact { 46. } else { 68. })
+        .child(rune::el().grow(1.).h_full().window_drag())
+        .child(shell::settings_control::<State>(
+            "settings",
+            false,
+            &theme::kit(),
+            |state, _| state.open_settings(),
+        ))
 }
 
 pub(super) fn label(value: impl Into<String>, size: f32, weight: f32) -> El {

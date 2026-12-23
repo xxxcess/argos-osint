@@ -82,7 +82,6 @@ const TAB_ENTRY_DISTANCE: f32 = 12.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
 pub(crate) const CLOSE_TOGGLE: &str = "inbox-toggle-close";
-pub(crate) const ASSISTANT_TOGGLE: &str = "context-assistant-toggle";
 pub(crate) const CHAT_POPOUT_CLOSE: &str = "inbox-chat-popout-close";
 pub(crate) const WORKSTATION_QA_TRIGGER: &str = "inbox-assistant-workstation-qa";
 const BELL: Icon = Icon {
@@ -875,7 +874,7 @@ impl State {
     }
 
     pub(crate) fn track_inbox_dock_room(&mut self, [_, _, width, height]: [f32; 4], tx: &mut Tx) {
-        let available = width - crate::assistant::MIN_CENTER;
+        let available = width - crate::assistant::MIN_CENTER - crate::app::CONTEXT_RAIL_WIDTH;
         let dock_width = (available >= CONTEXT_DOCK_WIDTH && height >= MIN_DOCK_HEIGHT)
             .then_some(CONTEXT_DOCK_WIDTH);
         if self.inbox.dock_width == dock_width {
@@ -959,14 +958,12 @@ impl State {
 
     pub(crate) fn inbox_focus_return(&self) -> &'static str {
         match self.inbox.focus_return.unwrap_or("inbox-toggle") {
-            "inbox-toggle" | ASSISTANT_TOGGLE if !self.inbox_available() => {
-                crate::views::WORKSTATION_FOLDER_TOGGLE
-            }
+            "inbox-toggle" if !self.inbox_available() => crate::views::WORKSTATION_FOLDER_TOGGLE,
             trigger => trigger,
         }
     }
 
-    pub(crate) fn toggle_context_dock(&mut self, trigger: &'static str, tx: &mut Tx) {
+    fn toggle_context_dock(&mut self, tx: &mut Tx) {
         if self.inbox.open {
             self.collapse_context_dock(tx);
             return;
@@ -979,11 +976,8 @@ impl State {
             return;
         }
         self.host_pulse_open = false;
-        self.reopen_context_dock(trigger);
+        self.reopen_context_dock("inbox-toggle");
         self.inbox.focus_on_open = true;
-        if trigger == ASSISTANT_TOGGLE {
-            self.select_inbox_tab(DrawerTab::Assistant, tx);
-        }
         self.restore_inbox_tab_scroll(tx);
         tx.focus(CLOSE_TOGGLE, tx.by_keys() || tx.focus_visible());
     }
@@ -1506,13 +1500,14 @@ pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         format!("{action}, {unread} unread")
     };
     let toggle = |state: &mut State, tx: &mut Tx| {
-        state.toggle_context_dock("inbox-toggle", tx);
+        state.toggle_context_dock(tx);
     };
-    let bell = IconButton::new(&BELL)
+    let bell = IconButton::new(&icons::INBOX)
         .control_size(ControlSize::ExtraLarge)
         .variant(IconButtonVariant::Ghost)
         .label(label.clone())
         .help(label)
+        .disabled(!state.inbox_available())
         .expanded(state.inbox.open)
         .on_press_tx(toggle)
         .build(kit)
@@ -3682,10 +3677,12 @@ mod tests {
                         .expect("product rail")
                 };
                 let rail_at_rest = rail(&runtime);
+                let actions_at_rest = runtime.presented("venture-actions");
                 click(&mut runtime, "inbox-toggle", 1.0);
                 let panel = runtime.presented("inbox-body").expect("Inbox panel");
                 let tabs = runtime.presented("inbox-tab-strip").expect("Inbox tabs");
                 assert_eq!(rail(&runtime), rail_at_rest);
+                assert_eq!(runtime.presented("venture-actions"), actions_at_rest);
                 runtime.frame(1.3);
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
@@ -3696,7 +3693,12 @@ mod tests {
                     CONTEXT_DOCK_WIDTH
                 };
                 assert!((panel.0[2] - expected_width).abs() < 0.5);
-                assert!((panel.0[0] + panel.0[2] - size.0).abs() < 0.5);
+                let right_edge = if runtime.state.inbox_is_docked() {
+                    size.0 - crate::app::CONTEXT_RAIL_WIDTH
+                } else {
+                    size.0
+                };
+                assert!((panel.0[0] + panel.0[2] - right_edge).abs() < 0.5);
                 assert!(panel.0[1] >= 0.0 && panel.0[1] + panel.0[3] <= size.1 + 0.5);
 
                 let notifications_search = runtime.presented("inbox-filter").unwrap().0;
@@ -3827,12 +3829,11 @@ mod tests {
             assert!(focused(&runtime, CLOSE_TOGGLE));
             assert!(center[2] >= crate::assistant::MIN_CENTER);
             assert!((center[0] + center[2] - panel[0]).abs() < 0.5);
+            assert!((open_bounds[2] - center[2] - CONTEXT_DOCK_WIDTH).abs() < 0.5);
             assert!(
-                (open_bounds[2] - center[2] - CONTEXT_DOCK_WIDTH + crate::app::CONTEXT_RAIL_WIDTH)
-                    .abs()
+                (panel[0] + panel[2] + crate::app::CONTEXT_RAIL_WIDTH - main[0] - main[2]).abs()
                     < 0.5
             );
-            assert!((panel[0] + panel[2] - main[0] - main[2]).abs() < 0.5);
             assert_eq!(page(&runtime).path, before.path);
             assert!((page(&runtime).scrolled[1] - before.scrolled[1]).abs() < 0.5);
 
@@ -3967,7 +3968,8 @@ mod tests {
             for key in [
                 "toolbar",
                 "suite-product-rail",
-                "toolbar-telemetry",
+                "venture-actions",
+                "workspace-command-trigger",
                 "context-rail",
                 "inbox-body",
                 "inbox-filter",
@@ -4675,7 +4677,7 @@ mod tests {
     }
 
     #[test]
-    fn services_tab_shows_jobs_and_readiness_with_metrics_in_the_toolbar() {
+    fn services_tab_shows_jobs_and_readiness_with_metrics_in_the_dock_footer() {
         use fleetworks_contracts::context::ActivityScope;
         use fleetworks_contracts::readiness::ReadinessCheck;
         use fleetworks_contracts::readiness::WorkstationReadiness;
@@ -4790,10 +4792,9 @@ mod tests {
             .find("inbox-service-check-classifier_training")
             .is_none());
         assert!(runtime.find("inbox-services-telemetry").is_none());
-        click(&mut runtime, CLOSE_TOGGLE, 0.6);
-        runtime.frame(0.7);
         click(&mut runtime, "toolbar-telemetry", 0.75);
         assert!(runtime.find("host-pulse-details").is_some());
+        assert!(runtime.state.inbox_is_docked());
         let health = runtime.accessibility_json().to_string();
         for reading in ["CPU · 22.0%", "Memory · 85.0%", "Disk · 95.0%"] {
             assert!(health.contains(reading), "Host Pulse includes {reading}");

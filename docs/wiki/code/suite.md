@@ -10,7 +10,7 @@ The full Nightly build includes Embedded, the target-specific Assistant worker a
 
 ## Workstation and app records
 
-The product rail gives direct access to **Home**, **Workstation**, **BBK** and **Vigil**. Home’s primary action opens Workstation by default and reflects the selected or running standalone application when applicable. **My apps** shows the package covers. **Open Studio** on a product detail opens its authorized Workstation collection. In Vigil, **View in Studio** resolves a specific retained observation in the same registered workspace. Use the standalone BBK and Vigil windows for game controls, scoped monitoring and replay. The shared Inbox and Assistant dock uses Workstation authority for Workstation content and keeps package notices in Venture.
+The Venture product rail gives direct access to **Home**, **Workstation**, **BBK** and **Vigil**. The header centers the active Home or Workstation tabs and uses the same Settings cog as the standalone apps. Home’s primary action opens Workstation by default and reflects the selected or running standalone application when applicable. **My apps** shows the package covers. **Open Studio** on a product detail opens its authorized Workstation collection. In Vigil, **View in Studio** resolves a specific retained observation in the same registered workspace. The standalone BBK and Vigil windows keep their game, monitoring or replay content and the Settings cog. Venture centers **Inbox**, **Search** and the backend control in the right rail. Search jumps to permitted Workstation views and records. Inbox keeps package notices in Venture and uses Workstation authority for Workstation content and Assistant.
 
 ## Local development
 

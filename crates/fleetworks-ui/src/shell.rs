@@ -177,11 +177,6 @@ pub fn product_rail<S: 'static>(
         .h_full()
         .center()
         .fill(hex("#080c13"))
-        .child(
-            avatar(Glyph::Venture, 32.0)
-                .key("brand-mark")
-                .absolute((width - 32.0) / 2.0, 28.0),
-        )
         .child(links)
 }
 
@@ -315,18 +310,6 @@ static PULSE: Icon = Icon {
     body: r#"<path d="M5 19V11M12 19V4M19 19V8" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"#,
 };
 
-static BELL: Icon = Icon {
-    name: "fw-shell-bell",
-    view: 24.0,
-    body: r#"<path d="M6 9a6 6 0 1 1 12 0c0 5 2 6 2 8H4c0-2 2-3 2-8Zm4 11q2 2 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-static SLIDERS: Icon = Icon {
-    name: "fw-shell-sliders",
-    view: 24.0,
-    body: r#"<path d="M3 7h4m4 0h10M3 17h10m4 0h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><g fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="7" r="2.4"/><circle cx="15" cy="17" r="2.4"/></g>"#,
-};
-
 static DOWNLOAD: Icon = Icon {
     name: "fw-shell-download",
     view: 24.0,
@@ -387,8 +370,8 @@ pub fn glyph(kind: Glyph, size: f32, color: Color) -> El {
         Glyph::Applications => &icons::APPS,
         Glyph::Studio => &icons::STUDIO,
         Glyph::HostPulse => &PULSE,
-        Glyph::Inbox => &BELL,
-        Glyph::Settings => &SLIDERS,
+        Glyph::Inbox => &icons::INBOX,
+        Glyph::Settings => &icons::SETTINGS,
         Glyph::Downloads => &DOWNLOAD,
         Glyph::Workstation => &icons::WORKSTATION,
         Glyph::ArrowUpRight => &ARROW,
@@ -402,6 +385,31 @@ pub fn glyph(kind: Glyph, size: f32, color: Color) -> El {
         Glyph::Plus => &icons::PLUS,
     };
     rune::icon(icon, size).color(color).inert().a11y_hidden()
+}
+
+/// Shared top-right Settings control for Venture and its standalone windows.
+pub fn settings_control<S: 'static>(
+    key: &str,
+    active: bool,
+    kit: &Kit,
+    action: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    icon_button(
+        key,
+        "Settings",
+        Glyph::Settings,
+        active,
+        hex("#DFE9F4"),
+        kit,
+        action,
+    )
+    .fill(if active {
+        hex("#26384A")
+    } else {
+        hex("#151E2C")
+    })
+    .border(1.0, hex("#324256"))
+    .hover(hex("#223444"))
 }
 
 /// A fixed hit target in either a rail or header, with native help and keyboard action.

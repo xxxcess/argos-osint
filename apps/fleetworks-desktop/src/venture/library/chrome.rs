@@ -10,14 +10,6 @@ use crate::theme;
 use crate::venture::{Drawer, Tab, PRODUCTS};
 use crate::views;
 
-pub(super) fn edge_width(viewport: f32) -> f32 {
-    if viewport >= 1380.0 {
-        70.0
-    } else {
-        54.0
-    }
-}
-
 pub(super) fn dock_width(viewport: f32) -> f32 {
     if viewport >= 1380.0 {
         308.0
@@ -32,14 +24,7 @@ pub(super) fn close_context(state: &mut State, tx: &mut Tx) {
         if mode == Drawer::Assistant {
             state.inbox.open = false;
         }
-        tx.focus(context_key(mode), tx.by_keys() || tx.focus_visible());
-    }
-}
-
-fn context_key(mode: Drawer) -> &'static str {
-    match mode {
-        Drawer::Inbox => "venture-inbox",
-        Drawer::Assistant => "venture-assistant",
+        tx.focus("venture-inbox", tx.by_keys() || tx.focus_visible());
     }
 }
 
@@ -104,7 +89,7 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             if in_panel {
                 panel_key(mode)
             } else {
-                context_key(mode)
+                "venture-inbox"
             },
             if unread == 0 {
                 "Inbox".into()
@@ -117,7 +102,7 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             if in_panel {
                 panel_key(mode)
             } else {
-                context_key(mode)
+                "venture-inbox"
             },
             "Assistant".into(),
             Glyph::Bot,
@@ -193,41 +178,17 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             .inert()
             .a11y_hidden()
     }));
-    rune::col().items_center().gap(2.0).child(button).child(
-        rune::text(match mode {
-            Drawer::Inbox => "Inbox",
-            Drawer::Assistant => "Assistant",
-        })
-        .font(kit.ty.small)
-        .color(kit.c.text_muted)
-        .a11y_hidden(),
-    )
+    crate::app::venture_action_caption(button, "Inbox", kit)
 }
 
-pub(super) fn context_rail(state: &State, width: f32, kit: &Kit, prefs: ViewPreferences) -> El {
-    rune::col()
-        .key("venture-context-rail")
-        .role("complementary")
-        .label("Venture context")
-        .w(width)
-        .min_w(width)
-        .h_full()
-        .py(8.0)
-        .items_center()
-        .child(rune::el().grow(1.0))
-        .child(
-            rune::col()
-                .items_center()
-                .gap(5.0)
-                .px(5.0)
-                .py(8.0)
-                .radius(18.0)
-                .fill(theme::hex("#131b2b"))
-                .child(context_button(state, Drawer::Inbox, false, kit))
-                .child(context_button(state, Drawer::Assistant, false, kit)),
-        )
-        .child(rune::el().grow(1.0))
-        .child(crate::app::host_pulse(state, kit, prefs))
+pub(super) fn context_rail(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
+    crate::app::venture_action_rail(
+        state,
+        kit,
+        prefs,
+        crate::app::CONTEXT_RAIL_WIDTH,
+        context_button(state, Drawer::Inbox, false, kit),
+    )
 }
 
 pub(super) fn context_panel(
@@ -236,7 +197,7 @@ pub(super) fn context_panel(
     mode: Drawer,
     width: f32,
     kit: &Kit,
-    prefs: ViewPreferences,
+    _prefs: ViewPreferences,
 ) -> El {
     rune::col()
         .key("venture-context-dock")
@@ -323,7 +284,6 @@ pub(super) fn context_panel(
                 .py(7.0)
                 .radius(8.0)
                 .fill(theme::hex("#111a2a"))
-                .child(crate::app::host_pulse(state, kit, prefs))
                 .child(views::quiet(
                     if state.is_local_backend() {
                         "Embedded companion"
@@ -334,47 +294,6 @@ pub(super) fn context_panel(
                     },
                     kit,
                 )),
-        )
-}
-
-pub(super) fn header(
-    state: &State,
-    kit: &Kit,
-    inset: f32,
-    height: f32,
-    destination: Destination,
-) -> El {
-    let (title, glyph) = match destination {
-        Destination::Bbk => ("BBK", Glyph::Bbk),
-        Destination::Vigil => ("Vigil", Glyph::Vigil),
-        _ => ("Venture", Glyph::Applications),
-    };
-    rune::row()
-        .key("venture-header")
-        .gap(10.0)
-        .px(18.0)
-        .pl(inset + 18.0)
-        .center_y()
-        .w_full()
-        .h(if height < 580.0 { 52.0 } else { 68.0 })
-        .child(shell::glyph(glyph, 24.0, destination.accent()))
-        .child(views::task_heading(title, kit))
-        .child(rune::el().grow(1.0).h_full().window_drag())
-        .child(
-            shell::icon_button::<State>(
-                "open-workstation-settings",
-                "Settings",
-                Glyph::Settings,
-                state.settings_open,
-                Destination::Home.accent(),
-                kit,
-                |state, _| {
-                    state.host_pulse_open = false;
-                    state.open_workstation_settings();
-                },
-            )
-            .fill(theme::hex("#151e2d"))
-            .radius(10.0),
         )
 }
 
@@ -390,7 +309,6 @@ pub(super) fn tabs(state: &State, kit: &Kit) -> El {
         .role("navigation")
         .label("Venture")
         .center_y()
-        .px(20.0)
         .gap(6.0)
         .children(
             [

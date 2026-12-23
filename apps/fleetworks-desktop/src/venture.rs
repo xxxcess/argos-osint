@@ -316,6 +316,7 @@ impl State {
         let leave_detail = self.venture.hub.is_some()
             && (tab == Tab::Home || (tab == Tab::Apps && self.venture.tab == Tab::Apps));
         if self.venture.tab != tab || leave_detail {
+            self.workstation_menu = None;
             if leave_detail {
                 self.venture.hub = None;
             }
@@ -327,8 +328,9 @@ impl State {
         }
     }
 
-    fn return_to_workstation(&mut self, tx: &mut Tx) {
+    pub(crate) fn return_to_workstation(&mut self, tx: &mut Tx) {
         self.venture.open = false;
+        self.workstation_menu = None;
         self.host_pulse_open = false;
         self.venture.confirm = None;
         self.venture.review_packs = false;
@@ -345,19 +347,36 @@ impl State {
     }
 
     pub(crate) fn application_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.stop_embedded_confirmation.is_some() || self.startup.distributed_dialog_open() {
+            return false;
+        }
+        if event.is_command('k') && !event.mods.shift && !self.venture_search_blocked() {
+            if !tx.key_repeat() {
+                if self.commands.open {
+                    self.dismiss_command_panel(tx);
+                } else {
+                    self.open_command_panel_from(tx);
+                }
+            }
+            return true;
+        }
         if event.key != Key::Escape {
             return false;
         }
         if tx.key_repeat() {
             return true;
         }
-        if self.host_pulse_open {
+        if self.commands.open {
+            self.dismiss_command_panel(tx);
+        } else if self.host_pulse_open {
             self.host_pulse_open = false;
-            tx.focus("toolbar-telemetry", true);
+            tx.focus(crate::views::WORKSTATION_FOLDER_TOGGLE, true);
         } else if self.venture.review_packs {
             self.cancel_pack_review(tx);
         } else if self.venture.confirm.take().is_some() {
             tx.focus("venture-remove", true);
+        } else if self.dismiss_workstation_actions(tx) {
+            return true;
         } else if self.venture.drawer.is_some() {
             library::dismiss_context(self, tx);
         } else if self.venture.tab == Tab::Downloads {
@@ -384,6 +403,16 @@ impl State {
             self.return_to_workstation(tx);
         }
         true
+    }
+
+    pub(crate) fn venture_search_blocked(&self) -> bool {
+        self.venture.open && (self.venture.review_packs || self.venture.confirm.is_some())
+    }
+
+    pub(crate) fn clear_venture_context_for_search(&mut self) {
+        if self.venture.open {
+            self.venture.drawer = None;
+        }
     }
 
     fn launch_app(&mut self, product: Product, action: Action, record: Option<String>) {
@@ -656,8 +685,16 @@ mod tests {
             for _ in 0..4 {
                 rt.frame(0.016);
             }
+            let open_backend_menu = |rt: &mut Runtime<State>| {
+                let (x, y) = rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.016);
+            };
+            assert!(rt.find("toolbar-telemetry").is_none());
+            open_backend_menu(&mut rt);
             let (x, y) = rt.find("toolbar-telemetry").unwrap();
-            assert!(x > rt.find("open-workstation-settings").unwrap().0 && x < size.0);
+            assert!(x < rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).unwrap().0);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.016);
@@ -680,6 +717,7 @@ mod tests {
             rt.update(|state, _| state.connection.status = ConnectionStatus::Disconnected);
             rt.frame(0.016);
             assert!(rt.find("toolbar-telemetry").is_none());
+            open_backend_menu(&mut rt);
             assert!(rt
                 .accessibility_json()
                 .to_string()

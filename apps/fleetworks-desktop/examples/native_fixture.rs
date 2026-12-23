@@ -1444,6 +1444,7 @@ mod native {
 
     fn toolbar_telemetry_populated(state: &mut State) {
         workstation_status(state);
+        state.fixture_show_connection_actions();
         state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
             cpu_percent: Some(100.0),
             memory_percent: Some(89.0),

@@ -1367,7 +1367,7 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let previous_clock = state.clock;
     state.clock = now;
-    let mut changed = state.poll_venture(tx);
+    let mut changed = state.poll_venture(tx) | state.poll_workstation_menu(now);
     state.poll_vigil(tx);
     state.publish_settings_window();
     if state.startup.active() && !state.setup_gateway && !state.connected() {
@@ -1532,8 +1532,10 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         if state.workspace_areas_open || state.host_pulse_open {
             let focus = if state.workspace_areas_open {
                 "workspace-areas"
-            } else {
+            } else if state.inbox_is_docked() {
                 "toolbar-telemetry"
+            } else {
+                views::WORKSTATION_FOLDER_TOGGLE
             };
             state.workspace_areas_open = false;
             state.host_pulse_open = false;
@@ -1668,23 +1670,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::material::configure_kit(&mut kit, preferences);
     if state.venture.open {
         let library = crate::venture::view(state, cx, &kit, preferences, &mut layers);
-        let header = cx
-            .layout_with("venture-header", |rect| rect[1] + rect[3])
-            .unwrap_or(60.0);
-        host_pulse_overlay(state, header, preferences, &kit, &mut layers);
+        workstation_action_overlays(state, cx, preferences, &kit, &mut layers);
         workstation_settings_fallback(state, cx, &kit, preferences, &mut layers);
+        let [width, height] = cx.layout_size("native-canvas").unwrap_or([640.0, 480.0]);
+        crate::command_panel::view(state, &kit, preferences, width < 960.0, height, &mut layers);
+        views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
         let shell = rune_kit::root(mark_fixture(state, &kit, library), layers);
-        return native_canvas(shell, cx, preferences, true, false);
+        return native_canvas(shell, cx, preferences, false);
     }
     if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
-        return native_canvas(
-            mark_fixture(state, &kit, startup),
-            cx,
-            preferences,
-            false,
-            false,
-        );
+        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
     }
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
     let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
@@ -1713,7 +1709,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .grow(1.0)
         .min_w(0.0)
-        .min_h(0.0);
+        .min_h(0.0)
+        .children(workstation_page_actions(state, &kit));
     let route = state.workspace_route();
     if state.connected() && !gateway_page {
         let scope = match route {
@@ -1743,33 +1740,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         format!("screen-{}", state.page.key())
     };
-    // Keep the dropdown below any confirmation dialog, including when a profile
-    // draft is retained but its editor is not on screen.
-    if !state.commands.open {
-        if let Some(panel) = views::workstation_switcher_options(state, preferences, &kit) {
-            let left = cx
-                .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect[0])
-                .unwrap_or(cx.titlebar_inset() + 50.0)
-                .min((shell_width - 242.0).max(8.0));
-            layers.push(
-                panel
-                    .w(234.0)
-                    .absolute(left, workspace_controls_bottom(cx) + 4.0)
-                    .modal_tx(true, |state: &mut State, tx| {
-                        state.dismiss_workstation_actions(tx);
-                    })
-                    .modal_click_outside(true),
-            );
-        }
-    }
+    workstation_action_overlays(state, cx, preferences, &kit, &mut layers);
     let page_body = views::page(state, cx, &kit, &mut layers);
     crate::analysis_views::published_dialog(state, cx, preferences, &kit, &mut layers);
     if state.page == Page::Brain {
         crate::analysis_views::build::dialog(state, cx, preferences, &kit, &mut layers);
     }
-    // Keep the shell chrome's tint and rim without continuously blurring the backdrop.
-    let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
-
     // Only the content changes identity on navigation. Keep the shell, toolbar and canvas in place.
     let page_transition = if gateway_page {
         let mut transition =
@@ -1884,35 +1860,37 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
 
     let rail_width = chrome_ui::rail_width(shell_width);
-    let base = rune::row()
+    let base = rune::col()
         .key("app-shell")
         .w_full()
         .h_full()
-        .child(chrome_ui::product_rail::<State>(
-            Destination::Workstation,
-            rail_width,
+        .child(venture_shell_header(
+            "toolbar",
+            workstation_tabs(state, &kit),
+            state,
+            cx.titlebar_inset(),
             &kit,
-            State::select_suite_destination,
+            preferences,
         ))
         .child(
-            rune::col()
+            rune::row()
                 .grow(1.0)
                 .min_w(0.0)
-                .h_full()
-                .child(chrome(workstation_header(
-                    state,
+                .min_h(0.0)
+                .child(chrome_ui::product_rail::<State>(
+                    Destination::Workstation,
+                    rail_width,
                     &kit,
-                    (cx.titlebar_inset() - rail_width).max(0.0),
-                )))
-                .child(workstation_controls(state, &kit, preferences))
-                .child(main.h(0.0).grow(1.0)),
+                    State::select_suite_destination,
+                ))
+                .child(main.w(0.0).grow(1.0)),
         );
     let base = mark_fixture(state, &kit, base);
     let shell = rune_kit::root(base, layers).on_layout_tx(|state: &mut State, rect, tx| {
         state.track_inbox_popout_room(rect, tx);
     });
     let analysis = route == WorkspaceRoute::Assistant;
-    native_canvas(shell, cx, preferences, analysis, true)
+    native_canvas(shell, cx, preferences, analysis)
 }
 
 fn workstation_settings_fallback(
@@ -1941,13 +1919,7 @@ fn workstation_settings_fallback(
     }
 }
 
-fn native_canvas(
-    content: El,
-    cx: &Cx<State>,
-    preferences: ViewPreferences,
-    analysis: bool,
-    workstation: bool,
-) -> El {
+fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences, analysis: bool) -> El {
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
     rune::el()
         .key("native-canvas")
@@ -1961,13 +1933,6 @@ fn native_canvas(
             height,
             analysis && !preferences.matte(),
         ))
-        .children(
-            (workstation && !preferences.matte() && width > 620.0).then(|| {
-                chrome_ui::artwork(Glyph::Workstation, width, height)
-                    .absolute(0.0, 0.0)
-                    .opacity(0.19)
-            }),
-        )
         .child(content)
         .on_window_focus(State::log_window_focus)
 }
@@ -1992,57 +1957,50 @@ fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
 
 pub(crate) const CONTEXT_RAIL_WIDTH: f32 = 54.0;
 
-fn workstation_header(state: &State, kit: &rune_kit::Kit, inset: f32) -> El {
-    rune::row()
-        .key("toolbar")
+pub(crate) fn venture_shell_header(
+    key: &'static str,
+    tabs: El,
+    state: &State,
+    titlebar_inset: f32,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let side = (titlebar_inset + 12.0).max(56.0);
+    let drag_space = || rune::el().min_w(side).grow(1.0).h_full().window_drag();
+    let header = rune::row()
+        .key(key)
         .h(TOOLBAR_HEIGHT)
         .min_h(TOOLBAR_HEIGHT)
         .w_full()
-        .pl(inset + 16.0)
-        .pr(12.0)
         .center_y()
-        .gap(9.0)
+        .child(drag_space())
+        .child(tabs)
         .child(
-            chrome_ui::glyph(Glyph::Workstation, 22.0, Destination::Workstation.accent())
-                .a11y_hidden(),
-        )
-        .child(
-            rune::text(Destination::Workstation.label())
-                .font(rune::TextStyle {
-                    size: 23.0,
-                    line_height: 28.0,
-                    ..kit.ty.body_medium
-                })
-                .color(kit.c.text_base),
-        )
-        .child(rune::el().grow(1.0).h_full().window_drag())
-        .child(
-            chrome_ui::icon_button::<State>(
-                "open-workstation-settings",
-                "Settings",
-                Glyph::Settings,
-                state.settings_open,
-                Destination::Workstation.accent(),
-                kit,
-                |state, _| {
-                    state.host_pulse_open = false;
-                    state.open_workstation_settings();
-                },
-            )
-            .fill(theme::hex("#151e2d"))
-            .radius(10.0),
-        )
+            drag_space().child(
+                chrome_ui::settings_control::<State>(
+                    "open-workstation-settings",
+                    state.settings_open,
+                    kit,
+                    |state, tx| {
+                        state.dismiss_workstation_actions(tx);
+                        state.host_pulse_open = false;
+                        state.open_workstation_settings();
+                    },
+                )
+                .pin(None, Some((TOOLBAR_HEIGHT - 44.0) / 2.0), Some(12.0), None),
+            ),
+        );
+    material::glass(header, GlassSurface::Chrome, preferences).backdrop_blur(0.0)
 }
 
-fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
+fn workstation_tabs(state: &State, kit: &Kit) -> El {
     let current = state.workspace_route();
-    let nav = rune::row()
+    rune::row()
         .key("workspace-navigation")
         .role("navigation")
         .label("Workstation areas")
-        .gap(3.0)
+        .gap(4.0)
         .center_y()
-        .flex_wrap()
         .children(
             [
                 (WorkspaceRoute::Today, "Today"),
@@ -2058,14 +2016,18 @@ fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPre
             })
             .expanded(state.workspace_areas_open)
             .focus_selected(WorkspaceRoute::SYSTEM.contains(&current)),
-        );
-    let mut actions = rune::row().gap(3.0).center_y();
+        )
+}
+
+fn workstation_page_actions(state: &State, kit: &Kit) -> Option<El> {
+    let current = state.workspace_route();
+    let mut actions = Vec::new();
     if let Some(point) = state
         .workspace_return
         .as_ref()
         .filter(|point| point.authority == state.origin_revision() && point.route != current)
     {
-        actions = actions.child(chrome_ui::icon_button::<State>(
+        actions.push(chrome_ui::icon_button::<State>(
             "workspace-route-return",
             &format!("Back to {}", point.route.title()),
             Glyph::Back,
@@ -2077,7 +2039,7 @@ fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPre
     }
     if current == WorkspaceRoute::Actors && crate::readiness_cards::actor_catalog_needs_data(state)
     {
-        actions = actions.child(workspace_action_button(
+        actions.push(workspace_action_button(
             crate::seed_wizard::TRIGGER,
             "Seed actors",
             &icons::SEED,
@@ -2087,7 +2049,7 @@ fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPre
         ));
     }
     if state.workspace_can_inspect() {
-        actions = actions.child(
+        actions.push(
             workspace_action_button(
                 "toolbar-inspector",
                 "Inspector",
@@ -2104,33 +2066,15 @@ fn workstation_controls(state: &State, kit: &rune_kit::Kit, preferences: ViewPre
             }),
         );
     }
-    actions = actions
-        .child(views::workstation_switcher(state, preferences, kit))
-        .child(
-            workspace_action_button(
-                "workspace-command-trigger",
-                "Search or jump",
-                &icons::COMMAND,
-                true,
-                kit,
-                State::open_command_panel_from,
-            )
-            .shortcut_hint(if cfg!(target_os = "macos") {
-                "⌘K"
-            } else {
-                "Ctrl+K"
-            }),
-        );
-    rune::row()
-        .key("workspace-controls")
-        .w_full()
-        .px(12.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(nav)
-        .child(rune::el().grow(1.0))
-        .child(actions)
+    (!actions.is_empty()).then(|| {
+        rune::row()
+            .key("workspace-page-actions")
+            .w_full()
+            .px(12.0)
+            .gap(4.0)
+            .justify_end()
+            .children(actions)
+    })
 }
 
 fn workspace_action_button(
@@ -2163,86 +2107,166 @@ fn workspace_action_button(
         })
 }
 
-fn workspace_controls_bottom(cx: &Cx<State>) -> f32 {
-    cx.layout_with("workspace-controls", |rect| rect[1] + rect[3])
-        .unwrap_or(TOOLBAR_HEIGHT + 44.0)
+pub(crate) fn venture_action_caption(control: El, caption: &'static str, kit: &Kit) -> El {
+    rune::col().items_center().child(control).child(
+        rune::text(caption)
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .inert()
+            .a11y_hidden(),
+    )
+}
+
+pub(crate) fn venture_action_rail(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    width: f32,
+    inbox: El,
+) -> El {
+    let search = workspace_action_button(
+        "workspace-command-trigger",
+        "Search",
+        kit.glyph.search,
+        true,
+        kit,
+        State::open_command_panel_from,
+    )
+    .expanded(state.commands.open)
+    .shortcut_hint(if cfg!(target_os = "macos") {
+        "⌘K"
+    } else {
+        "Ctrl+K"
+    });
+    let controls = rune::col()
+        .key("venture-actions")
+        .role("complementary")
+        .label("Venture actions")
+        .padding(4.0)
+        .gap(3.0)
+        .radius(16.0)
+        .items_center()
+        .child(inbox)
+        .child(venture_action_caption(search, "Search", kit))
+        .child(
+            rune::el()
+                .w(36.0)
+                .h(1.0)
+                .fill(theme::divider())
+                .inert()
+                .a11y_hidden(),
+        )
+        .child(views::workstation_switcher(state, preferences, kit));
+    rune::col()
+        .w(width)
+        .min_w(width)
+        .h_full()
+        .center()
+        .child(material::glass(controls, GlassSurface::Chrome, preferences).backdrop_blur(0.0))
 }
 
 fn workstation_context_rail(
     state: &State,
     cx: &Cx<State>,
-    kit: &rune_kit::Kit,
+    kit: &Kit,
     preferences: ViewPreferences,
     dock_width: Option<f32>,
 ) -> El {
-    let width = dock_width.unwrap_or(CONTEXT_RAIL_WIDTH);
-    let rail = rune::col()
+    let mut rail = rune::row()
         .key("context-rail")
         // The dock needs its final viewport before mounting or restoring content.
         .motion(Spring::NONE)
         .transition(Transition::none())
         .instant_changes()
-        .role("complementary")
-        .label("Workstation context")
-        .w(width)
-        .min_w(width)
+        .w(dock_width.unwrap_or(0.0) + CONTEXT_RAIL_WIDTH)
+        .min_w(dock_width.unwrap_or(0.0) + CONTEXT_RAIL_WIDTH)
         .h_full()
-        .min_h(0.0)
-        .items_center();
-    let rail = if let Some(width) = dock_width {
-        rail.child(
-            crate::inbox::dock(state, cx, kit, preferences, width)
-                .h(0.0)
-                .grow(1.0)
-                .animated_changes(),
-        )
-    } else {
-        rail.child(
-            rune::col()
-                .grow(1.0)
-                .items_center()
-                .pt(4.0)
-                .children(
-                    state
-                        .inbox_available()
-                        .then(|| crate::inbox::bell(state, kit, preferences)),
-                )
-                .children(state.inbox_available().then(|| {
-                    chrome_ui::icon_button::<State>(
-                        crate::inbox::ASSISTANT_TOGGLE,
-                        "Assistant",
-                        Glyph::Bot,
-                        false,
-                        Destination::Workstation.accent(),
-                        kit,
-                        |state, tx| state.toggle_context_dock(crate::inbox::ASSISTANT_TOGGLE, tx),
-                    )
-                })),
-        )
-    };
-    let assistant_health = dock_width
-        .filter(|_| state.inbox.tab == crate::inbox::DrawerTab::Assistant)
-        .and_then(|_| state.assistant_health());
-    let footer = rune::row()
-        .center_y()
-        .gap(6.0)
-        .child(host_pulse(state, kit, preferences))
-        .children(dock_width.map(|_| views::quiet(backend_label(state), kit).grow(1.0).min_w(0.0)))
-        .children(assistant_health.map(|health| {
-            rune::text(health.caption())
-                .label(format!("Assistant {}", health.caption()))
-                .font(kit.ty.text_xsmall_medium)
-                .color(health.tone().fg())
-        }));
-    let footer = if dock_width.is_some() {
-        footer
+        .min_h(0.0);
+    if let Some(width) = dock_width {
+        let assistant_health = (state.inbox.tab == crate::inbox::DrawerTab::Assistant)
+            .then(|| state.assistant_health())
+            .flatten();
+        let footer = rune::row()
             .w_full()
             .px(9.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], theme::divider())
-    } else {
-        footer
-    };
-    material::glass(rail.child(footer), GlassSurface::Chrome, preferences).backdrop_blur(0.0)
+            .center_y()
+            .gap(6.0)
+            .child(host_pulse(state, kit, preferences))
+            .child(views::quiet(backend_label(state), kit).grow(1.0).min_w(0.0))
+            .children(assistant_health.map(|health| {
+                rune::text(health.caption())
+                    .label(format!("Assistant {}", health.caption()))
+                    .font(kit.ty.text_xsmall_medium)
+                    .color(health.tone().fg())
+            }));
+        rail = rail.child(
+            material::glass(
+                rune::col()
+                    .w(width)
+                    .min_w(width)
+                    .h_full()
+                    .child(
+                        crate::inbox::dock(state, cx, kit, preferences, width)
+                            .h(0.0)
+                            .grow(1.0)
+                            .animated_changes(),
+                    )
+                    .child(footer),
+                GlassSurface::Chrome,
+                preferences,
+            )
+            .backdrop_blur(0.0),
+        );
+    }
+    rail.child(venture_action_rail(
+        state,
+        kit,
+        preferences,
+        CONTEXT_RAIL_WIDTH,
+        venture_action_caption(crate::inbox::bell(state, kit, preferences), "Inbox", kit),
+    ))
+}
+
+fn workstation_action_overlays(
+    state: &State,
+    cx: &Cx<State>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    layers: &mut Vec<El>,
+) {
+    if state.commands.open || state.has_active_confirmation() || state.settings_modal_open() {
+        return;
+    }
+    const MENU_WIDTH: f32 = 234.0;
+    let [width, height] = cx.layout_size("native-canvas").unwrap_or([640.0, 480.0]);
+    let [x, y, _, h] = cx
+        .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect)
+        .unwrap_or([width - 50.0, height / 2.0, 44.0, 44.0]);
+    if let Some(panel) = views::workstation_switcher_options(state, preferences, kit) {
+        let panel = panel.w(MENU_WIDTH).absolute(
+            (x - MENU_WIDTH - 8.0).max(8.0),
+            (y + h - 166.0).clamp(8.0, (height - 178.0).max(8.0)),
+        );
+        layers.push(
+            if state
+                .workstation_menu
+                .is_some_and(views::WorkstationMenu::pinned)
+            {
+                panel
+                    .modal_tx(true, |state: &mut State, tx| {
+                        state.dismiss_workstation_actions(tx);
+                    })
+                    .modal_click_outside(true)
+            } else {
+                panel
+            },
+        );
+    }
+    let pulse_top = cx
+        .layout_with("toolbar-telemetry", |rect| (rect[1] - 298.0).max(4.0))
+        .unwrap_or((y - 210.0).max(4.0));
+    host_pulse_overlay(state, pulse_top, preferences, kit, layers);
 }
 
 impl State {
@@ -2265,7 +2289,7 @@ impl State {
     }
 }
 
-fn backend_label(state: &State) -> String {
+pub(crate) fn backend_label(state: &State) -> String {
     let backend = if state.is_local_backend() {
         "Embedded"
     } else {
@@ -2315,6 +2339,7 @@ pub(crate) fn host_pulse(state: &State, kit: &rune_kit::Kit, preferences: ViewPr
     let toggle_pulse = |state: &mut State| {
         state.host_pulse_open = !state.host_pulse_open;
         state.workspace_areas_open = false;
+        state.workstation_menu = None;
     };
     let pulse = rune::row()
         .key("toolbar-telemetry")
@@ -2425,7 +2450,11 @@ pub(crate) fn host_pulse_overlay(
         layers.push(
             material::glass(panel, GlassSurface::Overlay, preferences)
                 .pin(None, Some(header + 4.0), Some(10.0), None)
-                .focus_return("toolbar-telemetry")
+                .focus_return(if state.inbox_is_docked() && !state.venture.open {
+                    "toolbar-telemetry"
+                } else {
+                    views::WORKSTATION_FOLDER_TOGGLE
+                })
                 .modal(true, |state: &mut State| state.host_pulse_open = false)
                 .modal_click_outside(true),
         );
@@ -2475,7 +2504,7 @@ fn workspace_overlays(
             ));
         layers.push(
             material::glass(system, GlassSurface::Overlay, preferences)
-                .absolute(left, workspace_controls_bottom(cx) + 4.0)
+                .absolute(left, workspace_header_bottom(cx) + 4.0)
                 .radius(12.0)
                 .focus_return("workspace-areas")
                 .modal_tx(true, |state: &mut State, tx| {
@@ -2485,10 +2514,6 @@ fn workspace_overlays(
                 .modal_click_outside(true),
         );
     }
-    let pulse_top = cx
-        .layout_with("toolbar-telemetry", |rect| (rect[1] - 298.0).max(4.0))
-        .unwrap_or_else(|| workspace_header_bottom(cx));
-    host_pulse_overlay(state, pulse_top, preferences, kit, layers);
     if state.workspace_shortcuts_open {
         let content = rune::col()
             .gap(8.0)

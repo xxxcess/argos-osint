@@ -18,6 +18,7 @@ use rune::Key;
 use rune::Mods;
 use rune::ScrollSpec;
 use rune::Transition;
+use rune::Tx;
 use rune_kit::Collapsible;
 use rune_kit::Dialog;
 use rune_kit::Kit;

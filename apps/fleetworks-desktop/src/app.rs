@@ -37,6 +37,7 @@ use rune_kit::shell::SidebarRow;
 use rune_kit::shell::TOOLBAR_HEIGHT;
 use rune_kit::Button;
 use rune_kit::ButtonVariant;
+use rune_kit::Kit;
 
 use crate::accessibility::Accessibility;
 use crate::accessibility::ViewPreferences;

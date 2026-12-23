@@ -54,6 +54,24 @@ class TrainingTests(unittest.TestCase):
         passed = dict(available=80, useful=[30, 30], unsupported=0)
         self.assertTrue(all(gates(passed, [None] * 4, [1., 2.]).values()))
 
+    def test_reusing_inputs_preserves_seeded_fits(self):
+        import numpy as np
+        from train_policy import LENSES, _fit_batch, batch, fit_seeded
+
+        cases = [dict(examples=[
+            dict(input=dict(fields=dict(lens=lens, columns=[[0.5] * 12], pairs=[[0.2] * 4]),
+                            context=[0.0] * 5, evidence=[0.0] * 8), useful=label)
+            for lens in LENSES for label in (True, False)
+        ])]
+        inputs = batch(cases)
+        for array in (*inputs[0], *inputs[1], *inputs[2:]):
+            array.flags.writeable = False
+        for seed in (42, 137):
+            expected = fit_seeded(cases, seed=seed, batch_size=4)
+            actual = _fit_batch(inputs, seed=seed, batch_size=4)
+            for key in expected:
+                np.testing.assert_array_equal(actual[key], expected[key])
+
 
 if __name__ == '__main__':
     unittest.main()

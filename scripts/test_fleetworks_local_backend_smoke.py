@@ -32,6 +32,23 @@ from fleetworks_local_backend_smoke import (
 
 
 class LocalBackendSmokeTests(unittest.TestCase):
+    def test_short_reads_preserve_frame_boundaries_and_observer_bytes(self):
+        class Fragmented(io.BytesIO):
+            def read(self, size):
+                return super().read(min(size, 3))
+
+        message = {"value": "東京"}
+        wire = encode_frame(message)
+        upload = smoke.encode_upload_frame(message, b"data")
+        stream = Fragmented(wire + wire + upload)
+        self.assertEqual(read_frame(stream), message)
+        self.assertEqual(smoke.read_wire_frame(stream), (wire, message))
+        self.assertEqual(smoke.read_wire_frame(stream, allow_upload=True), (upload, message))
+        self.assertIsNone(read_frame(stream))
+        for broken in (wire[:3], wire[:-1], upload):
+            with self.assertRaises(ValueError):
+                read_frame(Fragmented(broken))
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

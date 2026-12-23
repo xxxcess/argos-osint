@@ -64,9 +64,12 @@ def read(path):
 
 
 def fit_seeded(train_cases, *, seed, batch_size=2048):
+    return _fit_batch(batch(train_cases), seed=seed, batch_size=batch_size)
+
+
+def _fit_batch(data, *, seed, batch_size):
     """Deterministic Adam on binary cross entropy with an explicit predeclared seed."""
     rng = np.random.default_rng(seed)
-    data = batch(train_cases)
     groups = []
     if batch_size is not None:
         for i in range(len(LENSES)):
@@ -160,10 +163,10 @@ def training_targets(cases):
     return targets, ambiguous
 
 
-def fit_one_seed(path, seed_out, trainer, data, digest, targets, ambiguous, counts,
+def fit_one_seed(path, seed_out, trainer, data, digest, train_batch, proposals, ambiguous, counts,
                  cal, test_batch, available_by_lens, seed):
     seed_out.mkdir(parents=True, exist_ok=True)
-    params = fit_seeded(targets, seed=seed, batch_size=2048)
+    params = _fit_batch(train_batch, seed=seed, batch_size=2048)
     logits = forward(params, cal)
     threshold = []
     for i in range(len(LENSES)):
@@ -185,12 +188,12 @@ def fit_one_seed(path, seed_out, trainer, data, digest, targets, ambiguous, coun
     report = dict(generator=VERSION, seed=seed, partitions=PARTITIONS, fixtures_sha256=digest,
                   research_sha256=checkpoint, threshold=threshold, test=result,
                   ambiguous_training_positives=ambiguous,
-                  training_cases_with_proposals=sum(bool(c['examples']) for c in data['train']),
+                  training_cases_with_proposals=proposals,
                   training_examples={f'{lens}_{ok}': n for (lens, ok), n in sorted(counts.items())},
                   conditional_test_selection=conditional, checks=checks, qualified=False)
     if all(checks.values()):
         artifact = dict(schema='profile-bottom-k-v2', sample_rows=256, fixtures_sha256=digest,
-                        training_cases=len(data['train']), held_out_cases=len(data['test']),
+                        training_cases=PARTITIONS['train'], held_out_cases=len(data['test']),
                         useful=result['useful'], unsupported=result['unsupported'],
                         available=result['available'], threshold=threshold[0],
                         link_threshold=threshold[1], probes=probes)
@@ -226,9 +229,13 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
         raise ValueError('seeds must be a non-empty sequence of unique integers')
     data, digest = read(path)
     out.mkdir(parents=True, exist_ok=False)
-    targets, ambiguous = training_targets(data['train'])
+    # Only the numeric inputs are shared. Each seed gets fresh RNG and Adam state.
+    targets, ambiguous = training_targets(data.pop('train'))
+    proposals = sum(bool(c['examples']) for c in targets)
     counts = Counter((item['input']['fields']['lens'], item['useful'])
                      for row in targets for item in row['examples'])
+    train_batch = batch(targets)
+    del targets
     cal = batch(data['calibration'])
     test_batch = batch(data['test'])
     available_by_lens = Counter(e['input']['fields']['lens'] for case in data['test']
@@ -237,7 +244,7 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
     if len(seeds) == 1:
         seed = seeds[0]
         report = fit_one_seed(
-            path, out, trainer, data, digest, targets, ambiguous, counts,
+            path, out, trainer, data, digest, train_batch, proposals, ambiguous, counts,
             cal, test_batch, available_by_lens, seed,
         )
         seed_run = dict(
@@ -268,7 +275,7 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
     for seed in seeds:
         seed_dir = out / f'seed-{seed}'
         seed_report = fit_one_seed(
-            path, seed_dir, trainer, data, digest, targets, ambiguous, counts,
+            path, seed_dir, trainer, data, digest, train_batch, proposals, ambiguous, counts,
             cal, test_batch, available_by_lens, seed,
         )
         write(seed_dir / 'qualification.json', seed_report)

@@ -181,8 +181,11 @@ def encode_upload_frame(envelope, chunk):
 
 
 def _read_exact(stream, count):
-    chunks = []
-    remaining = count
+    first = stream.read(count)
+    if not first or len(first) == count:
+        return first or b""
+    chunks = [first]
+    remaining = count - len(first)
     while remaining > 0:
         chunk = stream.read(remaining)
         if not chunk:
@@ -194,6 +197,14 @@ def _read_exact(stream, count):
 
 def read_wire_frame(stream, *, max_bytes=MAX_IPC_FRAME_BYTES, allow_upload=False):
     """Read one bounded v2 frame and return the original wire bytes and metadata."""
+    parts = _read_frame_parts(stream, max_bytes=max_bytes, allow_upload=allow_upload)
+    if parts is None:
+        return None
+    header, payload, metadata = parts
+    return header + payload, metadata
+
+
+def _read_frame_parts(stream, *, max_bytes, allow_upload):
     header = _read_exact(stream, 4)
     if not header:
         return None
@@ -219,12 +230,13 @@ def read_wire_frame(stream, *, max_bytes=MAX_IPC_FRAME_BYTES, allow_upload=False
         metadata = payload[4:4 + metadata_length]
     else:
         metadata = payload
-    return header + payload, json.loads(metadata)
+    return header, payload, json.loads(metadata)
 
 
 def read_frame(stream, *, max_bytes=MAX_IPC_FRAME_BYTES):
-    frame = read_wire_frame(stream, max_bytes=max_bytes)
-    return frame[1] if frame is not None else None
+    # Only forwarding observers need a second copy of the full wire frame.
+    parts = _read_frame_parts(stream, max_bytes=max_bytes, allow_upload=False)
+    return parts[2] if parts is not None else None
 
 
 def spawn_ipc_child(command, **options):

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from fleetworks_csv_oracle import inspect_fixture, write_fixture
+from fleetworks_csv_oracle import HEADER, ROW_SIZES, csv_bytes, inspect_fixture, make_record, write_fixture
 
 
 class CsvOracleTests(unittest.TestCase):
@@ -36,6 +36,16 @@ class CsvOracleTests(unittest.TestCase):
         self.assertEqual(report["accepted_rows"], len(rows))
         self.assertEqual(report["rejected_rows"], 0)
         self.assertEqual(report["rejected_lines"], [])
+
+    def test_repeated_rows_match_individually_encoded_records(self):
+        header = csv_bytes(HEADER)
+        expected = header + b"".join(
+            make_record(i + 1, size, len(header))
+            for i, size in enumerate(ROW_SIZES * 12)
+        )
+        path = self.root / "repeated.csv"
+        write_fixture(path, len(expected))
+        self.assertEqual(path.read_bytes(), expected)
 
     def test_wrong_width_final_record_rejects_all_rows(self):
         valid_path = self.root / "valid.csv"

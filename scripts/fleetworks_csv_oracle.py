@@ -48,6 +48,9 @@ def write_fixture(path: Path, size: int, *, malformed: bool = False) -> None:
     if not minimum <= size <= MAX_FIXTURE_BYTES:
         raise ValueError(f"fixture size must be between {minimum} and {MAX_FIXTURE_BYTES} bytes")
 
+    # Interior rows repeat the same quoted note and padding. Keep the UTF-8
+    # boundary row and variable-length tail on the full writer path.
+    suffixes = {}
     with path.open("xb") as fixture:
         fixture.write(header)
         remaining = size - len(header)
@@ -56,7 +59,15 @@ def write_fixture(path: Path, size: int, *, malformed: bool = False) -> None:
             target = ROW_SIZES[(number - 1) % len(ROW_SIZES)]
             # Use the tail as padding instead of creating an undersized record.
             record_size = remaining if remaining <= target + ROW_SIZES[1] else target
-            record = make_record(number, record_size, len(header))
+            if number == 1 or record_size == remaining:
+                record = make_record(number, record_size, len(header))
+            else:
+                identifier = f"item-{number:07d}".encode("ascii")
+                key = ((number - 1) % len(NOTES), record_size, len(identifier))
+                if key not in suffixes:
+                    template = make_record(number, record_size, len(header))
+                    suffixes[key] = template[len(identifier):]
+                record = identifier + suffixes[key]
             if malformed and record_size == remaining:
                 # The final field is empty. Remove its separator without
                 # changing the file length or introducing a quoting error.

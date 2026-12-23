@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -85,12 +86,16 @@ def parse_profiles(sizes, scales):
 
 
 def bounded_bytes(path, limit):
-    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= limit:
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"Missing artifact: {path.name}") from exc
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
         raise ValueError(f"Missing, empty or oversized artifact: {path.name}")
     with path.open("rb") as source:
-        value = source.read(limit + 1)
-    if len(value) > limit:
-        raise ValueError(f"Artifact byte bound exceeded: {path.name}")
+        value = source.read(info.st_size + 1)
+    if len(value) != info.st_size:
+        raise ValueError(f"Artifact size changed during read: {path.name}")
     return value
 
 
@@ -215,18 +220,23 @@ def png_dimensions(path):
 
 
 def tree_keys(value):
-    keys, pending, count = set(), [value], 0
+    # json.loads produces plain dicts and lists. Count all children, but only
+    # enqueue containers, so scalar attributes never need a second visit.
+    keys, pending, count = set(), [value], 1
     while pending:
         item = pending.pop()
-        count += 1
-        if count > 200000:
-            raise ValueError("Fixture tree node budget exceeded")
-        if isinstance(item, dict):
+        if type(item) is dict:
             if isinstance(item.get("key"), str):
                 keys.add(item["key"])
-            pending.extend(item.values())
-        elif isinstance(item, list):
-            pending.extend(item)
+            children = item.values()
+        elif type(item) is list:
+            children = item
+        else:
+            continue
+        count += len(children)
+        if count > 200000:
+            raise ValueError("Fixture tree node budget exceeded")
+        pending.extend(child for child in children if type(child) is dict or type(child) is list)
     return keys
 
 

@@ -33,6 +33,28 @@ def png(width, height):
 
 
 class ProductCaptureTests(unittest.TestCase):
+    def test_nested_keys_and_scalar_node_budget(self):
+        tree = {"key": "root", "items": [[{"key": "child"}, {"key": 42}], True]}
+        self.assertEqual(native.tree_keys(tree), {"root", "child"})
+        self.assertEqual(native.tree_keys([None] * 199999), set())
+        with self.assertRaisesRegex(ValueError, "node budget"):
+            native.tree_keys([[None] * 199999])
+
+    def test_bounded_read_rejects_symlink_and_size_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tree.json"
+            path.write_bytes(b"{}")
+            link = path.with_suffix(".link")
+            link.symlink_to(path)
+            with self.assertRaises(ValueError):
+                native.bounded_bytes(link, 4)
+            info = path.lstat()
+            for data in (b"0", b"[0]"):
+                path.write_bytes(data)
+                with mock.patch.object(Path, "lstat", return_value=info):
+                    with self.assertRaisesRegex(ValueError, "size changed"):
+                        native.bounded_bytes(path, 4)
+
     def test_requires_all_views_and_rejects_live_replay_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

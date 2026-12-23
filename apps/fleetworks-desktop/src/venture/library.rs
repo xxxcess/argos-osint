@@ -635,6 +635,38 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 kit,
             ));
         }
+        if let Some(preview) = app
+            .status
+            .preview_installer
+            .as_ref()
+            .filter(|_| app.busy.is_none() && !app.paused)
+        {
+            let version = preview
+                .version
+                .split_once(".g")
+                .map_or(preview.version.as_str(), |(build, _)| build);
+            row = row
+                .child(views::quiet(format!("Manual install · {version}"), kit))
+                .child(
+                    button::<State>(
+                        "venture-preview-installer",
+                        "Download preview installer",
+                        kit,
+                        |state, tx| {
+                            if state.fixture {
+                                return;
+                            }
+                            let app = state.venture.app_mut(Product::Venture);
+                            if let Some(preview) = &app.status.preview_installer {
+                                if tx.open_url(&preview.download_url).is_err() {
+                                    app.remedy = Some("Could not open the preview download.");
+                                }
+                            }
+                        },
+                    )
+                    .self_start(),
+                );
+        }
         if app.paused {
             row = row.child(
                 rune::row()

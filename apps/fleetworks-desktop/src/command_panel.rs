@@ -1043,7 +1043,8 @@ mod tests {
         runtime.frame(0.35);
         assert!(runtime.find("workstation-status-actions").is_some());
         runtime.pointer_move(80.0, 80.0);
-        runtime.frame(0.6);
+        runtime.frame(0.01);
+        runtime.frame(0.2);
         assert!(runtime.find("workstation-status-actions").is_none());
 
         let home_rail = runtime.presented("venture-actions").unwrap().0;

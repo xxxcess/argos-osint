@@ -1148,9 +1148,7 @@ impl State {
 
     fn restore_inbox_tab_scroll(&self, tx: &mut Tx) {
         match self.inbox.tab {
-            DrawerTab::Services => {
-                tx.scroll_to_y(SERVICES_SCROLL, self.inbox.services_scroll.get())
-            }
+            DrawerTab::Services => self.restore_inbox_services_scroll(tx),
             DrawerTab::Assistant if self.shows_assistant_thread_list() => {
                 self.restore_inbox_assistant_list_scroll(tx);
             }
@@ -1161,6 +1159,18 @@ impl State {
         }
         if self.inline_inbox_transcript_visible() {
             self.restore_inbox_transcript_scroll(tx);
+        }
+    }
+
+    pub(crate) fn restore_inbox_services_scroll(&self, tx: &mut Tx) {
+        tx.scroll_to_y(SERVICES_SCROLL, self.inbox.services_scroll.get());
+    }
+
+    fn close_inbox_for_service_details(&mut self, tx: &mut Tx) {
+        self.close_inbox(tx);
+        if self.venture.open {
+            self.clear_venture_context();
+            self.return_to_workstation(tx);
         }
     }
 
@@ -2052,7 +2062,7 @@ fn services_panel(
                     .radius(8.0)
                     .hover(hover_fill)
                     .on_press_tx(move |state: &mut State, tx| {
-                        state.close_inbox(tx);
+                        state.close_inbox_for_service_details(tx);
                         state.open_job(&job_id);
                     })
                     .on_key(move |state: &mut State, event, tx| {
@@ -2060,7 +2070,7 @@ fn services_panel(
                             || matches!(&event.key, rune::Key::Text(text) if text == " ");
                         if activate && event.mods == rune::Mods::default() {
                             if !tx.key_repeat() {
-                                state.close_inbox(tx);
+                                state.close_inbox_for_service_details(tx);
                                 state.open_job(&job_id_key);
                             }
                             return true;
@@ -2157,7 +2167,7 @@ fn services_panel(
                     .radius(8.0)
                     .hover(hover_fill)
                     .on_press_tx(move |state: &mut State, tx| {
-                        state.close_inbox(tx);
+                        state.close_inbox_for_service_details(tx);
                         state.open_readiness_notice(check_id, tx);
                     })
                     .on_key(move |state: &mut State, event, tx| {
@@ -2165,7 +2175,7 @@ fn services_panel(
                             || matches!(&event.key, rune::Key::Text(text) if text == " ");
                         if activate && event.mods == rune::Mods::default() {
                             if !tx.key_repeat() {
-                                state.close_inbox(tx);
+                                state.close_inbox_for_service_details(tx);
                                 state.open_readiness_notice(check_id, tx);
                             }
                             return true;
@@ -2219,6 +2229,46 @@ pub(crate) fn notification_search(state: &State) -> rune_kit::TextInput {
         .label("Filter notifications")
         .placeholder("Search Inbox")
         .on_edit(|state: &mut State| &mut state.inbox.query)
+}
+
+fn services_search(state: &State) -> rune_kit::TextInput {
+    rune_kit::TextInput::new(&state.inbox.services_query)
+        .label("Filter jobs and services")
+        .placeholder("Filter jobs & services…")
+        .on_edit(|state: &mut State| &mut state.inbox.services_query)
+}
+
+fn active_service_jobs(state: &State) -> Vec<&ActivityJob> {
+    state
+        .scoped_jobs
+        .iter_rows()
+        .filter(|row| job_is_active(&row.state))
+        .collect()
+}
+
+pub(crate) fn services_view(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    let filter = services_search(state)
+        .build(kit)
+        .key("inbox-services-filter")
+        .w_full();
+    rune::col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            rune::col()
+                .w_full()
+                .px(14.0)
+                .pt(8.0)
+                .pb(4.0)
+                .child(material::glass_control(filter, preferences)),
+        )
+        .child(services_panel(
+            state,
+            kit,
+            preferences,
+            active_service_jobs(state),
+        ))
 }
 
 pub(crate) fn notification_rows(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
@@ -2278,21 +2328,11 @@ fn body(
     layout: DrawerLayout,
 ) -> El {
     let inbox = &state.inbox;
-    let active_jobs: Vec<_> = state
-        .scoped_jobs
-        .iter_rows()
-        .filter(|row| job_is_active(&row.state))
-        .collect();
+    let active_jobs = active_service_jobs(state);
     let active_job_count = active_jobs.len();
     let filter = match inbox.tab {
         DrawerTab::Notifications => Some((notification_search(state), "inbox-filter")),
-        DrawerTab::Services => Some((
-            rune_kit::TextInput::new(&inbox.services_query)
-                .label("Filter jobs and services")
-                .placeholder("Filter jobs & services…")
-                .on_edit(|state: &mut State| &mut state.inbox.services_query),
-            "inbox-services-filter",
-        )),
+        DrawerTab::Services => Some((services_search(state), "inbox-services-filter")),
         DrawerTab::Assistant => None,
     }
     .map(|(input, key)| {

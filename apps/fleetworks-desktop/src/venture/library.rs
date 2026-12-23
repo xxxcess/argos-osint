@@ -949,9 +949,19 @@ pub(crate) fn view(
         let body = match mode {
             Drawer::Inbox => views::scroll(inbox(state, kit, prefs), "venture-context-content"),
             Drawer::Assistant => assistant(state, cx, kit, prefs),
+            Drawer::Services if state.inbox_available() => {
+                crate::inbox::services_view(state, kit, prefs)
+            }
+            Drawer::Services => views::scroll(
+                rune::col().child(views::quiet(
+                    "Connect Workstation to see service health.",
+                    kit,
+                )),
+                "venture-context-content",
+            ),
         };
         let dock_width = chrome::dock_width(width);
-        let context = chrome::context_panel(state, body, mode, dock_width, kit, prefs);
+        let context = chrome::context_panel(state, body, mode, dock_width, kit);
         if width >= 960.0 {
             context_width += dock_width;
             edge = Some(context);

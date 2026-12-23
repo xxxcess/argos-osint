@@ -290,7 +290,7 @@ impl State {
         self.workspace_areas_open = false;
         self.workstation_menu = None;
         self.host_pulse_open = false;
-        self.clear_venture_context_for_search();
+        self.clear_venture_context();
         if !self.general_assistant_inline() {
             self.inbox.open = false;
         }

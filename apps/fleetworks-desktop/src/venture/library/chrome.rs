@@ -1,5 +1,6 @@
 //! Venture navigation and context controls. Workspace and package operations stay in State.
 
+use fleetworks_ui::icons;
 use fleetworks_ui::shell::{self, Destination, Glyph};
 use fleetworks_ui::ViewPreferences;
 use rune::{El, Key, Mods, Tx};
@@ -9,6 +10,8 @@ use crate::app::State;
 use crate::theme;
 use crate::venture::{Drawer, Tab, PRODUCTS};
 use crate::views;
+
+const CONTEXT_TABS: [Drawer; 3] = [Drawer::Inbox, Drawer::Assistant, Drawer::Services];
 
 pub(super) fn dock_width(viewport: f32) -> f32 {
     if viewport >= 1380.0 {
@@ -32,17 +35,18 @@ fn panel_key(mode: Drawer) -> &'static str {
     match mode {
         Drawer::Inbox => "venture-context-inbox",
         Drawer::Assistant => "venture-context-assistant",
+        Drawer::Services => "venture-context-services",
     }
 }
 
-fn toggle_context(state: &mut State, mode: Drawer, tx: &mut Tx) {
+fn toggle_context(state: &mut State, tx: &mut Tx) {
     if state.venture.confirm.is_some() || state.venture.review_packs {
         return;
     }
-    if state.venture.drawer == Some(mode) {
+    if state.venture.drawer.is_some() {
         close_context(state, tx);
     } else {
-        switch_context(state, mode, tx);
+        switch_context(state, Drawer::Inbox, tx);
         tx.focus("venture-drawer-close", tx.by_keys() || tx.focus_visible());
     }
 }
@@ -61,8 +65,11 @@ fn switch_context(state: &mut State, mode: Drawer, tx: &mut Tx) {
         } else {
             state.open_general_assistant_route(tx);
         }
-    } else if mode == Drawer::Inbox {
+    } else {
         state.inbox.open = false;
+        if mode == Drawer::Services {
+            state.restore_inbox_services_scroll(tx);
+        }
     }
 }
 
@@ -82,42 +89,46 @@ pub(super) fn unread_notices(state: &State) -> usize {
     applications + workstation
 }
 
-fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El {
+fn context_tab(state: &State, mode: Drawer, kit: &Kit) -> El {
     let unread = unread_notices(state);
-    let (key, label, glyph) = match mode {
-        Drawer::Inbox => (
-            if in_panel {
-                panel_key(mode)
-            } else {
-                "venture-inbox"
-            },
-            if unread == 0 {
-                "Inbox".into()
-            } else {
-                format!("Inbox · {unread} unread")
-            },
-            Glyph::Inbox,
-        ),
-        Drawer::Assistant => (
-            if in_panel {
-                panel_key(mode)
-            } else {
-                "venture-inbox"
-            },
-            "Assistant".into(),
-            Glyph::Bot,
-        ),
-    };
     let active = state.venture.drawer == Some(mode);
-    if in_panel {
-        let caption = match (mode, unread) {
-            (Drawer::Inbox, count) if count > 0 => format!("Inbox · {count}"),
-            (Drawer::Inbox, _) => "Inbox".into(),
-            (Drawer::Assistant, _) => "Assistant".into(),
-        };
-        let tab = fleetworks_ui::button::<State>(key, &caption, kit, move |state, tx| {
+    let key = panel_key(mode);
+    let label = match mode {
+        Drawer::Inbox if unread > 0 => format!("Inbox · {unread} unread"),
+        Drawer::Inbox => "Inbox".into(),
+        Drawer::Assistant => "Assistant".into(),
+        Drawer::Services => "Services".into(),
+    };
+    let caption = if mode == Drawer::Inbox && unread > 0 {
+        format!("Inbox · {unread}")
+    } else {
+        label.clone()
+    };
+    let tab = if mode == Drawer::Services {
+        rune::row()
+            .key(key)
+            .size(36.0, 32.0)
+            .min_w(36.0)
+            .radius(8.0)
+            .center()
+            .focusable(true)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .hover(kit.c.layer_03)
+            .help("Services")
+            .on_press_tx(move |state: &mut State, tx| switch_context(state, mode, tx))
+            .child(
+                rune::icon(&icons::SERVER, 14.0)
+                    .color(kit.c.icon_base)
+                    .a11y_hidden(),
+            )
+    } else {
+        fleetworks_ui::button::<State>(key, &caption, kit, move |state, tx| {
             switch_context(state, mode, tx);
         })
+        .grow(1.0)
+        .min_w(0.0)
+    };
+    let tab = tab
         .role("tab")
         .label(label)
         .tab_index(if active { 0 } else { -1 })
@@ -127,12 +138,14 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
                 return false;
             }
             let next = match &event.key {
-                Key::Left | Key::Right => match mode {
-                    Drawer::Inbox => Drawer::Assistant,
-                    Drawer::Assistant => Drawer::Inbox,
-                },
+                Key::Left | Key::Right => {
+                    let index = mode as usize;
+                    let len = CONTEXT_TABS.len();
+                    let offset = if event.key == Key::Left { len - 1 } else { 1 };
+                    CONTEXT_TABS[(index + offset) % len]
+                }
                 Key::Home => Drawer::Inbox,
-                Key::End => Drawer::Assistant,
+                Key::End => Drawer::Services,
                 Key::Enter => {
                     if !tx.key_repeat() {
                         switch_context(state, mode, tx);
@@ -150,26 +163,33 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             switch_context(state, next, tx);
             tx.focus(panel_key(next), tx.focus_visible());
             true
-        })
-        .grow(1.0)
-        .min_w(0.0);
-        return if active {
-            tab.fill(Destination::Home.accent().alpha(0.16))
-        } else {
-            tab
-        };
+        });
+    if active {
+        tab.fill(Destination::Home.accent().alpha(0.16))
+    } else {
+        tab
     }
+}
+
+pub(super) fn context_rail(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
+    let unread = unread_notices(state);
+    let label = if unread == 0 {
+        "Inbox".to_owned()
+    } else {
+        format!("Inbox · {unread} unread")
+    };
+    let expanded = state.venture.drawer.is_some();
     let button = shell::icon_button::<State>(
-        key,
+        "venture-inbox",
         &label,
-        glyph,
-        active,
+        Glyph::Inbox,
+        expanded,
         Destination::Home.accent(),
         kit,
-        move |state, tx| toggle_context(state, mode, tx),
+        toggle_context,
     )
-    .expanded(active)
-    .children((mode == Drawer::Inbox && unread > 0).then(|| {
+    .expanded(expanded)
+    .children((unread > 0).then(|| {
         rune::el()
             .absolute(32.0, 7.0)
             .size(8.0, 8.0)
@@ -178,33 +198,23 @@ fn context_button(state: &State, mode: Drawer, in_panel: bool, kit: &Kit) -> El 
             .inert()
             .a11y_hidden()
     }));
-    crate::app::venture_action_caption(button, "Inbox", kit)
-}
-
-pub(super) fn context_rail(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
     crate::app::venture_action_rail(
         state,
         kit,
         prefs,
         crate::app::CONTEXT_RAIL_WIDTH,
-        context_button(state, Drawer::Inbox, false, kit),
+        crate::app::venture_action_caption(button, "Inbox", kit),
     )
 }
 
-pub(super) fn context_panel(
-    state: &State,
-    body: El,
-    mode: Drawer,
-    width: f32,
-    kit: &Kit,
-    _prefs: ViewPreferences,
-) -> El {
+pub(super) fn context_panel(state: &State, body: El, mode: Drawer, width: f32, kit: &Kit) -> El {
     rune::col()
         .key("venture-context-dock")
         .role("complementary")
         .label(match mode {
             Drawer::Inbox => "Inbox",
             Drawer::Assistant => "Assistant",
+            Drawer::Services => "Services",
         })
         .w(width)
         .min_w(width)
@@ -262,8 +272,7 @@ pub(super) fn context_panel(
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(context_button(state, Drawer::Inbox, true, kit))
-                        .child(context_button(state, Drawer::Assistant, true, kit)),
+                        .children(CONTEXT_TABS.map(|tab| context_tab(state, tab, kit))),
                 )
                 .child(shell::icon_button::<State>(
                     "venture-drawer-close",

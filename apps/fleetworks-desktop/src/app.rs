@@ -2237,7 +2237,7 @@ fn workstation_action_overlays(
     kit: &Kit,
     layers: &mut Vec<El>,
 ) {
-    if state.commands.open || state.has_active_confirmation() || state.settings_modal_open() {
+    if state.commands.open || state.venture_search_blocked() {
         return;
     }
     const MENU_WIDTH: f32 = 234.0;
@@ -2265,10 +2265,12 @@ fn workstation_action_overlays(
             },
         );
     }
-    let pulse_top = cx
-        .layout_with("toolbar-telemetry", |rect| (rect[1] - 298.0).max(4.0))
-        .unwrap_or((y - 210.0).max(4.0));
-    host_pulse_overlay(state, pulse_top, preferences, kit, layers);
+    if !state.has_active_confirmation() && !state.settings_modal_open() {
+        let pulse_top = cx
+            .layout_with("toolbar-telemetry", |rect| (rect[1] - 298.0).max(4.0))
+            .unwrap_or((y - 210.0).max(4.0));
+        host_pulse_overlay(state, pulse_top, preferences, kit, layers);
+    }
 }
 
 impl State {

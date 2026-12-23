@@ -56,3 +56,11 @@ On Linux the desktop uses a static space backdrop when no GPU render device is v
 ## Qualification still required
 
 Validate the full workstation, authorization revocation, offline play, migration recovery and native shortcuts on clean Linux x86_64, Apple silicon and Intel Mac hosts. Record platform signing and first-launch evidence, package inventories, resource measurements, five comparable cold and warm builds, and independently verified downloads before enabling a public release. See [native verification](native-verification.md).
+
+## Optional installation reporting
+
+Only pair with a receiver you trust. On the private release dashboard, choose Installations and create a device code. Confirm the HTTPS receiver origin. Close Venture. Pipe the code to the installed desktop executable using the command shown there. The command accepts the receiver origin through `--pair-dashboard` and reads the one-use code from standard input. Do not put the code in shell history. Pairing sends an initial report and stores a separate write-only secret in macOS Keychain or Linux Secret Service. If saving fails, revoke that registration before retrying.
+
+Reopen Venture normally. While the primary launcher is running, it checks for changes every minute and sends unchanged status about every ten minutes. Network failures retry on a later check. The receiver learns the target, core version shared by Venture and Workstation, and active BBK and Vigil states and versions. It can also observe ordinary network metadata. Reports do not establish that an application can start. Staged downloads do not count as installed. Gateway and developer tooling launches do not start a reporter.
+
+Revoke a device from the dashboard to reject future uploads. Run the same executable with `--unpair-dashboard` to stop local reporting and remove its credential. Restart after pairing again. No dashboard configuration is required for installing, updating or launching applications.

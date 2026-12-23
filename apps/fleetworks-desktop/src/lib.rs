@@ -60,6 +60,7 @@ pub use fleetworks_ui::theme;
 pub mod transfer;
 pub mod ui_components;
 mod venture;
+mod venture_reporting;
 mod views;
 
 mod watch;

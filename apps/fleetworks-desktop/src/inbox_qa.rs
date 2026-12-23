@@ -400,7 +400,7 @@ impl AssistantHealth {
             Self::Failed(reason) => match reason {
                 QaAvailabilityReason::PackMissing => "Files missing",
                 QaAvailabilityReason::PackInvalid => "Files invalid",
-                QaAvailabilityReason::SandboxUnsupported => "Unsupported host",
+                QaAvailabilityReason::SandboxUnsupported => "Sandbox missing",
                 QaAvailabilityReason::WorkerStartFailed => "Worker failed",
                 QaAvailabilityReason::InsufficientResources => "Low resources",
                 QaAvailabilityReason::ModelProvisionFailed => "Model setup failed",
@@ -418,6 +418,13 @@ impl AssistantHealth {
             Self::Stopping | Self::Unavailable | Self::Unreachable => StatusTone::Warn,
             Self::Off => StatusTone::Neutral,
             _ => StatusTone::Info,
+        }
+    }
+
+    pub(crate) fn diagnostics(self) -> Option<&'static str> {
+        match self {
+            Self::Failed(reason) => problem_for_reason(reason).map(|problem| problem.details),
+            _ => self.detail(),
         }
     }
 
@@ -3183,8 +3190,8 @@ fn problem_for_reason(reason: QaAvailabilityReason) -> Option<EmbeddedProblem> {
             details: "Update Fleetworks with the package for this device to restore Assistant.",
         },
         QaAvailabilityReason::SandboxUnsupported => EmbeddedProblem {
-            status: "Embedded inference isn’t supported on this host",
-            details: "Embedded inference on Linux requires Landlock ABI 3 or newer.",
+            status: "Linux sandbox unavailable for Assistant",
+            details: "Assistant requires Landlock ABI 3 or newer. Use a Linux host that exposes it or connect to a workstation with Assistant enabled.",
         },
         QaAvailabilityReason::InsufficientResources => EmbeddedProblem {
             status: "Not enough resources for Assistant",
@@ -8232,7 +8239,7 @@ mod tests {
             ),
             (
                 QaAvailabilityReason::SandboxUnsupported,
-                "Embedded inference isn’t supported on this host",
+                "Linux sandbox unavailable for Assistant",
                 "requires Landlock ABI 3 or newer",
             ),
             (
@@ -8328,16 +8335,16 @@ mod tests {
             runtime.frame(1.0);
             runtime.frame(1.25);
             let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains("Embedded inference isn’t supported on this host"));
+            assert!(tree.contains("Linux sandbox unavailable for Assistant"));
             assert!(runtime.find(SETTINGS_CONTROL).is_some());
             assert!(!tree.contains("Landlock"));
 
             press_disclosure(&mut runtime, DETAILS_TOGGLE, 1.5);
             let tree = runtime.accessibility_json();
             assert_eq!(accessibility_nodes_with_key(&tree, DETAILS), 1);
-            assert!(tree
-                .to_string()
-                .contains("requires Landlock ABI 3 or newer"));
+            let text = tree.to_string();
+            assert!(text.contains("requires Landlock ABI 3 or newer"));
+            assert!(text.contains("connect to a workstation"));
         }
     }
 

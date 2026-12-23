@@ -242,3 +242,17 @@ workflow does not prove that its hosted builds or publication passed.
 An explicit promotion to `1.0.0` remains a maintainer decision after assessing
 API, configuration and persisted-data guarantees. Do not invent `Release-As` or
 retroactively tag a baseline during ordinary feature work.
+
+### Venture download refresh
+
+Each successful platform publisher on a push to `nightly` requests a fresh verification
+in [Noziro](https://github.com/xxxcess/noziro/actions/workflows/distribute.yml).
+The refresh runs separately so that the verifier can see a completed publisher.
+It does not wait for other platforms or supply download URLs.
+
+Set the Actions secret `NOZIRO_DISPATCH_TOKEN` in `xxxcess/argos-osint` to a
+fine-grained token limited to `xxxcess/noziro` with Actions read and write access.
+Rotate it before expiry. The built-in workflow token is repository-scoped.
+A missing or expired token leaves an error annotation on the refresh job.
+To recover, run **Fleetworks distribution** on Noziro master with redeploy disabled.
+The scheduled watcher remains a fallback.

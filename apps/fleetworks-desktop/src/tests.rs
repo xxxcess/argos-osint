@@ -256,6 +256,7 @@ fn workstation_header_centers_navigation_and_keeps_settings_keyboard_accessible(
 fn centered_context_rail_keeps_host_pulse_in_backend_actions() {
     use crate::workstation_dashboard::HostMetrics;
 
+    let height = 800.0;
     for width in [640.0, 959.0, 960.0, 1180.0, 1440.0] {
         let mut state = registered_fixture();
         state.seed_inbox_drawer_fixture();
@@ -266,7 +267,7 @@ fn centered_context_rail_keeps_host_pulse_in_backend_actions() {
             disk_percent: Some(96.0),
             ..HostMetrics::default()
         }));
-        let mut runtime = Runtime::new(state, app::view, (width, 800.0), Env::new(true, 1.0));
+        let mut runtime = Runtime::new(state, app::view, (width, height), Env::new(true, 1.0));
         runtime.on_key = app::spec().on_key;
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
@@ -287,7 +288,7 @@ fn centered_context_rail_keeps_host_pulse_in_backend_actions() {
         assert!(actions.path.starts_with(&rail.path));
         let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
         let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
-        assert!((center_y(actions.rect) - size.1 / 2.0).abs() < 0.5);
+        assert!((center_y(actions.rect) - height / 2.0).abs() < 0.5);
         for control in [&bell, &search, &backend] {
             assert!(control.path.starts_with(&actions.path));
             assert!((center_x(control.rect) - center_x(actions.rect)).abs() < 0.5);

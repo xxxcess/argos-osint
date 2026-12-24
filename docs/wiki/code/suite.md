@@ -6,6 +6,8 @@
 
 [Download Venture](https://xxxcess.github.io/noziro/) for first install or recovery. The Nightly bootstrap includes exact-revision BBK and Vigil archives. Use **Home → My apps** or **Home → Downloads** to review and install available packages. Downloads shows separate entries for the Venture/Workstation core, BBK, Vigil and the matching runtime components. A Nightly build with approved trust can install and update either standalone product from its signed catalog, independently of the other product. The core path stages a verified candidate for review. Use the matching bootstrap for core upgrades while the core update, restart and recovery handoff remains incomplete.
 
+**Check for updates** also compares the installed Nightly build with the public installer for the current platform. When the site offers a newer bootstrap, **Download preview installer** opens its platform download for manual installation. Signed package downloads continue through the existing update controls.
+
 The full Nightly build includes Embedded, the target-specific Assistant worker and GPT-2 Small, the pinned actor catalog, and Dense and Vigil model resources. The adjacent `fleetworks-manifest.json` pins the bundled pack files so Embedded can resolve Assistant from the installed application. A registered Embedded workspace remains necessary for Vigil collection. Apple has not notarized ordinary Nightly preview builds. Consult the platform instructions and checksums under **Download details**.
 
 ## Workstation and app records

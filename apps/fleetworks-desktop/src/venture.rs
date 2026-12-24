@@ -524,6 +524,7 @@ impl State {
                             ))
                         });
                         app.status.available = None;
+                        app.status.preview_installer = None;
                     }
                 }
                 if product != Product::Venture && !matches!(op, Operation::Refresh | Operation::Pause) {
@@ -563,7 +564,9 @@ impl State {
                         Some(if scene == "update" { "1.0.0" } else { "2.0.0" }.into());
                     app.ready = scene == "running";
                 }
-                "downloads" | "downloads-inbox" if product == Product::Bbk => {
+                "downloads" | "downloads-inbox" | "downloads-preview"
+                    if product == Product::Bbk =>
+                {
                     app.busy = Some(Operation::Install);
                     app.status.message = "Downloading".into();
                     app.status.fraction = 0.4;
@@ -590,6 +593,16 @@ impl State {
             }
             "apps-library" => self.venture.tab = Tab::Apps,
             "downloads" => self.venture.tab = Tab::Downloads,
+            "downloads-preview" => {
+                self.venture.tab = Tab::Downloads;
+                let status = &mut self.venture.core.status;
+                status.installed = Some("1.0.1-nightly.42".into());
+                status.preview_installer = Some(fleetworks_updater::PreviewInstaller {
+                    version: "1.0.1-nightly.46".into(),
+                    download_url: "https://xxxcess.github.io/noziro/".into(),
+                });
+                status.message = "New preview installer available".into();
+            }
             "inbox" | "downloads-inbox" => {
                 if scene == "downloads-inbox" {
                     self.venture.tab = Tab::Downloads;
@@ -852,6 +865,21 @@ mod tests {
             runtime.frame(0.25);
             runtime.update(|_, tx| assert_eq!(tx.focused(), Some("nav-jobs")));
         }
+    }
+
+    #[test]
+    fn downloads_offer_manual_preview_without_an_install_action() {
+        let mut state = State::fixture();
+        state.fixture_venture("downloads-preview");
+        let mut runtime = Runtime::new(state, crate::app::view, (1280., 800.), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        for _ in 0..4 {
+            runtime.frame(0.016);
+        }
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Manual install · 1.0.1-nightly.46"));
+        assert!(runtime.find("venture-preview-installer").is_some());
+        assert!(runtime.find("Venture-Update").is_none());
     }
 
     #[test]

@@ -16,7 +16,7 @@ Select a folder to start the companion and open setup immediately. Live connecti
 
 The final checklist offers **Enter Workstation** immediately while observations continue. Use **Today** for a scoped readiness summary and **Host Pulse** for detailed health and telemetry. Open **Library → Actors** to seed an empty catalog. **Settings → Workstation** owns backend connection. **Settings → Computer** shows Embedded Assistant, resource limits and optional packs.
 
-The labeled **Workstation** switcher shows the active folder or backend and connection state. Choose a folder, explicitly start Embedded or confirm **Stop Embedded**. Closing the chooser or cancelling the stop keeps the active session. **Connect to Distributed** leads to **Settings → Workstation → Pair Distributed…**. Opening, editing or cancelling the draft keeps the active connection. A confirmed switch away from a running companion uses the existing shutdown handoff.
+The **Workstation backend** control in Venture’s centered right rail shows connection state. Hover over it or activate it with the keyboard or pointer to see its actions. Choose a folder, explicitly start Embedded or confirm **Stop Embedded**. Closing the chooser or cancelling the stop keeps the active session. **Connect to Distributed** leads to **Settings → Workstation → Pair Distributed…**. Opening, editing or cancelling the draft keeps the active connection. A confirmed switch away from a running companion uses the existing shutdown handoff.
 
 A launch with `--api-origin` or `--api-token-file` bypasses the chooser. The `backend-choice` fixture renders the same grid with synthetic data.
 

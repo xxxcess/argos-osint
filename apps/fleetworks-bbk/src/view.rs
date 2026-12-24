@@ -4,14 +4,14 @@ use fleetworks_bbk_contracts::{
     ActionKind, Cell, Command, Controller, EventKind, EventRecord, Outcome, RosterEntry, Ruleset,
     SessionView, Team, UnitKind, UnitView,
 };
-use fleetworks_ui::shell::{self, Destination, Glyph};
+use fleetworks_ui::shell::{self, Glyph};
 use fleetworks_ui::{button, icons, theme};
 use rune::{col, row, text, Cx, El, Key, Tx};
 
+use crate::classic_icons;
 use crate::game::Input;
 use crate::landing::{activate, back, label, primary, primary_with_icon, secondary};
 use crate::store::{Position, PAGE};
-use crate::{classic_icons, context};
 use crate::{Screen, State};
 
 fn title(label: impl Into<String>) -> El {
@@ -72,32 +72,16 @@ fn icon(kind: UnitKind, team: Team, size: f32) -> El {
 pub fn render(state: &State, cx: &mut Cx<State>) -> El {
     cx.reduced_motion(state.reduced_motion || cx.system_reduced_motion());
     let [width, height] = cx.layout_size("bbk").unwrap_or([1280., 800.]);
-    let kit = theme::kit();
-    let rail_width = if width < 800. {
-        50.
-    } else {
-        shell::rail_width(width)
-    };
-    let expanded = state.context.filter(|_| width >= context::DOCK_MIN_WINDOW);
+    let compact = width < 800. || height < 580.;
     let arena = matches!(state.screen, Screen::Live | Screen::Replay);
-    let compact_context = width < 800. && arena;
-    let dock_width = if expanded.is_some() {
-        context::OPEN_WIDTH
-    } else if compact_context {
-        0.
-    } else {
-        context::RAIL_WIDTH
-    };
-    let display_width = width - rail_width - dock_width;
-    let compact = display_width < 780.;
-    let (left_gutter, right_gutter, vertical_gutter) = if compact_context {
-        (5., 10., 5.)
+    let (gutter, vertical_gutter) = if compact && arena {
+        (10., 5.)
     } else if compact {
-        (10., 10., 10.)
+        (10., 10.)
     } else {
-        (18., 18., 18.)
+        (18., 18.)
     };
-    let body_width = display_width - left_gutter - right_gutter;
+    let body_width = width - 2. * gutter;
     let content_width = if body_width > 1000. {
         (body_width * 0.86).min(1046.)
     } else {
@@ -110,18 +94,22 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.)
         .items_center()
         .gap(16.)
-        .pl(left_gutter)
-        .pr(right_gutter)
+        .px(gutter)
         .py(vertical_gutter)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
-    if let Some(error) = state
-        .suite_error
-        .as_deref()
-        .filter(|_| state.context.is_none())
-    {
-        body = body.child(card().child(context::launch_error(error)));
+    if let Some(error) = state.suite_error.as_deref() {
+        body = body.child(
+            card()
+                .child(note(error).color(theme::hex(theme::STATUS_ERR)))
+                .child(button::<State>(
+                    "bbk-suite-error-dismiss",
+                    "Dismiss",
+                    &theme::kit(),
+                    |state, _| state.suite_error = None,
+                )),
+        );
     }
     if let Some(error) = &state.error {
         body = body.child(
@@ -149,7 +137,7 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
                 Screen::Home => crate::landing::view(state, content_width, height),
                 Screen::Setup => setup(state, compact),
                 Screen::History => history(state, compact),
-                _ => match play(state, compact, content_width, height, compact_context) {
+                _ => match play(state, compact, content_width, height) {
                     Ok(board) => board,
                     Err(err) => note(format!("Recording unavailable · {err}")),
                 },
@@ -157,20 +145,20 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
             .w(content_width),
         );
     }
-    row()
+    col()
         .key("bbk")
         .w_full()
         .h_full()
         .fill(theme::hex("#090E18"))
         .child(
-            shell::artwork(Glyph::Bbk, width - rail_width, height)
-                .absolute(rail_width, 0.)
+            shell::artwork(Glyph::Bbk, width, height)
+                .absolute(0., 0.)
                 .opacity(0.08),
         )
         .child(
             rune::el()
-                .size(width - rail_width, height)
-                .absolute(rail_width, 0.)
+                .size(width, height)
+                .absolute(0., 0.)
                 .gradient(
                     theme::hex("#090E18").alpha(0.0),
                     theme::hex("#090E18").alpha(0.86),
@@ -178,48 +166,15 @@ pub fn render(state: &State, cx: &mut Cx<State>) -> El {
                 .inert()
                 .a11y_hidden(),
         )
-        .child(shell::product_rail::<State>(
-            Destination::Bbk,
-            rail_width,
-            &kit,
-            State::open_suite_destination,
-        ))
+        .child(crate::landing::header(compact, cx.titlebar_inset()))
+        .child(rune::el().w_full().h(1.).fill(theme::divider()))
         .child(
             col()
+                .key("bbk-arena")
                 .grow(1.)
                 .min_w(0.)
                 .min_h(0.)
-                .child(crate::landing::header(width < 800.))
-                .child(rune::el().w_full().h(1.).fill(theme::divider()))
-                .child(
-                    row()
-                        .grow(1.)
-                        .min_h(0.)
-                        .child(
-                            col()
-                                .key("bbk-arena")
-                                .grow(1.)
-                                .min_w(0.)
-                                .min_h(0.)
-                                .child(body),
-                        )
-                        .children((!compact_context).then(|| {
-                            match expanded {
-                                Some(open) => {
-                                    context::panel(open.mode, state.suite_error.as_deref())
-                                        .role("complementary")
-                                        .label("Workstation context")
-                                }
-                                None => context::rail(),
-                            }
-                        })),
-                ),
-        )
-        .children(
-            state
-                .context
-                .filter(|_| expanded.is_none())
-                .map(|open| context::modal(open, state.suite_error.as_deref())),
+                .child(body),
         )
 }
 
@@ -686,13 +641,7 @@ fn saved_time(created: &str) -> String {
     format_time().unwrap_or_else(|| format!("{created} UTC"))
 }
 
-fn play(
-    state: &State,
-    compact: bool,
-    width: f32,
-    height: f32,
-    compact_context: bool,
-) -> Result<El> {
+fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
     let Some(position) = &state.position else {
         return Ok(note("Recording unavailable."));
     };
@@ -701,7 +650,7 @@ fn play(
     let compact_live = compact && !replay && view.outcome.is_none();
     let rules = board_rules(&view);
     let side_by_side = !compact || width >= 500.;
-    let panel_width = if compact_context && side_by_side {
+    let panel_width = if compact && side_by_side {
         (width * 0.4).clamp(188., 225.)
     } else if compact {
         (width * 0.36).clamp(182., 220.)
@@ -716,7 +665,7 @@ fn play(
     };
     let board_padding = if compact { 17. } else { 64. };
     let columns = f32::from(rules.board_size);
-    let size = ((height - if compact { 120. } else { 210. }) / columns)
+    let size = ((height - if compact { 132. } else { 210. }) / columns)
         .max(18.)
         .min((board_width - board_padding) / columns)
         .min(46.)
@@ -835,10 +784,8 @@ fn play(
 
     let right = col()
         .w(if side_by_side { panel_width } else { width })
-        .gap(8.)
         .mt(if side_by_side { 31. } else { 0. })
-        .child(inspector)
-        .children(compact_context.then(context::compact_controls));
+        .child(inspector);
     let layout = if side_by_side { row() } else { col() };
     Ok(col()
         .gap(10.)

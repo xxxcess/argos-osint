@@ -1527,7 +1527,7 @@ mod native {
                 }),
                 ("venture-inbox", |state| state.fixture_venture("inbox")),
                 ("venture-downloads", |state| {
-                    state.fixture_venture("downloads")
+                    state.fixture_venture("downloads-preview")
                 }),
                 ("venture-downloads-inbox", |state| {
                     state.fixture_venture("downloads-inbox")

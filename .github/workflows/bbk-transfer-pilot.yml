@@ -1,7 +1,7 @@
 name: BBK transfer pilot
 on:
-  push:
-    branches: [experiment/bbk-vigil-transfer-1224]
+  pull_request:
+    branches: [nightly]
     paths: ['tools/transfer_pilot.py']
 permissions:
   contents: read

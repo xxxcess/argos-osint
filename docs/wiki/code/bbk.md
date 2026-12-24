@@ -26,7 +26,7 @@ Select **BBK** on the Venture product rail. If BBK is missing, use its Venture d
 
 On the BBK landing page, **New match**, **Local opponent** and **Pass and play** open Classic setup. Choose **Human** or **Local planner** for each unit and select **Start Classic**. **Resume match** loads the latest authorized live revision, and **View in Studio** opens replay for that same match. **Match history** lists local saves with their timestamps and separate resume and review actions. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline. Laboratory and training use separate tools.
 
-BBK keeps the suite rail and Settings entry while the board and game controls remain in its display. Inbox and Assistant open an explanation and a typed Workstation handoff. BBK move explanations use saved local receipts. On compact windows, **Narration & turns** opens local details and the context controls sit below the game inspector.
+The BBK window shows the board and game controls with a **Settings** cog in the upper right. **Why this move?** reads saved local receipts. On compact windows, **Narration & turns** opens local details.
 
 For analysis in Venture, choose **Workstation → Studio** and select authorized BBK data. The [source adapter](dataset-analysis.md) exposes session summaries and selected closed-turn fields. Play and replay stay in BBK.
 

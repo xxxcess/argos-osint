@@ -645,7 +645,7 @@ fn source_launch(state: &State, cx: &Cx<State>, preferences: ViewPreferences, ki
                     .hover(kit.c.hover)
                     .focusable(true)
                     .focus_ring(2.0, 2.0, kit.c.border_focus)
-                    .child(
+                    .children(matches!(route, Source::Bbk | Source::Vigil).then(|| {
                         rune::row()
                             .w_full()
                             .h(64.0)
@@ -653,8 +653,8 @@ fn source_launch(state: &State, cx: &Cx<State>, preferences: ViewPreferences, ki
                             .clip_rounded(5.0)
                             .fill(tone.bg())
                             .child(shell::artwork(glyph, cover_width, 64.0).absolute(0.0, 0.0))
-                            .a11y_hidden(),
-                    )
+                            .a11y_hidden()
+                    }))
                     .child(
                         rune::row()
                             .center_y()

@@ -167,13 +167,14 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
         .key("venture-hero")
         .size(width, height)
         .clip_rounded(12.0)
-        .child(shell::hero(Glyph::Venture, width, height).absolute(0.0, 0.0))
+        .fill(theme::hex("#141e27").alpha(home_opacity(state)))
+        .border(1.0, theme::divider())
         .child(
             rune::col()
                 .h_full()
                 .w_full()
                 .items_start()
-                .justify_end()
+                .justify_center()
                 .padding(pad)
                 .gap(if compact { 5.0 } else { 13.0 })
                 .children((!compact).then(|| {
@@ -258,6 +259,14 @@ fn hero(state: &State, kit: &Kit, width: f32, height: f32) -> El {
         )
 }
 
+fn home_opacity(state: &State) -> f32 {
+    if state.accessibility.for_view(state.fixture, false).matte() {
+        1.0
+    } else {
+        0.54
+    }
+}
+
 fn tile(state: &State, kit: &Kit, product: Product, compact: bool, width: f32) -> El {
     let workstation = product == Product::Venture;
     let title = if workstation {
@@ -335,9 +344,24 @@ fn tile(state: &State, kit: &Kit, product: Product, compact: bool, width: f32) -
         .center_y()
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(theme::hex("#141E27"))
+        .fill(theme::hex("#141E27").alpha(if workstation {
+            home_opacity(state)
+        } else {
+            1.0
+        }))
+        .children(workstation.then(|| {
+            rune::el()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(12.0)
+                .border(1.0, theme::divider())
+                .inert()
+                .a11y_hidden()
+        }))
         .pr(if compact { 2.0 } else { 12.0 })
-        .children((!compact).then(|| shell::hero(glyph(product), width, 126.0).absolute(0.0, 0.0)))
+        .children(
+            (!workstation && !compact)
+                .then(|| shell::hero(glyph(product), width, 126.0).absolute(0.0, 0.0)),
+        )
         .child(primary)
         .children((!workstation).then(|| {
             shell::icon_button::<State>(
@@ -483,9 +507,16 @@ fn library_cover(state: &State, kit: &Kit, product: Product, width: f32, height:
     rune::col()
         .size(width, height)
         .clip_rounded(12.0)
-        .fill(theme::hex("#0e1722"))
-        .child(shell::artwork(glyph(product), width, height).absolute(0.0, 0.0))
-        .child(
+        .fill(theme::hex("#0e1722").alpha(if product == Product::Venture {
+            home_opacity(state)
+        } else {
+            1.0
+        }))
+        .children(
+            (product != Product::Venture)
+                .then(|| shell::artwork(glyph(product), width, height).absolute(0.0, 0.0)),
+        )
+        .children((product != Product::Venture).then(|| {
             rune::el()
                 .absolute(0.0, height * 0.46)
                 .size(width, height * 0.54)
@@ -493,8 +524,8 @@ fn library_cover(state: &State, kit: &Kit, product: Product, width: f32, height:
                     theme::hex("#050a16").alpha(0.0),
                     theme::hex("#050a16").alpha(0.96),
                 )
-                .inert(),
-        )
+                .inert()
+        }))
         .child(
             rune::col()
                 .h_full()

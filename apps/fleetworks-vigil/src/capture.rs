@@ -8,7 +8,7 @@ use fleetworks_contracts::watch::{
 };
 use rune::{App, Env, Runtime};
 
-use super::{spec, view, Confirm, ContextMode, Screen, WatchState};
+use super::{spec, view, Confirm, Screen, WatchState};
 
 const TRAFFIC_HOUR: u64 = 1_729_998_000_000;
 const REVIEW_SIZE: &str = "1440x844";
@@ -163,7 +163,6 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("current", Screen::Current),
         ("monitoring", Screen::Current),
         ("scope", Screen::Current),
-        ("context", Screen::Current),
         ("files", Screen::Files),
         ("network-empty", Screen::Network),
         ("network-sampled", Screen::Network),
@@ -173,7 +172,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
     ] {
-        if review_only && matches!(name, "context" | "network-sampled") {
+        if review_only && name == "network-sampled" {
             continue;
         }
         for &size in sizes {
@@ -191,16 +190,8 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                     reply.snapshot.status = "Monitoring enabled".into();
                 }
                 "scope" => state.confirmation = Some(Confirm::Scope),
-                "context" => {
-                    state.context = Some(ContextMode::Inbox);
-                    state.compact_context_open = true;
-                }
                 "network-sampled" => add_traffic_fixture(&mut state),
                 "network-populated" => populated_traffic(&mut state),
-                "current" if size == REVIEW_SIZE => state.context = Some(ContextMode::Inbox),
-                "investigate" | "graph" | "replay" if size == REVIEW_SIZE => {
-                    state.context = Some(ContextMode::Assistant);
-                }
                 _ => {}
             }
             App::new(spec())
@@ -373,10 +364,16 @@ mod tests {
                 rt.frame(i as f64 / 60.0);
             }
             for key in [
-                "suite-home",
-                "suite-workstation",
-                "suite-bbk",
-                "suite-vigil",
+                "suite-product-rail",
+                "watch-context-rail",
+                "watch-dock-inbox",
+                "watch-dock-assistant",
+            ] {
+                assert!(rt.find(key).is_none(), "Unexpected {key}");
+            }
+            let (x, y) = rt.find("watch-settings").unwrap();
+            assert!((width - 80.0..width).contains(&x) && (0.0..60.0).contains(&y));
+            for key in [
                 "watch-current-view",
                 "watch-files",
                 if width < 800.0 {
@@ -434,38 +431,6 @@ mod tests {
                 .iter()
                 .any(|el| el.key.as_deref() == Some("watch-observation-21") && el.focused));
             assert!(rt.state.confirmation.is_none());
-        }
-    }
-
-    #[test]
-    fn context_keeps_selected_observation_and_restores_the_opener() {
-        for (width, compact) in [(640.0, true), (1280.0, false)] {
-            let mut rt = Runtime::new(
-                fixture(Screen::Investigate),
-                view::view,
-                (width, 480.0),
-                Env {
-                    system_dark: true,
-                    scale: 1.0,
-                },
-            );
-            rt.frame(0.0);
-            rt.update(|state, tx| state.toggle_context(ContextMode::Assistant, compact, tx));
-            rt.frame(0.1);
-            assert!(rt.find("watch-context-pane").is_some());
-            assert!(rt.find("watch-context-studio").is_some());
-            assert!(rt.find("watch-context-workstation").is_none());
-            assert_eq!(rt.find("watch-context-sheet").is_some(), compact);
-            assert_eq!(rt.state.selected, Some(21));
-            assert!(rt.state.screen == Screen::Investigate);
-            rt.update(WatchState::dismiss_context);
-            rt.frame(0.2);
-            assert!(rt.find("watch-context-pane").is_none());
-            assert!(rt
-                .elements()
-                .iter()
-                .any(|el| { el.key.as_deref() == Some("watch-dock-assistant") && el.focused }));
-            assert_eq!(rt.state.selected, Some(21));
         }
     }
 

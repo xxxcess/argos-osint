@@ -6,6 +6,7 @@ macOS build must sign and notarize release artifacts before TUF promotion.
 """
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ def inventory(bundle, product, version):
 def stage(bundle, binary, product, target, version, *, release):
     name = candidate.PRODUCT_NAMES[product]
     executable = PRODUCTS[product]
+    resources = candidate.ROOT / "apps" / executable / "resources"
     mac = target in DARWIN_NATIVE_TARGETS
     path = bundle / ("Contents/MacOS" if mac else "bin") / executable
     path.parent.mkdir(parents=True)
@@ -64,23 +66,37 @@ def stage(bundle, binary, product, target, version, *, release):
     if mac:
         info = plistlib.loads((RESOURCES / "Info.plist").read_bytes())
         short, build = candidate.apple_versions(version)
+        icon = "Fleetworks.icns" if product == "venture" else f"{executable}.icns"
         info.update(CFBundleName=name, CFBundleDisplayName=name, CFBundleIdentifier=BUNDLE_IDS[product],
                     CFBundleExecutable=executable, CFBundleShortVersionString=short, CFBundleVersion=build,
-                    LSMinimumSystemVersion="14.0")
+                    CFBundleIconFile=icon, LSMinimumSystemVersion="14.0")
         (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         icons = bundle / "Contents/Resources"
         icons.mkdir()
-        shutil.copyfile(RESOURCES / "Fleetworks.icns", icons / "Fleetworks.icns")
+        shutil.copyfile(resources / icon, icons / icon)
     else:
         icons = bundle / "share/icons/hicolor/scalable/apps"
         icons.mkdir(parents=True)
-        shutil.copyfile(RESOURCES / "fleetworks.svg", icons / f"{executable}.svg")
+        icon = icons / f"{executable}.svg"
+        if product == "venture":
+            shutil.copyfile(resources / "fleetworks.svg", icon)
+        else:
+            # The installed icon path is stable across upgrades and rollbacks.
+            png = base64.b64encode((resources / f"{executable}.png").read_bytes()).decode("ascii")
+            icon.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+                ' width="256" height="256" viewBox="0 0 256 256">\n'
+                f'  <image width="256" height="256" xlink:href="data:image/png;base64,{png}"/>\n'
+                '</svg>\n',
+                encoding="utf-8",
+            )
         entries = bundle / "share/applications"
         entries.mkdir()
         category = "Game;StrategyGame;" if product == "bbk" else "Utility;"
+        startup_class = "" if product == "venture" else f"StartupWMClass={executable}\n"
         (entries / f"{executable}.desktop").write_text(
             f"[Desktop Entry]\nType=Application\nName={name}\nExec={executable}\n"
-            f"Icon={executable}\nTerminal=false\nCategories={category}\n"
+            f"Icon={executable}\nTerminal=false\nCategories={category}\n{startup_class}"
         )
     # Explicit modes keep package permissions independent of the builder's umask.
     bundle.chmod(0o755)

@@ -6147,7 +6147,7 @@ mod tests {
                 assert!(runtime.state.inbox_is_docked());
                 assert!(runtime.find("inbox-scrim").is_none());
                 assert!((pane[2] - inbox::CONTEXT_DOCK_WIDTH).abs() < 0.5);
-                assert!((pane[0] + pane[2] - size.0).abs() < 0.5);
+                assert!((pane[0] + pane[2] + crate::app::CONTEXT_RAIL_WIDTH - size.0).abs() < 0.5);
                 assert!(runtime.find("analysis-studio-workspace").is_some());
 
                 runtime.set_viewport((640.0, 480.0), 1.0);
@@ -6470,7 +6470,7 @@ mod tests {
             }
 
             if size.0 > 640.0 {
-                runtime.set_viewport((1040.0, 800.0), 1.0);
+                runtime.set_viewport((1080.0, 800.0), 1.0);
                 runtime.frame(2.0);
                 runtime.frame(2.25);
                 assert!(runtime.state.inbox_is_docked());
@@ -7115,7 +7115,8 @@ mod tests {
             state.connection.status = crate::connection::ConnectionStatus::Disconnected;
         });
         runtime.frame(0.5);
-        assert!(runtime.find("inbox-toggle").is_none());
+        assert!(runtime.find("inbox-toggle").is_some());
+        assert!(!runtime.state.inbox_available());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some(ACTION)
                 && element.label.as_deref() == Some("Workstation setup")
@@ -8655,7 +8656,7 @@ mod tests {
         assert_label(
             &runtime,
             crate::views::WORKSTATION_FOLDER_TOGGLE,
-            "Workstation",
+            "Workstation backend",
         );
         assert!(runtime
             .accessibility_json()

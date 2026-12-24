@@ -10,7 +10,6 @@ use anyhow::Result;
 use connection::Connection;
 use fleetworks_contracts::watch::{Observation, WindowFrame, WindowReply, WindowRequest};
 use fleetworks_launch::{launch, preferences, Action, Instance, Intent, Product};
-use fleetworks_ui::shell::Destination;
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Tx};
 
 const MAX_AGE: Duration = Duration::from_secs(6);
@@ -33,21 +32,6 @@ enum Confirm {
     Scope,
     Refresh,
     Lookup { id: u64, sha256: String },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ContextMode {
-    Inbox,
-    Assistant,
-}
-
-impl ContextMode {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Inbox => "watch-dock-inbox",
-            Self::Assistant => "watch-dock-assistant",
-        }
-    }
 }
 
 impl Confirm {
@@ -94,8 +78,6 @@ struct WatchState {
     providers: bool,
     retain_history: bool,
     warnings_only: bool,
-    context: Option<ContextMode>,
-    compact_context_open: bool,
     traffic: view::traffic::Selection,
 }
 
@@ -321,35 +303,6 @@ impl WatchState {
         }
     }
 
-    fn toggle_context(&mut self, mode: ContextMode, compact: bool, tx: &mut Tx) {
-        if self.context == Some(mode) && (!compact || self.compact_context_open) {
-            self.dismiss_context(tx);
-        } else {
-            self.context = Some(mode);
-            self.compact_context_open = compact;
-            tx.focus("watch-dock-close", tx.focus_visible());
-        }
-    }
-
-    fn dismiss_context(&mut self, tx: &mut Tx) {
-        self.compact_context_open = false;
-        if let Some(mode) = self.context.take() {
-            tx.focus(mode.key(), tx.focus_visible());
-        }
-    }
-
-    fn select_product(&mut self, destination: Destination, _: &mut Tx) {
-        if self.confirmation.is_some() {
-            return;
-        }
-        match destination {
-            Destination::Home => self.venture(Action::Home),
-            Destination::Workstation => self.venture(Action::Workstation),
-            Destination::Bbk => self.venture(Action::OpenBbk),
-            _ => {}
-        }
-    }
-
     fn venture(&mut self, action: Action) {
         let record = if action == Action::Studio {
             let Some(id) = self.selected.filter(|id| self.record(*id).is_some()) else {
@@ -487,11 +440,7 @@ fn valid_observation(id: &str) -> bool {
 
 fn on_key(state: &mut WatchState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape && !tx.key_repeat() {
-        if state.confirmation.is_none() && state.context.is_some() {
-            state.dismiss_context(tx);
-        } else {
-            state.back(tx);
-        }
+        state.back(tx);
         return true;
     }
     false
@@ -529,6 +478,8 @@ fn main() -> Result<()> {
     let Some(instance) = Instance::start(Product::Vigil)? else {
         return Ok(());
     };
+    #[cfg(target_os = "linux")]
+    rune::tooling::set_app_id(Product::Vigil.executable());
     let session = WatchState::for_workspace(instance.workspace())?;
     let spec = spec();
     let preferred = spec.size;

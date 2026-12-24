@@ -635,6 +635,39 @@ fn downloads(state: &State, kit: &Kit, prefs: ViewPreferences) -> El {
                 kit,
             ));
         }
+        if let Some(preview) = app
+            .status
+            .preview_installer
+            .as_ref()
+            .filter(|_| app.busy.is_none() && !app.paused)
+        {
+            let version = preview
+                .version
+                .split_once(".g")
+                .map_or(preview.version.as_str(), |(build, _)| build);
+            row = row
+                .child(views::quiet(format!("Manual install · {version}"), kit))
+                .child(
+                    button::<State>(
+                        "venture-preview-installer",
+                        "Download preview installer",
+                        kit,
+                        |state, tx| {
+                            if state.fixture {
+                                return;
+                            }
+                            let app = state.venture.app_mut(Product::Venture);
+                            if let Some(preview) = &app.status.preview_installer {
+                                app.remedy = tx
+                                    .open_url(&preview.download_url)
+                                    .err()
+                                    .map(|_| "Could not open the preview download.");
+                            }
+                        },
+                    )
+                    .self_start(),
+                );
+        }
         if app.paused {
             row = row.child(
                 rune::row()
@@ -942,24 +975,38 @@ pub(crate) fn view(
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640.0, 480.0]);
     let rail_width = shell::rail_width(width);
     let active_drawer = context_mode(state);
-    let edge_width = chrome::edge_width(width);
+    let edge_width = crate::app::CONTEXT_RAIL_WIDTH;
     let mut context_width = edge_width;
     let mut edge = None;
     if let Some(mode) = active_drawer {
         let body = match mode {
             Drawer::Inbox => views::scroll(inbox(state, kit, prefs), "venture-context-content"),
             Drawer::Assistant => assistant(state, cx, kit, prefs),
+            Drawer::Services if state.inbox_available() => {
+                crate::inbox::services_view(state, kit, prefs)
+            }
+            Drawer::Services => views::scroll(
+                rune::col().child(views::quiet(
+                    "Connect Workstation to see service health.",
+                    kit,
+                )),
+                "venture-context-content",
+            ),
         };
         let dock_width = chrome::dock_width(width);
-        let context = chrome::context_panel(state, body, mode, dock_width, kit, prefs);
+        let context = chrome::context_panel(state, body, mode, dock_width, kit);
         if width >= 960.0 {
-            context_width = dock_width;
+            context_width += dock_width;
             edge = Some(context);
         } else {
-            edge = Some(rune::el().w(edge_width).min_w(edge_width));
             layers.push(
                 context
-                    .pin(None, Some(8.0), Some(8.0), Some(8.0))
+                    .pin(
+                        None,
+                        Some(rune_kit::shell::TOOLBAR_HEIGHT),
+                        Some(edge_width),
+                        Some(8.0),
+                    )
                     .role("dialog")
                     .modal_tx(true, dismiss_context)
                     .modal_click_outside(true),
@@ -967,11 +1014,6 @@ pub(crate) fn view(
         }
     }
     let main_width = (width - rail_width - context_width - 40.0).clamp(240.0, 1046.0);
-    let tabs_top = if width >= 1280.0 && active_drawer.is_none() {
-        28.0
-    } else {
-        8.0
-    };
     let main = match state.venture.tab {
         Tab::Home => home::applications(state, kit, main_width, height),
         Tab::Apps => match state.venture.hub {
@@ -985,61 +1027,38 @@ pub(crate) fn view(
         (Tab::Apps, Some(Product::Vigil)) => Destination::Vigil,
         _ => Destination::Home,
     };
-    let inset = cx.titlebar_inset();
-    let background = match destination {
-        Destination::Bbk => shell::Glyph::Bbk,
-        Destination::Vigil => shell::Glyph::Vigil,
-        _ => shell::Glyph::Venture,
-    };
-    rune::row()
+    rune::col()
         .w_full()
         .h_full()
-        .fill(theme::hex("#080e1e").alpha(if prefs.matte() { 1.0 } else { 0.93 }))
-        .children((!prefs.matte() && width >= 960.0).then(|| {
-            shell::artwork(background, width - rail_width, height)
-                .absolute(rail_width, 0.0)
-                .opacity(if destination == Destination::Home {
-                    0.29
-                } else {
-                    0.12
-                })
-        }))
-        .child(shell::product_rail::<State>(
-            destination,
-            rail_width,
+        .child(crate::app::venture_shell_header(
+            "venture-header",
+            chrome::tabs(state, kit),
+            state,
+            cx.titlebar_inset(),
             kit,
-            State::select_suite_destination,
+            prefs,
         ))
         .child(
-            rune::col()
-                .w(0.0)
+            rune::row()
                 .grow(1.0)
-                .min_w(0.0)
                 .min_h(0.0)
-                .child(chrome::header(
-                    state,
-                    kit,
-                    (inset - rail_width).max(0.0),
-                    height,
+                .child(shell::product_rail::<State>(
                     destination,
+                    rail_width,
+                    kit,
+                    State::select_suite_destination,
                 ))
                 .child(
-                    rune::row()
+                    rune::col()
+                        .w(0.0)
                         .grow(1.0)
+                        .min_w(0.0)
                         .min_h(0.0)
-                        .child(
-                            rune::col()
-                                .w(0.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .min_h(0.0)
-                                .items_center()
-                                .child(chrome::tabs(state, kit).w(main_width + 40.0).pt(tabs_top))
-                                .child(views::scroll(main, "venture-main").w(main_width + 40.0)),
-                        )
-                        .child(edge.unwrap_or_else(|| {
-                            chrome::context_rail(state, edge_width, kit, prefs)
-                        })),
-                ),
+                        .items_center()
+                        .pt(12.0)
+                        .child(views::scroll(main, "venture-main").w(main_width + 40.0)),
+                )
+                .children(edge)
+                .child(chrome::context_rail(state, kit, prefs)),
         )
 }

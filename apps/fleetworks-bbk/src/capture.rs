@@ -34,9 +34,6 @@ fn fixture(scene: &str) -> Result<State> {
         "resume" => state.home()?,
         "result" => finish(&mut state, id, Team::P1)?,
         "history" => state.history(0, false)?,
-        "noon-context" => {
-            state.context = Some(crate::context::Open::new(crate::context::Mode::Inbox))
-        }
         "midnight" | "replay" => {
             for revision in 1..=6 {
                 state.submit(id, revision, Input::Play(Command::EndTurn))?;
@@ -82,15 +79,7 @@ pub(crate) fn finish(state: &mut State, id: &str, team: Team) -> Result<()> {
 pub fn run(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     for scene in [
-        "home",
-        "resume",
-        "setup",
-        "noon",
-        "noon-context",
-        "midnight",
-        "result",
-        "history",
-        "replay",
+        "home", "resume", "setup", "noon", "midnight", "result", "history", "replay",
     ] {
         let mut sizes = vec![(640, 480, 1), (1280, 800, 1), (1440, 844, 1)];
         if scene == "midnight" {
@@ -335,12 +324,7 @@ mod tests {
             node.key.as_deref() == Some("End turn")
                 && (node.visible[1]..node.visible[1] + node.visible[3]).contains(&y)
         }));
-        for key in [
-            "square-13-13",
-            "drawer",
-            "bbk-context-inbox",
-            "bbk-context-assistant",
-        ] {
+        for key in ["square-13-13", "drawer"] {
             let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
             assert!(
                 (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
@@ -360,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn context_disclosure_keeps_the_live_board_and_restores_focus() -> Result<()> {
+    fn standalone_settings_control_keeps_the_live_board() -> Result<()> {
         for size in [(640., 480.), (1280., 800.)] {
             let state = fixture("noon")?;
             let position = state.position.as_ref().unwrap();
@@ -369,19 +353,24 @@ mod tests {
             let revision = view.revision;
             let mut rt = Runtime::new(state, crate::view::render, size, Env::new(true, 1.));
             click(&mut rt, &format!("square-{}-{}", active.x, active.y), size);
-            click(&mut rt, "suite-bbk", size);
-            click(&mut rt, "bbk-context-inbox", size);
-            click(&mut rt, "bbk-context-tab-assistant", size);
-            assert!(rt.state.context.is_some());
-            assert_eq!(rt.state.selected, Some(active));
-            click(&mut rt, "bbk-context-close", size);
-            assert!(rt.state.context.is_none());
+            for key in [
+                "suite-product-rail",
+                "bbk-context-inbox",
+                "bbk-context-assistant",
+            ] {
+                assert!(rt.find(key).is_none(), "Unexpected {key}");
+            }
+            let (x, y) = rt.find("settings").unwrap();
+            assert!((size.0 - 80.0..size.0).contains(&x) && (0.0..60.0).contains(&y));
+            click(&mut rt, "settings", size);
+            // Fixtures have no suite instance. The fixture still exercises the
+            // production Settings button and its recoverable launch error.
+            assert!(rt.state.suite_error.is_some());
+            click(&mut rt, "bbk-suite-error-dismiss", size);
+            assert!(rt.state.suite_error.is_none());
             assert!(rt.state.screen == Screen::Live);
             assert_eq!(rt.state.selected, Some(active));
             assert_eq!(rt.state.position.as_ref().unwrap().summary.head, revision);
-            assert!(rt.elements().iter().any(|el| {
-                el.key.as_deref() == Some("bbk-context-inbox") && el.focused && !el.exiting
-            }));
         }
         Ok(())
     }

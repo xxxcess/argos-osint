@@ -1,5 +1,6 @@
 """Deterministic offline Watch episodes. Intent labels stay outside observations."""
 
+from bisect import bisect_left
 import hashlib
 import math
 import random
@@ -7,6 +8,8 @@ import random
 import numpy as np
 
 KINDS = ("file", "removed", "interface", "socket", "request", "gap", "lookup")
+KIND_FLAGS = {kind: tuple(kind == candidate for candidate in KINDS) for kind in KINDS}
+UNKNOWN_KIND = (False,) * len(KINDS)
 ACTIONS = ("file_history", "link_host", "baseline", "applications",
            "destination", "review_job", "wait")
 FEATURES = (*KINDS, "host", "ip", "sha256", "app", "same_host", "same_ip",
@@ -38,10 +41,11 @@ def features(row, focus, current):
     age = max(0, focus["at_ms"] - row["at_ms"]) / 1000
     keys = ("host", "ip", "sha256", "app")
     matches = ("host", "ip", "sha256", "subject", "app")
-    rates = [min(1., math.log2(1 + row[k] / duration) / 30) if duration else 0.
-             for k in ("sent", "received")]
-    return [*(row["kind"] == k for k in KINDS), *(bool(row.get(k)) for k in keys),
-            *(not current and bool(row.get(k)) and row[k] == focus.get(k) for k in matches),
+    rates = (0., 0.)
+    if duration:
+        rates = [min(1., math.log2(1 + row[k] / duration) / 30) for k in ("sent", "received")]
+    return [*KIND_FLAGS.get(row["kind"], UNKNOWN_KIND), *[bool(row.get(k)) for k in keys],
+            *[not current and bool(row.get(k)) and row[k] == focus.get(k) for k in matches],
             *rates, min(1., duration / 60), math.log2(1 + age) / 12, current]
 
 
@@ -52,7 +56,8 @@ def retained_rows(events):
         age = focus["at_ms"] - row["at_ms"]
         if (focus["id"] and row["id"] >= focus["id"]) or not 0 <= age <= 3_600_000:
             continue
-        index = sum(age <= t for t in (15_000, 60_000, 600_000))
+        # Exact boundaries stay in the younger frame, matching the native encoder.
+        index = 3 - bisect_left((15_000, 60_000, 600_000), age)
         if slots[index] < 8:
             yield index, slots[index], row
             slots[index] += 1

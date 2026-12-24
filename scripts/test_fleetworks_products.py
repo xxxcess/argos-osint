@@ -102,6 +102,14 @@ class ProductTests(unittest.TestCase):
                 self.assertEqual(struct.unpack(">I", icon[4:8])[0], len(icon))
                 self.assertNotIn(icon, icons)
                 icons.add(icon)
+                archive = Path(tmp) / "app.zip"
+                candidate._zip_app(app, archive)
+                with zipfile.ZipFile(archive) as payload:
+                    name = f"{app.name}/Contents/Resources/{icon_name}"
+                    method = zipfile.ZIP_DEFLATED if product == "venture" else zipfile.ZIP_STORED
+                    self.assertEqual(payload.getinfo(name).compress_type, method)
+                    self.assertEqual(payload.read(name), icon)
+                    self.assertIsNone(payload.testzip())
 
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
                          and shutil.which("readelf"), "requires Linux ELF tools")

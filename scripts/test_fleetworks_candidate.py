@@ -525,7 +525,34 @@ class NativeAppTests(unittest.TestCase):
         self.assertFalse((self.root / "escape").exists())
         self.assertFalse((self.root / "download check").exists())
 
-    def test_downloaded_zip_rejects_changed_binary_before_extraction(self):
+    def test_downloaded_zip_reads_each_file_once_and_checks_staged_bytes(self):
+        result = self.pack(archive=True)
+        opened = []
+        original = zipfile.ZipFile.open
+
+        def observe(archive, name, *args, **kwargs):
+            opened.append(name if isinstance(name, str) else name.filename)
+            return original(archive, name, *args, **kwargs)
+
+        with zipfile.ZipFile(result["archive"]) as archive:
+            files = [item.filename for item in archive.infolist() if not item.is_dir()]
+        with mock.patch.object(zipfile.ZipFile, "open", observe):
+            self.verify(result)
+        self.assertCountEqual(opened, files)
+
+    def test_downloaded_zip_rejects_corrupted_staging_before_publish(self):
+        result = self.pack(archive=True)
+
+        def corrupt(source, output, *, length):
+            output.write(source.read(length) + b"changed")
+
+        with mock.patch("fleetworks_candidate.shutil.copyfileobj", side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError, "file digest mismatch"):
+                self.verify(result)
+        self.assertFalse((self.root / "download check").exists())
+        self.assertFalse(list(self.root.glob(".fleetworks-extract-*")))
+
+    def test_downloaded_zip_rejects_changed_binary_before_publish(self):
         result = self.pack(archive=True)
         archive = Path(result["archive"])
         with zipfile.ZipFile(archive) as original:

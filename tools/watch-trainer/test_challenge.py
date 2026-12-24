@@ -4,13 +4,25 @@ from collections import Counter
 import unittest
 
 from challenge import CONTRACT, STRATA, case, panel, score
-from scenarios import ACTIONS, eligible, retained_rows
+from scenarios import ACTIONS, KINDS, eligible, features, record, retained_rows
 
 
 class ChallengeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.rows = panel()
+
+    def test_kind_flags_and_inclusive_frame_boundaries(self):
+        focus = record("request", "sync", 4_000_000)
+        for kind in (*KINDS, "unknown"):
+            event = record(kind, "sync", focus["at_ms"])
+            values = features(event, focus, False)
+            self.assertEqual(values[:len(KINDS)], [kind == name for name in KINDS])
+            self.assertEqual(values[-5:-3], [0., 0.])
+        for age, frame in ((0, 3), (15_000, 3), (15_001, 2), (60_000, 2),
+                           (60_001, 1), (600_000, 1), (600_001, 0), (3_600_000, 0)):
+            event = record("request", "sync", focus["at_ms"] - age)
+            self.assertEqual(list(retained_rows([event, focus])), [(frame, 0, event)])
 
     def test_support_and_masks(self):
         groups = Counter(row["group"] for row in self.rows)

@@ -679,7 +679,13 @@ def _zip_app(app, archive, *, include_root=True):
             entry.create_system = 3
             mode = (stat.S_IFDIR | 0o755) if directory else (stat.S_IFREG | (0o755 if os.access(path, os.X_OK) else 0o644))
             entry.external_attr = mode << 16
-            entry.compress_type = zipfile.ZIP_DEFLATED
+            # These two app icons already contain compressed images. Deflating
+            # them again costs CPU and makes both payloads slightly larger.
+            stored_icon = not directory and relative in (
+                "BBK.app/Contents/Resources/fleetworks-bbk.icns",
+                "Vigil.app/Contents/Resources/fleetworks-vigil.icns",
+            )
+            entry.compress_type = zipfile.ZIP_STORED if stored_icon else zipfile.ZIP_DEFLATED
             if directory:
                 output.writestr(entry, b"")
             else:
@@ -1597,7 +1603,8 @@ def _extract_macos_archive(archive, destination, *, version, target, revision,
                 raise ValueError("Native archive entry type, permissions or encryption is invalid")
         if embedded_name not in names or zipped.getinfo(embedded_name).file_size > 1024 * 1024:
             raise ValueError("Native archive has no bounded embedded manifest")
-        manifest = json.loads(zipped.read(embedded_name))
+        manifest_bytes = zipped.read(embedded_name)
+        manifest = json.loads(manifest_bytes)
         if not isinstance(manifest, dict) or manifest.get("format") not in SUPPORTED_NATIVE_FORMATS \
                 or manifest.get("version") != version or manifest.get("revision") != revision \
                 or manifest.get("target") != target or manifest.get("rune_revision") != rune_revision \
@@ -1636,15 +1643,11 @@ def _extract_macos_archive(archive, destination, *, version, target, revision,
                        for parent in PurePosixPath(name).parents if str(parent) != "."}
         if any(entry.filename not in directories for entry in entries if entry.is_dir()):
             raise ValueError("Native archive contains unexpected empty directories")
-        for name, expected in hashes.items():
+        for expected in hashes.values():
             if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
                 raise ValueError("Native manifest contains an invalid file digest")
-            with zipped.open(f"{NATIVE_APP}/{name}") as source:
-                digest = hashlib.sha256()
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != expected:
-                raise ValueError(f"Native bundle file digest mismatch: {name}")
+        # extract_native owns a private temporary directory until all checks
+        # pass. Hash the staged bytes instead of inflating each payload twice.
         destination.mkdir(parents=True, exist_ok=True)
         for entry in entries:
             target_path = destination.joinpath(*PurePosixPath(entry.filename).parts)
@@ -1653,8 +1656,15 @@ def _extract_macos_archive(archive, destination, *, version, target, revision,
                 target_path.chmod(0o755)
             else:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                with zipped.open(entry) as source, target_path.open("xb") as output:
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                with target_path.open("xb") as output:
+                    if entry.filename == embedded_name:
+                        output.write(manifest_bytes)
+                    else:
+                        with zipped.open(entry) as source:
+                            shutil.copyfileobj(source, output, length=1024 * 1024)
+                name = entry.filename.partition("/")[2]
+                if name in hashes and sha256(target_path) != hashes[name]:
+                    raise ValueError(f"Native bundle file digest mismatch: {name}")
                 target_path.chmod((entry.external_attr >> 16) & 0o777)
     app = destination / NATIVE_APP
     with (app / "Contents/Info.plist").open("rb") as source:

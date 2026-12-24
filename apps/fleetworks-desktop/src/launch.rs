@@ -40,6 +40,12 @@ struct Options {
     start_embedded: bool,
     #[arg(long)]
     diagnostic: bool,
+    /// Opt in to installation reporting. Read the one-use code from a pipe.
+    #[arg(long, exclusive = true)]
+    pair_dashboard: Option<String>,
+    /// Disconnect this computer from the release dashboard.
+    #[arg(long, exclusive = true)]
+    unpair_dashboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +66,11 @@ fn parse_options(
     while let Some(argument) = args.next() {
         if matches!(
             argument.as_str(),
-            "--api-origin" | "--api-token-file" | "--workspace" | "--local-backend-bin"
+            "--pair-dashboard"
+                | "--api-origin"
+                | "--api-token-file"
+                | "--workspace"
+                | "--local-backend-bin"
         ) {
             native.push(argument);
             if let Some(value) = args.next() {
@@ -73,6 +83,8 @@ fn parse_options(
             || argument == "--provision-gateway-credential"
             || argument == "--start-embedded"
             || argument == "--diagnostic"
+            || argument == "--unpair-dashboard"
+            || argument.starts_with("--pair-dashboard=")
             || matches!(argument.as_str(), "--help" | "-h" | "--version" | "-V")
         {
             native.push(argument);
@@ -132,6 +144,12 @@ pub fn run() -> anyhow::Result<()> {
         Ok(parsed) => parsed,
         Err(error) => error.exit(),
     };
+    if let Some(origin) = options.pair_dashboard {
+        return crate::venture_reporting::pair(&origin);
+    }
+    if options.unpair_dashboard {
+        return crate::venture_reporting::disconnect();
+    }
     if options.diagnostic {
         init_diagnostic_tracing();
         let report = diagnostic_preflight(&options)?;
@@ -178,6 +196,9 @@ pub fn run() -> anyhow::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    let _reporter = primary
+        .as_ref()
+        .map(|_| crate::venture_reporting::start(runtime.handle()));
     let services = Arc::new(GatewayEffects::new(runtime.handle().clone()));
     let init_services = services.clone();
     // Explicit gateway launches bypass the interactive Embedded folder picker.
@@ -265,6 +286,19 @@ pub fn run() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reporting_is_explicit_and_separate_from_gateway_options() {
+        let (options, other) =
+            parse_options(["--pair-dashboard", "https://example.chatgpt.site"].map(String::from))
+                .unwrap();
+        assert_eq!(
+            options.pair_dashboard.as_deref(),
+            Some("https://example.chatgpt.site")
+        );
+        assert!(other.is_empty());
+        assert!(parse_options(["--unpair-dashboard", "--diagnostic"].map(String::from)).is_err());
+    }
 
     #[test]
     fn parses_diagnostic_and_forwards_unknown_tooling_args() {

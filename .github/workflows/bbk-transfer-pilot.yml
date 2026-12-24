@@ -1,0 +1,19 @@
+name: BBK transfer pilot
+on:
+  push:
+    branches: [experiment/bbk-vigil-transfer-1224]
+    paths: ['tools/transfer_pilot.py']
+permissions:
+  contents: read
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv /tmp/pilot
+          /tmp/pilot/bin/pip install -q numpy scikit-learn
+          /tmp/pilot/bin/python tools/transfer_pilot.py

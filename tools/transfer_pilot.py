@@ -86,7 +86,7 @@ async fn main(){
             for _ in 0..12 {
                 for obs in sampler.sample(dir.path()){
                     if obs.sha256.is_some(){files.push(obs.subject);}
-                    if let Some(h)=obs.host { requests.push(h); }
+                    if obs.job_id.as_deref()==Some("probe") {requests.push(obs.host.unwrap());}
                 }
                 if files.len()==n && requests.len()==n {break}
             }
@@ -108,7 +108,7 @@ def feature(rows):
     x=np.array([np.bincount(r,minlength=8) for r in rows])
     b=x[:8].mean(0)
     d=x[8:]-b
-    return np.r_[x.sum(1),np.abs(d).sum(1),x[8:,b==0].sum(1),
+    return np.r_[x.flatten(),x.sum(1),np.abs(d).sum(1),x[8:,b==0].sum(1),
                  x[:8].std(0).sum(),(b>0).sum()]
 
 def sample(mode,seed,n):
@@ -129,9 +129,9 @@ def sample(mode,seed,n):
             if mode=='Classic':
                 row=[(x//3+2*(z//3))%8 for x,z in game[offset+t]]
                 count=len(row)
-            if target and rng.random()<.09:
+            if target and rng.random()<(.09 if mode=='file' else .17):
                 count+=2
-                loc=(home+2)%8
+                loc=(home+2)%8 if mode=='file' else home
             if t>=start:
                 change=t-7 if mode=='Infiltration' else (rng.integers(2,5) if target else 4)
                 if y==1: count+=change
@@ -152,11 +152,14 @@ def sample(mode,seed,n):
     return np.array(X),np.array(Y)
 
 for seed in range(5):
-    for mode in ['Classic','Kingdoms','Infiltration']:
+    targets={d:sample(d,100+seed+50*(d=='network'),500) for d in ('file','network')}
+    for mode in ['Classic','Kingdoms','Infiltration','Generic']:
         x,y=sample(mode,seed,600)
-        model=ExtraTreesClassifier(n_estimators=64,min_samples_leaf=4,random_state=seed).fit(x,y)
-        for domain in ['file','network']:
-            a,b=sample(domain,100+seed+50*(domain=='network'),500)
-            p=1-model.predict_proba(a)[:,0]
-            fp,tp,_=roc_curve(b>0,p)
-            print('RESULT',seed,mode,domain,average_precision_score(b>0,p),tp[fp<=.05].max(),f1_score(b,model.predict(a),labels=[1,2],average='macro'),flush=True)
+        for view,sl in [('heatmap',slice(0,96)),('history',slice(96,None))]:
+            model=ExtraTreesClassifier(n_estimators=64,min_samples_leaf=4,random_state=seed).fit(x[:,sl],y)
+            for domain in ['file','network']:
+                a,b=targets[domain]
+                a=a[:,sl]
+                p=1-model.predict_proba(a)[:,0]
+                fp,tp,_=roc_curve(b>0,p)
+                print('RESULT',view,seed,mode,domain,average_precision_score(b>0,p),tp[fp<=.05].max(),f1_score(b,model.predict(a),labels=[1,2],average='macro'),flush=True)

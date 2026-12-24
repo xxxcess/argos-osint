@@ -22,6 +22,7 @@ import fleetworks_nightly_plan as planner
 import fleetworks_candidate as candidate
 import fleetworks_linux_installer as installer
 import fleetworks_nightly_update as update
+import fleetworks_nightly_versions as versions
 import fleetworks_products as products
 from fleetworks_platform import DARWIN_NATIVE_TARGETS, NATIVE_TARGETS, detect, resolve_native_target
 from fleetworks_verify import valid_sha
@@ -99,9 +100,11 @@ def stage_product(work, product, target, version, revision, catalog=None, *, bin
     return bundle, executable, libraries
 
 
-def optional_package(work, product, target, version, revision, *, binary=None):
+def optional_package(work, product, target, version, revision, *, binary=None, metadata=None):
     mac = target in DARWIN_NATIVE_TARGETS
     bundle, executable, libraries = stage_product(work, product, target, version, revision, binary=binary)
+    if metadata is not None:
+        versions.embed(bundle, target, metadata, (product,))
     if mac:
         sign_nightly(bundle)
     subprocess.run([executable, "--health-check"], check=True, timeout=20)
@@ -247,10 +250,14 @@ def package(output, target, version, revision, *, pack_dir=None, update_candidat
         staged = work / "artifacts"
         staged.mkdir()
         binaries, _ = planned_inputs(target, revision, APPS)
+        plan = json.loads(os.environ["VENTURE_PLAN"]) if "VENTURE_PLAN" in os.environ else None
+        metadata = versions.manifest(target, version, revision, plan=plan)
+        manifest_path = staged / "versions.json"
+        manifest_path.write_bytes(versions.encode(metadata))
         items, libraries = [], {}
         for product in APPS:
             item, libraries[product] = optional_package(
-                work, product, target, version, revision, binary=binaries.get(product))
+                work, product, target, version, revision, binary=binaries.get(product), metadata=metadata)
             items.append(item)
         catalog = work / "products.json"
         catalog.write_text(json.dumps({"format": 3, "packages": items}, sort_keys=True) + "\n")
@@ -266,6 +273,7 @@ def package(output, target, version, revision, *, pack_dir=None, update_candidat
                 raise ValueError("Bundled ZIP changed after compiling the catalog")
         verify_companions(bundle, target, version, revision, catalog)
         libraries["embedded"], pack = stage_workstation(bundle, target, revision, pack_dir)
+        versions.embed(bundle, target, metadata, ("venture", "workstation"))
         write_workstation_manifest(bundle, target, version, revision, pack, libraries["embedded"])
         if mac:
             sign_nightly(bundle)
@@ -274,6 +282,7 @@ def package(output, target, version, revision, *, pack_dir=None, update_candidat
             "format": 1, "profile": "nightly-suite", "product": "venture", "version": version,
             "revision": revision, "target": target, "channel": "nightly", "libraries": libraries,
             "catalog_sha256": candidate.sha256(catalog), "bundled": items, "notarized_team": None,
+            "versions_sha256": candidate.sha256(manifest_path),
             "warning": MAC_WARNING.strip() if mac else "Unsigned Nightly testing build.",
             "inbox_qa_pack": pack, "files": products.inventory(bundle, "venture", version),
         }

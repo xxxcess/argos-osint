@@ -16,6 +16,40 @@ versions are calculated separately from reachable commits and release tags.
 automatic Release Please workflow is retired. Do not move that boundary to hide
 unreleased work or rewrite shipped tags.
 
+
+## Venture Nightly product, build and installer identities
+
+Each platform bootstrap release publishes an immutable `versions.json` alongside
+`suite.json` and the installer. The native packaging receipt pins its digest.
+The same product rows are embedded before packaging in Venture/Workstation and
+in each companion archive under `Contents/Resources/versions.json` (macOS) or
+`share/fleetworks/versions.json` (Linux).
+
+| Identity | Meaning | When it changes |
+| --- | --- | --- |
+| Product version (`1.0.0+product.<digest>`) | Shared source SemVer baseline plus a product-specific hash of owned committed runtime source paths, modes and blob IDs | Owned runtime sources or source baseline change |
+| Build version (`b1.<digest>`) | Target-specific hash of the existing Nightly component input fingerprints | Target or relevant build inputs change |
+| Installer version (`1.0.1-nightly.N.g<full SHA>`) | Existing package identity and updater ordering contract | New installer release |
+
+The product ownership policy is in `scripts/fleetworks_nightly_versions.py`.
+Venture owns launcher and update code; Workstation owns its desktop feature
+surfaces, embedded services and assistant; BBK and Vigil own their standalone
+source and dedicated engine/runtime crates. Shared IPC, UI, dependency and
+packaging changes can change build identity without changing product identity.
+A product hash change identifies owned source changes, not necessarily a visible
+feature or release qualification. Hashes are equality identifiers, not ordered
+SemVer counters; reverting owned sources can restore a prior hash. Build hashes
+identify inputs, not byte-for-byte binary output. Producer source, workflow run
+and attempt are recorded separately to distinguish recompiled and reused components.
+Venture and Workstation share a desktop executable; Workstation's build also
+includes the Embedded and Assistant inputs.
+
+Existing package versions, signed update catalog, Noziro suite schema and
+initial-install flow remain unchanged. A legacy release without this metadata
+has unknown product/build identities. Device reports can join a verified release
+using the installed exact package version and target; never infer a product
+identity just from a Nightly number.
+
 ## Commit and PR convention
 
 Use `<type>(optional-scope)!: description`, omitting `!` for compatible changes.

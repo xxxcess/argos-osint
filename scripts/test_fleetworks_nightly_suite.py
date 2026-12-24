@@ -31,6 +31,14 @@ class NightlySuiteTests(unittest.TestCase):
 
     def use_fixture(self):
         self.enterContext(mock.patch.object(suite, "stage_workstation", self.fixture_workstation))
+        self.metadata = {"format": 1, "target": LINUX, "revision": HEAD,
+                         "installer_version": VERSION, "products": {
+                             name: {"product_version": "1.0.0+product." + "a" * 64,
+                                    "build_version": "b1." + "b" * 64,
+                                    "installer_version": VERSION, "components": {}}
+                             for name in suite.versions.PRODUCTS}}
+        self.enterContext(mock.patch.object(suite.versions, "manifest", side_effect=lambda target, *a, **k:
+                                            {**self.metadata, "target": target}))
         self.verify_pack = self.enterContext(mock.patch.object(suite.candidate, "_validate_extracted_inbox_pack"))
 
     def fixture_workstation(self, bundle, target, revision, pack_dir):
@@ -182,12 +190,16 @@ class NightlySuiteTests(unittest.TestCase):
             receipt = suite.package(self.output, LINUX, VERSION, HEAD, pack_dir=self.base, update_candidates=updates)
         run = self.output / f"Venture-{VERSION}-{LINUX}.run"
         self.assertEqual(suite.candidate.sha256(run), receipt["packages"][run.name]["sha256"])
-        self.assertEqual(len(list(self.output.iterdir())), 2)
+        self.assertEqual(len(list(self.output.iterdir())), 3)
+        self.assertEqual(suite.candidate.sha256(self.output / "versions.json"), receipt["versions_sha256"])
+        self.assertEqual(json.loads((self.output / "versions.json").read_text()), self.metadata)
         rows, _ = suite.update.verify_candidate(updates, LINUX, VERSION, HEAD, exact=True)
         self.assertEqual([row["product"] for row in rows], list(suite.update.PRODUCTS))
         for row in rows:
             self.assertIn(f"venture-update-platform-{LINUX}-v{VERSION}", row["url"])
         with zipfile.ZipFile(updates / rows[0]["signature"]) as core:
+            embedded = json.loads(core.read("share/fleetworks/versions.json"))
+            self.assertEqual(embedded["products"], {p: self.metadata["products"][p] for p in ("venture", "workstation")})
             self.assertEqual(core.read(suite.installer.HOST), b"host")
             self.assertIn(suite.installer.PACK + "bin/fleetworks-assistant-bert", core.namelist())
             self.assertEqual(hashlib.sha256(core.read(suite.installer.NATIVE_MANIFEST)).hexdigest(),
@@ -195,6 +207,9 @@ class NightlySuiteTests(unittest.TestCase):
             for row in rows[1:]:
                 name = row["signature"]
                 self.assertEqual(core.read("share/fleetworks/catalog/" + name), (updates / name).read_bytes())
+                with zipfile.ZipFile(updates / name) as companion:
+                    embedded = json.loads(companion.read("share/fleetworks/versions.json"))
+                    self.assertEqual(embedded["products"], {row["product"]: self.metadata["products"][row["product"]]})
         data = self.base / "Data Directory"
         current = data / "Fleetworks/applications/venture/current"
         if os.geteuid() != 0:

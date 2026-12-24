@@ -66,6 +66,8 @@ def unpack(archive, stage):
         expected.update(f"share/fleetworks/catalog/{product}-{version}-{receipt['target']}.zip"
                         for product in ("bbk", "vigil"))
         expected.update(workstation_files(files))
+        if "versions_sha256" in receipt:
+            expected.add("share/fleetworks/versions.json")
         members = archive.namelist()
         if len(members) != len(expected) + 2 or set(members) != expected | {"__main__.py", "inventory.json"}:
             raise ValueError("Unexpected Nightly archive members.")

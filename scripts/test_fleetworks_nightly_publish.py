@@ -23,11 +23,24 @@ class NightlyRelease(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.installer(self.target)
         self.digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.versions = self.root / "versions.json"
+        self.metadata = dict(format=1, revision=self.sha, target=self.target, installer_version=self.version,
+                             products={product: dict(product_version="1.0.0+product." + "a" * 64,
+                                                     build_version="b1." + "b" * 64, installer_version=self.version,
+                                                     components={name: dict(fingerprint="c" * 64, source=self.sha,
+                                                                            run_id="52", run_attempt=1)
+                                                                 for name in components})
+                                       for product, components in publisher.VERSION_COMPONENTS.items()})
+        self.write_metadata()
         self.tag = f"venture-platform-{self.target}-v{self.version}"
         self.env = dict(GITHUB_EVENT_NAME="push", GITHUB_REPOSITORY=publisher.REPO, GITHUB_RUN_NUMBER="52",
                         GITHUB_REF="refs/heads/nightly", GITHUB_SHA=self.sha)
         self.release = None
         self.actions = []
+
+    def write_metadata(self):
+        self.versions.write_text(json.dumps(self.metadata))
+        self.versions_digest = hashlib.sha256(self.versions.read_bytes()).hexdigest()
 
     def installer(self, target):
         path = self.root / f"Venture-{self.version}-{target}.{publisher.TARGETS[target]}"
@@ -54,11 +67,16 @@ class NightlyRelease(unittest.TestCase):
     def test_native_receipt_is_checked_before_upload(self):
         meta = self.root / f"nightly-{self.target}.json"
         meta.write_text(json.dumps(dict(profile="nightly-suite", channel="nightly", version=self.version,
-                                        revision=self.sha, target=self.target, packages={self.path.name: {
+                                        revision=self.sha, target=self.target, versions_sha256=self.versions_digest, packages={self.path.name: {
                                             "bytes": self.path.stat().st_size, "sha256": self.digest}})))
         with patch("builtins.print") as log:
             publisher.inspect(self.root, self.version, self.sha, self.target)
-            log.assert_called_once_with(f"path={self.path}\nsha256={self.digest}")
+            log.assert_called_once_with(f"path={self.path}\nsha256={self.digest}"
+                                        f"\nversions={self.versions}\nversions_sha256={self.versions_digest}")
+        self.versions.write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            publisher.inspect(self.root, self.version, self.sha, self.target)
+        self.write_metadata()
         self.path.write_bytes(b"corrupt")
         with self.assertRaises(ValueError):
             publisher.inspect(self.root, self.version, self.sha, self.target)
@@ -82,7 +100,7 @@ class NightlyRelease(unittest.TestCase):
             self.assertIn("draft=false", command)
             self.assertIn("prerelease=true", command)
             self.assertIn("make_latest=false", command)
-            self.assertEqual(len(self.release["assets"]), 2)
+            self.assertEqual(len(self.release["assets"]), 3)
             self.release["draft"] = False
             self.actions.append("publish")
             return
@@ -101,24 +119,26 @@ class NightlyRelease(unittest.TestCase):
             raw = file.read_bytes()
             if file.name == "suite.json":
                 self.assertEqual(json.loads(raw), publisher.inventory(self.root, self.version, self.sha, self.target)[0])
+            if file.name == "versions.json":
+                self.assertEqual(json.loads(raw), self.metadata)
             self.release["assets"].append(dict(name=file.name, state="uploaded", size=len(raw),
                                                digest="sha256:" + hashlib.sha256(raw).hexdigest()))
 
     def publish(self):
         with patch.dict(os.environ, self.env), patch("subprocess.check_output", side_effect=self.read), \
                 patch("subprocess.run", side_effect=self.run_gh):
-            publisher.publish(self.root, self.version, self.sha, self.target, self.digest)
+            publisher.publish(self.root, self.version, self.sha, self.target, self.digest, self.versions_digest)
 
     def test_retry_is_idempotent_and_repairs_partial_draft(self):
         self.publish()
-        self.assertEqual(self.actions, ["create", "suite.json", self.path.name, "publish"])
+        self.assertEqual(self.actions, ["create", "suite.json", self.path.name, "versions.json", "publish"])
         self.actions.clear()
         self.publish()
         self.assertFalse(self.actions)
         self.release["draft"] = True
         self.release["assets"].pop()
         self.publish()
-        self.assertEqual(self.actions, [self.path.name, "publish"])
+        self.assertEqual(self.actions, ["versions.json", "publish"])
 
     def test_reject_untrusted_build_or_mixed_bytes(self):
         for key, value in (("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_REPOSITORY", "other/repo"),
@@ -130,6 +150,27 @@ class NightlyRelease(unittest.TestCase):
             self.publish()
         self.installer(self.target)
         self.installer("x86_64-apple-darwin")
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.assertFalse(self.actions)
+
+    def test_manifest_contract_and_digest_fail_closed(self):
+        self.versions.write_bytes(b'{}')
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.write_metadata()
+        for key, value in (("format", True), ("revision", "a" * 40), ("target", "x86_64-apple-darwin"),
+                           ("installer_version", "1.0.1-nightly.53.g" + self.sha)):
+            with patch.dict(self.metadata, {key: value}):
+                self.write_metadata()
+                with self.assertRaises(ValueError):
+                    self.publish()
+        with patch.dict(self.metadata["products"]["bbk"], {"build_version": "not-a-version"}):
+            self.write_metadata()
+            with self.assertRaises(ValueError):
+                self.publish()
+        self.write_metadata()
+        self.versions.unlink()
         with self.assertRaises(ValueError):
             self.publish()
         self.assertFalse(self.actions)
@@ -153,6 +194,8 @@ class NightlyRelease(unittest.TestCase):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
         build = (workflows / "venture-nightly-build.yml").read_text()
         self.assertIn("contents: read", build)
+        self.assertIn("steps.inspect.outputs.versions_sha256", build)
+        self.assertIn("steps.inspect.outputs.versions }}", build)
         self.assertNotIn("contents: write", build)
         self.assertNotIn("GH_TOKEN", build)
         parent = (workflows / "venture-nightly.yml").read_text()
@@ -163,6 +206,8 @@ class NightlyRelease(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/nightly'", block)
             self.assertIn(f"needs.build_{job}.outputs.artifact-id", block)
             self.assertIn(f"needs.build_{job}.outputs.sha256", block)
+            self.assertIn(f"needs.build_{job}.outputs.versions-sha256", block)
+            self.assertIn('"$VERSIONS_SHA256" =~ ^[0-9a-f]{64}$', block)
             self.assertNotIn("pattern:", block)
 
     def test_refresh_follows_each_successful_publisher_independently(self):

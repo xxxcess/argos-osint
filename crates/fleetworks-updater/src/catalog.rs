@@ -145,7 +145,7 @@ fn ascii_digest(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn nightly_target(os: &str, arch: &str) -> Result<&'static str> {
+pub(super) fn nightly_target(os: &str, arch: &str) -> Result<&'static str> {
     match (os, arch) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),

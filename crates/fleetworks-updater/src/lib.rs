@@ -6,9 +6,11 @@ pub use bundled::bundled;
 mod install;
 mod nightly;
 pub mod packs;
+mod preview;
 use anyhow::{ensure, Context, Result};
 use fleetworks_launch::{self as launch, Product, Registry, Release};
 use futures_util::StreamExt;
+pub use preview::PreviewInstaller;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,8 @@ pub struct Status {
     pub bundled_version: Option<String>,
     /// A verified downloaded candidate. Download alone never authorizes activation.
     pub staged: Option<String>,
+    /// A newer public installer that the user can download and install manually.
+    pub preview_installer: Option<PreviewInstaller>,
     pub catalog: CatalogStatus,
     pub download_bytes: u64,
     pub peak_bytes: u64,

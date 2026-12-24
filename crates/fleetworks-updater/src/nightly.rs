@@ -106,11 +106,27 @@ pub(super) fn check_or_stage(
             )?;
             Ok(verified)
         });
+    if product == Product::Venture && op == Operation::Refresh {
+        if let Some(installed) = &status.installed {
+            let signed = remote
+                .as_ref()
+                .ok()
+                .map(|item| item.package.version.as_str());
+            if let Ok(preview) = machine.block_on(crate::preview::discover(installed, signed)) {
+                status.preview_installer = preview;
+                status.refreshed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            }
+        }
+    }
     let verified = match remote {
         Ok(verified) => verified,
         Err(error) => {
             status.catalog = CatalogStatus::Unavailable;
-            status.message = if bootstrap.is_some() {
+            status.message = if status.preview_installer.is_some() {
+                "New preview installer available".into()
+            } else if status.refreshed_at > 0 {
+                "No newer preview installer found".into()
+            } else if bootstrap.is_some() {
                 "Signed Nightly catalog unavailable · Bundled app available".into()
             } else {
                 "Signed Nightly catalog unavailable".into()

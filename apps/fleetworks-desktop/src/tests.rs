@@ -190,7 +190,7 @@ fn primary_navigation_stays_anchored_while_destinations_change() {
 }
 
 #[test]
-fn workstation_header_has_settings_and_content_controls_remain_keyboard_accessible() {
+fn workstation_header_centers_navigation_and_keeps_settings_keyboard_accessible() {
     use crate::workspace_navigation::WorkspaceRoute;
     for size in [(640.0, 480.0), (1024.0, 600.0)] {
         let mut state = registered_fixture();
@@ -205,17 +205,26 @@ fn workstation_header_has_settings_and_content_controls_remain_keyboard_accessib
         let settings = assert_status_check_fully_visible(&runtime, "open-workstation-settings");
         assert_eq!(settings.label.as_deref(), Some("Settings"));
         assert!(settings.path.starts_with(&toolbar.path));
-        let header_actions = runtime
-            .elements()
-            .into_iter()
-            .filter(|element| element.focusable && element.path.starts_with(&toolbar.path))
-            .count();
-        assert_eq!(header_actions, 1);
+        let tabs = assert_status_check_fully_visible(&runtime, "workspace-navigation");
+        assert!(tabs.path.starts_with(&toolbar.path));
+        let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
+        assert!((center_x(tabs.rect) - center_x(toolbar.rect)).abs() < 0.5);
         for key in [
+            "nav-today",
+            "nav-studio",
+            "nav-actors",
+            "nav-jobs",
             "workspace-areas",
+        ] {
+            let tab = assert_status_check_fully_visible(&runtime, key);
+            assert!(
+                tab.focusable && tab.path.starts_with(&tabs.path),
+                "{key} at {size:?}"
+            );
+        }
+        for key in [
             crate::views::WORKSTATION_FOLDER_TOGGLE,
             "workspace-command-trigger",
-            "toolbar-telemetry",
             "inbox-toggle",
         ] {
             let control = assert_status_check_fully_visible(&runtime, key);
@@ -225,7 +234,12 @@ fn workstation_header_has_settings_and_content_controls_remain_keyboard_accessib
             );
             assert!(!control.path.starts_with(&toolbar.path));
         }
-        for key in ["toolbar-profile", "toolbar-applications", "toolbar-studio"] {
+        for key in [
+            "toolbar-profile",
+            "toolbar-applications",
+            "toolbar-studio",
+            "brand-mark",
+        ] {
             assert!(runtime.find(key).is_none());
         }
         let mut frame = 6;
@@ -239,9 +253,10 @@ fn workstation_header_has_settings_and_content_controls_remain_keyboard_accessib
 }
 
 #[test]
-fn host_pulse_and_unread_notices_share_the_context_rail_without_overlap() {
+fn centered_context_rail_keeps_host_pulse_in_backend_actions() {
     use crate::workstation_dashboard::HostMetrics;
 
+    let height = 800.0;
     for width in [640.0, 959.0, 960.0, 1180.0, 1440.0] {
         let mut state = registered_fixture();
         state.seed_inbox_drawer_fixture();
@@ -252,27 +267,49 @@ fn host_pulse_and_unread_notices_share_the_context_rail_without_overlap() {
             disk_percent: Some(96.0),
             ..HostMetrics::default()
         }));
-        let mut runtime = Runtime::new(state, app::view, (width, 800.0), Env::new(true, 1.0));
+        let mut runtime = Runtime::new(state, app::view, (width, height), Env::new(true, 1.0));
+        runtime.on_key = app::spec().on_key;
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
 
-        let metrics = assert_status_check_fully_visible(&runtime, "toolbar-telemetry");
         let bell = assert_status_check_fully_visible(&runtime, "inbox-toggle");
-        assert_eq!(metrics.label.as_deref(), Some("Host Pulse"));
+        let search = assert_status_check_fully_visible(&runtime, "workspace-command-trigger");
+        let backend =
+            assert_status_check_fully_visible(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
+        assert_eq!(search.label.as_deref(), Some("Search"));
+        assert_eq!(backend.label.as_deref(), Some("Workstation backend"));
         assert!(bell
             .label
             .as_deref()
             .is_some_and(|label| label.contains("unread")));
         let rail = assert_status_check_fully_visible(&runtime, "context-rail");
-        assert!(metrics.path.starts_with(&rail.path));
-        assert!(bell.path.starts_with(&rail.path));
+        let actions = assert_status_check_fully_visible(&runtime, "venture-actions");
+        assert!(actions.path.starts_with(&rail.path));
         let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
-        assert!((center_x(metrics.rect) - center_x(bell.rect)).abs() < 0.5);
-        assert!(bell.rect[1] + bell.rect[3] <= metrics.rect[1] + 0.5);
+        let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
+        assert!((center_y(actions.rect) - height / 2.0).abs() < 0.5);
+        for control in [&bell, &search, &backend] {
+            assert!(control.path.starts_with(&actions.path));
+            assert!((center_x(control.rect) - center_x(actions.rect)).abs() < 0.5);
+        }
+        assert!(bell.rect[1] + bell.rect[3] <= search.rect[1] + 0.5);
+        assert!(search.rect[1] + search.rect[3] <= backend.rect[1] + 0.5);
+        assert!(runtime.find("toolbar-telemetry").is_none());
         assert!(runtime.find("host-pulse-details").is_none());
+        assert!(runtime.find("context-assistant-toggle").is_none());
 
         let mut frame = 6;
+        focus_status_check(
+            &mut runtime,
+            crate::views::WORKSTATION_FOLDER_TOGGLE,
+            &mut frame,
+        );
+        press_status_check(&mut runtime, &mut frame);
+        let menu = assert_status_check_fully_visible(&runtime, "workstation-status-actions");
+        let metrics = assert_status_check_fully_visible(&runtime, "toolbar-telemetry");
+        assert_eq!(metrics.label.as_deref(), Some("Host Pulse"));
+        assert!(metrics.path.starts_with(&menu.path));
         focus_status_check(&mut runtime, "toolbar-telemetry", &mut frame);
         press_status_check(&mut runtime, &mut frame);
         assert!(runtime.find("host-pulse-details").is_some());
@@ -280,6 +317,13 @@ fn host_pulse_and_unread_notices_share_the_context_rail_without_overlap() {
         for reading in ["CPU · 100.0%", "Memory · 88.0%", "Disk · 96.0%"] {
             assert!(tree.contains(reading), "Host Pulse includes {reading}");
         }
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        tick_status_checks(&mut runtime, &mut frame);
+        assert!(runtime.find("host-pulse-details").is_none());
+        assert!(status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE).focused);
         assert!(runtime.find("floating-route-tabs").is_none());
     }
 }
@@ -697,7 +741,7 @@ fn workstation_switcher_requires_confirmation_before_stopping_embedded() {
     assert_ne!(runtime.state.connection.epoch, epoch);
     assert!(runtime.state.registration.context.is_none());
     assert!(!runtime.state.startup.active());
-    assert!(runtime.find("inbox-toggle").is_none());
+    assert!(!status_check_element(&runtime, "inbox-toggle").focusable);
     assert!(runtime.find("context-rail").is_some());
     if runtime.find(POWER).is_none() {
         focus_status_check(&mut runtime, WORKSTATION, &mut frame);
@@ -2143,8 +2187,7 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
         .accessibility_json()
         .to_string()
         .contains("API host resources"));
-    let toolbar = status_check_element(&runtime, "toolbar-telemetry");
-    assert_eq!(toolbar.label.as_deref(), Some("Host Pulse"));
+    assert!(runtime.find("toolbar-telemetry").is_none());
 
     runtime.update(|state, _| {
         state.apply_host_metrics(Ok(HostMetrics {
@@ -2155,6 +2198,12 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
         state.apply_host_metrics(Err("gateway timed out".into()));
     });
     tick_status_checks(&mut runtime, &mut frame);
+    focus_status_check(
+        &mut runtime,
+        crate::views::WORKSTATION_FOLDER_TOGGLE,
+        &mut frame,
+    );
+    press_status_check(&mut runtime, &mut frame);
     let toolbar = status_check_element(&runtime, "toolbar-telemetry");
     assert_eq!(toolbar.label.as_deref(), Some("Host Pulse"));
     focus_status_check(&mut runtime, "toolbar-telemetry", &mut frame);
@@ -2202,10 +2251,6 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     assert!(offline.contains("Unregistered"));
     assert!(!offline.contains("synthetic-registration"));
     assert!(runtime.find("toolbar-telemetry").is_none());
-    let indicator = status_check_element(&runtime, "workstation-backend-indicator");
-    assert_eq!(indicator.role, "status");
-    assert!(indicator.label.is_some());
-    assert!(indicator.text.is_none());
     runtime.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
@@ -2216,6 +2261,19 @@ fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell(
     assert!(runtime.find("today-setup").is_some());
     assert!(runtime.find("today-health-details").is_none());
     assert!(status_check_element(&runtime, SETTINGS).focused);
+    focus_status_check(
+        &mut runtime,
+        crate::views::WORKSTATION_FOLDER_TOGGLE,
+        &mut frame,
+    );
+    press_status_check(&mut runtime, &mut frame);
+    let indicator = status_check_element(&runtime, "workstation-backend-indicator");
+    assert_eq!(indicator.role, "status");
+    assert!(indicator
+        .label
+        .as_deref()
+        .is_some_and(|label| label.contains("offline")));
+    assert!(indicator.text.is_none());
 }
 
 pub(crate) fn brain_search_response_fixture() -> ActorSearchResponse {

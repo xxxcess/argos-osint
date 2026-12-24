@@ -18,6 +18,7 @@ use rune::Key;
 use rune::Mods;
 use rune::ScrollSpec;
 use rune::Transition;
+use rune::Tx;
 use rune_kit::Collapsible;
 use rune_kit::Dialog;
 use rune_kit::Kit;
@@ -1497,10 +1498,17 @@ pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum WorkstationMenu {
     Folder,
     Connection,
+    Hover { close_at: Option<f64> },
+}
+
+impl WorkstationMenu {
+    pub(crate) fn pinned(self) -> bool {
+        !matches!(self, Self::Hover { .. })
+    }
 }
 
 impl State {
@@ -1527,6 +1535,38 @@ impl State {
         true
     }
 
+    fn hover_workstation_switcher(&mut self, hovered: bool, tx: &mut Tx) {
+        if hovered && self.workstation_menu.is_none() {
+            if !self.commands.open
+                && !self.has_active_confirmation()
+                && !self.settings_modal_open()
+                && !self.host_pulse_open
+            {
+                self.workstation_menu = Some(WorkstationMenu::Hover { close_at: None });
+            }
+        } else {
+            self.hover_workstation_menu(hovered, tx);
+        }
+    }
+
+    fn hover_workstation_menu(&mut self, hovered: bool, tx: &mut Tx) {
+        if let Some(WorkstationMenu::Hover { close_at }) = &mut self.workstation_menu {
+            *close_at = (!hovered).then_some(self.clock + 0.18);
+            if !hovered {
+                tx.wake_after(std::time::Duration::from_millis(180));
+            }
+        }
+    }
+
+    pub(crate) fn poll_workstation_menu(&mut self, now: f64) -> bool {
+        if matches!(self.workstation_menu, Some(WorkstationMenu::Hover { close_at: Some(deadline) }) if now >= deadline)
+        {
+            self.workstation_menu = None;
+            return true;
+        }
+        false
+    }
+
     fn connection_action_pending(&self) -> bool {
         self.local_backend.stopping || self.connection.status == ConnectionStatus::Connecting
     }
@@ -1536,8 +1576,12 @@ impl State {
             return;
         }
         if self.active_embedded_backend() {
+            self.workstation_menu = Some(WorkstationMenu::Folder);
             self.request_stop_embedded_confirmation(tx);
         } else {
+            if self.venture.open {
+                self.return_to_workstation(tx);
+            }
             self.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx);
         }
     }
@@ -1647,7 +1691,7 @@ pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, 
     let switcher = rune::col()
         .key(WORKSTATION_FOLDER_TOGGLE)
         .role("button")
-        .label("Workstation")
+        .label("Workstation backend")
         .description(folder.map_or_else(|| status.clone(), |name| format!("{name} · {status}")))
         .expanded(expanded)
         .focusable(true)
@@ -1659,11 +1703,15 @@ pub(crate) fn workstation_switcher(state: &State, preferences: ViewPreferences, 
         .radius(12.0)
         .padding(4.0)
         .hover(kit.c.layer_03)
+        .on_hover_change(State::hover_workstation_switcher)
         .on_press_tx(|state: &mut State, tx| {
             state.toggle_workstation_menu(WorkstationMenu::Folder, tx)
         })
         .on_key(|state: &mut State, event, tx| {
-            if event.key != Key::Enter || event.mods != Mods::default() {
+            if event.mods != Mods::default()
+                || !(event.key == Key::Enter
+                    || matches!(&event.key, Key::Text(text) if text == " "))
+            {
                 return false;
             }
             if !tx.key_repeat() {
@@ -1705,7 +1753,24 @@ pub(crate) fn workstation_switcher_options(
             .padding(4.0)
             .gap(2.0)
             .radius(8.0)
-            .focus_return(WORKSTATION_FOLDER_TOGGLE);
+            .focus_return(WORKSTATION_FOLDER_TOGGLE)
+            .on_hover_change(State::hover_workstation_menu)
+            .child(
+                rune::row()
+                    .center_y()
+                    .px(8.0)
+                    .child(
+                        rune::col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(line("Workstation backend", kit))
+                            .child(quiet(crate::app::backend_label(state), kit)),
+                    )
+                    .children(
+                        (!state.inbox_is_docked() || state.venture.open)
+                            .then(|| crate::app::host_pulse(state, kit, preferences)),
+                    ),
+            );
         let panel = if state.nightly_without_embedded() {
             panel.child(quiet(crate::startup::EMBEDDED_UNAVAILABLE, kit).wrap())
         } else {
@@ -1713,6 +1778,9 @@ pub(crate) fn workstation_switcher_options(
                 .child(
                     action("Choose folder")
                         .on_press_tx(|state: &mut State, tx| {
+                            if state.venture.open {
+                                state.return_to_workstation(tx);
+                            }
                             state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx);
                         })
                         .build(kit)
@@ -1732,7 +1800,14 @@ pub(crate) fn workstation_switcher_options(
                 .on_press_tx(|state: &mut State, tx| {
                     state.workstation_menu = None;
                     if !state.open_pairing_settings() {
-                        state.open_distributed_dialog(tx);
+                        if state.venture.open {
+                            state.return_to_workstation(tx);
+                        }
+                        if state.startup.active() {
+                            state.open_distributed_setup(tx);
+                        } else {
+                            state.open_distributed_dialog(tx);
+                        }
                     }
                 })
                 .build(kit)
@@ -2739,7 +2814,7 @@ mod tests {
             ] {
                 assert!(connected.find(key).is_none(), "{key} stays outside Today");
             }
-            assert!(connected.find("toolbar-telemetry").is_some());
+            assert!(connected.find("toolbar-telemetry").is_none());
             connected.update(|state, _| state.navigate(Page::Brain));
             clock += 1.0 / 60.0;
             connected.frame(clock);

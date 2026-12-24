@@ -2066,7 +2066,8 @@ mod tests {
         assert!(runtime.find("screen-workstation").is_some());
         assert!(runtime.state.local_backend.state_dir.is_none());
         assert!(!runtime.state.intents.contains(&Intent::Connect));
-        assert!(runtime.find("inbox-toggle").is_none());
+        assert!(runtime.find("inbox-toggle").is_some());
+        assert!(!runtime.state.inbox_available());
         assert!(runtime.find(ACTIONS).is_none());
         if runtime.find(SWITCHER).is_none() {
             click(&mut runtime, AREAS);
@@ -2092,7 +2093,8 @@ mod tests {
         click(&mut runtime, BACK);
         runtime.frame(0.35);
         assert!(runtime.find("screen-workstation").is_some());
-        assert!(runtime.find("inbox-toggle").is_none());
+        assert!(runtime.find("inbox-toggle").is_some());
+        assert!(!runtime.state.inbox_available());
         let epoch = runtime.state.connection.epoch;
         assert!(runtime.find(ACTIONS).is_none());
         if runtime.find(SWITCHER).is_none() {
@@ -2398,10 +2400,13 @@ mod tests {
             assert!(runtime.find("screen-workstation").is_some());
             assert!(runtime.find("inbox-qa-toggle").is_none());
             assert!(runtime.find("startup-orbit-flight").is_none());
-            assert_opaque(&runtime, "brand-mark");
+            assert_opaque(&runtime, "suite-product-rail");
             tick(&mut runtime, workstation_at + 0.24);
             assert!(runtime.find("startup-orbit-flight").is_none());
-            let (rail, opacity) = runtime.presented("brand-mark").expect("landed rail mark");
+            assert!(runtime.find("brand-mark").is_none());
+            let (rail, opacity) = runtime
+                .presented("suite-product-rail")
+                .expect("product rail");
             assert_eq!(opacity, 1.0);
             assert!(rail[0] >= 0.0 && rail[1] >= 0.0);
         }

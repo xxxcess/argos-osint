@@ -61,10 +61,11 @@ pub(crate) struct Venture {
     pub(crate) migration_status: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Drawer {
     Inbox,
     Assistant,
+    Services,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -316,6 +317,7 @@ impl State {
         let leave_detail = self.venture.hub.is_some()
             && (tab == Tab::Home || (tab == Tab::Apps && self.venture.tab == Tab::Apps));
         if self.venture.tab != tab || leave_detail {
+            self.workstation_menu = None;
             if leave_detail {
                 self.venture.hub = None;
             }
@@ -327,8 +329,9 @@ impl State {
         }
     }
 
-    fn return_to_workstation(&mut self, tx: &mut Tx) {
+    pub(crate) fn return_to_workstation(&mut self, tx: &mut Tx) {
         self.venture.open = false;
+        self.workstation_menu = None;
         self.host_pulse_open = false;
         self.venture.confirm = None;
         self.venture.review_packs = false;
@@ -345,19 +348,36 @@ impl State {
     }
 
     pub(crate) fn application_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.stop_embedded_confirmation.is_some() || self.startup.distributed_dialog_open() {
+            return false;
+        }
+        if event.is_command('k') && !event.mods.shift && !self.venture_search_blocked() {
+            if !tx.key_repeat() {
+                if self.commands.open {
+                    self.dismiss_command_panel(tx);
+                } else {
+                    self.open_command_panel_from(tx);
+                }
+            }
+            return true;
+        }
         if event.key != Key::Escape {
             return false;
         }
         if tx.key_repeat() {
             return true;
         }
-        if self.host_pulse_open {
+        if self.commands.open {
+            self.dismiss_command_panel(tx);
+        } else if self.host_pulse_open {
             self.host_pulse_open = false;
-            tx.focus("toolbar-telemetry", true);
+            tx.focus(crate::views::WORKSTATION_FOLDER_TOGGLE, true);
         } else if self.venture.review_packs {
             self.cancel_pack_review(tx);
         } else if self.venture.confirm.take().is_some() {
             tx.focus("venture-remove", true);
+        } else if self.dismiss_workstation_actions(tx) {
+            return true;
         } else if self.venture.drawer.is_some() {
             library::dismiss_context(self, tx);
         } else if self.venture.tab == Tab::Downloads {
@@ -384,6 +404,16 @@ impl State {
             self.return_to_workstation(tx);
         }
         true
+    }
+
+    pub(crate) fn venture_search_blocked(&self) -> bool {
+        self.venture.open && (self.venture.review_packs || self.venture.confirm.is_some())
+    }
+
+    pub(crate) fn clear_venture_context(&mut self) {
+        if self.venture.open {
+            self.venture.drawer = None;
+        }
     }
 
     fn launch_app(&mut self, product: Product, action: Action, record: Option<String>) {
@@ -669,8 +699,16 @@ mod tests {
             for _ in 0..4 {
                 rt.frame(0.016);
             }
+            let open_backend_menu = |rt: &mut Runtime<State>| {
+                let (x, y) = rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.016);
+            };
+            assert!(rt.find("toolbar-telemetry").is_none());
+            open_backend_menu(&mut rt);
             let (x, y) = rt.find("toolbar-telemetry").unwrap();
-            assert!(x > rt.find("open-workstation-settings").unwrap().0 && x < size.0);
+            assert!(x < rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).unwrap().0);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.016);
@@ -693,6 +731,7 @@ mod tests {
             rt.update(|state, _| state.connection.status = ConnectionStatus::Disconnected);
             rt.frame(0.016);
             assert!(rt.find("toolbar-telemetry").is_none());
+            open_backend_menu(&mut rt);
             assert!(rt
                 .accessibility_json()
                 .to_string()
@@ -739,6 +778,89 @@ mod tests {
             assert!(!rt.state.venture.open);
             assert!(rt.state.startup.active());
             assert!(!rt.state.connected());
+        }
+    }
+
+    #[test]
+    fn home_inbox_docks_and_switches_between_notifications_assistant_and_services() {
+        use fleetworks_contracts::readiness::{
+            ReadinessCheck, ReadinessCheckId, ReadinessState, WorkstationReadiness,
+        };
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture_venture("applications");
+            let timestamp = "2026-12-01T12:00:00Z";
+            state.readiness = crate::app::Load::Ready(WorkstationReadiness::new(
+                "synthetic-deployment".into(),
+                timestamp.into(),
+                vec![ReadinessCheck::new(
+                    ReadinessCheckId::Datastore,
+                    ReadinessState::Ready,
+                    "ready".into(),
+                    String::new(),
+                    timestamp.into(),
+                )],
+            ));
+            let mut runtime = Runtime::new(state, crate::app::view, size, Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            runtime.frame(0.016);
+            let click = |runtime: &mut Runtime<State>, key| {
+                let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.016);
+            };
+
+            let center = runtime.presented("venture-main").unwrap().0;
+            click(&mut runtime, "venture-inbox");
+            assert_eq!(runtime.state.venture.drawer, Some(Drawer::Inbox));
+            assert!(runtime.find("inbox-filter").is_some());
+            let dock = runtime.presented("venture-context-dock").unwrap().0;
+            let reflowed = runtime.presented("venture-main").unwrap().0;
+            if size.0 >= 960.0 {
+                assert!(reflowed[2] < center[2]);
+                assert!(reflowed[0] + reflowed[2] / 2.0 < center[0] + center[2] / 2.0);
+                assert!(reflowed[0] + reflowed[2] <= dock[0]);
+            } else {
+                assert_eq!(reflowed, center);
+            }
+
+            click(&mut runtime, "venture-context-assistant");
+            assert_eq!(runtime.state.venture.drawer, Some(Drawer::Assistant));
+            runtime.update(|_, tx| tx.focus("venture-context-assistant", true));
+            runtime.frame(0.016);
+            runtime.key(KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            });
+            runtime.frame(0.016);
+            assert_eq!(runtime.state.venture.drawer, Some(Drawer::Services));
+            assert_eq!(runtime.presented("venture-context-dock").unwrap().0, dock);
+            let elements = runtime.elements();
+            let services = elements
+                .iter()
+                .find(|node| node.key.as_deref() == Some("venture-context-services"))
+                .expect("Services tab");
+            assert_eq!(services.label.as_deref(), Some("Services"));
+            assert!(!elements.iter().any(|node| {
+                node.path.starts_with(&services.path) && node.text.as_deref() == Some("Services")
+            }));
+            assert!(runtime.find("inbox-services-filter").is_some());
+            assert!(runtime.find("inbox-service-check-datastore").is_some());
+
+            click(&mut runtime, "venture-context-inbox");
+            assert_eq!(runtime.state.venture.drawer, Some(Drawer::Inbox));
+            click(&mut runtime, "venture-drawer-close");
+            assert!(runtime.find("venture-context-dock").is_none());
+            assert_eq!(runtime.presented("venture-main").unwrap().0, center);
+
+            click(&mut runtime, "venture-inbox");
+            click(&mut runtime, "venture-context-services");
+            click(&mut runtime, "inbox-service-check-datastore");
+            assert!(!runtime.state.venture.open);
+            assert_eq!(runtime.state.page, crate::app::Page::Workstation);
         }
     }
 

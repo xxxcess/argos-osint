@@ -1,6 +1,5 @@
 //! The Studio reads retained decisions. Only the separately labelled recheck
 //! requests a new result, which never replaces the recorded one.
-mod context;
 mod home;
 pub(super) mod traffic;
 
@@ -8,7 +7,7 @@ use chrono::DateTime;
 use fleetworks_contracts::watch::{Kind, WindowReply, WindowRequest};
 use fleetworks_launch::Action;
 use fleetworks_ui::chart::{proportional_bar, Segment};
-use fleetworks_ui::shell::{self, Destination, Glyph};
+use fleetworks_ui::shell::{self, Glyph};
 use fleetworks_ui::theme::*;
 use rune::{Cx, El, ScrollSpec, TextStyle, Tx};
 
@@ -314,46 +313,28 @@ fn count_label(count: usize, singular: &str) -> String {
 pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
     let [width, height] = cx.layout_size("vigil-shell").unwrap_or([640.0, 480.0]);
     let compact = width < 810.0;
-    let rail_width = shell::rail_width(width);
     let header_height = if compact { 60.0 } else { 76.0 };
     let pad = if compact { 16.0 } else { 22.0 };
-    let compact_dock = width < 1010.0;
-    let dock_mode = state.context.filter(|_| state.confirmation.is_none());
-    let inline_mode = dock_mode.filter(|_| !compact_dock);
-    let sheet_mode = dock_mode.filter(|_| compact_dock && state.compact_context_open);
-    let dock_width = if inline_mode.is_some() {
-        context::OPEN_WIDTH
-    } else {
-        context::RAIL_WIDTH
-    };
     let size = [
-        (width - rail_width - dock_width - 2.0 * pad).clamp(0.0, WORKSPACE_WIDTH),
+        (width - 2.0 * pad).clamp(0.0, WORKSPACE_WIDTH),
         height - header_height - 2.0 * pad,
     ];
     let compact_tabs = size[0] < 720.0;
     let k = kit();
     let line = hex("#233037");
-    let mut rail = shell::product_rail::<WatchState>(
-        Destination::Vigil,
-        rail_width,
-        &k,
-        WatchState::select_product,
-    );
-    let mut header = rune::row()
+    let header = rune::row()
         .key("watch-header")
         .w_full()
         .h(header_height)
         .center_y()
         .px(pad)
-        .pl(pad + (cx.titlebar_inset() - rail_width).max(0.0))
-        .gap(10.0)
-        .child(
-            rune::icon(&fleetworks_ui::icons::OBSERVE, 24.0)
-                .color(shell::mint())
-                .a11y_hidden(),
-        )
-        .child(title("Vigil").font(TextStyle::new(26.0, 700.0)))
-        .child(rune::el().grow(1.0).h_full().window_drag());
+        .pl(pad + cx.titlebar_inset())
+        .child(rune::el().grow(1.0).h_full().window_drag())
+        .children(state.confirmation.is_none().then(|| {
+            shell::settings_control::<WatchState>("watch-settings", false, &k, |s, _| {
+                s.venture(Action::Settings);
+            })
+        }));
     let mut body = stack()
         .key("watch-workspace")
         .w(size[0] + 2.0 * pad)
@@ -364,8 +345,6 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
         body = body.child(note(message));
     }
     if let Some(consent) = &state.confirmation {
-        // Keep the consent flow isolated from app navigation and handoffs.
-        rail = rail.inert().a11y_hidden();
         if !compact_tabs && matches!(consent, Confirm::Scope) {
             body = body
                 .child(
@@ -441,27 +420,9 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
             }
             body = body.child(home::disconnected(state, size));
         }
-        header = header.child(home::action(
-            rune::row()
-                .size(48.0, 48.0)
-                .center()
-                .radius(11.0)
-                .fill(hex("#141F2C"))
-                .border(1.0, hex(CARD_EDGE))
-                .hover(hex("#223444"))
-                .child(
-                    rune::icon(&fleetworks_ui::icons::SETTINGS, 22.0)
-                        .color(hex(TEXT_PRIMARY))
-                        .a11y_hidden(),
-                ),
-            "watch-settings",
-            "Settings",
-            |s, _| s.venture(Action::Settings),
-        ));
     }
     let scroll = stack()
         .key("watch-scroll")
-        .w(0.0)
         .min_h(0.0)
         .grow(1.0)
         .scroll(ScrollSpec {
@@ -469,7 +430,7 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
         })
         .scroll_anchor()
         .child(body);
-    rune::row()
+    rune::col()
         .key("vigil-shell")
         .w_full()
         .h_full()
@@ -486,30 +447,8 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                 .inert()
                 .a11y_hidden()
         }))
-        .child(rail)
-        .child(
-            rune::col()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .child(header)
-                .child(
-                    rune::row()
-                        .w_full()
-                        .min_h(0.0)
-                        .grow(1.0)
-                        .child(scroll)
-                        .child(if let Some(mode) = inline_mode {
-                            context::pane(state, mode, false, dock_width)
-                        } else if state.confirmation.is_some() {
-                            rune::el().w(dock_width).inert().a11y_hidden()
-                        } else {
-                            context::rail(state, compact_dock)
-                        }),
-                ),
-        )
-        .children(sheet_mode.map(|mode| context::sheet(state, mode)))
+        .child(header)
+        .child(scroll)
 }
 
 fn tools(state: &WatchState, reply: &WindowReply, width: f32) -> El {

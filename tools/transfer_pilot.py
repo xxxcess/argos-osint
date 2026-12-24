@@ -71,13 +71,17 @@ async fn main(){
     for k in 0..8 {
         for n in 1..=10 {
             let dir=tempfile::tempdir().unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut sampler=Sampler::scoped(&events,"pilot",true,true);
             sampler.sample(dir.path());
             let host=format!("s{k}.invalid");
             let url=url::Url::parse(&format!("https://{host}/")).unwrap();
             events.scope("pilot","probe",async {
                 for j in 0..n {
-                    std::fs::write(dir.path().join(format!("s{k}-{j}.txt")),b"pilot").unwrap();
+                    let path=dir.path().join(format!("s{k}-{j}.txt"));
+                    std::fs::write(&path,b"pilot").unwrap();
+                    std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
                     net::attempt("probe",&url);
                 }
             }).await;

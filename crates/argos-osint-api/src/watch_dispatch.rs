@@ -66,6 +66,7 @@ use crate::AuthenticatedPrincipal;
 
 struct Worker {
     lease: Option<Arc<WindowLease>>,
+    sources: Option<SourceSelection>,
     session_after_id: u64,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
@@ -121,7 +122,7 @@ impl Controller {
         }
         self.stop().await;
         let owner = self.registration.workstation_id.clone();
-        let (mut sampler, catalog) = match scope {
+        let (mut sampler, profile) = match scope {
             CaptureScope::Legacy => (Sampler::new(&repo, &owner), None),
             CaptureScope::Window { files, network } => {
                 (Sampler::scoped(&repo, &owner, files, network), None)
@@ -130,18 +131,19 @@ impl Controller {
                 let Some(sampler) = Sampler::with_sources(&repo, &owner, sources) else {
                     return;
                 };
-                let catalog = (epoch, sampler.catalog());
-                (sampler, Some(catalog))
+                let profile = (sources, epoch, sampler.catalog());
+                (sampler, Some(profile))
             }
         };
-        let scoped = catalog.is_some();
+        let sources = profile.as_ref().map(|(sources, _, _)| *sources);
+        let scoped = sources.is_some();
         let lease = window.map(|id| Arc::new(WindowLease::new(id)));
         let guard = lease.clone();
         let session = self.session.clone();
         let session_after_id = {
             let mut state = session.lock().await;
             let boundary = state.begin_sampling();
-            if let Some((epoch, catalog)) = catalog {
+            if let Some((_, epoch, catalog)) = profile {
                 state.begin_source_profile(epoch, catalog);
             }
             boundary
@@ -206,6 +208,7 @@ impl Controller {
         });
         self.worker = Some(Worker {
             lease,
+            sources,
             session_after_id,
             stop,
             task,
@@ -313,9 +316,10 @@ impl LocalGateway {
                     .await;
             }
             Command::WindowStartSources { lease, sources } => {
+                let active = current.worker.as_ref().filter(|_| current.active());
                 if *lease == 0
                     || !sources.is_valid_for(&Sampler::available_sources())
-                    || current.active()
+                    || active.is_some()
                         && !current
                             .window_lease()
                             .is_some_and(|owner| owner.id == *lease)
@@ -324,23 +328,25 @@ impl LocalGateway {
                         "Review the supported Vigil sources before starting",
                     ));
                 }
-                let epoch = getrandom::u64().map_err(|_| {
-                    DispatchError::unavailable("Vigil source profile is unavailable")
-                })?;
-                current.stop().await;
-                context.revalidate(&self.state.repo).await?;
-                current
-                    .start(
-                        self.state.repo.clone(),
-                        root.clone(),
-                        context.clone(),
-                        Some(*lease),
-                        CaptureScope::Sources {
-                            sources: *sources,
-                            epoch,
-                        },
-                    )
-                    .await;
+                if !active.is_some_and(|worker| worker.sources == Some(*sources)) {
+                    let epoch = getrandom::u64().map_err(|_| {
+                        DispatchError::unavailable("Vigil source profile is unavailable")
+                    })?;
+                    current.stop().await;
+                    context.revalidate(&self.state.repo).await?;
+                    current
+                        .start(
+                            self.state.repo.clone(),
+                            root.clone(),
+                            context.clone(),
+                            Some(*lease),
+                            CaptureScope::Sources {
+                                sources: *sources,
+                                epoch,
+                            },
+                        )
+                        .await;
+                }
             }
             Command::WindowPulse { lease }
                 if !current.active()

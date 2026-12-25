@@ -174,7 +174,7 @@ fn selection_context(
     eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
     let mut context = ExplorationContext::new(
         source_title,
-        profile.job_id,
+        profile.job_id.clone(),
         profile.columns.iter().map(ColumnFacts::view).collect(),
         profile.rows_profiled,
         eligible_lenses,

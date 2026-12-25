@@ -5,6 +5,8 @@ on:
       - '.github/workflows/readiness.yml'
       - '.planning/2026-12-15-fleetworks-readiness/**'
       - 'tools/watch-trainer/**'
+      - 'tools/rl-pilot/**'
+      - 'tools/vigil-correlation/**'
       - 'crates/argos-osint-core/src/watch.rs'
       - 'crates/fleetworks-vigil-runtime/**'
       - 'crates/fleetworks-contracts/src/watch.rs'
@@ -59,3 +61,50 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/vigil"
           "$RUNNER_TEMP/vigil/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
           "$RUNNER_TEMP/vigil/bin/python" -m unittest discover -s tools/watch-trainer -v
+      - name: Exercise Vigil policy and correlation on bounded synthetic cohorts
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/vigil/bin/python"
+          output="$RUNNER_TEMP/vigil-intelligence-smoke"
+          mkdir -p "$output"
+          printf '%s\n' "$SOURCE" > "$output/revision.txt"
+          "$python" tools/rl-pilot/vigil_env.py
+          "$python" tools/rl-pilot/train_rl.py --task vigil --rounds 4 --seeds 1 \
+            --arms supervised_mlp dqn --output "$output/policy.json"
+          "$python" tools/rl-pilot/vigil_patrol.py --profile patrol --rounds 4 --seeds 1 \
+            --output "$output/patrol.json"
+          jq -e '
+            length == 2 and .[0].test_cohort_seeds == .[1].test_cohort_seeds and
+            all(.[]; .task == "vigil" and .evidence_scope == "synthetic_pilot" and
+              .train_episodes == 256 and .gradient_updates == 16 and (.tests | length) == 3 and
+              (.fitted_weights_sha256 | test("^[a-f0-9]{64}$")))
+          ' "$output/policy.json" > /dev/null
+          jq -e '
+            length == 5 and all(.[]; .profile == "patrol" and .train_episodes == 256 and
+              .gradient_updates == 16 and (.fresh_calibrated | length) == 2)
+          ' "$output/patrol.json" > /dev/null
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          "$python" tools/vigil-correlation/scenarios.py
+          "$python" tools/vigil-correlation/models.py
+          "$python" tools/vigil-correlation/run.py --seed 31 --train 384 --epochs 1 \
+            --cal 256 --test 128 --arms A,D --output "$output/correlation.json"
+          jq -e '
+            (.classes[5] == "uncertain") and ([.rows[].arm] == ["A", "D"]) and
+            all(.rows[];
+              (.profiles | length == 15 and all(.[];
+                .unsupported_calibrated_links == 0 and .candidate_false_links <= .guard_eligible_negatives)) and
+              ([.profiles | to_entries[] | select(.key | test("^(missing_file|missing_network|both_missing)/shift[12]$"))] |
+                length == 6 and all(.[]; .value.n == 128 and .value.calibrated_confusion[5][5] == .value.n)))
+          ' "$output/correlation.json" > /dev/null
+      - name: Archive synthetic development evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vigil-intelligence-smoke-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vigil-intelligence-smoke/
+          if-no-files-found: error
+          retention-days: 14

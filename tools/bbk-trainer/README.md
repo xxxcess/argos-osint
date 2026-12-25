@@ -17,6 +17,19 @@ The default 24 games cover Classic and Control at each of the twelve starting cl
 
 The encoder profile uses a synthetic graph. It measures CPU message passing independently of learned policy quality. A transfer experiment needs trained BBK and analysis heads, matched budgets and held-out task results.
 
+## Intelligence curriculum transfer
+
+The offline adapter consumes seeded, unit-local V4 decisions. It compares Classic, Control and Discovery alongside procedural Kingdoms and Infiltration proxies. Each arm fits an encoder on a matched donor budget, freezes the representation, and fits an equal-size target head. Reports compare target-only, individual modes, combinations and leave-one-mode-out arms on fresh synthetic Workstation, file and network cohorts. [BBK architecture](../../docs/wiki/code/bbk.md)
+
+```sh
+mkdir -p "$out"
+"$bbk" neural-training --mode-suite all --games 96 --seed 42 > "$out/intelligence-decisions.jsonl"
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 tools/bbk-trainer/intelligence_transfer.py \
+  --decisions "$out/intelligence-decisions.jsonl" --output "$out/intelligence-transfer.json"
+```
+
+Use Python 3.12, NumPy 2.3.5 and scikit-learn 1.8.0. Keep the game export with its trainer revision and seed. The report records export, adaptation and held-out cohort digests, fitted weight digests, training budgets and detection metrics by domain and coverage profile. The adapter derives features from observed board positions. Target episodes are generated separately and receive their own proxy labels. Replay hash checks and native detector qualification have separate verification paths. [Original transfer research](https://github.com/xxxcess/argos-osint/pull/217)
+
 ## Compare neural policies in BBK
 
 The [neural comparison workflow](../../.github/workflows/bbk-neural.yml) fits `cnn-gnn-gru-tcn` on planner games, then fine-tunes it using wins and losses from sampled games against the planner. Both checkpoints play Classic and Control against the planner from the same held-out starts, once per seat. The policy fuses recurrent memory and a causal window of recent observations with the shared spatial and graph architecture. The runner and its CPU PyTorch dependency are scoped to the offline trainer.

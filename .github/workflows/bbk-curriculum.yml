@@ -109,6 +109,28 @@ jobs:
               --variant "$variant" --python "$python" --worker "$neural/runner.py" \
               --checkpoint "$output/$checkpoint.pt" > "$output/$checkpoint-matches.json"
           done
+      - name: Exercise the offline intelligence transfer adapter
+        if: matrix.suite == 'all'
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          report="$RUNNER_TEMP/bbk-curriculum/intelligence-transfer-smoke.json"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: \
+            numpy==2.3.5 scikit-learn==1.8.0
+          "$python" tools/bbk-trainer/intelligence_transfer.py \
+            --decisions "$RUNNER_TEMP/bbk-training.jsonl" --output "$report" \
+            --examples 64 --test-examples 128 --seeds 1 --arms target_only all
+          jq -e '
+            .evidence_scope == "synthetic_transfer_only" and
+            .donor_examples_per_fit == 64 and .adaptation_examples_per_fit == 64 and
+            .encoder_updates_per_fit == 6 and .adapter_updates_per_fit == 4 and
+            (.bbk_games_by_mode | length == 3 and all(.[]; . >= 2)) and
+            (.rows | length == 6 and ([.[] | [.domain, .arm]] | unique | length) == 6 and
+              all(.[]; (.tests | length) == 6 and (.fitted_weights_sha256 | test("^[a-f0-9]{64}$"))))
+          ' "$report" > /dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bbk-mode-${{ matrix.suite }}

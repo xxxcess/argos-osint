@@ -304,6 +304,28 @@ def benchmark_predictive(trainer, output, pack, source):
               f"{policy['p95_round_trip_us'] / 1000:.3f} |")
     print(f"Lookahead changed {candidate_work['changed_choices']} root choices. "
           "This small paired experiment is not promotion or release evidence.")
+    # The existing CI step directs stdout into its Markdown step summary.
+    # Preserve a compact, machine-readable receipt in stderr (the job log)
+    # as well, so a reviewer does not need access to the binary artifact.
+    receipt = {
+        "source": source,
+        "checkpoint_sha256": checkpoint_digest,
+        "manifest_sha256": manifest_digest,
+        "report_sha256": sha256(report_path),
+        "seed": report["seed"],
+        "held_out_pairs": report["held_out_pairs"],
+        "variant": report["variant"],
+        "ruleset": report["ruleset"],
+        "evaluation": report["evaluation"],
+        "by_mode": report["by_mode"],
+        "classic_replay": replay,
+        "predictive_inference": candidate,
+        "greedy_inference": greedy,
+        "matches": [{key: value for key, value in match.items() if key != "replay"}
+                    for match in report["matches"]],
+    }
+    print("BBK_PREDICTIVE_RECEIPT " + json.dumps(receipt, separators=(",", ":")),
+          file=sys.stderr, flush=True)
 
 
 def main():

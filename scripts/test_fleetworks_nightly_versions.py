@@ -45,6 +45,16 @@ class VersionsTests(unittest.TestCase):
     def product(self, revision):
         return versions.product_versions(revision, root=self.root)
 
+    def test_git_paths_preserve_unicode_names_and_exclude_test_sources(self):
+        before = self.product(self.initial)
+        base = "apps/fleetworks-desktop/src/東京/"
+        for name in ("test.rs", "tests.rs", "nested_tests.rs", "test/logic.rs", "tests/view.rs"):
+            self.write(base + name, "fixture")
+        self.assertEqual(self.product(self.commit()), before)
+        self.write(base + "view.rs", "runtime")
+        after = self.product(self.commit())
+        self.assertEqual({p for p in before if before[p] != after[p]}, {"workstation"})
+
     def test_owned_changes_are_independent(self):
         before = self.product(self.initial)
         self.write("crates/fleetworks-bbk-engine/src/lib.rs", "new BBK")

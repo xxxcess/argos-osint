@@ -9,6 +9,7 @@ from scenarios import encode, record
 from summary import (
     MAX_FILE_HOSTS,
     MAX_JOB_HOSTS,
+    MAX_RECORDS_PER_KEY,
     RETENTION_WINDOW_MS,
     SUMMARY_SCHEMA,
     SUMMARY_VERSION,
@@ -68,6 +69,24 @@ class BoundedSummaryTests(unittest.TestCase):
         state.observe(record("file", "fresh.csv", base_ms + RETENTION_WINDOW_MS + 62_000, id=503, host="fresh.invalid"))
         self.assertTrue(state.set_scope("workstation-b", 2))
         self.assertTrue(state.is_empty())
+
+    def test_replay_matches_stream_after_out_of_order_bucket_rollover(self):
+        # A late timestamp can fall out of a full bucket before key eviction.
+        # Streaming expiry refreshes the eviction order from surviving points.
+        focus = record("request", "sync", 10_000, id=500, host="target.invalid")
+        older = [record("file", "item", 100 + i, id=i, host="target.invalid")
+                 for i in range(1, MAX_RECORDS_PER_KEY + 1)]
+        latest = record("file", "item", 9000, id=80, host="target.invalid")
+        hosts = [record("file", "item", 1000 + i, id=100 + i, host=f"{i}.invalid")
+                 for i in range(MAX_FILE_HOSTS)]
+        for events in ([*older, *hosts, latest], [latest, *older, *hosts]):
+            stream = BoundedPastSummary()
+            for event in events:
+                stream.observe(event)
+            stream.expire(focus["at_ms"])
+            replay = BoundedPastSummary.from_history([*events, focus])
+            self.assertEqual(stream.file_hosts.keys(), replay.file_hosts.keys())
+            self.assertEqual(stream.features_for(focus), replay.features_for(focus))
 
     def test_strictly_excludes_future_events_and_isolates_job_attribution(self):
         focus = record("request", "sync", 2_000_000, id=20, host="target.invalid", job_id="job-alpha")

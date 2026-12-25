@@ -72,6 +72,48 @@ class LinuxInstallerTests(unittest.TestCase):
         self.assertEqual((previous_path / installer.BINARY).read_bytes(), b"Previous")
         self.assertIn(f'Exec="{self.current / installer.BINARY}"', self.desktop.read_text())
 
+    def test_reinstall_writes_only_shortcut_and_still_checks_archive_bytes(self):
+        package = self.package("1.2.3", b"installed")
+        self.install(package)
+        selected = self.current.readlink()
+        self.desktop.unlink()
+        original = installer._stage_files
+
+        def check(archive, stage, receipt, *, reinstall):
+            self.assertTrue(reinstall)
+            original(archive, stage, receipt, reinstall=reinstall)
+            files = {str(p.relative_to(stage)) for p in stage.rglob("*") if p.is_file()}
+            self.assertEqual(files, {installer.SHORTCUT})
+
+        with mock.patch.object(installer, "_stage_files", check):
+            self.install(package)
+        self.assertTrue(self.desktop.is_file())
+        damaged = self.work / "damaged.run"
+        with zipfile.ZipFile(package) as source, zipfile.ZipFile(damaged, "w") as dest:
+            for name in source.namelist():
+                dest.writestr(name, b"corrupted" if name == installer.BINARY else source.read(name))
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            self.install(damaged)
+        self.assertEqual(self.current.readlink(), selected)
+        self.assertEqual((self.current / installer.BINARY).read_bytes(), b"installed")
+
+    def test_missing_release_during_reinstall_never_activates_partial_stage(self):
+        package = self.package("1.2.3", b"installed")
+        self.install(package)
+        release = self.current.resolve()
+        self.current.unlink()
+        original = installer._stage_files
+
+        def move(*args, **kwargs):
+            original(*args, **kwargs)
+            release.rename(self.work / "moved")
+
+        with mock.patch.object(installer, "_stage_files", move):
+            with self.assertRaisesRegex(OSError, "disappeared"):
+                self.install(package)
+        self.assertFalse(release.exists())
+        self.assertFalse(self.current.is_symlink())
+
     def test_exclusive_activation_respects_shared_running_lock(self):
         self.install(self.package("1.0.0", b"Old"))
         old = self.current.readlink()

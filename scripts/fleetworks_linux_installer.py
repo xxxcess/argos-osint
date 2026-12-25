@@ -1,6 +1,6 @@
 """Entrypoint embedded in the Linux Venture per-user zipapp installer."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -52,7 +52,7 @@ def workstation_files(files):
     return required
 
 
-def unpack(archive, stage):
+def _receipt(archive):
     receipt = json.loads(archive.read("inventory.json"))
     files = receipt["files"]
     expected = {BINARY, ICON, SHORTCUT}
@@ -73,32 +73,50 @@ def unpack(archive, stage):
             raise ValueError("Unexpected Nightly archive members.")
     if set(files) != expected or receipt["product"] != "venture":
         raise ValueError("Unexpected Venture installer contents.")
-    if sum(row["bytes"] for row in files.values()) > shutil.disk_usage(stage).free:
+    return receipt
+
+
+def unpack(archive, stage):
+    receipt = _receipt(archive)
+    _stage_files(archive, stage, receipt, reinstall=False)
+    return receipt
+
+
+def _stage_files(archive, stage, receipt, *, reinstall):
+    # On reinstall we still verify every incoming byte and the full installed
+    # tree. Only the shortcut is consumed from the temporary directory.
+    files = receipt["files"]
+    needed = files[SHORTCUT]["bytes"] if reinstall else sum(row["bytes"] for row in files.values())
+    if needed > shutil.disk_usage(stage).free:
         raise OSError("Free up disk space to install Venture.")
     for name, row in files.items():
         info = archive.getinfo(name)
         if info.file_size != row["bytes"]:
             raise ValueError("Incorrect file size.")
         path = stage / name
-        path.parent.mkdir(parents=True, exist_ok=True)
+        write = not reinstall or name == SHORTCUT
+        if write:
+            path.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
-        with archive.open(info) as source, path.open("xb") as destination:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
+        with archive.open(info) as source, (path.open("xb") if write else nullcontext()) as destination:
+            for block in iter(lambda: source.read(256 * 1024), b""):
                 digest.update(block)
-                destination.write(block)
+                if destination is not None:
+                    destination.write(block)
         if digest.hexdigest() != row["sha256"]:
             raise ValueError("Venture installer is damaged. Download it again.")
+        if not write:
+            continue
         if name.startswith(PACK):
             path.chmod(0o700 if name in WORKERS else 0o600)
         else:
             path.chmod(0o755 if name in (BINARY, HOST) else 0o644)
-    return receipt
 
 
 def file_digest(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
+        for block in iter(lambda: source.read(256 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
 
@@ -217,12 +235,16 @@ def install(source, data):
         with tempfile.TemporaryDirectory(dir=root) as temp:
             stage = Path(temp) / "payload"
             stage.mkdir()
-            receipt = unpack(archive, stage)
+            receipt = _receipt(archive)
             version = receipt["version"]
             if not re.fullmatch(VERSION, version):
                 raise ValueError("Incorrect Venture version.")
             digest = receipt["files"][BINARY]["sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("Invalid Venture binary digest.")
             destination = root / f"{version}-{digest[:16]}"
+            reinstall = destination.exists() or destination.is_symlink()
+            _stage_files(archive, stage, receipt, reinstall=reinstall)
             shortcut = (stage / SHORTCUT).read_text().replace(
                 "Exec=fleetworks-desktop", f'Exec="{current / BINARY}"'
             ).replace("Icon=fleetworks-desktop", f"Icon={current / ICON}")
@@ -238,6 +260,8 @@ def install(source, data):
                             for name, row in receipt["files"].items()
                     )):
                         raise OSError("An existing installation is damaged. Preserve it for recovery.")
+                elif reinstall:
+                    raise OSError("Existing installation disappeared. Retry the installation.")
                 else:
                     stage.rename(destination)
                 link = Path(temp) / "activate"

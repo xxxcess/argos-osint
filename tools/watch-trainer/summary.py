@@ -133,10 +133,20 @@ class BoundedPastSummary:
     def from_history(cls, events, scope_id="default", epoch=0):
         focus = events[-1]
         summary = cls(scope_id=scope_id, epoch=epoch)
+        # Every accepted point lies in the same retention window. In order,
+        # none can expire or displace a bucket's newest timestamp/id. Once
+        # ordering breaks, use normal streaming expiry for the rest of the replay.
+        previous = (0, 0)
         for event in events[:-1]:
             if not _is_causal_past(event, focus):
                 continue
-            summary.observe(event)
+            order = (event["at_ms"], event.get("id", 0))
+            if previous is not None and order >= previous:
+                summary._retain(event)
+                previous = order
+            else:
+                summary.observe(event)
+                previous = None
         summary.expire(focus["at_ms"])
         return summary
 
@@ -184,9 +194,12 @@ class BoundedPastSummary:
         )
 
     def observe(self, event):
+        self.expire(event["at_ms"])
+        self._retain(event)
+
+    def _retain(self, event):
         at_ms = event["at_ms"]
         pid = event.get("id", 0)
-        self.expire(at_ms)
         kind = event["kind"]
         if kind == "gap":
             self.gaps.append((pid, at_ms))

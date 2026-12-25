@@ -7,7 +7,7 @@ Build identity tracks the target and verified component input fingerprints.
 import hashlib
 import json
 import os
-from pathlib import Path
+import posixpath
 import re
 import subprocess
 
@@ -48,7 +48,7 @@ def owners(path):
     # Shared dependencies (e.g. UI, IPC, contracts), lockfiles, build scripts,
     # tests and packaging affect build fingerprints without claiming a feature edit.
     if ("/tests/" in path or "/test/" in path or path.endswith(("_tests.rs", "_test.rs"))
-            or Path(path).name in ("tests.rs", "test.rs")):
+            or posixpath.basename(path) in ("tests.rs", "test.rs")):
         return ()
     if path.startswith(DESKTOP):
         name = path[len(DESKTOP):].split("/")[0].removesuffix(".rs")
@@ -66,8 +66,9 @@ def product_versions(revision, *, root=ROOT):
     for item in git("ls-tree", "-rz", "--full-tree", revision + "^{commit}").split(b"\0"):
         if item:
             meta, path = item.split(b"\t", 1)
-            for product in owners(path.decode("utf-8")):
-                rows[product].append((path.decode("utf-8"), meta.decode("ascii")))
+            name = path.decode("utf-8")
+            for product in owners(name):
+                rows[product].append((name, meta.decode("ascii")))
     if not all(rows.values()):
         raise ValueError("Missing owned product sources")
     return {product: f"{baseline}+product.{identity(['product-v1', product, sorted(items)])}"

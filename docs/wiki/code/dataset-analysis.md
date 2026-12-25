@@ -52,6 +52,10 @@ Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run
 | Pulse | Ordered observations, weekly summaries and eligible one-step forecasts |
 | Oracle | Outcome baselines and eligible held-out model evaluation using an explicit target |
 
+### Related evidence views
+
+Studio ranks a small set of complementary views from the **already published** findings in the selected run and stage. The shared [visual discovery selector](../../../crates/fleetworks-contracts/src/visual_discovery.rs) groups semantic equivalents and prioritizes distinct analytical questions. The primary view remains selected; related results open the existing authorized chart and evidence surface rather than creating new computations or automatically starting another lens. Recommendations do not bypass the manual finding controls or the operator-started continuation. Estimated, inferred, unsupported or empty results do not become verified recommendations. Priority is a display preference, not model confidence. No new result, significance, relationship or source coverage is inferred by this selector.
+
 ### Learned findings in Studio
 
 Use **Build product** to run the selected lens through Analyze and Verify. Embedded fits these small networks locally on complete revisions within the 4,096-row and 16 MiB analysis limits. The existing analyses remain available when a model lacks support. Each learned finding records its own model version and fit digest, separately from the policy that picked the lens. Verify recomputes the finding from the same revision. A successful replay establishes reproducibility only.

@@ -114,6 +114,28 @@ fn populated_traffic(state: &mut WatchState) {
         .collect();
 }
 
+fn add_discovery_fixture(state: &mut WatchState) {
+    let records = &mut state.reply.as_mut().unwrap().snapshot.observations;
+    let start = 1_730_000_005_000;
+    for (id, minutes, kind, host, subject) in [
+        (22, 10, Kind::Request, Some("example.invalid"), "Sync attempt"),
+        (23, 20, Kind::Request, Some("other.invalid"), "Catalog attempt"),
+        (24, 20, Kind::Request, None, "Unattributed send"),
+        (25, 30, Kind::Interface, Some("not-attributed.invalid"), "Interface sample"),
+        (26, 30, Kind::Gap, None, "Recorded coverage gap"),
+    ] {
+        records.push(Observation {
+            id,
+            at_ms: start + minutes * 60_000,
+            kind,
+            host: host.map(str::to_owned),
+            subject: subject.into(),
+            decision: (kind != Kind::Gap).then(Decision::default),
+            ..Default::default()
+        });
+    }
+}
+
 pub fn health_check() -> Result<()> {
     let mut runtime = Runtime::new(
         fixture(Screen::Current),
@@ -168,6 +190,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("network-sampled", Screen::Network),
         ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
+        ("studio-discovery", Screen::Patterns),
         ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
@@ -192,6 +215,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                 "scope" => state.confirmation = Some(Confirm::Scope),
                 "network-sampled" => add_traffic_fixture(&mut state),
                 "network-populated" => populated_traffic(&mut state),
+                "studio-discovery" => add_discovery_fixture(&mut state),
                 _ => {}
             }
             App::new(spec())
@@ -482,6 +506,59 @@ mod tests {
         assert!(tree.contains("0 B sent · 0 B received · 1 sample"));
         assert!(tree.contains("Inspect sample #22"));
         assert!(!tree.contains("8192 B sent"));
+    }
+
+    #[test]
+    fn visual_discovery_uses_filtered_retained_records_and_safe_detail_navigation() {
+        let mut state = fixture(Screen::Patterns);
+        add_discovery_fixture(&mut state);
+        let mut runtime = Runtime::new(state, view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        for key in [
+            "watch-discovery-coverage",
+            "watch-discovery-destinations",
+            "watch-discovery-timeline",
+        ] {
+            assert!(runtime.find(key).is_some(), "Missing {key}");
+        }
+        assert!(runtime
+            .find("watch-discovery-host-not-attributed.invalid")
+            .is_none());
+
+        let key = "watch-discovery-host-example.invalid";
+        runtime.update(|_, tx| tx.scroll_into_view(key));
+        runtime.frame(0.1);
+        let (x, y) = runtime.find(key).expect("Missing recorded destination opener");
+        assert!((0.0..1280.0).contains(&x) && (0.0..800.0).contains(&y));
+        let [left, top, width, height] = runtime
+            .elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .expect("Missing destination control bounds")
+            .visible;
+        assert!((left..left + width).contains(&x) && (top..top + height).contains(&y));
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.2);
+        assert!(runtime.state.screen == Screen::Investigate);
+        assert_eq!(runtime.state.selected, Some(22));
+        assert!(runtime.state.confirmation.is_none());
+        assert!(!runtime.state.reply.as_ref().unwrap().snapshot.enabled);
+
+        runtime.update(WatchState::back);
+        runtime.frame(0.3);
+        assert!(runtime.state.screen == Screen::Patterns);
+        runtime.update(|state, _| state.warnings_only = true);
+        runtime.frame(0.4);
+        assert!(runtime.find("watch-discovery-coverage").is_none());
+        assert!(runtime.find("watch-discovery-timeline").is_none());
+        assert!(runtime.find("watch-discovery-host-other.invalid").is_none());
+
+        runtime.update(|state, _| state.disconnect());
+        runtime.frame(0.5);
+        assert!(runtime.find("watch-visual-discovery").is_none());
+        assert!(runtime.state.connection.is_none());
     }
 
     #[test]

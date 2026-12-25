@@ -11,6 +11,8 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from predictive_worker import BONUS, MAX_BRANCHES
+
 import torch
 
 from architecture_benchmark import TRAINING_SEED, sha256
@@ -24,6 +26,8 @@ TRAINING_GAMES = 96
 EPOCHS = 8
 CHECKPOINT_NAME = "fleetworks-moe.pt"
 PAIRED_STARTS = 72
+PREDICTIVE_PAIRS = 8
+PREDICTIVE_SEED = 122501
 
 
 def parse_seeds(raw):
@@ -216,6 +220,92 @@ def benchmark_pack(trainer, output, pack, source):
     print(f"| Overall | {win_cells(matches)} |")
 
 
+def benchmark_predictive(trainer, output, pack, source):
+    """Evaluate the identical frozen checkpoint on both seats, varying only lookahead."""
+    checkpoint = pack / CHECKPOINT_NAME
+    manifest_path = pack / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    checkpoint_digest = sha256(checkpoint)
+    manifest_digest = sha256(manifest_path)
+    if (manifest["source"], manifest["checkpoint"], manifest["checkpoint_sha256"]) != (
+            source, CHECKPOINT_NAME, checkpoint_digest):
+        raise ValueError("predictive experiment pack provenance differs from benchmark inputs")
+    report_path = output / "fleetworks-moe-predictive-matches.json"
+    with report_path.open("w", encoding="utf-8") as report_file:
+        subprocess.run(
+            [str(trainer), "benchmark-neural", "--mode-suite", "classic-discovery",
+             "--pairs", str(PREDICTIVE_PAIRS), "--seed", str(PREDICTIVE_SEED),
+             "--variant", COMBINED_VARIANT, "--python", sys.executable,
+             "--worker", str(pack / "runner.py"), "--checkpoint", str(checkpoint),
+             "--opponent-checkpoint", str(checkpoint),
+             "--predictive-worker", str(NEURAL / "predictive_worker.py")],
+            stdout=report_file, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=True,
+        )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if (report["variant"] != COMBINED_VARIANT or report["ruleset"] != 4
+            or report["seed"] != PREDICTIVE_SEED or report["held_out_pairs"] != PREDICTIVE_PAIRS
+            or len(report["matches"]) != 2 * PREDICTIVE_PAIRS
+            or not report["evaluation"]["strict_choices"]):
+        raise ValueError("predictive experiment did not play the requested held-out schedule")
+    if Counter(start[2] for start in paired_schedule(report)) != {
+            "classic": PREDICTIVE_PAIRS // 2, "discovery": PREDICTIVE_PAIRS // 2}:
+        raise ValueError("predictive experiment did not balance modes and seats")
+    replay = report["classic_replay"]
+    if (replay["matches_checked"] != PREDICTIVE_PAIRS or replay["replay_divergences"]
+            or replay["visibility_divergences"]):
+        raise ValueError("predictive experiment did not pass Classic replay and visibility audit")
+    candidate, greedy = report["inference"], report["opponent_inference"]
+    for policy in (candidate, greedy):
+        work = policy["planning_work"]
+        if work["root_evaluations"] != policy["decisions"]:
+            raise ValueError("predictive experiment missing root evaluation receipts")
+    candidate_work, greedy_work = candidate["planning_work"], greedy["planning_work"]
+    if (candidate["decisions"] + greedy["decisions"]
+            != sum(match["decisions"] for match in report["matches"])
+            or not 0 < candidate_work["evaluated_branches"]
+            <= candidate_work["projected_branches"] <= MAX_BRANCHES * candidate["decisions"]
+            or greedy_work["evaluated_branches"] != 0):
+        raise ValueError("predictive experiment missing or exceeding modeled movement evaluations")
+    if sha256(checkpoint) != checkpoint_digest or sha256(manifest_path) != manifest_digest:
+        raise ValueError("pack changed during predictive experiment")
+
+    report.update(
+        source=source, checkpoint_sha256=checkpoint_digest,
+        model_pack_manifest_sha256=manifest_digest,
+        policy_labels={"gnn": "predictive_moe", "opponent": "greedy_moe"},
+        timing_policy_order=["predictive_moe", "greedy_moe"],
+        predictive_policy={
+            "depth": 2,
+            "max_move_branches": MAX_BRANCHES,
+            "continuation_bonus": BONUS,
+            "objective": "root local log-softmax + bounded mass of positive-score observed "
+                         "continuation actions; heuristic, not calibrated value",
+            "scope": "same-unit movement only; no hidden-state simulation, new sightings, "
+                     "damage, future turns or objective score prediction",
+            "timing": "identical action and turn caps; measured CPU cost; "
+                      "deadline reference statistics are not decision timeouts",
+            "engine_rejected_actions": 0,
+        },
+    )
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print("\n## Predictive MoE vs. identical greedy MoE (exploratory)\n")
+    print(f"Checkpoint SHA-256 `{checkpoint_digest}`, source `{source}`. "
+          f"{PREDICTIVE_PAIRS} paired starts, both seats.\n")
+    print("| Mode | Predictive wins | Greedy wins | Draws | Turn limits |")
+    print("| --- | ---: | ---: | ---: | ---: |")
+    for mode in report["by_mode"]:
+        print(f"| {mode['mode']} | {mode['gnn_wins']} | {mode['opponent_wins']} | "
+              f"{mode['draws']} | {mode['truncated']} |")
+    print("\n| Policy | Root evaluations | Branch evaluations | Round trip p95 (ms) |")
+    print("| --- | ---: | ---: | ---: |")
+    for name, policy in (("Predictive", candidate), ("Greedy", greedy)):
+        work = policy["planning_work"]
+        print(f"| {name} | {work['root_evaluations']} | {work['evaluated_branches']} | "
+              f"{policy['p95_round_trip_us'] / 1000:.3f} |")
+    print(f"Lookahead changed {candidate_work['changed_choices']} root choices. "
+          "This small paired experiment is not promotion or release evidence.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trainer", type=Path, required=True)
@@ -241,6 +331,7 @@ def main():
     pack = output / "workstation-models" / "models" / "bbk"
     if args.benchmark:
         benchmark_pack(args.trainer.resolve(), output, pack, source)
+        benchmark_predictive(args.trainer.resolve(), output, pack, source)
     else:
         selected_seeds = (FIT_SEED,) if args.single_seed else parse_seeds(args.seeds)
         build_pack(args.trainer.resolve(), output, pack, source, seeds=selected_seeds)

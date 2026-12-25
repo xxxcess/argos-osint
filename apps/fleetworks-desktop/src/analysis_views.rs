@@ -54,6 +54,7 @@ use crate::views::quiet;
 mod brief;
 pub(crate) mod build;
 mod counts;
+mod discovery;
 mod exploration;
 mod guide;
 mod laboratory;
@@ -1455,6 +1456,7 @@ fn product_overview(
             current.as_deref(),
             {
                 let labels = labels.clone();
+                let options = options.clone();
                 move |state, label| {
                     if let Some(position) = labels.iter().position(|option| option == label) {
                         state.select_analysis_product_finding(options[position]);
@@ -1641,6 +1643,40 @@ fn product_overview(
         );
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
+    }
+    let candidates: Vec<_> = options
+        .iter()
+        .map(|&index| (index, &run.findings[index]))
+        .collect();
+    if let Some(current) = candidates.iter().position(|(option, _)| *option == index) {
+        let related = discovery::related(run, &candidates, current);
+        if !related.is_empty() {
+            let mut views = rune::col()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(heading("Related evidence views", kit).role("heading"));
+            for (position, family) in related {
+                let (target, related_finding) = candidates[position];
+                views = views.child(
+                    ActionButton::new(format!(
+                        "{}: {}",
+                        discovery::label(family),
+                        related_finding.title
+                    ))
+                        .key(format!("analysis-product-related-{target}"))
+                        .truncate_label()
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.select_analysis_product_finding(target);
+                            tx.scroll_into_view("analysis-brief-opening");
+                            tx.focus("analysis-brief-opening", tx.focus_visible());
+                        })
+                        .build(kit, preferences, None)
+                        .help(related_finding.title.clone()),
+                );
+            }
+            summary = summary.child(panel(views, preferences));
+        }
     }
     let has_evidence_actions = supplement.is_some() || !finding.evidence.is_empty();
     let inline = state.analysis_pinned_product_visible();

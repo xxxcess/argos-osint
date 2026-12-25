@@ -14,6 +14,7 @@ pub mod context;
 pub mod cycle_history;
 pub mod dataset_upload;
 pub mod embedded_resources;
+pub mod evidence;
 pub mod ipc;
 pub mod job_actions;
 mod job_display;

@@ -118,4 +118,12 @@ Calibrate on eligible nonlinked sessions only; use the same 5% calibration
 target, inspect held-out candidate false-link rate and complete coverage rate,
 and compare against ordinary pooled thresholds on these same fresh cohorts.
 A's thresholds are tuned independently for the revised calibration objective.
-A separate workflow validates five finalist results per seed. No production model.
+The finalist runner asserts identical primary logits before recording the
+frozen-head comparison. Keep finalists in their own output directory.
+
+```sh
+for seed in 31 47 59 71 89; do
+  python tools/vigil-correlation/followup.py --seed "$seed" \
+    --output "finalists/finalist-$seed.json"
+done
+```

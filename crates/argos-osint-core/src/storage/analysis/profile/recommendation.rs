@@ -39,6 +39,7 @@ mod role_evidence;
 #[path = "value_pairs.rs"]
 mod value_pairs;
 
+pub(super) use value_pairs::repeated_field_link;
 #[allow(unused_imports)]
 pub(super) use value_pairs::ConflictPolicy;
 #[allow(unused_imports)]

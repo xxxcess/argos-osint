@@ -30,6 +30,9 @@ use crate::analysis::ProposalLimit;
 
 const MAX_EXPLORATION_LENSES: usize = 3;
 
+#[path = "roadmap.rs"]
+mod roadmap;
+
 pub(super) fn select_exploration(
     profile: Checkpoint,
     scope: &AnalysisScope,
@@ -45,28 +48,45 @@ pub(super) fn select_exploration(
     let mut rules = rule_exploration(&profile, scope, eligible)?;
     let follow_up = previous.and_then(|prior| prefer(prior, &rules));
     // A finding can reorder already validated plans, never admit a new one.
-    let (ranked, receipt) = if let Some((index, _)) = follow_up {
+    let (ranked, mut receipt) = if let Some((index, _)) = follow_up {
         let receipt = selection_receipt(&profile, policy, SelectionProducer::FindingsContinuation);
         (Some((rules.remove(index), Vec::new())), receipt)
     } else {
         rank_product(&profile, policy, proposals, eligible)?
     };
-    let mut rules = rules.into_iter();
     let (selected, ranked_lenses) = if let Some(ranked) = ranked {
         ranked
-    } else if let Some(plan) = rules.next() {
-        (plan, Vec::new())
-    } else {
+    } else if rules.is_empty() {
         return Ok(None);
+    } else {
+        (rules.remove(0), Vec::new())
     };
+    let mut alternatives = ranked_lenses;
+    alternatives.extend(rules.iter().map(|plan| plan.config.lens));
+    // Neural ordering can admit another lens through a different validated
+    // configuration. Present the actual plan that an explicit choice will use.
+    let missing = |lens| {
+        lens != selected.config.lens
+            && alternatives.contains(&lens)
+            && !rules.iter().any(|plan| plan.config.lens == lens)
+    };
+    if alternatives.iter().copied().any(missing) {
+        let additional = recommendation::validated_candidates_with_options(
+            &profile,
+            enumeration_options(proposals),
+            missing,
+            None,
+        )?;
+        rules.extend(additional);
+    }
     let reason = follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned());
+    receipt.evidence = Some(roadmap::selection_evidence(&selected, &profile, &receipt));
     let mut exploration = selection_context(
         profile,
         source_title,
-        selected.config.lens,
-        ranked_lenses
-            .into_iter()
-            .chain(rules.map(|plan| plan.config.lens)),
+        &selected,
+        alternatives,
+        &rules,
         reason,
         previous,
     );
@@ -115,8 +135,9 @@ pub(super) fn select_explicit_lens(
     let mut context = selection_context(
         profile,
         prior.context.source_title.clone(),
-        lens,
+        &selected,
         alternatives,
+        &plans,
         "The operator selected this eligible lens.".to_owned(),
         Some(prior),
     );
@@ -138,12 +159,13 @@ fn is_unused_lens(prior: &AnalysisExploration, lens: Lens) -> bool {
 fn selection_context(
     profile: Checkpoint,
     source_title: String,
-    selected: Lens,
+    selected: &ProductBuildPlan,
     alternatives: impl IntoIterator<Item = Lens>,
+    plans: &[ProductBuildPlan],
     reason: String,
     previous: Option<&AnalysisExploration>,
 ) -> ExplorationContext {
-    let mut eligible_lenses = vec![selected];
+    let mut eligible_lenses = vec![selected.config.lens];
     for lens in alternatives {
         if !eligible_lenses.contains(&lens) {
             eligible_lenses.push(lens);
@@ -158,9 +180,12 @@ fn selection_context(
         eligible_lenses,
         reason,
     );
+    let mut roadmap = roadmap::build(&profile, &context, selected, plans, previous);
     if let Some(distributions) = profile.distributions {
         distributions.attach(&mut context);
     }
+    roadmap::attach_numeric(&context, &mut roadmap, profile.total_rows);
+    context.roadmap = Some(roadmap);
     context.previous_job_id = previous.map(|prior| prior.run.job_id.clone());
     context
 }

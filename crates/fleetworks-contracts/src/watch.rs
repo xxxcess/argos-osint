@@ -3,6 +3,10 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+pub mod check;
+pub mod intelligence;
+pub mod sources;
+
 pub const WATCH_PATH: &str = "/api/v1/watch";
 pub const WATCH_FEATURE: &str = "watch-v1";
 /// Owner-scoped lookup by monotonic arrival ID.
@@ -175,6 +179,9 @@ pub struct Observation {
     pub id: u64,
     pub at_ms: u64,
     pub kind: Kind,
+    /// Exact collector that emitted this row. Unrecorded on legacy observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<sources::SourceKind>,
     pub subject: String,
     pub detail: String,
     pub host: Option<String>,
@@ -191,6 +198,9 @@ pub struct Observation {
     pub warning: Option<String>,
     pub reviewed: bool,
     pub decision: Option<Decision>,
+    /// Detection and correlation results attached to the batch's last row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intelligence: Option<intelligence::IntelligenceFrame>,
 }
 
 impl Observation {
@@ -260,6 +270,13 @@ pub struct Snapshot {
     /// Observations up to this arrival ID predate the active sampler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_after_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_catalog: Option<sources::SourceCatalog>,
+    /// Latest frame of the active source profile. Retained assessments live on rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intelligence: Option<intelligence::IntelligenceFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_recheck: Option<check::CorrelationRecheck>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -279,6 +296,10 @@ pub enum Command {
         lease: u64,
         files: bool,
         network: bool,
+    },
+    WindowStartSources {
+        lease: u64,
+        sources: sources::SourceSelection,
     },
     WindowPulse {
         lease: u64,
@@ -308,6 +329,9 @@ pub enum Command {
         id: u64,
         action: Action,
     },
+    RecheckCorrelation {
+        id: u64,
+    },
 }
 
 /// Narrow native IPC. There is no generic command, URL, root path or
@@ -317,9 +341,11 @@ pub enum Command {
 pub enum WindowRequest {
     Status,
     ConfirmStart { files: bool, network: bool },
+    ConfirmStartSources { sources: sources::SourceSelection },
     Stop,
     Review { id: u64, reviewed: bool },
     Check { id: u64, action: Action },
+    RecheckCorrelation { id: u64 },
     ConfirmRefresh,
     ConfirmLookup { id: u64, sha256: String },
 }

@@ -14,13 +14,19 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::ExplorationCandidate;
 use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::ExplorationFieldRoles;
+use fleetworks_contracts::analysis::ExplorationRoadmap;
+use fleetworks_contracts::analysis::FieldRelationship;
+use fleetworks_contracts::analysis::FieldRelationshipSupport;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdge;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 use fleetworks_contracts::analysis::GraphNode;
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductBuildCoverage;
 use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::PublishedProduct;
 use fleetworks_contracts::analysis::RunMode;
@@ -29,9 +35,11 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::VerificationReceipt;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_ROADMAP_FEATURE;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_COLUMNS;
 use fleetworks_contracts::analysis::CHANGE_COMPARISON_TOTALS;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
@@ -41,6 +49,7 @@ use fleetworks_contracts::resource_admission::ResourceVector;
 use fleetworks_contracts::resource_admission::ResourceWait;
 
 use crate::analysis::exploration::Exploration;
+use crate::analysis::exploration::ExplorationPanel;
 use crate::analysis::exploration::Phase;
 use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::DataPage;
@@ -819,6 +828,8 @@ impl State {
             ));
             return self.fixture_accept_guided_snapshot(next);
         }
+        let intelligence = matches!(scene, "intelligence-roadmap" | "field-relationships");
+        let numeric = matches!(scene, "numeric" | "field-relationships");
         let through = match scene {
             "entry" | "ready" | "initialize" | "numeric" => Stage::Ingest,
             "explore" | "reconnecting" => Stage::Analyze,
@@ -832,6 +843,8 @@ impl State {
             | "studio-explore"
             | "studio-focus"
             | "studio-long-text"
+            | "intelligence-roadmap"
+            | "field-relationships"
             | "studio-compact-evidence" => Stage::Publish,
             _ => return false,
         };
@@ -848,6 +861,11 @@ impl State {
                 capabilities.features.push(feature.to_owned());
             }
         }
+        if intelligence {
+            capabilities
+                .features
+                .push(ANALYSIS_EXPLORATION_ROADMAP_FEATURE.to_owned());
+        }
         if !capabilities
             .permissions
             .contains(&Permission::ReadWorkstationActivity)
@@ -858,7 +876,7 @@ impl State {
         }
 
         let studio = studio_case(scene);
-        let source = if scene == "numeric" {
+        let source = if numeric {
             dataset(
                 DatasetKey::Csv {
                     id: "numeric-fixture".to_owned(),
@@ -873,9 +891,16 @@ impl State {
                 .as_ref()
                 .map_or_else(delivery_fixture, |case| case.0.clone())
         };
-        let lens = studio.as_ref().map_or(Lens::Pulse, |case| case.1);
+        let lens = studio.as_ref().map_or(
+            if scene == "field-relationships" {
+                Lens::Spectrum
+            } else {
+                Lens::Pulse
+            },
+            |case| case.1,
+        );
         let mut profile = profile_fixture(&source, false);
-        if scene == "numeric" {
+        if numeric {
             profile.columns[0].numeric = 1000;
             profile.columns[1].missing = 200;
             profile.columns[1].numeric = 800;
@@ -939,13 +964,18 @@ impl State {
                     receipt.rows_read = profile.rows_profiled / 2;
                     receipt.rows_total = Some(profile.rows_profiled);
                 }
+                if intelligence && stage == Stage::Verify {
+                    receipt.verification = Some(VerificationReceipt::Passed {
+                        cited_rows: if numeric { 0 } else { 2 },
+                    });
+                }
                 run.receipts.push(receipt);
             }
             let reason = if let Some((_, _, findings, reason)) = studio {
                 run.findings = findings;
                 reason
             } else {
-                if through >= Stage::Verify && scene != "no-finding" {
+                if through >= Stage::Verify && !numeric && scene != "no-finding" {
                     // The live Verify scene has not yet completed its source rescan.
                     let verification = if through == Stage::Verify {
                         Verification::Observed
@@ -970,7 +1000,7 @@ impl State {
                 },
                 reason.to_owned(),
             );
-            if scene == "numeric" {
+            if numeric {
                 use fleetworks_contracts::analysis::{FieldHistogram, PairGrid};
                 exploration.studio.profile_field = 1;
                 context.selection_reason =
@@ -997,8 +1027,53 @@ impl State {
                 ];
                 context.scatter = vec![PairGrid { x: 0, y: 1, counts }];
             }
+            if intelligence {
+                let options = |lens, reason: &str| ExplorationCandidate {
+                    lens,
+                    roles: ExplorationFieldRoles::default(),
+                    reason: reason.to_owned(),
+                    coverage: ProductBuildCoverage::new(
+                        context.rows_profiled,
+                        true,
+                        context.rows_profiled,
+                        context.rows_profiled,
+                    ),
+                    lens_cost: 1,
+                };
+                context.roadmap = Some(ExplorationRoadmap {
+                    selected: options(lens, &context.selection_reason),
+                    alternatives: context
+                        .eligible_lenses
+                        .iter()
+                        .copied()
+                        .skip(1)
+                        .map(|lens| {
+                            options(
+                                lens,
+                                "The completed profile supports an additional independent check.",
+                            )
+                        })
+                        .collect(),
+                    remaining_lenses: 2,
+                    previous_verification: None,
+                    relationships: context
+                        .scatter
+                        .iter()
+                        .map(|grid| FieldRelationship {
+                            fields: [grid.x, grid.y],
+                            support: FieldRelationshipSupport::NumericAssociation {
+                                binned_pearson_milli: 843,
+                            },
+                            jointly_usable_rows: grid.counts.iter().sum(),
+                            examined_rows: context.rows_profiled,
+                            source_rows: context.rows_profiled,
+                            evidence: None,
+                        })
+                        .collect(),
+                });
+            }
             let mut snapshot = AnalysisExploration::new(run, context);
-            if scene == "publish" || scene.starts_with("studio-") {
+            if scene == "publish" || intelligence || scene.starts_with("studio-") {
                 snapshot.publication =
                     Some(PublishedProduct::new(lens, snapshot.run.job_id.clone()));
             }
@@ -1008,6 +1083,12 @@ impl State {
             }
         }
         match scene {
+            "intelligence-roadmap" => {
+                exploration.studio.intelligence_panel = Some(ExplorationPanel::Roadmap)
+            }
+            "field-relationships" => {
+                exploration.studio.intelligence_panel = Some(ExplorationPanel::Relationships)
+            }
             "studio-explore" | "studio-long-text" => {
                 exploration.review_phase = Some(Phase::Explore)
             }

@@ -10,6 +10,7 @@ use super::Lens;
 use super::RunMode;
 use super::RunStatus;
 use super::SelectionReceipt;
+use super::StageReceipt;
 
 /// Eligibility is independent of whether a user has run a product.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -331,6 +332,9 @@ pub struct ProductBuildPublication {
     pub rows_read: u64,
     pub total_rows: Option<u64>,
     pub output_ref: String,
+    /// Source verification associated with this publication on evidence-aware reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_verification: Option<StageReceipt>,
 }
 
 impl ProductBuildPublication {
@@ -344,6 +348,7 @@ impl ProductBuildPublication {
             config_hash: attempt.config_hash.clone(),
             rows_read,
             total_rows,
+            source_verification: None,
         }
     }
 }

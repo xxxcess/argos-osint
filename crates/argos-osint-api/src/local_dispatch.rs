@@ -336,6 +336,12 @@ impl LocalGateway {
         {
             extra_features.push(fleetworks_contracts::watch::WATCH_FEATURE.to_owned());
             extra_features.push(fleetworks_contracts::watch::WATCH_OBSERVATION_FEATURE.to_owned());
+            extra_features.push(
+                fleetworks_contracts::watch::sources::WATCH_SOURCE_CATALOG_FEATURE.to_owned(),
+            );
+            extra_features.push(
+                fleetworks_contracts::watch::intelligence::WATCH_INTELLIGENCE_FEATURE.to_owned(),
+            );
             if permissions.contains(&Permission::SubmitInteractive) {
                 extra_features
                     .push(fleetworks_contracts::chat::QA_VIGIL_OBSERVATIONS_FEATURE.to_owned());
@@ -360,6 +366,9 @@ impl LocalGateway {
                 .push(fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE.to_owned());
             extra_features
                 .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE.to_owned());
+            extra_features.push(
+                fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_ROADMAP_FEATURE.to_owned(),
+            );
             extra_features
                 .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE.to_owned());
             if permissions.contains(&Permission::SubmitInteractive) {

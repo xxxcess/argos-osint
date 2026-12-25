@@ -352,10 +352,19 @@ pub(super) fn next_lens(
                     ActionButton::new("Back")
                         .key(LENS_BACK)
                         .icon(&icons::CHEVRON_LEFT)
-                        .on_press_tx(if has_questions {
-                            switch(StudioLesson::Questions, NEXT_LENS)
-                        } else {
-                            switch(StudioLesson::Result, GUIDED_NEXT)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            if state
+                                .analysis
+                                .exploration
+                                .as_ref()
+                                .is_some_and(|e| e.studio.return_to_roadmap)
+                            {
+                                super::intelligence::return_from_review(state, tx);
+                            } else if has_questions {
+                                switch(StudioLesson::Questions, NEXT_LENS)(state, tx);
+                            } else {
+                                switch(StudioLesson::Result, GUIDED_NEXT)(state, tx);
+                            }
                         })
                         .build(kit, preferences, None),
                 )

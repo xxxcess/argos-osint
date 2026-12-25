@@ -80,6 +80,7 @@ pub(super) fn active(e: &Exploration, s: &AnalysisExploration) -> bool {
     let phase = e.review_phase.unwrap_or_else(|| Phase::current(&s.run));
     if e.viewing_guided_history()
         || e.show_guided_history
+        || e.studio.intelligence_panel.is_some()
         || (e.studio.combine_fields && !e.studio.guide.open)
         || e.studio.lesson != StudioLesson::Result
     {

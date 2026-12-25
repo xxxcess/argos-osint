@@ -9,9 +9,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use fleetworks_contracts::watch::sources::{SourceAvailability, SourceKind};
 use fleetworks_contracts::watch::{Kind, Observation};
 
-const SAMPLE_MS: u64 = 15_000;
+const SAMPLE_MS: u64 = SourceKind::TCP_INTERVAL_MS;
 const REFRESH_MS: u64 = 300_000;
 const TABLE_BYTES: u64 = 128 * 1024;
 const MAX_ROWS: usize = 512;
@@ -30,23 +31,33 @@ pub(super) struct Sockets {
 }
 
 impl Sockets {
-    pub(super) fn sample(&mut self, now_ms: u64, events: &mut Vec<Observation>) {
+    pub(super) fn sample(
+        &mut self,
+        now_ms: u64,
+        events: &mut Vec<Observation>,
+    ) -> Option<SourceAvailability> {
         if let Some(elapsed) = self.sampled_at.and_then(|last| now_ms.checked_sub(last)) {
             if elapsed < SAMPLE_MS {
-                return;
+                return None;
             }
         } else {
             self.published.clear();
             self.last_gap = None;
         }
         self.sampled_at = Some(now_ms);
-        match snapshot(Path::new("/proc")) {
+        let coverage = match snapshot(Path::new("/proc")) {
             Ok((current, partial)) => self.record(current, partial, now_ms, events),
-            Err(_) => {
+            Err(error) => {
                 self.published.clear();
                 self.report_gap("TCP snapshot unavailable", now_ms, events);
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    SourceAvailability::Denied
+                } else {
+                    SourceAvailability::Interrupted
+                }
             }
-        }
+        };
+        Some(coverage)
     }
 
     fn record(
@@ -55,7 +66,7 @@ impl Sockets {
         partial: bool,
         now_ms: u64,
         events: &mut Vec<Observation>,
-    ) {
+    ) -> SourceAvailability {
         self.published.retain(|key, _| current.contains_key(key));
         let mut emitted = 0;
         for (key, count) in current {
@@ -68,11 +79,12 @@ impl Sockets {
             }
             if emitted >= MAX_EVENTS {
                 self.report_gap("TCP changes exceeded the sample budget", now_ms, events);
-                return;
+                return SourceAvailability::Partial;
             }
             events.push(Observation {
                 at_ms: now_ms,
                 kind: Kind::Socket,
+                source: Some(SourceKind::TcpSockets),
                 subject: key.0.to_string(),
                 ip: Some(key.0.ip().to_string()),
                 app: key.1.clone(),
@@ -85,8 +97,10 @@ impl Sockets {
         }
         if partial {
             self.report_gap("Socket coverage or attribution incomplete", now_ms, events);
+            SourceAvailability::Partial
         } else {
             self.last_gap = None;
+            SourceAvailability::Present
         }
     }
 
@@ -97,7 +111,12 @@ impl Sockets {
         {
             return;
         }
-        events.push(super::gap(now_ms, "TCP snapshots", reason));
+        events.push(super::gap(
+            now_ms,
+            SourceKind::TcpSockets,
+            "TCP snapshots",
+            reason,
+        ));
         self.last_gap = Some((reason, now_ms));
     }
 }
@@ -107,10 +126,15 @@ fn snapshot(root: &Path) -> io::Result<(Snapshot, bool)> {
     let mut partial = false;
     let mut rows = Vec::new();
     let mut available = false;
+    let mut denied = false;
     for table in ["self/net/tcp", "self/net/tcp6"] {
-        let Ok(file) = fs::File::open(root.join(table)) else {
-            partial = true;
-            continue;
+        let file = match fs::File::open(root.join(table)) {
+            Ok(file) => file,
+            Err(error) => {
+                denied |= error.kind() == io::ErrorKind::PermissionDenied;
+                partial = true;
+                continue;
+            }
         };
         available = true;
         let mut reader = BufReader::new(file.take(TABLE_BYTES));
@@ -130,7 +154,11 @@ fn snapshot(root: &Path) -> io::Result<(Snapshot, bool)> {
         partial |= reader.into_inner().limit() == 0;
     }
     if !available {
-        return Err(io::Error::other("TCP tables unavailable"));
+        return Err(if denied {
+            io::ErrorKind::PermissionDenied.into()
+        } else {
+            io::Error::other("TCP tables unavailable")
+        });
     }
     let mut owners = HashMap::new();
     if !rows.is_empty() {

@@ -162,6 +162,9 @@ pub struct SelectionReceipt {
     pub used_model_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_funnel: Option<SelectionFunnel>,
+    /// Evidence considered by the selector in the pinned profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::evidence::EvidenceMetadata>,
 }
 
 impl SelectionReceipt {
@@ -175,6 +178,7 @@ impl SelectionReceipt {
             used_model: None,
             used_model_digest: None,
             model_funnel: None,
+            evidence: None,
         }
     }
 }

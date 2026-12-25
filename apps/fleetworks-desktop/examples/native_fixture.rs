@@ -1599,6 +1599,12 @@ mod native {
                 ("analysis-exploration-publish", |state| {
                     analysis_scene(state, "exploration-publish")
                 }),
+                ("analysis-intelligence-roadmap", |state| {
+                    analysis_scene(state, "exploration-intelligence-roadmap")
+                }),
+                ("analysis-field-relationships", |state| {
+                    analysis_scene(state, "exploration-field-relationships")
+                }),
                 ("analysis-studio-delivery", |state| {
                     analysis_scene(state, "guided-studio-delivery")
                 }),

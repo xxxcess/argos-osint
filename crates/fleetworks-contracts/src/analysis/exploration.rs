@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::AnalysisRun;
+use super::ExplorationRoadmap;
 use super::Lens;
 use super::ProfileColumn;
 use super::PublishedProduct;
@@ -57,6 +58,9 @@ pub struct ExplorationContext {
     /// Exact selector provenance when recorded during admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_receipt: Option<SelectionReceipt>,
+    /// Saved for runs admitted by the roadmap-aware companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<ExplorationRoadmap>,
 }
 
 impl ExplorationContext {
@@ -81,6 +85,7 @@ impl ExplorationContext {
             policy_version: "rule-based-v1".to_owned(),
             previous_job_id: None,
             selection_receipt: None,
+            roadmap: None,
         }
     }
 }

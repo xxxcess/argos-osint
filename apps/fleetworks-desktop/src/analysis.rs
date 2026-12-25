@@ -2806,6 +2806,45 @@ mod tests {
         assert_eq!(runtime.state.analysis.last_request, first);
     }
 
+    #[test]
+    fn roadmap_uses_the_versioned_read_and_keeps_next_lens_review_explicit() {
+        use fleetworks_contracts::analysis::ExplorationRoadmapRequest;
+
+        let mut ui = runtime("exploration-intelligence-roadmap", (1024.0, 768.0));
+        assert!(ui.find("analysis-roadmap").is_some());
+        ui.update(|state, _| state.read_analysis_exploration());
+        assert!(matches!(
+            &ui.state.analysis.last_request,
+            Some(AnalysisRequest::ExplorationRoadmap(ExplorationRoadmapRequest::Job { job_id }))
+                if job_id == "fixture-exploration"
+        ));
+        let lookup = ui.state.analysis.last_request.clone();
+        press(&mut ui, "analysis-roadmap-review-next");
+        assert!(ui.find("analysis-studio-lens-spectrum").is_some());
+        assert_eq!(ui.state.analysis.last_request, lookup);
+        press(&mut ui, "analysis-studio-lens-back");
+        assert!(ui.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-roadmap-review-next") && element.focused
+        }));
+    }
+
+    #[test]
+    fn relationship_table_restores_focus_without_loading_other_records() {
+        let mut ui = runtime("exploration-field-relationships", (1024.0, 768.0));
+        let choice = "analysis-field-relationship-0";
+        press(&mut ui, choice);
+        assert!(ui.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-field-relationship-detail") && element.focused
+        }));
+        assert!(ui.find("analysis-relationship-product").is_none());
+        press(&mut ui, "analysis-field-relationship-map-back");
+        assert!(ui
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(choice) && element.focused }));
+        assert!(ui.state.analysis.last_request.is_none());
+    }
+
     fn open_studio_lens_lesson(view: &mut rune::Runtime<State>) {
         assert!(view.find("analysis-exploration-start").is_none());
         press(view, "analysis-studio-questions");

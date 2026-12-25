@@ -566,7 +566,8 @@ fn paired_games(
         !centralized_critic || (split == Split::Train && rollout.is_some()),
         "critic features require a training rollout"
     );
-    let time_decisions = benchmark_neural && (!learned_opponent || run == PairedRun::PredictiveNeural);
+    let time_decisions =
+        benchmark_neural && (!learned_opponent || run == PairedRun::PredictiveNeural);
     let mut timings = time_decisions.then(|| vec![DecisionTimes::default(); modes.len()]);
     let mut report = PairedResults {
         evaluation: None,

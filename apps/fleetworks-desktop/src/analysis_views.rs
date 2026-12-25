@@ -1664,15 +1664,15 @@ fn product_overview(
                         discovery::label(family),
                         related_finding.title
                     ))
-                        .key(format!("analysis-product-related-{target}"))
-                        .truncate_label()
-                        .on_press_tx(move |state: &mut State, tx| {
-                            state.select_analysis_product_finding(target);
-                            tx.scroll_into_view("analysis-brief-opening");
-                            tx.focus("analysis-brief-opening", tx.focus_visible());
-                        })
-                        .build(kit, preferences, None)
-                        .help(related_finding.title.clone()),
+                    .key(format!("analysis-product-related-{target}"))
+                    .truncate_label()
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.select_analysis_product_finding(target);
+                        tx.scroll_into_view("analysis-brief-opening");
+                        tx.focus("analysis-brief-opening", tx.focus_visible());
+                    })
+                    .build(kit, preferences, None)
+                    .help(related_finding.title.clone()),
                 );
             }
             summary = summary.child(panel(views, preferences));

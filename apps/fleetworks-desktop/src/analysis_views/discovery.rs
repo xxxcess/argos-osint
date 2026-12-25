@@ -44,13 +44,13 @@ fn question(run: &AnalysisRun, finding: &Finding) -> Option<Family> {
                 ChartKind::Histogram if chart.marks.iter().all(|mark| mark.bounds.is_some()) => {
                     Some(Family::Distribution)
                 }
-                ChartKind::Line if ordered => Some(if run.lens == Lens::ChangeInvestigation
-                    && chart.x_label.is_some()
-                {
-                    Family::Time
-                } else {
-                    Family::Sequence
-                }),
+                ChartKind::Line if ordered => Some(
+                    if run.lens == Lens::ChangeInvestigation && chart.x_label.is_some() {
+                        Family::Time
+                    } else {
+                        Family::Sequence
+                    },
+                ),
                 ChartKind::Points if ordered => Some(Family::Sequence),
                 ChartKind::Bars | ChartKind::Dots => Some(match finding.lens.unwrap_or(run.lens) {
                     Lens::Sentinel | Lens::ModelReadiness | Lens::Oracle => Family::Coverage,
@@ -111,12 +111,12 @@ fn candidate(run: &AnalysisRun, finding: &Finding, current: bool) -> Option<(Can
     if !matches!(
         finding.verification,
         Verification::Observed | Verification::Verified
-    )
-        || finding.title.trim().is_empty()
+    ) || finding.title.trim().is_empty()
         || finding.method.trim().is_empty()
-        || finding.provenance.as_ref().is_some_and(|p| {
-            p.revision != UNKNOWN_PROVENANCE && p.revision != run.scope.revision
-        })
+        || finding
+            .provenance
+            .as_ref()
+            .is_some_and(|p| p.revision != UNKNOWN_PROVENANCE && p.revision != run.scope.revision)
     {
         return None;
     }

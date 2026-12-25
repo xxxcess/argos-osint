@@ -118,10 +118,28 @@ fn add_discovery_fixture(state: &mut WatchState) {
     let records = &mut state.reply.as_mut().unwrap().snapshot.observations;
     let start = 1_730_000_005_000;
     for (id, minutes, kind, host, subject) in [
-        (22, 10, Kind::Request, Some("example.invalid"), "Sync attempt"),
-        (23, 20, Kind::Request, Some("other.invalid"), "Catalog attempt"),
+        (
+            22,
+            10,
+            Kind::Request,
+            Some("example.invalid"),
+            "Sync attempt",
+        ),
+        (
+            23,
+            20,
+            Kind::Request,
+            Some("other.invalid"),
+            "Catalog attempt",
+        ),
         (24, 20, Kind::Request, None, "Unattributed send"),
-        (25, 30, Kind::Interface, Some("not-attributed.invalid"), "Interface sample"),
+        (
+            25,
+            30,
+            Kind::Interface,
+            Some("not-attributed.invalid"),
+            "Interface sample",
+        ),
         (26, 30, Kind::Gap, None, "Recorded coverage gap"),
     ] {
         records.push(Observation {
@@ -529,7 +547,9 @@ mod tests {
         let key = "watch-discovery-host-example.invalid";
         runtime.update(|_, tx| tx.scroll_into_view(key));
         runtime.frame(0.1);
-        let (x, y) = runtime.find(key).expect("Missing recorded destination opener");
+        let (x, y) = runtime
+            .find(key)
+            .expect("Missing recorded destination opener");
         assert!((0.0..1280.0).contains(&x) && (0.0..800.0).contains(&y));
         let [left, top, width, height] = runtime
             .elements()

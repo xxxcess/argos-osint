@@ -101,7 +101,7 @@ pub fn select(candidates: &[Candidate], max: usize) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Family, select};
+    use super::{select, Candidate, Family};
 
     fn candidate(key: &str, family: Family, score: u16) -> Candidate {
         Candidate::new(key.into(), family, score, 10)

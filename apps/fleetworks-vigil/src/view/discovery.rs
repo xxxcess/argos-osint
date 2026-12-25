@@ -203,15 +203,8 @@ fn record_bar(count: usize, peak: usize) -> El {
         .radius(3.0)
         .clip_rounded(3.0)
         .fill(hex("#263947"))
-        .children((count > 0).then(|| {
-            rune::el()
-                .w(0.0)
-                .grow(count as f32)
-                .fill(hex("#63EDDB"))
-        }))
-        .children((peak > count).then(|| {
-            rune::el().w(0.0).grow((peak - count) as f32)
-        }))
+        .children((count > 0).then(|| rune::el().w(0.0).grow(count as f32).fill(hex("#63EDDB"))))
+        .children((peak > count).then(|| rune::el().w(0.0).grow((peak - count) as f32)))
         .a11y_hidden()
 }
 
@@ -430,7 +423,12 @@ mod tests {
     #[test]
     fn summarizes_retained_counts_without_attributing_interfaces_or_empty_hosts() {
         let records = [
-            record(1, 30 * BIN_MS, Kind::Interface, Some("not-attributed.invalid")),
+            record(
+                1,
+                30 * BIN_MS,
+                Kind::Interface,
+                Some("not-attributed.invalid"),
+            ),
             record(2, 30 * BIN_MS, Kind::File, Some("not-attributed.invalid")),
             record(3, 29 * BIN_MS, Kind::Request, Some("dest.invalid")),
             record(4, 30 * BIN_MS, Kind::Request, Some("dest.invalid")),

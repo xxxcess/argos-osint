@@ -889,7 +889,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 );
         }
     };
-    if state.analysis.show_all_products {
+    if state.analysis.laboratory_open() {
         return body.child(laboratory::view(state, dataset, size[0], preferences, kit));
     }
 
@@ -949,7 +949,10 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
             kit,
         ));
     let mut body = body.child(header);
-    let laboratory = laboratory::entry(state, preferences, kit);
+    let laboratory = state
+        .analysis
+        .supports_laboratory()
+        .then(|| laboratory::entry(state, preferences, kit));
     match &state.analysis.workspace {
         Load::Ready(profile) => {
             let report = profile_progress(
@@ -977,7 +980,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                         .analysis_exploration_available()
                         .then(|| exploration::entry(preferences, kit)),
                 )
-                .child(laboratory)
+                .children(laboratory)
         }
         Load::Failed(error) => body
             .child(status_retry(
@@ -992,10 +995,10 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 preferences,
                 kit,
             ))
-            .child(laboratory),
+            .children(laboratory),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
-            .child(laboratory),
+            .children(laboratory),
     }
 }
 
@@ -2123,6 +2126,7 @@ fn run_commands(
     let ready = state.analysis_can_run()
         && state.analysis.profile_completed()
         && state.analysis.scope.is_some();
+    let supports_full = !lens.is_combined() && state.analysis.supports_laboratory();
     let mut panel = rune::col().key("analysis-run-actions").w_full().gap(6.0);
     if let Some(reason) = missing {
         panel = panel.child(
@@ -2161,7 +2165,7 @@ fn run_commands(
         panel =
             panel.child(quiet("Build becomes available when the profile is complete.", kit).wrap());
     }
-    if state.analysis.confirmation {
+    if supports_full && state.analysis.confirmation {
         let Some(scope) = state.analysis.scope.as_ref() else {
             return panel;
         };
@@ -2252,7 +2256,7 @@ fn run_commands(
                 .description(stage_help.clone())
                 .help(stage_help),
         );
-    if !lens.is_combined() {
+    if supports_full {
         actions = actions.child(
             ActionButton::new("Run all lenses")
                 .key("analysis-run-full")
@@ -2271,7 +2275,9 @@ fn run_commands(
                 .on_press(move |state: &mut State| state.open_job(&id))
                 .build(kit, preferences, None),
         );
-        if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
+        if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled)
+            && (run.mode != RunMode::Full || supports_full)
+        {
             let mode = run.mode;
             actions = actions.child(
                 ActionButton::new("Retry analysis")

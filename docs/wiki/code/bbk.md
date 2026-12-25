@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Fleetworks](fleetworks.md) · [Storage](storage.md)
 
-[BBK](../../../apps/fleetworks-bbk) is a standalone Classic game with local saves and replay. For the earlier Embedded implementation, see the [combined player diagram](../../diagrams/bbk-flow.html). Laboratory and trainer results apply only to the measured game task. [Product readiness](../concepts/product-readiness.md)
+[BBK](../../../apps/fleetworks-bbk) is a standalone Classic game with local saves and replay. For the earlier Embedded implementation, see the [combined player diagram](../../diagrams/bbk-flow.html). [Product readiness](../concepts/product-readiness.md)
 
 ## Independent rules and replay checks
 
@@ -24,7 +24,7 @@ block rollback until the two histories can be reconciled.
 
 Select **BBK** on the Venture product rail. If BBK is missing, use its Venture detail to install it. If BBK is running, the rail brings that window forward.
 
-On the BBK landing page, **New match**, **Local opponent** and **Pass and play** open Classic setup. Choose **Human** or **Local planner** for each unit and select **Start Classic**. **Resume match** loads the latest authorized live revision, and **View in Studio** opens replay for that same match. **Match history** lists local saves with their timestamps and separate resume and review actions. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline. Laboratory and training use separate tools.
+On the BBK landing page, **New match**, **Local opponent** and **Pass and play** open Classic setup. Choose **Human** or **Local planner** for each unit and select **Start Classic**. **Resume match** loads the latest authorized live revision, and **View in Studio** opens replay for that same match. **Match history** lists saved Classic matches with their timestamps and separate resume and review actions. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline.
 
 The BBK window shows the board and game controls with a **Settings** cog in the upper right. **Why this move?** reads saved local receipts. On compact windows, **Narration & turns** opens local details.
 
@@ -32,7 +32,7 @@ For analysis in Venture, choose **Workstation → Studio** and select authorized
 
 ## Rules
 
-The standalone player starts **Classic V4** at noon, with per-unit Human or Local planner controllers. Earlier clients can create V3 games through the companion by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Legacy Control history is read-only.
+The standalone player starts **Classic V4** at noon, with per-unit Human or Local planner controllers. Earlier clients can create V3 games through the companion by omitting the V4 configuration. Saved Classic V1–V3 games use their stored rulesets and canonical replay hashes.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
@@ -151,10 +151,6 @@ Standalone BBK's **Why this move?** shows the recorded decision receipt when the
 The live inspector and replay use the same local formatter. **Why this move?** reads the unit’s recorded observation, action points, source and selected plan. It checks the session, turn, revision, ruleset, unit and viewer before showing a comparison. It opens no chat and never waits for a language model. The formatter identifies missing reasons and labels a recorded planner fallback. Raw policy scores carry no likelihood interpretation.
 
 Select a decision, then **Compare options** to return to its pre-choice board. Another route previews the saved commands on that same observation. V4 records individual commands. Its AP costs come from the recorded ruleset and remaining free steps. Older routes may also have projected damage and threat. **Back to outcome** restores the saved board. The action log and interruption count describe what actually ran. Changing turn or perspective discards the preview. Public, manual and missing records retain their permitted event history without inventing private options.
-
-### Laboratory
-
-Open **Laboratory** from the sessions list or replay to inspect an offline comparison. Copy the command to run the release trainer separately with the extracted workstation model pack. Import a trainer `benchmark-neural` report against the planner or a workflow `fleetworks-moe-matches.json` report. Review paired starts, mirrored seats, rules, objective and squad settings before comparing results, decision counts, inference latency and Discovery coverage. New reports include shared limits, per-mode elapsed decision time at p95, Control rounds and Discovery coverage percentages. Older reports keep their recorded counts and identify missing metrics. The desktop does not train or activate a model. A better simulation result alone does not establish an improvement in dataset analysis.
 
 ## Verification
 

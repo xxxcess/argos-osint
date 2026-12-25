@@ -156,9 +156,28 @@ Select a decision, then **Compare options** to return to its pre-choice board. A
 
 Open **Laboratory** from the sessions list or replay to inspect an offline comparison. Copy the command to run the release trainer separately with the extracted workstation model pack. Import a trainer `benchmark-neural` report against the planner or a workflow `fleetworks-moe-matches.json` report. Review paired starts, mirrored seats, rules, objective and squad settings before comparing results, decision counts, inference latency and Discovery coverage. New reports include shared limits, per-mode elapsed decision time at p95, Control rounds and Discovery coverage percentages. Older reports keep their recorded counts and identify missing metrics. The desktop does not train or activate a model. A better simulation result alone does not establish an improvement in dataset analysis.
 
+## Hidden-target Discovery V2 research
+
+Discovery V2 is an offline BBK trainer experiment alongside the existing
+production rules. Rather than reward revealing the entire board, it rewards
+detecting hidden targets within a fixed action budget. Clustered, sparse,
+trail and mixed layouts exercise different search distributions. A local
+observation can reveal a target; the policy cannot inspect the hidden layout.
+
+The laboratory's existing match reports and live game settings remain
+unchanged. The neural comparison workflow trains a separate copy of the
+current packaged hybrid Fleetworks MoE, compares it against the frozen
+original and search controls on fresh paired layouts, and assesses zero-shot
+transfer on independently held-out Workstation and Vigil candidate-search
+fixtures. Report target recall and actions alongside coverage, latency,
+revisits and data provenance. A synthetic transfer result is not production
+accuracy, and the candidate is not installed or activated. See the
+[BBK trainer README](../../../tools/bbk-trainer/README.md) for reproduction.
+
 ## Verification
 
 - `bbk-trainer` tests and the BBK observation simulation workflow exercise the pure engine and deterministic observation policy used by the companion.
 - `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
 - `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
 - Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 640×480, 1280×800 and 1440×844. The midnight fixture adds a 1364×1024 capture at scale 2. No real saves or suite IPC are used in these captures.
+

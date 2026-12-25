@@ -10,6 +10,7 @@ mod analysis_decoding {
         fleetworks_contracts::analysis::StudioDecoding::Baseline
     }
 }
+mod discovery_v2;
 mod gnn_benchmark;
 #[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
 mod graph_policy;
@@ -128,6 +129,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
         mode_suite: simulation::ModeSuite,
     },
+    /// Export hidden-target search teacher decisions using the BBK neural ABI.
+    DiscoveryV2Training(discovery_v2::TrainingArgs),
+    /// Compare search strategies on paired, held-out hidden-target BBK boards.
+    DiscoveryV2Benchmark(discovery_v2::BenchmarkArgs),
     /// Compare a trained neural policy with the planner or a frozen checkpoint.
     BenchmarkNeural {
         #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
@@ -235,6 +240,15 @@ fn main() -> Result<()> {
         } => {
             let mut output = BufWriter::new(io::stdout().lock());
             simulation::write_neural_training(games, seed, mode_suite, &mut output)
+        }
+        Command::DiscoveryV2Training(args) => {
+            let mut output = BufWriter::new(io::stdout().lock());
+            discovery_v2::write_training(args, &mut output)
+        }
+        Command::DiscoveryV2Benchmark(args) => {
+            let report = discovery_v2::benchmark(args)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
         Command::BenchmarkNeural {
             pairs,

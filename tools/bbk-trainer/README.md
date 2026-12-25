@@ -268,3 +268,48 @@ The runtime tests candidate pairs on the bounded joint sample before the model s
 ### Full synthetic training cycle
 
 Use the [100,000-case lifecycle](../dataset-scenarios/sampled-policy.md) to fit a new research checkpoint and run qualification. The smaller fixture suite above remains a regression test for its own bundled checkpoint. Its exact counts do not apply to the full corpus.
+
+
+## Hidden-target Discovery V2 (research)
+
+This is a separate offline search objective, not a change to the production
+V4 Classic or Discovery rules. A seeded layout hides targets in clustered,
+sparse, trail and mixed families. Targets are revealed only by observation.
+The game ends when all treats have been found or a fixed action budget
+expires; covering the entire map is not the goal. Record unique target
+recall, the first detection and subsequent detection steps, actions, unique
+inspected cells, revisits and CPU inference latency. Coverage is a diagnostic,
+not a success criterion. The offline teacher uses adaptive search; compare
+against seeded random movement and a systematic serpentine sweep.
+
+The BBK neural comparison workflow first trains and verifies the unchanged
+packaged hybrid MoE, then adapts a separate copy on Discovery V2 teacher
+trajectories. The original and adapted models use the same held-out episode
+seeds and action budgets. No research checkpoint is copied into the model
+pack or activated.
+
+Run from a clean checkout with the verified trainer and CPU PyTorch
+environment, after the normal packaged MoE fit:
+
+```sh
+python -B tools/bbk-trainer/neural/discovery_v2_moe.py \
+  --trainer target/agents/release/bbk-trainer --output "$out" --source "$(git rev-parse HEAD)"
+python -B tools/bbk-trainer/neural/discovery_v2_transfer.py \
+  --dataset-fixtures "$out/dataset-fixtures.jsonl" \
+  --original "$out/workstation-models/models/bbk/fleetworks-moe.pt" \
+  --adapted "$out/fleetworks-discovery-v2-adapted.pt" \
+  --moe-report "$out/fleetworks-discovery-v2-moe.json" \
+  --output "$out/fleetworks-discovery-v2-transfer.json" --source-sha "$(git rev-parse HEAD)"
+```
+
+The experiment artifacts include the original and adapted checkpoint
+identities, the training data, both held-out match reports and the transfer
+report. The transfer panels project independently labeled synthetic
+Workstation dataset fixtures and Vigil holdout scenarios into the same
+bounded observation/action interface and evaluate zero-shot search, with no
+target labels available to the model before inspection. They are not native
+app accuracy or confirmation that the model generalizes to customer data.
+Compare the original, adapted and observable search controls before drawing
+conclusions; negative results are valid. Native exploration or model
+activation requires separately reviewed integration and real data evaluation.
+

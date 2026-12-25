@@ -98,3 +98,22 @@ python tools/vigil-correlation/summarize.py results --output results/summary.jso
 GitHub Actions uses one job per seed, then an aggregate job checks all 40 rows,
 test fingerprints, guard, fit budgets and calibration. A successful workflow
 qualifies only this controlled experiment. No production promotion or merge.
+
+## Finalist follow-up
+
+The initial five-seed comparison completed successfully. The fixed-width D arm
+led the pooled macro-F1 and the D width-26 capacity control led overall. The
+5% aggregate threshold concealed higher false-link rates on cases with both
+domains observed. This justified a focused follow-up (no architecture claims
+from the first test are swept away). Use fresh calibration seed 850201 and
+fresh shifted test seeds 860301/870401, keeping training seeds/data unchanged.
+A, D, D_match and E use identical original fitting recipes where applicable.
+F copies the trained width-24 D backbone and freezes every shared parameter,
+then fits only E's auxiliary heads for 144 additional updates. F must produce
+bit-identical primary logits to D on calibration and all tests. Compare whether
+additional heads add useful outputs without sacrificing decision accuracy.
+Calibrate on eligible nonlinked sessions only; use the same 5% calibration
+target, inspect held-out candidate false-link rate and complete coverage rate,
+and compare against ordinary pooled thresholds on these same fresh cohorts.
+A's thresholds are tuned independently for the revised calibration objective.
+A separate workflow validates five finalist results per seed. No production model.

@@ -1,0 +1,47 @@
+name: Vigil RL reward and alert calibration follow-up
+on:
+  pull_request:
+    branches: [nightly]
+    paths:
+      - 'tools/rl-pilot/vigil_calibration.py'
+      - '.github/workflows/rl-vigil-calibration.yml'
+permissions:
+  contents: read
+jobs:
+  calibrate:
+    name: Vigil follow-up / ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [discounted, undiscounted, higher_miss_cost]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.3.5
+      - name: Compare finite-horizon rewards and calibrated alert thresholds
+        run: |
+          git rev-parse HEAD
+          python tools/rl-pilot/vigil_calibration.py --profile ${{ matrix.profile }} --rounds 80 --seeds 5 --output results/${{ matrix.profile }}.json
+      - name: Validate results
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          r=json.loads(Path("results/${{ matrix.profile }}.json").read_text())
+          assert len(r)==25 and len({(x["arm"],x["seed"]) for x in r})==25
+          assert all(x["train_episodes"]==5120 and x["gradient_updates"]==320 and x["calibration_fpr"]<=.05 and len(x["greedy"])==len(x["calibrated"])==2 for x in r)
+          print("Validated 25 fits, 50 greedy and 50 calibrated held-out evaluations")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rl-vigil-${{ matrix.profile }}
+          path: results/${{ matrix.profile }}.json
+          if-no-files-found: warn

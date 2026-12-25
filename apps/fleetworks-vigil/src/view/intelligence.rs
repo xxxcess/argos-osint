@@ -94,6 +94,34 @@ pub(super) fn coverage(state: &WatchState, reply: &WindowReply, detailed: bool) 
     }
     if let Some(frame) = &reply.snapshot.intelligence {
         body = body.child(note(frame.correlation.reason.label()));
+        if !detailed
+            && (!frame.file_coverage.is_measured() || !frame.network_coverage.is_measured())
+        {
+            for receipt in frame
+                .behavior
+                .iter()
+                .filter(|item| item.state.needs_review())
+                .take(2)
+            {
+                let domain = match receipt.domain {
+                    Domain::Files => "File behavior",
+                    Domain::Network => "Network behavior",
+                    _ => continue,
+                };
+                let mut finding = row().child(label(
+                    format!("{domain} · {}", receipt.state.label()),
+                    STATUS_WARN,
+                ));
+                if let Some(id) = receipt.observation_ids.first() {
+                    finding = finding.child(observation_link(
+                        &format!("watch-coverage-observation-{id}"),
+                        &format!("Review observation #{id}"),
+                        *id,
+                    ));
+                }
+                body = body.child(finding);
+            }
+        }
     } else if reply.snapshot.enabled {
         body = body.child(note(
             "Comparable source coverage is unavailable for this session.",

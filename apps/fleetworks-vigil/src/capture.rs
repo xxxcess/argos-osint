@@ -716,6 +716,12 @@ mod tests {
         assert!(tree.contains("File behavior"));
         assert!(tree.contains("File revisions per minute"));
         assert!(tree.contains("Review observations"));
+        runtime.update(|state, tx| state.open(Screen::Current, None, tx));
+        runtime.frame(0.2);
+        let overview = runtime.accessibility_json().to_string();
+        assert!(overview.contains("File behavior · Above the observed band"));
+        assert!(overview.contains("Review observation #20"));
+        assert!(overview.contains("Comparable network measurements are unavailable"));
     }
 
     #[test]

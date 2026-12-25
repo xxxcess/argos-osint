@@ -101,9 +101,11 @@ pub(super) fn coverage(state: &WatchState, reply: &WindowReply, detailed: bool) 
     }
     if state.can_edit_sources() {
         body = body.child(
-            button("watch-sources", "Review monitoring sources", |state, tx| {
-                state.review_sources("watch-sources", tx);
-            })
+            button(
+                "watch-review-sources",
+                "Review monitoring sources",
+                |state, tx| state.review_sources("watch-review-sources", tx),
+            )
             .self_start(),
         );
     }

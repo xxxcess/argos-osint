@@ -669,7 +669,7 @@ mod tests {
     fn changing_scoped_sources_requires_confirmation_and_preserves_other_choices() {
         let mut state = fixture(Screen::Current);
         intelligence_fixture(&mut state, false);
-        state.review_sources("watch-sources", &mut rune::Tx::default());
+        state.review_sources("watch-review-sources", &mut rune::Tx::default());
         assert!(matches!(state.confirmation, Some(Confirm::Sources { .. })));
         assert!(state.source_draft.file_metadata && state.source_draft.interfaces);
         assert!(!state.source_draft.file_hashes && !state.source_draft.file_hosts);
@@ -685,6 +685,20 @@ mod tests {
                 .file_metadata
         );
         assert!(snapshot.enabled);
+        let mut runtime = Runtime::new(state, view::view, (1024.0, 768.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.update(WatchState::back);
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime
+                .elements()
+                .iter()
+                .filter(|element| {
+                    element.key.as_deref() == Some("watch-review-sources") && element.focused
+                })
+                .count(),
+            1,
+        );
     }
 
     #[test]

@@ -192,6 +192,24 @@ fn detail(row: &Observation, kit: &Kit) -> El {
             kit,
         ));
     }
+    if let Some(frame) = &row.intelligence {
+        let receipt = &frame.correlation;
+        body = body
+            .child(views::heading("Evidence correlation", kit))
+            .child(views::line(receipt.reason.label(), kit).wrap_anywhere())
+            .child(
+                views::quiet(
+                    format!(
+                        "Files · {}   Network · {}   Arrival cutoff #{}",
+                        frame.file_coverage.label(),
+                        frame.network_coverage.label(),
+                        receipt.metadata.cutoff.arrival_id
+                    ),
+                    kit,
+                )
+                .wrap_anywhere(),
+            );
+    }
     if let Some(decision) = &row.decision {
         body = body
             .child(views::heading("Recorded finding", kit))

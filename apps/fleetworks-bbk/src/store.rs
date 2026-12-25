@@ -24,6 +24,11 @@ pub struct Summary {
 
 pub const PAGE: usize = 8;
 
+// V1–V3 saves have no environment. Filter the head before paginating.
+pub(super) const CLASSIC_HEAD: &str = "CASE WHEN json_valid(f.state)
+    THEN COALESCE(json_extract(f.state, '$.environment.config.mode'), 'classic') = 'classic'
+    ELSE 0 END";
+
 pub struct Position {
     pub summary: Summary,
     pub frame: Frame,
@@ -63,6 +68,19 @@ impl Position {
                         .as_ref()
                         .map(|c| c.canonical())
                         .unwrap_or_default();
+                    let receipt = match receipt.split_once(" · ") {
+                        Some((source, detail))
+                            if source == "Local planner"
+                                || source.starts_with("Local planner v") =>
+                        {
+                            let reason = match detail.rsplit_once(" · score ") {
+                                Some((reason, score)) if score.parse::<i64>().is_ok() => reason,
+                                _ => detail,
+                            };
+                            format!("Local planner · {reason}")
+                        }
+                        _ => receipt.clone(),
+                    };
                     format!("{action} · {receipt}")
                 })
             } else {
@@ -133,10 +151,12 @@ impl Store {
     }
 
     pub fn history(&self, offset: usize, resume_only: bool) -> Result<Vec<Summary>> {
-        let mut query = self.0.prepare(
-            "SELECT id, created, head, resumable, perspectives FROM matches
-             WHERE NOT ?1 OR resumable = 1 ORDER BY created DESC, rowid DESC LIMIT ?2 OFFSET ?3",
-        )?;
+        let mut query = self.0.prepare(&format!(
+            "SELECT m.id, m.created, m.head, m.resumable, m.perspectives
+             FROM matches m JOIN frames f ON f.game=m.id AND f.revision=m.head
+             WHERE (NOT ?1 OR m.resumable = 1) AND {CLASSIC_HEAD}
+             ORDER BY m.created DESC, m.rowid DESC LIMIT ?2 OFFSET ?3",
+        ))?;
         let page = query
             .query_map(
                 params![
@@ -154,7 +174,11 @@ impl Store {
         let summary = self
             .0
             .query_row(
-                "SELECT id, created, head, resumable, perspectives FROM matches WHERE id=?1",
+                &format!(
+                    "SELECT m.id, m.created, m.head, m.resumable, m.perspectives
+                     FROM matches m JOIN frames f ON f.game=m.id AND f.revision=m.head
+                     WHERE m.id=?1 AND {CLASSIC_HEAD}",
+                ),
                 [id],
                 summary,
             )
@@ -280,6 +304,7 @@ fn read(conn: &Connection, id: &str, revision: u64) -> Result<Frame> {
         Ruleset::for_version(state.ruleset).is_some(),
         "Unknown recorded rules"
     );
+    ensure!(state.is_classic(), "This match is unavailable in Classic");
     Ok(Frame {
         state,
         events: serde_json::from_str(row.get_ref(2)?.as_str()?)?,

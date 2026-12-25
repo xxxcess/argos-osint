@@ -100,6 +100,9 @@ jobs:
               --scene venture-inbox --scene venture-downloads --scene venture-loading \
               --scene venture-unavailable --scene venture-installed --scene venture-running \
               --scene venture-cancelled --scene venture-stale --scene venture-update --scene workstation-settings
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+              --revision "$SOURCE" --output "$ui/intelligence" --size 1440x844 --size 1024x768 --scale 1 \
+              --scene analysis-intelligence-roadmap --scene analysis-field-relationships
           else
             "target/agents/debug/fleetworks-$PRODUCT" --capture "$ui"
             python3 scripts/fleetworks_verify.py product-captures "$PRODUCT" "$ui"

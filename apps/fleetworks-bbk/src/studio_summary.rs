@@ -6,6 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::store::CLASSIC_HEAD;
+
 const LIMIT: usize = 20;
 
 pub(super) fn export(workspace: &str, offset: usize) -> Result<()> {
@@ -53,11 +55,12 @@ fn summaries(dir: &Path, offset: usize) -> Result<Vec<Summary>> {
     ensure!(schema == 1, "Unsupported BBK save format");
     // A single head per match. SQLite formats timestamps so no arbitrary
     // player-authored text can enter the workstation from the save.
-    let mut query = db.prepare(
+    let mut query = db.prepare(&format!(
         "SELECT strftime('%Y-%m-%d %H:%M',m.created), f.turn, m.head, m.resumable
          FROM matches m JOIN frames f ON f.game=m.id AND f.revision=m.head
+         WHERE {CLASSIC_HEAD}
          ORDER BY m.rowid DESC LIMIT ?1 OFFSET ?2",
-    )?;
+    ))?;
     let rows = query.query_map([i64::try_from(LIMIT + 1)?, i64::try_from(offset)?], |row| {
         Ok(Summary {
             created: row.get(0)?,
@@ -89,11 +92,19 @@ mod tests {
         db.execute_batch(include_str!(
             "../../../crates/fleetworks-bbk-contracts/schema.sql"
         ))?;
-        db.execute_batch("INSERT INTO matches VALUES ('one','2026-11-01 03:20:32',2,1,0);
-            INSERT INTO frames(game,revision,turn,state,hash,events) VALUES
-            ('one',1,3,'private','hash','hidden'), ('one',2,4,'private','hash','hidden');
+        let classic = serde_json::to_string(&crate::game::Setup::new(false).start(42)?.state)?;
+        db.execute_batch(
+            "INSERT INTO matches VALUES ('one','2026-11-01 03:20:32',2,1,0);
             INSERT INTO matches VALUES ('two','hidden text',1,0,0);
-            INSERT INTO frames(game,revision,turn,state,hash,events) VALUES ('two',1,2,'private','hash','hidden');")?;
+            INSERT INTO matches VALUES ('experiment','2026-11-02 03:20:32',1,0,0);",
+        )?;
+        db.execute(
+            "INSERT INTO frames(game,revision,turn,state,hash,events) VALUES
+            ('one',1,3,?1,'hash','hidden'), ('one',2,4,?1,'hash','hidden'),
+            ('two',1,2,?1,'hash','hidden'),
+            ('experiment',1,2,json_set(?1,'$.environment.config.mode','discovery'),'hash','hidden')",
+            [&classic],
+        )?;
         let before = std::fs::read(&path)?;
         let rows = summaries(dir.path(), 0)?;
         assert_eq!(rows.len(), 2);

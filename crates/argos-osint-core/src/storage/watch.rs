@@ -5,9 +5,11 @@
 //! storage addresses. All external references use the monotonic observation ID.
 
 use anyhow::{ensure, Result};
+use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::watch::Observation;
 use surrealdb::types::{RecordId, SurrealValue};
 
+use super::connect_registry::{self, RegistryAuthority};
 use super::jobs;
 use super::repo::Repository;
 use super::tx::{self, RetryPolicy, Tx, TxError};
@@ -70,10 +72,65 @@ impl Head {
     }
 }
 
+/// Server-resolved registration and live lease for a native source profile.
+#[derive(Clone, Copy)]
+pub struct CaptureFence<'a> {
+    pub authority: &'a RegistryAuthority,
+    pub registration: &'a RegisteredContext,
+    pub lease_active: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl CaptureFence<'_> {
+    async fn confirm(self, tx: &Tx, owner: &str) -> Result<(), TxError> {
+        let unavailable = || TxError::Abort("Watch capture authority changed".into());
+        if !(self.lease_active)() {
+            return Err(unavailable());
+        }
+        let expected = self.registration;
+        let current = connect_registry::validate_registration_in(
+            tx,
+            self.authority,
+            &expected.registration_id,
+            expected.registration_revision,
+        )
+        .await?;
+        if current.workstation_id != owner || !current.same_request_context(expected) {
+            return Err(unavailable());
+        }
+        super::native_pairing::check_installation_in(
+            tx,
+            self.authority.scope_id(),
+            self.authority.credential_id(),
+            self.authority.access_epoch(),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 /// Commit a complete batch and its decision records. IDs must increase within
 /// the registered owner, including across restarts. A stale writer loses the
 /// whole batch rather than replacing any previously committed evidence.
 pub async fn append(repo: &Repository, owner: &str, rows: &[Observation]) -> Result<()> {
+    append_inner(repo, owner, rows, None).await
+}
+
+pub async fn append_scoped(
+    repo: &Repository,
+    owner: &str,
+    rows: &[Observation],
+    fence: CaptureFence<'_>,
+) -> Result<()> {
+    append_inner(repo, owner, rows, Some(fence)).await
+}
+
+async fn append_inner(
+    repo: &Repository,
+    owner: &str,
+    rows: &[Observation],
+    fence: Option<CaptureFence<'_>>,
+) -> Result<()> {
     validate_owner(owner)?;
     ensure!(rows.len() <= MAX_BATCH, "Watch batch too large");
     if rows.is_empty() {
@@ -93,6 +150,9 @@ pub async fn append(repo: &Repository, owner: &str, rows: &[Observation]) -> Res
 
     let pending = pending.as_slice();
     tx::run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
+        if let Some(fence) = fence {
+            fence.confirm(&tx, owner).await?;
+        }
         let guard = jobs::rid("watch_head", owner);
         let mut result = jobs::run(
             &tx,
@@ -148,6 +208,9 @@ pub async fn append(repo: &Repository, owner: &str, rows: &[Observation]) -> Res
             .bind(("rows", entries)),
         )
         .await?;
+        if fence.is_some_and(|fence| !(fence.lease_active)()) {
+            return Err(TxError::Abort("Watch capture lease expired".into()));
+        }
         Ok(())
     })
     .await?;

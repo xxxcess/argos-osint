@@ -199,6 +199,16 @@ impl AnalysisState {
         matches!(&self.workspace, Load::Ready(profile) if profile.status == RunStatus::Completed)
     }
 
+    pub(crate) fn supports_laboratory(&self) -> bool {
+        matches!((&self.profile, &self.scope), (Load::Ready(dataset), Some(scope))
+            if dataset.key == scope.dataset && dataset.revision == scope.revision
+                && !matches!(dataset.key, DatasetKey::Bbk { .. }))
+    }
+
+    pub(crate) fn laboratory_open(&self) -> bool {
+        self.show_all_products && self.supports_laboratory()
+    }
+
     pub(crate) fn published_product(&self, lens: Lens) -> Option<&str> {
         let scope = self.scope.as_ref()?;
         // A just-completed local run is visible before the background catalog refresh.
@@ -1014,7 +1024,7 @@ impl State {
         if matches!(self.analysis.profile, Load::Ready(_)) {
             let catalog_opener = self
                 .analysis
-                .show_all_products
+                .laboratory_open()
                 .then(|| self.analysis.current_lens())
                 .flatten()
                 .map(|lens| format!("analysis-choose-{}-open", lens.id()));
@@ -1695,10 +1705,28 @@ impl State {
     pub(crate) fn laboratory_full_run_available(&self) -> bool {
         self.analysis_can_run()
             && self.analysis.profile_completed()
-            && self.analysis.scope.is_some()
+            && self.analysis.supports_laboratory()
             && !self.analysis.submitting
             && !self.analysis.job_reading
             && !self.analysis.run.as_ref().is_some_and(active)
+    }
+
+    pub(crate) fn open_analysis_laboratory(&mut self, tx: &mut Tx) {
+        if self.analysis.data != Some(DataPage::Profile)
+            || !self.analysis_supported()
+            || !self.analysis.supports_laboratory()
+        {
+            return;
+        }
+        self.analysis.show_all_products = true;
+        tx.scroll_to_y("analysis-data-scroll", 0.0);
+        tx.focus("analysis-data-back", tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn open_laboratory_lens(&mut self, lens: Lens, tx: &mut Tx) {
+        if self.analysis.laboratory_open() {
+            self.open_analysis_product(lens, false, tx);
+        }
     }
 
     pub(crate) fn open_laboratory_run_all(&mut self, tx: &mut Tx) {
@@ -1742,9 +1770,12 @@ impl State {
         else {
             return;
         };
-        if (mode == RunMode::Full && lens.is_combined())
-            || (mode != RunMode::Full && prerequisite(lens, &scope).is_some())
-        {
+        if mode == RunMode::Full {
+            if lens.is_combined() || !self.analysis.supports_laboratory() {
+                self.analysis.confirmation = false;
+                return;
+            }
+        } else if prerequisite(lens, &scope).is_some() {
             return;
         }
         if self.analysis.retry_run.as_ref().is_some_and(|request| {
@@ -2090,9 +2121,11 @@ mod tests {
     use fleetworks_contracts::analysis::ChartKind;
     use fleetworks_contracts::analysis::ChartMark;
     use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::DatasetProfile;
     use fleetworks_contracts::analysis::Finding;
     use fleetworks_contracts::analysis::Lens;
     use fleetworks_contracts::analysis::RunMode;
+    use fleetworks_contracts::analysis::RunStatus;
     use fleetworks_contracts::analysis::Stage;
     use fleetworks_contracts::analysis::StageStatus;
     use fleetworks_contracts::analysis::Verification;
@@ -2804,6 +2837,45 @@ mod tests {
         ));
         press(&mut runtime, "analysis-exploration-start");
         assert_eq!(runtime.state.analysis.last_request, first);
+    }
+
+    #[test]
+    fn roadmap_uses_the_versioned_read_and_keeps_next_lens_review_explicit() {
+        use fleetworks_contracts::analysis::ExplorationRoadmapRequest;
+
+        let mut ui = runtime("exploration-intelligence-roadmap", (1024.0, 768.0));
+        assert!(ui.find("analysis-roadmap").is_some());
+        ui.update(|state, _| state.read_analysis_exploration());
+        assert!(matches!(
+            &ui.state.analysis.last_request,
+            Some(AnalysisRequest::ExplorationRoadmap(ExplorationRoadmapRequest::Job { job_id }))
+                if job_id == "fixture-exploration"
+        ));
+        let lookup = ui.state.analysis.last_request.clone();
+        press(&mut ui, "analysis-roadmap-review-next");
+        assert!(ui.find("analysis-studio-lens-spectrum").is_some());
+        assert_eq!(ui.state.analysis.last_request, lookup);
+        press(&mut ui, "analysis-studio-lens-back");
+        assert!(ui.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-roadmap-review-next") && element.focused
+        }));
+    }
+
+    #[test]
+    fn relationship_table_restores_focus_without_loading_other_records() {
+        let mut ui = runtime("exploration-field-relationships", (1024.0, 768.0));
+        let choice = "analysis-field-relationship-0";
+        press(&mut ui, choice);
+        assert!(ui.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-field-relationship-detail") && element.focused
+        }));
+        assert!(ui.find("analysis-relationship-product").is_none());
+        press(&mut ui, "analysis-field-relationship-map-back");
+        assert!(ui
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(choice) && element.focused }));
+        assert!(ui.state.analysis.last_request.is_none());
     }
 
     fn open_studio_lens_lesson(view: &mut rune::Runtime<State>) {
@@ -4139,6 +4211,60 @@ mod tests {
                 .map(|scope| &scope.dataset),
             Some(DatasetKey::Bbk { session_id: None })
         ));
-        assert!(runtime.find("analysis-profile-analyze").is_some());
+        assert!(runtime.find("analysis-profile-title").is_some());
+        assert!(runtime.find("analysis-profile-analyze").is_none());
+    }
+
+    #[test]
+    fn bbk_datasets_skip_laboratory_and_block_full_runs() {
+        for session_id in [None, Some("bbk-fixture".to_owned())] {
+            let mut runtime = runtime("data-collections", (1024.0, 768.0));
+            let key = DatasetKey::Bbk { session_id };
+            runtime.update(|state, tx| {
+                state.open_analysis_profile(key.clone(), tx);
+                let Load::Ready(dataset) = &state.analysis.profile else {
+                    panic!("expected a BBK profile");
+                };
+                assert_eq!(dataset.key, key);
+                let mut profile = DatasetProfile::new(
+                    "bbk-profile".to_owned(),
+                    dataset.row_count,
+                    &dataset.fields,
+                );
+                profile.status = RunStatus::Completed;
+                state.analysis.workspace = Load::Ready(profile);
+                state.open_analysis_laboratory(tx);
+                assert!(!state.analysis.show_all_products);
+
+                // A delayed action originating in an earlier dataset must
+                // not open the lab or its confirmation for this BBK source.
+                state.analysis.show_all_products = true;
+                state.open_laboratory_lens(Lens::Spectrum, tx);
+                state.open_laboratory_run_all(tx);
+                assert_eq!(state.analysis.data, Some(DataPage::Profile));
+                assert!(!state.analysis.confirmation);
+            });
+            runtime.frame(0.5);
+            assert!(runtime.find("analysis-profile-title").is_some());
+            assert!(runtime.find("analysis-profile-analyze").is_none());
+            assert!(runtime.find("analysis-laboratory").is_none());
+            runtime.update(|state, tx| {
+                state.open_analysis_product(Lens::Spectrum, false, tx);
+                state.analysis.confirmation = true;
+            });
+            runtime.frame(0.5);
+            assert!(runtime.find("analysis-run-full").is_none());
+            assert!(runtime.find("analysis-full-confirmation").is_none());
+            runtime.update(|state, _| state.submit_analysis_run(RunMode::Full));
+            assert!(runtime.state.analysis.last_request.is_none());
+            assert!(!runtime.state.analysis.confirmation);
+
+            press(&mut runtime, "analysis-run-continue");
+            assert!(matches!(
+                &runtime.state.analysis.last_request,
+                Some(AnalysisRequest::Run { scope, mode: RunMode::Continue, .. })
+                    if scope.dataset == key
+            ));
+        }
     }
 }

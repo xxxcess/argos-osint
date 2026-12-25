@@ -2,6 +2,7 @@
 
 mod combined;
 mod guided;
+mod intelligence;
 mod lessons;
 mod profile;
 
@@ -112,6 +113,11 @@ pub(super) fn page(
         .or_else(|| cx.layout_size("page-content"))
         .map_or(550.0, |size| size[0]);
     let snapshot = exploration.displayed_snapshot();
+    let roadmap_supported = state.analysis_exploration_roadmap_supported();
+    let intelligence_panel = exploration
+        .studio
+        .intelligence_panel
+        .filter(|_| roadmap_supported);
     let has_snapshot = snapshot.is_some();
     let body = rune::col()
         .key("analysis-exploration-body")
@@ -192,20 +198,35 @@ pub(super) fn page(
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
         );
     let body = if let Some(snapshot) = snapshot {
+        let body = body.children(
+            roadmap_supported.then(|| intelligence::toolbar(intelligence_panel, preferences, kit)),
+        );
         let inset = if guided::active(exploration, snapshot) {
             8.0
         } else {
             WINDOW_PADDING
         };
-        body.child(progress(
-            state,
-            exploration,
-            snapshot,
-            show_navigator,
-            width - inset,
-            preferences,
-            kit,
-        ))
+        if let Some(panel) = intelligence_panel {
+            body.child(intelligence::view(
+                panel,
+                state,
+                exploration,
+                snapshot,
+                width - inset,
+                preferences,
+                kit,
+            ))
+        } else {
+            body.child(progress(
+                state,
+                exploration,
+                snapshot,
+                show_navigator,
+                width - inset,
+                preferences,
+                kit,
+            ))
+        }
     } else if !exploration.checked && exploration.read_error.is_none() {
         body.child(quiet("Looking for a saved exploration…", kit).role("status"))
     } else {
@@ -219,7 +240,9 @@ pub(super) fn page(
         .children(automatic_action(state, exploration, preferences, kit))
     };
     let scroll_y = exploration.scroll_y.clone();
-    let scroll = if snapshot.is_some_and(|s| guided::active(exploration, s)) {
+    let scroll = if intelligence_panel.is_none()
+        && snapshot.is_some_and(|s| guided::active(exploration, s))
+    {
         rune::col()
             .key(EXPLORE_SCROLL)
             .w_full()
@@ -243,14 +266,14 @@ pub(super) fn page(
             .gap(4.0)
             .children(
                 snapshot
-                    .filter(|s| !guided::active(exploration, s))
+                    .filter(|s| intelligence_panel.is_none() && !guided::active(exploration, s))
                     .map(|snapshot| {
                         guided_lens_progress(state, exploration, snapshot, preferences, kit)
                     }),
             )
             .children(
                 snapshot
-                    .filter(|_| exploration.show_guided_history)
+                    .filter(|_| intelligence_panel.is_none() && exploration.show_guided_history)
                     .map(|snapshot| guided_history(exploration, snapshot, preferences, kit)),
             )
             .child(

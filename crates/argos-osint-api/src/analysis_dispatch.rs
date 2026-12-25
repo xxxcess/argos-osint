@@ -28,6 +28,7 @@ use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::EvidenceResolution;
 use fleetworks_contracts::analysis::EvidenceUnavailableReason;
 use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::ExplorationRoadmapRequest;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::RunMode;
@@ -106,7 +107,8 @@ impl LocalGateway {
             | AnalysisRequest::ExplorationNext { .. } => Permission::SubmitInteractive,
             AnalysisRequest::ExplorationStatus { .. }
             | AnalysisRequest::ExplorationJob { .. }
-            | AnalysisRequest::LatestExploration { .. } => Permission::ReadWorkstationActivity,
+            | AnalysisRequest::LatestExploration { .. }
+            | AnalysisRequest::ExplorationRoadmap(_) => Permission::ReadWorkstationActivity,
             AnalysisRequest::UploadStart(_) => Permission::MaintainBackend,
             _ => Permission::ReadWorkstationActivity,
         };
@@ -120,7 +122,8 @@ impl LocalGateway {
             .await?;
         let owner = &context.registered()?.workstation_id;
         let repo = &self.state.repo;
-        let response = match request {
+        let roadmap_requested = matches!(request, AnalysisRequest::ExplorationRoadmap(_));
+        let mut response = match request {
             AnalysisRequest::List => AnalysisResponse::Datasets(
                 analysis::datasets(repo, owner)
                     .await
@@ -162,6 +165,29 @@ impl LocalGateway {
             } => {
                 self.analysis_build_status(&context, &request_id, &registration_id)
                     .await?
+            }
+            AnalysisRequest::BuildStatusWithEvidence {
+                request_id,
+                registration_id,
+            } => {
+                let mut output = self
+                    .analysis_build_status(&context, &request_id, &registration_id)
+                    .await?;
+                if let AnalysisResponse::BuildAttempt(Some(attempt)) = &mut output {
+                    if let Some(publication) = &mut attempt.publication {
+                        publication.source_verification = attempt
+                            .run
+                            .receipts
+                            .iter()
+                            .find(|receipt| {
+                                receipt.stage == Stage::Verify
+                                    && receipt.status == StageStatus::Complete
+                                    && receipt.verification.is_some()
+                            })
+                            .cloned();
+                    }
+                }
+                output
             }
             AnalysisRequest::ExplorationStart {
                 scope,
@@ -206,6 +232,22 @@ impl LocalGateway {
             AnalysisRequest::LatestExploration { scope } => {
                 self.latest_exploration(&context, &scope).await?
             }
+            AnalysisRequest::ExplorationRoadmap(lookup) => match lookup {
+                ExplorationRoadmapRequest::Job { job_id } => {
+                    self.exploration_job(&context, &job_id).await?
+                }
+                ExplorationRoadmapRequest::Latest { scope } => {
+                    self.latest_exploration(&context, &scope).await?
+                }
+                ExplorationRoadmapRequest::Status {
+                    request_id,
+                    registration_id,
+                } => {
+                    self.exploration_status(&context, &request_id, &registration_id)
+                        .await?
+                }
+                _ => return Err(DispatchError::bad_request("Unsupported exploration lookup")),
+            },
             AnalysisRequest::Run {
                 scope,
                 lens,
@@ -274,6 +316,14 @@ impl LocalGateway {
             }
             _ => return Err(DispatchError::bad_request("Unsupported analysis operation")),
         };
+        if !roadmap_requested {
+            if let AnalysisResponse::Exploration(Some(snapshot)) = &mut response {
+                snapshot.context.roadmap = None;
+                if let Some(receipt) = &mut snapshot.context.selection_receipt {
+                    receipt.evidence = None;
+                }
+            }
+        }
         context.revalidate(repo).await?;
         Ok(IpcPayload::Analysis(response))
     }

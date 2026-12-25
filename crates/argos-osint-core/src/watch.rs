@@ -1,5 +1,6 @@
 //! Embedded Watch. One sampler belongs to an explicitly enabled workstation.
 //! Local rules always run, even when the learned selector chooses to wait.
+use fleetworks_vigil_runtime::watch::intelligence::{Detector, Tick};
 pub(crate) use fleetworks_vigil_runtime::watch::net;
 use fleetworks_vigil_runtime::watch::{enrich, evidence, model};
 
@@ -13,7 +14,15 @@ use std::path::Path;
 use anyhow::ensure;
 use anyhow::Result;
 use chrono::Utc;
+use fleetworks_contracts::evidence::{
+    EvidenceCoverage, EvidenceMetadata, EvidenceProducer, VerificationState,
+};
+use fleetworks_contracts::watch::check::CorrelationRecheck;
+use fleetworks_contracts::watch::intelligence::{Coverage, IntelligenceFrame};
 use fleetworks_contracts::watch::nonempty;
+use fleetworks_contracts::watch::sources::{
+    SourceAvailability, SourceCatalog, SourceKind, SourceSelection,
+};
 use fleetworks_contracts::watch::Access;
 use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::Command;
@@ -23,6 +32,7 @@ use fleetworks_contracts::watch::Snapshot;
 
 use crate::storage::repo::Repository;
 use crate::storage::watch as store;
+pub use crate::storage::watch::CaptureFence;
 
 const HISTORY: usize = 2048;
 const VIEW: usize = 512;
@@ -48,9 +58,33 @@ impl Sampler {
     pub fn sample(&mut self, root: &Path) -> Vec<Observation> {
         self.0.sample(root)
     }
+
+    pub fn available_sources() -> SourceCatalog {
+        fleetworks_vigil_runtime::watch::source_catalog(None)
+    }
+
+    pub fn with_sources(repo: &Repository, owner: &str, sources: SourceSelection) -> Option<Self> {
+        fleetworks_vigil_runtime::watch::Sampler::with_sources(
+            repo.watch_requests(),
+            owner,
+            sources,
+        )
+        .map(Self)
+    }
+
+    pub fn catalog(&self) -> SourceCatalog {
+        self.0.catalog()
+    }
 }
 
-/// The only persisted items are evidence, decision records and aggregates.
+struct SourceProfile {
+    epoch: u64,
+    catalog: SourceCatalog,
+    detector: Detector,
+    frame: Option<IntelligenceFrame>,
+}
+
+/// The only persisted items are evidence, assessment receipts and aggregates.
 /// Enabling collection or granting network access never survives a restart.
 pub struct Session {
     repo: Repository,
@@ -59,6 +93,7 @@ pub struct Session {
     baseline_after_id: u64,
     access: Access,
     intelligence: enrich::Enrichment,
+    source_profile: Option<SourceProfile>,
 }
 
 impl Session {
@@ -71,6 +106,7 @@ impl Session {
             recent,
             access: Access::Offline,
             intelligence: enrich::Enrichment::default(),
+            source_profile: None,
         })
     }
 
@@ -81,18 +117,51 @@ impl Session {
 
     /// Start a fresh interface baseline at the same boundary shown to the user.
     pub fn begin_sampling(&mut self) -> u64 {
+        self.end_sampling();
         self.baseline_after_id = self.latest_observation_id();
         self.baseline_after_id
     }
 
-    pub async fn record(&mut self, mut rows: Vec<Observation>) -> Result<()> {
+    pub fn begin_source_profile(&mut self, epoch: u64, catalog: SourceCatalog) {
+        self.source_profile = Some(SourceProfile {
+            epoch,
+            catalog,
+            detector: Detector::for_owner(&self.owner),
+            frame: None,
+        });
+    }
+
+    pub fn end_sampling(&mut self) {
+        self.source_profile = None;
+    }
+
+    pub async fn record(&mut self, rows: Vec<Observation>) -> Result<()> {
+        self.commit(rows, None, None).await
+    }
+
+    pub async fn record_sample(
+        &mut self,
+        rows: Vec<Observation>,
+        catalog: SourceCatalog,
+        at_ms: u64,
+        fence: CaptureFence<'_>,
+    ) -> Result<()> {
+        self.commit(rows, Some((catalog, at_ms)), Some(fence)).await
+    }
+
+    async fn commit(
+        &mut self,
+        rows: Vec<Observation>,
+        coverage: Option<(SourceCatalog, u64)>,
+        fence: Option<CaptureFence<'_>>,
+    ) -> Result<()> {
         ensure!(
             rows.len() <= store::MAX_BATCH,
             "Watch observation limit exceeded"
         );
         let start = self.recent.len();
         let mut id = self.latest_observation_id();
-        for mut row in rows.drain(..) {
+        for mut row in rows {
             id += 1;
             row.id = id;
             if let Some(ip) = nonempty(&row.ip).or_else(|| nonempty(&row.host)) {
@@ -111,8 +180,35 @@ impl Session {
             self.recent.push(row);
         }
         // Keep uncommitted events out of the cache across cancellation.
-        let pending = self.recent.split_off(start);
-        store::append(&self.repo, &self.owner, &pending).await?;
+        let mut pending = self.recent.split_off(start);
+        let assessed = coverage.and_then(|(catalog, at_ms)| {
+            let profile = self.source_profile.as_ref()?;
+            let mut detector = profile.detector.clone();
+            let frame = detector.assess(Tick {
+                epoch: profile.epoch,
+                cutoff_id: id,
+                at_ms,
+                file_coverage: source_coverage(&catalog, SourceKind::FileMetadata, &pending),
+                network_coverage: source_coverage(&catalog, SourceKind::Interfaces, &pending),
+                observations: &pending,
+            });
+            if let Some(anchor) = pending.last_mut() {
+                anchor.intelligence = frame.clone();
+            }
+            Some(SourceProfile {
+                epoch: profile.epoch,
+                catalog,
+                detector,
+                frame,
+            })
+        });
+        match fence {
+            Some(fence) => store::append_scoped(&self.repo, &self.owner, &pending, fence).await?,
+            None => store::append(&self.repo, &self.owner, &pending).await?,
+        }
+        if let Some(profile) = assessed {
+            self.source_profile = Some(profile);
+        }
         self.recent.extend(pending);
         let evict = self.recent.len().saturating_sub(HISTORY);
         self.recent.drain(..evict);
@@ -123,6 +219,96 @@ impl Session {
         store::observation(&self.repo, &self.owner, id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Watch observation has expired"))
+    }
+
+    /// Verify availability and scope of the exact rows named by a retained frame.
+    pub async fn recheck_correlation(&self, id: u64) -> Result<CorrelationRecheck> {
+        let anchor = self.target(id).await?;
+        let frame = anchor
+            .intelligence
+            .ok_or_else(|| anyhow::anyhow!("Correlation assessment unavailable"))?;
+        let receipt = frame.correlation;
+        let cutoff = receipt.metadata.cutoff;
+        ensure!(cutoff.arrival_id == id, "Invalid correlation cutoff");
+        ensure!(
+            receipt.file_observation_ids.len() <= 8 && receipt.network_observation_ids.len() <= 8,
+            "Correlation reference limit exceeded"
+        );
+        let mut files = Vec::new();
+        let mut network = Vec::new();
+        let mut expired = 0;
+        let mut rejected = 0;
+        for (source, ids, retained) in [
+            (
+                SourceKind::FileMetadata,
+                receipt.file_observation_ids,
+                &mut files,
+            ),
+            (
+                SourceKind::Interfaces,
+                receipt.network_observation_ids,
+                &mut network,
+            ),
+        ] {
+            for reference in ids {
+                if reference == 0 || reference > cutoff.arrival_id || retained.contains(&reference)
+                {
+                    rejected += 1;
+                    continue;
+                }
+                let Some(row) = store::observation(&self.repo, &self.owner, reference).await?
+                else {
+                    expired += 1;
+                    continue;
+                };
+                let expected_kind = match source {
+                    SourceKind::FileMetadata => matches!(row.kind, Kind::File | Kind::Removed),
+                    SourceKind::Interfaces => row.kind == Kind::Interface,
+                    _ => false,
+                };
+                if row.source == Some(source) && expected_kind && row.at_ms <= cutoff.event_time_ms
+                {
+                    retained.push(reference);
+                } else {
+                    rejected += 1;
+                }
+            }
+        }
+        let checked = (files.len() + network.len()) as u32;
+        let (state, reason) = if rejected > 0 {
+            (
+                VerificationState::Rejected,
+                "A reference falls outside the original source or cutoff",
+            )
+        } else if expired > 0 {
+            (
+                VerificationState::Unresolved,
+                "Some original evidence has expired",
+            )
+        } else if checked == 0 {
+            (
+                VerificationState::Unresolved,
+                "The interval has no retained observation references",
+            )
+        } else {
+            (
+                VerificationState::Verified,
+                "The original observation references remain available",
+            )
+        };
+        Ok(CorrelationRecheck {
+            observation_id: id,
+            checked_at_ms: Utc::now().timestamp_millis().max(0) as u64,
+            file_observation_ids: files,
+            network_observation_ids: network,
+            metadata: EvidenceMetadata::new(
+                "watch-correlation-reference-recheck-v1",
+                EvidenceProducer::Deterministic,
+                cutoff,
+                EvidenceCoverage::new(checked, rejected, expired, 0),
+            )
+            .with_verification(state, reason),
+        })
     }
 
     async fn recheck(&self, row: &Observation, action: Action) -> Result<String> {
@@ -168,6 +354,8 @@ impl Session {
             | Command::Start
             | Command::Stop
             | Command::WindowStart { .. }
+            | Command::WindowStartSources { .. }
+            | Command::RecheckCorrelation { .. }
             | Command::WindowPulse { .. }
             | Command::WindowStop { .. } => return Ok(None),
             Command::Configure { access } => {
@@ -236,6 +424,7 @@ impl Session {
         rows.sort_by_key(|r| r.id);
         rows.dedup_by_key(|r| r.id);
         let hours = store::hours(&self.repo, &self.owner, 2048).await?;
+        let profile = self.source_profile.as_ref().filter(|_| enabled);
         Ok(Snapshot {
             enabled,
             observations: rows,
@@ -247,6 +436,26 @@ impl Session {
             result,
             policy_inventory: Some(model::inventory()),
             session_after_id: None,
+            source_catalog: Some(profile.map_or_else(Sampler::available_sources, |profile| {
+                profile.catalog.clone()
+            })),
+            intelligence: profile.and_then(|profile| profile.frame.clone()),
+            correlation_recheck: None,
         })
+    }
+}
+
+fn source_coverage(catalog: &SourceCatalog, source: SourceKind, rows: &[Observation]) -> Coverage {
+    match catalog.get(source).availability {
+        SourceAvailability::Present if rows.iter().any(|row| row.source == Some(source)) => {
+            Coverage::Present
+        }
+        SourceAvailability::Present => Coverage::MeasuredZero,
+        SourceAvailability::Disabled => Coverage::Disabled,
+        SourceAvailability::Unsupported => Coverage::Unsupported,
+        SourceAvailability::Denied => Coverage::Denied,
+        SourceAvailability::Partial => Coverage::Partial,
+        SourceAvailability::Interrupted => Coverage::Interrupted,
+        SourceAvailability::Starting => Coverage::NotSampled,
     }
 }

@@ -601,6 +601,31 @@ async fn verify_delivery_recovery(
     let job = AnalysisRequest::ExplorationJob {
         job_id: published.run.job_id.clone(),
     };
+    let lookup = fleetworks_contracts::analysis::ExplorationRoadmapRequest::Job {
+        job_id: published.run.job_id.clone(),
+    };
+    let AnalysisResponse::Exploration(Some(mut roadmap_snapshot)) = client
+        .analysis(AnalysisRequest::ExplorationRoadmap(lookup))
+        .await
+        .unwrap()
+    else {
+        panic!("the versioned lookup must read the original exploration");
+    };
+    let roadmap = roadmap_snapshot
+        .context
+        .roadmap
+        .take()
+        .expect("saved roadmap");
+    if let Some(receipt) = &mut roadmap_snapshot.context.selection_receipt {
+        assert!(receipt.evidence.take().is_some());
+    }
+    assert_eq!(&roadmap_snapshot, &published);
+    assert_eq!(roadmap.selected.lens, published.run.lens);
+    assert_eq!(roadmap.selected.lens_cost, 1);
+    assert!(roadmap.remaining_lenses <= 2);
+    assert!(roadmap.alternatives.iter().all(|step| {
+        step.lens != roadmap.selected.lens && published.context.eligible_lenses.contains(&step.lens)
+    }));
     let mut stale = submission.clone();
     let AnalysisRequest::ExplorationStart { scope, .. } = &mut stale else {
         panic!("expected the initial delivery submission");

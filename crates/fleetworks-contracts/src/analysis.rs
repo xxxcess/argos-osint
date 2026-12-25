@@ -8,6 +8,7 @@ mod charts;
 mod exploration;
 mod products;
 mod provenance;
+mod roadmap;
 mod selection;
 
 pub use charts::ChartData;
@@ -36,6 +37,13 @@ pub use provenance::FindingProvenance;
 pub use provenance::FindingRole;
 pub use provenance::OracleEvaluationIdentity;
 pub use provenance::UNKNOWN_PROVENANCE;
+pub use roadmap::ExplorationCandidate;
+pub use roadmap::ExplorationFieldRoles;
+pub use roadmap::ExplorationRoadmap;
+pub use roadmap::ExplorationRoadmapRequest;
+pub use roadmap::FieldRelationship;
+pub use roadmap::FieldRelationshipSupport;
+pub use roadmap::PreviousExplorationVerification;
 pub use selection::ModelActivation;
 pub use selection::ModelActivationStatus;
 pub use selection::ModelArtifactSource;
@@ -73,6 +81,8 @@ pub const ANALYSIS_EXPLORATION_FEATURE: &str = "analysis-exploration-v1";
 pub const ANALYSIS_EXPLORATION_NEXT_FEATURE: &str = "analysis-exploration-next-v1";
 /// Capability for choosing the exact eligible lens of an exploration successor.
 pub const ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE: &str = "analysis-exploration-lens-choice-v1";
+/// Capability for a versioned exploration roadmap and field relationships read.
+pub const ANALYSIS_EXPLORATION_ROADMAP_FEATURE: &str = "analysis-exploration-roadmap-v1";
 /// Selection provenance for a lens chosen by the operator from the saved run.
 pub const OPERATOR_SELECTED_EXPLORATION_POLICY: &str = "operator-selected-lens-v1";
 
@@ -896,6 +906,10 @@ pub enum AnalysisRequest {
         request_id: String,
         registration_id: String,
     },
+    BuildStatusWithEvidence {
+        request_id: String,
+        registration_id: String,
+    },
     ExplorationStart {
         scope: AnalysisScope,
         request_id: String,
@@ -919,6 +933,7 @@ pub enum AnalysisRequest {
     LatestExploration {
         scope: AnalysisScope,
     },
+    ExplorationRoadmap(ExplorationRoadmapRequest),
     Run {
         scope: AnalysisScope,
         lens: Lens,
@@ -952,6 +967,7 @@ impl AnalysisRequest {
             Self::Profile { scope }
             | Self::Recommend { scope }
             | Self::LatestExploration { scope } => validate_profile_scope(scope),
+            Self::ExplorationRoadmap(request) => request.validate(),
             Self::ValidateBuild { config } => config.validate(),
             Self::Build {
                 config,
@@ -967,6 +983,10 @@ impl AnalysisRequest {
                 validate_request_id(request_id)
             }
             Self::BuildStatus {
+                request_id,
+                registration_id,
+            }
+            | Self::BuildStatusWithEvidence {
                 request_id,
                 registration_id,
             }

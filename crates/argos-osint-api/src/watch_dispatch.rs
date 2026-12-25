@@ -320,15 +320,15 @@ impl LocalGateway {
                 if *lease == 0
                     || !sources.is_valid_for(&Sampler::available_sources())
                     || active.is_some()
-                        && !current
+                        && current
                             .window_lease()
-                            .is_some_and(|owner| owner.id == *lease)
+                            .is_none_or(|owner| owner.id != *lease)
                 {
                     return Err(DispatchError::bad_request(
                         "Review the supported Vigil sources before starting",
                     ));
                 }
-                if !active.is_some_and(|worker| worker.sources == Some(*sources)) {
+                if active.is_none_or(|worker| worker.sources != Some(*sources)) {
                     let epoch = getrandom::u64().map_err(|_| {
                         DispatchError::unavailable("Vigil source profile is unavailable")
                     })?;

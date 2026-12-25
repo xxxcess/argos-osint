@@ -307,10 +307,10 @@ impl<'a> Window<'a> {
                 continue;
             }
             last = row.id;
-            if !tick
+            if tick
                 .at_ms
                 .checked_sub(row.at_ms)
-                .is_some_and(|age| age <= MAX_INTERVAL_MS)
+                .is_none_or(|age| age > MAX_INTERVAL_MS)
             {
                 window.exclude(row);
                 continue;

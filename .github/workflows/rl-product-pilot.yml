@@ -1,0 +1,51 @@
+name: Workstation and Vigil reinforcement learning pilot
+on:
+  pull_request:
+    branches: [nightly]
+    paths:
+      - 'tools/rl-pilot/**'
+      - '.github/workflows/rl-product-pilot.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: RL pilot / ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [workstation, vigil]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned NumPy
+        run: python -m pip install numpy==2.3.5
+      - name: Run matched sequential policy comparison
+        env:
+          PYTHONUNBUFFERED: '1'
+        run: |
+          git rev-parse HEAD
+          python tools/rl-pilot/train_rl.py --task ${{ matrix.task }} --rounds 80 --seeds 5 --output results/${{ matrix.task }}.json
+      - name: Validate evidence
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          r=json.loads(Path("results/${{ matrix.task }}.json").read_text())
+          assert len(r)==25
+          assert len({(x["seed"],x["arm"]) for x in r})==25
+          assert all(x["train_episodes"]==5120 and x["gradient_updates"]==320 and set(x["tests"])=={"nominal","shift_a","shift_b"} for x in r)
+          print("Validated 25 fits and 75 held-out cohort evaluations")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rl-pilot-${{ matrix.task }}
+          path: results/${{ matrix.task }}.json
+          if-no-files-found: warn

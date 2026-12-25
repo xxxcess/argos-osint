@@ -43,6 +43,7 @@ const OPEN_ROADMAP: &str = "analysis-open-roadmap";
 const OPEN_RELATIONSHIPS: &str = "analysis-open-field-relationships";
 const REVIEW: &str = "analysis-roadmap-review-next";
 const DETAIL: &str = "analysis-field-relationship-detail";
+const WIDE_CONTENT_WIDTH: f32 = 980.0;
 
 pub(super) fn toolbar(
     selected: Option<ExplorationPanel>,
@@ -183,7 +184,7 @@ pub(super) fn view(
 }
 
 fn side_by_side(left: El, right: El, width: f32) -> El {
-    if width >= 700.0 {
+    if width >= WIDE_CONTENT_WIDTH {
         rune::row()
             .w_full()
             .min_w(0.0)
@@ -508,7 +509,11 @@ fn relationships(
             .map(visuals::GraphSelection::Edge),
     };
     let edge_indices: Vec<_> = eligible.iter().map(|(index, _, _)| *index).collect();
-    let map_width = if width >= 700.0 { width * 0.58 } else { width };
+    let map_width = if width >= WIDE_CONTENT_WIDTH {
+        width * 0.58
+    } else {
+        width
+    };
     let graph = visuals::graph_with_selection(
         &nodes,
         &edges,

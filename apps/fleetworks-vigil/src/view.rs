@@ -5,6 +5,7 @@ mod intelligence;
 pub(super) mod traffic;
 
 use chrono::DateTime;
+use fleetworks_contracts::watch::sources::SourceKind;
 use fleetworks_contracts::watch::{Kind, WindowReply, WindowRequest};
 use fleetworks_launch::Action;
 use fleetworks_ui::chart::{proportional_bar, Segment};
@@ -803,20 +804,33 @@ fn file_activity(
 
 fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
     let snapshot = &reply.snapshot;
+    let instrument_width = if snapshot.intelligence.is_some() && size[0] < 1000.0 {
+        size[0].min(719.0)
+    } else {
+        size[0]
+    };
     let rows: Vec<_> = snapshot
         .observations
         .iter()
         .rev()
         .filter(|record| {
             let matches = match state.screen {
-                Screen::Files => matches!(
-                    record.kind,
-                    Kind::File | Kind::Removed | Kind::Lookup | Kind::Gap
+                Screen::Files if record.kind == Kind::Gap => !matches!(
+                    record.source,
+                    Some(
+                        SourceKind::Interfaces
+                            | SourceKind::TcpSockets
+                            | SourceKind::RegisteredRequests
+                    )
                 ),
-                Screen::Network => matches!(
-                    record.kind,
-                    Kind::Socket | Kind::Interface | Kind::Request | Kind::Gap
+                Screen::Files => matches!(record.kind, Kind::File | Kind::Removed | Kind::Lookup),
+                Screen::Network if record.kind == Kind::Gap => !matches!(
+                    record.source,
+                    Some(SourceKind::FileMetadata | SourceKind::FileHashes | SourceKind::FileHosts)
                 ),
+                Screen::Network => {
+                    matches!(record.kind, Kind::Socket | Kind::Interface | Kind::Request)
+                }
                 Screen::Patterns => record.decision.is_some() || record.kind == Kind::Gap,
                 _ => true,
             };
@@ -929,14 +943,14 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                     snapshot,
                     intelligence::Domain::Files,
                 ))
-                .child(file_activity(&rows, warnings, size[0]));
+                .child(file_activity(&rows, warnings, instrument_width));
         } else if state.screen == Screen::Network && !state.warnings_only {
             list = list
                 .children(intelligence::behavior(
                     snapshot,
                     intelligence::Domain::Network,
                 ))
-                .child(traffic::view(&state.traffic, snapshot, size[0]));
+                .child(traffic::view(&state.traffic, snapshot, instrument_width));
         } else {
             list = list.child(
                 panel()

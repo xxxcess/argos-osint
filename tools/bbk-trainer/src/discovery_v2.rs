@@ -197,12 +197,7 @@ fn place_targets(family: Family, eligible: &[Cell], seed: u64) -> Vec<Cell> {
     match family {
         Family::Clustered | Family::Mixed => {
             let centers = [shuffled[0], shuffled[1]];
-            shuffled.sort_by_key(|&cell| {
-                centers
-                    .iter()
-                    .map(|&center| center.distance(cell))
-                    .min()
-            });
+            shuffled.sort_by_key(|&cell| centers.iter().map(|&center| center.distance(cell)).min());
             let count = if family == Family::Mixed {
                 TARGET_COUNT / 2
             } else {
@@ -293,7 +288,9 @@ impl SearchMemory {
         observation.board.sight_radius = SENSOR_RADIUS;
         observation.board.scores = [self.found.len() as u16, 0];
         let visible = &observation.board.visible_cells;
-        observation.units.retain(|unit| visible.contains(&unit.cell));
+        observation
+            .units
+            .retain(|unit| visible.contains(&unit.cell));
         observation.board.last_seen.clear();
         observation.board.last_seen_bombs.clear();
         observation.bombs.clear();
@@ -502,8 +499,7 @@ fn episode(
         .count();
     let eligible: Vec<_> = cells()
         .filter(|&cell| {
-            !contains_structure(&initial, cell)
-                && !state.units.iter().any(|unit| unit.cell == cell)
+            !contains_structure(&initial, cell) && !state.units.iter().any(|unit| unit.cell == cell)
         })
         .collect();
     ensure!(
@@ -545,7 +541,8 @@ fn episode(
             engine_steps += 1;
             continue;
         }
-        let observation = perspective::observe(&state, &actor_id).context("no actor observation")?;
+        let observation =
+            perspective::observe(&state, &actor_id).context("no actor observation")?;
         memory.sense(&observation, &targets, actions);
         if memory.found.len() == targets.len() {
             break;

@@ -1635,14 +1635,17 @@ fn finding_step(
         }
     }
     let expanded = state.studio_inspector_open() && state.analysis.product_modal.is_none();
+    // A saved-evidence modal temporarily collapses the underlying inspector.
+    // Keep related views out of that layout until the inspector itself closes.
     if matches!(phase, Phase::Explore | Phase::Publish)
         && !view.combine_fields
-        && !expanded
+        && view.evidence_opener.is_none()
         && view.filter.is_none()
     {
         let related = discovery::related(run, candidates, step);
         if !related.is_empty() {
             let mut views = rune::col()
+                .key("analysis-studio-related-views")
                 .w_full()
                 .min_w(0.0)
                 .gap(5.0)

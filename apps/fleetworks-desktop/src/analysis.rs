@@ -3607,7 +3607,13 @@ mod tests {
             } else if scene == "studio-delivery" {
                 press(&mut runtime, "analysis-studio-more");
             }
+            if opener == SOURCE_EXAMPLES_KEY {
+                assert!(runtime.find("analysis-studio-related-views").is_none());
+            }
             press(&mut runtime, opener);
+            if opener == SOURCE_EXAMPLES_KEY {
+                assert!(runtime.find("analysis-studio-related-views").is_none());
+            }
             let surface = if opener == PRODUCT_KEY {
                 "studio-pinned-result"
             } else {

@@ -3,8 +3,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
+
 from encode_policy import matches, sampled
-from train_policy import evaluate, gates, read, training_targets, validate
+from train_policy import calibrate_thresholds, evaluate, gates, read, training_targets, validate
 
 
 class TrainingTests(unittest.TestCase):
@@ -53,6 +55,19 @@ class TrainingTests(unittest.TestCase):
         self.assertFalse(any(gates(result, probes, [1., 22.]).values()))
         passed = dict(available=80, useful=[30, 30], unsupported=0)
         self.assertTrue(all(gates(passed, [None] * 4, [1., 2.]).values()))
+
+    def test_tail_aware_threshold_calibration(self):
+        # Lens 0: 40 tight negatives with one high outlier (heavy tail).
+        # Lens 1: only 4 negatives (small calibration sample).
+        aux = np.zeros((44, 7))
+        aux[:40, 5] = 1.0
+        aux[40:, 6] = 1.0
+        labels = np.zeros(44)
+        logits = np.concatenate([np.zeros(39), np.array([3.0]), np.full(4, 1.5)])
+        thr = calibrate_thresholds(logits, (None, None, aux, labels))
+        # Both lenses must exceed neg_max + 0.5 due to tail spread / small sample size.
+        self.assertGreater(thr[0], 3.5)
+        self.assertGreater(thr[1], 2.0)
 
 
 if __name__ == '__main__':

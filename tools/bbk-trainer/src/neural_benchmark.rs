@@ -235,12 +235,14 @@ impl Worker {
             0
         };
         ensure!(
-            reply.evaluated_branches == expected,
+            reply.evaluated_branches <= expected
+                && (has_greedy_branch || reply.evaluated_branches == 0),
             "invalid planning budget receipt"
         );
         ensure!(
             reply.selected == reply.greedy
                 || (has_greedy_branch
+                    && reply.evaluated_branches > 0
                     && packet
                         .lookahead
                         .iter()
@@ -261,8 +263,13 @@ impl Worker {
             .sum::<usize>();
         work.projected_candidates += count;
         work.evaluated_branches += reply.evaluated_branches;
-        if has_greedy_branch {
-            work.evaluated_branch_candidates += count;
+        if reply.evaluated_branches > 0 {
+            let evaluated_candidates = reply.evaluated_branch_candidates.unwrap_or(count);
+            ensure!(
+                evaluated_candidates <= count,
+                "invalid planning candidate receipt"
+            );
+            work.evaluated_branch_candidates += evaluated_candidates;
         }
         work.changed_choices += usize::from(reply.selected != reply.greedy);
         self.elapsed_us

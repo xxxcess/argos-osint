@@ -24,6 +24,7 @@ from features import (BOARD_SIZE, MAX_ACTIONS, MAX_ENTITIES, NODE_FEATURES,
 from runner import COMBINED_VARIANT, load_checkpoint, save_checkpoint
 from labs_scenarios import (DOMAINS, FEATURE_NAMES, FEATURE_DIM, STOP, WAIT,
                             generate_scenarios)
+from two_labs_adapters import fit_calibrated_adapter, pick_adapter_action
 
 TRAIN_SEED = 643891
 TEST_SEED = 971563
@@ -34,8 +35,9 @@ EPOCHS = 5
 BATCH = 8
 LEARNING_RATE = 0.001
 POLICIES = ("original_moe", "generic_trained_moe", "semantic_trained_moe",
-            "semantic_reset_memory", "semantic_mlp", "random", "systematic",
-            "domain_cues", "adaptive")
+            "semantic_reset_memory", "calibrated_set_moe",
+            "calibrated_set_moe_reset", "set_attention_mlp", "semantic_mlp",
+            "random", "systematic", "domain_cues", "adaptive")
 
 
 def sha256(path):
@@ -214,7 +216,13 @@ def fit(model, demos, mode):
             "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad)}
 
 
-def model_pick(policy, model, candidates, history, state):
+def model_pick(policy, model, candidates, history, state, backbone=None):
+    if policy in ("calibrated_set_moe", "calibrated_set_moe_reset", "set_attention_mlp"):
+        active_backbone = backbone if policy.startswith("calibrated_set_moe") else None
+        return pick_adapter_action(
+            model, candidates, history, state, observation_frame, active_backbone,
+            reset_memory=(policy == "calibrated_set_moe_reset"),
+        )
     with torch.inference_mode():
         if policy == "semantic_mlp":
             score = model(raw_frame(candidates)).squeeze(-1)
@@ -230,7 +238,7 @@ def model_pick(policy, model, candidates, history, state):
         return candidates[int(legal_score.argmax())].action_id, state
 
 
-def evaluate(scenario, policy, model=None):
+def evaluate(scenario, policy, model=None, backbone=None):
     episode = scenario.new_episode()
     history, state, latency, decisions = [], None, [], []
     rng = random.Random(f"{TEST_SEED}/{scenario.scenario_id}")
@@ -238,7 +246,7 @@ def evaluate(scenario, policy, model=None):
         candidates = episode.observe()
         start = time.process_time_ns()
         if model is not None:
-            chosen, state = model_pick(policy, model, candidates, history, state)
+            chosen, state = model_pick(policy, model, candidates, history, state, backbone=backbone)
         elif policy == "random":
             useful = [c.action_id for c in candidates if c.action_id != STOP]
             chosen = rng.choice(useful or [STOP])
@@ -342,10 +350,30 @@ def main():
     training["semantic_mlp"]["checkpoint_sha256"] = sha256(mlp_path)
     model_map["semantic_mlp"] = mlp
     model_map["semantic_reset_memory"] = model_map["semantic_trained_moe"]
+
+    train_by_domain = {d: data[d]["train"] for d in DOMAINS}
+    original_snapshot = {k: v.clone() for k, v in original.state_dict().items()}
+    for name, use_backbone in (("calibrated_set_moe", True), ("set_attention_mlp", False)):
+        adapter, info = fit_calibrated_adapter(
+            train_by_domain, observation_frame, original, seed=FIT_SEED, use_backbone=use_backbone
+        )
+        for key, value in original_snapshot.items():
+            if not torch.equal(value, original.state_dict()[key]):
+                raise ValueError("frozen BBK MoE backbone changed during adapter fit")
+        adapter_path = args.output / f"two-labs-{name}.pt"
+        torch.save(adapter.state_dict(), adapter_path)
+        info["checkpoint_sha256"] = sha256(adapter_path)
+        if use_backbone:
+            info["initial_checkpoint_sha256"] = digest
+            info["encoder_unchanged"] = True
+        training[name] = info
+        model_map[name] = adapter
+    model_map["calibrated_set_moe_reset"] = model_map["calibrated_set_moe"]
+
     domains, raw = {}, {}
     for d in DOMAINS:
         heldout = data[d]["heldout"]
-        results = {name: [evaluate(s, name, model_map.get(name)) for s in heldout]
+        results = {name: [evaluate(s, name, model_map.get(name), backbone=original) for s in heldout]
                    for name in POLICIES}
         raw[d] = results
         families = sorted({s.family for s in heldout})
@@ -355,6 +383,8 @@ def main():
                                             for name, rows in results.items()} for family in families},
                       "paired_semantic": {name: paired(results["semantic_trained_moe"], rows)
                                           for name, rows in results.items() if name != "semantic_trained_moe"},
+                      "paired_calibrated_set_moe": {name: paired(results["calibrated_set_moe"], rows)
+                                                    for name, rows in results.items() if name != "calibrated_set_moe"},
                       "paired_by_family": {family: {name: paired(
                           [r for r in results["semantic_trained_moe"] if r["family"] == family],
                           [r for r in rows if r["family"] == family])

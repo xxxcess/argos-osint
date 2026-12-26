@@ -63,8 +63,8 @@ def read(path):
     return data, digest.hexdigest()
 
 
-def fit_seeded(train_cases, *, seed, batch_size=2048):
-    """Deterministic Adam on binary cross entropy with an explicit predeclared seed."""
+def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3):
+    """Deterministic cosine AdamW on binary cross entropy with an explicit predeclared seed."""
     rng = np.random.default_rng(seed)
     data = batch(train_cases)
     groups = []
@@ -84,7 +84,8 @@ def fit_seeded(train_cases, *, seed, batch_size=2048):
         params[name + '_bias'] = np.zeros(out)
     first = {k: np.zeros_like(v) for k, v in params.items()}
     second = {k: np.zeros_like(v) for k, v in params.items()}
-    for step in range(1, 401):
+    total_steps = 400
+    for step in range(1, total_steps + 1):
         sample = data
         if batch_size is not None:
             indices = np.concatenate([rng.choice(g, size=batch_size // 4) for g in groups])
@@ -94,12 +95,30 @@ def fit_seeded(train_cases, *, seed, batch_size=2048):
         scores, grads = forward(params, sample, train=True)
         if not np.isfinite(scores).all():
             raise ValueError('nonfinite training logits')
+        lr = 0.0015 + 0.5 * (0.015 - 0.0015) * (1.0 + math.cos(math.pi * step / total_steps))
         for name, grad in grads.items():
             first[name] = .9 * first[name] + .1 * grad
             second[name] = .999 * second[name] + .001 * grad**2
-            params[name] -= .012 * (first[name] / (1 - .9**step)) / (
+            if not name.endswith('_bias') and weight_decay > 0.0:
+                params[name] *= (1.0 - lr * weight_decay)
+            params[name] -= lr * (first[name] / (1 - .9**step)) / (
                 np.sqrt(second[name] / (1 - .999**step)) + 1e-8)
     return params
+
+
+def calibrate_thresholds(logits, cal_batch):
+    """Select conservative per-lens abstention thresholds with tail-spread and sample-size margin."""
+    thresholds = []
+    for i in range(len(LENSES)):
+        negatives = logits[(cal_batch[2][:, 5 + i] == 1) & (cal_batch[-1] == 0)]
+        if not len(negatives) or not np.isfinite(negatives).all():
+            raise ValueError('missing valid negative controls')
+        neg_max = float(negatives.max())
+        neg_p95 = float(np.percentile(negatives, 95))
+        tail_spread = max(0.0, neg_max - neg_p95)
+        margin = max(0.5, 0.35 * tail_spread + 1.5 / math.sqrt(len(negatives)))
+        thresholds.append(max(1.0, neg_max + margin))
+    return thresholds
 
 
 def evaluate(cases, scores, threshold):
@@ -165,12 +184,7 @@ def fit_one_seed(path, seed_out, trainer, data, digest, targets, ambiguous, coun
     seed_out.mkdir(parents=True, exist_ok=True)
     params = fit_seeded(targets, seed=seed, batch_size=2048)
     logits = forward(params, cal)
-    threshold = []
-    for i in range(len(LENSES)):
-        negatives = logits[(cal[2][:, 5 + i] == 1) & (cal[-1] == 0)]
-        if not len(negatives) or not np.isfinite(negatives).all():
-            raise ValueError('missing valid negative controls')
-        threshold.append(max(1., float(negatives.max()) + .5))
+    threshold = calibrate_thresholds(logits, cal)
     # This file has no runtime schema and cannot be selected in Embedded.
     frozen = dict(generator=VERSION, seed=seed, fixtures_sha256=digest, threshold=threshold,
                   parameters={key: value.tolist() for key, value in params.items()})

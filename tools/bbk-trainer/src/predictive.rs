@@ -38,6 +38,8 @@ pub(crate) struct Reply {
     pub(crate) selected: usize,
     pub(crate) greedy: usize,
     pub(crate) evaluated_branches: usize,
+    #[serde(default)]
+    pub(crate) evaluated_branch_candidates: Option<usize>,
 }
 
 /// Hypothesize only a same-turn adjacent move with no known entry hazard.

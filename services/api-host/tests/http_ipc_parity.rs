@@ -882,6 +882,22 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .expect("registered Watch snapshot");
         assert!(!state.enabled);
         assert_eq!(state.access, fleetworks_contracts::watch::Access::Offline);
+        let source_catalog = state.source_catalog.expect("negotiated source catalog");
+        assert!(source_catalog.selection().is_empty());
+        assert!(state.intelligence.is_none());
+        assert_eq!(
+            client
+                .watch(&fleetworks_contracts::watch::Command::WindowStartSources {
+                    lease: 1,
+                    sources: fleetworks_contracts::watch::sources::SourceSelection {
+                        file_hashes: true,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap_err(),
+            ClientError::Status(400)
+        );
         report.record_ipc(
             "watch",
             "intentional_exception",

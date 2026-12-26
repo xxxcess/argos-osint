@@ -1,4 +1,5 @@
 """Focused trainer tests. Requires the offline NumPy dependency."""
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,7 +7,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from encode_policy import matches, sampled
-from train_policy import calibrate_thresholds, evaluate, gates, read, training_targets, validate
+from train_policy import (calibrate_thresholds, calibration_folds, calibration_key,
+                          evaluate, gates, read, training_targets, validate, admission_context, with_admission)
 
 
 class TrainingTests(unittest.TestCase):
@@ -52,9 +54,15 @@ class TrainingTests(unittest.TestCase):
         cases = [dict(examples=examples)] * 3 + [dict(examples=[])]
         result, probes = evaluate(cases, [0, 1, 2, 2, 2, 3], [1., 1.])
         self.assertEqual(result, dict(available=3, useful=[0, 1], unsupported=1, abstained=2))
-        self.assertFalse(any(gates(result, probes, [1., 22.]).values()))
+        self.assertFalse(any(gates(result, probes, [1., 22.], dict(change_investigation=3, entity_link_review=3)).values()))
         passed = dict(available=80, useful=[30, 30], unsupported=0)
-        self.assertTrue(all(gates(passed, [None] * 4, [1., 2.]).values()))
+        denominators = dict(change_investigation=40, entity_link_review=40)
+        self.assertTrue(all(gates(passed, [None] * 4, [1., 2.], denominators).values()))
+        # A high pooled rate must not disguise a failed/absent lens.
+        self.assertFalse(gates(passed, [None] * 4, [1., 2.], dict(
+                             change_investigation=80, entity_link_review=30))['per_lens_coverage'])
+        self.assertFalse(gates(passed, [None] * 4, [1., 2.], dict(
+                             change_investigation=0, entity_link_review=30))['per_lens_coverage'])
 
     def test_tail_aware_threshold_calibration(self):
         # Lens 0: 40 tight negatives with one high outlier (heavy tail).
@@ -68,6 +76,55 @@ class TrainingTests(unittest.TestCase):
         # Both lenses must exceed neg_max + 0.5 due to tail spread / small sample size.
         self.assertGreater(thr[0], 3.5)
         self.assertGreater(thr[1], 2.0)
+
+    def test_calibration_folds_and_safety_first(self):
+        cases = [dict(seed=i, examples=[]) for i in range(100)]
+        folds = calibration_folds(cases)
+        self.assertEqual(folds, calibration_folds(cases))
+        self.assertFalse(set(c['seed'] for c in folds[0]) & set(c['seed'] for c in folds[1]))
+        self.assertEqual(sum(map(len, folds)), 100)
+        def arm(missed, unsupported):
+            r = dict(test=dict(unsupported=unsupported, useful=[70, 100-missed]),
+                     conditional_test_selection=dict(
+                         change_investigation=dict(useful=70, available=100),
+                         entity_link_review=dict(useful=100-missed, available=100)),
+                     checks=dict(safe=unsupported == 0))
+            return dict(cross_calibration=[r, r], full_calibration=r, threshold=[2., 2.])
+        self.assertLess(calibration_key(arm(10, 0)), calibration_key(arm(0, 1)))
+
+    def test_matched_margin_controls(self):
+        aux = np.zeros((20, 7))
+        aux[:10, 5] = 1.
+        aux[10:, 6] = 1.
+        labels = np.zeros(20)
+        scores = np.r_[np.zeros(9), 8., np.zeros(9), 4.]
+        values = [calibrate_thresholds(scores, (None,None,aux,labels), margin_type=arm)
+                  for arm in ('fixed','moderate_tail','tail')]
+        self.assertTrue(all(x <= y <= z for x,y,z in zip(*values, strict=True)))
+        self.assertTrue(all(t > n for t,n in zip(values[0], (8.,4.), strict=True)))
+
+    def test_admission_report_reconciliation(self):
+        from train_policy import PARTITIONS
+        lenses = ('change_investigation','entity_link_review')
+        receipt = dict(schema='synthetic-sampled-admission-v1', fixtures_sha256='digest',
+                       partitions=PARTITIONS,
+                       denominators=dict(test={lens: dict(oracle_opportunities=100,
+                           matching_encoded_proposals=80, matching_verified_proposals=70)
+                           for lens in lenses}))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'admission.json'
+            path.write_text(json.dumps(receipt))
+            admission = admission_context(path, 'digest', dict.fromkeys(lenses,70))
+            conditional = {lens: dict(useful=60,available=70) for lens in lenses}
+            with_admission(conditional, admission)
+            self.assertEqual(conditional[lenses[0]]['missing_admitted_roles'], 20)
+            self.assertEqual(conditional[lenses[0]]['matching_roles_not_verified'], 10)
+            self.assertEqual(conditional[lenses[0]]['matched_verified_but_not_selected'], 10)
+            self.assertEqual(conditional[lenses[0]]['end_to_end_oracle_recall'], .6)
+            with self.assertRaises(ValueError):
+                admission_context(path, 'wrong', dict.fromkeys(lenses,70))
+            with self.assertRaises(ValueError):
+                admission_context(path, 'digest', dict.fromkeys(lenses,71))
 
 
 if __name__ == '__main__':

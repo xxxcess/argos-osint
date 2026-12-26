@@ -15,6 +15,7 @@ from pathlib import Path
 
 BONUS = 0.35
 MAX_BRANCHES = 4
+SCORING_MODES = ("legacy-exhaustive", "new-exhaustive", "new-pruned")
 
 
 def rerank(root_log_probabilities, productive_masses, greedy):
@@ -42,16 +43,17 @@ def contenders(root_log_probabilities, branch_indices, greedy, bonus=BONUS):
     """Return branch indices that could mathematically overturn greedy under bounded bonus.
 
     Because continuation values lie in [0, 1], any alternative i whose root
-    log-probability trails greedy by at least `bonus` cannot beat greedy even
+    log-probability plus `bonus` does not exceed greedy cannot beat greedy even
     when its continuation value is 1.0 and greedy's is 0.0. If no competing
     branch survives, return an empty list so zero branch evaluations are needed.
+    Use the same addition as the reranker to preserve its floating-point tie rule.
     """
     if greedy not in branch_indices:
         return []
     greedy_lp = root_log_probabilities[greedy]
     challengers = [
         i for i in branch_indices
-        if i != greedy and (greedy_lp - root_log_probabilities[i]) < bonus
+        if i != greedy and root_log_probabilities[i] + bonus > greedy_lp
     ]
     if not challengers:
         return []
@@ -82,7 +84,17 @@ def continuation_value(future_logits, future_actions, productive):
     return min(1.0, max(0.0, 0.5 * mass + 0.5 * advantage_score))
 
 
-def serve(checkpoint, variant):
+def evaluated_indices(root_lp, branch_indices, greedy, scoring):
+    if scoring not in SCORING_MODES:
+        raise ValueError("invalid predictive scoring mode")
+    if greedy not in branch_indices:
+        return []
+    if scoring == "new-pruned":
+        return contenders(root_lp, branch_indices, greedy)
+    return list(branch_indices)
+
+
+def serve(checkpoint, variant, scoring="new-pruned"):
     # Use the artifact's production model, architecture, and feature implementation;
     # do not fall back to a nearby trainer copy or initialize any weights.
     directory = checkpoint.resolve().parent
@@ -125,11 +137,12 @@ def serve(checkpoint, variant):
             logits, state = evaluate(row, memory.get(unit))
             greedy = logits.argmax().item()
             selected = greedy
-            evaluated = 0
+            evaluated_ids = []
             evaluated_candidates = 0
             if greedy in indices:
-                root_lp = normalized_root_log_probabilities(logits, indices)
-                active = set(contenders(root_lp, indices, greedy))
+                root_lp = (logits.log_softmax(dim=0).tolist() if scoring == "legacy-exhaustive"
+                           else normalized_root_log_probabilities(logits, indices))
+                active = set(evaluated_indices(root_lp, indices, greedy, scoring))
                 if active:
                     masses = {}
                     for branch in branches:
@@ -143,10 +156,13 @@ def serve(checkpoint, variant):
                                 or any(not 0 <= i < len(future["actions"]) for i in productive)):
                             raise ValueError("invalid future action indices")
                         future_logits, _ = evaluate(future, state)
-                        masses[branch["root_index"]] = continuation_value(
-                            future_logits, future["actions"], productive
-                        )
-                        evaluated += 1
+                        if scoring == "legacy-exhaustive":
+                            probability = future_logits.softmax(dim=0)
+                            value = min(1.0, probability[productive].sum().item()) if productive else 0.0
+                        else:
+                            value = continuation_value(future_logits, future["actions"], productive)
+                        masses[branch["root_index"]] = value
+                        evaluated_ids.append(branch["root_index"])
                         evaluated_candidates += len(future["actions"])
                     selected = rerank(root_lp, masses, greedy)
             # The hypothetical recurrent states never enter the actual history.
@@ -155,7 +171,8 @@ def serve(checkpoint, variant):
             print(json.dumps({
                 "selected": selected,
                 "greedy": greedy,
-                "evaluated_branches": evaluated,
+                "evaluated_branches": len(evaluated_ids),
+                "evaluated_branch_ids": evaluated_ids,
                 "evaluated_branch_candidates": evaluated_candidates,
             }), flush=True)
 
@@ -165,8 +182,9 @@ def main():
     parser.add_argument("command", choices=("serve",))
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--variant", required=True)
+    parser.add_argument("--scoring", choices=SCORING_MODES, default="new-pruned")
     args = parser.parse_args()
-    serve(args.checkpoint, args.variant)
+    serve(args.checkpoint, args.variant, args.scoring)
 
 
 if __name__ == "__main__":

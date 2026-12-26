@@ -27,12 +27,8 @@ pub(super) fn entry(state: &State, preferences: ViewPreferences, kit: &Kit) -> E
         .key("analysis-profile-analyze")
         .icon(&icons::APPS)
         .finish(MetalFinish::Gunmetal)
-        .disabled(!state.analysis_supported() || state.analysis.scope.is_none())
-        .on_press_tx(|state: &mut State, tx| {
-            state.analysis.show_all_products = true;
-            tx.scroll_to_y("analysis-data-scroll", 0.0);
-            tx.focus("analysis-data-back", tx.by_keys() || tx.focus_visible());
-        })
+        .disabled(!state.analysis_supported())
+        .on_press_tx(State::open_analysis_laboratory)
         .build(kit, preferences, None)
 }
 
@@ -205,7 +201,7 @@ fn lens_tile(
                     .key(format!("analysis-choose-{}-open", lens.id()))
                     .disabled(!state.analysis_supported() || state.analysis.scope.is_none())
                     .on_press_tx(move |state: &mut State, tx| {
-                        state.open_analysis_product(lens, false, tx);
+                        state.open_laboratory_lens(lens, tx);
                     })
                     .build(kit, preferences, None)
                     .description(format!("{} · {reason}", lens.label())),
@@ -279,9 +275,7 @@ fn featured(run: &AnalysisRun, preferences: ViewPreferences, kit: &Kit) -> Optio
                     .key("analysis-laboratory-featured-open")
                     .icon(&icons::CHEVRON_RIGHT)
                     .finish(MetalFinish::GoldCta)
-                    .on_press_tx(move |state: &mut State, tx| {
-                        state.open_analysis_product(lens, false, tx)
-                    })
+                    .on_press_tx(move |state: &mut State, tx| state.open_laboratory_lens(lens, tx))
                     .build(kit, preferences, None),
             ),
         preferences,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use argos_osint_core::storage::repo::Repository;
+use argos_osint_core::watch::CaptureFence;
 use argos_osint_core::watch::Sampler;
 use argos_osint_core::watch::Session;
 use axum::http::StatusCode;
@@ -12,6 +13,7 @@ use fleetworks_contracts::context::CredentialPurpose;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::ipc::IpcPayload;
+use fleetworks_contracts::watch::sources::SourceSelection;
 use fleetworks_contracts::watch::Command;
 use tokio::sync::oneshot;
 use tokio::sync::Mutex;
@@ -64,9 +66,22 @@ use crate::AuthenticatedPrincipal;
 
 struct Worker {
     lease: Option<Arc<WindowLease>>,
+    sources: Option<SourceSelection>,
     session_after_id: u64,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
+}
+
+enum CaptureScope {
+    Legacy,
+    Window {
+        files: bool,
+        network: bool,
+    },
+    Sources {
+        sources: SourceSelection,
+        epoch: u64,
+    },
 }
 
 pub(super) struct Controller {
@@ -81,6 +96,7 @@ impl Controller {
             let _ = worker.stop.send(());
             let _ = worker.task.await;
         }
+        self.session.lock().await.end_sampling();
     }
 
     fn window_lease(&self) -> Option<&WindowLease> {
@@ -98,23 +114,42 @@ impl Controller {
         repo: Repository,
         root: PathBuf,
         context: ResolvedRequest,
-        window: Option<(u64, bool, bool)>,
+        window: Option<u64>,
+        scope: CaptureScope,
     ) {
         if self.active() {
             return;
         }
         self.stop().await;
-        let lease = window.map(|(id, _, _)| Arc::new(WindowLease::new(id)));
+        let owner = self.registration.workstation_id.clone();
+        let (mut sampler, profile) = match scope {
+            CaptureScope::Legacy => (Sampler::new(&repo, &owner), None),
+            CaptureScope::Window { files, network } => {
+                (Sampler::scoped(&repo, &owner, files, network), None)
+            }
+            CaptureScope::Sources { sources, epoch } => {
+                let Some(sampler) = Sampler::with_sources(&repo, &owner, sources) else {
+                    return;
+                };
+                let profile = (sources, epoch, sampler.catalog());
+                (sampler, Some(profile))
+            }
+        };
+        let sources = profile.as_ref().map(|(sources, _, _)| *sources);
+        let scoped = sources.is_some();
+        let lease = window.map(|id| Arc::new(WindowLease::new(id)));
         let guard = lease.clone();
         let session = self.session.clone();
-        let session_after_id = session.lock().await.begin_sampling();
-        let owner = self.registration.workstation_id.clone();
+        let session_after_id = {
+            let mut state = session.lock().await;
+            let boundary = state.begin_sampling();
+            if let Some((_, epoch, catalog)) = profile {
+                state.begin_source_profile(epoch, catalog);
+            }
+            boundary
+        };
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let mut sampler = match window {
-                Some((_, files, network)) => Sampler::scoped(&repo, &owner, files, network),
-                None => Sampler::new(&repo, &owner),
-            };
             let expired = || guard.as_ref().is_some_and(|lease| !lease.alive());
             let mut timer = time::interval(Duration::from_secs(5));
             timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -130,12 +165,16 @@ impl Controller {
                 let dir = root.clone();
                 let batch = tokio::task::spawn_blocking(move || {
                     let rows = sampler.sample(&dir);
-                    (sampler, rows)
+                    let cutoff = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let coverage = scoped.then(|| (sampler.catalog(), cutoff));
+                    (sampler, rows, coverage)
                 })
                 .await;
-                let Ok((next, rows)) = batch else { break };
+                let Ok((next, rows, coverage)) = batch else {
+                    break;
+                };
                 sampler = next;
-                if rows.is_empty() {
+                if rows.is_empty() && !scoped {
                     continue;
                 }
                 let mut state = session.lock().await;
@@ -145,14 +184,31 @@ impl Controller {
                 {
                     break;
                 }
-                if state.record(rows).await.is_err() {
+                let committed = match coverage {
+                    Some((catalog, cutoff)) => {
+                        let Ok(registration) = context.registered() else {
+                            break;
+                        };
+                        let lease_active = || !expired();
+                        let fence = CaptureFence {
+                            authority: context.authority(),
+                            registration,
+                            lease_active: &lease_active,
+                        };
+                        state.record_sample(rows, catalog, cutoff, fence).await
+                    }
+                    None => state.record(rows).await,
+                };
+                if committed.is_err() {
                     tracing::warn!("Watch stopped after a storage error");
                     break;
                 }
             }
+            session.lock().await.end_sampling();
         });
         self.worker = Some(Worker {
             lease,
+            sources,
             session_after_id,
             stop,
             task,
@@ -187,7 +243,9 @@ impl LocalGateway {
             return Err(ContextFailure::forbidden().into());
         }
         let permission = match &command {
-            Command::Status | Command::Run { .. } => Permission::ReadWorkstationActivity,
+            Command::Status | Command::Run { .. } | Command::RecheckCorrelation { .. } => {
+                Permission::ReadWorkstationActivity
+            }
             _ => Permission::MaintainBackend,
         };
         let mut guard = self.watch.lock().await;
@@ -225,7 +283,13 @@ impl LocalGateway {
         match &command {
             Command::Start => {
                 current
-                    .start(self.state.repo.clone(), root.clone(), context.clone(), None)
+                    .start(
+                        self.state.repo.clone(),
+                        root.clone(),
+                        context.clone(),
+                        None,
+                        CaptureScope::Legacy,
+                    )
                     .await;
             }
             Command::WindowStart {
@@ -243,9 +307,46 @@ impl LocalGateway {
                         self.state.repo.clone(),
                         root.clone(),
                         context.clone(),
-                        Some((*lease, *files, *network)),
+                        Some(*lease),
+                        CaptureScope::Window {
+                            files: *files,
+                            network: *network,
+                        },
                     )
                     .await;
+            }
+            Command::WindowStartSources { lease, sources } => {
+                let active = current.worker.as_ref().filter(|_| current.active());
+                if *lease == 0
+                    || !sources.is_valid_for(&Sampler::available_sources())
+                    || active.is_some()
+                        && current
+                            .window_lease()
+                            .is_none_or(|owner| owner.id != *lease)
+                {
+                    return Err(DispatchError::bad_request(
+                        "Review the supported Vigil sources before starting",
+                    ));
+                }
+                if active.is_none_or(|worker| worker.sources != Some(*sources)) {
+                    let epoch = getrandom::u64().map_err(|_| {
+                        DispatchError::unavailable("Vigil source profile is unavailable")
+                    })?;
+                    current.stop().await;
+                    context.revalidate(&self.state.repo).await?;
+                    current
+                        .start(
+                            self.state.repo.clone(),
+                            root.clone(),
+                            context.clone(),
+                            Some(*lease),
+                            CaptureScope::Sources {
+                                sources: *sources,
+                                epoch,
+                            },
+                        )
+                        .await;
+                }
             }
             Command::WindowPulse { lease }
                 if !current.active()
@@ -269,6 +370,15 @@ impl LocalGateway {
         }
         let mut session = current.session.lock().await;
         context.revalidate(&self.state.repo).await?;
+        let correlation_recheck = if let Command::RecheckCorrelation { id } = &command {
+            Some(session.recheck_correlation(*id).await.map_err(|_| {
+                DispatchError::bad_request(
+                    "Correlation recheck is unavailable for this observation",
+                )
+            })?)
+        } else {
+            None
+        };
         let result = session.command(command).await.map_err(|_| {
             DispatchError::bad_request(
                 "Vigil action unavailable. Refresh and review the selected record and permissions.",
@@ -291,6 +401,7 @@ impl LocalGateway {
             .as_ref()
             .filter(|_| active)
             .map(|worker| worker.session_after_id);
+        snapshot.correlation_recheck = correlation_recheck;
         context.revalidate(&self.state.repo).await?;
         super::json_payload(snapshot)
     }

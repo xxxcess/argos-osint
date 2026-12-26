@@ -11,6 +11,7 @@ use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::ExplorationRoadmapRequest;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdgeKind;
@@ -22,6 +23,7 @@ use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_LENS_CHOICE_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_ROADMAP_FEATURE;
 use fleetworks_contracts::context::Permission;
 use fleetworks_workstation::native::canonical_target_origin;
 use fleetworks_workstation::native::AnalysisBookmark;
@@ -146,14 +148,43 @@ pub(crate) enum StudioLesson {
     NextLens,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExplorationPanel {
+    Roadmap,
+    Relationships,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RelationshipSelection {
+    Field(usize),
+    Edge(usize),
+}
+
+/// Product selection is independent from the analytical lens and active mark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProductFamily {
+    Atlas,
+    Pulse,
+    Frontier,
+    Synthesis,
+}
+
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) product_family: Option<ProductFamily>,
+    pub(crate) frontier_choice: Option<Lens>,
+    pub(crate) frontier_shadow: bool,
+    pub(crate) reviewing_frontier: bool,
     pub(crate) full_controls: bool,
     pub(crate) guide: crate::guided::review::Selection,
     pub(crate) profile_field: usize,
     pub(crate) profile_slide: Option<usize>,
     pub(crate) profile_bin: Option<usize>,
+    pub(crate) intelligence_panel: Option<ExplorationPanel>,
+    pub(crate) relationship_selection: Option<RelationshipSelection>,
+    pub(crate) relationship_opener: Option<String>,
+    pub(crate) return_to_roadmap: bool,
     pub(crate) lesson: StudioLesson,
     pub(crate) focus: bool,
     pub(crate) table: bool,
@@ -176,8 +207,13 @@ impl StudioView {
     fn reset_finding(&mut self) {
         self.guide = Default::default();
         self.lesson = StudioLesson::Result;
+        self.reviewing_frontier = false;
         self.profile_slide = None;
         self.profile_bin = None;
+        self.intelligence_panel = None;
+        self.relationship_selection = None;
+        self.relationship_opener = None;
+        self.return_to_roadmap = false;
         self.compare_counts = false;
         self.combine_fields = false;
         self.selected_mark = None;
@@ -405,6 +441,28 @@ impl State {
                     .iter()
                     .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE)
             })
+    }
+
+    pub(crate) fn analysis_exploration_roadmap_supported(&self) -> bool {
+        self.analysis_exploration_supported()
+            && self
+                .connection
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| {
+                    capabilities
+                        .features
+                        .iter()
+                        .any(|feature| feature == ANALYSIS_EXPLORATION_ROADMAP_FEATURE)
+                })
+    }
+
+    fn exploration_job_request(&self, job_id: String) -> AnalysisRequest {
+        if self.analysis_exploration_roadmap_supported() {
+            AnalysisRequest::ExplorationRoadmap(ExplorationRoadmapRequest::Job { job_id })
+        } else {
+            AnalysisRequest::ExplorationJob { job_id }
+        }
     }
 
     pub(crate) fn analysis_exploration_lens_choice_supported(&self) -> bool {
@@ -646,7 +704,7 @@ impl State {
         }
         let job_id = bookmark.job_id.clone();
         exploration.restoring_bookmark = Some(bookmark);
-        self.send_analysis_exploration(AnalysisRequest::ExplorationJob { job_id }, Operation::Read);
+        self.send_analysis_exploration(self.exploration_job_request(job_id), Operation::Read);
         tx.scroll_to_y("analysis-exploration-scroll", 0.0);
     }
 
@@ -929,6 +987,7 @@ impl State {
         let Some(exploration) = &self.analysis.exploration else {
             return;
         };
+        let roadmap = self.analysis_exploration_roadmap_supported();
         let request = if let Some(
             AnalysisRequest::ExplorationStart {
                 request_id,
@@ -942,14 +1001,23 @@ impl State {
             },
         ) = &exploration.start_request
         {
-            AnalysisRequest::ExplorationStatus {
-                request_id: request_id.clone(),
-                registration_id: registration_id.clone(),
+            if roadmap {
+                AnalysisRequest::ExplorationRoadmap(ExplorationRoadmapRequest::Status {
+                    request_id: request_id.clone(),
+                    registration_id: registration_id.clone(),
+                })
+            } else {
+                AnalysisRequest::ExplorationStatus {
+                    request_id: request_id.clone(),
+                    registration_id: registration_id.clone(),
+                }
             }
         } else if let Some(snapshot) = &exploration.snapshot {
-            AnalysisRequest::ExplorationJob {
-                job_id: snapshot.run.job_id.clone(),
-            }
+            self.exploration_job_request(snapshot.run.job_id.clone())
+        } else if roadmap {
+            AnalysisRequest::ExplorationRoadmap(ExplorationRoadmapRequest::Latest {
+                scope: exploration.scope.clone(),
+            })
         } else {
             AnalysisRequest::LatestExploration {
                 scope: exploration.scope.clone(),
@@ -1124,8 +1192,11 @@ impl State {
             if state.analysis.exploration_generation != generation {
                 return;
             }
+            let refresh = (operation == Operation::Cancel && result.is_ok())
+                || (operation == Operation::Start
+                    && matches!(&result, Ok(AnalysisResponse::Exploration(Some(_))))
+                    && state.analysis_exploration_roadmap_supported());
             if let Some(exploration) = &mut state.analysis.exploration {
-                let refresh = operation == Operation::Cancel && result.is_ok();
                 exploration.complete(operation, result);
                 if refresh {
                     state.read_analysis_exploration();
@@ -1218,7 +1289,7 @@ impl State {
         self.show_exploration_product(PRODUCT_KEY, tx);
     }
 
-    fn show_exploration_product(&mut self, opener: &str, tx: &mut Tx) {
+    pub(crate) fn show_exploration_product(&mut self, opener: &str, tx: &mut Tx) {
         let Some(snapshot) = self
             .analysis
             .exploration
@@ -1464,14 +1535,21 @@ fn resolve_fingerprint(finding: &Finding, target: &str) -> Option<usize> {
     matching.next().is_none().then_some(selection)
 }
 
+pub(crate) fn published_snapshot(snapshot: &AnalysisExploration) -> bool {
+    let run = &snapshot.run;
+    snapshot
+        .publication
+        .as_ref()
+        .is_some_and(|p| p.job_id == run.job_id && p.lens == run.lens)
+        && super::published(run)
+}
+
 pub(crate) fn stage_findings(
     snapshot: &AnalysisExploration,
     phase: Phase,
 ) -> Vec<(usize, &Finding)> {
     let run = &snapshot.run;
-    if phase < Phase::Explore
-        || (phase == Phase::Publish && (snapshot.publication.is_none() || !super::published(run)))
-    {
+    if phase < Phase::Explore || (phase == Phase::Publish && !published_snapshot(snapshot)) {
         return Vec::new();
     }
     let mut findings: Vec<_> = run

@@ -2,11 +2,15 @@
 
 Mirrors `crates/fleetworks-vigil-runtime/src/watch/model/summary.rs` so offline trainer
 comparisons and native runtime diagnostics share identical causal semantics,
-memory caps, key expiration, scope clearing, and feature scaling.
+key caps, expiration, scope clearing, and feature scaling. The Python
+research implementation additionally enforces its measured retained-object byte
+budget. Under byte pressure it can evict keys earlier than native diagnostics.
 """
 
+from array import array
 from collections import deque
 import math
+import sys
 
 SUMMARY_SCHEMA = "watch-past-summary-v1"
 SUMMARY_VERSION = 1
@@ -20,6 +24,7 @@ MAX_FILE_HOSTS = 16
 MAX_JOB_HOSTS = 32
 MAX_RECORDS_PER_KEY = 16
 MAX_GAP_RECORDS = 16
+HISTORY_BYTES = 64 * 1024
 
 SUMMARY_FEATURES = (
     "same_tool_host_requests_15s",
@@ -79,15 +84,22 @@ def _scaled_spacing(ages):
 
 
 class _KeyBucket:
-    __slots__ = ("points", "last_seen_at_ms", "last_seen_id")
+    __slots__ = ("storage", "last_seen_at_ms", "last_seen_id")
 
     def __init__(self):
-        self.points = deque(maxlen=MAX_RECORDS_PER_KEY)
+        self.storage = array("Q")
         self.last_seen_at_ms = 0
         self.last_seen_id = 0
 
+    @property
+    def points(self):
+        values = iter(self.storage)
+        return zip(values, values, strict=True)
+
     def push(self, point_id, at_ms):
-        self.points.append((point_id, at_ms))
+        if len(self.storage) >= 2 * MAX_RECORDS_PER_KEY:
+            del self.storage[:2]
+        self.storage.extend((point_id, at_ms))
         if at_ms > self.last_seen_at_ms or (
             at_ms == self.last_seen_at_ms and point_id > self.last_seen_id
         ):
@@ -100,13 +112,38 @@ class _KeyBucket:
             for pid, ts in self.points
             if now_ms < ts or (now_ms - ts) <= RETENTION_WINDOW_MS
         ]
-        self.points = deque(kept, maxlen=MAX_RECORDS_PER_KEY)
-        if not self.points:
+        if len(kept) * 2 != len(self.storage):
+            self.storage = array("Q", (v for point in kept for v in point))
+        if not kept:
             return False
-        latest_ts, latest_id = max((ts, pid) for pid, ts in self.points)
+        latest_ts, latest_id = max((ts, pid) for pid, ts in kept)
         self.last_seen_at_ms = latest_ts
         self.last_seen_id = latest_id
         return True
+
+
+def retained_bytes(state):
+    """Measured retained Python object graph, excluding transient workspace."""
+    seen = set()
+
+    def size(value):
+        identity = id(value)
+        if identity in seen:
+            return 0
+        seen.add(identity)
+        total = sys.getsizeof(value)
+        if isinstance(value, dict):
+            return total + sum(size(key) + size(item) for key, item in value.items())
+        if isinstance(value, (list, tuple, deque)):
+            return total + sum(size(item) for item in value)
+        if isinstance(value, BoundedPastSummary):
+            return total + size(vars(value))
+        if isinstance(value, _KeyBucket):
+            return total + sum(size(getattr(value, field)) for field in value.__slots__)
+        # Arrays' inline point storage is already included in getsizeof.
+        return total
+
+    return size(state)
 
 
 def _evict_oldest_key(mapping):
@@ -120,7 +157,7 @@ def _evict_oldest_key(mapping):
 class BoundedPastSummary:
     """Versioned, expiring, scope-cleared bounded past-only summary."""
 
-    def __init__(self, scope_id="default", epoch=0):
+    def __init__(self, scope_id="default", epoch=0, *, budget_bytes=HISTORY_BYTES):
         self.version = SUMMARY_VERSION
         self.scope_id = scope_id
         self.epoch = epoch
@@ -128,6 +165,29 @@ class BoundedPastSummary:
         self.job_hosts = {}
         self.gaps = deque(maxlen=MAX_GAP_RECORDS)
         self.evicted_keys = 0
+        self.budget_bytes = budget_bytes
+        if retained_bytes(self) > self.budget_bytes:
+            raise ValueError("Vigil byte budget cannot hold empty history state")
+
+    def _enforce_budget(self):
+        while retained_bytes(self) > self.budget_bytes:
+            entries = [
+                (bucket.last_seen_at_ms, bucket.last_seen_id, category, key)
+                for category, mapping in enumerate((self.file_hosts, self.job_hosts))
+                for key, bucket in mapping.items()
+            ]
+            if entries:
+                _, _, category, key = min(entries)
+                del (self.file_hosts, self.job_hosts)[category][key]
+                self.evicted_keys += 1
+            elif self.gaps:
+                self.gaps.popleft()
+            else:
+                # Dropped entries can leave a large dictionary allocation.
+                self.file_hosts.clear()
+                self.job_hosts.clear()
+                if retained_bytes(self) > self.budget_bytes:
+                    raise ValueError("Vigil byte budget cannot hold empty history state")
 
     @classmethod
     def from_history(cls, events, scope_id="default", epoch=0):
@@ -159,6 +219,7 @@ class BoundedPastSummary:
         self.clear()
         self.scope_id = scope_id
         self.epoch = epoch
+        self._enforce_budget()
         return True
 
     def clear(self):
@@ -167,7 +228,7 @@ class BoundedPastSummary:
         self.gaps.clear()
         self.evicted_keys = 0
 
-    def expire(self, now_ms):
+    def expire(self, now_ms, *, enforce=True):
         for key in list(self.file_hosts):
             if not self.file_hosts[key].expire(now_ms):
                 del self.file_hosts[key]
@@ -182,11 +243,13 @@ class BoundedPastSummary:
             ),
             maxlen=MAX_GAP_RECORDS,
         )
+        if enforce:
+            self._enforce_budget()
 
     def observe(self, event):
         at_ms = event["at_ms"]
         pid = event.get("id", 0)
-        self.expire(at_ms)
+        self.expire(at_ms, enforce=False)
         kind = event["kind"]
         if kind == "gap":
             self.gaps.append((pid, at_ms))
@@ -205,6 +268,7 @@ class BoundedPastSummary:
                     _evict_oldest_key(self.job_hosts)
                     self.evicted_keys += 1
                 self.job_hosts.setdefault(key, _KeyBucket()).push(pid, at_ms)
+        self._enforce_budget()
 
     def features_for(self, focus):
         focus_host = _normalized_host(focus.get("host"))

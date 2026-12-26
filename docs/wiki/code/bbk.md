@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Fleetworks](fleetworks.md) · [Storage](storage.md)
 
-[BBK](../../../apps/fleetworks-bbk) is a standalone Classic game with local saves and replay. For the earlier Embedded implementation, see the [combined player diagram](../../diagrams/bbk-flow.html). Laboratory and trainer results apply only to the measured game task. [Product readiness](../concepts/product-readiness.md)
+[BBK](../../../apps/fleetworks-bbk) is a standalone Classic game with local saves and replay. For the earlier Embedded implementation, see the [combined player diagram](../../diagrams/bbk-flow.html). [Product readiness](../concepts/product-readiness.md)
 
 ## Independent rules and replay checks
 
@@ -24,7 +24,7 @@ block rollback until the two histories can be reconciled.
 
 Select **BBK** on the Venture product rail. If BBK is missing, use its Venture detail to install it. If BBK is running, the rail brings that window forward.
 
-On the BBK landing page, **New match**, **Local opponent** and **Pass and play** open Classic setup. Choose **Human** or **Local planner** for each unit and select **Start Classic**. **Resume match** loads the latest authorized live revision, and **View in Studio** opens replay for that same match. **Match history** lists local saves with their timestamps and separate resume and review actions. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline. Laboratory and training use separate tools.
+On the BBK landing page, **New match**, **Local opponent** and **Pass and play** open Classic setup. Choose **Human** or **Local planner** for each unit and select **Start Classic**. **Resume match** loads the latest authorized live revision, and **View in Studio** opens replay for that same match. **Match history** lists saved Classic matches with their timestamps and separate resume and review actions. The [player](../../../apps/fleetworks-bbk/src/view.rs) works offline.
 
 The BBK window shows the board and game controls with a **Settings** cog in the upper right. **Why this move?** reads saved local receipts. On compact windows, **Narration & turns** opens local details.
 
@@ -32,7 +32,7 @@ For analysis in Venture, choose **Workstation → Studio** and select authorized
 
 ## Rules
 
-The standalone player starts **Classic V4** at noon, with per-unit Human or Local planner controllers. Earlier clients can create V3 games through the companion by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Legacy Control history is read-only.
+The standalone player starts **Classic V4** at noon, with per-unit Human or Local planner controllers. Earlier clients can create V3 games through the companion by omitting the V4 configuration. Saved Classic V1–V3 games use their stored rulesets and canonical replay hashes.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
@@ -152,13 +152,27 @@ The live inspector and replay use the same local formatter. **Why this move?** r
 
 Select a decision, then **Compare options** to return to its pre-choice board. Another route previews the saved commands on that same observation. V4 records individual commands. Its AP costs come from the recorded ruleset and remaining free steps. Older routes may also have projected damage and threat. **Back to outcome** restores the saved board. The action log and interruption count describe what actually ran. Changing turn or perspective discards the preview. Public, manual and missing records retain their permitted event history without inventing private options.
 
-### Laboratory
-
-Open **Laboratory** from the sessions list or replay to inspect an offline comparison. Copy the command to run the release trainer separately with the extracted workstation model pack. Import a trainer `benchmark-neural` report against the planner or a workflow `fleetworks-moe-matches.json` report. Review paired starts, mirrored seats, rules, objective and squad settings before comparing results, decision counts, inference latency and Discovery coverage. New reports include shared limits, per-mode elapsed decision time at p95, Control rounds and Discovery coverage percentages. Older reports keep their recorded counts and identify missing metrics. The desktop does not train or activate a model. A better simulation result alone does not establish an improvement in dataset analysis.
-
-### Predictive planning experiment
+## Predictive planning experiment
 
 The offline workstation-pack benchmark also compares the newly fitted packaged hybrid MoE against the **same frozen checkpoint** with bounded observation-only movement lookahead (eight held-out paired starts, Classic and Discovery, mirrored seats). It records checkpoint provenance, actual game outcomes, coverage, replay checks and inference costs in a separate `fleetworks-moe-predictive-matches.json` report. The experimental reranker does not alter the shipped checkpoint or production policy. It uses conservative same-turn movement hypotheses, not hidden-state search or a full transition model; additional inference cost is measured rather than held equal. See the [trainer procedure](../../../tools/bbk-trainer/README.md#offline-predictive-planning-experiment-packaged-moe).
+
+## Hidden-target Discovery V2 research
+
+Discovery V2 is an offline BBK trainer experiment alongside the existing
+production rules. Rather than reward revealing the entire board, it rewards
+detecting hidden targets within a fixed action budget. Clustered, sparse,
+trail and mixed layouts exercise different search distributions. A local
+observation can reveal a target; the policy cannot inspect the hidden layout.
+
+The laboratory's existing match reports and live game settings remain
+unchanged. The neural comparison workflow trains a separate copy of the
+current packaged hybrid Fleetworks MoE, compares it against the frozen
+original and search controls on fresh paired layouts, and assesses zero-shot
+transfer on independently held-out Workstation and Vigil candidate-search
+fixtures. Report target recall and actions alongside coverage, latency,
+revisits and data provenance. A synthetic transfer result is not production
+accuracy, and the candidate is not installed or activated. See the
+[BBK trainer README](../../../tools/bbk-trainer/README.md) for reproduction.
 
 ## Verification
 
@@ -166,3 +180,9 @@ The offline workstation-pack benchmark also compares the newly fitted packaged h
 - `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
 - `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
 - Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 640×480, 1280×800 and 1440×844. The midnight fixture adds a 1364×1024 capture at scale 2. No real saves or suite IPC are used in these captures.
+
+The offline comparison also executes [Discovery V2](../../../tools/bbk-trainer/neural/discovery_v2_moe.py),
+[Kingdoms and Infil](../../../tools/bbk-trainer/neural/TWO_LABS.md) and the
+[six mechanism follow-up](../../../tools/bbk-trainer/neural/FOLLOWUP.md).
+The original packaged checkpoint stays frozen. Product-domain candidates
+have a separate [training and parity path](../../../tools/adaptive/README.md).

@@ -20,6 +20,19 @@ const PAGE: usize = 6;
 
 pub(in crate::analysis_views) use crate::analysis_views::counts::grouped_count as number;
 
+pub(super) fn comparison_grid(
+    source: &fleetworks_contracts::analysis::ExplorationContext,
+    fields: [usize; 2],
+    width: f32,
+    kit: &Kit,
+) -> Option<El> {
+    let pair = source.scatter.iter().find(|pair| {
+        ([pair.x, pair.y] == fields || [pair.y, pair.x] == fields)
+            && plots::valid_pair(source, pair)
+    })?;
+    Some(plots::scatter(source, pair, width, kit))
+}
+
 fn readout(value: String, label: &str, accent: &str, kit: &Kit) -> El {
     rune::col()
         .min_w(0.0)

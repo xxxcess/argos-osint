@@ -7,6 +7,8 @@ from challenge import panel, retention_visibility_audit
 from development import inputs, summaries
 from scenarios import encode, record
 from summary import (
+    HISTORY_BYTES,
+    retained_bytes,
     MAX_FILE_HOSTS,
     MAX_JOB_HOSTS,
     RETENTION_WINDOW_MS,
@@ -68,6 +70,31 @@ class BoundedSummaryTests(unittest.TestCase):
         state.observe(record("file", "fresh.csv", base_ms + RETENTION_WINDOW_MS + 62_000, id=503, host="fresh.invalid"))
         self.assertTrue(state.set_scope("workstation-b", 2))
         self.assertTrue(state.is_empty())
+
+    def test_byte_bound_under_saturated_records_and_long_keys(self):
+        for width in (32, 512, 5000):
+            state = BoundedPastSummary()
+            for cycle in range(16):
+                for i in range(16):
+                    state.observe(record("file", "path", cycle * 100 + i,
+                                         id=cycle * 48 + i + 1,
+                                         host=f"file-{i}-" + "x" * width))
+                    self.assertLessEqual(retained_bytes(state), HISTORY_BYTES)
+                for i in range(32):
+                    state.observe(record("request", f"tool-{i}-" + "t" * width,
+                                         cycle * 100 + 16 + i, id=cycle * 48 + i + 17,
+                                         host=f"host-{i}-" + "h" * width,
+                                         job_id=f"job-{i}-" + "j" * width))
+                    self.assertLessEqual(retained_bytes(state), HISTORY_BYTES)
+            if width == 32:
+                self.assertEqual(len(state.file_hosts), 16)
+                self.assertEqual(len(state.job_hosts), 32)
+                self.assertEqual(state.evicted_keys, 0)
+            else:
+                self.assertGreater(state.evicted_keys, 0)
+            state.expire(RETENTION_WINDOW_MS + 2000)
+            self.assertTrue(state.is_empty())
+            self.assertLessEqual(retained_bytes(state), HISTORY_BYTES)
 
     def test_strictly_excludes_future_events_and_isolates_job_attribution(self):
         focus = record("request", "sync", 2_000_000, id=20, host="target.invalid", job_id="job-alpha")

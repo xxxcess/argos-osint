@@ -15,6 +15,7 @@ from torch.nn import functional as F
 
 from features import MAX_ACTIONS, Frame
 from labs_scenarios import FEATURE_DIM, STOP, WAIT
+from controlled_rank_protocol import utility as _episode_utility, UTILITY_WEIGHTS
 
 CUE_AXES = 8
 INTERACTION_DIM = 6  # 4 bilinear confounder-separation cues + min_core_cue + shortlist rank
@@ -225,7 +226,7 @@ class CalibratedSetAdapter(nn.Module):
 
 
 class CalibratedSetEnsemble(nn.Module):
-    """Out-of-fold ensemble of CalibratedSetAdapter members sharing calibrated STOP/WAIT gates."""
+    """Ensemble of members sharing gates tuned on a common disjoint calibration set."""
 
     def __init__(self, members):
         super().__init__()
@@ -247,7 +248,7 @@ class CalibratedSetEnsemble(nn.Module):
             m.stop_bias_stream.fill_(stop_bias_stream)
             m.wait_bias.fill_(wait_bias)
 
-    def forward_sequence(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
+    def raw_scores(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
         states = state if state is not None else [None] * len(self.members)
         act_sum = None
         hit_sum = None
@@ -262,8 +263,14 @@ class CalibratedSetEnsemble(nn.Module):
         n = float(len(self.members))
         mean_act = act_sum / n
         mean_hit = hit_sum / n
+        return mean_act, mean_hit, tuple(next_states)
+
+    def forward_sequence(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
+        mean_act, mean_hit, next_states = self.raw_scores(
+            feats, legal, feedback, steps, state, reset_memory=reset_memory
+        )
         combined = self.members[0].combine_logits(mean_act, mean_hit, feats, legal)
-        return combined, mean_hit, tuple(next_states)
+        return combined, mean_hit, next_states
 
 
 def extract_backbone_logits(backbone, frame):
@@ -447,18 +454,8 @@ def pick_adapter_action(model, candidates, history, state, frame_fn, backbone, *
         return candidates[int(legal_scores.argmax())].action_id, next_state
 
 
-def _episode_utility(metrics):
-    """Balanced discovery utility: reward true hits while penalizing false probes/waits."""
-    return (
-        1.00 * metrics["hits"]
-        - 0.12 * metrics["false_probes"]
-        - 0.18 * metrics["waits"]
-        + 0.40 * int(metrics["null_no_probe"])
-    )
-
-
-def _eval_oof_pairs(model_scenario_pairs, frame_fn, backbone, *, step_cache=None):
-    """Evaluate (member_model, oof_scenario) pairs strictly out-of-fold."""
+def _eval_calibration_pairs(model_scenario_pairs, frame_fn, backbone, *, step_cache=None):
+    """Evaluate the deployed ensemble on common, reserved calibration cases."""
     utility = 0.0
     for member, scenario in model_scenario_pairs:
         ep = scenario.new_episode()
@@ -556,15 +553,15 @@ def _fit_single_member(fit_scenarios, frame_fn, active_backbone, *, seed, use_ba
     return model, before, after, steps_count, len(dagger_demos)
 
 
-def _calibrate_oof_ensemble(ensemble, oof_pairs, frame_fn, backbone, *,
+def _calibrate_ensemble(ensemble, cal_pairs, frame_fn, backbone, *,
                             fusion_grid=(0.5, 1.0, 1.5),
                             stop_grid=(-3.5, -2.75, -2.0, -1.25, -0.5, 0.0),
                             wait_grid=(-1.5, -0.75, -0.25, 0.0, 0.5),
                             step_cache=None):
-    """Calibrate STOP/WAIT & hit fusion strictly on out-of-fold train scenarios."""
+    """Calibrate actual pooled predictions on common, reserved train scenarios."""
     ensemble.eval()
-    static_pairs = [(m, s) for m, s in oof_pairs if s.domain == "kingdoms"]
-    stream_pairs = [(m, s) for m, s in oof_pairs if s.domain == "infil"]
+    static_pairs = [(m, s) for m, s in cal_pairs if s.domain == "kingdoms"]
+    stream_pairs = [(m, s) for m, s in cal_pairs if s.domain == "infil"]
 
     best_fusion, best_static, best_u = fusion_grid[0], stop_grid[-1], -1e9
     for fw in fusion_grid:
@@ -572,7 +569,7 @@ def _calibrate_oof_ensemble(ensemble, oof_pairs, frame_fn, backbone, *,
             ensemble.set_calibration(
                 hit_fusion_weight=fw, stop_bias_static=sb, stop_bias_stream=sb, wait_bias=0.0
             )
-            u = _eval_oof_pairs(static_pairs, frame_fn, backbone, step_cache=step_cache)
+            u = _eval_calibration_pairs(static_pairs, frame_fn, backbone, step_cache=step_cache)
             if u > best_u:
                 best_u, best_fusion, best_static = u, fw, sb
 
@@ -583,7 +580,7 @@ def _calibrate_oof_ensemble(ensemble, oof_pairs, frame_fn, backbone, *,
                 hit_fusion_weight=best_fusion, stop_bias_static=best_static,
                 stop_bias_stream=sb, wait_bias=wb,
             )
-            u = _eval_oof_pairs(stream_pairs, frame_fn, backbone, step_cache=step_cache)
+            u = _eval_calibration_pairs(stream_pairs, frame_fn, backbone, step_cache=step_cache)
             if u > best_su:
                 best_su, best_stream, best_wait = u, sb, wb
 
@@ -596,7 +593,7 @@ def _calibrate_oof_ensemble(ensemble, oof_pairs, frame_fn, backbone, *,
         "stop_bias_static": best_static,
         "stop_bias_stream": best_stream,
         "wait_bias": best_wait,
-        "oof_episodes": len(oof_pairs),
+        "calibration_episodes": len(cal_pairs),
         "cal_utility_static": best_u,
         "cal_utility_stream": best_su,
     }
@@ -607,17 +604,32 @@ def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use
                            fusion_grid=(0.5, 1.0, 1.5),
                            stop_grid=(-3.5, -2.75, -2.0, -1.25, -0.5, 0.0),
                            wait_grid=(-1.5, -0.75, -0.25, 0.0, 0.5)):
-    """Train a k-fold out-of-fold calibrated Set-Attention ensemble strictly on train split."""
-    if cal_per_family is not None:
-        folds = [split_train_calibration(scenarios_by_domain, cal_per_family=cal_per_family)]
+    """Fit members on train-only subsets, then tune deployed ensemble on a shared reserve."""
+    if any(s.split != "train" for group in scenarios_by_domain.values() for s in group):
+        raise ValueError("adapter fit requires train-only scenarios")
+    fit_pool, cal_scenarios = split_train_calibration(
+        scenarios_by_domain, cal_per_family=4 if cal_per_family is None else cal_per_family
+    )
+    # All members must exclude the entire common calibration set. The members
+    # still receive diverse stratified subsets, but no single-member surrogate
+    # is used to set deployment thresholds.
+    if cal_per_family is not None or n_folds == 1:
+        folds = [(fit_pool, [])]
     else:
-        folds = split_train_folds(scenarios_by_domain, n_folds=n_folds)
+        by_domain = {d: [s for s in fit_pool if s.domain == d] for d in scenarios_by_domain}
+        folds = split_train_folds(by_domain, n_folds=n_folds)
+    import hashlib
+    fingerprint = lambda s: hashlib.sha256(repr((s.domain, s.budget, s._items)).encode()).hexdigest()
+    fit_hashes = [fingerprint(s) for s in fit_pool]
+    cal_hashes = [fingerprint(s) for s in cal_scenarios]
+    if (len(set(fit_hashes)) != len(fit_hashes) or len(set(cal_hashes)) != len(cal_hashes)
+            or set(fit_hashes) & set(cal_hashes)):
+        raise ValueError("duplicate or overlapping ensemble populations")
     active_backbone = backbone if use_backbone else None
     step_cache = {}
 
     start = time.monotonic()
     members = []
-    oof_pairs = []
     befores, afters = [], []
     total_steps = 0
     total_dagger = 0
@@ -629,15 +641,15 @@ def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use
             step_cache=step_cache,
         )
         members.append(member)
-        oof_pairs.extend((member, s) for s in oof_scenarios)
         befores.append(before)
         afters.append(after)
         total_steps += opt_steps
         total_dagger += n_dag
 
     ensemble = CalibratedSetEnsemble(members).eval()
-    calibration = _calibrate_oof_ensemble(
-        ensemble, oof_pairs, frame_fn, active_backbone,
+    cal_pairs = [(ensemble, s) for s in cal_scenarios]
+    calibration = _calibrate_ensemble(
+        ensemble, cal_pairs, frame_fn, active_backbone,
         fusion_grid=fusion_grid, stop_grid=stop_grid, wait_grid=wait_grid,
         step_cache=step_cache,
     )
@@ -645,7 +657,13 @@ def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use
         "before": befores[0],
         "after": afters[0],
         "ensemble_members": len(members),
-        "oof_episodes": len(oof_pairs),
+        "calibration_episodes": len(cal_pairs),
+        "calibration_mode": "common-reserve-actual-ensemble",
+        "calibration_population_sha256": hashlib.sha256("".join(cal_hashes).encode()).hexdigest(),
+        "fit_pool_sha256": hashlib.sha256("".join(fit_hashes).encode()).hexdigest(),
+        "calibration_scenario_ids": [s.scenario_id for s in cal_scenarios],
+        "member_fit_scenario_ids": [[s.scenario_id for s in fs] for fs, _ in folds],
+        "utility_weights": UTILITY_WEIGHTS,
         "dagger_trajectories": total_dagger,
         "optimizer_steps": total_steps,
         "calibration": calibration,

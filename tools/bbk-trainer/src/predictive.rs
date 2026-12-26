@@ -1,5 +1,9 @@
 //! Conservative, observation-only movement hypotheses for the offline MoE experiment.
 
+use std::collections::BTreeSet;
+
+use anyhow::ensure;
+use anyhow::Context as _;
 use anyhow::Result;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
@@ -38,8 +42,64 @@ pub(crate) struct Reply {
     pub(crate) selected: usize,
     pub(crate) greedy: usize,
     pub(crate) evaluated_branches: usize,
-    #[serde(default)]
-    pub(crate) evaluated_branch_candidates: Option<usize>,
+    pub(crate) evaluated_branch_ids: Vec<usize>,
+    pub(crate) evaluated_branch_candidates: usize,
+}
+
+/// Verify the exact worker receipt against the projected wire indices and recompute work.
+pub(crate) fn validate_reply(
+    branches: &[Branch],
+    legal: usize,
+    reply: &Reply,
+    exhaustive: bool,
+) -> Result<usize> {
+    ensure!(
+        reply.greedy < legal && reply.selected < legal,
+        "invalid planning choice"
+    );
+    let evaluated: BTreeSet<_> = reply.evaluated_branch_ids.iter().copied().collect();
+    ensure!(
+        evaluated.len() == reply.evaluated_branch_ids.len()
+            && evaluated.len() == reply.evaluated_branches,
+        "duplicate or inconsistent planning branch receipt"
+    );
+    ensure!(
+        evaluated.is_empty() || evaluated.contains(&reply.greedy),
+        "planning without the greedy branch"
+    );
+    ensure!(
+        reply.selected == reply.greedy || evaluated.contains(&reply.selected),
+        "selected action was outside the evaluated movement branches"
+    );
+    if exhaustive {
+        let projected: BTreeSet<_> = branches.iter().map(|branch| branch.root_index).collect();
+        let expected = if projected.contains(&reply.greedy) {
+            projected
+        } else {
+            BTreeSet::new()
+        };
+        ensure!(
+            evaluated == expected,
+            "exhaustive worker omitted a planning branch"
+        );
+    }
+    let count = evaluated
+        .into_iter()
+        .map(|id| {
+            branches
+                .iter()
+                .find(|branch| branch.root_index == id)
+                .map(|branch| branch.candidate_count)
+                .context("unknown evaluated planning branch")
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum::<usize>();
+    ensure!(
+        count == reply.evaluated_branch_candidates,
+        "invalid planning candidate receipt"
+    );
+    Ok(count)
 }
 
 /// Hypothesize only a same-turn adjacent move with no known entry hazard.
@@ -151,7 +211,7 @@ pub(crate) fn branches(
             root_index,
             request: serde_json::to_value(request)?,
             productive,
-            candidate_count: options.len(),
+            candidate_count: order.len(),
         });
         if result.len() == 4 {
             break;
@@ -169,6 +229,68 @@ mod tests {
     use super::*;
     use crate::bbk::perspective;
     use crate::bbk::GameState;
+
+    #[test]
+    fn receipt_binds_evaluated_branch_ids_and_candidate_counts() {
+        let branches = [
+            Branch {
+                root_index: 0,
+                request: serde_json::Value::Null,
+                productive: vec![],
+                candidate_count: 5,
+            },
+            Branch {
+                root_index: 2,
+                request: serde_json::Value::Null,
+                productive: vec![],
+                candidate_count: 7,
+            },
+            Branch {
+                root_index: 3,
+                request: serde_json::Value::Null,
+                productive: vec![],
+                candidate_count: 4,
+            },
+        ];
+        let mut reply = Reply {
+            selected: 2,
+            greedy: 0,
+            evaluated_branches: 2,
+            evaluated_branch_ids: vec![0, 2],
+            evaluated_branch_candidates: 12,
+        };
+        assert_eq!(validate_reply(&branches, 5, &reply, false).unwrap(), 12);
+        assert!(validate_reply(&branches, 5, &reply, true).is_err());
+        reply.evaluated_branch_ids = vec![0, 2, 3];
+        reply.evaluated_branches = 3;
+        reply.evaluated_branch_candidates = 16;
+        assert_eq!(validate_reply(&branches, 5, &reply, true).unwrap(), 16);
+        reply.evaluated_branch_ids = vec![0, 2];
+        reply.evaluated_branches = 2;
+        reply.evaluated_branch_candidates = 11;
+        assert!(validate_reply(&branches, 5, &reply, false).is_err());
+        reply.evaluated_branch_candidates = 12;
+        reply.evaluated_branch_ids = vec![0, 0];
+        assert!(validate_reply(&branches, 5, &reply, false).is_err());
+        reply.evaluated_branch_ids = vec![0, 4];
+        assert!(validate_reply(&branches, 5, &reply, false).is_err());
+        reply.evaluated_branch_ids = vec![0, 2];
+        reply.selected = 3;
+        assert!(validate_reply(&branches, 5, &reply, false).is_err());
+        reply.selected = 0;
+        reply.evaluated_branch_ids = vec![2];
+        reply.evaluated_branches = 1;
+        reply.evaluated_branch_candidates = 7;
+        assert!(validate_reply(&branches, 5, &reply, false).is_err());
+        reply.evaluated_branch_ids.clear();
+        reply.evaluated_branches = 0;
+        reply.evaluated_branch_candidates = 0;
+        assert_eq!(validate_reply(&branches, 5, &reply, false).unwrap(), 0);
+        assert!(validate_reply(&branches, 5, &reply, true).is_err());
+        reply.greedy = 1;
+        reply.selected = 1;
+        assert_eq!(validate_reply(&branches, 5, &reply, true).unwrap(), 0);
+    }
 
     #[test]
     fn projected_move_spends_ap_without_revealing_cells_or_contacts() {

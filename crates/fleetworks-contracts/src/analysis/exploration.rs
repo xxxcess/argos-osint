@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::AnalysisRun;
+use super::ExplorationRoadmap;
 use super::Lens;
 use super::ProfileColumn;
 use super::PublishedProduct;
@@ -38,6 +39,9 @@ pub struct PairGrid {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ExplorationContext {
+    /// Bounded admission at selection time. Absent for older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::adaptive::Admission>,
     pub source_title: String,
     pub profile_job_id: String,
     pub observed_fields: Vec<ProfileColumn>,
@@ -57,6 +61,9 @@ pub struct ExplorationContext {
     /// Exact selector provenance when recorded during admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_receipt: Option<SelectionReceipt>,
+    /// Saved for runs admitted by the roadmap-aware companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<ExplorationRoadmap>,
 }
 
 impl ExplorationContext {
@@ -70,6 +77,7 @@ impl ExplorationContext {
         selection_reason: String,
     ) -> Self {
         Self {
+            admission: None,
             source_title,
             profile_job_id,
             observed_fields,
@@ -81,6 +89,7 @@ impl ExplorationContext {
             policy_version: "rule-based-v1".to_owned(),
             previous_job_id: None,
             selection_receipt: None,
+            roadmap: None,
         }
     }
 }

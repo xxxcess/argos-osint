@@ -20,6 +20,18 @@ from sampled_policy import batch, forward, LENSES, WIDTH
 
 PARTITIONS = {'train': 80_000, 'calibration': 10_000, 'test': 10_000}
 FROZEN_SEEDS = (42, 137, 2026, 4099, 98231)
+MIN_LENS_COVERAGE_NUMERATOR = 7
+MIN_LENS_COVERAGE_DENOMINATOR = 10
+# Predeclare matched-budget optimizer arms. All use the same balanced draws,
+# initialization, labels, architecture and 400 updates per seed.
+OPTIMIZER_ARMS = (
+    ('legacy_adam', False, 0.0),
+    ('cosine_adam', True, 0.0),
+    ('constant_adamw', False, 2e-3),
+    ('cosine_adamw', True, 2e-3),
+)
+MARGINS = ('fixed', 'moderate_tail', 'tail')
+
 
 
 def parse_seeds(raw):
@@ -63,8 +75,8 @@ def read(path):
     return data, digest.hexdigest()
 
 
-def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3):
-    """Deterministic cosine AdamW on binary cross entropy with an explicit predeclared seed."""
+def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3, cosine_lr=True):
+    """Deterministic matched-budget Adam/AdamW with an explicit predeclared seed."""
     rng = np.random.default_rng(seed)
     data = batch(train_cases)
     groups = []
@@ -95,7 +107,8 @@ def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3):
         scores, grads = forward(params, sample, train=True)
         if not np.isfinite(scores).all():
             raise ValueError('nonfinite training logits')
-        lr = 0.0015 + 0.5 * (0.015 - 0.0015) * (1.0 + math.cos(math.pi * step / total_steps))
+        lr = (0.0015 + 0.5 * (0.015 - 0.0015) * (1.0 + math.cos(math.pi * step / total_steps))
+              if cosine_lr else .012)
         for name, grad in grads.items():
             first[name] = .9 * first[name] + .1 * grad
             second[name] = .999 * second[name] + .001 * grad**2
@@ -106,7 +119,7 @@ def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3):
     return params
 
 
-def calibrate_thresholds(logits, cal_batch):
+def calibrate_thresholds(logits, cal_batch, *, margin_type='tail'):
     """Select conservative per-lens abstention thresholds with tail-spread and sample-size margin."""
     thresholds = []
     for i in range(len(LENSES)):
@@ -116,7 +129,14 @@ def calibrate_thresholds(logits, cal_batch):
         neg_max = float(negatives.max())
         neg_p95 = float(np.percentile(negatives, 95))
         tail_spread = max(0.0, neg_max - neg_p95)
-        margin = max(0.5, 0.35 * tail_spread + 1.5 / math.sqrt(len(negatives)))
+        if margin_type == 'fixed':
+            margin = .5
+        elif margin_type == 'moderate_tail':
+            margin = max(.5, .15 * tail_spread + 1.0 / math.sqrt(len(negatives)))
+        elif margin_type == 'tail':
+            margin = max(.5, .35 * tail_spread + 1.5 / math.sqrt(len(negatives)))
+        else:
+            raise ValueError('unknown margin type')
         thresholds.append(max(1.0, neg_max + margin))
     return thresholds
 
@@ -145,11 +165,86 @@ def evaluate(cases, scores, threshold):
                 abstained=len(cases) - sum(useful) - unsupported), list(probes.values())
 
 
-def gates(result, probes, threshold):
+def gates(result, probes, threshold, available_by_lens):
+    lens_coverage = all(
+        available_by_lens[lens] > 0
+        and useful * MIN_LENS_COVERAGE_DENOMINATOR >=
+        available_by_lens[lens] * MIN_LENS_COVERAGE_NUMERATOR
+        for lens, useful in zip(LENSES, result['useful'], strict=True)
+    )
     return dict(zero_unsupported=result['unsupported'] == 0,
+                per_lens_coverage=lens_coverage,
                 both_lenses=min(result['useful']) >= 10,
                 coverage=sum(result['useful']) >= .70 * result['available'],
                 probe_coverage=len(probes) == 4, threshold=all(1 <= value <= 20 for value in threshold))
+
+
+
+def calibration_report(cases, logits, threshold):
+    result, probes = evaluate(cases, logits, threshold)
+    by_lens = Counter(e['input']['fields']['lens'] for case in cases
+                      for e in case['examples'] if e['useful'])
+    return dict(test=result, conditional_test_selection={
+        lens: dict(useful=useful, available=by_lens[lens])
+        for lens, useful in zip(LENSES, result['useful'], strict=True)},
+        checks=gates(result, probes, threshold, by_lens))
+
+
+def calibration_key(arm):
+    """Order by held-aside calibration safety, then worst-lens coverage.
+    Test rows and test decisions must never be passed into this function.
+    """
+    reports = [*arm['cross_calibration'], arm['full_calibration']]
+    unsupported = sum(r['test']['unsupported'] for r in reports)
+    min_recall = min(
+        c['useful'] / c['available'] if c['available'] else 0.0
+        for r in reports for c in r['conditional_test_selection'].values())
+    qualified = all(all(r['checks'].values()) for r in reports)
+    return (not qualified, unsupported, -min_recall,
+            -sum(sum(r['test']['useful']) for r in reports),
+            sum(arm['threshold']))
+
+
+def calibration_folds(cases):
+    # Partition by deterministic hash of case ID, not proposal or lens.
+    # Keeping all proposals from a row in the same fold prevents leakage.
+    folds = [[], []]
+    for case in cases:
+        fold = hashlib.sha256(f"sampled-calibration-v1/{case['seed']}".encode()).digest()[0] % 2
+        folds[fold].append(case)
+    if not all(folds):
+        raise ValueError('empty calibration fold')
+    return folds
+
+
+def select_calibrated_arm(targets, cases, seed, cal):
+    """Matched optimizer and threshold ablation on calibration only.
+    Both fold transfers are measured; the selected threshold is then fit on
+    all calibration data. Keep every arm receipt, even when no one passes.
+    """
+    folds = calibration_folds(cases)
+    fold_batches = [batch(rows) for rows in folds]
+    arms = []
+    trained = {}
+    for name, cosine_lr, weight_decay in OPTIMIZER_ARMS:
+        params = fit_seeded(targets, seed=seed, batch_size=2048,
+                            cosine_lr=cosine_lr, weight_decay=weight_decay)
+        trained[name] = params
+        logits = forward(params, cal)
+        fold_logits = [forward(params, b) for b in fold_batches]
+        for margin_type in MARGINS:
+            threshold = calibrate_thresholds(logits, cal, margin_type=margin_type)
+            cross = []
+            for fit_fold in (0, 1):
+                check_fold = 1 - fit_fold
+                cut = calibrate_thresholds(fold_logits[fit_fold], fold_batches[fit_fold],
+                                           margin_type=margin_type)
+                cross.append(calibration_report(folds[check_fold], fold_logits[check_fold], cut))
+            arms.append(dict(optimizer=name, margin=margin_type, threshold=threshold,
+                             cross_calibration=cross,
+                             full_calibration=calibration_report(cases, logits, threshold)))
+    winner = min(arms, key=calibration_key)
+    return trained[winner['optimizer']], winner['threshold'], winner, arms
 
 
 def write(path, payload):
@@ -180,28 +275,37 @@ def training_targets(cases):
 
 
 def fit_one_seed(path, seed_out, trainer, data, digest, targets, ambiguous, counts,
-                 cal, test_batch, available_by_lens, seed):
+                 cal, test_batch, available_by_lens, seed, admission=None):
     seed_out.mkdir(parents=True, exist_ok=True)
-    params = fit_seeded(targets, seed=seed, batch_size=2048)
-    logits = forward(params, cal)
-    threshold = calibrate_thresholds(logits, cal)
+    params, threshold, chosen, arms = select_calibrated_arm(
+        targets, data['calibration'], seed, cal)
+    write(seed_out / 'calibration-ablation.json', dict(
+        selected=dict(optimizer=chosen['optimizer'], margin=chosen['margin']),
+        all_arms=arms, steps_per_optimizer=400, total_fitting_steps=400 * len(OPTIMIZER_ARMS)))
     # This file has no runtime schema and cannot be selected in Embedded.
     frozen = dict(generator=VERSION, seed=seed, fixtures_sha256=digest, threshold=threshold,
                   parameters={key: value.tolist() for key, value in params.items()})
     checkpoint = write(seed_out / 'research.json', frozen)
     result, probes = evaluate(data['test'], forward(params, test_batch), threshold)
-    checks = gates(result, probes, threshold)
+    checks = gates(result, probes, threshold, available_by_lens)
+    checks['cross_calibration_safety'] = (
+        all(r['test']['unsupported'] == 0 for r in chosen['cross_calibration'])
+        and chosen['full_calibration']['test']['unsupported'] == 0)
     conditional = {}
     for lens, useful in zip(LENSES, result['useful'], strict=True):
         available = available_by_lens[lens]
         conditional[lens] = dict(useful=useful, available=available,
                                  recall=useful / available if available else None)
+    with_admission(conditional, admission)
     report = dict(generator=VERSION, seed=seed, partitions=PARTITIONS, fixtures_sha256=digest,
                   research_sha256=checkpoint, threshold=threshold, test=result,
                   ambiguous_training_positives=ambiguous,
                   training_cases_with_proposals=sum(bool(c['examples']) for c in data['train']),
                   training_examples={f'{lens}_{ok}': n for (lens, ok), n in sorted(counts.items())},
-                  conditional_test_selection=conditional, checks=checks, qualified=False)
+                  conditional_test_selection=conditional, checks=checks, qualified=False,
+                  selected_calibration_arm=dict(optimizer=chosen['optimizer'], margin=chosen['margin']),
+                  calibration_cross=chosen['cross_calibration'],
+                  calibration_full=chosen['full_calibration'])
     if all(checks.values()):
         artifact = dict(schema='profile-bottom-k-v2', sample_rows=256, fixtures_sha256=digest,
                         training_cases=len(data['train']), held_out_cases=len(data['test']),
@@ -213,10 +317,13 @@ def fit_one_seed(path, seed_out, trainer, data, digest, targets, ambiguous, coun
         pending = seed_out / 'validating.json'
         try:
             candidate = write(pending, artifact)
-            subprocess.run([trainer, 'validate-sampled-policy', '--input', pending,
-                            '--replay', path], check=True)
-            pending.rename(seed_out / 'candidate.json')
-            report.update(qualified=True, candidate_sha256=candidate)
+            replay = subprocess.run([trainer, 'validate-sampled-policy', '--input', pending,
+                                     '--replay', path], capture_output=True, text=True)
+            (seed_out / 'native-replay.txt').write_text(replay.stdout + replay.stderr)
+            report['checks']['native_replay'] = replay.returncode == 0
+            if replay.returncode == 0:
+                pending.rename(seed_out / 'candidate.json')
+                report.update(qualified=True, candidate_sha256=candidate)
         finally:
             pending.unlink(missing_ok=True)
     return report
@@ -234,7 +341,41 @@ def summarize_seed_runs(seed_runs):
     )
 
 
-def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
+def admission_context(path, digest, available_by_lens):
+    if path is None:
+        return None
+    receipt = json.loads(path.read_text())
+    if (receipt['schema'] != 'synthetic-sampled-admission-v1'
+            or receipt['fixtures_sha256'] != digest or receipt['partitions'] != PARTITIONS):
+        raise ValueError('admission report does not match corpus')
+    result = receipt['denominators']['test']
+    for lens in LENSES:
+        r = result[lens]
+        oracle = r['oracle_opportunities']
+        encoded = r['matching_encoded_proposals']
+        verified = r['matching_verified_proposals']
+        if not (0 <= verified <= encoded <= oracle and verified == available_by_lens[lens]):
+            raise ValueError(f'admission denominator mismatch: {lens}')
+    return result
+
+
+def with_admission(conditional, admission):
+    if admission is None:
+        return
+    for lens in LENSES:
+        row = conditional[lens]
+        oracle = admission[lens]['oracle_opportunities']
+        encoded = admission[lens]['matching_encoded_proposals']
+        verified = admission[lens]['matching_verified_proposals']
+        row.update(oracle_opportunities=oracle, matching_encoded_proposals=encoded,
+                   matching_verified_proposals=verified,
+                   missing_admitted_roles=oracle-encoded,
+                   matching_roles_not_verified=encoded-verified,
+                   matched_verified_but_not_selected=verified-row['useful'],
+                   end_to_end_oracle_recall=row['useful']/oracle if oracle else None)
+
+
+def train(path, out, trainer, *, seeds=FROZEN_SEEDS, admission_report=None):
     seeds = tuple(seeds)
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError('seeds must be a non-empty sequence of unique integers')
@@ -247,12 +388,13 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
     test_batch = batch(data['test'])
     available_by_lens = Counter(e['input']['fields']['lens'] for case in data['test']
                                 for e in case['examples'] if e['useful'])
+    admission = admission_context(admission_report, digest, available_by_lens)
 
     if len(seeds) == 1:
         seed = seeds[0]
         report = fit_one_seed(
             path, out, trainer, data, digest, targets, ambiguous, counts,
-            cal, test_batch, available_by_lens, seed,
+            cal, test_batch, available_by_lens, seed, admission,
         )
         seed_run = dict(
             seed=seed,
@@ -261,6 +403,7 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
             threshold=report['threshold'],
             test=report['test'],
             conditional_test_selection=report['conditional_test_selection'],
+            selected_calibration_arm=report['selected_calibration_arm'],
             checks=report['checks'],
             qualified=report['qualified'],
         )
@@ -273,6 +416,14 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
             seed_summary=summarize_seed_runs([seed_run]),
             seed_runs=[seed_run],
         )
+        # A one-seed smoke may show a locally qualifying fit, but is not the
+        # frozen-seed promotion screen. Retain its receipt, not a promotable root.
+        report['frozen_seeds_qualified'] = False
+        candidate = out / 'candidate.json'
+        if candidate.exists():
+            candidate.rename(out / 'validated-smoke-candidate.json')
+        report.pop('candidate_sha256', None)
+        report['qualified'] = False
         write(out / 'qualification.json', report)
         print(json.dumps(report))
         return report
@@ -283,7 +434,7 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
         seed_dir = out / f'seed-{seed}'
         seed_report = fit_one_seed(
             path, seed_dir, trainer, data, digest, targets, ambiguous, counts,
-            cal, test_batch, available_by_lens, seed,
+            cal, test_batch, available_by_lens, seed, admission,
         )
         write(seed_dir / 'qualification.json', seed_report)
         seed_reports.append((seed, seed_dir, seed_report))
@@ -294,19 +445,26 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
             threshold=seed_report['threshold'],
             test=seed_report['test'],
             conditional_test_selection=seed_report['conditional_test_selection'],
+            selected_calibration_arm=seed_report['selected_calibration_arm'],
             checks=seed_report['checks'],
             qualified=seed_report['qualified'],
         ))
 
+    # Do not pick a seed after looking at the held-out labels. The frozen
+    # protocol fixes the primary to 42; explicit custom seeds remain research.
     primary_seed, primary_dir, primary_report = next(
-        (item for item in seed_reports if item[2]['qualified']),
+        (item for item in seed_reports if item[0] == FROZEN_SEEDS[0]),
         seed_reports[0],
     )
     shutil.copyfile(primary_dir / 'research.json', out / 'research.json')
-    if primary_report['qualified'] and (primary_dir / 'candidate.json').exists():
-        shutil.copyfile(primary_dir / 'candidate.json', out / 'candidate.json')
-
+    shutil.copyfile(primary_dir / 'calibration-ablation.json', out / 'calibration-ablation.json')
     qualified_seeds = [run['seed'] for run in seed_runs if run['qualified']]
+    frozen_seeds_qualified = (
+        set(seeds) == set(FROZEN_SEEDS)
+        and len(qualified_seeds) == len(FROZEN_SEEDS)
+    )
+    if frozen_seeds_qualified and primary_report['qualified']:
+        shutil.copyfile(primary_dir / 'candidate.json', out / 'candidate.json')
     report = dict(
         primary_report,
         seeds=list(seeds),
@@ -314,9 +472,14 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS):
         primary_seed=primary_seed,
         qualified_seeds=qualified_seeds,
         all_seeds_qualified=len(qualified_seeds) == len(seeds),
+        frozen_seeds_qualified=frozen_seeds_qualified,
+        qualified=frozen_seeds_qualified,
         seed_summary=summarize_seed_runs(seed_runs),
         seed_runs=seed_runs,
     )
+    if not frozen_seeds_qualified:
+        # A valid single fit is not an authorized root candidate.
+        report.pop('candidate_sha256', None)
     write(out / 'qualification.json', report)
     print(json.dumps(report))
     return report
@@ -327,6 +490,8 @@ if __name__ == '__main__':
     parser.add_argument('--trainer', type=Path, required=True)
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--admission-report', type=Path,
+                        help='Reconcile exact-corpus admission receipt with test labels')
     parser.add_argument(
         '--seeds',
         default=','.join(str(seed) for seed in FROZEN_SEEDS),
@@ -339,4 +504,5 @@ if __name__ == '__main__':
     )
     args = parser.parse_args()
     selected_seeds = (FROZEN_SEEDS[0],) if args.single_seed else parse_seeds(args.seeds)
-    train(args.cases, args.out, args.trainer, seeds=selected_seeds)
+    train(args.cases, args.out, args.trainer, seeds=selected_seeds,
+          admission_report=args.admission_report)

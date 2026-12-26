@@ -405,6 +405,10 @@ def main():
                           for domain, results in domains.items()}
     receipt["report_sha256"] = sha256(path)
     print("BBK_TWO_LABS_RECEIPT " + json.dumps(receipt, separators=(",", ":"), allow_nan=False))
+    # Separate architecture and STOP/WAIT effects on fresh and shifted cases.
+    from two_labs_controlled import run_controlled
+    run_controlled(args, original, model_map["semantic_trained_moe"], observation_frame,
+                   summary, paired, evaluate, digest)
 
 
 if __name__ == "__main__":

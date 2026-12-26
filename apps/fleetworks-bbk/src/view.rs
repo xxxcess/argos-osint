@@ -470,14 +470,9 @@ fn setup(state: &State, compact: bool) -> El {
         )
         .child(
             controls()
-                .child(
-                    col()
-                        .gap(4.)
-                        .child(note("Learned opponents are unavailable offline."))
-                        .child(note(
-                            "Set the controller for each turn slot before starting.",
-                        )),
-                )
+                .child(note(
+                    "Set the controller for each turn slot before starting.",
+                ))
                 .child(rune::el().grow(1.))
                 .child(
                     primary("start", "Start Classic", Glyph::Play, |s, tx| {

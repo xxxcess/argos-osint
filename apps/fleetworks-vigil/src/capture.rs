@@ -3,6 +3,16 @@
 use std::path::Path;
 
 use anyhow::{ensure, Result};
+use fleetworks_contracts::evidence::{
+    EvidenceCoverage, EvidenceCutoff, EvidenceMetadata, EvidenceProducer, VerificationState,
+};
+use fleetworks_contracts::watch::intelligence::{
+    Band, BaselineReceipt, BehaviorReceipt, BehaviorState, CorrelationClass, CorrelationReason,
+    CorrelationReceipt, Coverage, Domain, IntelligenceFrame, Measurement, Metric,
+};
+use fleetworks_contracts::watch::sources::{
+    SourceAvailability, SourceCatalog, SourceKind, SourceSelection,
+};
 use fleetworks_contracts::watch::{
     Action, Decision, Hour, Kind, Observation, Snapshot, WindowReply,
 };
@@ -114,6 +124,140 @@ fn populated_traffic(state: &mut WatchState) {
         .collect();
 }
 
+fn intelligence_fixture(state: &mut WatchState, partial: bool) {
+    let snapshot = &mut state.reply.as_mut().unwrap().snapshot;
+    let at = 1_730_000_005_000;
+    let sources = SourceSelection {
+        file_metadata: true,
+        interfaces: !partial,
+        ..SourceSelection::default()
+    };
+    let mut catalog = SourceCatalog::new(
+        &[
+            SourceKind::FileMetadata,
+            SourceKind::FileHashes,
+            SourceKind::FileHosts,
+            SourceKind::Interfaces,
+            SourceKind::RegisteredRequests,
+        ],
+        sources,
+    );
+    catalog.record(SourceKind::FileMetadata, SourceAvailability::Present, at, 0);
+    if !partial {
+        catalog.record(SourceKind::Interfaces, SourceAvailability::Present, at, 0);
+    }
+    let anchor = if partial { 21 } else { 22 };
+    let cutoff = EvidenceCutoff::new(at, anchor);
+    let coverage = EvidenceCoverage::new(1, 0, 0, 0);
+    let behavior = |domain, scope: &str, id, metric, rate, upper| BehaviorReceipt {
+        domain,
+        subject_id: format!("fixture-{id}"),
+        label: scope.into(),
+        from_ms: at - 5000,
+        through_ms: at,
+        state: BehaviorState::Elevated,
+        measurements: vec![Measurement {
+            metric,
+            count: 1,
+            rate,
+            band: Some(Band {
+                lower: 0,
+                center: upper / 2,
+                upper,
+            }),
+        }],
+        baseline: BaselineReceipt {
+            definition: "fixture-band-v1".into(),
+            prior_intervals: 8,
+            required_intervals: 6,
+            since_ms: Some(at - 45_000),
+            age_ms: Some(5000),
+            observation_ids: vec![],
+        },
+        observation_ids: vec![id],
+        metadata: EvidenceMetadata::new(
+            "fixture-behavior-v1",
+            EvidenceProducer::Statistical,
+            cutoff,
+            coverage,
+        ),
+    };
+    let mut receipts = vec![behavior(
+        Domain::Files,
+        "Selected Workstation folder",
+        20,
+        Metric::RevisionsPerMinute,
+        12,
+        8,
+    )];
+    snapshot.observations[0].source = Some(SourceKind::FileMetadata);
+    if !partial {
+        receipts.push(behavior(
+            Domain::Network,
+            "lan0",
+            22,
+            Metric::BytesSentPerSecond,
+            2560,
+            900,
+        ));
+        snapshot.observations.push(Observation {
+            id: 22,
+            at_ms: at,
+            kind: Kind::Interface,
+            source: Some(SourceKind::Interfaces),
+            subject: "lan0".into(),
+            sent: 12_800,
+            duration_ms: 5000,
+            ..Observation::default()
+        });
+        snapshot.hours.push(Hour {
+            start_ms: TRAFFIC_HOUR,
+            subject: "lan0".into(),
+            sent: 12_800,
+            duration_ms: 5000,
+            samples: 1,
+            ..Hour::default()
+        });
+    }
+    let reason = if partial {
+        CorrelationReason::MissingNetworkCoverage
+    } else {
+        CorrelationReason::NoSharedAttribution
+    };
+    let frame = IntelligenceFrame {
+        epoch: 1,
+        file_coverage: Coverage::Present,
+        network_coverage: if partial {
+            Coverage::Disabled
+        } else {
+            Coverage::Present
+        },
+        behavior: receipts,
+        correlation: CorrelationReceipt {
+            class: CorrelationClass::Uncertain,
+            reason,
+            file_observation_ids: vec![20],
+            network_observation_ids: if partial { vec![] } else { vec![22] },
+            metadata: EvidenceMetadata::new(
+                "fixture-correlation-v1",
+                EvidenceProducer::Deterministic,
+                cutoff,
+                coverage,
+            )
+            .with_verification(VerificationState::Unresolved, reason.label()),
+        },
+    };
+    snapshot.observations.last_mut().unwrap().intelligence = Some(frame.clone());
+    snapshot.enabled = true;
+    snapshot.status = "Monitoring · 5 s samples".into();
+    snapshot.source_catalog = Some(catalog);
+    snapshot.intelligence = Some(frame);
+    state.reply.as_mut().unwrap().owned = true;
+    if state.screen == Screen::Graph {
+        state.selected = Some(anchor);
+    }
+}
+
 fn add_discovery_fixture(state: &mut WatchState) {
     let records = &mut state.reply.as_mut().unwrap().snapshot.observations;
     let start = 1_730_000_005_000;
@@ -209,14 +353,27 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
         ("studio-discovery", Screen::Patterns),
+        ("studio-atlas", Screen::Patterns),
+        ("studio-pulse", Screen::Patterns),
+        ("studio-frontier", Screen::Patterns),
+        ("studio-synthesis", Screen::Patterns),
         ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
+        ("file-behavior", Screen::Files),
+        ("network-behavior", Screen::Network),
+        ("evidence-correlation", Screen::Graph),
+        ("partial-coverage", Screen::Current),
     ] {
         if review_only && name == "network-sampled" {
             continue;
         }
-        for &size in sizes {
+        let intelligence = matches!(
+            name,
+            "file-behavior" | "network-behavior" | "evidence-correlation" | "partial-coverage"
+        );
+        let extra = intelligence.then_some("1024x768");
+        for size in sizes.iter().copied().chain(extra) {
             let stem = directory.join(format!("vigil-{name}-{size}"));
             let mut state = if name == "offline" {
                 WatchState::for_workspace("default")?
@@ -233,7 +390,17 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                 "scope" => state.confirmation = Some(Confirm::Scope),
                 "network-sampled" => add_traffic_fixture(&mut state),
                 "network-populated" => populated_traffic(&mut state),
-                "studio-discovery" => add_discovery_fixture(&mut state),
+                _ if intelligence => intelligence_fixture(&mut state, name == "partial-coverage"),
+                scene if screen == Screen::Patterns => {
+                    use view::products::Product;
+                    add_discovery_fixture(&mut state);
+                    state.studio.product = match scene {
+                        "studio-atlas" => Product::Atlas,
+                        "studio-pulse" => Product::Pulse,
+                        "studio-frontier" => Product::Frontier,
+                        _ => Product::Synthesis,
+                    };
+                }
                 _ => {}
             }
             App::new(spec())
@@ -582,6 +749,80 @@ mod tests {
     }
 
     #[test]
+    fn products_keep_review_explicit_and_stop_separate_from_monitoring() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = fixture(Screen::Patterns);
+            add_discovery_fixture(&mut state);
+            let snapshot = &mut state.reply.as_mut().unwrap().snapshot;
+            snapshot.enabled = true;
+            snapshot.session_after_id = Some(21);
+            let mut rt = Runtime::new(state, view::view, size, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let mut time = 0.0;
+            let mut tap = |rt: &mut Runtime<WatchState>, key: &str| {
+                rt.update(|_, tx| tx.scroll_into_view(key));
+                time += 0.1;
+                rt.frame(time);
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                time += 0.1;
+                rt.frame(time);
+            };
+            tap(&mut rt, "watch-atlas");
+            assert!(rt.find("watch-edge-25").is_none());
+            tap(&mut rt, "watch-edge-21");
+            assert!(rt.find("watch-edge-source-21").is_some());
+            tap(&mut rt, "watch-pulse");
+            assert!(rt.find("watch-interval-26").is_some());
+            tap(&mut rt, "watch-frontier");
+            assert!(rt.find("watch-proposal-21-ReviewJob").is_none());
+            tap(&mut rt, "watch-proposal-22-Destination");
+            assert_eq!(rt.state.selected, Some(22));
+            assert!(rt.find("watch-run-proposal").is_some());
+            assert!(!rt.state.pending);
+            tap(&mut rt, "watch-back");
+            tap(&mut rt, "watch-stop-exploration");
+            assert!(rt.find("watch-proposal-22-Destination").is_none());
+            assert!(rt.find("watch-new-exploration").is_some());
+            tap(&mut rt, "watch-synthesis");
+            assert!(rt.find("watch-synthesis-brief").is_some());
+            assert!(rt.state.reply.as_ref().unwrap().snapshot.enabled);
+            assert!(!rt.state.pending);
+            assert!(rt.state.confirmation.is_none());
+        }
+    }
+
+    #[test]
+    fn monitoring_source_changes_invalidate_product_review_but_new_samples_do_not() {
+        use view::products::Product;
+
+        let mut state = fixture(Screen::Patterns);
+        intelligence_fixture(&mut state, false);
+        state.studio.product = Product::Frontier;
+
+        let mut unchanged = fixture(Screen::Patterns);
+        intelligence_fixture(&mut unchanged, false);
+        let mut reply = unchanged.reply.take().unwrap();
+        reply.snapshot.source_catalog.as_mut().unwrap().record(
+            SourceKind::Interfaces,
+            SourceAvailability::Present,
+            1_730_000_010_000,
+            0,
+        );
+        state.accept(Instant::now(), reply);
+        assert!(state.studio.product == Product::Frontier);
+
+        let mut changed = fixture(Screen::Patterns);
+        intelligence_fixture(&mut changed, true);
+        state.accept(Instant::now(), changed.reply.take().unwrap());
+        assert!(state.studio.product == Product::Synthesis);
+        assert!(state.reply.as_ref().unwrap().snapshot.enabled);
+        assert!(!state.pending);
+    }
+
+    #[test]
     fn active_session_exposes_only_stop_and_requires_ownership() {
         let mut state = fixture(Screen::Current);
         let reply = state.reply.as_mut().unwrap();
@@ -606,6 +847,65 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.find("watch-stop").is_none());
         assert!(rt.find("watch-start").is_none());
+    }
+
+    #[test]
+    fn changing_scoped_sources_requires_confirmation_and_preserves_other_choices() {
+        let mut state = fixture(Screen::Current);
+        intelligence_fixture(&mut state, false);
+        state.review_sources("watch-review-sources", &mut rune::Tx::default());
+        assert!(matches!(state.confirmation, Some(Confirm::Sources { .. })));
+        assert!(state.source_draft.file_metadata && state.source_draft.interfaces);
+        assert!(!state.source_draft.file_hashes && !state.source_draft.file_hosts);
+        state.toggle_source(SourceKind::FileMetadata);
+        assert!(state.can_confirm());
+        let snapshot = &state.reply.as_ref().unwrap().snapshot;
+        assert!(
+            snapshot
+                .source_catalog
+                .as_ref()
+                .unwrap()
+                .selection()
+                .file_metadata
+        );
+        assert!(snapshot.enabled);
+        let mut runtime = Runtime::new(state, view::view, (1024.0, 768.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.update(WatchState::back);
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime
+                .elements()
+                .iter()
+                .filter(|element| {
+                    element.key.as_deref() == Some("watch-review-sources") && element.focused
+                })
+                .count(),
+            1,
+        );
+    }
+
+    #[test]
+    fn partial_coverage_retains_the_available_detector() {
+        let mut state = fixture(Screen::Files);
+        intelligence_fixture(&mut state, true);
+        let snapshot = &state.reply.as_ref().unwrap().snapshot;
+        let frame = snapshot.intelligence.as_ref().unwrap();
+        assert_eq!(frame.network_coverage, Coverage::Disabled);
+        assert_eq!(frame.correlation.class, CorrelationClass::Uncertain);
+        let mut runtime = Runtime::new(state, view::view, (1024.0, 768.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("File behavior"));
+        assert!(tree.contains("File revisions per minute"));
+        assert!(tree.contains("Review observations"));
+        runtime.update(|state, tx| state.open(Screen::Current, None, tx));
+        runtime.frame(0.2);
+        let overview = runtime.accessibility_json().to_string();
+        assert!(overview.contains("File behavior · Above the observed band"));
+        assert!(overview.contains("Review observation #20"));
+        assert!(overview.contains("Comparable network measurements are unavailable"));
     }
 
     #[test]

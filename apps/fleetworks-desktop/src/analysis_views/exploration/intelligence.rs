@@ -398,6 +398,7 @@ fn review_next(state: &mut State, tx: &mut Tx) {
         ))
     });
     if let Some(exploration) = &mut state.analysis.exploration {
+        exploration.studio.reviewing_frontier = false;
         exploration.studio.return_to_roadmap = return_to_roadmap;
         exploration.studio.intelligence_panel = None;
         exploration.studio.lesson = StudioLesson::NextLens;
@@ -736,6 +737,7 @@ fn edge_detail(
 pub(super) fn return_from_review(state: &mut State, tx: &mut Tx) {
     if let Some(exploration) = &mut state.analysis.exploration {
         exploration.studio.return_to_roadmap = false;
+        exploration.studio.reviewing_frontier = false;
         exploration.studio.lesson = StudioLesson::Result;
         exploration.studio.intelligence_panel = Some(ExplorationPanel::Roadmap);
         focus_control(tx, REVIEW);

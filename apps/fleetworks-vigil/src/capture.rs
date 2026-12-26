@@ -258,6 +258,46 @@ fn intelligence_fixture(state: &mut WatchState, partial: bool) {
     }
 }
 
+fn add_discovery_fixture(state: &mut WatchState) {
+    let records = &mut state.reply.as_mut().unwrap().snapshot.observations;
+    let start = 1_730_000_005_000;
+    for (id, minutes, kind, host, subject) in [
+        (
+            22,
+            10,
+            Kind::Request,
+            Some("example.invalid"),
+            "Sync attempt",
+        ),
+        (
+            23,
+            20,
+            Kind::Request,
+            Some("other.invalid"),
+            "Catalog attempt",
+        ),
+        (24, 20, Kind::Request, None, "Unattributed send"),
+        (
+            25,
+            30,
+            Kind::Interface,
+            Some("not-attributed.invalid"),
+            "Interface sample",
+        ),
+        (26, 30, Kind::Gap, None, "Recorded coverage gap"),
+    ] {
+        records.push(Observation {
+            id,
+            at_ms: start + minutes * 60_000,
+            kind,
+            host: host.map(str::to_owned),
+            subject: subject.into(),
+            decision: (kind != Kind::Gap).then(Decision::default),
+            ..Default::default()
+        });
+    }
+}
+
 pub fn health_check() -> Result<()> {
     let mut runtime = Runtime::new(
         fixture(Screen::Current),
@@ -312,6 +352,11 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("network-sampled", Screen::Network),
         ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
+        ("studio-discovery", Screen::Patterns),
+        ("studio-atlas", Screen::Patterns),
+        ("studio-pulse", Screen::Patterns),
+        ("studio-frontier", Screen::Patterns),
+        ("studio-synthesis", Screen::Patterns),
         ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
@@ -346,6 +391,16 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                 "network-sampled" => add_traffic_fixture(&mut state),
                 "network-populated" => populated_traffic(&mut state),
                 _ if intelligence => intelligence_fixture(&mut state, name == "partial-coverage"),
+                scene if screen == Screen::Patterns => {
+                    use view::products::Product;
+                    add_discovery_fixture(&mut state);
+                    state.studio.product = match scene {
+                        "studio-atlas" => Product::Atlas,
+                        "studio-pulse" => Product::Pulse,
+                        "studio-frontier" => Product::Frontier,
+                        _ => Product::Synthesis,
+                    };
+                }
                 _ => {}
             }
             App::new(spec())
@@ -636,6 +691,135 @@ mod tests {
         assert!(tree.contains("0 B sent · 0 B received · 1 sample"));
         assert!(tree.contains("Inspect sample #22"));
         assert!(!tree.contains("8192 B sent"));
+    }
+
+    #[test]
+    fn visual_discovery_uses_filtered_retained_records_and_safe_detail_navigation() {
+        let mut state = fixture(Screen::Patterns);
+        add_discovery_fixture(&mut state);
+        let mut runtime = Runtime::new(state, view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        for key in [
+            "watch-discovery-coverage",
+            "watch-discovery-destinations",
+            "watch-discovery-timeline",
+        ] {
+            assert!(runtime.find(key).is_some(), "Missing {key}");
+        }
+        assert!(runtime
+            .find("watch-discovery-host-not-attributed.invalid")
+            .is_none());
+
+        let key = "watch-discovery-host-example.invalid";
+        runtime.update(|_, tx| tx.scroll_into_view(key));
+        runtime.frame(0.1);
+        let (x, y) = runtime
+            .find(key)
+            .expect("Missing recorded destination opener");
+        assert!((0.0..1280.0).contains(&x) && (0.0..800.0).contains(&y));
+        let [left, top, width, height] = runtime
+            .elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .expect("Missing destination control bounds")
+            .visible;
+        assert!((left..left + width).contains(&x) && (top..top + height).contains(&y));
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.2);
+        assert!(runtime.state.screen == Screen::Investigate);
+        assert_eq!(runtime.state.selected, Some(22));
+        assert!(runtime.state.confirmation.is_none());
+        assert!(!runtime.state.reply.as_ref().unwrap().snapshot.enabled);
+
+        runtime.update(WatchState::back);
+        runtime.frame(0.3);
+        assert!(runtime.state.screen == Screen::Patterns);
+        runtime.update(|state, _| state.warnings_only = true);
+        runtime.frame(0.4);
+        assert!(runtime.find("watch-discovery-coverage").is_none());
+        assert!(runtime.find("watch-discovery-timeline").is_none());
+        assert!(runtime.find("watch-discovery-host-other.invalid").is_none());
+
+        runtime.update(|state, _| state.disconnect());
+        runtime.frame(0.5);
+        assert!(runtime.find("watch-visual-discovery").is_none());
+        assert!(runtime.state.connection.is_none());
+    }
+
+    #[test]
+    fn products_keep_review_explicit_and_stop_separate_from_monitoring() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = fixture(Screen::Patterns);
+            add_discovery_fixture(&mut state);
+            let snapshot = &mut state.reply.as_mut().unwrap().snapshot;
+            snapshot.enabled = true;
+            snapshot.session_after_id = Some(21);
+            let mut rt = Runtime::new(state, view::view, size, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let mut time = 0.0;
+            let mut tap = |rt: &mut Runtime<WatchState>, key: &str| {
+                rt.update(|_, tx| tx.scroll_into_view(key));
+                time += 0.1;
+                rt.frame(time);
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                time += 0.1;
+                rt.frame(time);
+            };
+            tap(&mut rt, "watch-atlas");
+            assert!(rt.find("watch-edge-25").is_none());
+            tap(&mut rt, "watch-edge-21");
+            assert!(rt.find("watch-edge-source-21").is_some());
+            tap(&mut rt, "watch-pulse");
+            assert!(rt.find("watch-interval-26").is_some());
+            tap(&mut rt, "watch-frontier");
+            assert!(rt.find("watch-proposal-21-ReviewJob").is_none());
+            tap(&mut rt, "watch-proposal-22-Destination");
+            assert_eq!(rt.state.selected, Some(22));
+            assert!(rt.find("watch-run-proposal").is_some());
+            assert!(!rt.state.pending);
+            tap(&mut rt, "watch-back");
+            tap(&mut rt, "watch-stop-exploration");
+            assert!(rt.find("watch-proposal-22-Destination").is_none());
+            assert!(rt.find("watch-new-exploration").is_some());
+            tap(&mut rt, "watch-synthesis");
+            assert!(rt.find("watch-synthesis-brief").is_some());
+            assert!(rt.state.reply.as_ref().unwrap().snapshot.enabled);
+            assert!(!rt.state.pending);
+            assert!(rt.state.confirmation.is_none());
+        }
+    }
+
+    #[test]
+    fn monitoring_source_changes_invalidate_product_review_but_new_samples_do_not() {
+        use view::products::Product;
+
+        let mut state = fixture(Screen::Patterns);
+        intelligence_fixture(&mut state, false);
+        state.studio.product = Product::Frontier;
+
+        let mut unchanged = fixture(Screen::Patterns);
+        intelligence_fixture(&mut unchanged, false);
+        let mut reply = unchanged.reply.take().unwrap();
+        reply.snapshot.source_catalog.as_mut().unwrap().record(
+            SourceKind::Interfaces,
+            SourceAvailability::Present,
+            1_730_000_010_000,
+            0,
+        );
+        state.accept(Instant::now(), reply);
+        assert!(state.studio.product == Product::Frontier);
+
+        let mut changed = fixture(Screen::Patterns);
+        intelligence_fixture(&mut changed, true);
+        state.accept(Instant::now(), changed.reply.take().unwrap());
+        assert!(state.studio.product == Product::Synthesis);
+        assert!(state.reply.as_ref().unwrap().snapshot.enabled);
+        assert!(!state.pending);
     }
 
     #[test]

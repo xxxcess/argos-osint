@@ -1573,6 +1573,17 @@ fn computer(state: &SettingsWindowState, kit: &Kit, preferences: ViewPreferences
             )
             .key("settings-secondary-resources"),
         )
+        .child(
+            card(
+                "Adaptive review",
+                hint(fleetworks_contracts::adaptive::shadow_inventory(), kit)
+                    .wrap_anywhere()
+                    .role("status"),
+                kit,
+                preferences,
+            )
+            .key("settings-adaptive-review"),
+        )
         .children(state.snapshot.optional_packs.then(|| {
             action(
                 "Review packs",

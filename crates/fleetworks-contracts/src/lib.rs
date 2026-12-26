@@ -3,6 +3,7 @@
 mod client;
 
 pub mod actor_index;
+pub mod adaptive;
 pub mod analysis;
 pub mod apps;
 pub mod bbk;
@@ -26,6 +27,7 @@ pub mod readiness;
 pub mod resource_admission;
 pub mod search;
 pub mod studio;
+pub mod visual_discovery;
 pub mod watch;
 
 pub use client::Client;

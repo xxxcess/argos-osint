@@ -56,6 +56,10 @@ Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run
 | Pulse | Ordered observations, weekly summaries and eligible one-step forecasts |
 | Oracle | Outcome baselines and eligible held-out model evaluation using an explicit target |
 
+### Related evidence views
+
+Studio ranks a small set of complementary views from the **already published** findings in the selected run and stage. The shared [visual discovery selector](../../../crates/fleetworks-contracts/src/visual_discovery.rs) groups semantic equivalents and prioritizes distinct analytical questions. The primary view remains selected; related results open the existing authorized chart and evidence surface rather than creating new computations or automatically starting another lens. Recommendations do not bypass the manual finding controls or the operator-started continuation. Estimated, inferred, unsupported or empty results do not become verified recommendations. Priority is a display preference, not model confidence. No new result, significance, relationship or source coverage is inferred by this selector.
+
 ### Learned findings in Studio
 
 Use **Build product** to run the selected lens through Analyze and Verify. Embedded fits these small networks locally on complete revisions within the 4,096-row and 16 MiB analysis limits. The existing analyses remain available when a model lacks support. Each learned finding records its own model version and fit digest, separately from the policy that picked the lens. Verify recomputes the finding from the same revision. A successful replay establishes reproducibility only.
@@ -184,3 +188,21 @@ A completed profile introduces the source, individual fields and a question to i
 Open a result for a visual brief. Read the finding alongside its verification state and coverage, then inspect the chart or table and the limitations below. The source references stay bound to the saved revision. In Assistant, expand an answered turn for a short walkthrough of its observations. Measurement bars use typed values from the reply. Moving through the explanation makes no new request.
 
 For native visual review use the synthetic scenes `analysis-profile`, `analysis-product-change`, `analysis-studio-explore`, `studio-vigil-observation` and `inbox-qa-measurement`. These demonstrate presentation only.
+
+### Adaptive review in Studio
+
+A published exploration exposes Atlas for supported associations, Pulse for
+ordered or grouped comparisons, Frontier for eligible follow-up lenses and
+Synthesis for complementary findings. The same chart and record inspector
+retain the evidence boundary. Selecting a tab never submits work. Frontier
+ranks unused supported choices, then opens the existing lens review. The
+operator can stop an automatic journey independently. The new optional
+`ExplorationContext.admission` records revision, admitted lenses, profiled
+rows and one lens per admission in the existing Job. Older records omit it.
+
+Computer settings show local shadow availability. An explicit Frontier opt-in
+scores bounded numeric profile grids only after matching verification and
+publication. The profile-bin redundancy proxy differs from raw identifier
+pairs in the lab. No neural result chooses a job or verifies a claim.
+See [the lab protocol](../../../tools/adaptive/README.md) and
+[Vigil](watch.md) for the separate temporal adapter.

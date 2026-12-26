@@ -85,6 +85,7 @@ struct WatchState {
     source_draft: SourceSelection,
     warnings_only: bool,
     traffic: view::traffic::Selection,
+    studio: view::products::Studio,
 }
 
 impl WatchState {
@@ -108,6 +109,8 @@ impl WatchState {
             return;
         };
         let Ok(settings) = preferences(Product::Vigil, instance.workspace()) else {
+            self.studio = Default::default();
+            self.correlation_recheck = None;
             self.files = false;
             self.network = false;
             self.providers = false;
@@ -128,6 +131,10 @@ impl WatchState {
         {
             self.confirmation = None;
             self.message = Some("Scope changed. Review the new scope before starting.".into());
+        }
+        if (files, network, retain_history) != (self.files, self.network, self.retain_history) {
+            self.studio = Default::default();
+            self.correlation_recheck = None;
         }
         self.retain_history = retain_history;
         self.files = files;
@@ -153,6 +160,7 @@ impl WatchState {
     }
 
     fn disconnect(&mut self) {
+        self.studio = Default::default();
         self.reply = None;
         self.confirmation = None;
         self.source_draft = SourceSelection::default();
@@ -185,6 +193,9 @@ impl WatchState {
         let Some(connection) = &self.connection else {
             return;
         };
+        if !matches!(request, WindowRequest::Status | WindowRequest::Check { .. }) {
+            self.studio.clear_review();
+        }
         let frame = WindowFrame {
             request,
             selected: self.selected,
@@ -221,11 +232,32 @@ impl WatchState {
             }
         }
         let stop = std::mem::take(&mut self.stop_when_idle) && reply.owned;
+        let scope = |current: &WindowReply| {
+            (
+                current.snapshot.enabled,
+                current.snapshot.session_after_id,
+                current
+                    .snapshot
+                    .source_catalog
+                    .as_ref()
+                    .map(|catalog| catalog.selection()),
+            )
+        };
+        let scope_changed = self
+            .reply
+            .as_ref()
+            .is_some_and(|old| scope(old) != scope(&reply));
+        if scope_changed {
+            self.studio = Default::default();
+            self.correlation_recheck = None;
+        }
         if let Some(recheck) = reply
             .snapshot
             .correlation_recheck
             .take()
-            .filter(|recheck| matches && self.selected == Some(recheck.observation_id))
+            .filter(|recheck| {
+                !scope_changed && matches && self.selected == Some(recheck.observation_id)
+            })
         {
             self.correlation_recheck = Some(recheck);
         }
@@ -338,6 +370,7 @@ impl WatchState {
     }
 
     fn open(&mut self, screen: Screen, selected: Option<u64>, tx: &mut Tx) {
+        self.studio.clear_review();
         self.screen = screen;
         self.selected = selected;
         self.page = 0;
@@ -501,6 +534,8 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
     }
     let now = Instant::now();
     if state.stale() {
+        state.studio = Default::default();
+        state.correlation_recheck = None;
         state.reply = None;
         state.confirmation = None;
         state.result = None;

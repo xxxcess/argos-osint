@@ -1,7 +1,9 @@
 //! The Studio reads retained decisions. Only the separately labelled recheck
 //! requests a new result, which never replaces the recorded one.
+mod discovery;
 mod home;
 mod intelligence;
+pub(super) mod products;
 pub(super) mod traffic;
 
 use chrono::DateTime;
@@ -831,7 +833,6 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                 Screen::Network => {
                     matches!(record.kind, Kind::Socket | Kind::Interface | Kind::Request)
                 }
-                Screen::Patterns => record.decision.is_some() || record.kind == Kind::Gap,
                 _ => true,
             };
             matches && (!state.warnings_only || record.warning.is_some())
@@ -873,6 +874,7 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             },
             |s, _| {
                 s.warnings_only = !s.warnings_only;
+                s.studio.clear_selection();
                 s.page = 0;
             },
         ));
@@ -944,6 +946,8 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                     intelligence::Domain::Files,
                 ))
                 .child(file_activity(&rows, warnings, instrument_width));
+        } else if state.screen == Screen::Patterns {
+            list = list.child(products::view(state, reply, &rows, size[0]));
         } else if state.screen == Screen::Network && !state.warnings_only {
             list = list
                 .children(intelligence::behavior(
@@ -1296,8 +1300,17 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 ));
             }
         }
-        return body.child(source).child(details).child(actions)
-            .children(record.intelligence.as_ref().map(|frame| intelligence::correlation(frame, width)))
+        return body
+            .child(source)
+            .child(details)
+            .children(products::review(state, record))
+            .child(actions)
+            .children(
+                record
+                    .intelligence
+                    .as_ref()
+                    .map(|frame| intelligence::correlation(frame, width)),
+            )
             .children((reply.maintenance && record.warning.is_some()).then(|| {
                 note("Review changes whether the finding needs attention. The retained evidence is preserved.")
             }));
@@ -1518,6 +1531,30 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
     if let Some(trace) = &decision.inference {
         replay = replay.child(note(format!("Receipt v{} · {} · cutoff #{} · {:?}", trace.version, trace.feature_schema, trace.cutoff_id, trace.reason)))
             .child(note(format!("Eligible mask {:#x} · {} retained inputs · {} observed gaps · {} dropped by history limit · {} dropped by bucket limit", trace.eligible_mask, trace.coverage.retained, trace.coverage.observed_gaps, trace.coverage.dropped_by_history_limit, trace.coverage.dropped_by_bucket_limit)));
+        use fleetworks_contracts::watch::{ActionProducer, PolicyActivation};
+        replay = replay
+            .child(note(match &trace.activation {
+                Some(PolicyActivation::Bundled) => "Original activation · bundled checkpoint",
+                Some(PolicyActivation::RejectedBundle { .. }) => {
+                    "Original activation · rejected bundle"
+                }
+                None => "Original activation unavailable",
+            }))
+            .child(note(match trace.producer {
+                Some(ActionProducer::GruV1) => "Choice by GRU v1",
+                Some(ActionProducer::EligibilityV1) => "Choice by eligibility rule",
+                Some(ActionProducer::ConfidenceGuardV1) => "Choice by confidence guard",
+                Some(ActionProducer::UnavailableWaitV1) => "Model unavailable · wait rule",
+                None => "Choice producer unavailable",
+            }));
+        if let Some(scores) = &trace.scores {
+            replay = replay.child(note(format!(
+                "Before fallback · {} · confidence {:.3} · threshold {:.3}",
+                scores.top_action.label(),
+                f64::from(scores.confidence_millionths) / 1_000_000.0,
+                f64::from(scores.threshold_millionths) / 1_000_000.0
+            )));
+        }
         if let Some(hash) = &trace.checkpoint_sha256 {
             replay = replay.child(note(format!("Recorded checkpoint · {hash}")));
         }

@@ -6,6 +6,7 @@ use std::io::BufWriter;
 use std::io::Read as _;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Child;
 use std::process::ChildStdin;
 use std::process::ChildStdout;
@@ -23,6 +24,7 @@ use crate::bbk::neural_input::NeuralReply;
 use crate::bbk::neural_input::NeuralRequest;
 use crate::bbk::observed_policy::PrimitiveCandidate;
 use crate::bbk::perspective::UnitObservation;
+use crate::predictive;
 
 const MAX_REPLY_BYTES: u64 = 256;
 
@@ -30,6 +32,7 @@ pub(crate) enum WorkerMode {
     Greedy,
     GreedyResetGru,
     Sample(u64),
+    Predictive(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
@@ -103,6 +106,19 @@ pub(crate) struct InferenceStats {
     decisions: usize,
     p50_round_trip_us: u64,
     p95_round_trip_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planning_work: Option<PlanningWork>,
+}
+
+#[derive(Default, Serialize)]
+struct PlanningWork {
+    root_evaluations: usize,
+    root_candidates: usize,
+    projected_branches: usize,
+    projected_candidates: usize,
+    evaluated_branches: usize,
+    evaluated_branch_candidates: usize,
+    changed_choices: usize,
 }
 
 /// One persistent CPU worker for all paired games of a single model variant.
@@ -111,6 +127,8 @@ pub(crate) struct Worker {
     input: Option<BufWriter<ChildStdin>>,
     output: BufReader<ChildStdout>,
     elapsed_us: Vec<u64>,
+    predictive: bool,
+    work: Option<PlanningWork>,
 }
 
 impl Worker {
@@ -125,6 +143,11 @@ impl Worker {
             .to_possible_value()
             .context("unsupported BBK worker variant")?;
         let name = value.get_name();
+        let predictive = matches!(&mode, WorkerMode::Predictive(_));
+        let script = match &mode {
+            WorkerMode::Predictive(path) => path.as_path(),
+            _ => script,
+        };
         let mut command = std::process::Command::new(python);
         command
             .arg(script)
@@ -133,8 +156,8 @@ impl Worker {
             .arg(checkpoint)
             .arg("--variant")
             .arg(name);
-        match mode {
-            WorkerMode::Greedy => {}
+        match &mode {
+            WorkerMode::Greedy | WorkerMode::Predictive(_) => {}
             WorkerMode::GreedyResetGru => {
                 command.arg("--reset-gru");
             }
@@ -155,6 +178,8 @@ impl Worker {
             input: Some(input),
             output,
             elapsed_us: Vec::new(),
+            predictive,
+            work: predictive.then(PlanningWork::default),
         })
     }
 
@@ -165,6 +190,9 @@ impl Worker {
         candidates: &[PrimitiveCandidate],
         forced: bool,
     ) -> Result<usize> {
+        if self.predictive {
+            return self.choose_predictive(game, observation, candidates, forced);
+        }
         self.decide(
             game,
             observation,
@@ -173,6 +201,73 @@ impl Worker {
             NeuralReply::greedy_index,
         )
         .map(|choice| choice.selected)
+    }
+
+    pub(crate) fn is_predictive(&self) -> bool {
+        self.predictive
+    }
+
+    pub(crate) fn account_work(&mut self) {
+        self.work.get_or_insert_with(PlanningWork::default);
+    }
+
+    fn choose_predictive(
+        &mut self,
+        game: u32,
+        observation: &UnitObservation,
+        candidates: &[PrimitiveCandidate],
+        forced: bool,
+    ) -> Result<usize> {
+        let start = Instant::now();
+        let (root, order) = neural_input::request(game, observation, candidates, forced)?;
+        let lookahead = predictive::branches(game, observation, candidates, &order, forced)?;
+        let packet = predictive::Packet { root, lookahead };
+        let input = self.input.as_mut().context("worker input has closed")?;
+        let reply: predictive::Reply = exchange_json(input, &mut self.output, &packet)?;
+        ensure!(reply.greedy < order.len(), "invalid greedy index");
+        let has_greedy_branch = packet
+            .lookahead
+            .iter()
+            .any(|branch| branch.root_index == reply.greedy);
+        let expected = if has_greedy_branch {
+            packet.lookahead.len()
+        } else {
+            0
+        };
+        ensure!(
+            reply.evaluated_branches == expected,
+            "invalid planning budget receipt"
+        );
+        ensure!(
+            reply.selected == reply.greedy
+                || (has_greedy_branch
+                    && packet
+                        .lookahead
+                        .iter()
+                        .any(|branch| branch.root_index == reply.selected)),
+            "selected action was outside the modeled movement branches"
+        );
+        let selected = *order
+            .get(reply.selected)
+            .context("invalid planning choice")?;
+        let work = self.work.as_mut().context("missing planning counters")?;
+        work.root_evaluations += 1;
+        work.root_candidates += order.len();
+        work.projected_branches += packet.lookahead.len();
+        let count = packet
+            .lookahead
+            .iter()
+            .map(|branch| branch.candidate_count)
+            .sum::<usize>();
+        work.projected_candidates += count;
+        work.evaluated_branches += reply.evaluated_branches;
+        if has_greedy_branch {
+            work.evaluated_branch_candidates += count;
+        }
+        work.changed_choices += usize::from(reply.selected != reply.greedy);
+        self.elapsed_us
+            .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        Ok(selected)
     }
 
     pub(crate) fn choose_for_rollout(
@@ -215,6 +310,10 @@ impl Worker {
         let input = self.input.as_mut().context("worker input has closed")?;
         let reply = exchange(input, &mut self.output, &request)?;
         let selected = validate(&reply, &order)?;
+        if let Some(work) = self.work.as_mut() {
+            work.root_evaluations += 1;
+            work.root_candidates += order.len();
+        }
         self.elapsed_us
             .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
         Ok(WorkerChoice {
@@ -238,6 +337,7 @@ impl Worker {
             decisions,
             p50_round_trip_us: at(50),
             p95_round_trip_us: at(95),
+            planning_work: self.work.take(),
         })
     }
 }
@@ -247,6 +347,14 @@ fn exchange(
     output: &mut impl BufRead,
     request: &NeuralRequest<'_>,
 ) -> Result<NeuralReply> {
+    exchange_json(input, output, request)
+}
+
+fn exchange_json<T: serde::de::DeserializeOwned>(
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+    request: &impl Serialize,
+) -> Result<T> {
     write_message(input, request)?;
     input.flush()?;
     let mut buffer = Vec::new();

@@ -130,6 +130,8 @@ fn switch(page: StudioLesson, focus: impl Into<String>) -> impl Fn(&mut State, &
     let focus = focus.into();
     move |state, tx| {
         if let Some(exploration) = &mut state.analysis.exploration {
+            exploration.studio.reviewing_frontier = false;
+            exploration.studio.return_to_roadmap = false;
             exploration.studio.lesson = page;
             focus_control(tx, &focus);
         }
@@ -182,7 +184,7 @@ pub(super) fn result_footer(
         )
 }
 
-fn lens_key(lens: Lens) -> String {
+pub(super) fn lens_key(lens: Lens) -> String {
     format!("analysis-studio-lens-{}", lens.id())
 }
 
@@ -353,13 +355,16 @@ pub(super) fn next_lens(
                         .key(LENS_BACK)
                         .icon(&icons::CHEVRON_LEFT)
                         .on_press_tx(move |state: &mut State, tx| {
-                            if state
+                            let (roadmap, frontier) = state
                                 .analysis
                                 .exploration
                                 .as_ref()
-                                .is_some_and(|e| e.studio.return_to_roadmap)
-                            {
+                                .map(|e| (e.studio.return_to_roadmap, e.studio.reviewing_frontier))
+                                .unwrap_or_default();
+                            if roadmap {
                                 super::intelligence::return_from_review(state, tx);
+                            } else if frontier {
+                                switch(StudioLesson::Result, super::products::REVIEW)(state, tx);
                             } else if has_questions {
                                 switch(StudioLesson::Questions, NEXT_LENS)(state, tx);
                             } else {

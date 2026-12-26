@@ -4,6 +4,7 @@ mod combined;
 mod guided;
 mod intelligence;
 mod lessons;
+mod products;
 mod profile;
 
 use std::collections::BTreeSet;
@@ -27,6 +28,7 @@ use rune::Tx;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
+use crate::analysis::exploration::published_snapshot;
 use crate::analysis::exploration::stage_findings;
 use crate::analysis::exploration::Exploration;
 use crate::analysis::exploration::Phase;
@@ -52,6 +54,7 @@ use crate::views::quiet;
 use crate::workspace_navigation::{WorkspacePanes, WINDOW_PADDING};
 
 use super::counts;
+use super::discovery;
 use super::visuals;
 
 // Group names and values come from the dataset and can be wider than the compact stage.
@@ -571,9 +574,7 @@ fn progress(
     } else {
         None
     };
-    let published = selected == Phase::Publish
-        && snapshot.publication.is_some()
-        && crate::analysis::published(run);
+    let published = selected == Phase::Publish && published_snapshot(snapshot);
     if published {
         controls = controls.child(
             ActionButton::new("Open product and evidence")
@@ -706,6 +707,13 @@ fn progress(
                                 .key("analysis-exploration-heading"),
                         )
                 }),
+            )
+            .children(
+                (published
+                    && !showing_next_lenses
+                    && exploration.studio.lesson == StudioLesson::Result
+                    && exploration.studio.evidence_opener.is_none())
+                .then(|| products::selector(&exploration.studio, preferences, kit)),
             )
             .child(visual)
             .children(
@@ -1533,6 +1541,26 @@ fn finding_step(
         .gap(if width < 540.0 { 6.0 } else { 10.0 })
         .w_full()
         .min_w(0.0);
+    let family = view.product_family.filter(|_| {
+        phase == Phase::Publish
+            && view.lesson == StudioLesson::Result
+            && view.evidence_opener.is_none()
+            && published_snapshot(snapshot)
+    });
+    if let Some(product) = family {
+        content = content.child(products::view(
+            product,
+            state,
+            exploration,
+            snapshot,
+            candidates,
+            step,
+            sidebar,
+            width,
+            preferences,
+            kit,
+        ));
+    }
     let Some(chapter) = crate::presentation::Chapter::at(candidates, step) else {
         let label = match run.status {
             RunStatus::Completed => "No supported finding",
@@ -1623,6 +1651,7 @@ fn finding_step(
     let review = || crate::studio_workspace::review_action(state, run, finding, preferences, kit);
     let method = || details(exploration, snapshot, kit);
 
+    let mut product_visual = None;
     if phase != Phase::Verify {
         if width >= 540.0 && view.filter.is_none() && !view.compare_counts && !view.table {
             content = content.children(
@@ -1641,22 +1670,65 @@ fn finding_step(
         }
         content = content.children(comparison);
         if !combined {
-            content = content.child(finding_visual(
+            let wide = family.is_some() && width >= 780.0;
+            let visual = finding_visual(
                 snapshot,
                 phase,
                 candidates,
                 step,
                 index,
                 finding,
-                width,
+                if wide { (width - 12.0) * 0.66 } else { width },
                 sidebar,
                 view,
                 preferences,
                 kit,
-            ));
+            );
+            if wide {
+                product_visual = Some(visual);
+            } else {
+                content = content.child(visual);
+            }
         }
     }
     let expanded = state.studio_inspector_open() && state.analysis.product_modal.is_none();
+    // A saved-evidence modal temporarily collapses the underlying inspector.
+    // Keep related views out of that layout until the inspector itself closes.
+    if matches!(phase, Phase::Explore | Phase::Publish)
+        && family.is_none()
+        && !view.combine_fields
+        && view.evidence_opener.is_none()
+        && view.filter.is_none()
+    {
+        let related = discovery::related(run, candidates, step);
+        if !related.is_empty() {
+            let mut views = rune::col()
+                .key("analysis-studio-related-views")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(heading("Related evidence views", kit).role("heading"));
+            for (position, family) in related {
+                views = views.child(
+                    finding_button(
+                        ActionButton::new(format!(
+                            "{}: {}",
+                            discovery::label(family),
+                            candidates[position].1.title
+                        ))
+                        .key(format!("analysis-studio-related-{position}"))
+                        .truncate_label(),
+                        select_step(phase, position, sidebar),
+                        true,
+                        preferences,
+                        kit,
+                    )
+                    .help(candidates[position].1.title.clone()),
+                );
+            }
+            content = content.child(super::panel(views, preferences));
+        }
+    }
     let mut support = rune::col().w_full().min_w(0.0).gap(6.0);
     if expanded {
         let (details, saved) = evidence_content(snapshot, index, finding, view, preferences, kit);
@@ -1698,6 +1770,36 @@ fn finding_step(
             }
         })
         .build(kit, preferences, None);
+    if let Some(visual) = product_visual {
+        let detail = rune::col()
+            .gap(7.0)
+            .min_w(0.0)
+            .child(section_name("Selected evidence", kit))
+            .child(crate::guided::evidence(support, kit).key("studio-inline-evidence"))
+            .child(lessons::result_footer(
+                evidence,
+                width * 0.33,
+                lens_focus.is_some(),
+                preferences,
+                kit,
+            ))
+            .child(method());
+        return content
+            .child(
+                rune::row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_start()
+                    .child(visual.w(0.0).grow(2.0).min_w(0.0))
+                    .child(
+                        super::panel(detail, preferences)
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            )
+            .child(review());
+    }
     if phase == Phase::Verify {
         let side_by_side = width >= 740.0 && !expanded;
         let coverage_width = if side_by_side {
@@ -2484,6 +2586,39 @@ fn evidence_path(
     view
 }
 
+fn selection_details(receipt: &fleetworks_contracts::analysis::SelectionReceipt, kit: &Kit) -> El {
+    use fleetworks_contracts::analysis::SelectionProducer;
+
+    let producer = match receipt.producer {
+        SelectionProducer::NeuralPolicy => "Neural policy",
+        SelectionProducer::DeterministicRule => "Deterministic rule",
+        SelectionProducer::FindingsContinuation => "Prior findings",
+        _ => "Unknown policy",
+    };
+    let mut receipt_view = rune::col()
+        .gap(3.0)
+        .min_w(0.0)
+        .child(quiet(format!("Lens selected by · {producer}"), kit).wrap());
+    for (label, value) in [
+        (
+            "Requested model",
+            receipt.model.as_ref().and_then(|a| a.requested.as_ref()),
+        ),
+        (
+            "Loaded model",
+            receipt.model.as_ref().and_then(|a| a.loaded.as_ref()),
+        ),
+        ("Scored with", receipt.used_model.as_ref()),
+        ("Scoring SHA-256", receipt.used_model_digest.as_ref()),
+    ] {
+        if let Some(value) = value {
+            receipt_view =
+                receipt_view.child(quiet(format!("{label} · {value}"), kit).wrap_anywhere());
+        }
+    }
+    receipt_view
+}
+
 fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit) -> El {
     let mut view = rune::col()
         .gap(6.0)
@@ -2516,6 +2651,13 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
                 .wrap_anywhere(),
             )
             .child(quiet(format!("Policy {}", context.policy_version), kit).wrap_anywhere())
+            .children(
+                context
+                    .selection_receipt
+                    .as_ref()
+                    .filter(|receipt| receipt.schema_version == 1)
+                    .map(|receipt| selection_details(receipt, kit)),
+            )
             .children((!context.selection_reason.trim().is_empty()).then(|| {
                 line(counts::reason(&context.selection_reason), kit)
                     .key("analysis-exploration-selection-reason")

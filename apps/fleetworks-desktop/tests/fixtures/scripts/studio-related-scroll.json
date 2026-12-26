@@ -1,0 +1,5 @@
+{
+  "events": [
+    {"t": 0.05, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -420, "dur": 0.13}
+  ]
+}

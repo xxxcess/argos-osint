@@ -209,6 +209,10 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
         ("studio-discovery", Screen::Patterns),
+        ("studio-atlas", Screen::Patterns),
+        ("studio-pulse", Screen::Patterns),
+        ("studio-frontier", Screen::Patterns),
+        ("studio-synthesis", Screen::Patterns),
         ("investigate", Screen::Investigate),
         ("graph", Screen::Graph),
         ("replay", Screen::Replay),
@@ -233,7 +237,16 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                 "scope" => state.confirmation = Some(Confirm::Scope),
                 "network-sampled" => add_traffic_fixture(&mut state),
                 "network-populated" => populated_traffic(&mut state),
-                "studio-discovery" => add_discovery_fixture(&mut state),
+                scene if screen == Screen::Patterns => {
+                    use view::products::Product;
+                    add_discovery_fixture(&mut state);
+                    state.studio.product = match scene {
+                        "studio-atlas" => Product::Atlas,
+                        "studio-pulse" => Product::Pulse,
+                        "studio-frontier" => Product::Frontier,
+                        _ => Product::Synthesis,
+                    };
+                }
                 _ => {}
             }
             App::new(spec())
@@ -579,6 +592,52 @@ mod tests {
         runtime.frame(0.5);
         assert!(runtime.find("watch-visual-discovery").is_none());
         assert!(runtime.state.connection.is_none());
+    }
+
+    #[test]
+    fn products_keep_review_explicit_and_stop_separate_from_monitoring() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = fixture(Screen::Patterns);
+            add_discovery_fixture(&mut state);
+            let snapshot = &mut state.reply.as_mut().unwrap().snapshot;
+            snapshot.enabled = true;
+            snapshot.session_after_id = Some(21);
+            let mut rt = Runtime::new(state, view::view, size, Env::new(true, 1.0));
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let mut time = 0.0;
+            let mut tap = |rt: &mut Runtime<WatchState>, key: &str| {
+                rt.update(|_, tx| tx.scroll_into_view(key));
+                time += 0.1;
+                rt.frame(time);
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                time += 0.1;
+                rt.frame(time);
+            };
+            tap(&mut rt, "watch-atlas");
+            assert!(rt.find("watch-edge-25").is_none());
+            tap(&mut rt, "watch-edge-21");
+            assert!(rt.find("watch-edge-source-21").is_some());
+            tap(&mut rt, "watch-pulse");
+            assert!(rt.find("watch-interval-26").is_some());
+            tap(&mut rt, "watch-frontier");
+            assert!(rt.find("watch-proposal-21-ReviewJob").is_none());
+            tap(&mut rt, "watch-proposal-22-Destination");
+            assert_eq!(rt.state.selected, Some(22));
+            assert!(rt.find("watch-run-proposal").is_some());
+            assert!(!rt.state.pending);
+            tap(&mut rt, "watch-back");
+            tap(&mut rt, "watch-stop-exploration");
+            assert!(rt.find("watch-proposal-22-Destination").is_none());
+            assert!(rt.find("watch-new-exploration").is_some());
+            tap(&mut rt, "watch-synthesis");
+            assert!(rt.find("watch-synthesis-brief").is_some());
+            assert!(rt.state.reply.as_ref().unwrap().snapshot.enabled);
+            assert!(!rt.state.pending);
+            assert!(rt.state.confirmation.is_none());
+        }
     }
 
     #[test]

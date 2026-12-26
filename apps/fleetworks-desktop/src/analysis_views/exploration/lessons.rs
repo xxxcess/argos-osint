@@ -130,6 +130,7 @@ fn switch(page: StudioLesson, focus: impl Into<String>) -> impl Fn(&mut State, &
     let focus = focus.into();
     move |state, tx| {
         if let Some(exploration) = &mut state.analysis.exploration {
+            exploration.studio.reviewing_frontier = false;
             exploration.studio.lesson = page;
             focus_control(tx, &focus);
         }
@@ -182,7 +183,7 @@ pub(super) fn result_footer(
         )
 }
 
-fn lens_key(lens: Lens) -> String {
+pub(super) fn lens_key(lens: Lens) -> String {
     format!("analysis-studio-lens-{}", lens.id())
 }
 
@@ -352,7 +353,9 @@ pub(super) fn next_lens(
                     ActionButton::new("Back")
                         .key(LENS_BACK)
                         .icon(&icons::CHEVRON_LEFT)
-                        .on_press_tx(if has_questions {
+                        .on_press_tx(if exploration.studio.reviewing_frontier {
+                            switch(StudioLesson::Result, super::products::REVIEW)
+                        } else if has_questions {
                             switch(StudioLesson::Questions, NEXT_LENS)
                         } else {
                             switch(StudioLesson::Result, GUIDED_NEXT)

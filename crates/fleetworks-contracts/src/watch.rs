@@ -149,6 +149,9 @@ pub enum PolicyActivation {
 /// records the model schema, final action and deterministic check result.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct InferenceReceipt {
+    /// Bounded admission at selection time. Absent for older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::adaptive::Admission>,
     pub version: u8,
     pub feature_schema: String,
     #[serde(skip_serializing_if = "Option::is_none")]

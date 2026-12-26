@@ -150,6 +150,20 @@ fn selection_context(
         }
     }
     eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
+    let admission = fleetworks_contracts::adaptive::Admission {
+        schema: 1,
+        domain: fleetworks_contracts::adaptive::Domain::Workstation,
+        revision: Some(profile.scope.revision.clone()),
+        arrival_cutoff: None,
+        event_cutoff_ms: None,
+        eligible: eligible_lenses
+            .iter()
+            .map(|lens| lens.id().to_owned())
+            .collect(),
+        support: profile.rows_profiled,
+        // This admission authorizes one staged lens, not the whole roadmap.
+        work_units: 1,
+    };
     let mut context = ExplorationContext::new(
         source_title,
         profile.job_id,
@@ -158,6 +172,7 @@ fn selection_context(
         eligible_lenses,
         reason,
     );
+    context.admission = Some(admission);
     if let Some(distributions) = profile.distributions {
         distributions.attach(&mut context);
     }

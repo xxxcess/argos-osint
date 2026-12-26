@@ -184,3 +184,9 @@ accuracy, and the candidate is not installed or activated. See the
 - `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
 - `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
 - Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 640×480, 1280×800 and 1440×844. The midnight fixture adds a 1364×1024 capture at scale 2. No real saves or suite IPC are used in these captures.
+
+The offline comparison also executes [Discovery V2](../../../tools/bbk-trainer/neural/discovery_v2_moe.py),
+[Kingdoms and Infil](../../../tools/bbk-trainer/neural/TWO_LABS.md) and the
+[six mechanism follow-up](../../../tools/bbk-trainer/neural/FOLLOWUP.md).
+The original packaged checkpoint stays frozen. Product-domain candidates
+have a separate [training and parity path](../../../tools/adaptive/README.md).

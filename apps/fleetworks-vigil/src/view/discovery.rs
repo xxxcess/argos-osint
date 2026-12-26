@@ -173,7 +173,7 @@ pub(super) fn view(rows: &[&Observation], warnings_only: bool) -> El {
         .key("watch-visual-discovery")
         .child(title("Visual discovery"))
         .child(note(format!(
-            "{} retained {} in this filtered decision and gap view. These are not total activity counts.",
+            "{} retained {} in this filtered observation view. These are not total activity counts.",
             summary.total,
             if summary.total == 1 { "record" } else { "records" }
         )));
@@ -195,7 +195,7 @@ pub(super) fn view(rows: &[&Observation], warnings_only: bool) -> El {
     discovery
 }
 
-fn record_bar(count: usize, peak: usize) -> El {
+pub(super) fn record_bar(count: usize, peak: usize) -> El {
     rune::row()
         .w_full()
         .h(7.0)

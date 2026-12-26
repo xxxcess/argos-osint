@@ -3475,6 +3475,25 @@ mod tests {
     }
 
     #[test]
+    fn product_tabs_preserve_primary_and_review_does_not_start_a_job() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut view = runtime("studio-delivery", size);
+            press(&mut view, "analysis-studio-related-1");
+            for family in ["atlas", "pulse", "synthesis", "frontier"] {
+                press(&mut view, &format!("analysis-products-{family}"));
+                assert!(view.find("analysis-chart-1").is_some());
+                assert!(view.state.analysis.last_request.is_none());
+            }
+            press(&mut view, "analysis-frontier-review");
+            assert!(view.find("analysis-studio-lens-lesson").is_some());
+            assert!(view.state.analysis.last_request.is_none());
+            press(&mut view, "analysis-studio-lens-back");
+            assert_visible_focus(&view, "analysis-frontier-review");
+            assert!(view.find("analysis-chart-1").is_some());
+        }
+    }
+
+    #[test]
     fn studio_related_evidence_opens_saved_finding_without_submitting_a_run() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("studio-delivery", size);

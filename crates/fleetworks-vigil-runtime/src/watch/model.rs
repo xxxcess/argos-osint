@@ -290,7 +290,7 @@ fn rank_with_model(
     model: Option<&Model>,
 ) -> (Vec<Action>, InferenceReceipt) {
     let permitted = focus.eligible();
-    let mask = ACTIONS.iter().enumerate().fold(0, |mask, (i, action)| {
+    let mask: u8 = ACTIONS.iter().enumerate().fold(0, |mask, (i, action)| {
         if *action == Action::Wait || (eligible.contains(action) && permitted.contains(action)) {
             mask | (1 << i)
         } else {
@@ -299,6 +299,17 @@ fn rank_with_model(
     });
     let history = retain(previous, focus);
     let mut receipt = InferenceReceipt {
+        admission: Some(fleetworks_contracts::adaptive::Admission {
+            schema: 1,
+            domain: fleetworks_contracts::adaptive::Domain::Vigil,
+            revision: None,
+            arrival_cutoff: None,
+            event_cutoff_ms: Some(focus.at_ms),
+            // The parent already stores the stable action mask and arrival ID.
+            eligible: Vec::new(),
+            support: u64::from(history.coverage.retained) + 1,
+            work_units: u32::from(mask.count_ones() > 1),
+        }),
         version: 1,
         feature_schema: FEATURE_SCHEMA.into(),
         checkpoint_sha256: model.map(|model| model.checkpoint_sha256.clone()),
@@ -588,6 +599,10 @@ mod tests {
             Some("ec42f91af66e82940ade563b378bc36be6580dae858c1c338dee4925f1176fbd")
         );
         let json = serde_json::to_string(&receipt).unwrap();
+        let admission = receipt.admission.as_ref().unwrap();
+        assert_eq!(admission.event_cutoff_ms, Some(focus.at_ms));
+        assert_eq!(admission.support, 9);
+        assert_eq!(receipt.cutoff_id, focus.id);
         assert!(json.len() < 768, "{} bytes", json.len());
         assert!(!json.contains("private-tool"));
         assert!(!json.contains("private-job"));

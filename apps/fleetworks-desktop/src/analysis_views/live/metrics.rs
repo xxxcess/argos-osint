@@ -1,8 +1,10 @@
 //! Run-scoped graphics. Do not combine per-stage reads into a source coverage total.
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::SelectionReceipt;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
+use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use rune::El;
 use rune_kit::Kit;
@@ -61,12 +63,38 @@ pub(super) fn receipt(run: &AnalysisRun, stage: Stage) -> Option<&StageReceipt> 
     run.receipts.iter().rev().find(|r| r.stage == stage)
 }
 
+fn shared_full_scan(stages: [Option<&StageReceipt>; Stage::ALL.len()]) -> Option<u64> {
+    let first = stages[0]?.coverage?;
+    if first.method != CoverageMethod::FullScan
+        || first.rows_examined == 0
+        || first.total_rows != Some(first.rows_examined)
+    {
+        return None;
+    }
+    stages
+        .into_iter()
+        .all(|r| r.is_some_and(|r| r.status == StageStatus::Complete && r.coverage == Some(first)))
+        .then_some(first.rows_examined)
+}
+
 pub(super) fn coverage(run: &AnalysisRun, kit: &Kit) -> El {
     let mut chart = rune::col()
         .key("studio-stage-coverage")
         .w_full()
         .gap(8.0)
         .child(heading("Observation coverage", kit));
+    // Collapse only identical, completed full scans. Never sum across stages.
+    if let Some(rows) = shared_full_scan(Stage::ALL.map(|stage| receipt(run, stage))) {
+        return chart
+            .child(measure(
+                &format!("Full revision scan · All {} stages", Stage::ALL.len()),
+                rows,
+                Some(rows),
+                StatusTone::Cyan,
+                kit,
+            ))
+            .child(quiet("Every stage examined the full dataset.", kit));
+    }
     let mut any = false;
     for stage in Stage::ALL {
         let Some(r) = receipt(run, stage) else {
@@ -174,7 +202,29 @@ pub(super) fn findings(run: &AnalysisRun, kit: &Kit) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::proportion;
+    use super::*;
+    use fleetworks_contracts::analysis::AnalysisCoverage;
+
+    #[test]
+    fn collapse_only_identical_completed_full_scans() {
+        let mut stages = Stage::ALL.map(|s| {
+            let mut r = StageReceipt::new(s, StageStatus::Complete);
+            r.coverage = Some(AnalysisCoverage::new(
+                CoverageMethod::FullScan,
+                42,
+                Some(42),
+            ));
+            r
+        });
+        assert_eq!(shared_full_scan(stages.each_ref().map(Some)), Some(42));
+        stages[2].status = StageStatus::Running;
+        assert_eq!(shared_full_scan(stages.each_ref().map(Some)), None);
+        stages[2].status = StageStatus::Complete;
+        stages[2].coverage = Some(AnalysisCoverage::new(CoverageMethod::Sample, 4, Some(42)));
+        assert_eq!(shared_full_scan(stages.each_ref().map(Some)), None);
+        stages[2].coverage = None;
+        assert_eq!(shared_full_scan(stages.each_ref().map(Some)), None);
+    }
 
     #[test]
     fn unknown_or_invalid_totals_never_imply_full_coverage() {

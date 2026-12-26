@@ -110,11 +110,11 @@ jobs:
             # Compact layouts keep the chart first. Exercise expanded views on the wide layout.
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
               --revision "$SOURCE" --output "$RUNNER_TEMP/product/live-ui" --size 1280x800 --scale 1 \
-              --scene analysis-exploration-explore --scene analysis-studio-delivery --scene analysis-exploration-publish \
+              --scene analysis-exploration-explore --scene analysis-studio-pulse --scene analysis-exploration-publish \
               --script analysis-exploration-explore=apps/fleetworks-desktop/tests/fixtures/scripts/live-execution.json \
               --script-expect-key analysis-exploration-explore=live-execution-body \
-              --script analysis-studio-delivery=apps/fleetworks-desktop/tests/fixtures/scripts/live-analysis.json \
-              --script-expect-key analysis-studio-delivery=live-analysis-body \
+              --script analysis-studio-pulse=apps/fleetworks-desktop/tests/fixtures/scripts/live-analysis.json \
+              --script-expect-key analysis-studio-pulse=live-analysis-body \
               --script analysis-exploration-publish=apps/fleetworks-desktop/tests/fixtures/scripts/live-results.json \
               --script-expect-key analysis-exploration-publish=live-results-body
           else

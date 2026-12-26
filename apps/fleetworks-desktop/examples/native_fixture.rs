@@ -1602,6 +1602,9 @@ mod native {
                 ("analysis-studio-delivery", |state| {
                     analysis_scene(state, "guided-studio-delivery")
                 }),
+                ("analysis-studio-related", |state| {
+                    analysis_scene(state, "studio-delivery")
+                }),
                 ("analysis-studio-combined-fields", |state| {
                     analysis_scene(state, "studio-combined-fields")
                 }),

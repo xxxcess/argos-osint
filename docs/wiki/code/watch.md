@@ -22,6 +22,10 @@ The standalone [Vigil executable](../../../apps/fleetworks-vigil/src/main.rs) op
 
 Under **Vigil Studio**, choose **Investigate** on a record. **Evidence graph** links earlier observations to the recorded decision. **Replay** separates the ranked inputs, recorded policy, result, and receipt status. **Recheck retained evidence** keeps the new result separate from the original. **View in Studio** sends the observation ID to Venture, which checks access before opening it.
 
+### Visual discovery in Vigil Studio
+
+Visual discovery prioritizes complementary summaries over the **retained, authorized** selection, using the same [selector](../../../crates/fleetworks-contracts/src/visual_discovery.rs) as Dataset Studio. Source/time activity, recorded destination counts and coverage summaries describe retained observations only. A time bucket without retained evidence is not a measurement of zero network activity; absent or unknown attribution is not inferred. Interface counters cannot be assigned to processes or linked to file activity. Inspect the original authorized decision and receipts for detail. This presentation layer never starts observation, changes scope, executes a check or requests a provider lookup.
+
 ## Investigating a warning
 
 Inspect the original observation ID and time in Vigil. Review the rule and recorded check before marking the warning reviewed. A registered send records an attempt. Its outcome may be unknown. Earlier evidence may have expired. **Back to finding** restores the selected warning.

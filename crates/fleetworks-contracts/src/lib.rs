@@ -25,6 +25,7 @@ pub mod readiness;
 pub mod resource_admission;
 pub mod search;
 pub mod studio;
+pub mod visual_discovery;
 pub mod watch;
 
 pub use client::Client;

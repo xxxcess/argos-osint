@@ -1,5 +1,6 @@
 //! The Studio reads retained decisions. Only the separately labelled recheck
 //! requests a new result, which never replaces the recorded one.
+mod discovery;
 mod home;
 pub(super) mod traffic;
 
@@ -919,6 +920,9 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                     ))),
             );
         }
+    }
+    if state.screen == Screen::Patterns {
+        list = list.child(discovery::view(&rows, state.warnings_only));
     }
     if rows.is_empty() {
         return list.child(note("No matching observations retained in this view."));

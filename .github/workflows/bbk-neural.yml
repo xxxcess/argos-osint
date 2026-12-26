@@ -60,6 +60,8 @@ jobs:
           "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
             --disable-pip-version-check --only-binary=:all: \
             --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
+            --disable-pip-version-check --only-binary=:all: 'numpy==2.3.5'
       - name: Test neural policies and verify the analysis fixtures
         run: |
           set -euo pipefail
@@ -138,6 +140,23 @@ jobs:
           "$python" tools/bbk-trainer/neural/workstation_pack.py --benchmark \
             --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE" \
             | tee "$output/fleetworks-moe-benchmark.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Train and evaluate hidden-target Discovery V2 (research only)
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          "$python" -B tools/bbk-trainer/neural/discovery_v2_moe.py \
+            --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE"
+          "$python" -B tools/bbk-trainer/neural/discovery_v2_transfer.py \
+            --dataset-fixtures "$output/dataset-fixtures.jsonl" \
+            --original "$output/workstation-models/models/bbk/fleetworks-moe.pt" \
+            --adapted "$output/fleetworks-discovery-v2-adapted.pt" \
+            --moe-report "$output/fleetworks-discovery-v2-moe.json" \
+            --output "$output/fleetworks-discovery-v2-transfer.json" --source-sha "$SOURCE"
+          (
+            cd "$output/workstation-models"
+            sha256sum --check SHA256SUMS
+          )
       - name: Evaluate Kingdoms and Infil lab transfer (research only)
         run: |
           set -euo pipefail

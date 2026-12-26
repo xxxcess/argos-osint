@@ -160,6 +160,24 @@ Open **Laboratory** from the sessions list or replay to inspect an offline compa
 
 The offline workstation-pack benchmark also compares the newly fitted packaged hybrid MoE against the **same frozen checkpoint** with bounded observation-only movement lookahead (eight held-out paired starts, Classic and Discovery, mirrored seats). It records checkpoint provenance, actual game outcomes, coverage, replay checks and inference costs in a separate `fleetworks-moe-predictive-matches.json` report. The experimental reranker does not alter the shipped checkpoint or production policy. It uses conservative same-turn movement hypotheses, not hidden-state search or a full transition model; additional inference cost is measured rather than held equal. See the [trainer procedure](../../../tools/bbk-trainer/README.md#offline-predictive-planning-experiment-packaged-moe).
 
+## Hidden-target Discovery V2 research
+
+Discovery V2 is an offline BBK trainer experiment alongside the existing
+production rules. Rather than reward revealing the entire board, it rewards
+detecting hidden targets within a fixed action budget. Clustered, sparse,
+trail and mixed layouts exercise different search distributions. A local
+observation can reveal a target; the policy cannot inspect the hidden layout.
+
+The laboratory's existing match reports and live game settings remain
+unchanged. The neural comparison workflow trains a separate copy of the
+current packaged hybrid Fleetworks MoE, compares it against the frozen
+original and search controls on fresh paired layouts, and assesses zero-shot
+transfer on independently held-out Workstation and Vigil candidate-search
+fixtures. Report target recall and actions alongside coverage, latency,
+revisits and data provenance. A synthetic transfer result is not production
+accuracy, and the candidate is not installed or activated. See the
+[BBK trainer README](../../../tools/bbk-trainer/README.md) for reproduction.
+
 ## Verification
 
 - `bbk-trainer` tests and the BBK observation simulation workflow exercise the pure engine and deterministic observation policy used by the companion.

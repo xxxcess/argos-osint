@@ -58,6 +58,8 @@ mod discovery;
 mod exploration;
 mod guide;
 mod laboratory;
+mod live;
+mod risk;
 pub(crate) mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -764,6 +766,12 @@ fn profile_progress(
                 ),
         );
     if profile.status == RunStatus::Running {
+        if error.is_none() && profile.total_rows.unwrap_or_default() == 0 {
+            report = report.child(
+                material::skeleton_block(None, None, 4.0, 2.0, StatusTone::Cyan, preferences)
+                    .key("analysis-profile-activity"),
+            );
+        }
         if let Some(total) = profile.total_rows.filter(|total| *total > 0) {
             let filled = (profile.rows_profiled.min(total) as f32) / (total as f32);
             let mut bar = rune::row().w_full().h(4.0).radius(3.0).fill(kit.c.layer_02);
@@ -2343,7 +2351,11 @@ fn lens_page(
         .min_w(0.0)
         .gap(10.0)
         .child(product_header(title, icon, purpose, preferences, kit))
-        .child(stage_ribbon(lens, run, kit));
+        .child(stage_ribbon(lens, run, kit))
+        .children(
+            run.filter(|_| state.analysis.error.is_none())
+                .and_then(|run| live::panel(run, None, preferences, kit)),
+        );
     if let Some(run) = run.filter(|_| published) {
         body = body.child(
             rune::row()

@@ -2130,6 +2130,30 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 progress = progress.child(quiet(progress_label, kit).role("status"));
             }
         }
+        if detail.private_details_available
+            && job.private_details_available
+            && !job.status_only
+            && !draining
+            && waiting.is_none()
+            && state
+                .backend
+                .refresh_error(crate::backend::ReadKind::JobDetail)
+                .is_none()
+            && (job.state.eq_ignore_ascii_case("running")
+                || job.state.eq_ignore_ascii_case("active"))
+        {
+            progress = progress.child(
+                crate::material::skeleton_block(
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    StatusTone::Cyan,
+                    preferences,
+                )
+                .key("job-execution-activity"),
+            );
+        }
         let mut details = rune::col().gap(10.0);
         if wide {
             wide_title = Some(title);
@@ -4110,6 +4134,7 @@ mod workflow_tests {
             );
             let mut runtime = render(state, size);
             assert!(runtime.find("run-monitor-stage-claims").is_some());
+            assert!(runtime.find("job-execution-activity").is_some());
             assert!(runtime.find("run-monitor-logs").is_some());
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Active since"));
@@ -4123,6 +4148,7 @@ mod workflow_tests {
             });
             runtime.frame(2.0 / 60.0);
             assert!(runtime.find("run-monitor-stage-claims").is_none());
+            assert!(runtime.find("job-execution-activity").is_none());
             assert!(runtime.find("run-monitor-logs").is_none());
         }
     }

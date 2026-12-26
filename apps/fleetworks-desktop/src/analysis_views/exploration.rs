@@ -200,7 +200,20 @@ pub(super) fn page(
         } else {
             WINDOW_PADDING
         };
-        body.child(progress(
+        let activity = if exploration.viewing_guided_history()
+            || exploration.read_error.is_some()
+            || exploration.review_phase.is_some()
+        {
+            None
+        } else {
+            super::live::panel(
+                &snapshot.run,
+                snapshot.context.selection_receipt.as_ref(),
+                preferences,
+                kit,
+            )
+        };
+        body.children(activity).child(progress(
             state,
             exploration,
             snapshot,

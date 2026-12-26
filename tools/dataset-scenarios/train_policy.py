@@ -460,7 +460,8 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS, admission_report=None):
     shutil.copyfile(primary_dir / 'calibration-ablation.json', out / 'calibration-ablation.json')
     qualified_seeds = [run['seed'] for run in seed_runs if run['qualified']]
     frozen_seeds_qualified = (
-        set(seeds) == set(FROZEN_SEEDS)
+        admission is not None
+        and set(seeds) == set(FROZEN_SEEDS)
         and len(qualified_seeds) == len(FROZEN_SEEDS)
     )
     if frozen_seeds_qualified and primary_report['qualified']:
@@ -478,7 +479,7 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS, admission_report=None):
         seed_runs=seed_runs,
     )
     if not frozen_seeds_qualified:
-        # A valid single fit is not an authorized root candidate.
+        # Keep diagnostics without exporting a root candidate when any gate is missing.
         report.pop('candidate_sha256', None)
     write(out / 'qualification.json', report)
     print(json.dumps(report))
@@ -491,7 +492,7 @@ if __name__ == '__main__':
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--admission-report', type=Path,
-                        help='Reconcile exact-corpus admission receipt with test labels')
+                        help='Exact-corpus admission receipt required to export a qualified root candidate')
     parser.add_argument(
         '--seeds',
         default=','.join(str(seed) for seed in FROZEN_SEEDS),

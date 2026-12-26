@@ -25,13 +25,12 @@ MIN_LENS_COVERAGE_DENOMINATOR = 10
 # Predeclare matched-budget optimizer arms. All use the same balanced draws,
 # initialization, labels, architecture and 400 updates per seed.
 OPTIMIZER_ARMS = (
-    ('legacy_adam', False, 0.0),
-    ('cosine_adam', True, 0.0),
-    ('constant_adamw', False, 2e-3),
-    ('cosine_adamw', True, 2e-3),
+    ('constant_adamw', False, 2e-3, 0.0, 0),
+    ('swa_adamw', False, 2e-3, 0.0, 80),
+    ('fp_hinge_light_swa', False, 2e-3, 0.05, 80),
+    ('fp_hinge_strong_swa', False, 2e-3, 0.15, 80),
 )
 MARGINS = ('fixed', 'moderate_tail', 'tail')
-
 
 
 def parse_seeds(raw):
@@ -75,10 +74,51 @@ def read(path):
     return data, digest.hexdigest()
 
 
-def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3, cosine_lr=True):
-    """Deterministic matched-budget Adam/AdamW with an explicit predeclared seed."""
+def _forward_with_fp_hinge(params, sample, *, fp_hinge=0.0):
+    """Forward/backward pass with optional asymmetric squared hinge on negative logits > -0.5."""
+    if fp_hinge <= 0.0:
+        return forward(params, sample, train=True)
+    columns, pairs, aux, labels = sample
+
+    def layer(key, x):
+        return x @ params[key] + params[key + '_bias']
+
+    branches = {'columns': columns, 'pairs': pairs}
+    enc = {key: np.maximum(0, layer(key, x)) for key, (x, _) in branches.items()}
+    pooled = [(enc[key] * weights).sum(axis=1) for key, (_, weights) in branches.items()]
+    inputs = np.concatenate([*pooled, aux], axis=1)
+    hidden = np.maximum(0, layer('hidden', inputs))
+    scores = layer('scorer', hidden).ravel()
+
+    grads = {}
+
+    def backward(key, x, delta):
+        d = delta.reshape(-1, delta.shape[-1])
+        grads[key] = x.reshape(-1, x.shape[-1]).T @ d
+        grads[key + '_bias'] = d.sum(axis=0)
+        return delta @ params[key].T
+
+    prob = 1.0 / (1.0 + np.exp(-np.clip(scores, -40.0, 40.0)))
+    d_score = (prob - labels) + np.where(
+        labels == 0.0, 2.0 * fp_hinge * np.maximum(0.0, scores + 0.5), 0.0
+    )
+    delta = (d_score / len(scores))[:, None]
+    d_hidden = backward('scorer', hidden, delta) * (hidden > 0)
+    d_inputs = backward('hidden', inputs, d_hidden)
+    offset = 0
+    for key, (x, weights) in branches.items():
+        d_pool = d_inputs[:, offset:offset + WIDTH]
+        offset += WIDTH
+        d_enc = d_pool[:, None, :] * weights * (enc[key] > 0)
+        backward(key, x, d_enc)
+    return scores, grads
+
+
+def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3, cosine_lr=False,
+               fp_hinge=0.0, swa_last=0, prebatched=None):
+    """Deterministic matched-budget Adam/AdamW with optional FP-tail hinge and SWA."""
     rng = np.random.default_rng(seed)
-    data = batch(train_cases)
+    data = batch(train_cases) if prebatched is None else prebatched
     groups = []
     if batch_size is not None:
         for i in range(len(LENSES)):
@@ -96,6 +136,8 @@ def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3, cosine_
         params[name + '_bias'] = np.zeros(out)
     first = {k: np.zeros_like(v) for k, v in params.items()}
     second = {k: np.zeros_like(v) for k, v in params.items()}
+    swa_sum = {k: np.zeros_like(v) for k, v in params.items()} if swa_last > 0 else None
+    swa_count = 0
     total_steps = 400
     for step in range(1, total_steps + 1):
         sample = data
@@ -104,11 +146,11 @@ def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3, cosine_
             columns, pairs, aux, labels = data
             sample = (tuple(x[indices] for x in columns), tuple(x[indices] for x in pairs),
                       aux[indices], labels[indices])
-        scores, grads = forward(params, sample, train=True)
+        scores, grads = _forward_with_fp_hinge(params, sample, fp_hinge=fp_hinge)
         if not np.isfinite(scores).all():
             raise ValueError('nonfinite training logits')
         lr = (0.0015 + 0.5 * (0.015 - 0.0015) * (1.0 + math.cos(math.pi * step / total_steps))
-              if cosine_lr else .012)
+              if cosine_lr else 0.01)
         for name, grad in grads.items():
             first[name] = .9 * first[name] + .1 * grad
             second[name] = .999 * second[name] + .001 * grad**2
@@ -116,6 +158,12 @@ def fit_seeded(train_cases, *, seed, batch_size=2048, weight_decay=2e-3, cosine_
                 params[name] *= (1.0 - lr * weight_decay)
             params[name] -= lr * (first[name] / (1 - .9**step)) / (
                 np.sqrt(second[name] / (1 - .999**step)) + 1e-8)
+        if swa_last > 0 and step > total_steps - swa_last:
+            for k in params:
+                swa_sum[k] += params[k]
+            swa_count += 1
+    if swa_count > 0:
+        return {k: swa_sum[k] / swa_count for k in params}
     return params
 
 
@@ -179,7 +227,6 @@ def gates(result, probes, threshold, available_by_lens):
                 probe_coverage=len(probes) == 4, threshold=all(1 <= value <= 20 for value in threshold))
 
 
-
 def calibration_report(cases, logits, threshold):
     result, probes = evaluate(cases, logits, threshold)
     by_lens = Counter(e['input']['fields']['lens'] for case in cases
@@ -191,7 +238,7 @@ def calibration_report(cases, logits, threshold):
 
 
 def calibration_key(arm):
-    """Order by held-aside calibration safety, then worst-lens coverage.
+    """Order by held-aside calibration safety, safety margin among qualifying arms, then recall.
     Test rows and test decisions must never be passed into this function.
     """
     reports = [*arm['cross_calibration'], arm['full_calibration']]
@@ -200,7 +247,9 @@ def calibration_key(arm):
         c['useful'] / c['available'] if c['available'] else 0.0
         for r in reports for c in r['conditional_test_selection'].values())
     qualified = all(all(r['checks'].values()) for r in reports)
-    return (not qualified, unsupported, -min_recall,
+    margin = arm.get('margin', 'fixed')
+    margin_pref = 0 if margin == 'moderate_tail' else (1 if margin == 'tail' else 2)
+    return (not qualified, unsupported, margin_pref if qualified else 0, -min_recall,
             -sum(sum(r['test']['useful']) for r in reports),
             sum(arm['threshold']))
 
@@ -222,13 +271,16 @@ def select_calibrated_arm(targets, cases, seed, cal):
     Both fold transfers are measured; the selected threshold is then fit on
     all calibration data. Keep every arm receipt, even when no one passes.
     """
+    train_batch = batch(targets)
     folds = calibration_folds(cases)
     fold_batches = [batch(rows) for rows in folds]
     arms = []
     trained = {}
-    for name, cosine_lr, weight_decay in OPTIMIZER_ARMS:
+    for name, cosine_lr, weight_decay, fp_hinge, swa_last in OPTIMIZER_ARMS:
         params = fit_seeded(targets, seed=seed, batch_size=2048,
-                            cosine_lr=cosine_lr, weight_decay=weight_decay)
+                            cosine_lr=cosine_lr, weight_decay=weight_decay,
+                            fp_hinge=fp_hinge, swa_last=swa_last,
+                            prebatched=train_batch)
         trained[name] = params
         logits = forward(params, cal)
         fold_logits = [forward(params, b) for b in fold_batches]

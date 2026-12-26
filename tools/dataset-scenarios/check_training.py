@@ -7,8 +7,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from encode_policy import matches, sampled
-from train_policy import (calibrate_thresholds, calibration_folds, calibration_key,
-                          evaluate, gates, read, training_targets, validate, admission_context, with_admission)
+from train_policy import (_forward_with_fp_hinge, calibrate_thresholds, calibration_folds,
+                          calibration_key, evaluate, fit_seeded, gates, read, training_targets,
+                          validate, admission_context, with_admission)
 
 
 class TrainingTests(unittest.TestCase):
@@ -83,14 +84,15 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(folds, calibration_folds(cases))
         self.assertFalse(set(c['seed'] for c in folds[0]) & set(c['seed'] for c in folds[1]))
         self.assertEqual(sum(map(len, folds)), 100)
-        def arm(missed, unsupported):
+        def arm(missed, unsupported, margin='fixed'):
             r = dict(test=dict(unsupported=unsupported, useful=[70, 100-missed]),
                      conditional_test_selection=dict(
                          change_investigation=dict(useful=70, available=100),
                          entity_link_review=dict(useful=100-missed, available=100)),
                      checks=dict(safe=unsupported == 0))
-            return dict(cross_calibration=[r, r], full_calibration=r, threshold=[2., 2.])
+            return dict(cross_calibration=[r, r], full_calibration=r, threshold=[2., 2.], margin=margin)
         self.assertLess(calibration_key(arm(10, 0)), calibration_key(arm(0, 1)))
+        self.assertLess(calibration_key(arm(2, 0, 'moderate_tail')), calibration_key(arm(0, 0, 'fixed')))
 
     def test_matched_margin_controls(self):
         aux = np.zeros((20, 7))
@@ -125,6 +127,67 @@ class TrainingTests(unittest.TestCase):
                 admission_context(path, 'wrong', dict.fromkeys(lenses,70))
             with self.assertRaises(ValueError):
                 admission_context(path, 'digest', dict.fromkeys(lenses,71))
+
+    def test_fp_hinge_gradient_matches_finite_differences(self):
+        rng = np.random.default_rng(123)
+        n, c_len, p_len, aux_dim = 6, 3, 2, 15
+        cols = (rng.normal(size=(n, c_len, 12)), np.full((n, c_len, 1), 1.0 / c_len))
+        pairs = (rng.normal(size=(n, p_len, 4)), np.full((n, p_len, 1), 1.0 / p_len))
+        aux = rng.normal(size=(n, aux_dim))
+        labels = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        sample = (cols, pairs, aux, labels)
+        params = {}
+        for name, size, out in (('columns', 12, 16), ('pairs', 4, 16),
+                                ('hidden', 32 + aux_dim, 16), ('scorer', 16, 1)):
+            params[name] = rng.normal(0, 0.3, (size, out))
+            params[name + '_bias'] = rng.normal(0, 0.3, out)
+        # Ensure at least one negative example has score > -0.5 so hinge activates.
+        params['scorer_bias'] = np.array([1.2])
+        fp_hinge = 0.15
+
+        def loss_fn(p):
+            s, _ = _forward_with_fp_hinge(p, sample, fp_hinge=fp_hinge)
+            bce = np.logaddexp(0.0, s) - labels * s
+            hinge = np.where(labels == 0.0, fp_hinge * np.maximum(0.0, s + 0.5) ** 2, 0.0)
+            return float(np.mean(bce + hinge))
+
+        scores, grads = _forward_with_fp_hinge(params, sample, fp_hinge=fp_hinge)
+        self.assertTrue(np.any((labels == 0.0) & (scores > -0.5)))
+        eps = 1e-6
+        for key in ('scorer', 'scorer_bias', 'hidden', 'columns', 'pairs'):
+            idx = (0, 0) if params[key].ndim == 2 else (0,)
+            orig = params[key][idx]
+            params[key][idx] = orig + eps
+            hi = loss_fn(params)
+            params[key][idx] = orig - eps
+            lo = loss_fn(params)
+            params[key][idx] = orig
+            num_grad = (hi - lo) / (2 * eps)
+            self.assertAlmostEqual(grads[key][idx], num_grad, places=5)
+
+    def test_swa_and_fp_hinge_fit_determinism(self):
+        rng = np.random.default_rng(7)
+        cases = []
+        for lens in ('change_investigation', 'entity_link_review'):
+            for useful in (False, True):
+                for _ in range(4):
+                    cases.append(dict(examples=[dict(
+                        useful=useful,
+                        input=dict(
+                            fields=dict(
+                                lens=lens,
+                                eligible=True,
+                                columns=rng.normal(size=(2, 12)).tolist(),
+                                pairs=rng.normal(size=(2, 4)).tolist(),
+                            ),
+                            context=rng.normal(size=5).tolist(),
+                            evidence=rng.normal(size=8).tolist(),
+                        ),
+                    )]))
+        p1 = fit_seeded(cases, seed=42, batch_size=8, fp_hinge=0.15, swa_last=40)
+        p2 = fit_seeded(cases, seed=42, batch_size=8, fp_hinge=0.15, swa_last=40)
+        for key in p1:
+            np.testing.assert_allclose(p1[key], p2[key], rtol=0, atol=0)
 
 
 if __name__ == '__main__':

@@ -6,8 +6,6 @@ on:
       - '.github/workflows/bbk-neural.yml'
       - 'tools/bbk-trainer/neural/**'
       - 'tools/bbk-trainer/src/neural_benchmark.rs'
-      - 'tools/bbk-trainer/src/discovery_v2.rs'
-      - 'tools/bbk-trainer/src/predictive.rs'
       - 'tools/bbk-trainer/src/dataset_fixture.rs'
       - 'crates/argos-osint-core/src/analysis/deep_sets.rs'
       - 'crates/argos-osint-core/src/analysis/sampled_policy.rs'
@@ -32,7 +30,7 @@ concurrency:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 25
     env:
       SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
       CARGO_INCREMENTAL: "0"
@@ -62,7 +60,8 @@ jobs:
           "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
             --disable-pip-version-check --only-binary=:all: \
             --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
-          "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
+            --disable-pip-version-check --only-binary=:all: 'numpy==2.3.5'
       - name: Test neural policies and verify the analysis fixtures
         run: |
           set -euo pipefail
@@ -141,82 +140,6 @@ jobs:
           "$python" tools/bbk-trainer/neural/workstation_pack.py --benchmark \
             --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE" \
             | tee "$output/fleetworks-moe-benchmark.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: Evaluate Kingdoms and Infil lab transfer (research only)
-        run: |
-          set -euo pipefail
-          python="$RUNNER_TEMP/bbk-venv/bin/python"
-          output="$RUNNER_TEMP/bbk-neural"
-          pack="$output/workstation-models"
-          checksum_before="$(sha256sum "$pack/SHA256SUMS")"
-          (cd "$pack" && sha256sum --check SHA256SUMS)
-          "$python" tools/bbk-trainer/neural/two_labs_benchmark.py \
-            --checkpoint "$pack/models/bbk/fleetworks-moe.pt" \
-            --source "$SOURCE" --output "$output"
-          test -s "$output/two-labs-benchmark.json"
-          test "$(sha256sum "$pack/SHA256SUMS")" = "$checksum_before"
-          (cd "$pack" && sha256sum --check SHA256SUMS)
-      - name: Evaluate follow-up discovery mechanisms (research only)
-        run: |
-          set -euo pipefail
-          python="$RUNNER_TEMP/bbk-venv/bin/python"
-          output="$RUNNER_TEMP/bbk-neural"
-          pack="$output/workstation-models"
-          checksum_before="$(sha256sum "$pack/SHA256SUMS")"
-          semantic="$output/two-labs-semantic_trained_moe.pt"
-          baseline="$output/two-labs-benchmark.json"
-          inputs_before="$(sha256sum "$semantic" "$baseline")"
-          (cd "$pack" && sha256sum --check SHA256SUMS)
-          "$python" tools/bbk-trainer/neural/lab_followup.py \
-            --checkpoint "$pack/models/bbk/fleetworks-moe.pt" \
-            --semantic-checkpoint "$semantic" --baseline-report "$baseline" \
-            --source "$SOURCE" --output "$output" \
-            | tee "$output/two-lab-followup-receipt.log"
-          "$python" tools/bbk-trainer/neural/lab_followup.py --confirm-stopping \
-            --checkpoint "$pack/models/bbk/fleetworks-moe.pt" \
-            --semantic-checkpoint "$semantic" --baseline-report "$baseline" \
-            --source "$SOURCE" --output "$output" \
-            | tee "$output/stopping-confirmation-receipt.log"
-          test -s "$output/two-lab-followup.json"
-          test "$(sha256sum "$semantic" "$baseline")" = "$inputs_before"
-          test "$(sha256sum "$pack/SHA256SUMS")" = "$checksum_before"
-          (cd "$pack" && sha256sum --check SHA256SUMS)
-          "$python" - "$output" "$SOURCE" <<'PYTHON'
-          import hashlib
-          import json
-          from pathlib import Path
-          import sys
-
-          output, source = Path(sys.argv[1]), sys.argv[2]
-          def digest(path):
-              return hashlib.sha256(path.read_bytes()).hexdigest()
-
-          seen = set()
-          for stem in ("two-lab-followup", "stopping-confirmation"):
-              report_path = output / f"{stem}.json"
-              report = json.loads(report_path.read_text())
-              prefix = "BBK_LAB_FOLLOWUP_RECEIPT "
-              receipts = [
-                  json.loads(line[len(prefix):])
-                  for line in (output / f"{stem}-receipt.log").read_text().splitlines()
-                  if line.startswith(prefix)
-              ]
-              assert len(receipts) == 1, "expected one follow-up receipt"
-              receipt = receipts[0]
-              assert receipt["source_sha"] == report["source_sha"] == source
-              assert receipt["report_sha256"] == digest(report_path)
-              original = output / "workstation-models/models/bbk/fleetworks-moe.pt"
-              semantic = output / "two-labs-semantic_trained_moe.pt"
-              baseline_path = output / "two-labs-benchmark.json"
-              baseline = json.loads(baseline_path.read_text())
-              assert baseline["source_sha"] == source
-              assert report["initial_checkpoint_sha256"] == baseline["initial_checkpoint_sha256"] == digest(original)
-              assert report["semantic_checkpoint_sha256"] == baseline["training"]["semantic_trained_moe"]["checkpoint_sha256"] == digest(semantic)
-              assert report["baseline_report_sha256"] == digest(baseline_path)
-              assert report["heldout_cases"] == 576
-              assert not seen.intersection(report["heldout_seeds"])
-              seen.update(report["heldout_seeds"])
-          print("Verified follow-up receipt, source and all input hashes")
-          PYTHON
       - name: Train and evaluate hidden-target Discovery V2 (research only)
         run: |
           set -euo pipefail
@@ -234,6 +157,20 @@ jobs:
             cd "$output/workstation-models"
             sha256sum --check SHA256SUMS
           )
+      - name: Evaluate Kingdoms and Infil lab transfer (research only)
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          pack="$output/workstation-models"
+          checksum_before="$(sha256sum "$pack/SHA256SUMS")"
+          (cd "$pack" && sha256sum --check SHA256SUMS)
+          "$python" tools/bbk-trainer/neural/two_labs_benchmark.py \
+            --checkpoint "$pack/models/bbk/fleetworks-moe.pt" \
+            --source "$SOURCE" --output "$output"
+          test -s "$output/two-labs-benchmark.json"
+          test "$(sha256sum "$pack/SHA256SUMS")" = "$checksum_before"
+          (cd "$pack" && sha256sum --check SHA256SUMS)
       - name: Upload comparison reports and workstation model files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

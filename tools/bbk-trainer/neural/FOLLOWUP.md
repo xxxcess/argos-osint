@@ -49,21 +49,29 @@ visual-product readiness.
 
 ## Reproduction
 
-The existing BBK neural comparison workflow runs the follow-up after the
-original lab benchmark and verifies SHA-256 checksums of its inputs and
-outputs. Use the pinned CPU PyTorch from that workflow. The resulting
+Run locally from a clean checkout on Linux with CPU PyTorch 2.8.0 and
+NumPy in the active Python environment. Supply a new output directory.
+
+```sh
+bash tools/bbk-trainer/neural/run_local_labs.sh /tmp/local-bbk-study
+```
+
+This builds the trainer, fits the pack and the semantic checkpoint, then
+runs both studies and verifies input and output SHA-256 receipts. Keep
+optional research local when hosted runners are scarce. The existing
+hosted compatibility checks remain independent. The resulting
 `two-lab-followup.json` includes source, exact initial/candidate/baseline
 digests, training metadata, calibration artifacts, paired comparisons and
 trajectories. `two-lab-followup-receipt.log` contains the compact receipt.
 
 The auxiliary and forecast modules are dependency-free. Local Python
 unit tests are possible without PyTorch; the actual MoE and tensor tests
-require the hosted workflow. None of the models are installed.
+require CPU PyTorch. None of the models are installed.
 
 ## Independent stopping confirmation
 
-After the initial twenty-arm study, rerun the command above with
-`--confirm-stopping`. It uses two distinct evaluation seeds and writes
+After the initial twenty-arm study the script passes
+`--confirm-stopping` to the evaluator. It uses two distinct evaluation seeds and writes
 `stopping-confirmation.json`. Keep the original report separate. This
 candidate uses the plain calibrated probability head for ranking, with the
 independent opportunity estimate for termination. A pending arrival, a

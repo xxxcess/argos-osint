@@ -359,6 +359,7 @@ fn frontier(
                 .on_press_tx(move |state: &mut State, tx| {
                     if let Some(e) = &mut state.analysis.exploration {
                         e.studio.frontier_choice = Some(lens);
+                        e.studio.return_to_roadmap = false;
                         e.studio.reviewing_frontier = true;
                         e.studio.lesson = StudioLesson::NextLens;
                         focus_control(tx, &lessons::lens_key(lens));

@@ -745,6 +745,11 @@ impl State {
                 request_id: saved.request_id.clone(),
                 registration_id: saved.registration_id.clone(),
             }
+        } else if self.analysis_exploration_roadmap_supported() {
+            AnalysisRequest::BuildStatusWithEvidence {
+                request_id: saved.request_id.clone(),
+                registration_id: saved.registration_id.clone(),
+            }
         } else {
             AnalysisRequest::BuildStatus {
                 request_id: saved.request_id.clone(),

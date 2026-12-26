@@ -60,7 +60,7 @@ pub struct Frame {
 }
 
 pub fn transition(state: &GameState, expected: u64, input: Input) -> Result<Frame> {
-    ensure!(state.is_classic(), "Legacy objectives are read-only");
+    ensure!(state.is_classic(), "This match is unavailable in Classic");
     ensure!(
         expected == state.revision,
         "Stale move. Resume to reload the saved position."
@@ -128,12 +128,7 @@ fn plan(state: &GameState, rules: &Ruleset, actor: &Actor<'_>) -> Result<(Comman
     if let Some(observation) = perspective::observe(state, actor.unit) {
         for candidate in observed_policy::candidates(&observation) {
             if let Ok(step) = state.apply(rules, actor, &candidate.command) {
-                let reason = format!(
-                    "Local planner v{} (learned opponent unavailable) · {} · score {}",
-                    observed_policy::VERSION,
-                    candidate.reason,
-                    candidate.score
-                );
+                let reason = format!("Local planner · {}", candidate.reason);
                 return Ok((candidate.command, reason, step));
             }
         }
@@ -146,7 +141,7 @@ fn plan(state: &GameState, rules: &Ruleset, actor: &Actor<'_>) -> Result<(Comman
             if let Ok(step) = state.apply(rules, actor, command) {
                 return Ok((
                     command.clone(),
-                    format!("Local planner · {} · score {}", plan.summary(), plan.score),
+                    format!("Local planner · {}", plan.summary()),
                     step,
                 ));
             }

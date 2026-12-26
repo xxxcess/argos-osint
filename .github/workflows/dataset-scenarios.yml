@@ -4,6 +4,7 @@ on:
     paths:
       - 'tools/dataset-scenarios/**'
       - 'tools/dataset-evaluation/**'
+      - 'tools/rl-pilot/**'
       - 'tools/bbk-trainer/Cargo.toml'
       - 'tools/bbk-trainer/src/main.rs'
       - 'tools/bbk-trainer/src/sampled*.rs'
@@ -95,6 +96,18 @@ jobs:
           "$RUNNER_TEMP/fit/bin/python" tools/dataset-scenarios/check_training.py
           python3 -m unittest discover -s scripts -p test_fleetworks_policy.py
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+      - name: Exercise the budgeted Workstation policy pilot
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/workstation-policy-smoke.json"
+          "$RUNNER_TEMP/fit/bin/python" tools/rl-pilot/train_rl.py --task workstation \
+            --rounds 4 --seeds 1 --arms supervised_mlp dqn --output "$report"
+          jq -e '
+            length == 2 and .[0].test_cohort_seeds == .[1].test_cohort_seeds and
+            all(.[]; .task == "workstation" and .evidence_scope == "synthetic_pilot" and
+              .train_episodes == 256 and .gradient_updates == 16 and (.tests | length) == 3 and
+              (.fitted_weights_sha256 | test("^[a-f0-9]{64}$")))
+          ' "$report" > /dev/null
       - name: Generate verified proposals and freeze the fitted policy
         run: |
           set -euo pipefail
@@ -105,6 +118,7 @@ jobs:
           "$python" tools/dataset-scenarios/train_policy.py --trainer "$trainer" \
             --cases "$RUNNER_TEMP/cases.jsonl" --out "$RUNNER_TEMP/policy"
           cp "$RUNNER_TEMP/admission.json" "$RUNNER_TEMP/policy/admission.json"
+          cp "$RUNNER_TEMP/workstation-policy-smoke.json" "$RUNNER_TEMP/policy/workstation-policy-smoke.json"
           printf '## Synthetic model qualification\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
           jq '{qualified,checks,test,conditional_test_selection,partitions}' "$RUNNER_TEMP/policy/qualification.json" >> "$GITHUB_STEP_SUMMARY"
           printf '```\n' >> "$GITHUB_STEP_SUMMARY"

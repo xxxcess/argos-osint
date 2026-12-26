@@ -4,6 +4,8 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use fleetworks_contracts::analysis::FieldRelationship;
+use fleetworks_contracts::analysis::FieldRelationshipSupport;
 use serde::Serialize;
 
 use super::covers;
@@ -278,6 +280,37 @@ fn evidence(a: &Field, b: &Field) -> Result<Evidence, PairRejection> {
         conflicts: Reverse(a.comparisons + b.comparisons - 2 * matched),
         populated,
         width_difference: Reverse(a.mean_width.abs_diff(b.mean_width)),
+    })
+}
+
+/// Summarize the same bounded row support used for an admitted link review.
+pub(in super::super) fn repeated_field_link(
+    profile: &Checkpoint,
+    fields: [usize; 2],
+) -> Option<FieldRelationship> {
+    let [left, right] = fields;
+    if left == right
+        || left.max(right) >= profile.columns.len()
+        || profile.joint_sample.0.len() > SAMPLE_ROWS
+        || !profile.joint_sample.classifies_attributes()
+    {
+        return None;
+    }
+    let left = Field::read(profile, left).ok()?;
+    let right = Field::read(profile, right).ok()?;
+    let support = evidence(&left, &right).ok()?;
+    let conflict = detect_conflicts_from_values(&left.values, &right.values);
+    Some(FieldRelationship {
+        fields,
+        support: FieldRelationshipSupport::RepeatedLinkCandidate {
+            corroborated_rows: support.corroborated_rows as u64,
+            independent_blocks: support.independent_blocks as u64,
+            conflicting_rows: conflict.conflicting_rows as u64,
+        },
+        jointly_usable_rows: support.populated as u64,
+        examined_rows: profile.joint_sample.0.len() as u64,
+        source_rows: profile.rows_profiled,
+        evidence: None,
     })
 }
 

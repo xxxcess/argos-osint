@@ -1,6 +1,6 @@
 # BBK Classic
 
-BBK is a standalone Rune player for local matches. It starts without a workstation connection, a model or a training dataset. Select the knight avatar to return home, the plus to start a match or the play button to resume one. The default setup uses two human players and three units per side. Select each unit's class and controller before starting. Automatic play uses the deterministic local planner. A learned opponent is unavailable in this build.
+BBK is a standalone Rune player for offline Classic matches. Select the knight avatar to return home, the plus to start a match or the play button to resume one. The default setup uses two human players and three units per side. Select each unit's class and controller before starting. Automatic play uses the local planner.
 
 Select a square with the pointer or arrow keys, then choose an action below the board. The active unit sees its own observation. Cyan outlines show possible moves. Cyan squares are currently visible and faded tokens are remembered contacts. The right panel shows the active unit, projected narration and up to eight recorded turns. At compact sizes use **Show turn details**. **Resume** lists unfinished matches. **BBK Studio** opens recorded games newest first. Choose a permitted unit to see its private receipt in **Why this move?**. Public replay withholds private actions and bombs.
 

@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 
 use chrono::Utc;
+use fleetworks_contracts::watch::sources::SourceKind;
 use fleetworks_contracts::watch::{Kind, Observation};
 use url::Url;
 
@@ -85,6 +86,7 @@ pub fn attempt(tool: &str, url: &Url) {
         }
         pending.requests.push(Observation {
             kind: Kind::Request,
+            source: Some(SourceKind::RegisteredRequests),
             at_ms: Utc::now().timestamp_millis().max(0) as u64,
             subject: tool.to_owned(),
             detail: format!("HTTP attempt · {} · outcome unknown", invocation.job_id),
@@ -102,6 +104,7 @@ impl Inbox {
         let Ok(mut pending) = self.pending.lock() else {
             events.push(super::gap(
                 now_ms,
+                SourceKind::RegisteredRequests,
                 "Tool requests",
                 "Observation queue unavailable",
             ));
@@ -111,6 +114,7 @@ impl Inbox {
         if pending.skipped > 0 {
             let mut gap = super::gap(
                 now_ms,
+                SourceKind::RegisteredRequests,
                 "Tool requests",
                 "Requests exceeded the capture budget",
             );

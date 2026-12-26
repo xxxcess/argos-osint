@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use connection::Connection;
+use fleetworks_contracts::watch::check::CorrelationRecheck;
+use fleetworks_contracts::watch::sources::{SourceKind, SourceSelection};
 use fleetworks_contracts::watch::{Observation, WindowFrame, WindowReply, WindowRequest};
 use fleetworks_launch::{launch, preferences, Action, Instance, Intent, Product};
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Tx};
@@ -30,6 +32,7 @@ enum Screen {
 #[derive(Clone)]
 enum Confirm {
     Scope,
+    Sources { opener: &'static str },
     Refresh,
     Lookup { id: u64, sha256: String },
 }
@@ -38,6 +41,7 @@ impl Confirm {
     fn opener(&self) -> &'static str {
         match self {
             Self::Scope => "watch-start",
+            Self::Sources { opener } => opener,
             Self::Refresh => "watch-refresh",
             Self::Lookup { .. } => "watch-lookup",
         }
@@ -73,10 +77,12 @@ struct WatchState {
     message: Option<String>,
     launch_reply: Option<mpsc::Receiver<String>>,
     result: Option<(u64, String)>,
+    correlation_recheck: Option<CorrelationRecheck>,
     files: bool,
     network: bool,
     providers: bool,
     retain_history: bool,
+    source_draft: SourceSelection,
     warnings_only: bool,
     traffic: view::traffic::Selection,
     studio: view::products::Studio,
@@ -104,6 +110,7 @@ impl WatchState {
         };
         let Ok(settings) = preferences(Product::Vigil, instance.workspace()) else {
             self.studio = Default::default();
+            self.correlation_recheck = None;
             self.files = false;
             self.network = false;
             self.providers = false;
@@ -113,17 +120,21 @@ impl WatchState {
         };
         let files = settings.get("files").is_none_or(|value| value == true);
         let network = settings.get("network").is_none_or(|value| value == true);
-        if (files, network) != (self.files, self.network)
-            && matches!(self.confirmation, Some(Confirm::Scope))
+        let retain_history = settings
+            .get("retain_history")
+            .is_none_or(|value| value == true);
+        if (files, network, retain_history) != (self.files, self.network, self.retain_history)
+            && matches!(
+                self.confirmation,
+                Some(Confirm::Scope | Confirm::Sources { .. })
+            )
         {
             self.confirmation = None;
             self.message = Some("Scope changed. Review the new scope before starting.".into());
         }
-        let retain_history = settings
-            .get("retain_history")
-            .is_none_or(|value| value == true);
         if (files, network, retain_history) != (self.files, self.network, self.retain_history) {
             self.studio = Default::default();
+            self.correlation_recheck = None;
         }
         self.retain_history = retain_history;
         self.files = files;
@@ -152,7 +163,9 @@ impl WatchState {
         self.studio = Default::default();
         self.reply = None;
         self.confirmation = None;
+        self.source_draft = SourceSelection::default();
         self.result = None;
+        self.correlation_recheck = None;
         self.message = None;
         self.read_at = None;
         self.failed = true;
@@ -219,19 +232,81 @@ impl WatchState {
             }
         }
         let stop = std::mem::take(&mut self.stop_when_idle) && reply.owned;
-        if self.reply.as_ref().is_some_and(|old| {
-            (old.snapshot.enabled, old.snapshot.session_after_id)
-                != (reply.snapshot.enabled, reply.snapshot.session_after_id)
-        }) {
+        let scope = |current: &WindowReply| {
+            (
+                current.snapshot.enabled,
+                current.snapshot.session_after_id,
+                current
+                    .snapshot
+                    .source_catalog
+                    .as_ref()
+                    .map(|catalog| catalog.selection()),
+            )
+        };
+        let scope_changed = self
+            .reply
+            .as_ref()
+            .is_some_and(|old| scope(old) != scope(&reply));
+        if scope_changed {
             self.studio = Default::default();
+            self.correlation_recheck = None;
+        }
+        if let Some(recheck) = reply.snapshot.correlation_recheck.take().filter(|recheck| {
+            !scope_changed && matches && self.selected == Some(recheck.observation_id)
+        }) {
+            self.correlation_recheck = Some(recheck);
         }
         self.reply = Some(reply);
         if stop {
             self.send(WindowRequest::Stop);
         }
-        if !self.can_confirm() {
+        let keep_source_review =
+            matches!(self.confirmation, Some(Confirm::Sources { .. })) && self.can_edit_sources();
+        if !self.can_confirm() && !keep_source_review {
             self.confirmation = None;
         }
+    }
+
+    fn can_edit_sources(&self) -> bool {
+        self.retain_history
+            && !self.stale()
+            && self.reply.as_ref().is_some_and(|reply| {
+                reply.maintenance
+                    && (!reply.snapshot.enabled || reply.owned)
+                    && reply.snapshot.source_catalog.is_some()
+            })
+    }
+
+    fn review_sources(&mut self, opener: &'static str, tx: &mut Tx) {
+        if !self.can_edit_sources() {
+            return;
+        }
+        self.source_draft = self
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.snapshot.source_catalog.as_ref())
+            .map_or_else(SourceSelection::default, |catalog| catalog.selection());
+        self.confirmation = Some(Confirm::Sources { opener });
+        tx.scroll_to_y("watch-scroll", 0.0);
+        tx.focus("watch-cancel", tx.focus_visible());
+    }
+
+    fn source_allowed(&self, kind: SourceKind) -> bool {
+        match kind {
+            SourceKind::FileMetadata | SourceKind::FileHashes | SourceKind::FileHosts => self.files,
+            SourceKind::Interfaces | SourceKind::TcpSockets | SourceKind::RegisteredRequests => {
+                self.network
+            }
+            _ => false,
+        }
+    }
+
+    fn toggle_source(&mut self, kind: SourceKind) {
+        if !self.can_edit_sources() || !self.source_allowed(kind) {
+            return;
+        }
+        let enabled = !self.source_draft.enabled(kind);
+        self.source_draft.set(kind, enabled);
     }
 
     fn can_confirm(&self) -> bool {
@@ -244,6 +319,19 @@ impl WatchState {
         match &self.confirmation {
             Some(Confirm::Scope) => {
                 self.retain_history && !reply.snapshot.enabled && (self.files || self.network)
+            }
+            Some(Confirm::Sources { .. }) => {
+                self.can_edit_sources()
+                    && reply
+                        .snapshot
+                        .source_catalog
+                        .as_ref()
+                        .is_some_and(|catalog| {
+                            self.source_draft.is_valid_for(catalog)
+                                && SourceKind::ALL.into_iter().all(|kind| {
+                                    !self.source_draft.enabled(kind) || self.source_allowed(kind)
+                                })
+                        })
             }
             Some(Confirm::Refresh) => self.providers,
             Some(Confirm::Lookup { id, sha256 }) => {
@@ -268,6 +356,9 @@ impl WatchState {
                 files: self.files,
                 network: self.network,
             },
+            Confirm::Sources { .. } => WindowRequest::ConfirmStartSources {
+                sources: self.source_draft,
+            },
             Confirm::Refresh => WindowRequest::ConfirmRefresh,
             Confirm::Lookup { id, sha256 } => WindowRequest::ConfirmLookup { id, sha256 },
         });
@@ -281,6 +372,7 @@ impl WatchState {
         self.confirmation = None;
         self.message = None;
         self.result = None;
+        self.correlation_recheck = None;
         self.next_refresh = None;
         tx.scroll_to_y("watch-scroll", 0.0);
     }
@@ -438,6 +530,7 @@ fn poll(state: &mut WatchState, _: f64, tx: &mut Tx) -> bool {
     let now = Instant::now();
     if state.stale() {
         state.studio = Default::default();
+        state.correlation_recheck = None;
         state.reply = None;
         state.confirmation = None;
         state.result = None;

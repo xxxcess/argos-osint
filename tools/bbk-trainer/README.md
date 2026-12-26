@@ -269,6 +269,35 @@ The runtime tests candidate pairs on the bounded joint sample before the model s
 
 Use the [100,000-case lifecycle](../dataset-scenarios/sampled-policy.md) to fit a new research checkpoint and run qualification. The smaller fixture suite above remains a regression test for its own bundled checkpoint. Its exact counts do not apply to the full corpus.
 
+### Offline predictive planning experiment (packaged MoE)
+
+The existing workstation pack benchmark additionally emits
+`fleetworks-moe-predictive-matches.json`: a small, exploratory head-to-head
+between the packaged hybrid Fleetworks MoE checkpoint and the **same frozen
+checkpoint** acting greedily. Eight held-out starts (seed 122501; four Classic
+and four Discovery) are played in both seats, with identical action/turn limits.
+Use the normal `neural/workstation_pack.py --benchmark` invocation after fitting
+the pack. The original planner comparison remains independent.
+
+The experimental worker only reranks eligible adjacent movement choices if
+the greedy MoE would select one. It hypothesizes the same unit's next cell
+and AP/free-step cost using only its current observation, retains a conservative
+subset of visibility, excludes known entry hazards, and computes a fresh
+production observed shortlist. No new sightings, opponent action, damage,
+future turns or objective points are predicted. Up to four hypotheses are
+evaluated with the same model and recurrent history; only the actual root
+observation enters committed history. The score adds 0.35 times the model's
+local softmax mass on positive-score continuation actions to the root local
+log-softmax. This bounded heuristic is not a calibrated value or a learned
+transition model.
+
+Reports preserve the source/pack/checkpoint hashes, starts, seats, modes,
+outcomes, Discovery coverage, actual replay/visibility evidence for Classic,
+and both policies' measured CPU round-trip and evaluation work. The engine
+validates every committed root command. The evaluation measures compute cost,
+including the existing decision-time reference, rather than enforcing a
+wall-clock timeout. A small held-out result is not proof of improvement or a
+promotion gate.
 
 ## Hidden-target Discovery V2 (research)
 
@@ -312,4 +341,3 @@ app accuracy or confirmation that the model generalizes to customer data.
 Compare the original, adapted and observable search controls before drawing
 conclusions; negative results are valid. Native exploration or model
 activation requires separately reviewed integration and real data evaluation.
-

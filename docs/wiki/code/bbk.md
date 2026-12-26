@@ -156,6 +156,10 @@ Select a decision, then **Compare options** to return to its pre-choice board. A
 
 Open **Laboratory** from the sessions list or replay to inspect an offline comparison. Copy the command to run the release trainer separately with the extracted workstation model pack. Import a trainer `benchmark-neural` report against the planner or a workflow `fleetworks-moe-matches.json` report. Review paired starts, mirrored seats, rules, objective and squad settings before comparing results, decision counts, inference latency and Discovery coverage. New reports include shared limits, per-mode elapsed decision time at p95, Control rounds and Discovery coverage percentages. Older reports keep their recorded counts and identify missing metrics. The desktop does not train or activate a model. A better simulation result alone does not establish an improvement in dataset analysis.
 
+### Predictive planning experiment
+
+The offline workstation-pack benchmark also compares the newly fitted packaged hybrid MoE against the **same frozen checkpoint** with bounded observation-only movement lookahead (eight held-out paired starts, Classic and Discovery, mirrored seats). It records checkpoint provenance, actual game outcomes, coverage, replay checks and inference costs in a separate `fleetworks-moe-predictive-matches.json` report. The experimental reranker does not alter the shipped checkpoint or production policy. It uses conservative same-turn movement hypotheses, not hidden-state search or a full transition model; additional inference cost is measured rather than held equal. See the [trainer procedure](../../../tools/bbk-trainer/README.md#offline-predictive-planning-experiment-packaged-moe).
+
 ## Hidden-target Discovery V2 research
 
 Discovery V2 is an offline BBK trainer experiment alongside the existing
@@ -180,4 +184,3 @@ accuracy, and the candidate is not installed or activated. See the
 - `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
 - `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
 - Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 640×480, 1280×800 and 1440×844. The midnight fixture adds a 1364×1024 capture at scale 2. No real saves or suite IPC are used in these captures.
-

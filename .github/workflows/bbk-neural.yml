@@ -157,6 +157,20 @@ jobs:
             cd "$output/workstation-models"
             sha256sum --check SHA256SUMS
           )
+      - name: Evaluate Kingdoms and Infil lab transfer (research only)
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          pack="$output/workstation-models"
+          checksum_before="$(sha256sum "$pack/SHA256SUMS")"
+          (cd "$pack" && sha256sum --check SHA256SUMS)
+          "$python" tools/bbk-trainer/neural/two_labs_benchmark.py \
+            --checkpoint "$pack/models/bbk/fleetworks-moe.pt" \
+            --source "$SOURCE" --output "$output"
+          test -s "$output/two-labs-benchmark.json"
+          test "$(sha256sum "$pack/SHA256SUMS")" = "$checksum_before"
+          (cd "$pack" && sha256sum --check SHA256SUMS)
       - name: Upload comparison reports and workstation model files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -208,4 +222,3 @@ jobs:
         run: |
           ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
             python3 scripts/agent_cargo.py test --locked -p argos-osint-api --lib --features embedded bbk
-

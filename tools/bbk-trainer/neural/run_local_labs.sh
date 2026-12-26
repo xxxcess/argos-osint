@@ -8,6 +8,10 @@ output="${1:?Pass a new destination directory}"
 mkdir "$output"
 output="$(cd "$output" && pwd -P)"
 python3 scripts/agent_cargo.py build --locked -p bbk-trainer
+target/agents/debug/bbk-trainer neural-training --games 96 --seed 42 > "$output/imitation.jsonl"
+python3 tools/bbk-trainer/neural/runner.py train --data "$output/imitation.jsonl" \
+  --variant cnn-gnn-gru-tcn --checkpoint "$output/imitated.pt" \
+  --seed 42 --epochs 8 > "$output/imitation.json"
 python3 tools/bbk-trainer/neural/workstation_pack.py \
   --trainer target/agents/debug/bbk-trainer --source "$SOURCE" --output "$output"
 (

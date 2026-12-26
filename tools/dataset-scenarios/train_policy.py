@@ -518,6 +518,26 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS, admission_report=None):
     )
     if frozen_seeds_qualified and primary_report['qualified']:
         shutil.copyfile(primary_dir / 'candidate.json', out / 'candidate.json')
+    sealed_panel = None
+    if frozen_seeds_qualified and (out / 'candidate.json').exists():
+        from sealed_panel_report import evaluate_sealed_panel
+        sealed_report = evaluate_sealed_panel(
+            trainer, out / 'candidate.json', out, workers=4,
+        )
+        sealed_panel = dict(
+            schema=sealed_report['schema'],
+            report_file='sealed-panel-comparison.json',
+            episodes_file=sealed_report['episodes_file'],
+            episodes_sha256=sealed_report['episodes_sha256'],
+            unseen_cases=sealed_report['unseen_cases'],
+            ineligible_cases=sealed_report['ineligible_cases'],
+            k1_unsupported=sealed_report['k1']['unsupported'],
+            k3_unsupported=sealed_report['k3']['unsupported'],
+            ineligible_all_abstained=(
+                sealed_report['ineligible_controls']['k1']['all_abstained']
+                and sealed_report['ineligible_controls']['k3']['all_abstained']
+            ),
+        )
     report = dict(
         primary_report,
         seeds=list(seeds),
@@ -530,6 +550,8 @@ def train(path, out, trainer, *, seeds=FROZEN_SEEDS, admission_report=None):
         seed_summary=summarize_seed_runs(seed_runs),
         seed_runs=seed_runs,
     )
+    if sealed_panel is not None:
+        report['sealed_panel'] = sealed_panel
     if not frozen_seeds_qualified:
         # Keep diagnostics without exporting a root candidate when any gate is missing.
         report.pop('candidate_sha256', None)

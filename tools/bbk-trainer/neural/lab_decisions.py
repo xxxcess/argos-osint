@@ -49,3 +49,51 @@ def shared_gate(domain, candidates, history, auxiliary=None, *, fixed_work=False
     if pred["stop_calibrated"] < STOP_OPPORTUNITY and max(probs.values()) < GUARD_MAX_HIT:
         return STOP
     return None
+
+
+# Calibration-selected null-aware stopping thresholds (fitted strictly on
+# train + calibration; never tuned on held-out fresh or shifted panels).
+NULL_STEP0_PROB = .85
+NULL_STEP0_MAX_HIT = .40
+NULL_POST_PROB = .65
+NULL_POST_MAX_HIT = .16
+ACTIVE_STOP_OPPORTUNITY = .18
+ACTIVE_GUARD_MAX_HIT = .08
+
+
+def null_aware_gate(domain, candidates, history, auxiliary=None, *, pred=None):
+    """Independent null-aware STOP/WAIT gate preserving the shared WAIT rule.
+
+    Uses only public candidate observations, history receipts, and independent
+    auxiliary predictions (plain/graph/stop/null) without seeing ranker outputs.
+    """
+    probes = {c.action_id: c for c in candidates if c.action_id not in (STOP, WAIT)}
+    pending = any(c.action_id == WAIT for c in candidates)
+    if not probes:
+        return WAIT if pending else STOP
+    if pending:
+        return WAIT if max(cue(domain, c) for c in probes.values()) < FIXED_WAIT_CUE else None
+    if pred is None:
+        if auxiliary is None:
+            raise ValueError("null-aware gate requires independent calibrated auxiliary")
+        pred = auxiliary.predict(domain, candidates, history)
+    probs = pred["plain_calibrated"]
+    gprobs = pred["graph_calibrated"]
+    if set(probs) != set(probes) or set(gprobs) != set(probes):
+        raise ValueError("candidate score support differs from legal probes")
+    max_both = max(max(probs.values()), max(gprobs.values()))
+    hits = sum(1 for aid, hit in history if aid not in (STOP, WAIT) and hit)
+    probes_taken = sum(1 for aid, _ in history if aid not in (STOP, WAIT))
+    p_null = pred.get("null_calibrated", 0.)
+    if probes_taken == 0:
+        if p_null >= NULL_STEP0_PROB and max_both < NULL_STEP0_MAX_HIT:
+            return STOP
+        return None
+    if hits == 0:
+        if ((p_null >= NULL_POST_PROB and max_both < NULL_POST_MAX_HIT)
+                or (pred["stop_calibrated"] < STOP_OPPORTUNITY and max_both < GUARD_MAX_HIT)):
+            return STOP
+        return None
+    if pred["stop_calibrated"] < ACTIVE_STOP_OPPORTUNITY and max_both < ACTIVE_GUARD_MAX_HIT:
+        return STOP
+    return None

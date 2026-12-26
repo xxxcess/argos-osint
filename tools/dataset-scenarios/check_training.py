@@ -189,6 +189,30 @@ class TrainingTests(unittest.TestCase):
         for key in p1:
             np.testing.assert_allclose(p1[key], p2[key], rtol=0, atol=0)
 
+    def test_sealed_panel_helpers_and_ineligible_controls(self):
+        from sealed_panel_report import (
+            UNSEEN_DOMAINS, ineligible_table, parse_candidate_roles, sealed_scenario,
+        )
+        from scenarios import DOMAINS
+        self.assertFalse({d[0] for d in UNSEEN_DOMAINS} & {d[0] for d in DOMAINS})
+        s0 = sealed_scenario(0)
+        self.assertEqual(s0, sealed_scenario(0))
+        self.assertEqual(s0.epoch.weekday(), 0)
+        self.assertEqual(s0.split, 'sealed_unseen')
+        cols = ['a', 'b', 'c', 'd']
+        self.assertEqual(
+            parse_candidate_roles(dict(lens='change_investigation', candidate_id='change:o2:g0:t3'), cols),
+            ['c', 'a', 'd'],
+        )
+        self.assertEqual(
+            parse_candidate_roles(dict(lens='entity_link_review', candidate_id='link:f3-f1', fields=[3, 1]), cols),
+            ['b', 'd'],
+        )
+        for i in range(4):
+            tbl = ineligible_table(i, 1000)
+            self.assertEqual(tbl['id'], 1000 + i)
+            self.assertEqual(len(tbl['rows']), 300)
+
 
 if __name__ == '__main__':
     unittest.main()

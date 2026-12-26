@@ -47,7 +47,7 @@ def reopen(prob, pending):
     return expected > charge
 
 
-def collect(pool, model, rank, back, seed, arm, path, router=None):
+def collect(pool, model, rank, back, seed, arm, path, router=None, policy=None):
     from learn_bbk import reserve
 
     reserved = 0
@@ -63,6 +63,7 @@ def collect(pool, model, rank, back, seed, arm, path, router=None):
     order = np.random.default_rng(seed).permutation(size)
     calls = screens = spent = probes = seen = byte_count = 0
     stats = [{} for _ in pool]
+    estimates = [None] * size
     declines = 0
     ledger = bytearray()
     visible = [None] * size
@@ -81,6 +82,8 @@ def collect(pool, model, rank, back, seed, arm, path, router=None):
         screens += len(choices)
         prob = model.score([q.features[:8] for q in choices]) if choices else []
         stats[i] = {q.action_id: p for q, p in zip(choices, prob, strict=True)}
+        if policy is not None:
+            estimates[i] = policy.estimate(pool[i].domain, cs, history[i], stats[i])
         score = max(prob, default=0.0)
         if any(q.action_id == WAIT for q in cs):
             score = max(score, 0.35)
@@ -97,6 +100,8 @@ def collect(pool, model, rank, back, seed, arm, path, router=None):
             if arm in ("reserve", "combined") and (spent + 1) % 10 == 0
             else None
         )
+        if policy is not None and (spent + 1) % 5 == 0:
+            special = policy.choose(heap, estimates)
         if special is None:
             _, _, i = heapq.heappop(heap)
         else:
@@ -111,7 +116,9 @@ def collect(pool, model, rank, back, seed, arm, path, router=None):
             reserved += 1
         scores = stats[i]
         learned_call = (
-            arm in ("learned", "combined") and a is None and router.buy(cs, scores)
+            arm in ("learned", "combined", "dynamic_nn")
+            and a is None
+            and router.buy(cs, scores)
         )
         if (
             learned_call
@@ -139,7 +146,19 @@ def collect(pool, model, rank, back, seed, arm, path, router=None):
             memory[i].add(a, float(hit), hit)
             probes += 1
         spent += 1
-        if arm in ("priced", "learned", "reserve", "combined") and not ep.done:
+        if (
+            arm
+            in (
+                "priced",
+                "learned",
+                "reserve",
+                "combined",
+                "dynamic_nn",
+                "dynamic",
+                "open_stat",
+            )
+            and not ep.done
+        ):
             remaining = [p for k, p in stats[i].items() if k != a]
             if spent == limit or not reopen(
                 remaining, any(q.action_id == WAIT for q in cs)

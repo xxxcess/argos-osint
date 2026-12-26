@@ -64,6 +64,9 @@ def collect(pool, model, rank, back, seed, arm, path, router=None, policy=None):
     calls = screens = spent = probes = seen = byte_count = 0
     stats = [{} for _ in pool]
     estimates = [None] * size
+    risk_mode = arm.startswith("risk_")
+    if risk_mode and policy is None:
+        raise ValueError("risk allocator required")
     declines = 0
     ledger = bytearray()
     visible = [None] * size
@@ -100,7 +103,9 @@ def collect(pool, model, rank, back, seed, arm, path, router=None, policy=None):
             if arm in ("reserve", "combined") and (spent + 1) % 10 == 0
             else None
         )
-        if policy is not None and (spent + 1) % 5 == 0:
+        if risk_mode:
+            special = policy.allocate(heap, estimates, spent, limit, reserved)
+        elif policy is not None and (spent + 1) % 5 == 0:
             special = policy.choose(heap, estimates)
         if special is None:
             _, _, i = heapq.heappop(heap)
@@ -147,7 +152,8 @@ def collect(pool, model, rank, back, seed, arm, path, router=None, policy=None):
             probes += 1
         spent += 1
         if (
-            arm
+            risk_mode
+            or arm
             in (
                 "priced",
                 "learned",
@@ -157,8 +163,7 @@ def collect(pool, model, rank, back, seed, arm, path, router=None, policy=None):
                 "dynamic",
                 "open_stat",
             )
-            and not ep.done
-        ):
+        ) and not ep.done:
             remaining = [p for k, p in stats[i].items() if k != a]
             if spent == limit or not reopen(
                 remaining, any(q.action_id == WAIT for q in cs)

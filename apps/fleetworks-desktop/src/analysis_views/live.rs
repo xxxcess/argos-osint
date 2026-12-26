@@ -12,10 +12,16 @@ use rune_kit::Kit;
 
 use super::counts::grouped_count;
 use crate::accessibility::ViewPreferences;
+use crate::analysis::RunView;
+use crate::app::State;
 use crate::material;
+use crate::material::MetalFinish;
 use crate::theme::StatusTone;
-use crate::views::line;
+use crate::ui_components::ActionButton;
 use crate::views::quiet;
+
+mod flow;
+mod metrics;
 
 fn selection_label(receipt: &SelectionReceipt) -> &'static str {
     match receipt.producer {
@@ -34,32 +40,102 @@ fn selection_label(receipt: &SelectionReceipt) -> &'static str {
     }
 }
 
-fn selection_view(receipt: &SelectionReceipt, kit: &Kit) -> El {
-    let mut row = rune::row()
+fn track(run: &AnalysisRun, preferences: ViewPreferences, kit: &Kit) -> El {
+    let mut bar = rune::row().w_full().gap(4.0).a11y_hidden();
+    for stage in Stage::ALL {
+        let status = metrics::receipt(run, stage).map_or(StageStatus::Pending, |r| r.status);
+        let segment = if status == StageStatus::Running {
+            material::skeleton_block(None, None, 5.0, 2.5, StatusTone::Cyan, preferences)
+        } else {
+            let fill = if status == StageStatus::Pending {
+                kit.c.layer_02
+            } else {
+                super::stage_tone(status).fg()
+            };
+            rune::el().w_full().h(5.0).radius(2.5).fill(fill)
+        };
+        bar = bar.child(
+            rune::col()
+                .key(format!("live-stage-{}", stage.id()))
+                .grow(1.0)
+                .min_w(0.0)
+                .child(segment),
+        );
+    }
+    bar
+}
+
+fn selected(state: &State, job: &str) -> Option<RunView> {
+    state
+        .analysis
+        .run_view
+        .as_ref()
+        .filter(|(id, _)| id == job)
+        .map(|(_, tab)| *tab)
+}
+
+fn switcher(state: &State, run: &AnalysisRun, preferences: ViewPreferences, kit: &Kit) -> El {
+    let mut controls = rune::row()
         .w_full()
         .flex_wrap()
+        .gap(5.0)
         .center_y()
-        .gap(8.0)
-        .child(quiet(selection_label(receipt), kit).wrap());
-    if let Some(funnel) = &receipt.model_funnel {
-        row = row.child(quiet(
-            format!(
-                "Selection sample · {} rows",
-                grouped_count(funnel.sample_count as u64)
-            ),
-            kit,
-        ));
-        if funnel.counts.score_calls > 0 {
-            row = row.child(quiet(
-                format!("Scoring calls · {}", funnel.counts.score_calls),
-                kit,
-            ));
+        .role("group")
+        .label("Run details");
+    let current = selected(state, &run.job_id);
+    for (tab, key, label) in [
+        (RunView::Analysis, "live-analysis", "Analysis"),
+        (RunView::Execution, "live-execution", "Execution"),
+        (RunView::Results, "live-results", "Results"),
+    ] {
+        let id = run.job_id.clone();
+        let expanded = current == Some(tab);
+        controls = controls.child(
+            ActionButton::new(label)
+                .key(key)
+                .finish(if expanded {
+                    MetalFinish::GoldCta
+                } else {
+                    MetalFinish::Gunmetal
+                })
+                .on_press(move |state: &mut State| {
+                    state.analysis.run_view = if selected(state, &id) == Some(tab) {
+                        None
+                    } else {
+                        Some((id.clone(), tab))
+                    };
+                })
+                .build(kit, preferences, None)
+                .expanded(expanded),
+        );
+    }
+    if run.status == RunStatus::Running {
+        if let Some(r) = Stage::ALL
+            .into_iter()
+            .filter_map(|s| metrics::receipt(run, s))
+            .find(|r| r.status == StageStatus::Running)
+        {
+            let mut label = format!("{} · Running", r.stage.label());
+            if r.rows_read > 0 {
+                label.push_str(&format!(" · {} rows read", grouped_count(r.rows_read)));
+            }
+            controls = controls.child(quiet(label, kit).role("status"));
         }
     }
-    row
+    controls
+}
+
+fn columns(left: El, right: El) -> El {
+    rune::row()
+        .w_full()
+        .gap(16.0)
+        .flex_wrap()
+        .child(rune::col().min_w(234.0).grow(2.0).child(left))
+        .child(rune::col().min_w(190.0).grow(1.0).child(right))
 }
 
 pub(super) fn panel(
+    state: &State,
     run: &AnalysisRun,
     selection: Option<&SelectionReceipt>,
     preferences: ViewPreferences,
@@ -68,81 +144,52 @@ pub(super) fn panel(
     if !matches!(run.status, RunStatus::Running | RunStatus::Completed) {
         return None;
     }
-    let selection = selection.filter(|r| r.schema_version == 1);
     let mut body = rune::col()
         .key("analysis-live-work")
-        .gap(5.0)
+        .gap(6.0)
         .min_w(0.0)
-        .w_full();
-    if run.status == RunStatus::Running {
-        let mut track = rune::row().w_full().gap(4.0).a11y_hidden();
-        for stage in Stage::ALL {
-            let status = run
-                .receipts
-                .iter()
-                .find(|r| r.stage == stage)
-                .map_or(StageStatus::Pending, |r| r.status);
-            let segment = if status == StageStatus::Running {
-                material::skeleton_block(None, None, 5.0, 2.5, StatusTone::Cyan, preferences)
+        .w_full()
+        .child(switcher(state, run, preferences, kit));
+    let tab = selected(state, &run.job_id);
+    if run.status == RunStatus::Running && tab != Some(RunView::Execution) {
+        body = body.child(track(run, preferences, kit));
+    }
+    let Some(tab) = tab else { return Some(body) };
+    let selection = selection.filter(|s| s.schema_version == 1);
+    let (key, content) = match tab {
+        RunView::Analysis => {
+            let coverage = metrics::coverage(run, kit);
+            let view = if let Some(plan) = super::risk::view(run, selection, kit) {
+                columns(coverage, plan)
             } else {
-                let fill = if status == StageStatus::Pending {
-                    kit.c.layer_02
-                } else {
-                    super::stage_tone(status).fg()
-                };
-                rune::el().w_full().h(5.0).radius(2.5).fill(fill)
+                coverage
             };
-            track = track.child(
-                rune::col()
-                    .key(format!("live-stage-{}", stage.id()))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(segment),
-            );
+            ("live-analysis-body", view)
         }
-        body = body.child(track);
-        for receipt in run
-            .receipts
-            .iter()
-            .filter(|r| r.status == StageStatus::Running)
-        {
-            let mut row =
-                rune::row().w_full().gap(8.0).flex_wrap().center_y().child(
-                    line(format!("{} · Running", receipt.stage.label()), kit).role("status"),
-                );
-            if let Some(coverage) = receipt.coverage {
-                row = row.child(
-                    quiet(
-                        format!(
-                            "{} · {} rows examined",
-                            coverage.method.label(),
-                            grouped_count(coverage.rows_examined)
-                        ),
-                        kit,
-                    )
-                    .wrap(),
-                );
-            } else if receipt.rows_read > 0 || receipt.rows_total.is_some() {
-                let read = grouped_count(receipt.rows_read);
-                let label = match receipt
-                    .rows_total
-                    .filter(|&n| n > 0 && n >= receipt.rows_read)
-                {
-                    Some(n) => format!("{read} of {} rows read", grouped_count(n)),
-                    None => format!("{read} rows read"),
-                };
-                row = row.child(quiet(label, kit).wrap());
-            }
-            body = body.child(row);
-        }
-    }
-    let plan = super::risk::view(run, selection, kit);
-    if run.status == RunStatus::Completed && selection.is_none() && plan.is_none() {
-        return None;
-    }
+        RunView::Execution => (
+            "live-execution-body",
+            columns(
+                flow::view(run, selection, preferences, kit),
+                metrics::scoring(selection, kit),
+            ),
+        ),
+        RunView::Results => ("live-results-body", metrics::findings(run, kit)),
+    };
+    let transition = if preferences.reduced_motion {
+        rune::Transition::none()
+    } else {
+        rune::Transition::opacity()
+    };
     Some(
-        body.children(selection.map(|r| selection_view(r, kit)))
-            .children(plan),
+        body.child(super::panel(
+            rune::col()
+                .key(key)
+                .transition(transition)
+                .w_full()
+                .min_w(0.0)
+                .child(content),
+            preferences,
+        )),
     )
 }
 

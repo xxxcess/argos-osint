@@ -2354,7 +2354,7 @@ fn lens_page(
         .child(stage_ribbon(lens, run, kit))
         .children(
             run.filter(|_| state.analysis.error.is_none())
-                .and_then(|run| live::panel(run, None, preferences, kit)),
+                .and_then(|run| live::panel(state, run, None, preferences, kit)),
         );
     if let Some(run) = run.filter(|_| published) {
         body = body.child(

@@ -99,12 +99,24 @@ jobs:
               --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
               --scene analysis-studio-atlas --scene analysis-studio-pulse \
               --scene analysis-studio-frontier --scene analysis-studio-synthesis \
+              --scene analysis-exploration-explore --scene analysis-profiling \
+              --scene jobs-grouped-list --scene analysis-pulse \
               --scene analysis-studio-related \
               --script analysis-studio-related=apps/fleetworks-desktop/tests/fixtures/scripts/studio-related-scroll.json \
               --script-expect-key analysis-studio-related=analysis-studio-related-1 \
               --scene venture-inbox --scene venture-downloads --scene venture-loading \
               --scene venture-unavailable --scene venture-installed --scene venture-running \
               --scene venture-cancelled --scene venture-stale --scene venture-update --scene workstation-settings
+            # Compact layouts keep the chart first. Exercise expanded views on the wide layout.
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+              --revision "$SOURCE" --output "$RUNNER_TEMP/product/live-ui" --size 1280x800 --scale 1 \
+              --scene analysis-exploration-explore --scene analysis-studio-delivery --scene analysis-exploration-publish \
+              --script analysis-exploration-explore=apps/fleetworks-desktop/tests/fixtures/scripts/live-execution.json \
+              --script-expect-key analysis-exploration-explore=live-execution-body \
+              --script analysis-studio-delivery=apps/fleetworks-desktop/tests/fixtures/scripts/live-analysis.json \
+              --script-expect-key analysis-studio-delivery=live-analysis-body \
+              --script analysis-exploration-publish=apps/fleetworks-desktop/tests/fixtures/scripts/live-results.json \
+              --script-expect-key analysis-exploration-publish=live-results-body
           else
             "target/agents/debug/fleetworks-$PRODUCT" --capture "$ui"
             python3 scripts/fleetworks_verify.py product-captures "$PRODUCT" "$ui"

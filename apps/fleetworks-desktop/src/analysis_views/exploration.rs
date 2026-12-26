@@ -207,13 +207,14 @@ pub(super) fn page(
             None
         } else {
             super::live::panel(
+                state,
                 &snapshot.run,
                 snapshot.context.selection_receipt.as_ref(),
                 preferences,
                 kit,
             )
         };
-        body.children(activity).child(progress(
+        let workspace = progress(
             state,
             exploration,
             snapshot,
@@ -221,7 +222,19 @@ pub(super) fn page(
             width - inset,
             preferences,
             kit,
-        ))
+        );
+        // Preserve the initial chart and lesson navigation on short viewports.
+        if window < 900.0
+            || snapshot
+                .run
+                .receipts
+                .iter()
+                .any(|r| r.stage == Stage::Ingest && r.status == StageStatus::Running)
+        {
+            body.child(workspace).children(activity)
+        } else {
+            body.children(activity).child(workspace)
+        }
     } else if !exploration.checked && exploration.read_error.is_none() {
         body.child(quiet("Looking for a saved exploration…", kit).role("status"))
     } else {

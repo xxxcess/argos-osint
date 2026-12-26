@@ -589,6 +589,76 @@ mod tests {
     }
 
     #[test]
+    fn sampled_abstention_keeps_the_deterministic_fallback() -> anyhow::Result<()> {
+        let sampled =
+            include_bytes!("../../../../../../services/api-host/models/analysis-sampled.json");
+        let mut artifact: serde_json::Value = serde_json::from_slice(sampled)?;
+        // Keep the shipped fixture unchanged. A constant score below its
+        // thresholds makes the loaded model abstain after scoring.
+        artifact["scorer"] = serde_json::json!({"weights": [vec![0.0_f32; 16]], "bias": [0.0]});
+        for probe in artifact["probes"].as_array_mut().unwrap() {
+            probe["logit"] = serde_json::json!(0.0);
+        }
+        let mut policy = DeepSetsPolicy::unavailable();
+        policy.install_sampled(&serde_json::to_vec(&artifact)?)?;
+
+        let key = DatasetKey::Csv { id: "pairs".into() };
+        let scope = AnalysisScope::new(key.clone(), "revision".into());
+        let dataset = DatasetRef::new(
+            key,
+            "Pairs".into(),
+            scope.revision.clone(),
+            vec!["a".into(), "b".into()],
+        );
+        let empty = Checkpoint::new(scope.clone(), &dataset, "profile".into());
+        assert!(select_exploration(
+            empty,
+            &scope,
+            dataset.title.clone(),
+            Some(&policy),
+            ProposalLimit::One,
+            None,
+        )?
+        .is_none());
+
+        let mut profile = Checkpoint::new(scope.clone(), &dataset, "profile".into());
+        for i in 0..384 {
+            let row = AnalysisRow::new(
+                format!("row-{i}"),
+                vec![Some(format!("E{}", i / 3)), Some(format!("C{}", i / 3))],
+            );
+            profile.joint_sample.observe(&mut profile.columns, &row);
+        }
+        profile.rows_profiled = 384;
+        profile.total_rows = Some(profile.rows_profiled);
+
+        let (plan, context) = select_exploration(
+            profile,
+            &scope,
+            dataset.title,
+            Some(&policy),
+            ProposalLimit::One,
+            None,
+        )?
+        .expect("validated Spectrum fallback");
+        assert_eq!(plan.config.lens, Lens::Spectrum);
+        let receipt = context.selection_receipt.expect("selection receipt");
+        assert_eq!(receipt.producer, SelectionProducer::DeterministicRule);
+        assert_eq!(
+            receipt.model_stage,
+            Some(SelectionStage::AllScoresBelowThreshold)
+        );
+        assert_eq!(
+            receipt.used_model_digest,
+            policy.sampled_activation().loaded_digest
+        );
+        let counts = receipt.model_funnel.expect("scoring counts").counts;
+        assert!(counts.score_calls > 0);
+        assert_eq!(counts.above_threshold, 0);
+        Ok(())
+    }
+
+    #[test]
     fn published_weekly_evidence_reorders_the_same_unused_plans() {
         for (swap, blank, lens, explanation) in [
             (

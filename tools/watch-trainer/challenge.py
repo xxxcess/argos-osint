@@ -189,10 +189,28 @@ def retention_visibility_audit(rows):
     )
 
 
-def training_split(split):
+def training_split(split, feature_set="relational"):
     base, mask, labels, rows, _ = build(split, None)
     tensor, augmented, _ = crossed(rows, base, mask, SEED)
-    return inputs(augmented, tensor, "relational"), mask, labels
+    return inputs(augmented, tensor, feature_set), mask, labels
+
+
+def calibrate_cost_sensitive(logits, masks, truth, *, miss_weight=1.15, unnecessary_weight=1.25):
+    """Select probability threshold on calibration split with fine grid and balanced cost."""
+    wait_idx = ACTIONS.index("wait")
+    best_threshold = 0.50
+    best_cost = float("inf")
+    for pct in range(50, 96, 2):
+        threshold = pct / 100.0
+        pred = predict(logits, masks, threshold)
+        missed = int(np.sum((pred == wait_idx) & (truth != wait_idx)))
+        unnecessary = int(np.sum((pred != wait_idx) & (truth == wait_idx)))
+        wrong_tool = int(np.sum((pred != wait_idx) & (truth != wait_idx) & (pred != truth)))
+        cost = miss_weight * missed + unnecessary_weight * unnecessary + 1.25 * wrong_tool
+        if cost <= best_cost:
+            best_cost = cost
+            best_threshold = threshold
+    return best_threshold
 
 
 def run(compare):
@@ -205,8 +223,8 @@ def run(compare):
         raise ValueError("Frozen feature or action order changed")
     frozen = {k: np.array(v) for k, v in artifact["weights"].items()}
 
-    def evaluate(x, weights, threshold):
-        choices = predict(forward(x, weights)[0], masks, threshold)
+    def evaluate(x, weights, threshold, pooling="sqrt"):
+        choices = predict(forward(x, weights, pooling)[0], masks, threshold)
         return dict(score=score(rows, [ACTIONS[i] for i in choices]), threshold=float(threshold),
                     parameters=sum(v.size for v in weights.values()))
 
@@ -217,14 +235,28 @@ def run(compare):
                   panel_sha256=digest.hexdigest(), checkpoint_sha256=hashlib.sha256(checkpoint).hexdigest(),
                   frozen=evaluate(base, frozen, artifact["threshold"]))
     if compare:
-        x, mask, labels = training_split("train")
-        c, allowed, truth = training_split("calibration")
+        x, mask, labels = training_split("train", "relational")
+        c, allowed, truth = training_split("calibration", "relational")
         test = inputs(rows, base, "relational")
         report["crossed_relational"] = []
         for seed in FIT_SEEDS:
             weights = fit(x, mask, labels, seed, epochs=EPOCHS)
             cutoff = calibrate(forward(c, weights)[0], allowed, truth)
             report["crossed_relational"].append(dict(seed=seed, **evaluate(test, weights, cutoff)))
+
+        bx, bmask, blabels = training_split("train", "bounded_summary")
+        bc, ballowed, btruth = training_split("calibration", "bounded_summary")
+        btest = inputs(rows, base, "bounded_summary")
+        report["crossed_bounded_summary_attn"] = []
+        for seed in FIT_SEEDS:
+            weights = fit(
+                bx, bmask, blabels, seed, epochs=EPOCHS, pooling="attn_count",
+                weight_decay=1e-3, cosine_lr=True,
+            )
+            cutoff = calibrate_cost_sensitive(forward(bc, weights, "attn_count")[0], ballowed, btruth)
+            report["crossed_bounded_summary_attn"].append(
+                dict(seed=seed, **evaluate(btest, weights, cutoff, pooling="attn_count"))
+            )
     return report
 
 

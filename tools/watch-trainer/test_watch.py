@@ -102,6 +102,25 @@ class WatchTests(unittest.TestCase):
             w[name][idx] = initial
             self.assertAlmostEqual((values[0] - values[1]) / 2e-6, grad[idx], places=6)
 
+    def test_label_smoothing_and_grad_clip_preserve_masking(self):
+        events = [episode("train", i)["observations"] for i in range(16)]
+        x = np.stack([encode(e) for e in events])
+        mask = np.array([eligible(e[-1]) for e in events])
+        labels = np.array([int(np.flatnonzero(row)[0]) for row in mask])
+        w1 = fit(
+            x, mask, labels, SEED, epochs=3, pooling="attn_count",
+            weight_decay=1e-3, cosine_lr=True, label_smoothing=0.01, max_grad_norm=5.0,
+        )
+        w2 = fit(
+            x, mask, labels, SEED, epochs=3, pooling="attn_count",
+            weight_decay=1e-3, cosine_lr=True, label_smoothing=0.01, max_grad_norm=5.0,
+        )
+        for name in w1:
+            self.assertTrue(np.all(np.isfinite(w1[name])))
+            self.assertTrue(np.array_equal(w1[name], w2[name]))
+        probs = probabilities(forward(x, w1, pooling="attn_count")[0], mask)
+        self.assertTrue(np.all(probs[~mask] == 0))
+
 
 if __name__ == "__main__":
     unittest.main()

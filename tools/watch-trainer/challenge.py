@@ -251,7 +251,7 @@ def run(compare):
         for seed in FIT_SEEDS:
             weights = fit(
                 bx, bmask, blabels, seed, epochs=EPOCHS, pooling="attn_count",
-                weight_decay=1e-3, cosine_lr=True,
+                weight_decay=1e-3, cosine_lr=True, label_smoothing=0.01, max_grad_norm=5.0,
             )
             cutoff = calibrate_cost_sensitive(forward(bc, weights, "attn_count")[0], ballowed, btruth)
             report["crossed_bounded_summary_attn"].append(

@@ -8,10 +8,12 @@ from runner import COMBINED_VARIANT, Policy
 from two_labs_benchmark import observation_frame, demonstrations, batch_rows
 from two_labs_adapters import (
     CalibratedSetAdapter,
+    CalibratedSetEnsemble,
     fit_calibrated_adapter,
     pick_adapter_action,
     prepare_step,
     split_train_calibration,
+    split_train_folds,
 )
 
 
@@ -63,16 +65,26 @@ class AdapterTests(unittest.TestCase):
         backbone = Policy(COMBINED_VARIANT, head="hybrid").eval().requires_grad_(False)
         before = {k: v.clone() for k, v in backbone.state_dict().items()}
         train_by_domain = {
-            d: generate_scenarios(d, "train", per_family=2, seed=77) for d in DOMAINS
+            d: generate_scenarios(d, "train", per_family=3, seed=77) for d in DOMAINS
         }
         fit_s, cal_s = split_train_calibration(train_by_domain, cal_per_family=1)
         self.assertTrue({s.scenario_id for s in fit_s}.isdisjoint({s.scenario_id for s in cal_s}))
+        folds = split_train_folds(train_by_domain, n_folds=3)
+        self.assertEqual(len(folds), 3)
+        seen_oof = set()
+        for f_fit, f_oof in folds:
+            fit_ids = {s.scenario_id for s in f_fit}
+            oof_ids = {s.scenario_id for s in f_oof}
+            self.assertTrue(fit_ids.isdisjoint(oof_ids))
+            self.assertTrue(seen_oof.isdisjoint(oof_ids))
+            seen_oof.update(oof_ids)
         adapter, info = fit_calibrated_adapter(
             train_by_domain, observation_frame, backbone, seed=11,
             use_backbone=True, epochs_stage1=1, epochs_dagger=1, cal_per_family=1,
             fusion_grid=(0.5,), stop_grid=(-1.0, 0.0), wait_grid=(0.0,),
         )
-        self.assertIsInstance(adapter, CalibratedSetAdapter)
+        self.assertIsInstance(adapter, CalibratedSetEnsemble)
+        self.assertIsInstance(adapter.members[0], CalibratedSetAdapter)
         self.assertGreater(info["trainable_parameters"], 0)
         for key, value in before.items():
             self.assertTrue(torch.equal(value, backbone.state_dict()[key]))

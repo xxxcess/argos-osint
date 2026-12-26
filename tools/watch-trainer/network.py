@@ -95,7 +95,8 @@ def probabilities(logits, allowed):
     return exps / exps.sum(axis=1, keepdims=True)
 
 
-def fit(x, allowed, labels, seed, epochs=20, pooling="sqrt", *, weight_decay=0.0, cosine_lr=False):
+def fit(x, allowed, labels, seed, epochs=20, pooling="sqrt", *, weight_decay=0.0,
+        cosine_lr=False, label_smoothing=0.0, max_grad_norm=0.0):
     rng = np.random.default_rng(seed)
     def layer(outputs, inputs):
         return np.column_stack([rng.normal(0, inputs**-0.5, (outputs, inputs)), np.zeros(outputs)])
@@ -113,13 +114,27 @@ def fit(x, allowed, labels, seed, epochs=20, pooling="sqrt", *, weight_decay=0.0
     for _ in range(epochs):
         for batch in np.array_split(rng.permutation(len(labels)), batches_per_epoch):
             step += 1
+            batch_allowed = allowed[batch]
+            batch_labels = labels[batch]
             logits, cache = forward(x[batch], w, pooling)
-            delta = probabilities(logits, allowed[batch])
-            delta[np.arange(len(batch)), labels[batch]] -= 1
+            delta = probabilities(logits, batch_allowed)
+            if label_smoothing > 0.0:
+                eligible_counts = np.maximum(1, batch_allowed.sum(axis=1, keepdims=True))
+                target = np.where(batch_allowed, label_smoothing / eligible_counts, 0.0)
+                target[np.arange(len(batch)), batch_labels] += 1.0 - label_smoothing
+                delta -= target
+            else:
+                delta[np.arange(len(batch)), batch_labels] -= 1
             lr = 0.01
             if cosine_lr:
                 lr = 0.001 + 0.5 * (0.012 - 0.001) * (1 + np.cos(np.pi * step / total_steps))
-            for name, g in gradients(w, cache, delta / len(batch)).items():
+            grads = gradients(w, cache, delta / len(batch))
+            if max_grad_norm > 0.0:
+                total_norm = float(np.sqrt(sum(float(np.sum(g * g)) for g in grads.values())))
+                if total_norm > max_grad_norm:
+                    clip_scale = max_grad_norm / (total_norm + 1e-8)
+                    grads = {name: g * clip_scale for name, g in grads.items()}
+            for name, g in grads.items():
                 first[name] = 0.9 * first[name] + 0.1 * g
                 second[name] = 0.999 * second[name] + 0.001 * g**2
                 rate = lr * np.sqrt(1 - 0.999**step) / (1 - 0.9**step)

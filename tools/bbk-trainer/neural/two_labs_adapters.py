@@ -17,15 +17,16 @@ from features import MAX_ACTIONS, Frame
 from labs_scenarios import FEATURE_DIM, STOP, WAIT
 
 CUE_AXES = 8
+INTERACTION_DIM = 6  # 4 bilinear confounder-separation cues + min_core_cue + shortlist rank
 ADAPTER_DIM = 32
 TEMPORAL_DIM = 16
 HEAD_COUNT = 2
-RAW_DIM = FEATURE_DIM + 2 * CUE_AXES + 2  # 16 cues + shortlist-rel + group-rel + moe_logit + moe_valid
+RAW_DIM = FEATURE_DIM + 2 * CUE_AXES + INTERACTION_DIM + 2  # 40 public features
 STEP_FEEDBACK_DIM = 4
 
 
 def _group_and_shortlist_features(candidates, moe_logits=None):
-    """Build shortlist-relative & group-relative public features (no truth/labels)."""
+    """Build shortlist-relative, group-relative & bilinear public features (no truth/labels)."""
     n = len(candidates)
     feats = torch.zeros(MAX_ACTIONS, RAW_DIM, dtype=torch.float32)
     legal = torch.zeros(MAX_ACTIONS, dtype=torch.bool)
@@ -38,9 +39,17 @@ def _group_and_shortlist_features(candidates, moe_logits=None):
         probe_cues = raw[probe_indices, :CUE_AXES]
         shortlist_mean = probe_cues.mean(dim=0)
         shortlist_std = probe_cues.std(dim=0, unbiased=False).clamp_min(0.05)
+        # Rank-order percentile of mean public cue within active probe shortlist.
+        probe_means = probe_cues.mean(dim=1)
+        order = torch.argsort(probe_means)
+        rank_pct = {}
+        denom = max(1, len(probe_indices) - 1)
+        for rank_pos, idx_pos in enumerate(order.tolist()):
+            rank_pct[probe_indices[idx_pos]] = rank_pos / denom
     else:
         shortlist_mean = torch.zeros(CUE_AXES)
         shortlist_std = torch.ones(CUE_AXES)
+        rank_pct = {}
 
     group_buckets = {}
     for i in probe_indices:
@@ -63,9 +72,27 @@ def _group_and_shortlist_features(candidates, moe_logits=None):
         cues = raw[i, :CUE_AXES]
         shortlist_rel = (cues - shortlist_mean) / shortlist_std
         group_rel = torch.zeros(CUE_AXES) if c.action_id in (STOP, WAIT) else (cues - group_means[c.group])
-        feats[i, :FEATURE_DIM] = raw[i]
-        feats[i, FEATURE_DIM:FEATURE_DIM + CUE_AXES] = shortlist_rel.clamp(-3.0, 3.0) / 3.0
-        feats[i, FEATURE_DIM + CUE_AXES:FEATURE_DIM + 2 * CUE_AXES] = group_rel.clamp(-1.0, 1.0)
+
+        # Public cross-axis corroboration features: distinguish joint evidence from
+        # single-axis confounders (e.g. high isolated amplitude with weak persistence/links).
+        sig, dev, rel, _br, _nov, pers, qual, attr = cues.unbind()
+        interactions = torch.stack((
+            sig * pers,
+            dev * rel,
+            rel * attr,
+            dev * qual,
+            torch.minimum(torch.minimum(dev, rel), pers),
+            torch.tensor(rank_pct.get(i, 0.0), dtype=torch.float32),
+        ))
+
+        offset = 0
+        feats[i, offset:offset + FEATURE_DIM] = raw[i]
+        offset += FEATURE_DIM
+        feats[i, offset:offset + CUE_AXES] = shortlist_rel.clamp(-3.0, 3.0) / 3.0
+        offset += CUE_AXES
+        feats[i, offset:offset + CUE_AXES] = group_rel.clamp(-1.0, 1.0)
+        offset += CUE_AXES
+        feats[i, offset:offset + INTERACTION_DIM] = interactions
         feats[i, -2] = moe_signal[i]
         feats[i, -1] = moe_present[i]
     return feats, legal
@@ -117,11 +144,7 @@ class SetAttentionBlock(nn.Module):
 
 
 class CalibratedSetAdapter(nn.Module):
-    """Cross-candidate Set-Attention + Residual Temporal Adapter + Hit-Value Fusion.
-
-    Fuses listwise ranking logits with an explicit auxiliary probe hit-probability
-    head and a train-calibration utility gate for STOP/WAIT decisions.
-    """
+    """Cross-candidate Set-Attention + Residual Temporal Adapter + Hit-Value Fusion."""
 
     def __init__(self, *, use_backbone=True):
         super().__init__()
@@ -148,15 +171,13 @@ class CalibratedSetAdapter(nn.Module):
             nn.SiLU(),
             nn.Linear(16, 1),
         )
-        # Utility-calibrated STOP/WAIT margins fitted strictly on train_cal (never held-out).
-        # Separate STOP margin for static (no pending stream) vs streaming (pending > 0).
         self.register_buffer("stop_bias_static", torch.tensor(0.0))
         self.register_buffer("stop_bias_stream", torch.tensor(0.0))
         self.register_buffer("wait_bias", torch.tensor(0.0))
         self.register_buffer("hit_fusion_weight", torch.tensor(0.5))
 
-    def forward_sequence(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
-        """Process [B*T, MAX_ACTIONS, RAW_DIM] sequences with causal temporal memory."""
+    def raw_scores(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
+        """Return uncalibrated (action_logits, hit_logits, next_state)."""
         bt = feats.size(0)
         batch_size = bt // steps
         mask_f = legal.unsqueeze(-1).float()
@@ -183,24 +204,66 @@ class CalibratedSetAdapter(nn.Module):
 
         action_logits = self.action_head(fused).squeeze(-1)
         hit_logits = self.hit_head(fused).squeeze(-1)
+        return action_logits, hit_logits, next_state
 
-        # Public action type flags: index 14=wait, 15=stop, 13=pending_arrivals
+    def combine_logits(self, action_logits, hit_logits, feats, legal):
         is_wait = feats[:, :, 14] > 0.5
         is_stop = feats[:, :, 15] > 0.5
         is_probe = legal & (~is_wait) & (~is_stop)
         has_pending = (feats[:, :, 13] > 1e-6).any(dim=1, keepdim=True)
-
-        # Fuse learned probe hit value into probe logits so STOP/WAIT compete directly
-        # against the model's calibrated expected hit likelihood.
-        combined_logits = action_logits + is_probe.float() * self.hit_fusion_weight * hit_logits
+        combined = action_logits + is_probe.float() * self.hit_fusion_weight * hit_logits
         stop_bias = torch.where(has_pending, self.stop_bias_stream, self.stop_bias_static)
-        combined_logits = (
-            combined_logits
-            + is_wait.float() * self.wait_bias
-            + is_stop.float() * stop_bias
+        combined = combined + is_wait.float() * self.wait_bias + is_stop.float() * stop_bias
+        return combined.masked_fill(~legal, -1e9)
+
+    def forward_sequence(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
+        action_logits, hit_logits, next_state = self.raw_scores(
+            feats, legal, feedback, steps, state, reset_memory=reset_memory
         )
-        combined_logits = combined_logits.masked_fill(~legal, -1e9)
-        return combined_logits, hit_logits, next_state
+        combined = self.combine_logits(action_logits, hit_logits, feats, legal)
+        return combined, hit_logits, next_state
+
+
+class CalibratedSetEnsemble(nn.Module):
+    """Out-of-fold ensemble of CalibratedSetAdapter members sharing calibrated STOP/WAIT gates."""
+
+    def __init__(self, members):
+        super().__init__()
+        self.members = nn.ModuleList(members)
+        self.use_backbone = members[0].use_backbone
+        self.register_buffer("stop_bias_static", torch.tensor(0.0))
+        self.register_buffer("stop_bias_stream", torch.tensor(0.0))
+        self.register_buffer("wait_bias", torch.tensor(0.0))
+        self.register_buffer("hit_fusion_weight", torch.tensor(0.5))
+
+    def set_calibration(self, *, hit_fusion_weight, stop_bias_static, stop_bias_stream, wait_bias):
+        self.hit_fusion_weight.fill_(hit_fusion_weight)
+        self.stop_bias_static.fill_(stop_bias_static)
+        self.stop_bias_stream.fill_(stop_bias_stream)
+        self.wait_bias.fill_(wait_bias)
+        for m in self.members:
+            m.hit_fusion_weight.fill_(hit_fusion_weight)
+            m.stop_bias_static.fill_(stop_bias_static)
+            m.stop_bias_stream.fill_(stop_bias_stream)
+            m.wait_bias.fill_(wait_bias)
+
+    def forward_sequence(self, feats, legal, feedback, steps, state=None, *, reset_memory=False):
+        states = state if state is not None else [None] * len(self.members)
+        act_sum = None
+        hit_sum = None
+        next_states = []
+        for member, m_state in zip(self.members, states, strict=True):
+            act, hit, n_state = member.raw_scores(
+                feats, legal, feedback, steps, m_state, reset_memory=reset_memory
+            )
+            act_sum = act if act_sum is None else act_sum + act
+            hit_sum = hit if hit_sum is None else hit_sum + hit
+            next_states.append(n_state)
+        n = float(len(self.members))
+        mean_act = act_sum / n
+        mean_hit = hit_sum / n
+        combined = self.members[0].combine_logits(mean_act, mean_hit, feats, legal)
+        return combined, mean_hit, tuple(next_states)
 
 
 def extract_backbone_logits(backbone, frame):
@@ -211,18 +274,23 @@ def extract_backbone_logits(backbone, frame):
         return logits[0]
 
 
-def prepare_step(candidates, history, frame_fn, backbone=None):
+def prepare_step(candidates, history, frame_fn, backbone=None, *, cache=None, cache_key=None):
     """Create (feats, legal, feedback) tensors for one public observation step."""
+    if cache is not None and cache_key is not None and cache_key in cache:
+        return cache[cache_key]
     moe_logits = None
     if backbone is not None:
         frame = frame_fn(candidates, history, True)
         moe_logits = extract_backbone_logits(backbone, frame)
     feats, legal = _group_and_shortlist_features(candidates, moe_logits)
-    return feats, legal, step_feedback(history)
+    result = (feats, legal, step_feedback(history))
+    if cache is not None and cache_key is not None:
+        cache[cache_key] = result
+    return result
 
 
 def collect_trajectories(scenarios, frame_fn, backbone, *, seed, policy=None, explore_prob=0.35,
-                         reset_memory=False):
+                         reset_memory=False, step_cache=None):
     """Collect train-split trajectories using only oracle_action() and public step() receipts."""
     rng = random.Random(seed)
     trajectories = []
@@ -238,7 +306,10 @@ def collect_trajectories(scenarios, frame_fn, backbone, *, seed, policy=None, ex
             if teacher not in legal_ids:
                 raise ValueError("teacher outside public action shortlist")
             teacher_idx = legal_ids.index(teacher)
-            feats, legal, fb = prepare_step(candidates, history, frame_fn, backbone)
+            cache_key = (scenario.scenario_id, tuple(history))
+            feats, legal, fb = prepare_step(
+                candidates, history, frame_fn, backbone, cache=step_cache, cache_key=cache_key
+            )
 
             if policy is not None:
                 with torch.inference_mode():
@@ -254,8 +325,6 @@ def collect_trajectories(scenarios, frame_fn, backbone, *, seed, policy=None, ex
                 chosen_idx = legal_ids.index(chosen)
 
             result = episode.step(chosen)
-            # Auxiliary probe hit targets strictly from train-only oracle + observed step receipt.
-            # If teacher is STOP/WAIT, all currently visible probes are verified non-hits.
             hit_mask = torch.zeros(MAX_ACTIONS, dtype=torch.bool)
             hit_target = torch.zeros(MAX_ACTIONS, dtype=torch.float32)
             if teacher in (STOP, WAIT):
@@ -335,7 +404,6 @@ def _train_epoch(model, trajectories, optimizer, *, seed, batch_size=16, stop_we
 
             hm_keep = hmask[keep]
             if hm_keep.any():
-                # Balance positive/negative probe hit labels so hit_logits stay calibrated.
                 y_hit = htarget[keep][hm_keep]
                 n_pos = y_hit.sum().clamp_min(1.0)
                 n_neg = (y_hit.numel() - n_pos).clamp_min(1.0)
@@ -364,8 +432,10 @@ def _train_epoch(model, trajectories, optimizer, *, seed, batch_size=16, stop_we
 
 
 def pick_adapter_action(model, candidates, history, state, frame_fn, backbone, *,
-                        reset_memory=False):
-    feats, legal, fb = prepare_step(candidates, history, frame_fn, backbone)
+                        reset_memory=False, step_cache=None, cache_key=None):
+    feats, legal, fb = prepare_step(
+        candidates, history, frame_fn, backbone, cache=step_cache, cache_key=cache_key
+    )
     with torch.inference_mode():
         logits, _, next_state = model.forward_sequence(
             feats.unsqueeze(0), legal.unsqueeze(0), fb.unsqueeze(0),
@@ -378,70 +448,32 @@ def pick_adapter_action(model, candidates, history, state, frame_fn, backbone, *
 
 
 def _episode_utility(metrics):
-    """Balanced discovery utility: prioritize true hits while discouraging false probes/waits."""
+    """Balanced discovery utility: reward true hits while penalizing false probes/waits."""
     return (
         1.00 * metrics["hits"]
-        - 0.14 * metrics["false_probes"]
+        - 0.12 * metrics["false_probes"]
         - 0.18 * metrics["waits"]
-        + 0.45 * int(metrics["null_no_probe"])
+        + 0.40 * int(metrics["null_no_probe"])
     )
 
 
-def _eval_cal(model, scenarios, frame_fn, backbone):
+def _eval_oof_pairs(model_scenario_pairs, frame_fn, backbone, *, step_cache=None):
+    """Evaluate (member_model, oof_scenario) pairs strictly out-of-fold."""
     utility = 0.0
-    for scenario in scenarios:
+    for member, scenario in model_scenario_pairs:
         ep = scenario.new_episode()
         history, state = [], None
         while not ep.done:
             cands = ep.observe()
-            chosen, state = pick_adapter_action(model, cands, history, state, frame_fn, backbone)
+            cache_key = (scenario.scenario_id, tuple(history))
+            chosen, state = pick_adapter_action(
+                member, cands, history, state, frame_fn, backbone,
+                step_cache=step_cache, cache_key=cache_key,
+            )
             res = ep.step(chosen)
             history.append((chosen, res.hit))
         utility += _episode_utility(ep.metrics())
     return utility
-
-
-def _calibrate_gating(model, cal_scenarios, frame_fn, backbone, *,
-                      fusion_grid=(0.25, 0.5, 1.0, 1.5),
-                      stop_grid=(-3.0, -2.25, -1.5, -1.0, -0.5, 0.0),
-                      wait_grid=(-1.5, -0.75, -0.25, 0.0, 0.5)):
-    """Select STOP/WAIT & hit-fusion parameters strictly on train_cal (zero held-out access)."""
-    model.eval()
-    static_cal = [s for s in cal_scenarios if s.domain == "kingdoms"]
-    stream_cal = [s for s in cal_scenarios if s.domain == "infil"]
-
-    # 1. Calibrate hit fusion weight & static STOP bias on Kingdoms cal episodes
-    best_fusion, best_static, best_u = fusion_grid[0], stop_grid[-1], -1e9
-    for fw in fusion_grid:
-        model.hit_fusion_weight.fill_(fw)
-        for sb in stop_grid:
-            model.stop_bias_static.fill_(sb)
-            model.stop_bias_stream.fill_(sb)
-            u = _eval_cal(model, static_cal, frame_fn, backbone)
-            if u > best_u:
-                best_u, best_fusion, best_static = u, fw, sb
-    model.hit_fusion_weight.fill_(best_fusion)
-    model.stop_bias_static.fill_(best_static)
-
-    # 2. Calibrate streaming STOP and WAIT biases on Infil cal episodes
-    best_stream, best_wait, best_su = best_static, wait_grid[0], -1e9
-    for sb in stop_grid:
-        model.stop_bias_stream.fill_(sb)
-        for wb in wait_grid:
-            model.wait_bias.fill_(wb)
-            u = _eval_cal(model, stream_cal, frame_fn, backbone)
-            if u > best_su:
-                best_su, best_stream, best_wait = u, sb, wb
-    model.stop_bias_stream.fill_(best_stream)
-    model.wait_bias.fill_(best_wait)
-    return {
-        "hit_fusion_weight": best_fusion,
-        "stop_bias_static": best_static,
-        "stop_bias_stream": best_stream,
-        "wait_bias": best_wait,
-        "cal_utility_static": best_u,
-        "cal_utility_stream": best_su,
-    }
 
 
 def split_train_calibration(scenarios_by_domain, cal_per_family=4):
@@ -460,22 +492,35 @@ def split_train_calibration(scenarios_by_domain, cal_per_family=4):
     return fit_scenarios, cal_scenarios
 
 
-def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use_backbone=True,
-                           epochs_stage1=18, epochs_dagger=10, cal_per_family=4,
-                           fusion_grid=(0.25, 0.5, 1.0, 1.5),
-                           stop_grid=(-3.0, -2.25, -1.5, -1.0, -0.5, 0.0),
-                           wait_grid=(-1.5, -0.75, -0.25, 0.0, 0.5)):
-    """Two-stage (imitation + DAgger) training and train_cal utility calibration."""
+def split_train_folds(scenarios_by_domain, n_folds=3):
+    """Deterministically partition train split into n_folds stratified by domain and family."""
+    if n_folds == 1:
+        fit_s, cal_s = split_train_calibration(scenarios_by_domain, cal_per_family=1)
+        return [(fit_s, cal_s)]
+    folds = [([], []) for _ in range(n_folds)]
+    for scenarios in scenarios_by_domain.values():
+        by_family = {}
+        for s in scenarios:
+            by_family.setdefault(s.family, []).append(s)
+        for family in sorted(by_family):
+            items = by_family[family]
+            if len(items) < n_folds:
+                raise ValueError("insufficient train episodes for k-fold split")
+            for fold_idx in range(n_folds):
+                oof = [s for idx, s in enumerate(items) if idx % n_folds == fold_idx]
+                fit = [s for idx, s in enumerate(items) if idx % n_folds != fold_idx]
+                folds[fold_idx][0].extend(fit)
+                folds[fold_idx][1].extend(oof)
+    return folds
+
+
+def _fit_single_member(fit_scenarios, frame_fn, active_backbone, *, seed, use_backbone,
+                       epochs_stage1, epochs_dagger, step_cache=None):
     torch.manual_seed(seed)
     model = CalibratedSetAdapter(use_backbone=use_backbone)
-    active_backbone = backbone if use_backbone else None
-    fit_scenarios, cal_scenarios = split_train_calibration(
-        scenarios_by_domain, cal_per_family=cal_per_family
-    )
-
-    start = time.monotonic()
     stage1_demos = collect_trajectories(
-        fit_scenarios, frame_fn, active_backbone, seed=seed, policy=None, explore_prob=0.35
+        fit_scenarios, frame_fn, active_backbone, seed=seed, policy=None,
+        explore_prob=0.35, step_cache=step_cache,
     )
     before = _train_epoch(model, stage1_demos, None, seed=seed)
 
@@ -483,16 +528,17 @@ def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=epochs_stage1, eta_min=3e-4
     )
-    stage1_epochs = []
+    steps_count = 0
     for ep in range(epochs_stage1):
         stats = _train_epoch(model, stage1_demos, optimizer, seed=seed + ep)
         scheduler.step()
-        stage1_epochs.append(stats)
+        steps_count += stats["optimizer_steps"]
 
-    # Online DAgger on train_fit only (addresses covariate shift in sequential probing).
+    # Online DAgger strictly on this fold's fit_scenarios.
     model.eval()
     dagger_demos = collect_trajectories(
-        fit_scenarios, frame_fn, active_backbone, seed=seed + 1000, policy=model
+        fit_scenarios, frame_fn, active_backbone, seed=seed + 1000,
+        policy=model, step_cache=step_cache,
     )
     combined = stage1_demos + dagger_demos
     model.train()
@@ -500,27 +546,110 @@ def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use
     scheduler2 = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer2, T_max=epochs_dagger, eta_min=2e-4
     )
-    dagger_epochs = []
     for ep in range(epochs_dagger):
         stats = _train_epoch(model, combined, optimizer2, seed=seed + 2000 + ep)
         scheduler2.step()
-        dagger_epochs.append(stats)
+        steps_count += stats["optimizer_steps"]
 
     model.eval()
-    calibration = _calibrate_gating(
-        model, cal_scenarios, frame_fn, active_backbone,
-        fusion_grid=fusion_grid, stop_grid=stop_grid, wait_grid=wait_grid,
-    )
     after = _train_epoch(model, combined, None, seed=seed)
+    return model, before, after, steps_count, len(dagger_demos)
+
+
+def _calibrate_oof_ensemble(ensemble, oof_pairs, frame_fn, backbone, *,
+                            fusion_grid=(0.5, 1.0, 1.5),
+                            stop_grid=(-3.5, -2.75, -2.0, -1.25, -0.5, 0.0),
+                            wait_grid=(-1.5, -0.75, -0.25, 0.0, 0.5),
+                            step_cache=None):
+    """Calibrate STOP/WAIT & hit fusion strictly on out-of-fold train scenarios."""
+    ensemble.eval()
+    static_pairs = [(m, s) for m, s in oof_pairs if s.domain == "kingdoms"]
+    stream_pairs = [(m, s) for m, s in oof_pairs if s.domain == "infil"]
+
+    best_fusion, best_static, best_u = fusion_grid[0], stop_grid[-1], -1e9
+    for fw in fusion_grid:
+        for sb in stop_grid:
+            ensemble.set_calibration(
+                hit_fusion_weight=fw, stop_bias_static=sb, stop_bias_stream=sb, wait_bias=0.0
+            )
+            u = _eval_oof_pairs(static_pairs, frame_fn, backbone, step_cache=step_cache)
+            if u > best_u:
+                best_u, best_fusion, best_static = u, fw, sb
+
+    best_stream, best_wait, best_su = best_static, wait_grid[0], -1e9
+    for sb in stop_grid:
+        for wb in wait_grid:
+            ensemble.set_calibration(
+                hit_fusion_weight=best_fusion, stop_bias_static=best_static,
+                stop_bias_stream=sb, wait_bias=wb,
+            )
+            u = _eval_oof_pairs(stream_pairs, frame_fn, backbone, step_cache=step_cache)
+            if u > best_su:
+                best_su, best_stream, best_wait = u, sb, wb
+
+    ensemble.set_calibration(
+        hit_fusion_weight=best_fusion, stop_bias_static=best_static,
+        stop_bias_stream=best_stream, wait_bias=best_wait,
+    )
+    return {
+        "hit_fusion_weight": best_fusion,
+        "stop_bias_static": best_static,
+        "stop_bias_stream": best_stream,
+        "wait_bias": best_wait,
+        "oof_episodes": len(oof_pairs),
+        "cal_utility_static": best_u,
+        "cal_utility_stream": best_su,
+    }
+
+
+def fit_calibrated_adapter(scenarios_by_domain, frame_fn, backbone, *, seed, use_backbone=True,
+                           epochs_stage1=18, epochs_dagger=10, n_folds=3, cal_per_family=None,
+                           fusion_grid=(0.5, 1.0, 1.5),
+                           stop_grid=(-3.5, -2.75, -2.0, -1.25, -0.5, 0.0),
+                           wait_grid=(-1.5, -0.75, -0.25, 0.0, 0.5)):
+    """Train a k-fold out-of-fold calibrated Set-Attention ensemble strictly on train split."""
+    if cal_per_family is not None:
+        folds = [split_train_calibration(scenarios_by_domain, cal_per_family=cal_per_family)]
+    else:
+        folds = split_train_folds(scenarios_by_domain, n_folds=n_folds)
+    active_backbone = backbone if use_backbone else None
+    step_cache = {}
+
+    start = time.monotonic()
+    members = []
+    oof_pairs = []
+    befores, afters = [], []
+    total_steps = 0
+    total_dagger = 0
+    for fold_idx, (fit_scenarios, oof_scenarios) in enumerate(folds):
+        member, before, after, opt_steps, n_dag = _fit_single_member(
+            fit_scenarios, frame_fn, active_backbone,
+            seed=seed + 100 * fold_idx, use_backbone=use_backbone,
+            epochs_stage1=epochs_stage1, epochs_dagger=epochs_dagger,
+            step_cache=step_cache,
+        )
+        members.append(member)
+        oof_pairs.extend((member, s) for s in oof_scenarios)
+        befores.append(before)
+        afters.append(after)
+        total_steps += opt_steps
+        total_dagger += n_dag
+
+    ensemble = CalibratedSetEnsemble(members).eval()
+    calibration = _calibrate_oof_ensemble(
+        ensemble, oof_pairs, frame_fn, active_backbone,
+        fusion_grid=fusion_grid, stop_grid=stop_grid, wait_grid=wait_grid,
+        step_cache=step_cache,
+    )
     info = {
-        "before": before,
-        "after": after,
-        "train_fit_episodes": len(fit_scenarios),
-        "train_cal_episodes": len(cal_scenarios),
-        "dagger_trajectories": len(dagger_demos),
-        "optimizer_steps": sum(e["optimizer_steps"] for e in stage1_epochs + dagger_epochs),
+        "before": befores[0],
+        "after": afters[0],
+        "ensemble_members": len(members),
+        "oof_episodes": len(oof_pairs),
+        "dagger_trajectories": total_dagger,
+        "optimizer_steps": total_steps,
         "calibration": calibration,
         "seconds": time.monotonic() - start,
-        "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        "trainable_parameters": sum(p.numel() for p in ensemble.parameters() if p.requires_grad),
     }
-    return model, info
+    return ensemble, info

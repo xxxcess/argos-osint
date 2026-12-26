@@ -3475,6 +3475,45 @@ mod tests {
     }
 
     #[test]
+    fn studio_related_evidence_opens_saved_finding_without_submitting_a_run() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("studio-delivery", size);
+            let original_scope = runtime.state.analysis.scope.clone();
+            let original_job = runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .run
+                .job_id
+                .clone();
+            assert!(runtime.find("analysis-studio-related-1").is_some());
+            press(&mut runtime, "analysis-studio-related-1");
+            assert!(runtime.find("analysis-chart-1").is_some());
+            assert_eq!(runtime.state.analysis.scope, original_scope);
+            assert_eq!(
+                runtime
+                    .state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .run
+                    .job_id,
+                original_job
+            );
+            assert!(runtime.state.analysis.last_request.is_none());
+        }
+    }
+
+    #[test]
     fn studio_compact_evidence_returns_to_the_same_finding() {
         let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
         assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
@@ -3568,7 +3607,13 @@ mod tests {
             } else if scene == "studio-delivery" {
                 press(&mut runtime, "analysis-studio-more");
             }
+            if opener == SOURCE_EXAMPLES_KEY {
+                assert!(runtime.find("analysis-studio-related-views").is_none());
+            }
             press(&mut runtime, opener);
+            if opener == SOURCE_EXAMPLES_KEY {
+                assert!(runtime.find("analysis-studio-related-views").is_none());
+            }
             let surface = if opener == PRODUCT_KEY {
                 "studio-pinned-result"
             } else {

@@ -51,6 +51,7 @@ use crate::views::quiet;
 use crate::workspace_navigation::{WorkspacePanes, WINDOW_PADDING};
 
 use super::counts;
+use super::discovery;
 use super::visuals;
 
 // Group names and values come from the dataset and can be wider than the compact stage.
@@ -1634,6 +1635,42 @@ fn finding_step(
         }
     }
     let expanded = state.studio_inspector_open() && state.analysis.product_modal.is_none();
+    // A saved-evidence modal temporarily collapses the underlying inspector.
+    // Keep related views out of that layout until the inspector itself closes.
+    if matches!(phase, Phase::Explore | Phase::Publish)
+        && !view.combine_fields
+        && view.evidence_opener.is_none()
+        && view.filter.is_none()
+    {
+        let related = discovery::related(run, candidates, step);
+        if !related.is_empty() {
+            let mut views = rune::col()
+                .key("analysis-studio-related-views")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(heading("Related evidence views", kit).role("heading"));
+            for (position, family) in related {
+                views = views.child(
+                    finding_button(
+                        ActionButton::new(format!(
+                            "{}: {}",
+                            discovery::label(family),
+                            candidates[position].1.title
+                        ))
+                        .key(format!("analysis-studio-related-{position}"))
+                        .truncate_label(),
+                        select_step(phase, position, sidebar),
+                        true,
+                        preferences,
+                        kit,
+                    )
+                    .help(candidates[position].1.title.clone()),
+                );
+            }
+            content = content.child(super::panel(views, preferences));
+        }
+    }
     let mut support = rune::col().w_full().min_w(0.0).gap(6.0);
     if expanded {
         let (details, saved) = evidence_content(snapshot, index, finding, view, preferences, kit);

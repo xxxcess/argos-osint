@@ -15,6 +15,7 @@ mod gnn_benchmark;
 mod graph_policy;
 mod matches;
 mod neural_benchmark;
+mod predictive;
 mod report;
 #[allow(dead_code)]
 mod sampled;
@@ -137,6 +138,9 @@ enum Command {
         /// Reset recurrent memory for each decision, retaining the temporal window.
         #[arg(long)]
         reset_gru: bool,
+        /// Experimental observation-only movement lookahead against the same MoE.
+        #[arg(long)]
+        predictive_worker: Option<PathBuf>,
         #[command(flatten)]
         matchup: NeuralMatchArgs,
     },
@@ -240,10 +244,19 @@ fn main() -> Result<()> {
             pairs,
             seed,
             reset_gru,
+            predictive_worker,
             matchup,
         } => {
             let schedule = matchup.schedule(pairs, seed)?;
-            let mode = if reset_gru {
+            let mode = if let Some(script) = predictive_worker {
+                anyhow::ensure!(
+                    !reset_gru
+                        && matches!(matchup.variant, neural_benchmark::Variant::Fused)
+                        && matchup.opponent_checkpoint.as_ref() == Some(&matchup.checkpoint),
+                    "predictive benchmark requires the same fused checkpoint on both seats"
+                );
+                WorkerMode::Predictive(script)
+            } else if reset_gru {
                 WorkerMode::GreedyResetGru
             } else {
                 WorkerMode::Greedy

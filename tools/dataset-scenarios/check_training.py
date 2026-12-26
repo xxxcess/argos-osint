@@ -189,6 +189,35 @@ class TrainingTests(unittest.TestCase):
         for key in p1:
             np.testing.assert_allclose(p1[key], p2[key], rtol=0, atol=0)
 
+    def test_sealed_link_floor_freezes_choice_before_grading(self):
+        from sealed_panel_report import _decisions
+        link = dict(candidate_id='link:f0-f1', lens='entity_link_review', primary=True,
+                    fields=[0, 1], admitted=True, score=2.0, verified=True)
+        change = dict(candidate_id='change:o2:g3:t4', lens='change_investigation',
+                      primary=False, admitted=True, score=3.0, verified=True)
+        res = dict(candidates=[link, change], primary=link, expanded=change,
+                   embedded={'k1': dict(link, producer='neural_policy'),
+                             'k3': dict(change, producer='neural_policy')})
+        columns = ['id', 'code', 'day', 'group', 'cost']
+        targets = dict(entity_link_review=['code', 'id'],
+                       change_investigation=['day', 'group', 'cost'])
+        for verified in (True, False):
+            link['verified'] = verified
+            row = _decisions(res, columns, targets)
+            self.assertEqual(row['k3_link_floor'], row['k1'])
+            self.assertEqual(row['k3_link_floor']['unsupported'], not verified)
+            self.assertEqual(row['k3']['decision'], 'change_investigation')
+            self.assertEqual(row['before_arbitration']['k3']['entity_link_review']
+                             ['verified_on_task'], verified)
+        link['score'] = None
+        res['primary'] = None
+        res['embedded']['k1'] = dict(producer='deterministic_rule', lens='pulse',
+                                     candidate_id='Pulse:2')
+        row = _decisions(res, columns, targets)
+        self.assertEqual(row['k3_link_floor'], row['k3'])
+        self.assertEqual(row['k1']['decision'], 'abstain')
+        self.assertEqual(row['embedded']['k1']['outcome'], 'ungraded_other_lens')
+
     def test_sealed_panel_helpers_and_ineligible_controls(self):
         from sealed_panel_report import (
             UNSEEN_DOMAINS, ineligible_table, parse_candidate_roles, sealed_scenario,

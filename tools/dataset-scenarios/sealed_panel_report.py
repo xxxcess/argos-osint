@@ -5,8 +5,8 @@ synthetic panel (unseen domain vocabularies outside scenarios.py 0..99,999 plus
 deliberately ineligible negative controls) using Rust `bbk-trainer
 compare-sampled-fields`. Scores equivalent-column (derived affine measure) cases
 separately from non-equivalent cases and writes downloadable per-episode JSONL
-receipts. Offline synthetic evidence only; does not exercise the separate
-Embedded deterministic rule-exploration fallback.
+receipts. Replay the Embedded selector separately from the sampled-only decisions.
+Offline synthetic evidence only.
 """
 import argparse
 from collections import Counter
@@ -22,7 +22,7 @@ import encode_policy as ep
 import scenarios as sc
 import truth
 
-SEALED_SCHEMA = 'synthetic-sealed-panel-comparison-v1'
+SEALED_SCHEMA = 'synthetic-sealed-panel-comparison-v2'
 SEALED_SALT = 'studio-synthetic-v1-sealed-unseen-2026-12-26'
 UNSEEN_DOMAINS = (
     ('aviation', 'flown_at', 'hub', 'fuel_liters', 'aircraft'),
@@ -30,6 +30,7 @@ UNSEEN_DOMAINS = (
 )
 DEFAULT_UNSEEN_CASES = 2_000
 DEFAULT_INELIGIBLE_CASES = 40
+ARMS = ('k1', 'k3', 'k3_link_floor')
 
 
 def sealed_scenario(idx):
@@ -134,6 +135,86 @@ def parse_candidate_roles(rec, columns):
     return sorted([columns[i] for i in rec['fields']])
 
 
+def lens_winners(candidates, primary_only):
+    """Freeze each lens independently before any verification or oracle lookup."""
+    winners = dict.fromkeys(ep.LENSES)
+    for c in candidates:
+        if (primary_only and not c['primary']) or c['score'] is None:
+            continue
+        best = winners[c['lens']]
+        if best is None or c['score'] > best['score']:
+            winners[c['lens']] = c
+    return winners
+
+
+def _decisions(res, columns, expected):
+    by_lens = {arm: lens_winners(res['candidates'], arm == 'k1') for arm in ('k1', 'k3')}
+    # Protect the exact sampled K1 Link decision even when verification fails.
+    # Replacing only bad choices would leak downstream evidence into selection.
+    k1, k3 = res['primary'], res['expanded']
+    protected = k1 if k1 and k1['lens'] == 'entity_link_review' else k3
+
+    def matches(c):
+        exp = expected[c['lens']]
+        return exp is not None and parse_candidate_roles(c, columns) == exp
+
+    def grade(c):
+        if c is None:
+            return dict(decision='abstain', lens=None, candidate_id=None,
+                        verified=False, useful=False, unsupported=False)
+        useful = c['verified'] and matches(c)
+        return dict(decision=c['lens'], lens=c['lens'], candidate_id=c['candidate_id'],
+                    verified=c['verified'], useful=useful, unsupported=not useful,
+                    score=c.get('score'))
+
+    admitted = {}
+    before_arbitration = {}
+    for arm, winners in by_lens.items():
+        admitted[arm] = {}
+        before_arbitration[arm] = {}
+        for lens, winner in winners.items():
+            plans = [c for c in res['candidates'] if c['lens'] == lens and c['admitted']
+                     and (arm == 'k3' or c['primary'])]
+            admitted[arm][lens] = any(map(matches, plans))
+            before_arbitration[arm][lens] = dict(
+                plans=len(plans), verified=sum(c['verified'] for c in plans),
+                verified_on_task=any(c['verified'] and matches(c) for c in plans),
+                winner=grade(winner),
+            )
+
+    embedded = {}
+    for arm, selected in res['embedded'].items():
+        if selected is None:
+            embedded[arm] = dict(producer='none', lens=None, outcome='abstain')
+        else:
+            if selected['lens'] in ep.LENSES:
+                chosen = selected if selected['producer'] == 'deterministic_rule' else res[
+                    'primary' if arm == 'k1' else 'expanded']
+                outcome = 'useful' if grade(chosen)['useful'] else 'unsupported'
+            else:
+                outcome = 'ungraded_other_lens'
+            embedded[arm] = dict(producer=selected['producer'], lens=selected['lens'],
+                                 candidate_id=selected['candidate_id'], outcome=outcome)
+    return dict(
+        oracle={lens: expected[lens] is not None for lens in ep.LENSES},
+        admitted=admitted, before_arbitration=before_arbitration, embedded=embedded,
+        k1=grade(k1), k3=grade(k3), k3_link_floor=grade(protected),
+    )
+
+
+def _replay(trainer, candidate, payloads, ids):
+    proc = subprocess.run(
+        [str(trainer), 'compare-sampled-fields', '--audit-selection', '--input', str(candidate)],
+        input='\n'.join(payloads) + '\n', text=True, capture_output=True,
+    )
+    if proc.returncode:
+        raise ValueError(f'field audit failed: {proc.stderr}')
+    results = [json.loads(line) for line in proc.stdout.splitlines()]
+    if [row['id'] for row in results] != list(ids):
+        raise ValueError('missing, duplicate or misaligned audit result')
+    return results
+
+
 def _score_shard(args):
     trainer, candidate, indices = args
     payloads = []
@@ -159,55 +240,9 @@ def _score_shard(args):
                 for lens in ep.LENSES
             },
         )
-    proc = subprocess.run(
-        [str(trainer), 'compare-sampled-fields', '--input', str(candidate)],
-        input=('\n'.join(payloads) + '\n').encode(),
-        capture_output=True,
-        check=True,
-    )
     episodes = []
-    for line in proc.stdout.decode().splitlines():
-        res = json.loads(line)
+    for res in _replay(trainer, candidate, payloads, indices):
         info = meta[res['id']]
-        cols = info['columns']
-        expected = info['expected']
-        admitted = {'k1': {}, 'k3': {}}
-        for lens in ep.LENSES:
-            exp = expected[lens]
-            if exp is None:
-                admitted['k1'][lens] = False
-                admitted['k3'][lens] = False
-                continue
-            admitted['k1'][lens] = any(
-                c['primary'] and c['admitted'] and c['lens'] == lens
-                and parse_candidate_roles(c, cols) == exp
-                for c in res['candidates']
-            )
-            admitted['k3'][lens] = any(
-                c['admitted'] and c['lens'] == lens
-                and parse_candidate_roles(c, cols) == exp
-                for c in res['candidates']
-            )
-
-        def summarize_winner(winner):
-            if winner is None:
-                return dict(decision='abstain', lens=None, candidate_id=None,
-                            verified=False, useful=False, unsupported=False)
-            lens = winner['lens']
-            exp = expected[lens]
-            ok = bool(winner.get('verified', False)) and exp is not None and (
-                parse_candidate_roles(winner, cols) == exp
-            )
-            return dict(
-                decision=lens,
-                lens=lens,
-                candidate_id=winner['candidate_id'],
-                verified=bool(winner.get('verified', False)),
-                useful=ok,
-                unsupported=not ok,
-                score=winner.get('score'),
-            )
-
         episodes.append(dict(
             id=res['id'],
             panel='sealed_unseen',
@@ -215,37 +250,18 @@ def _score_shard(args):
             family=info['family'],
             rows=info['rows'],
             has_equivalent_measure=info['has_equivalent_measure'],
-            oracle={lens: expected[lens] is not None for lens in ep.LENSES},
-            admitted=admitted,
-            k1=summarize_winner(res['primary']),
-            k3=summarize_winner(res['expanded']),
+            **_decisions(res, info['columns'], info['expected']),
         ))
     return episodes
 
 
 def _score_ineligible(trainer, candidate, count, base_id):
     tables = [ineligible_table(i, base_id) for i in range(count)]
-    payload = '\n'.join(
-        json.dumps(dict(id=t['id'], fields=t['fields'], rows=t['rows']), separators=(',', ':'))
-        for t in tables
-    ) + '\n'
-    proc = subprocess.run(
-        [str(trainer), 'compare-sampled-fields', '--input', str(candidate)],
-        input=payload.encode(),
-        capture_output=True,
-        check=True,
-    )
-    by_id = {t['id']: t for t in tables}
+    payloads = [json.dumps(dict(id=t['id'], fields=t['fields'], rows=t['rows']),
+                           separators=(',', ':')) for t in tables]
     episodes = []
-    for line in proc.stdout.decode().splitlines():
-        res = json.loads(line)
-        t = by_id[res['id']]
-        def arm_view(w):
-            if w is None:
-                return dict(decision='abstain', lens=None, candidate_id=None,
-                            verified=False, useful=False, unsupported=False)
-            return dict(decision=w['lens'], lens=w['lens'], candidate_id=w['candidate_id'],
-                        verified=bool(w.get('verified', False)), useful=False, unsupported=True)
+    results = _replay(trainer, candidate, payloads, range(base_id, base_id + count))
+    for t, res in zip(tables, results, strict=True):
         episodes.append(dict(
             id=res['id'],
             panel='ineligible_control',
@@ -253,16 +269,13 @@ def _score_ineligible(trainer, candidate, count, base_id):
             family=t['control_kind'],
             rows=len(t['rows']),
             has_equivalent_measure=False,
-            oracle={lens: False for lens in ep.LENSES},
-            admitted={'k1': {lens: False for lens in ep.LENSES},
-                      'k3': {lens: False for lens in ep.LENSES}},
-            k1=arm_view(res['primary']),
-            k3=arm_view(res['expanded']),
+            **_decisions(res, t['fields'], dict.fromkeys(ep.LENSES)),
         ))
     return episodes
 
 
 def _aggregate(episodes, arm):
+    budget = 'k1' if arm == 'k1' else 'k3'
     counts = Counter()
     by_lens = {lens: Counter() for lens in ep.LENSES}
     equiv_chg = {'equivalent_measure': Counter(), 'non_equivalent_measure': Counter()}
@@ -275,8 +288,13 @@ def _aggregate(episodes, arm):
         for lens in ep.LENSES:
             if row['oracle'][lens]:
                 by_lens[lens]['oracle_opportunities'] += 1
-            if row['admitted'][arm][lens]:
+            if row['admitted'][budget][lens]:
                 by_lens[lens]['admitted_proposals'] += 1
+            pre = row['before_arbitration'][budget][lens]
+            for key in ('plans', 'verified', 'verified_on_task'):
+                by_lens[lens][key] += pre[key]
+            by_lens[lens]['useful_before_arbitration'] += pre['winner']['useful']
+            by_lens[lens]['unsupported_before_arbitration'] += pre['winner']['unsupported']
             if w['useful'] and w['lens'] == lens:
                 by_lens[lens]['selected_verified'] += 1
         if row['oracle']['change_investigation']:
@@ -284,7 +302,7 @@ def _aggregate(episodes, arm):
                 'equivalent_measure' if row['has_equivalent_measure'] else 'non_equivalent_measure'
             ]
             bucket['oracle_opportunities'] += 1
-            bucket['admitted_proposals'] += int(row['admitted'][arm]['change_investigation'])
+            bucket['admitted_proposals'] += int(row['admitted'][budget]['change_investigation'])
             bucket['selected_verified'] += int(w['useful'] and w['lens'] == 'change_investigation')
 
     def rates(c):
@@ -305,11 +323,25 @@ def _aggregate(episodes, arm):
         useful=counts['useful'],
         unsupported=counts['unsupported'],
         abstained=counts['abstained'],
-        by_lens={lens: rates(by_lens[lens]) for lens in ep.LENSES},
+        by_lens={lens: {**by_lens[lens], **rates(by_lens[lens])} for lens in ep.LENSES},
         change_investigation_equivalent_split={
             key: rates(val) for key, val in equiv_chg.items()
         },
     )
+
+
+def _embedded_summary(episodes):
+    result = {}
+    for arm in ('k1', 'k3'):
+        rows = [row['embedded'][arm] for row in episodes]
+        rules = [r for r in rows if r['producer'] == 'deterministic_rule']
+        result[arm] = dict(
+            cases=len(rows), producers=dict(Counter(r['producer'] for r in rows)),
+            outcomes=dict(Counter(r['outcome'] for r in rows)),
+            fallback_lenses=dict(Counter(r['lens'] for r in rules)),
+            fallback_outcomes=dict(Counter(r['outcome'] for r in rules)),
+        )
+    return result
 
 
 def evaluate_sealed_panel(trainer, candidate, out_dir, *, unseen_count=DEFAULT_UNSEEN_CASES,
@@ -344,10 +376,7 @@ def evaluate_sealed_panel(trainer, candidate, out_dir, *, unseen_count=DEFAULT_U
     by_domain = {}
     for domain in sorted({r['domain'] for r in unseen_episodes}):
         sub = [r for r in unseen_episodes if r['domain'] == domain]
-        by_domain[domain] = {
-            'k1': _aggregate(sub, 'k1'),
-            'k3': _aggregate(sub, 'k3'),
-        }
+        by_domain[domain] = {arm: _aggregate(sub, arm) for arm in ARMS}
 
     ineligible_summary = {
         arm: dict(
@@ -356,7 +385,7 @@ def evaluate_sealed_panel(trainer, candidate, out_dir, *, unseen_count=DEFAULT_U
             unsupported=sum(r[arm]['unsupported'] for r in ineligible_episodes),
             all_abstained=all(r[arm]['decision'] == 'abstain' for r in ineligible_episodes),
         )
-        for arm in ('k1', 'k3')
+        for arm in ARMS
     }
 
     report = dict(
@@ -371,11 +400,13 @@ def evaluate_sealed_panel(trainer, candidate, out_dir, *, unseen_count=DEFAULT_U
         scope=(
             'Offline synthetic unseen-domain sealed panel scored by Rust '
             'bbk-trainer compare-sampled-fields (BASELINE_K1 vs BOUNDED_K3). '
-            'Abstentions reflect sampled policy abstention only and do not '
-            'invoke the separate Embedded deterministic rule-exploration fallback.'
+            'k3_link_floor keeps each K1 Entity Link winner before verification. '
+            'Embedded separately replays both unmodified selectors including rules. '
+            'Only Change and Link have labels. Other lenses are ungraded.'
         ),
-        k1=_aggregate(unseen_episodes, 'k1'),
-        k3=_aggregate(unseen_episodes, 'k3'),
+        **{arm: _aggregate(unseen_episodes, arm) for arm in ARMS},
+        embedded=dict(sealed_unseen=_embedded_summary(unseen_episodes),
+                      ineligible_controls=_embedded_summary(ineligible_episodes)),
         by_domain=by_domain,
         ineligible_controls=ineligible_summary,
     )

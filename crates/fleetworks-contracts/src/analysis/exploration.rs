@@ -38,6 +38,9 @@ pub struct PairGrid {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ExplorationContext {
+    /// Bounded admission at selection time. Absent for older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::adaptive::Admission>,
     pub source_title: String,
     pub profile_job_id: String,
     pub observed_fields: Vec<ProfileColumn>,
@@ -70,6 +73,7 @@ impl ExplorationContext {
         selection_reason: String,
     ) -> Self {
         Self {
+            admission: None,
             source_title,
             profile_job_id,
             observed_fields,

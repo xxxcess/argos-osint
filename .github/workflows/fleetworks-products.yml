@@ -97,6 +97,8 @@ jobs:
               --scene venture-apps-library --scene venture-bbk-installed --scene venture-downloads-inbox \
               --scene venture-bundled --scene venture-bundled-installed \
               --scene studio-bbk-data --scene studio-vigil-data --scene studio-vigil-observation \
+              --scene analysis-studio-atlas --scene analysis-studio-pulse \
+              --scene analysis-studio-frontier --scene analysis-studio-synthesis \
               --scene analysis-studio-related \
               --script analysis-studio-related=apps/fleetworks-desktop/tests/fixtures/scripts/studio-related-scroll.json \
               --script-expect-key analysis-studio-related=analysis-studio-related-1 \

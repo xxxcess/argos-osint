@@ -169,6 +169,20 @@ pub(super) fn related(
     findings: &[(usize, &Finding)],
     current: usize,
 ) -> Vec<(usize, Family)> {
+    ranked(run, findings, current, |_| true)
+        .into_iter()
+        .filter(|(position, _)| *position != current)
+        .take(2)
+        .collect()
+}
+
+/// Apply the same evidence and duplicate checks before composing a product.
+pub(super) fn ranked(
+    run: &AnalysisRun,
+    findings: &[(usize, &Finding)],
+    current: usize,
+    accepts: impl Fn(Family) -> bool,
+) -> Vec<(usize, Family)> {
     if !crate::analysis::published(run) || current >= findings.len() {
         return Vec::new();
     }
@@ -177,18 +191,17 @@ pub(super) fn related(
         .enumerate()
         .filter_map(|(position, (_, finding))| {
             candidate(run, finding, position == current)
+                .filter(|(_, family)| accepts(*family))
                 .map(|(ranked, family)| (position, ranked, family))
         })
         .collect();
-    let includes_current = eligible.iter().any(|(position, _, _)| *position == current);
     let candidates: Vec<_> = eligible
         .iter()
         .map(|(_, candidate, _)| candidate.clone())
         .collect();
-    select(&candidates, if includes_current { 3 } else { 2 })
+    select(&candidates, 3)
         .into_iter()
         .map(|index| (eligible[index].0, eligible[index].2))
-        .filter(|(position, _)| *position != current)
         .collect()
 }
 

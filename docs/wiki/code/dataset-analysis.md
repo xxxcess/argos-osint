@@ -184,3 +184,21 @@ A completed profile introduces the source, individual fields and a question to i
 Open a result for a visual brief. Read the finding alongside its verification state and coverage, then inspect the chart or table and the limitations below. The source references stay bound to the saved revision. In Assistant, expand an answered turn for a short walkthrough of its observations. Measurement bars use typed values from the reply. Moving through the explanation makes no new request.
 
 For native visual review use the synthetic scenes `analysis-profile`, `analysis-product-change`, `analysis-studio-explore`, `studio-vigil-observation` and `inbox-qa-measurement`. These demonstrate presentation only.
+
+### Adaptive review in Studio
+
+A published exploration exposes Atlas for supported associations, Pulse for
+ordered or grouped comparisons, Frontier for eligible follow-up lenses and
+Synthesis for complementary findings. The same chart and record inspector
+retain the evidence boundary. Selecting a tab never submits work. Frontier
+ranks unused supported choices, then opens the existing lens review. The
+operator can stop an automatic journey independently. The new optional
+`ExplorationContext.admission` records revision, admitted lenses, profiled
+rows and one lens per admission in the existing Job. Older records omit it.
+
+Computer settings show local shadow availability. An explicit Frontier opt-in
+scores bounded numeric profile grids only after matching verification and
+publication. The profile-bin redundancy proxy differs from raw identifier
+pairs in the lab. No neural result chooses a job or verifies a claim.
+See [the lab protocol](../../../tools/adaptive/README.md) and
+[Vigil](watch.md) for the separate temporal adapter.

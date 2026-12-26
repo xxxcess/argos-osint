@@ -42,6 +42,7 @@ use fleetworks_contracts::resource_admission::ResourceWait;
 
 use crate::analysis::exploration::Exploration;
 use crate::analysis::exploration::Phase;
+use crate::analysis::exploration::ProductFamily;
 use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
@@ -1070,6 +1071,37 @@ impl State {
                 } else {
                     Phase::Verify
                 });
+            }
+            return true;
+        }
+        let product = match scene {
+            "studio-atlas" => Some((ProductFamily::Atlas, "studio-suppliers")),
+            "studio-pulse" => Some((ProductFamily::Pulse, "studio-delivery")),
+            "studio-frontier" => Some((ProductFamily::Frontier, "studio-delivery")),
+            "studio-synthesis" => Some((ProductFamily::Synthesis, "studio-delivery")),
+            _ => None,
+        };
+        if let Some((family, base)) = product {
+            if !self.seed_exploration_fixture(base) {
+                return false;
+            }
+            let Some(e) = &mut self.analysis.exploration else {
+                return false;
+            };
+            let Some(s) = &mut e.snapshot else {
+                return false;
+            };
+            e.studio.product_family = Some(family);
+            if family == ProductFamily::Atlas {
+                // The fixture records shared fields only, without an identity match.
+                let graph = &mut s.run.findings[0];
+                graph.verification = Verification::Observed;
+                graph.title = "Shared supplier attributes".into();
+                graph.limitations = vec!["These shared fields do not establish identity.".into()];
+            } else {
+                s.context
+                    .eligible_lenses
+                    .extend([Lens::Sentinel, Lens::Nexus, Lens::Pulse]);
             }
             return true;
         }

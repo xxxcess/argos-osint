@@ -146,9 +146,22 @@ pub(crate) enum StudioLesson {
     NextLens,
 }
 
+/// Product selection is independent from the analytical lens and active mark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProductFamily {
+    Atlas,
+    Pulse,
+    Frontier,
+    Synthesis,
+}
+
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) product_family: Option<ProductFamily>,
+    pub(crate) frontier_choice: Option<Lens>,
+    pub(crate) frontier_shadow: bool,
+    pub(crate) reviewing_frontier: bool,
     pub(crate) full_controls: bool,
     pub(crate) guide: crate::guided::review::Selection,
     pub(crate) profile_field: usize,
@@ -176,6 +189,7 @@ impl StudioView {
     fn reset_finding(&mut self) {
         self.guide = Default::default();
         self.lesson = StudioLesson::Result;
+        self.reviewing_frontier = false;
         self.profile_slide = None;
         self.profile_bin = None;
         self.compare_counts = false;
@@ -1464,14 +1478,21 @@ fn resolve_fingerprint(finding: &Finding, target: &str) -> Option<usize> {
     matching.next().is_none().then_some(selection)
 }
 
+pub(crate) fn published_snapshot(snapshot: &AnalysisExploration) -> bool {
+    let run = &snapshot.run;
+    snapshot
+        .publication
+        .as_ref()
+        .is_some_and(|p| p.job_id == run.job_id && p.lens == run.lens)
+        && super::published(run)
+}
+
 pub(crate) fn stage_findings(
     snapshot: &AnalysisExploration,
     phase: Phase,
 ) -> Vec<(usize, &Finding)> {
     let run = &snapshot.run;
-    if phase < Phase::Explore
-        || (phase == Phase::Publish && (snapshot.publication.is_none() || !super::published(run)))
-    {
+    if phase < Phase::Explore || (phase == Phase::Publish && !published_snapshot(snapshot)) {
         return Vec::new();
     }
     let mut findings: Vec<_> = run

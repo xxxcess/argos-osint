@@ -56,3 +56,15 @@ New decision records include a versioned inference receipt with the feature sche
 ## Optional providers
 
 The session starts offline. With updates enabled, an explicit refresh downloads public [Spamhaus DROP](https://www.spamhaus.org/blocklists/do-not-route-or-peer/) IP ranges for local matching. The provider sees the connection, without a list of observed addresses. With reviewed lookups enabled, a separate confirmation sends one full SHA-256 to [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/). This can disclose which file you have. The result indicates catalog presence only. Neither provider receives file contents. The learned policy cannot trigger either operation. Use each service under its applicable terms.
+
+### Vigil Studio review
+
+Atlas joins only recorded identifiers. Pulse compares retained activity by
+source over ten-minute windows. Synthesis retains the original record links.
+Frontier admits a maximum of six requested checks per review, drawn from up
+to 32 filtered arrivals. Review opens the record. A separate action requests
+the existing read-only check. Stopping the review leaves monitoring intact.
+New inference receipts include the event and arrival cutoffs, permitted
+actions, retained support and work allowance. Shadow inference requires an
+explicit session choice and a [verified experimental pack](../../../tools/adaptive/README.md).
+It cannot change the GRU decision, rule checks, warnings or collection.

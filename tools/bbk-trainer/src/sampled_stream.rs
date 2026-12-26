@@ -54,6 +54,7 @@ pub(crate) fn validate(path: &Path, replay: Option<&Path>) -> Result<()> {
     let mut unsupported = 0;
     let mut counts = [0; 3];
     let mut available = 0;
+    let mut available_by_lens = [0; 2];
     let mut reader = io::BufReader::new(std::fs::File::open(file)?);
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
@@ -70,6 +71,16 @@ pub(crate) fn validate(path: &Path, replay: Option<&Path>) -> Result<()> {
             "test" => {
                 counts[2] += 1;
                 available += usize::from(case.examples.iter().any(|e| e.useful));
+                for (index, lens) in [Lens::ChangeInvestigation, Lens::EntityLinkReview]
+                    .into_iter()
+                    .enumerate()
+                {
+                    available_by_lens[index] += usize::from(
+                        case.examples
+                            .iter()
+                            .any(|e| e.useful && e.input.fields.lens == lens),
+                    );
+                }
                 if let Some(best) = super::choice(model, &case.examples) {
                     if best.useful {
                         useful[usize::from(best.input.fields.lens == Lens::EntityLinkReview)] += 1;
@@ -88,6 +99,10 @@ pub(crate) fn validate(path: &Path, replay: Option<&Path>) -> Result<()> {
             && metadata["available"] == available
             && model.replay_matches(counts[2], useful, unsupported)
             && useful.iter().all(|n| *n >= 10)
+            && useful
+                .iter()
+                .zip(available_by_lens)
+                .all(|(&hits, offered)| offered > 0 && hits * 10 >= 7 * offered)
             && useful.iter().sum::<usize>() * 10 >= 7 * available,
         "synthetic corpus or sampled qualification mismatch"
     );

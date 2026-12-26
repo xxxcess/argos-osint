@@ -1,7 +1,6 @@
 //! Bounded predecessor history for one pinned, guided exploration journey.
 
 use fleetworks_contracts::analysis::AnalysisExploration;
-use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use rune::Tx;
 
@@ -317,9 +316,7 @@ impl State {
         let generation = self.analysis.exploration_generation;
         let authority = self.origin_revision();
         let request = self.analysis_request(
-            AnalysisRequest::ExplorationJob {
-                job_id: job_id.clone(),
-            },
+            self.exploration_job_request(job_id.clone()),
             move |state, result| {
                 if state.analysis.exploration_generation != generation
                     || state.origin_revision() != authority

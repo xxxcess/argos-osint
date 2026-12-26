@@ -14,7 +14,7 @@ Connect an Embedded workstation and open **Workstation → Data**. Choose **Impo
 
 Use **Previous results** to reopen an earlier lens in the same sequence. **Return to current lens** restores your place without submitting another job. When reopening a sequence, Studio follows the recorded job links back to published results for the same profile and dataset revision. If a result is unavailable, retry the read. Starting another analysis is a separate action.
 
-Open **Laboratory** from the dataset profile or guide to review the seven primitive lenses for the saved revision. Titles, coverage, and ready, unsupported or pending states come from the authorized profile or retained run. **Open** shows the lens and its available controls. **Run all lenses** reuses the explicit run review for the same source. The Laboratory preserves the current dataset revision across entry and return.
+From a CSV or Actor dataset profile, open **Laboratory** to review the seven primitive lenses for the saved revision. Titles, coverage, and ready, unsupported or pending states come from the authorized profile or retained run. **Open** shows the lens and its available controls. **Run all lenses** reuses the explicit run review for the same source. The Laboratory preserves the current dataset revision across entry and return. BBK datasets offer their supported reports and saved evidence directly from the profile.
 
 The Studio investigation workspace keeps **Ingest**, **Understand**, **Explore**, **Verify** and **Products** on one horizontal rail. Findings and source controls sit above the visual. Search for a finding or use Previous and Next. On compact screens, expand **Findings & sources** to choose a result. Use **Group by** to switch among saved comparisons. A filter only changes which groups appear. Select a chart mark, graph connection or table row to expand the evidence below the visual. The calculation, limits and available source records refer to the pinned revision. **Back to analysis** returns focus to the selection. **Focus** hides the wide finding controls.
 
@@ -25,6 +25,10 @@ Choose **Import CSV** to select a file. Review the detected columns, delimiter a
 The originating button shows its own job as it queues, builds, verifies, and publishes. Select **Ready · View product** to open that job's **Overview** and **Evidence**. If it fails, **Review and retry** opens the previous configuration. Overview uses the result's data shape to show a distribution, comparison, trend, or small relationship graph. Select a chart mark or edge to open associated evidence. Both views retain the pinned revision and rows scanned. For a saved result that predates chart values, open its table or use **Open analysis setup** to build an updated product from the same scope.
 
 **Open runbook** opens a private exploration for a completed profile. Select **Initialize**, **Explore**, **Verify**, or **Publish** to review available steps, their saved receipts, and the evidence. **View job** opens the matching job. **Return to runbook** restores the exploration when it is still loaded for that job and dataset revision. The Embedded companion includes Fleetworks Dense, a Deep Sets model for compatible Change Investigation and Entity Link Review recommendations. The profile supplies field summaries and candidate-pair evidence. Eligibility comes from the saved schema, coverage, and role checks. The rules baseline covers configurations outside the model's scope. The companion can load another validated checkpoint from `models/analysis-deep-sets.json` in the Embedded state root. The exploration records the policy version and opens the verified product when publication succeeds. In Guided Analysis, use **Next** to review questions about a saved result, then **Next lens** to continue the same revision. Select a lens to start one follow-up from the verified publication. The list contains only eligible choices. Older companions without lens selection show **Continue exploration** instead. The last source-profile slide and the finding and verification panels link to the next saved stage when available. A journey covers up to three lenses, with each continuation started by the operator. Return to the same dataset revision to reopen its latest run.
+
+When the registered Embedded companion advertises `analysis-exploration-roadmap-v1`, **Exploration roadmap** shows the admitted lens, its field roles, footprint and remaining lens slots. It also shows eligible follow-ups and the latest saved source verification. **Review next lens** opens the existing choice view. Starting a follow-up still uses the original Jobs admission, pinned profile and published predecessor.
+
+**Field relationships** shows bounded comparisons from the same saved profile. Numeric edges report the Pearson correlation of the profiled bin centers and their joint coverage. Repeated link candidates report corroborating blocks observed in the bounded joint sample, including conflicting mappings. These comparisons require separate source verification. Completed Entity Link Review jobs can open their own authorized record evidence. A run without saved relationship provenance can still be reopened, with manual field inspection available in the normal profile stages. Legacy exploration requests keep their original wire shape.
 
 For CSV profiles with more than 256 rows, Embedded uses a separate [sampled Deep Sets checkpoint](../../../services/api-host/models/analysis-sampled.json). It combines full-column statistics with the 256 smallest stable row-ID hashes, joint coverage, sketch overflow, pair recurrence and recent week balance. Sampling affects plan choice only. The normal analysis, verification and publication stages retain their own coverage. A sampled choice records the sample size, population and the checkpoint digest prefixed with `deep-sets-sample-v1` or `deep-sets-sample-v2`. Missing evidence, invalid weights or abstention leave the rules available. An older profile without the latest two week counts cannot receive a learned change recommendation until profiled again. The complete-profile override does not supply sampled weights.
 
@@ -51,6 +55,10 @@ Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run
 | Ensemble | Group profiles and numerical comparisons using a grouping field and an optional measure |
 | Pulse | Ordered observations, weekly summaries and eligible one-step forecasts |
 | Oracle | Outcome baselines and eligible held-out model evaluation using an explicit target |
+
+### Related evidence views
+
+Studio ranks a small set of complementary views from the **already published** findings in the selected run and stage. The shared [visual discovery selector](../../../crates/fleetworks-contracts/src/visual_discovery.rs) groups semantic equivalents and prioritizes distinct analytical questions. The primary view remains selected; related results open the existing authorized chart and evidence surface rather than creating new computations or automatically starting another lens. Recommendations do not bypass the manual finding controls or the operator-started continuation. Estimated, inferred, unsupported or empty results do not become verified recommendations. Priority is a display preference, not model confidence. No new result, significance, relationship or source coverage is inferred by this selector.
 
 ### Learned findings in Studio
 
@@ -180,3 +188,21 @@ A completed profile introduces the source, individual fields and a question to i
 Open a result for a visual brief. Read the finding alongside its verification state and coverage, then inspect the chart or table and the limitations below. The source references stay bound to the saved revision. In Assistant, expand an answered turn for a short walkthrough of its observations. Measurement bars use typed values from the reply. Moving through the explanation makes no new request.
 
 For native visual review use the synthetic scenes `analysis-profile`, `analysis-product-change`, `analysis-studio-explore`, `studio-vigil-observation` and `inbox-qa-measurement`. These demonstrate presentation only.
+
+### Adaptive review in Studio
+
+A published exploration exposes Atlas for supported associations, Pulse for
+ordered or grouped comparisons, Frontier for eligible follow-up lenses and
+Synthesis for complementary findings. The same chart and record inspector
+retain the evidence boundary. Selecting a tab never submits work. Frontier
+ranks unused supported choices, then opens the existing lens review. The
+operator can stop an automatic journey independently. The new optional
+`ExplorationContext.admission` records revision, admitted lenses, profiled
+rows and one lens per admission in the existing Job. Older records omit it.
+
+Computer settings show local shadow availability. An explicit Frontier opt-in
+scores bounded numeric profile grids only after matching verification and
+publication. The profile-bin redundancy proxy differs from raw identifier
+pairs in the lab. No neural result chooses a job or verifies a claim.
+See [the lab protocol](../../../tools/adaptive/README.md) and
+[Vigil](watch.md) for the separate temporal adapter.

@@ -49,7 +49,7 @@ def evaluate(model,seed,cut):
             diff=q[:,1:].max(1)-q[:,0]
             act=np.where(m[:,1:].any(1)&(diff>cut),q[:,1:].argmax(1)+1,0)
         x,m,_,_,_=e.step(act)
-    return e.metrics()
+    return {**e.metrics(), "cohort_seed": seed, "cohort_sha256": core.cohort_fingerprint(e)}
 
 def fit(arm,seed,rounds,profile):
     core.GAMMA,miss_cost=PROFILES[profile]

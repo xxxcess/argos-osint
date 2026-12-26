@@ -54,6 +54,7 @@ use crate::views::quiet;
 mod brief;
 pub(crate) mod build;
 mod counts;
+mod discovery;
 mod exploration;
 mod guide;
 mod laboratory;
@@ -889,7 +890,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 );
         }
     };
-    if state.analysis.show_all_products {
+    if state.analysis.laboratory_open() {
         return body.child(laboratory::view(state, dataset, size[0], preferences, kit));
     }
 
@@ -949,7 +950,10 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
             kit,
         ));
     let mut body = body.child(header);
-    let laboratory = laboratory::entry(state, preferences, kit);
+    let laboratory = state
+        .analysis
+        .supports_laboratory()
+        .then(|| laboratory::entry(state, preferences, kit));
     match &state.analysis.workspace {
         Load::Ready(profile) => {
             let report = profile_progress(
@@ -977,7 +981,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                         .analysis_exploration_available()
                         .then(|| exploration::entry(preferences, kit)),
                 )
-                .child(laboratory)
+                .children(laboratory)
         }
         Load::Failed(error) => body
             .child(status_retry(
@@ -992,10 +996,10 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 preferences,
                 kit,
             ))
-            .child(laboratory),
+            .children(laboratory),
         _ => body
             .child(quiet("Opening stored profile…", kit).role("status"))
-            .child(laboratory),
+            .children(laboratory),
     }
 }
 
@@ -1455,6 +1459,7 @@ fn product_overview(
             current.as_deref(),
             {
                 let labels = labels.clone();
+                let options = options.clone();
                 move |state, label| {
                     if let Some(position) = labels.iter().position(|option| option == label) {
                         state.select_analysis_product_finding(options[position]);
@@ -1641,6 +1646,40 @@ fn product_overview(
         );
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
+    }
+    let candidates: Vec<_> = options
+        .iter()
+        .map(|&index| (index, &run.findings[index]))
+        .collect();
+    if let Some(current) = candidates.iter().position(|(option, _)| *option == index) {
+        let related = discovery::related(run, &candidates, current);
+        if !related.is_empty() {
+            let mut views = rune::col()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(heading("Related evidence views", kit).role("heading"));
+            for (position, family) in related {
+                let (target, related_finding) = candidates[position];
+                views = views.child(
+                    ActionButton::new(format!(
+                        "{}: {}",
+                        discovery::label(family),
+                        related_finding.title
+                    ))
+                    .key(format!("analysis-product-related-{target}"))
+                    .truncate_label()
+                    .on_press_tx(move |state: &mut State, tx| {
+                        state.select_analysis_product_finding(target);
+                        tx.scroll_into_view("analysis-brief-opening");
+                        tx.focus("analysis-brief-opening", tx.focus_visible());
+                    })
+                    .build(kit, preferences, None)
+                    .help(related_finding.title.clone()),
+                );
+            }
+            summary = summary.child(panel(views, preferences));
+        }
     }
     let has_evidence_actions = supplement.is_some() || !finding.evidence.is_empty();
     let inline = state.analysis_pinned_product_visible();
@@ -2123,6 +2162,7 @@ fn run_commands(
     let ready = state.analysis_can_run()
         && state.analysis.profile_completed()
         && state.analysis.scope.is_some();
+    let supports_full = !lens.is_combined() && state.analysis.supports_laboratory();
     let mut panel = rune::col().key("analysis-run-actions").w_full().gap(6.0);
     if let Some(reason) = missing {
         panel = panel.child(
@@ -2161,7 +2201,7 @@ fn run_commands(
         panel =
             panel.child(quiet("Build becomes available when the profile is complete.", kit).wrap());
     }
-    if state.analysis.confirmation {
+    if supports_full && state.analysis.confirmation {
         let Some(scope) = state.analysis.scope.as_ref() else {
             return panel;
         };
@@ -2252,7 +2292,7 @@ fn run_commands(
                 .description(stage_help.clone())
                 .help(stage_help),
         );
-    if !lens.is_combined() {
+    if supports_full {
         actions = actions.child(
             ActionButton::new("Run all lenses")
                 .key("analysis-run-full")
@@ -2271,7 +2311,9 @@ fn run_commands(
                 .on_press(move |state: &mut State| state.open_job(&id))
                 .build(kit, preferences, None),
         );
-        if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
+        if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled)
+            && (run.mode != RunMode::Full || supports_full)
+        {
             let mode = run.mode;
             actions = actions.child(
                 ActionButton::new("Retry analysis")

@@ -1,9 +1,13 @@
 //! The Studio reads retained decisions. Only the separately labelled recheck
 //! requests a new result, which never replaces the recorded one.
+mod discovery;
 mod home;
+mod intelligence;
+pub(super) mod products;
 pub(super) mod traffic;
 
 use chrono::DateTime;
+use fleetworks_contracts::watch::sources::SourceKind;
 use fleetworks_contracts::watch::{Kind, WindowReply, WindowRequest};
 use fleetworks_launch::Action;
 use fleetworks_ui::chart::{proportional_bar, Segment};
@@ -55,6 +59,10 @@ fn button(key: &str, text: &str, action: impl Fn(&mut WatchState, &mut Tx) + 'st
 }
 fn request(consent: Confirm) -> impl Fn(&mut WatchState, &mut Tx) {
     move |state, tx| {
+        if matches!(consent, Confirm::Scope) && state.can_edit_sources() {
+            state.review_sources("watch-start", tx);
+            return;
+        }
         state.confirmation = Some(consent.clone());
         tx.focus("watch-cancel", tx.focus_visible());
         tx.scroll_to_y("watch-scroll", 0.0);
@@ -118,7 +126,7 @@ fn confirmation(state: &WatchState, consent: &Confirm, wide: bool) -> El {
         Confirm::Scope => {
             body = body
                 .child(note("Monitoring will start when you confirm the selected scope."))
-                .children(state.files.then(|| scope_line("Files", "File revisions and local checks inside the registered Embedded folder. Sensitive paths are excluded.", Glyph::Files, wide).key("watch-scope-files")))
+                .children(state.files.then(|| scope_line("Files", "File revisions inside the registered Embedded folder. Vigil reads eligible file contents for hashes and bounded host extraction.", Glyph::Files, wide).key("watch-scope-files")))
                 .children(state.network.then(|| scope_line("Network", if cfg!(target_os = "macos") {
                     "Interface counters and registered job send attempts. No packet bodies. Socket visibility is unavailable on macOS."
                 } else {
@@ -126,6 +134,15 @@ fn confirmation(state: &WatchState, consent: &Confirm, wide: bool) -> El {
                 }, Glyph::Network, wide).key("watch-scope-network")))
                 .child(note("Samples every five seconds until you stop, close Vigil or lose authorization."))
                 .child(note("Retained observations remain available to this workspace. Adjust scope in Venture."));
+        }
+        Confirm::Sources { .. } => {
+            if let Some(catalog) = state
+                .reply
+                .as_ref()
+                .and_then(|reply| reply.snapshot.source_catalog.as_ref())
+            {
+                body = body.child(intelligence::source_choices(state, catalog));
+            }
         }
         Confirm::Refresh => {
             body = body.child(note(
@@ -150,10 +167,15 @@ fn confirmation(state: &WatchState, consent: &Confirm, wide: bool) -> El {
         .children((state.can_confirm() && !state.pending).then(|| {
             home::primary(
                 "watch-confirm",
-                if matches!(consent, Confirm::Scope) {
-                    "Confirm scope and start"
-                } else {
-                    "Allow once"
+                match consent {
+                    Confirm::Scope => "Confirm scope and start",
+                    Confirm::Sources { .. }
+                        if state.reply.as_ref().is_some_and(|reply| reply.owned) =>
+                    {
+                        "Confirm source changes"
+                    }
+                    Confirm::Sources { .. } => "Confirm sources and start",
+                    _ => "Allow once",
                 },
                 Glyph::ArrowUpRight,
                 WatchState::confirm,
@@ -398,9 +420,13 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
                     "No monitoring scope selected. Choose files or network in Venture settings.",
                 ));
             }
-            body = body.children(platform_coverage());
+            if reply.snapshot.source_catalog.is_none() {
+                body = body.children(platform_coverage());
+            }
             body = body.child(match state.screen {
-                Screen::Tools => tools(state, reply, size[0]).children(stopped_note(reply)),
+                Screen::Tools => tools(state, reply, size[0])
+                    .children(intelligence::coverage(state, reply, true))
+                    .children(stopped_note(reply)),
                 Screen::Investigate | Screen::Graph | Screen::Replay => {
                     detail(state, reply, size[0]).children(stopped_note(reply))
                 }
@@ -780,21 +806,33 @@ fn file_activity(
 
 fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
     let snapshot = &reply.snapshot;
+    let instrument_width = if snapshot.intelligence.is_some() && size[0] < 1000.0 {
+        size[0].min(719.0)
+    } else {
+        size[0]
+    };
     let rows: Vec<_> = snapshot
         .observations
         .iter()
         .rev()
         .filter(|record| {
             let matches = match state.screen {
-                Screen::Files => matches!(
-                    record.kind,
-                    Kind::File | Kind::Removed | Kind::Lookup | Kind::Gap
+                Screen::Files if record.kind == Kind::Gap => !matches!(
+                    record.source,
+                    Some(
+                        SourceKind::Interfaces
+                            | SourceKind::TcpSockets
+                            | SourceKind::RegisteredRequests
+                    )
                 ),
-                Screen::Network => matches!(
-                    record.kind,
-                    Kind::Socket | Kind::Interface | Kind::Request | Kind::Gap
+                Screen::Files => matches!(record.kind, Kind::File | Kind::Removed | Kind::Lookup),
+                Screen::Network if record.kind == Kind::Gap => !matches!(
+                    record.source,
+                    Some(SourceKind::FileMetadata | SourceKind::FileHashes | SourceKind::FileHosts)
                 ),
-                Screen::Patterns => record.decision.is_some() || record.kind == Kind::Gap,
+                Screen::Network => {
+                    matches!(record.kind, Kind::Socket | Kind::Interface | Kind::Request)
+                }
                 _ => true,
             };
             matches && (!state.warnings_only || record.warning.is_some())
@@ -836,6 +874,7 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             },
             |s, _| {
                 s.warnings_only = !s.warnings_only;
+                s.studio.clear_selection();
                 s.page = 0;
             },
         ));
@@ -877,7 +916,9 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                 "Warnings are findings to review. They do not establish malware.",
             ))
             .child(controls);
-        let overview = split(size[0], overview, activity_by_source(&rows), 0.60);
+        let overview = stack()
+            .children(intelligence::coverage(state, reply, false))
+            .child(split(size[0], overview, activity_by_source(&rows), 0.60));
         list = list.child(home::connected(
             state,
             reply,
@@ -899,9 +940,21 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                 .child(controls.w(0.0).grow(0.52).justify_end()),
         );
         if state.screen == Screen::Files {
-            list = list.child(file_activity(&rows, warnings, size[0]));
+            list = list
+                .children(intelligence::behavior(
+                    snapshot,
+                    intelligence::Domain::Files,
+                ))
+                .child(file_activity(&rows, warnings, instrument_width));
+        } else if state.screen == Screen::Patterns {
+            list = list.child(products::view(state, reply, &rows, size[0]));
         } else if state.screen == Screen::Network && !state.warnings_only {
-            list = list.child(traffic::view(&state.traffic, snapshot, size[0]));
+            list = list
+                .children(intelligence::behavior(
+                    snapshot,
+                    intelligence::Domain::Network,
+                ))
+                .child(traffic::view(&state.traffic, snapshot, instrument_width));
         } else {
             list = list.child(
                 panel()
@@ -917,6 +970,14 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
                         count_label(warnings, "unreviewed warning"),
                         count_label(gaps, "coverage gap")
                     ))),
+            );
+        }
+        if state.screen == Screen::Patterns {
+            list = list.children(
+                snapshot
+                    .intelligence
+                    .as_ref()
+                    .map(|frame| intelligence::correlation(frame, size[0])),
             );
         }
     }
@@ -1182,22 +1243,26 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
             finding
         };
         let mut actions = row()
-            .children(record.decision.as_ref().map(|_| {
-                home::primary(
-                    "watch-graph",
-                    "Evidence graph",
-                    Glyph::Studio,
-                    switch_detail(id, Screen::Investigate, Screen::Graph, "watch-graph"),
-                )
-            }))
-            .children(record.decision.as_ref().map(|_| {
-                home::secondary(
-                    "watch-replay",
-                    "Replay",
-                    Glyph::Play,
-                    switch_detail(id, Screen::Investigate, Screen::Replay, "watch-replay"),
-                )
-            }))
+            .children(
+                (record.decision.is_some() || record.intelligence.is_some()).then(|| {
+                    home::primary(
+                        "watch-graph",
+                        "Evidence graph",
+                        Glyph::Studio,
+                        switch_detail(id, Screen::Investigate, Screen::Graph, "watch-graph"),
+                    )
+                }),
+            )
+            .children(
+                (record.decision.is_some() || record.intelligence.is_some()).then(|| {
+                    home::secondary(
+                        "watch-replay",
+                        "Replay",
+                        Glyph::Play,
+                        switch_detail(id, Screen::Investigate, Screen::Replay, "watch-replay"),
+                    )
+                }),
+            )
             .child(home::secondary(
                 "watch-view-studio",
                 "View in Studio",
@@ -1235,10 +1300,50 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 ));
             }
         }
-        return body.child(source).child(details).child(actions)
+        return body
+            .child(source)
+            .child(details)
+            .children(products::review(state, record))
+            .child(actions)
+            .children(
+                record
+                    .intelligence
+                    .as_ref()
+                    .map(|frame| intelligence::correlation(frame, width)),
+            )
             .children((reply.maintenance && record.warning.is_some()).then(|| {
                 note("Review changes whether the finding needs attention. The retained evidence is preserved.")
             }));
+    }
+    if state.screen == Screen::Graph || record.decision.is_none() {
+        if let Some(frame) = &record.intelligence {
+            let actions = row()
+                .child(home::secondary(
+                    "watch-view-studio",
+                    "View in Studio",
+                    Glyph::ArrowUpRight,
+                    |s, _| s.venture(Action::Studio),
+                ))
+                .children((!state.pending).then(|| {
+                    button(
+                        "watch-correlation-check",
+                        "Recheck evidence references",
+                        move |s, _| {
+                            s.send(WindowRequest::RecheckCorrelation { id });
+                        },
+                    )
+                }));
+            return body
+                .child(intelligence::correlation(frame, width))
+                .child(actions)
+                .children(
+                    state
+                        .correlation_recheck
+                        .as_ref()
+                        .filter(|recheck| recheck.observation_id == id)
+                        .map(intelligence::recheck),
+                );
+        }
     }
     let Some(decision) = &record.decision else {
         return body
@@ -1426,6 +1531,30 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
     if let Some(trace) = &decision.inference {
         replay = replay.child(note(format!("Receipt v{} · {} · cutoff #{} · {:?}", trace.version, trace.feature_schema, trace.cutoff_id, trace.reason)))
             .child(note(format!("Eligible mask {:#x} · {} retained inputs · {} observed gaps · {} dropped by history limit · {} dropped by bucket limit", trace.eligible_mask, trace.coverage.retained, trace.coverage.observed_gaps, trace.coverage.dropped_by_history_limit, trace.coverage.dropped_by_bucket_limit)));
+        use fleetworks_contracts::watch::{ActionProducer, PolicyActivation};
+        replay = replay
+            .child(note(match &trace.activation {
+                Some(PolicyActivation::Bundled) => "Original activation · bundled checkpoint",
+                Some(PolicyActivation::RejectedBundle { .. }) => {
+                    "Original activation · rejected bundle"
+                }
+                None => "Original activation unavailable",
+            }))
+            .child(note(match trace.producer {
+                Some(ActionProducer::GruV1) => "Choice by GRU v1",
+                Some(ActionProducer::EligibilityV1) => "Choice by eligibility rule",
+                Some(ActionProducer::ConfidenceGuardV1) => "Choice by confidence guard",
+                Some(ActionProducer::UnavailableWaitV1) => "Model unavailable · wait rule",
+                None => "Choice producer unavailable",
+            }));
+        if let Some(scores) = &trace.scores {
+            replay = replay.child(note(format!(
+                "Before fallback · {} · confidence {:.3} · threshold {:.3}",
+                scores.top_action.label(),
+                f64::from(scores.confidence_millionths) / 1_000_000.0,
+                f64::from(scores.threshold_millionths) / 1_000_000.0
+            )));
+        }
         if let Some(hash) = &trace.checkpoint_sha256 {
             replay = replay.child(note(format!("Recorded checkpoint · {hash}")));
         }
@@ -1460,6 +1589,7 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
     let mut view = body.child(headline("Decision replay"))
         .child(note(format!("#{id} {} · Retained decision", record.subject)))
         .child(steps).child(split(width, rank, replay, 0.40))
+        .children(record.intelligence.as_ref().map(|frame| intelligence::correlation(frame, width)))
         .child(panel().gap(4.0).child(title("Original decision preserved"))
             .child(note("A recheck creates a separate result and keeps the recorded choice and evidence.")));
     if let Some((target, result)) = &state.result {

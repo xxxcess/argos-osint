@@ -178,7 +178,7 @@ def batch(replay,rng):
         samples.append({k:v[idx] for k,v in data.items()})
     return {k:np.concatenate([s[k] for s in samples],axis=0) for k in samples[0]}
 
-def tune(model,target,b,kind):
+def tune(model,target,b,kind,miss_diagnostic=None):
     x=b["x"]
     q,cache=model.forward(x)
     qc=q[:,:-1]
@@ -201,7 +201,18 @@ def tune(model,target,b,kind):
         qt,_=target.forward(x)
         objective=b["r"]+GAMMA*(~b["done"])*qt[:,1:][rows,ts,nxt]
         err=qc[rows,ts,b["a"]]-objective
-        # Huber loss derivative.
+        # Huber loss derivative. Record whether the patrol cost ablation can
+        # actually change the sampled gradient, without changing the optimizer.
+        if miss_diagnostic is not None:
+            miss_cost, counts = miss_diagnostic
+            missed = (active[:,-1] & b["done"][:,-1] & (b["a"][:,-1] == 0)
+                      & np.isclose(b["r"][:,-1], -miss_cost - .02))
+            error_at_six = err[missed,-1] - (miss_cost - 6)
+            error_at_ten = error_at_six + 4
+            counts["sampled_terminal_misses"] += int(missed.sum())
+            counts["same_clipped_gradient"] += int(np.sum(
+                np.clip(error_at_six,-1,1) == np.clip(error_at_ten,-1,1)))
+            counts["positive_clipped_at_six"] += int(np.sum(error_at_six >= 1))
         delta[rows,ts,b["a"]]=np.clip(err,-1,1)*active/norm
     model.update(x,cache,delta)
 

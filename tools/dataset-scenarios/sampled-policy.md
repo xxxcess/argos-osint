@@ -1,8 +1,9 @@
 # Dataset Studio sampled policy lifecycle
 
 The **Dataset scenario qualification** workflow writes a versioned artifact for
-each run. A successful run can report a rejected model. Check `qualified` in
-`qualification.json`. Only a qualified run produces `candidate.json`. Neither
+each run, including failed qualification screens. Check `frozen_seeds_qualified` in
+`qualification.json`. Only the complete frozen five-seed protocol can produce
+the root `candidate.json`; per-seed research receipts alone are not promotion evidence. Neither
 a workflow run nor merging code installs weights on a workstation.
 
 See the [Dataset Intelligence guide](../../docs/wiki/code/dataset-analysis.md) for companion execution and [product readiness](../../docs/wiki/concepts/product-readiness.md) for end-to-end qualification.
@@ -63,9 +64,10 @@ python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
 trainer=target/agents/release/bbk-trainer
 work=$(mktemp -d)
 python3 -B tools/dataset-scenarios/encode_policy.py --trainer "$trainer" \
-  --output "$work/cases.jsonl" --workers 4
+  --output "$work/cases.jsonl" --workers 4 --admission-report "$work/admission.json"
 OPENBLAS_NUM_THREADS=1 python3 -B tools/dataset-scenarios/train_policy.py \
-  --trainer "$trainer" --cases "$work/cases.jsonl" --out "$work/policy"
+  --trainer "$trainer" --cases "$work/cases.jsonl" --out "$work/policy" \
+  --admission-report "$work/admission.json"
 ```
 
 - The encoder regenerates all 100,000 synthetic schemas. Each retains its
@@ -80,21 +82,38 @@ OPENBLAS_NUM_THREADS=1 python3 -B tools/dataset-scenarios/train_policy.py \
   not the correctness of every numeric output or a person's identity.
 - A case can produce zero, one or two proposals. Only proposed examples in
   the 80,000 training cases contribute gradients. A missing proposal counts
-  as a deferral during evaluation. Names, seeds, questions, answer keys and
+  as a deferral during evaluation. With no admitted observation the scorer receives
+  no call; this is not a low learned confidence decision. The offline comparison
+  does not run the product's separate rule/finding fallback or checkpoint registry
+  fallback, so it cannot establish either fallback's product utility. Names, seeds, questions, answer keys and
   split identifiers are excluded from model features.
-- The scorer uses 400 deterministic Adam updates with 2,048 examples per step.
+- Each optimizer arm uses 400 deterministic updates with 2,048 examples per step.
+  The four arms cross constant/cosine learning-rate schedule with Adam/AdamW.
+  Each seed and arm share initialization and balanced class/lens draws. This
+  increases total fit work to 1,600 updates per seed; do not describe the selected
+  model as a matched total search-budget improvement over a single fit.
   Each batch balances the two lenses and positive and negative examples.
   During fitting only, a measure with the same repeated value partition as
   another numeric column receives a negative target. This discourages guessing
   between equivalent measurements. Calibration and scoring retain the original
   answer key and continue to count these cases in coverage.
-  The 10,000 calibration cases set a cutoff per lens above its highest negative
-  example with a 0.5 logit margin and a minimum cutoff of 1. The cutoff array
-  stores change first, then link review. Weights and cutoffs
-  are frozen in `research.json` before the 10,000 test cases are scored.
-- Promotion requires no unsupported choices, ten or more useful choices per
-  lens, at least 70% coverage of cases with a useful proposal, cutoffs at
-  most 20 and both positive and negative probes for each lens. Rust verifies
+  The 10,000 calibration cases compare fixed, moderate-tail and tail safety
+  margins. A deterministic case-ID hash creates two calibration halves;
+  threshold transfer is measured in both directions without splitting one
+  case's proposals. The optimizer and margin are selected solely on calibration,
+  preferring safe cross-transfer and worst-lens coverage, then refitting the
+  final cutoff on the entire calibration set. The cutoff array stores change
+  first, then link review. The `calibration-ablation.json` receipt retains every
+  arm; weights and cutoffs are frozen in `research.json` before test scoring.
+- Promotion requires zero unsupported choices in calibration transfers and full
+  test, ten or more useful choices per lens, at least 70% coverage of cases
+  with a useful proposal **and** at least 70% for each lens individually,
+  cutoffs at most 20 and both positive and negative probes for each lens.
+  All five predeclared fitting seeds must pass; seed 42 is the fixed primary.
+  The admission receipt reconciles oracle opportunities, role-matched encoded
+  proposals, role-matched verified proposals and selected useful proposals.
+  Missing admission, verification failure and ranking/abstention losses are
+  separate and conditional recall is not end-to-end oracle recall. Rust verifies
   inference parity and replays the test partition against the recorded corpus
   SHA-256 and decision counts before the candidate is published.
 - Run the [reserved real evaluation](../dataset-evaluation/sampled-evaluation.md)

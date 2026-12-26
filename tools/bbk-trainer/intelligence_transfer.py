@@ -220,6 +220,8 @@ def evaluate(predict, calibration, tests):
             "anomaly_macro_f1": float(f1_score(labels, predicted, labels=[1, 2], average="macro", zero_division=0)),
             "recall": float(alerts[labels > 0].mean()),
             "benign_episode_fpr": float(alerts[labels == 0].mean()),
+            "false_alerts": int((alerts & (labels == 0)).sum()),
+            "true_alerts": int((alerts & (labels > 0)).sum()),
             "benign_episodes": int((labels == 0).sum()),
             "anomalous_episodes": int((labels > 0).sum()),
             "observed_window_fraction": coverage,
@@ -278,6 +280,9 @@ def run(args, traces, donor_digest):
         "encoder_updates_per_fit": 6 * args.examples // BATCH,
         "adapter_updates_per_fit": 4 * args.examples // BATCH,
         "data_hashes": cohort_receipts,
+        "donor_basis": {"classic": "observed_BBK_V4_windows", "control": "observed_BBK_V4_windows",
+                        "discovery": "observed_BBK_V4_windows", "kingdoms": "procedural_proxy",
+                        "infiltration": "procedural_proxy", "target_only": "procedural_target"},
         "rows": rows,
     }
 

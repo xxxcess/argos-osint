@@ -46,6 +46,7 @@ def fit(arm,seed,rounds,profile):
     target=copy.deepcopy(model)
     rng=np.random.default_rng(10000+seed)
     replay=[];steps=0;exposure=0;full=0;after_onset=0
+    diagnostic=dict(sampled_terminal_misses=0,same_clipped_gradient=0,positive_clipped_at_six=0)
     start=time.monotonic()
     for i in range(rounds):
         env=Vigil(seed*100000+i,core.BATCH,False)
@@ -61,11 +62,15 @@ def fit(arm,seed,rounds,profile):
         if len(replay)>32:replay.pop(0)
         kind="supervised" if arm.startswith("supervised") or (arm=="hybrid" and i<rounds//4) else "q"
         for _ in range(core.UPDATES):
-            core.tune(model,target,core.batch(replay,rng),kind);steps+=1
+            core.tune(model,target,core.batch(replay,rng),kind,(miss_cost,diagnostic));steps+=1
             if steps%12==0:target.p={k:v.copy() for k,v in model.p.items()}
+    assert all(np.isfinite(v).all() for v in model.p.values())
     cut,fpr,n_benign=cal.threshold(model)
     return dict(profile=profile,arm=arm,seed=seed,gamma=core.GAMMA,training_miss_cost=miss_cost,
                 train_episodes=rounds*core.BATCH,gradient_updates=steps,transitions=exposure,
+                evidence_scope="synthetic_pilot", fitted_weights_sha256=core.fingerprint(model.p),
+                train_seed_start=seed*100000, calibration_seed=cal.CAL_SEED,
+                numpy_version=np.__version__, reward_gradient_diagnostic=diagnostic,
                 full_horizon_episodes=full,post_onset_transitions=after_onset,
                 calibration_threshold=cut,calibration_fpr=fpr,calibration_benign=n_benign,
                 greedy=[cal.evaluate(model,s,None) for s in cal.TEST_SEEDS],

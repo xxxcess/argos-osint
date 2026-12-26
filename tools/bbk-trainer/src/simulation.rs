@@ -332,11 +332,13 @@ struct MatchReplay {
 enum PairedRun {
     TrainingWithCritic,
     BenchmarkNeural,
+    PredictiveNeural,
     Other,
 }
 
-/// Additional evidence only for a successful neural benchmark against the
-/// planner. Invalid replies and rejected commands abort the entire benchmark.
+/// Additional evidence for a successful neural benchmark against the planner
+/// or the predictive experiment. Invalid replies and rejected commands abort
+/// the entire benchmark.
 #[derive(Serialize)]
 struct Evaluation {
     max_unit_turns: u32,
@@ -440,12 +442,21 @@ pub(crate) fn benchmark_neural(
     mut worker: Worker,
     mut opponent: Option<Worker>,
 ) -> Result<NeuralBenchmarkReport> {
+    let run = if worker.is_predictive() {
+        opponent
+            .as_mut()
+            .context("predictive benchmark requires a greedy opponent")?
+            .account_work();
+        PairedRun::PredictiveNeural
+    } else {
+        PairedRun::BenchmarkNeural
+    };
     let results = paired_games(
         schedule,
         Split::HeldOut,
         None,
         opponent.as_mut(),
-        PairedRun::BenchmarkNeural,
+        run,
         |game, _, observation, candidates, forced, _| {
             worker.choose(game, observation, candidates, forced)
         },
@@ -546,13 +557,17 @@ fn paired_games(
     } = schedule;
     let modes = mode_suite.modes();
     let learned_opponent = opponent.is_some();
-    let benchmark_neural = run == PairedRun::BenchmarkNeural;
+    let benchmark_neural = matches!(
+        run,
+        PairedRun::BenchmarkNeural | PairedRun::PredictiveNeural
+    );
     let centralized_critic = run == PairedRun::TrainingWithCritic;
     ensure!(
         !centralized_critic || (split == Split::Train && rollout.is_some()),
         "critic features require a training rollout"
     );
-    let time_decisions = benchmark_neural && !learned_opponent;
+    let time_decisions =
+        benchmark_neural && (!learned_opponent || run == PairedRun::PredictiveNeural);
     let mut timings = time_decisions.then(|| vec![DecisionTimes::default(); modes.len()]);
     let mut report = PairedResults {
         evaluation: None,

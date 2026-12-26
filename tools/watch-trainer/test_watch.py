@@ -82,6 +82,45 @@ class WatchTests(unittest.TestCase):
             w[name][idx] = initial
             self.assertAlmostEqual((values[0] - values[1]) / 2e-6, grad[idx], places=6)
 
+    def test_attn_count_each_layer_gradient(self):
+        events = [episode("train", i)["observations"] for i in range(12)]
+        x = np.stack([encode(e) for e in events])
+        mask = np.array([eligible(e[-1]) for e in events])
+        w = fit(x, mask, np.zeros(len(x), dtype=int), SEED, epochs=0, pooling="attn_count")
+        self.assertIn("attn", w)
+        delta = np.random.default_rng(SEED + 1).normal(size=mask.shape)
+        logits, cache = forward(x, w, pooling="attn_count")
+        self.assertTrue(np.all(probabilities(logits, mask)[~mask] == 0))
+        for name, grad in gradients(w, cache, delta).items():
+            idx = np.unravel_index(np.argmax(abs(grad)), grad.shape)
+            self.assertGreater(abs(grad[idx]), 1e-6)
+            initial = w[name][idx]
+            values = []
+            for shift in (1e-6, -1e-6):
+                w[name][idx] = initial + shift
+                values.append(np.sum(delta * forward(x, w, pooling="attn_count")[0]))
+            w[name][idx] = initial
+            self.assertAlmostEqual((values[0] - values[1]) / 2e-6, grad[idx], places=6)
+
+    def test_label_smoothing_and_grad_clip_preserve_masking(self):
+        events = [episode("train", i)["observations"] for i in range(16)]
+        x = np.stack([encode(e) for e in events])
+        mask = np.array([eligible(e[-1]) for e in events])
+        labels = np.array([int(np.flatnonzero(row)[0]) for row in mask])
+        w1 = fit(
+            x, mask, labels, SEED, epochs=3, pooling="attn_count",
+            weight_decay=1e-3, cosine_lr=True, label_smoothing=0.01, max_grad_norm=5.0,
+        )
+        w2 = fit(
+            x, mask, labels, SEED, epochs=3, pooling="attn_count",
+            weight_decay=1e-3, cosine_lr=True, label_smoothing=0.01, max_grad_norm=5.0,
+        )
+        for name in w1:
+            self.assertTrue(np.all(np.isfinite(w1[name])))
+            self.assertTrue(np.array_equal(w1[name], w2[name]))
+        probs = probabilities(forward(x, w1, pooling="attn_count")[0], mask)
+        self.assertTrue(np.all(probs[~mask] == 0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,13 @@ class Vigil:
             fn = np.sum(true & ~correct)
             type_f1.append(ratio(2*tp, 2*tp+fp+fn))
         return {
+            "episodes": int(self.n),
+            "anomalous_episodes": int(anomaly.sum()),
+            "benign_episodes": int((~anomaly).sum()),
+            "detected_episodes": int(detection.sum()),
+            "false_alerts": int(false.sum()),
+            "premature_alerts": int(early.sum()),
+            "missed_episodes": int((anomaly & ~detection).sum()),
             "reward": float(self.total_reward.mean()),
             "alert_recall": ratio(detection.sum(), anomaly.sum()),
             "false_alert_rate": ratio(false.sum(), (~anomaly).sum()),

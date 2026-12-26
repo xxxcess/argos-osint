@@ -131,7 +131,10 @@ fn planner_receipts_are_scoped_and_record_the_actual_fallback() -> Result<()> {
     let recorded = store.load(&id, None)?;
     let actor = recorded.frame.actor.as_deref();
     let (_, events, receipt) = recorded.project(actor)?;
-    assert!(receipt.unwrap().contains("Local planner"));
+    let receipt = receipt.unwrap();
+    assert!(receipt.contains("Local planner"));
+    assert!(!receipt.contains("score"));
+    assert!(!receipt.contains("learned opponent"));
     assert!(events.iter().any(|event| matches!(
         event.kind,
         EventKind::Action {
@@ -140,6 +143,22 @@ fn planner_receipts_are_scoped_and_record_the_actual_fallback() -> Result<()> {
         }
     )));
     assert!(recorded.project(None)?.2.is_none());
+    for saved in [
+        "Local planner v1 (learned opponent unavailable) · End turn · score -10",
+        "Local planner · End turn · score 0",
+    ] {
+        store
+            .0
+            .execute("UPDATE frames SET receipt = ?1 WHERE revision = 2", [saved])?;
+        let replay = store.load(&id, Some(2))?;
+        assert_eq!(replay.frame.receipt.as_deref(), Some(saved));
+        assert!(replay
+            .project(actor)?
+            .2
+            .unwrap()
+            .ends_with(" · Local planner · End turn"));
+        assert!(replay.project(None)?.2.is_none());
+    }
     store.0.execute("UPDATE matches SET perspectives = 0", [])?;
     assert!(store.load(&id, None)?.project(actor).is_err());
     assert!(store.submit(&id, 2, Input::Plan).is_err());
@@ -167,25 +186,75 @@ fn noon_and_midnight_follow_recorded_vision_without_recomputation() -> Result<()
 }
 
 #[test]
-fn legacy_rules_stay_versioned_and_control_is_read_only() -> Result<()> {
+fn classic_history_and_launch_intents_exclude_experiments() -> Result<()> {
     use fleetworks_bbk_contracts::{GameMode, SimulationConfig};
+    use fleetworks_launch::{Action, Intent, Product};
+
+    let mut player = State::empty();
+    player.db = Some(memory()?);
     let setup = Setup::new(false);
     let [one, two] = &setup.teams;
     for version in 1..=3 {
         let (state, _) = GameState::new(Ruleset::for_version(version).unwrap(), one, two, 42);
         let frame = game::transition(&state, 1, Input::Play(Command::EndTurn))?;
-        assert_eq!(frame.state.ruleset, version);
+        let id = format!("classic-{version}");
+        player.store()?.insert(&id, &frame)?;
+        player.show(&id, Some(2), true)?;
+        assert_eq!(
+            player.position.as_ref().unwrap().frame.state.ruleset,
+            version
+        );
     }
-    let (state, _) = GameState::new_with_simulation(
-        one,
-        two,
-        42,
-        SimulationConfig {
-            mode: GameMode::Control,
-            initial_hour: 12,
-        },
-    );
-    assert!(game::transition(&state, 1, Input::Play(Command::EndTurn)).is_err());
+    player.store()?.insert("classic-4", &setup.start(42)?)?;
+    for (mode, name) in [
+        (GameMode::Control, "control"),
+        (GameMode::Discovery, "discovery"),
+    ] {
+        let (state, events) = GameState::new_with_simulation(
+            one,
+            two,
+            42,
+            SimulationConfig {
+                mode,
+                initial_hour: 12,
+            },
+        );
+        assert!(game::transition(&state, 1, Input::Play(Command::EndTurn)).is_err());
+        let experiment = Frame {
+            state,
+            events,
+            actor: None,
+            command: None,
+            receipt: None,
+            closed: None,
+        };
+        for index in 0..=PAGE {
+            let id = format!("{name}-{index}");
+            player.store()?.insert(&id, &experiment)?;
+            assert!(player.show(&id, Some(1), true).is_err());
+            for action in [Action::Resume, Action::Review, Action::Studio] {
+                let intent = Intent::new(Product::Bbk, "local", action, Some(id.clone()))?;
+                assert!(player.handle_intent(&intent, "local").is_err());
+            }
+        }
+    }
+    for resume_only in [false, true] {
+        player.history(0, resume_only)?;
+        assert_eq!(player.history.len(), 4);
+        assert!(player
+            .history
+            .iter()
+            .all(|entry| entry.id.starts_with("classic-")));
+        player.history(3, resume_only)?;
+        assert_eq!(player.history[0].id, "classic-1");
+    }
+    player.home()?;
+    assert!(player.featured.is_some());
+    let stored: i64 = player
+        .store()?
+        .0
+        .query_row("SELECT count(*) FROM matches", [], |row| row.get(0))?;
+    assert_eq!(stored, i64::try_from(4 + 2 * (PAGE + 1))?);
     Ok(())
 }
 

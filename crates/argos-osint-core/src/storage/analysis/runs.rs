@@ -127,11 +127,20 @@ pub async fn insert_exploration_in(
     }
     let mut encoded =
         serde_json::to_string(context).map_err(|_| invalid("analysis_plan_invalid"))?;
-    if encoded.len() > MAX_BUILD_PLAN_BYTES && !context.histograms.is_empty() {
+    if encoded.len() > MAX_BUILD_PLAN_BYTES {
         let mut compact = context.clone();
-        compact.histograms.clear();
-        compact.scatter.clear();
+        // Retain the incumbent profile views and admission budget first.
+        compact.roadmap = None;
+        if let Some(receipt) = &mut compact.selection_receipt {
+            receipt.evidence = None;
+        }
         encoded = serde_json::to_string(&compact).map_err(|_| invalid("analysis_plan_invalid"))?;
+        if encoded.len() > MAX_BUILD_PLAN_BYTES && !compact.histograms.is_empty() {
+            compact.histograms.clear();
+            compact.scatter.clear();
+            encoded =
+                serde_json::to_string(&compact).map_err(|_| invalid("analysis_plan_invalid"))?;
+        }
     }
     if encoded.len() > MAX_BUILD_PLAN_BYTES {
         return Err(invalid("analysis_plan_limit"));

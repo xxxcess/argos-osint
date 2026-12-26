@@ -1599,8 +1599,29 @@ mod native {
                 ("analysis-exploration-publish", |state| {
                     analysis_scene(state, "exploration-publish")
                 }),
+                ("analysis-intelligence-roadmap", |state| {
+                    analysis_scene(state, "exploration-intelligence-roadmap")
+                }),
+                ("analysis-field-relationships", |state| {
+                    analysis_scene(state, "exploration-field-relationships")
+                }),
                 ("analysis-studio-delivery", |state| {
                     analysis_scene(state, "guided-studio-delivery")
+                }),
+                ("analysis-studio-atlas", |state| {
+                    analysis_scene(state, "studio-atlas")
+                }),
+                ("analysis-studio-pulse", |state| {
+                    analysis_scene(state, "studio-pulse")
+                }),
+                ("analysis-studio-frontier", |state| {
+                    analysis_scene(state, "studio-frontier")
+                }),
+                ("analysis-studio-synthesis", |state| {
+                    analysis_scene(state, "studio-synthesis")
+                }),
+                ("analysis-studio-related", |state| {
+                    analysis_scene(state, "studio-delivery")
                 }),
                 ("analysis-studio-combined-fields", |state| {
                     analysis_scene(state, "studio-combined-fields")

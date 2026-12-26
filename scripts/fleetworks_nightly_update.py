@@ -134,7 +134,10 @@ def write_candidate(directory, bundle, companion_archives, target, version, revi
     """Emit a separate candidate beside the unchanged bootstrap artifacts."""
     directory.mkdir()
     core = directory / archive_name("venture", target, version)
-    candidate._zip_app(bundle, core, include_root=target in DARWIN_NATIVE_TARGETS)
+    # BBK and Vigil are already compressed. Store only these exact catalog
+    # members verbatim, leaving executables and other resources compressed.
+    companion_archives = tuple(companion_archives)
+    candidate._zip_app(bundle, core, include_root=target in DARWIN_NATIVE_TARGETS, stored=companion_archives)
     for path in companion_archives:
         shutil.copyfile(path, directory / path.name)
     packages = [

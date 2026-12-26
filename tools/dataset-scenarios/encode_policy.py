@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -18,7 +19,8 @@ def sampled(index):
     # Keep the same layout and partition. Exercise incomplete samples for
     # small tables and bound the memory of one wide, long-table worker.
     size = max(257, min(original.size, 4097))
-    return original if size == original.size else scenario(index, rows=size)
+    # The row limit does not affect the seeded schema or RNG sequence.
+    return original if size == original.size else replace(original, size=size)
 
 
 def expected_roles(lens, roles, facts):

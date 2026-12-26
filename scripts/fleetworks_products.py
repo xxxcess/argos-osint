@@ -42,16 +42,23 @@ def verify_dependencies(product, listing):
         raise ValueError(f"Invalid {product} dependency graph: {sorted(forbidden & crates)}")
 
 
-def inventory(bundle, product, version):
-    files = {}
+def bundle_files(bundle):
+    """Validate every member even if a consumer needs only part of the payload."""
     for path in sorted(bundle.rglob("*")):
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             raise ValueError("Unsupported bundle member")
         if path.is_file():
-            files[path.relative_to(bundle).as_posix()] = {
-                "owner": product, "version": version, "bytes": path.stat().st_size,
-                "mode": oct(path.stat().st_mode & 0o777), "sha256": candidate.sha256(path),
-            }
+            yield path.relative_to(bundle).as_posix(), path
+
+
+def inventory(bundle, product, version):
+    files = {}
+    for name, path in bundle_files(bundle):
+        info = path.stat()
+        files[name] = {
+            "owner": product, "version": version, "bytes": info.st_size,
+            "mode": oct(info.st_mode & 0o777), "sha256": candidate.sha256(path),
+        }
     return files
 
 

@@ -206,11 +206,13 @@ def write_workstation_manifest(bundle, target, version, revision, pack, librarie
     mac = target in DARWIN_NATIVE_TARGETS
     host = ("Contents/MacOS/" if mac else "bin/") + candidate.COMPANION_BINARY
     resources = Path(candidate._inbox_pack_path(target)).parent.as_posix() + "/"
-    staged = products.inventory(bundle, "venture", version)
-    # The complete installer receipt is generated after outer signing. The
-    # runtime manifest pins only files that are final at this point.
-    files = {name: row["sha256"] for name, row in staged.items()
-             if name == host or name.startswith(resources)}
+    # Hash only the runtime inputs here. The complete installer inventory
+    # still covers every member after outer signing.
+    files, sizes = {}, {}
+    for name, path in products.bundle_files(bundle):
+        if name == host or name.startswith(resources):
+            sizes[name] = path.stat().st_size
+            files[name] = candidate.sha256(path)
     models = {model: resources + candidate.MODEL_RESOURCES[model] for model in candidate.COMPILED_MODELS}
     manifest = {
         "format": candidate.NATIVE_FORMAT, "platform": "macos" if mac else "linux",
@@ -223,7 +225,7 @@ def write_workstation_manifest(bundle, target, version, revision, pack, librarie
         "model_assets": {model: {"relative_path": name, "sha256": files[name]} for model, name in models.items()},
         "inbox_qa_pack": pack, "files": files,
     }
-    candidate._verified_inbox_pack_metadata(manifest, target, {name: row["bytes"] for name, row in staged.items()})
+    candidate._verified_inbox_pack_metadata(manifest, target, sizes)
     destination = bundle / candidate.embedded_manifest_path(target)
     candidate._write_json(destination, manifest)
     destination.chmod(0o644)

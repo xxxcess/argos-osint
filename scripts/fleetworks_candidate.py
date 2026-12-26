@@ -667,7 +667,7 @@ def _validate_resource_tree(resources):
                 raise ValueError(f"Unexpected native resource type: {path.name}")
 
 
-def _zip_app(app, archive, *, include_root=True):
+def _zip_app(app, archive, *, include_root=True, stored=()):
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
         paths = sorted(app.rglob("*"))
         if include_root:
@@ -683,6 +683,8 @@ def _zip_app(app, archive, *, include_root=True):
             if directory:
                 output.writestr(entry, b"")
             else:
+                if path in stored:
+                    entry.compress_type = zipfile.ZIP_STORED
                 with path.open("rb") as source, output.open(entry, "w") as destination:
                     shutil.copyfileobj(source, destination, length=1024 * 1024)
 

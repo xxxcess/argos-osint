@@ -181,6 +181,29 @@ class NightlySuiteTests(unittest.TestCase):
         for name, expected in manifest["files"].items():
             self.assertEqual(candidate.sha256(bundle / name), expected)
 
+    def test_manifest_hashes_only_final_inputs_but_rejects_links_anywhere(self):
+        for target in suite.NATIVE_TARGETS:
+            with self.subTest(target=target):
+                bundle = self.base / target
+                directory = bundle / ("bin" if target == LINUX else "Contents/MacOS")
+                directory.mkdir(parents=True)
+                launcher = directory / suite.candidate.NATIVE_BINARY
+                launcher.write_bytes(b"not signed yet")
+                libraries, pack = self.fixture_workstation(bundle, target, HEAD, self.base)
+                with mock.patch.object(suite.candidate, "sha256", wraps=suite.candidate.sha256) as digest:
+                    suite.write_workstation_manifest(bundle, target, VERSION, HEAD, pack, libraries)
+                self.check_workstation_manifest(bundle, target)
+                name = launcher.relative_to(bundle).as_posix()
+                manifest = json.loads((bundle / suite.candidate.embedded_manifest_path(target)).read_bytes())
+                self.assertNotIn(name, manifest["files"])
+                self.assertCountEqual(digest.call_args_list, [mock.call(bundle / key) for key in manifest["files"]])
+                full = suite.products.inventory(bundle, "venture", VERSION)
+                self.assertEqual(full[name]["sha256"], suite.candidate.sha256(launcher))
+                launcher.unlink()
+                launcher.symlink_to(directory / suite.candidate.COMPANION_BINARY)
+                with self.assertRaisesRegex(ValueError, "Unsupported bundle member"):
+                    suite.write_workstation_manifest(bundle, target, VERSION, HEAD, pack, libraries)
+
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
                          and shutil.which("strip") and shutil.which("readelf"), "Linux x86_64 ELF tools")
     def test_zipapp_install_reinstall_and_integrity(self):
@@ -200,13 +223,16 @@ class NightlySuiteTests(unittest.TestCase):
         with zipfile.ZipFile(updates / rows[0]["signature"]) as core:
             embedded = json.loads(core.read("share/fleetworks/versions.json"))
             self.assertEqual(embedded["products"], {p: self.metadata["products"][p] for p in ("venture", "workstation")})
+            self.assertEqual(core.getinfo(suite.installer.HOST).compress_type, zipfile.ZIP_DEFLATED)
             self.assertEqual(core.read(suite.installer.HOST), b"host")
             self.assertIn(suite.installer.PACK + "bin/fleetworks-assistant-bert", core.namelist())
             self.assertEqual(hashlib.sha256(core.read(suite.installer.NATIVE_MANIFEST)).hexdigest(),
                              receipt["files"][suite.installer.NATIVE_MANIFEST]["sha256"])
             for row in rows[1:]:
                 name = row["signature"]
-                self.assertEqual(core.read("share/fleetworks/catalog/" + name), (updates / name).read_bytes())
+                entry = core.getinfo("share/fleetworks/catalog/" + name)
+                self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(core.read(entry), (updates / name).read_bytes())
                 with zipfile.ZipFile(updates / name) as companion:
                     embedded = json.loads(companion.read("share/fleetworks/versions.json"))
                     self.assertEqual(embedded["products"], {row["product"]: self.metadata["products"][row["product"]]})
@@ -303,5 +329,11 @@ class NightlySuiteTests(unittest.TestCase):
             self.assertIsNone(receipt["notarized_team"])
             packages, _ = suite.update.verify_candidate(updates, target, VERSION, HEAD, exact=True)
             self.assertEqual([row["product"] for row in packages], list(suite.update.PRODUCTS))
+            with zipfile.ZipFile(updates / packages[0]["signature"]) as core:
+                for row in packages[1:]:
+                    name = row["signature"]
+                    entry = core.getinfo("Venture.app/Contents/Resources/catalog/" + name)
+                    self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(core.read(entry), (updates / name).read_bytes())
             with self.assertRaisesRegex(ValueError, "notarization"):
                 suite.update.verify_candidate(updates, target, VERSION, HEAD, team="A1B2C3D4E5")

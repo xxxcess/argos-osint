@@ -17,6 +17,9 @@ on:
       - 'apps/fleetworks-vigil/src/view/**'
 permissions:
   contents: read
+concurrency:
+  group: adaptive-intelligence-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"

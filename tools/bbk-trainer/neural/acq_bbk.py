@@ -47,7 +47,10 @@ def reopen(prob, pending):
     return expected > charge
 
 
-def collect(pool, model, rank, back, seed, arm, path):
+def collect(pool, model, rank, back, seed, arm, path, router=None):
+    from learn_bbk import reserve
+
+    reserved = 0
     start = time.process_time_ns()
     wall = time.perf_counter_ns()
     episodes = [s.new_episode() for s in pool]
@@ -89,20 +92,38 @@ def collect(pool, model, rank, back, seed, arm, path):
         push(i)
     limit = round(capacity * 0.75)
     while heap and spent < limit:
-        _, _, i = heapq.heappop(heap)
+        special = (
+            reserve(heap, visible, stats)
+            if arm in ("reserve", "combined") and (spent + 1) % 10 == 0
+            else None
+        )
+        if special is None:
+            _, _, i = heapq.heappop(heap)
+        else:
+            pos, probe = special
+            _, _, i = heap.pop(pos)
+            heapq.heapify(heap)
         ep = episodes[i]
         cs = visible[i]
         a = shared_gate(pool[i].domain, cs, history[i], fixed_work=True)
+        if special is not None and a is None:
+            a = probe
+            reserved += 1
         scores = stats[i]
-        if arm == "fixed75" or (
-            arm in ("hybrid", "priced") and a is None and escalate(scores.values())
+        learned_call = (
+            arm in ("learned", "combined") and a is None and router.buy(cs, scores)
+        )
+        if (
+            learned_call
+            or arm == "fixed75"
+            or (arm in ("hybrid", "priced") and a is None and escalate(scores.values()))
         ):
             scores, states[i] = c.public_rank(
                 rank,
                 c.SPECS["moe"],
                 cs,
                 history[i],
-                states[i],
+                None if learned_call else states[i],
                 b.observation_frame,
                 back,
             )
@@ -118,7 +139,7 @@ def collect(pool, model, rank, back, seed, arm, path):
             memory[i].add(a, float(hit), hit)
             probes += 1
         spent += 1
-        if arm == "priced" and not ep.done:
+        if arm in ("priced", "learned", "reserve", "combined") and not ep.done:
             remaining = [p for k, p in stats[i].items() if k != a]
             if spent == limit or not reopen(
                 remaining, any(q.action_id == WAIT for q in cs)
@@ -149,6 +170,7 @@ def collect(pool, model, rank, back, seed, arm, path):
         rank_calls=calls,
         screens=screens,
         declines=declines,
+        reserved=reserved,
         cpu_ns=cpu + io,
         wall_ns=elapsed + wait,
         io_ns=io,
@@ -160,6 +182,8 @@ def collect(pool, model, rank, back, seed, arm, path):
 
 
 def run(args):
+    from learn_bbk import Router
+
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     assert (
@@ -169,14 +193,15 @@ def run(args):
     back = b.load_checkpoint(args.base, b.COMBINED_VARIANT).eval().requires_grad_(False)
     model = Allocator.load(args.model)
     args.out.mkdir(parents=True, exist_ok=True)
-    for rep in [args.rep]:
+    for rep in (range(8) if args.rep is None else [args.rep]):
         seed = 311000 + rep * 100
         train = cases("train", seed, 16)
         sets = {
             "fresh": cases("heldout", 812100 + rep * 2, 10),
             "shift": cases("heldout", 812101 + rep * 2, 10, shifted=True),
         }
-        assert_disjoint(train, cases("train", 811031, 64), *sets.values())
+        fit = cases("train", 984000 + rep, 10) if args.learn else ()
+        assert_disjoint(train, cases("train", 811031, 64), fit, *sets.values())
         rows = []
         for domain in DOMAINS:
             if args.cache:
@@ -196,18 +221,38 @@ def run(args):
                     seed=seed,
                 )
                 rank, _ = c.fit_rank(tr, c.SPECS["moe"], seed)
-            work = [
-                (panel, arm)
-                for panel in sets
-                for arm in ("fixed75", "stat", "hybrid", "priced")
-            ]
+            router = None
+            arms = ("fixed75", "stat", "hybrid", "priced")
+            if args.learn:
+                arms = ("fixed75", "stat", "learned", "reserve", "combined")
+                start = time.process_time_ns()
+                router = Router.fit(
+                    [s for s in fit if s.domain == domain], model, rank, back
+                )
+                fit_cpu = time.process_time_ns() - start
+                dest = args.out / f"router-{rep}-{domain}.json"
+                router.save(dest)
+            work = [(panel, arm) for panel in sets for arm in arms]
             random.Random(seed).shuffle(work)
             with tempfile.TemporaryDirectory(dir=args.out) as temp:
                 for panel, arm in work:
                     pool = [s for s in sets[panel] if s.domain == domain]
                     row = collect(
-                        pool, model, rank, back, seed, arm, Path(temp) / "evidence"
+                        pool,
+                        model,
+                        rank,
+                        back,
+                        seed,
+                        arm,
+                        Path(temp) / "evidence",
+                        router,
                     )
+                    if arm in ("learned", "combined"):
+                        row.update(
+                            fit_cpu_ns=fit_cpu,
+                            model_bytes=dest.stat().st_size,
+                            fit_examples=router.examples,
+                        )
                     rows.append(dict(row, domain=domain, rep=rep, panel=panel))
             print(rep, domain, flush=True)
         (args.out / f"bbk{rep}.json").write_text(json.dumps(rows))
@@ -217,5 +262,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for name in ("base", "model", "out", "cache"):
         p.add_argument("--" + name, type=Path, required=name != "cache")
-    p.add_argument("--rep", type=int, choices=range(8), required=True)
+    p.add_argument("--rep", type=int, choices=range(8))
+    p.add_argument("--learn", action="store_true")
     run(p.parse_args())

@@ -101,8 +101,17 @@ pub(crate) struct ProductModal {
     opener: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunView {
+    Analysis,
+    Execution,
+    Results,
+}
+
 #[derive(Default)]
 pub(crate) struct AnalysisState {
+    /// A local display preference pinned to the job that was inspected.
+    pub(crate) run_view: Option<(String, RunView)>,
     pub(crate) builds: product_build::ProductBuilds,
     pub(crate) exploration: Option<exploration::Exploration>,
     exploration_generation: u64,
@@ -3106,6 +3115,29 @@ mod tests {
     }
 
     #[test]
+    fn run_disclosures_share_a_single_slot_and_never_submit_work() {
+        for (scene, size) in [
+            ("studio-delivery", (1280.0, 800.0)),
+            ("exploration-verify", (1280.0, 800.0)),
+            ("studio-delivery", (640.0, 480.0)),
+        ] {
+            let mut view = runtime(scene, size);
+            assert!(view.find("live-analysis-body").is_none());
+            assert!(view.find("live-analysis").is_none());
+            press(&mut view, "live-trace");
+            for key in ["live-analysis", "live-execution", "live-results"] {
+                press(&mut view, key);
+                let body = format!("{key}-body");
+                assert!(view.find(&body).is_some());
+                assert!(view.state.analysis.last_request.is_none());
+            }
+            press(&mut view, "live-trace");
+            assert_eq!(view.state.analysis.run_view, None);
+            assert!(view.state.analysis.last_request.is_none());
+        }
+    }
+
+    #[test]
     fn studio_completed_run_shows_planning_sample_and_verification_coverage() {
         let mut runtime = runtime("studio-delivery", (640.0, 480.0));
         let reason = "Ranked from a stable 256-row sample of 48000 profiled records. 256 of 256 evaluated records have usable values for the selected roles.";
@@ -3543,6 +3575,85 @@ mod tests {
                 }),
                 "the chart should begin within the initial result viewport at {size:?}"
             );
+        }
+    }
+
+    #[test]
+    fn product_workbench_preserves_scope_until_an_explicit_finding_change() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut state = crate::tests::registered_fixture();
+            let csv = include_str!("../../../tools/dataset-evaluation/snapshots/weather.csv");
+            assert!(state.seed_weather_fixture("overview", csv));
+            let mut view = rune::Runtime::new(
+                state,
+                crate::app::view,
+                size,
+                rune::Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            view.frame(0.0);
+            view.frame(0.1);
+            let scope = view.state.analysis.scope.clone();
+            press(&mut view, "analysis-products-atlas-open");
+            press(&mut view, "analysis-atlas-mark-2");
+            press(&mut view, "analysis-product-next");
+            assert_eq!(
+                view.state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .studio
+                    .product_cursor,
+                3
+            );
+            assert_eq!(
+                view.elements()
+                    .iter()
+                    .filter(|el| el.key.as_deref() == Some("analysis-product-selection"))
+                    .count(),
+                1
+            );
+            press(&mut view, "analysis-product-expand");
+            assert!(view.find("analysis-product-evidence").is_none());
+            press(&mut view, "analysis-products-pulse");
+            assert!(view.find("analysis-product-evidence").is_some());
+            press(&mut view, "analysis-pulse-mark-6");
+            assert_eq!(
+                view.state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .studio
+                    .product_cursor,
+                6
+            );
+            press(&mut view, "analysis-products-frontier");
+            press(&mut view, "analysis-frontier-field-1");
+            assert_eq!(
+                view.state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .studio
+                    .product_cursor,
+                1
+            );
+            press(&mut view, "analysis-products-synthesis");
+            press(&mut view, "analysis-product-chapter-2");
+            let e = view.state.analysis.exploration.as_ref().unwrap();
+            assert_eq!(e.review_step, 0);
+            assert_eq!(e.studio.product_cursor, 0);
+            press(&mut view, "analysis-product-open-2");
+            let e = view.state.analysis.exploration.as_ref().unwrap();
+            assert_eq!(e.review_step, 2);
+            assert_eq!(e.studio.product_family, None);
+            assert_eq!(view.state.analysis.scope, scope);
+            assert!(view.state.analysis.last_request.is_none());
         }
     }
 

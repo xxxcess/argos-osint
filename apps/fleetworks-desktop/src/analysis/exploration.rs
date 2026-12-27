@@ -172,6 +172,10 @@ pub(crate) enum ProductFamily {
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) product_overview: bool,
+    pub(crate) product_chapter: usize,
+    pub(crate) product_cursor: usize,
+    pub(crate) product_expanded: bool,
     pub(crate) product_family: Option<ProductFamily>,
     pub(crate) frontier_choice: Option<Lens>,
     pub(crate) frontier_shadow: bool,
@@ -205,6 +209,8 @@ pub(crate) struct StudioView {
 
 impl StudioView {
     fn reset_finding(&mut self) {
+        self.product_cursor = 0;
+        self.product_chapter = 0;
         self.guide = Default::default();
         self.lesson = StudioLesson::Result;
         self.reviewing_frontier = false;

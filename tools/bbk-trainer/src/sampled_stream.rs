@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use super::{recommendation, verify, verify_diagnosed, Checkpoint, Model, VerificationDiagnostic};
 use crate::analysis::deep_sets::{DeepSetsPolicy, MAX_ARTIFACT_BYTES};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Table {
     id: usize,
@@ -157,8 +157,82 @@ fn profile_table(table: Table) -> Result<(DatasetRef, Checkpoint, Vec<AnalysisRo
     Ok((data, profile, source))
 }
 
-fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
+// The Embedded selector consumes its checkpoint. Rebuild it from the identical
+// anonymous table for each budget, keeping all labels out of this process.
+fn embedded_choice(
+    table: &Table,
+    profile: &Checkpoint,
+    policy: &DeepSetsPolicy,
+    limit: crate::analysis::ProposalLimit,
+    winner: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    use fleetworks_contracts::analysis::SelectionProducer;
+
+    let (data, replay, source) = profile_table(table.clone())?;
+    let Some((plan, context)) = super::continuation::select_exploration(
+        replay,
+        &profile.scope,
+        "Offline".into(),
+        Some(policy),
+        limit,
+        None,
+    )?
+    else {
+        ensure!(winner.is_null(), "Embedded dropped a sampled winner");
+        return Ok(serde_json::Value::Null);
+    };
+    let producer = context
+        .selection_receipt
+        .ok_or_else(|| anyhow::anyhow!("missing Embedded receipt"))?
+        .producer;
+    let config = &plan.config;
+    let candidate_id = recommendation::candidate_id(profile, config);
+    if producer == SelectionProducer::NeuralPolicy {
+        ensure!(
+            winner["candidate_id"] == candidate_id,
+            "Embedded selected a different candidate"
+        );
+        return Ok(
+            json!({"producer": producer, "candidate_id": candidate_id, "lens": config.lens}),
+        );
+    }
+    ensure!(
+        winner.is_null() && producer == SelectionProducer::DeterministicRule,
+        "unexpected Embedded selection"
+    );
+    // Only these two tasks have labels and a matching offline verifier.
+    let verified = if matches!(
+        config.lens,
+        Lens::ChangeInvestigation | Lens::EntityLinkReview
+    ) {
+        Some(verify(&data, &source, config)?)
+    } else {
+        None
+    };
+    let fields = config
+        .scope
+        .fields
+        .iter()
+        .map(|name| {
+            data.fields
+                .iter()
+                .position(|field| field == name)
+                .ok_or_else(|| anyhow::anyhow!("unknown rule field"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
+        "producer": producer, "candidate_id": candidate_id, "lens": config.lens,
+        "fields": fields, "verified": verified,
+    }))
+}
+
+fn compare_table(
+    table: Table,
+    model: &Model,
+    audit: Option<&DeepSetsPolicy>,
+) -> Result<serde_json::Value> {
     let id = table.id;
+    let replay = audit.map(|policy| (table.clone(), policy));
     let (data, profile, source) = profile_table(table)?;
     let mut candidates = Vec::new();
     let mut primary_winner = None;
@@ -237,10 +311,13 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
         ));
     }
 
-    // No verification outcome may influence ranking. Verify at most two
-    // distinct winners. Never retry a failed result with a lower-ranked plan.
+    // Freeze decisions before grading. Only the opt-in audit verifies losers.
+    // Never retry a failed result with a lower-ranked plan.
     for (index, (record, plan)) in candidates.iter_mut().enumerate() {
-        if Some(index) == primary_winner || Some(index) == expanded_winner {
+        if Some(index) == primary_winner
+            || Some(index) == expanded_winner
+            || (audit.is_some() && plan.is_some())
+        {
             let plan = plan
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("invalid selection"))?;
@@ -248,22 +325,34 @@ fn compare_table(table: Table, model: &Model) -> Result<serde_json::Value> {
         }
     }
     let records: Vec<_> = candidates.into_iter().map(|(record, _)| record).collect();
-    Ok(json!({
+    let mut result = json!({
         "schema": "sampled-field-comparison-v1",
         "id": id,
         "model": model.artifact_identity(),
         "primary": primary_winner.map(|i| &records[i]),
         "expanded": expanded_winner.map(|i| &records[i]),
         "candidates": records,
-    }))
+    });
+    if let Some((table, policy)) = replay {
+        use crate::analysis::ProposalLimit;
+        result["embedded"] = json!({
+            "k1": embedded_choice(&table, &profile, policy, ProposalLimit::One, &result["primary"])?,
+            "k3": embedded_choice(&table, &profile, policy, ProposalLimit::Three, &result["expanded"])?,
+        });
+    }
+    Ok(result)
 }
 
-pub(crate) fn compare_fields(path: &Path) -> Result<()> {
+pub(crate) fn compare_fields(path: &Path, audit_selection: bool) -> Result<()> {
     let policy = load(path)?;
     let model = policy.sampled().expect("installed by load");
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
-        let record = compare_table(serde_json::from_str(&line?)?, model)?;
+        let record = compare_table(
+            serde_json::from_str(&line?)?,
+            model,
+            audit_selection.then_some(&policy),
+        )?;
         serde_json::to_writer(&mut out, &record)?;
         writeln!(out)?;
     }
@@ -420,7 +509,7 @@ mod tests {
             "../../../services/api-host/models/analysis-sampled.json"
         ))
         .unwrap();
-        let comparison = compare_table(table(), &model).unwrap();
+        let comparison = compare_table(table(), &model, None).unwrap();
         let (baseline, _) = process(table(), Some(&model), false).unwrap();
         let measures: Vec<_> = comparison["candidates"]
             .as_array()
@@ -452,7 +541,7 @@ mod tests {
         }
         assert!(!comparison.to_string().contains("site-"));
         assert!(!comparison.to_string().contains("volume"));
-        assert_eq!(comparison, compare_table(table(), &model).unwrap());
+        assert_eq!(comparison, compare_table(table(), &model, None).unwrap());
     }
 
     #[test]
@@ -468,7 +557,7 @@ mod tests {
             "../../../services/api-host/models/analysis-sampled.json"
         ))
         .unwrap();
-        let paired = compare_table(data(), &model).unwrap();
+        let paired = compare_table(data(), &model, None).unwrap();
         assert_eq!(paired["primary"]["fields"], json!([0, 1]));
         assert_eq!(paired["primary"]["verified"], true);
         assert_eq!(paired["primary"], paired["expanded"]);
@@ -496,6 +585,49 @@ mod tests {
         assert!(process(malformed, None, true).is_err());
     }
     #[test]
+    fn audit_replays_both_budgets_without_changing_or_exposing_inputs() {
+        let mut policy = DeepSetsPolicy::from_json(include_bytes!(
+            "../../../services/api-host/models/analysis-deep-sets.json"
+        ))
+        .unwrap();
+        policy
+            .install_sampled(include_bytes!(
+                "../../../services/api-host/models/analysis-sampled.json"
+            ))
+            .unwrap();
+        let model = policy.sampled().unwrap();
+        let mut table = Table {
+            id: 7,
+            fields: vec!["private_id".into(), "private_token".into()],
+            rows: (0..300)
+                .map(|i| vec![format!("private-A{}", i / 3), format!("private-B{}", i / 3)])
+                .collect(),
+        };
+        for expected in ["neural_policy", "deterministic_rule"] {
+            let base = compare_table(table.clone(), model, None).unwrap();
+            assert!(base.get("embedded").is_none());
+            let audit = compare_table(table.clone(), model, Some(&policy)).unwrap();
+            for key in ["primary", "expanded"] {
+                assert_eq!(audit[key], base[key]);
+            }
+            for key in ["k1", "k3"] {
+                assert_eq!(audit["embedded"][key]["producer"], expected);
+            }
+            assert!(!audit.to_string().contains("private"));
+            table.fields.push("private_note".into());
+            table.rows = (0..300)
+                .map(|i| {
+                    vec![
+                        format!("private-U{i:04}"),
+                        format!("private-T{i:04}"),
+                        format!("private-note-{}", i % 5),
+                    ]
+                })
+                .collect();
+        }
+    }
+
+    #[test]
     fn no_configuration_skips_inference_and_verification() {
         let table = || Table {
             id: 0,
@@ -506,7 +638,7 @@ mod tests {
             "../../../services/api-host/models/analysis-sampled.json"
         ))
         .unwrap();
-        let empty = compare_table(table(), &model).unwrap();
+        let empty = compare_table(table(), &model, None).unwrap();
         assert!(empty["primary"].is_null() && empty["expanded"].is_null());
         assert_eq!(empty["candidates"], json!([]));
         let (encoded, _) = process(table(), None, false).unwrap();
@@ -610,7 +742,7 @@ mod tests {
         .unwrap();
         let k3_sidecar = k3_sidecar.unwrap();
         let k3_candidates = k3_sidecar["selection"]["candidates"].as_array().unwrap();
-        let comparison = compare_table(table(), &model).unwrap();
+        let comparison = compare_table(table(), &model, None).unwrap();
         let compared = comparison["candidates"].as_array().unwrap();
         assert_eq!(k3_candidates.len(), 3);
         assert_eq!(compared.len(), 3);

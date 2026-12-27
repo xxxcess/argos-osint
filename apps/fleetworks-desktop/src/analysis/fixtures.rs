@@ -984,6 +984,15 @@ impl State {
                         ));
                     }
                 }
+                if scene == "explore" && stage == Stage::Analyze {
+                    receipt.rows_read = 3_072;
+                    receipt.rows_total = Some(profile.rows_profiled);
+                    receipt.coverage = Some(AnalysisCoverage::new(
+                        CoverageMethod::Sample,
+                        3_072,
+                        Some(profile.rows_profiled),
+                    ));
+                }
                 if scene == "verify" && stage == Stage::Verify {
                     receipt.rows_read = profile.rows_profiled / 2;
                     receipt.rows_total = Some(profile.rows_profiled);
@@ -1032,6 +1041,28 @@ impl State {
                 },
                 reason.to_owned(),
             );
+            if scene == "explore" {
+                use fleetworks_contracts::analysis::{
+                    SelectionCounts, SelectionFunnel, SelectionProducer, SelectionReceipt,
+                    SelectionStage,
+                };
+                // Synthetic provenance for the native execution disclosure only.
+                let mut receipt = SelectionReceipt::new(SelectionProducer::NeuralPolicy);
+                receipt.model_stage = Some(SelectionStage::Selected);
+                receipt.model_funnel = Some(SelectionFunnel::new(
+                    SelectionCounts {
+                        configurations: 12,
+                        plans: 8,
+                        observations: 6,
+                        score_calls: 1,
+                        scores: 6,
+                        above_threshold: 3,
+                    },
+                    256,
+                    "fixture-v1".to_owned(),
+                ));
+                context.selection_receipt = Some(receipt);
+            }
             if numeric {
                 use fleetworks_contracts::analysis::{FieldHistogram, PairGrid};
                 exploration.studio.profile_field = 1;

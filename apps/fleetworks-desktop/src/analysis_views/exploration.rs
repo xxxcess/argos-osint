@@ -521,8 +521,23 @@ fn progress(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    let activity = if exploration.viewing_guided_history()
+        || exploration.read_error.is_some()
+        || exploration.review_phase.is_some()
+    {
+        None
+    } else {
+        super::live::panel(
+            state,
+            &snapshot.run,
+            snapshot.context.selection_receipt.as_ref(),
+            preferences,
+            kit,
+        )
+    };
     if guided::active(exploration, snapshot) {
-        return guided::render(state, exploration, snapshot, width, preferences, kit);
+        return guided::render(state, exploration, snapshot, width, preferences, kit)
+            .children(activity);
     }
     let run = &snapshot.run;
     let historical = exploration.viewing_guided_history();
@@ -957,6 +972,11 @@ fn progress(
         }
     })
     .build(kit, preferences, None);
+    let (in_flow, after) = if width < 800.0 || selected == Phase::Ingest {
+        (None, activity)
+    } else {
+        (activity, None)
+    };
     rune::col()
         .w_full()
         .min_w(0.0)
@@ -981,6 +1001,7 @@ fn progress(
                 .children((width >= 700.0).then_some(focus_action))
         }))
         .children(overflow)
+        .children(in_flow)
         .children(terminal_reason.map(|reason| line(reason, kit).role("alert").wrap_anywhere()))
         .children(
             (!published && !crate::analysis::active(run))
@@ -1010,6 +1031,7 @@ fn progress(
             }),
         )
         .child(workspace)
+        .children(after)
 }
 
 fn return_action(

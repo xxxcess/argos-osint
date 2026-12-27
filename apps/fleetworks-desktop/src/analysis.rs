@@ -3547,6 +3547,78 @@ mod tests {
     }
 
     #[test]
+    fn product_workbench_preserves_scope_until_an_explicit_finding_change() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut state = crate::tests::registered_fixture();
+            let csv = include_str!("../../../tools/dataset-evaluation/snapshots/weather.csv");
+            assert!(state.seed_weather_fixture("overview", csv));
+            let mut view = rune::Runtime::new(
+                state,
+                crate::app::view,
+                size,
+                rune::Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            view.frame(0.0);
+            view.frame(0.1);
+            let scope = view.state.analysis.scope.clone();
+            press(&mut view, "analysis-products-atlas-open");
+            press(&mut view, "analysis-atlas-mark-2");
+            press(&mut view, "analysis-product-next");
+            assert_eq!(
+                view.state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .studio
+                    .product_cursor,
+                3
+            );
+            press(&mut view, "analysis-product-expand");
+            assert!(view.find("analysis-product-evidence").is_none());
+            press(&mut view, "analysis-products-pulse");
+            assert!(view.find("analysis-product-evidence").is_some());
+            press(&mut view, "analysis-pulse-mark-6");
+            assert_eq!(
+                view.state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .studio
+                    .product_cursor,
+                6
+            );
+            press(&mut view, "analysis-products-frontier");
+            press(&mut view, "analysis-frontier-field-1");
+            assert_eq!(
+                view.state
+                    .analysis
+                    .exploration
+                    .as_ref()
+                    .unwrap()
+                    .studio
+                    .product_cursor,
+                1
+            );
+            press(&mut view, "analysis-products-synthesis");
+            press(&mut view, "analysis-product-chapter-2");
+            let e = view.state.analysis.exploration.as_ref().unwrap();
+            assert_eq!(e.review_step, 0);
+            assert_eq!(e.studio.product_cursor, 0);
+            press(&mut view, "analysis-product-open-2");
+            let e = view.state.analysis.exploration.as_ref().unwrap();
+            assert_eq!(e.review_step, 2);
+            assert_eq!(e.studio.product_family, None);
+            assert_eq!(view.state.analysis.scope, scope);
+            assert!(view.state.analysis.last_request.is_none());
+        }
+    }
+
+    #[test]
     fn product_tabs_preserve_primary_and_review_does_not_start_a_job() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("studio-delivery", size);

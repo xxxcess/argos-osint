@@ -640,6 +640,7 @@ fn progress(
                 &candidates,
                 step,
                 visual_width,
+                (width - 12.0).clamp(220.0, 1400.0),
                 sidebar,
                 exploration,
                 lens_focus.as_deref(),
@@ -1529,6 +1530,7 @@ fn finding_step(
     candidates: &[(usize, &Finding)],
     step: usize,
     width: f32,
+    product_width: f32,
     sidebar: bool,
     exploration: &Exploration,
     lens_focus: Option<&str>,
@@ -1541,25 +1543,31 @@ fn finding_step(
         .gap(if width < 540.0 { 6.0 } else { 10.0 })
         .w_full()
         .min_w(0.0);
-    let family = view.product_family.filter(|_| {
-        phase == Phase::Publish
-            && view.lesson == StudioLesson::Result
-            && view.evidence_opener.is_none()
-            && published_snapshot(snapshot)
-    });
-    if let Some(product) = family {
+    let showing_product = (view.product_overview || view.product_family.is_some())
+        && phase == Phase::Publish
+        && view.lesson == StudioLesson::Result
+        && view.evidence_opener.is_none()
+        && published_snapshot(snapshot);
+    if showing_product {
         content = content.child(products::view(
-            product,
             state,
             exploration,
             snapshot,
             candidates,
             step,
-            sidebar,
-            width,
+            product_width,
             preferences,
             kit,
         ));
+        if view.focus || view.product_expanded {
+            return content;
+        }
+        if let Some((index, _)) = candidates.get(step) {
+            content = content.child(section_name(
+                format!("Primary finding · {}", index + 1),
+                kit,
+            ));
+        }
     }
     let Some(chapter) = crate::presentation::Chapter::at(candidates, step) else {
         let label = match run.status {
@@ -1670,7 +1678,7 @@ fn finding_step(
         }
         content = content.children(comparison);
         if !combined {
-            let wide = family.is_some() && width >= 780.0;
+            let wide = showing_product && width >= 780.0;
             let visual = finding_visual(
                 snapshot,
                 phase,
@@ -1695,7 +1703,7 @@ fn finding_step(
     // A saved-evidence modal temporarily collapses the underlying inspector.
     // Keep related views out of that layout until the inspector itself closes.
     if matches!(phase, Phase::Explore | Phase::Publish)
-        && family.is_none()
+        && !showing_product
         && !view.combine_fields
         && view.evidence_opener.is_none()
         && view.filter.is_none()

@@ -59,3 +59,46 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/vigil"
           "$RUNNER_TEMP/vigil/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
           "$RUNNER_TEMP/vigil/bin/python" -m unittest discover -s tools/watch-trainer -v
+
+
+  vigil-open-gate:
+    name: Vigil open-simulation matched gate and retained-history screens
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Fit matched rank and binary WAIT controls on frozen seeds
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m venv "$RUNNER_TEMP/vigil"
+          "$RUNNER_TEMP/vigil/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
+          mkdir "$RUNNER_TEMP/open-gate"
+          echo "$SOURCE" > "$RUNNER_TEMP/open-gate/revision.txt"
+          "$RUNNER_TEMP/vigil/bin/python" tools/watch-trainer/history_comparison.py --dense > "$RUNNER_TEMP/open-gate/dense.json"
+          "$RUNNER_TEMP/vigil/bin/python" tools/watch-trainer/history_comparison.py --five-seeds > "$RUNNER_TEMP/open-gate/history.json"
+          "$RUNNER_TEMP/vigil/bin/python" tools/watch-trainer/qualification_experiment.py --out "$RUNNER_TEMP/open-gate/qualification.json"
+          jq '{all_qualified,qualified_seeds,native_qualified,release_qualified}' "$RUNNER_TEMP/open-gate/qualification.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve exact-head open simulation evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Fleetworks-Vigil-open-gate-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/open-gate/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Enforce all open development screens, not native or release qualification
+        run: |
+          set -euo pipefail
+          jq -e '
+            .all_qualified == true and (.fit_seeds|length) == 15 and
+            (.qualified_seeds|length) == 15 and all(.seed_runs[]; .qualified == true) and
+            .native_qualified == false and .release_qualified == false
+          ' "$RUNNER_TEMP/open-gate/qualification.json"
+          jq -e '.budget_bytes == 65536 and all(.scenarios[]; .peak_retained_bytes <= 65536)' "$RUNNER_TEMP/open-gate/dense.json"

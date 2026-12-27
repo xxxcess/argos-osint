@@ -101,8 +101,17 @@ pub(crate) struct ProductModal {
     opener: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunView {
+    Analysis,
+    Execution,
+    Results,
+}
+
 #[derive(Default)]
 pub(crate) struct AnalysisState {
+    /// A local display preference pinned to the job that was inspected.
+    pub(crate) run_view: Option<(String, RunView)>,
     pub(crate) builds: product_build::ProductBuilds,
     pub(crate) exploration: Option<exploration::Exploration>,
     exploration_generation: u64,
@@ -3103,6 +3112,29 @@ mod tests {
         assert!(runtime
             .find("analysis-exploration-receipt-Verify")
             .is_some());
+    }
+
+    #[test]
+    fn run_disclosures_share_a_single_slot_and_never_submit_work() {
+        for (scene, size) in [
+            ("studio-delivery", (1280.0, 800.0)),
+            ("exploration-verify", (1280.0, 800.0)),
+            ("studio-delivery", (640.0, 480.0)),
+        ] {
+            let mut view = runtime(scene, size);
+            assert!(view.find("live-analysis-body").is_none());
+            assert!(view.find("live-analysis").is_none());
+            press(&mut view, "live-trace");
+            for key in ["live-analysis", "live-execution", "live-results"] {
+                press(&mut view, key);
+                let body = format!("{key}-body");
+                assert!(view.find(&body).is_some());
+                assert!(view.state.analysis.last_request.is_none());
+            }
+            press(&mut view, "live-trace");
+            assert_eq!(view.state.analysis.run_view, None);
+            assert!(view.state.analysis.last_request.is_none());
+        }
     }
 
     #[test]

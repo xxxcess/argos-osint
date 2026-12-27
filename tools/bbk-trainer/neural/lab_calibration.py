@@ -11,6 +11,7 @@ import math
 import random
 
 from labs_scenarios import DOMAINS, FEATURE_DIM, KINDS, STOP, WAIT
+from lab_decisions import cue
 
 FIT_SEED = 580291
 FIT_EPOCHS = 16
@@ -152,6 +153,26 @@ class BinaryModel:
                 "calibration_intercept": self.calibration_intercept}
 
 
+def fit_platt(values):
+    """Monotone probability calibration on reserved scalar logit/label pairs."""
+    if not values or any(not math.isfinite(z) or y not in (0,1) for z,y in values):
+        raise ValueError("invalid calibration sample")
+    cn = len(values); cm = sum(z for z,_ in values)/cn
+    cs = max(.25, math.sqrt(sum((z-cm)**2 for z,_ in values)/cn))
+    crows = [((z-cm)/cs,y) for z,y in values]
+    slope, intercept = cs, cm
+    for _ in range(CALIBRATION_EPOCHS):
+        g1,g2 = 0.,0.
+        for z,y in crows:
+            error = _sigmoid(slope*z + intercept)-y
+            g1 += error*z; g2 += error
+        # Preserve score ordering (nonnegative slope), except ties.
+        slope = max(0.001, slope - .15*(g1/cn+.0001*slope))
+        intercept -= .15*g2/cn
+    a = slope/cs; b = intercept - a*cm
+    return a, b
+
+
 def _fit_binary(rows, calibration):
     if not rows or not calibration:
         raise ValueError("missing training/calibration rows")
@@ -179,19 +200,8 @@ def _fit_binary(rows, calibration):
     # Platt calibration fits only slope/intercept on a separate episode split.
     # Standardized logits keep the fixed gradient steps numerically bounded.
     values = [(fitted.logit(x),y) for x,y in calibration]
-    cn = len(values); cm = sum(z for z,_ in values)/cn
-    cs = max(.25, math.sqrt(sum((z-cm)**2 for z,_ in values)/cn))
-    crows = [((z-cm)/cs,y) for z,y in values]
-    slope, intercept = cs, cm
-    for _ in range(CALIBRATION_EPOCHS):
-        g1,g2 = 0.,0.
-        for z,y in crows:
-            error = _sigmoid(slope*z + intercept)-y
-            g1 += error*z; g2 += error
-        # Preserve score ordering (nonnegative slope), except ties.
-        slope = max(0.001, slope - .15*(g1/cn+.0001*slope))
-        intercept -= .15*g2/cn
-    a = slope/cs; b = intercept - a*cm
+    cn = len(values)
+    a,b = fit_platt(values)
     model = BinaryModel(mean,scale,tuple(w),a,b)
     raw,cal = [],[]
     for x,y in calibration:
@@ -256,6 +266,65 @@ def _identity(s):
     return hashlib.sha256(repr((s.domain,s.budget,s._items)).encode()).hexdigest()
 
 
+def _null_features(domain, candidates, history, pred):
+    """Within-episode probability and relative-contrast features for null detection.
+
+    Avoids raw level means that shift under global cue attenuation while
+    retaining calibrated hit/opportunity summaries and public receipt ratios.
+    """
+    probs = sorted(pred["plain_calibrated"].values(), reverse=True)
+    gprobs = sorted(pred["graph_calibrated"].values(), reverse=True)
+    p1 = probs[0] if probs else 0.
+    p2 = probs[1] if len(probs) > 1 else 0.
+    p_sum = sum(probs)
+    p_any = 1. - math.prod(1. - p for p in probs) if probs else 0.
+    g1 = gprobs[0] if gprobs else 0.
+    g2 = gprobs[1] if len(gprobs) > 1 else 0.
+    g_sum = sum(gprobs)
+    hits = sum(1 for aid, hit in history if aid not in (STOP, WAIT) and hit)
+    misses = sum(1 for aid, hit in history if aid not in (STOP, WAIT) and not hit)
+    probes_taken = hits + misses
+    vis = _probes(candidates)
+    cue_vals = sorted((cue(domain, c) for c in vis), reverse=True)
+    c1 = cue_vals[0] if cue_vals else 0.
+    c_med = cue_vals[len(cue_vals) // 2] if cue_vals else 0.
+    c_gap = c1 - c_med
+    rel_gaps = []
+    for axis in range(9):
+        vals = sorted((c.features[axis] for c in vis), reverse=True)
+        rel_gaps.append((vals[0] - vals[len(vals) // 2]) if vals else 0.)
+    n_vis = len(vis) / 10.
+    pending = float(any(c.action_id == WAIT for c in candidates))
+    return (pred["stop_calibrated"], p1, p2, p_sum, p_any, g1, g2, g_sum,
+            c1, c_gap, *rel_gaps, n_vis, pending,
+            hits / (probes_taken + 1.), misses / (probes_taken + 1.),
+            float(hits > 0), float(probes_taken == 0))
+
+
+def _null_rows(scenarios, seed, base_models):
+    """Train-only null-episode rows over the same off-policy rollouts."""
+    buckets = {d: [] for d in DOMAINS}
+    rng = random.Random(seed)
+    for s in scenarios:
+        if s.split != "train":
+            raise ValueError("auxiliary label access is train-only")
+        d = s.domain
+        ep = s.new_episode(); history = []
+        if ep._scenario.split != "train":
+            raise ValueError("auxiliary oracle is train-only")
+        y_null = int(ep._feasible(0, set()) == 0)
+        while not ep.done:
+            candidates = ep.observe()
+            pred = base_models.predict(d, candidates, history)
+            buckets[d].append((_null_features(d, candidates, history, pred), y_null))
+            teacher = ep.oracle_action()
+            choices = [c.action_id for c in candidates if c.action_id != STOP]
+            action = rng.choice(choices) if choices and rng.random() < .35 else teacher
+            result = ep.step(action)
+            history.append((action, result.hit))
+    return buckets
+
+
 @dataclass(frozen=True)
 class AuxiliaryModels:
     heads: dict
@@ -275,6 +344,9 @@ class AuxiliaryModels:
                 result[k+"_calibrated"][c.action_id] = q
         result["stop_raw"], result["stop_calibrated"] = models["stop"].scores(
             _stop_features(candidates,history))
+        if "null" in models:
+            result["null_raw"], result["null_calibrated"] = models["null"].scores(
+                _null_features(domain, candidates, history, result))
         return result
 
     def to_dict(self):
@@ -294,6 +366,11 @@ def fit_auxiliary(train_scenarios, calib_scenarios):
         heads[d] = {}; results[d] = {}
         for k in ("plain","graph","stop"):
             heads[d][k],results[d][k] = _fit_binary(train_rows[d][k],cal_rows[d][k])
+    base_models = AuxiliaryModels(heads)
+    null_train = _null_rows(train, FIT_SEED, base_models)
+    null_cal = _null_rows(cal, FIT_SEED+1, base_models)
+    for d in DOMAINS:
+        heads[d]["null"], results[d]["null"] = _fit_binary(null_train[d], null_cal[d])
     models = AuxiliaryModels(heads)
     report = {"training_trajectories":train_counts,
               "calibration_trajectories":cal_counts,

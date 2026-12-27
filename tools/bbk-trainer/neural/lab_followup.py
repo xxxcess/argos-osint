@@ -20,6 +20,7 @@ from labs_scenarios import DOMAINS, FAMILIES, STOP, WAIT, generate_scenarios
 from two_labs_benchmark import observation_frame, summary, paired, evaluate, sha256, p95
 from lab_calibration import fit_auxiliary, calibration_summary
 from lab_information import fit_forecast
+from lab_decisions import cue, argmax, shared_gate, STOP_OPPORTUNITY, GUARD_MAX_HIT, FIXED_WAIT_CUE
 
 AUX_TRAIN_SEED = 601327
 CALIB_SEED = 740593
@@ -27,16 +28,13 @@ HELDOUT_SEEDS = (1026851, 1203947)
 TRAIN_PER_FAMILY = 30
 CALIB_PER_FAMILY = 12
 TEST_PER_FAMILY = 24
-STOP_OPPORTUNITY = .30
 # The original comparison informed this arm. Use fresh layouts for confirmation.
 CONFIRMATION_SEEDS = (1713623, 2017619)
 GUARDED_POLICIES = ("semantic_native", "domain_cues", "adaptive", "cues_budget",
                     "plain_probability_budget", "plain_probability_guarded")
 GUARDED_CONTRASTS = tuple(("guarded_vs_" + name, "plain_probability_guarded", name)
                           for name in GUARDED_POLICIES[:-1])
-GUARD_MAX_HIT = .10
 MOE_WEIGHT = .35
-FIXED_WAIT_CUE = .54
 POLICIES = (
     "original_moe", "semantic_native", "domain_cues", "adaptive", "systematic", "random",
     "semantic_budget", "semantic_independent_stop_raw", "semantic_independent_stop",
@@ -72,13 +70,6 @@ def cases(domain, split, seed, per_family):
                  for s in generate_scenarios(domain, split, per_family=per_family, seed=seed))
 
 
-def cue(domain, candidate):
-    s, d, link, breadth, novelty, persist, quality, attr, recent, *_ = candidate.features
-    if domain == "kingdoms":
-        return .10*s+.18*d+.20*link+.07*breadth+.13*novelty+.15*persist+.05*quality+.12*attr
-    return .08*s+.15*d+.20*link+.08*breadth+.09*novelty+.17*persist+.06*quality+.11*attr+.06*recent
-
-
 def rank01(scores):
     """Average tied ranks, normalized to [0,1], no logit-scale assumption."""
     out = {}
@@ -88,10 +79,6 @@ def rank01(scores):
         equal = sum(v == value for v in scores.values())
         out[action] = (less + .5*(equal-1))/(n-1) if n > 1 else .5
     return out
-
-
-def argmax(scores):
-    return max(scores, key=lambda a: (scores[a], -a))
 
 
 def memory_input(state, domain, mode):
@@ -129,15 +116,8 @@ def choose(policy, domain, model, auxiliary, forecast, candidates, history, stat
         scores = pred["plain_calibrated"]
         if set(scores) != set(probes):
             raise ValueError("candidate score support differs from legal probes")
-        # Require corroboration before stopping. A buffered arrival, a useful
-        # individual probe or the separate opportunity head can each veto STOP.
-        if WAIT in by_id:
-            if max(cue(domain, c) for c in probes.values()) < FIXED_WAIT_CUE:
-                return WAIT, state
-        elif (pred["stop_calibrated"] < STOP_OPPORTUNITY
-              and max(scores.values()) < GUARD_MAX_HIT):
-            return STOP, state
-        return argmax(scores), state
+        gated = shared_gate(domain, candidates, history, auxiliary, pred=pred)
+        return (gated if gated is not None else argmax(scores)), state
     raw_stop = policy in ("semantic_independent_stop_raw", "combined_raw")
     calibrated_stop = policy in ("semantic_independent_stop", "combined_calibrated")
     need_aux = raw_stop or calibrated_stop or "probability" in policy or policy in (

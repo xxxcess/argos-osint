@@ -32,7 +32,15 @@ pub(crate) enum WorkerMode {
     Greedy,
     GreedyResetGru,
     Sample(u64),
-    Predictive(PathBuf),
+    Predictive(PathBuf, PredictiveScoring),
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum PredictiveScoring {
+    LegacyExhaustive,
+    NewExhaustive,
+    #[default]
+    NewPruned,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
@@ -119,6 +127,19 @@ struct PlanningWork {
     evaluated_branches: usize,
     evaluated_branch_candidates: usize,
     changed_choices: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    root_receipts: Vec<PlanningRootReceipt>,
+}
+
+#[derive(Serialize)]
+struct PlanningRootReceipt {
+    game: u32,
+    legal_count: usize,
+    greedy: usize,
+    selected: usize,
+    projected_branches: Vec<(usize, usize)>,
+    evaluated_branch_ids: Vec<usize>,
+    evaluated_branch_candidates: usize,
 }
 
 /// One persistent CPU worker for all paired games of a single model variant.
@@ -128,6 +149,7 @@ pub(crate) struct Worker {
     output: BufReader<ChildStdout>,
     elapsed_us: Vec<u64>,
     predictive: bool,
+    exhaustive: bool,
     work: Option<PlanningWork>,
 }
 
@@ -143,9 +165,16 @@ impl Worker {
             .to_possible_value()
             .context("unsupported BBK worker variant")?;
         let name = value.get_name();
-        let predictive = matches!(&mode, WorkerMode::Predictive(_));
+        let predictive = matches!(&mode, WorkerMode::Predictive(..));
+        let exhaustive = matches!(
+            &mode,
+            WorkerMode::Predictive(
+                _,
+                PredictiveScoring::LegacyExhaustive | PredictiveScoring::NewExhaustive
+            )
+        );
         let script = match &mode {
-            WorkerMode::Predictive(path) => path.as_path(),
+            WorkerMode::Predictive(path, _) => path.as_path(),
             _ => script,
         };
         let mut command = std::process::Command::new(python);
@@ -157,7 +186,13 @@ impl Worker {
             .arg("--variant")
             .arg(name);
         match &mode {
-            WorkerMode::Greedy | WorkerMode::Predictive(_) => {}
+            WorkerMode::Greedy => {}
+            WorkerMode::Predictive(_, scoring) => {
+                let value = scoring
+                    .to_possible_value()
+                    .context("unsupported predictive scoring mode")?;
+                command.arg("--scoring").arg(value.get_name());
+            }
             WorkerMode::GreedyResetGru => {
                 command.arg("--reset-gru");
             }
@@ -179,6 +214,7 @@ impl Worker {
             output,
             elapsed_us: Vec::new(),
             predictive,
+            exhaustive,
             work: predictive.then(PlanningWork::default),
         })
     }
@@ -224,29 +260,8 @@ impl Worker {
         let packet = predictive::Packet { root, lookahead };
         let input = self.input.as_mut().context("worker input has closed")?;
         let reply: predictive::Reply = exchange_json(input, &mut self.output, &packet)?;
-        ensure!(reply.greedy < order.len(), "invalid greedy index");
-        let has_greedy_branch = packet
-            .lookahead
-            .iter()
-            .any(|branch| branch.root_index == reply.greedy);
-        let expected = if has_greedy_branch {
-            packet.lookahead.len()
-        } else {
-            0
-        };
-        ensure!(
-            reply.evaluated_branches == expected,
-            "invalid planning budget receipt"
-        );
-        ensure!(
-            reply.selected == reply.greedy
-                || (has_greedy_branch
-                    && packet
-                        .lookahead
-                        .iter()
-                        .any(|branch| branch.root_index == reply.selected)),
-            "selected action was outside the modeled movement branches"
-        );
+        let evaluated_candidates =
+            predictive::validate_reply(&packet.lookahead, order.len(), &reply, self.exhaustive)?;
         let selected = *order
             .get(reply.selected)
             .context("invalid planning choice")?;
@@ -261,9 +276,20 @@ impl Worker {
             .sum::<usize>();
         work.projected_candidates += count;
         work.evaluated_branches += reply.evaluated_branches;
-        if has_greedy_branch {
-            work.evaluated_branch_candidates += count;
-        }
+        work.evaluated_branch_candidates += evaluated_candidates;
+        work.root_receipts.push(PlanningRootReceipt {
+            game,
+            legal_count: order.len(),
+            greedy: reply.greedy,
+            selected: reply.selected,
+            projected_branches: packet
+                .lookahead
+                .iter()
+                .map(|branch| (branch.root_index, branch.candidate_count))
+                .collect(),
+            evaluated_branch_ids: reply.evaluated_branch_ids,
+            evaluated_branch_candidates: evaluated_candidates,
+        });
         work.changed_choices += usize::from(reply.selected != reply.greedy);
         self.elapsed_us
             .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);

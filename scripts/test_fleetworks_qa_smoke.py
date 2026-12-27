@@ -9,6 +9,22 @@ from unittest.mock import Mock, patch
 import fleetworks_qa_smoke as smoke
 
 
+class EmbeddedTreeTests(unittest.TestCase):
+    def test_out_of_order_workers_remain_scoped_and_socket_checked(self):
+        worker = Path("/test app") / smoke.pack.WORKER
+        other = Path("/other") / worker.name
+        rows = (f"30 20 {worker} --model-dir /data\n"
+                f"40 10 {other} --model-dir /data\n"
+                f"50 1 {worker} --model-dir /data\n"
+                "20 10 helper\n10 1 host\n"
+                f"60 10 {worker} --model-dir /data\n")
+        for path, expected in ((worker, [30, 60]), (None, [30, 40, 60])):
+            with self.subTest(path=path), patch.object(smoke.subprocess, "check_output", return_value=rows), \
+                    patch.object(smoke.embedded, "check_zero_bound_sockets") as check:
+                self.assertEqual(smoke.embedded_tree(10, worker_path=path), expected)
+                self.assertCountEqual([call.args[0] for call in check.call_args_list], [10, *expected])
+
+
 class ThreadHistoryTests(unittest.TestCase):
     def test_live_deleted_and_disabled_scopes_have_distinct_history_contracts(self):
         source = smoke.source_thread({"kind": "readiness", "id": "gateway"}, "gateway-1")

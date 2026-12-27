@@ -5,11 +5,21 @@ import torch
 from torch import nn
 
 from evaluate import evaluate, paired, replay
-from panels import Check, Panel, past, retained_checks, table_checks, watch
+from panels import Check, Panel, past, retained_checks, synthetic_checks, table_checks, tables, watch
 from train import tensor_export, vectors
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_projected_training_panels_match_full_rows(self):
+        # Include derived values with an unprobed base, an empty panel,
+        # and wide panels where the twelve-check cutoff falls within a type.
+        for index in (0, 1, 137, 497, 981, 982, 984):
+            with self.subTest(index=index):
+                source = tables.scenario(index)
+                kinds = [kind for _, kind, _ in source.fields]
+                expected = tuple(table_checks(kinds, list(source.rows())))
+                self.assertEqual(synthetic_checks(source), expected)
+
     def test_hidden_tail_affects_verification_only(self):
         sample = [["a", 10], ["b", 10]] * 8
         kinds = ["category", "integer"]

@@ -386,7 +386,7 @@ def copy_member(zipped, name, destination, limit):
     reserve_space(destination.parent, entry.file_size)
     try:
         with zipped.open(entry) as source, destination.open("xb") as output:
-            shutil.copyfileobj(source, output, length=1024**2)
+            shutil.copyfileobj(source, output, length=256 * 1024)
     except BaseException:
         destination.unlink(missing_ok=True)
         raise

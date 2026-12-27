@@ -1169,20 +1169,30 @@ def exercise(request, registration, model, readiness, running_jobs):
 
 def embedded_tree(parent, *, worker_path=None):
     rows = subprocess.check_output(["ps", "-ww", "-axo", "pid=,ppid=,args="], text=True, timeout=10)
-    members = {parent}
+    descendants = {}
     processes = []
     for row in rows.splitlines():
         pid, ppid, command = row.split(maxsplit=2)
-        program = command.split(" --model-dir ", 1)[0]
-        processes.append((int(pid), int(ppid), Path(program)))
-    while True:
-        seen = members | {pid for pid, ppid, _ in processes if ppid in members}
-        if seen == members:
-            break
-        members = seen
-    children = [pid for pid, _, program in processes if pid in members and (
-        program == worker_path if worker_path is not None else program.name == Path(pack.WORKER).name
-    )]
+        pid = int(pid)
+        descendants.setdefault(int(ppid), []).append(pid)
+        processes.append((pid, command))
+
+    # Walk the snapshot once, but preserve ps order for the worker list.
+    members = {parent}
+    pending = [parent]
+    while pending:
+        for pid in descendants.get(pending.pop(), ()):
+            if pid not in members:
+                members.add(pid)
+                pending.append(pid)
+
+    children = []
+    worker_name = Path(pack.WORKER).name
+    for pid, command in processes:
+        if pid in members:
+            program = Path(command.split(" --model-dir ", 1)[0])
+            if (program == worker_path if worker_path is not None else program.name == worker_name):
+                children.append(pid)
     for pid in {parent, *children}:
         embedded.check_zero_bound_sockets(pid)
     return children

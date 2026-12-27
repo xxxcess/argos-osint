@@ -1,6 +1,6 @@
 """Synthetic review panels. Only bounded, observable evidence enters the policy."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import combinations
 from pathlib import Path
@@ -83,7 +83,7 @@ def measure(records, left, right, mode):
     return n, (high - low) / max(abs(high) + abs(low), 1.), len(means)
 
 
-def table_checks(kinds, rows):
+def comparisons(kinds):
     identifiers = [i for i, kind in enumerate(kinds) if kind == "identifier"]
     pairs = [(i, j, "pair") for i, j in combinations(identifiers, 2)]
     for i, key in enumerate(kinds):
@@ -91,8 +91,12 @@ def table_checks(kinds, rows):
             for j, kind in enumerate(kinds):
                 if kind in ("decimal", "integer", "derived_decimal", "binary"):
                     pairs.append((i, j, "time" if key in ("date", "timestamp") else "group"))
+    return pairs[:12]
+
+
+def table_checks(kinds, rows):
     sample = rows[:16]
-    for left, right, mode in pairs[:12]:
+    for left, right, mode in comparisons(kinds):
         n, contrast, _ = measure(sample, left, right, mode)
         if not n:
             continue
@@ -104,11 +108,24 @@ def table_checks(kinds, rows):
         yield Check(observed, support >= 8 and groups >= 2 and effect >= .10)
 
 
+def synthetic_checks(source):
+    # Choose the bounded probes on the original schema. Dropping fields
+    # unused by the first twelve cannot change their order. Keep all core
+    # fields because derived values depend on the original measure.
+    probes = comparisons([kind for _, kind, _ in source.fields])
+    if not probes:
+        return ()
+    needed = {i for left, right, _ in probes for i in (left, right)}
+    fields = tuple(field for i, field in enumerate(source.fields)
+                   if i in needed or field[0] in tables.TYPES)
+    rows = list(replace(source, fields=fields).rows())
+    return tuple(table_checks([kind for _, kind, _ in fields], rows))
+
+
 def workstation(limit):
     for index in range(limit):
         source = tables.scenario(index)
-        rows = list(source.rows())
-        checks = tuple(table_checks([kind for _, kind, _ in source.fields], rows))
+        checks = synthetic_checks(source)
         split = "holdout" if source.split == "test" else source.split
         yield split, Panel(f"{source.domain}/{index}", source.family, checks)
 

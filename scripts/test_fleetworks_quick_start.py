@@ -15,7 +15,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import fleetworks_quick_start as launcher
 
@@ -1645,6 +1645,20 @@ class Pkg3FaultRecoveryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             launcher.existing_app(self.output)
         self.assert_profile_state_intact()
+
+    def test_copy_member_spans_multiple_blocks_and_preserves_partial_tail(self):
+        payload = bytes(range(256)) * 4096 + b"tail"
+        for method in (ZIP_STORED, ZIP_DEFLATED):
+            archive = BytesIO()
+            with ZipFile(archive, "w", compression=method) as zipped:
+                zipped.writestr("app.zip", payload)
+            dest = self.output.parent / f"app-{method}.zip"
+            with self.subTest(method=method), ZipFile(archive) as zipped, patch.object(launcher, "reserve_space"):
+                with self.assertRaises(ValueError):
+                    launcher.copy_member(zipped, "app.zip", dest, len(payload) - 1)
+                self.assertFalse(dest.exists())
+                launcher.copy_member(zipped, "app.zip", dest, len(payload))
+                self.assertEqual(dest.read_bytes(), payload)
 
     def test_low_disk_blocks_download_copy_and_backup_without_leaving_partial_files(self):
         destination = self.output.parent / "low-disk"

@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use fleetworks_contracts::context::RegisteredContext;
+use fleetworks_contracts::watch::sources::{
+    SourceCatalog, SourceSelection, WATCH_SOURCE_CATALOG_FEATURE,
+};
 use fleetworks_contracts::watch::{Command, Observation, WindowFrame, WindowReply, WindowRequest};
 use fleetworks_contracts::{Client, ClientError};
 use fleetworks_launch::{bridge_socket, preferences, registry, verified_entry, Product};
@@ -48,6 +51,7 @@ pub(super) struct Broker {
     context: RegisteredContext,
     epoch: u64,
     maintenance: bool,
+    source_catalog: bool,
     task: RequestTask,
     socket: PathBuf,
     inode: u64,
@@ -71,19 +75,25 @@ impl State {
             return;
         }
         let maintenance = self.watch_can_write();
+        let source_catalog = self.connection.capabilities.as_ref().is_some_and(|caps| {
+            caps.features
+                .iter()
+                .any(|feature| feature == WATCH_SOURCE_CATALOG_FEATURE)
+        });
         if self.watch.bridge.as_ref().is_some_and(|broker| {
             Some(&broker.context) == self.registration.context.as_ref()
                 && broker.epoch == self.connection.epoch
                 && broker.maintenance == maintenance
+                && broker.source_catalog == source_catalog
                 && !broker.task.0.is_finished()
         }) {
             return;
         }
         self.watch.bridge = None;
-        self.watch.bridge = self.bind_vigil(maintenance).ok();
+        self.watch.bridge = self.bind_vigil(maintenance, source_catalog).ok();
     }
 
-    fn bind_vigil(&self, maintenance: bool) -> Result<Broker> {
+    fn bind_vigil(&self, maintenance: bool, source_catalog: bool) -> Result<Broker> {
         let context = self
             .registration
             .context
@@ -137,9 +147,11 @@ impl State {
                 let mut session = Session {
                     client: &client,
                     maintenance,
+                    source_catalog,
                     workspace: &workspace,
                     lease,
                     scope: None,
+                    catalog: None,
                 };
                 while let Ok(Ok(())) = timeout(
                     Duration::from_secs(12),
@@ -160,6 +172,7 @@ impl State {
             context,
             epoch: self.connection.epoch,
             maintenance,
+            source_catalog,
             task: RequestTask(task.abort_handle()),
             socket,
             inode,
@@ -170,9 +183,11 @@ impl State {
 struct Session<'a> {
     client: &'a Client,
     maintenance: bool,
+    source_catalog: bool,
     workspace: &'a str,
     lease: u64,
     scope: Option<(bool, bool)>,
+    catalog: Option<SourceCatalog>,
 }
 
 impl Session<'_> {
@@ -200,6 +215,10 @@ impl Session<'_> {
             }
             WindowRequest::Status => Command::Status,
             WindowRequest::Check { id, action } => Command::Run { id, action },
+            WindowRequest::RecheckCorrelation { id } => {
+                ensure!(self.source_catalog && selected == Some(id));
+                Command::RecheckCorrelation { id }
+            }
             _ if !self.maintenance => anyhow::bail!("Maintenance unavailable"),
             WindowRequest::ConfirmStart { files, network } => {
                 let prefs = preferences(Product::Vigil, self.workspace)?;
@@ -213,6 +232,23 @@ impl Session<'_> {
                     files,
                     network,
                 }
+            }
+            WindowRequest::ConfirmStartSources { sources } => {
+                ensure!(
+                    self.source_catalog
+                        && self
+                            .catalog
+                            .as_ref()
+                            .is_some_and(|catalog| sources.is_valid_for(catalog))
+                );
+                let prefs = preferences(Product::Vigil, self.workspace)?;
+                let (files, network) = source_groups(sources);
+                ensure!(allowed(&prefs, "retain_history"));
+                ensure!(!files || allowed(&prefs, "files"));
+                ensure!(!network || allowed(&prefs, "network"));
+                self.scope = Some((files, network));
+                *owned = true;
+                Command::WindowStartSources { lease, sources }
             }
             WindowRequest::Stop => {
                 ensure!(*owned);
@@ -229,6 +265,7 @@ impl Session<'_> {
             }
         };
         let snapshot = self.client.watch(&command).await?;
+        self.catalog.clone_from(&snapshot.source_catalog);
         *owned &= snapshot.enabled && !matches!(command, Command::WindowStop { .. });
         let exact = match selected {
             Some(id) if !snapshot.observations.iter().any(|row| row.id == id) => {
@@ -248,6 +285,13 @@ impl Session<'_> {
         stream.write_all(&bytes).await?;
         Ok(())
     }
+}
+
+fn source_groups(sources: SourceSelection) -> (bool, bool) {
+    (
+        sources.file_metadata || sources.file_hashes || sources.file_hosts,
+        sources.interfaces || sources.tcp_sockets || sources.registered_requests,
+    )
 }
 
 pub(super) fn allowed(prefs: &serde_json::Value, key: &str) -> bool {

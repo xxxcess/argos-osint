@@ -2,6 +2,7 @@
 
 mod combined;
 mod guided;
+mod intelligence;
 mod lessons;
 mod products;
 mod profile;
@@ -115,6 +116,11 @@ pub(super) fn page(
         .or_else(|| cx.layout_size("page-content"))
         .map_or(550.0, |size| size[0]);
     let snapshot = exploration.displayed_snapshot();
+    let roadmap_supported = state.analysis_exploration_roadmap_supported();
+    let intelligence_panel = exploration
+        .studio
+        .intelligence_panel
+        .filter(|_| roadmap_supported);
     let has_snapshot = snapshot.is_some();
     let body = rune::col()
         .key("analysis-exploration-body")
@@ -195,45 +201,34 @@ pub(super) fn page(
             WorkspacePanes::NavigatorAndResult | WorkspacePanes::All
         );
     let body = if let Some(snapshot) = snapshot {
+        let body = body.children(
+            roadmap_supported.then(|| intelligence::toolbar(intelligence_panel, preferences, kit)),
+        );
         let inset = if guided::active(exploration, snapshot) {
             8.0
         } else {
             WINDOW_PADDING
         };
-        let activity = if exploration.viewing_guided_history()
-            || exploration.read_error.is_some()
-            || exploration.review_phase.is_some()
-        {
-            None
-        } else {
-            super::live::panel(
+        if let Some(panel) = intelligence_panel {
+            body.child(intelligence::view(
+                panel,
                 state,
-                &snapshot.run,
-                snapshot.context.selection_receipt.as_ref(),
+                exploration,
+                snapshot,
+                width - inset,
                 preferences,
                 kit,
-            )
-        };
-        let workspace = progress(
-            state,
-            exploration,
-            snapshot,
-            show_navigator,
-            width - inset,
-            preferences,
-            kit,
-        );
-        // Preserve the initial chart and lesson navigation on short viewports.
-        if window < 900.0
-            || snapshot
-                .run
-                .receipts
-                .iter()
-                .any(|r| r.stage == Stage::Ingest && r.status == StageStatus::Running)
-        {
-            body.child(workspace).children(activity)
+            ))
         } else {
-            body.children(activity).child(workspace)
+            body.child(progress(
+                state,
+                exploration,
+                snapshot,
+                show_navigator,
+                width - inset,
+                preferences,
+                kit,
+            ))
         }
     } else if !exploration.checked && exploration.read_error.is_none() {
         body.child(quiet("Looking for a saved exploration…", kit).role("status"))
@@ -248,7 +243,9 @@ pub(super) fn page(
         .children(automatic_action(state, exploration, preferences, kit))
     };
     let scroll_y = exploration.scroll_y.clone();
-    let scroll = if snapshot.is_some_and(|s| guided::active(exploration, s)) {
+    let scroll = if intelligence_panel.is_none()
+        && snapshot.is_some_and(|s| guided::active(exploration, s))
+    {
         rune::col()
             .key(EXPLORE_SCROLL)
             .w_full()
@@ -272,14 +269,14 @@ pub(super) fn page(
             .gap(4.0)
             .children(
                 snapshot
-                    .filter(|s| !guided::active(exploration, s))
+                    .filter(|s| intelligence_panel.is_none() && !guided::active(exploration, s))
                     .map(|snapshot| {
                         guided_lens_progress(state, exploration, snapshot, preferences, kit)
                     }),
             )
             .children(
                 snapshot
-                    .filter(|_| exploration.show_guided_history)
+                    .filter(|_| intelligence_panel.is_none() && exploration.show_guided_history)
                     .map(|snapshot| guided_history(exploration, snapshot, preferences, kit)),
             )
             .child(
@@ -524,8 +521,23 @@ fn progress(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    let activity = if exploration.viewing_guided_history()
+        || exploration.read_error.is_some()
+        || exploration.review_phase.is_some()
+    {
+        None
+    } else {
+        super::live::panel(
+            state,
+            &snapshot.run,
+            snapshot.context.selection_receipt.as_ref(),
+            preferences,
+            kit,
+        )
+    };
     if guided::active(exploration, snapshot) {
-        return guided::render(state, exploration, snapshot, width, preferences, kit);
+        return guided::render(state, exploration, snapshot, width, preferences, kit)
+            .children(activity);
     }
     let run = &snapshot.run;
     let historical = exploration.viewing_guided_history();
@@ -959,6 +971,11 @@ fn progress(
         }
     })
     .build(kit, preferences, None);
+    let (in_flow, after) = if width < 800.0 || selected == Phase::Ingest {
+        (None, activity)
+    } else {
+        (activity, None)
+    };
     rune::col()
         .w_full()
         .min_w(0.0)
@@ -983,6 +1000,7 @@ fn progress(
                 .children((width >= 700.0).then_some(focus_action))
         }))
         .children(overflow)
+        .children(in_flow)
         .children(terminal_reason.map(|reason| line(reason, kit).role("alert").wrap_anywhere()))
         .children(
             (!published && !crate::analysis::active(run))
@@ -1012,6 +1030,7 @@ fn progress(
             }),
         )
         .child(workspace)
+        .children(after)
 }
 
 fn return_action(

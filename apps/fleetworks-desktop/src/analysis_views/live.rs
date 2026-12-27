@@ -14,9 +14,7 @@ use super::counts::grouped_count;
 use crate::accessibility::ViewPreferences;
 use crate::analysis::RunView;
 use crate::app::State;
-use crate::material;
 use crate::material::MetalFinish;
-use crate::theme::StatusTone;
 use crate::ui_components::ActionButton;
 use crate::views::quiet;
 
@@ -40,31 +38,6 @@ fn selection_label(receipt: &SelectionReceipt) -> &'static str {
     }
 }
 
-fn track(run: &AnalysisRun, preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut bar = rune::row().w_full().gap(4.0).a11y_hidden();
-    for stage in Stage::ALL {
-        let status = metrics::receipt(run, stage).map_or(StageStatus::Pending, |r| r.status);
-        let segment = if status == StageStatus::Running {
-            material::skeleton_block(None, None, 5.0, 2.5, StatusTone::Cyan, preferences)
-        } else {
-            let fill = if status == StageStatus::Pending {
-                kit.c.layer_02
-            } else {
-                super::stage_tone(status).fg()
-            };
-            rune::el().w_full().h(5.0).radius(2.5).fill(fill)
-        };
-        bar = bar.child(
-            rune::col()
-                .key(format!("live-stage-{}", stage.id()))
-                .grow(1.0)
-                .min_w(0.0)
-                .child(segment),
-        );
-    }
-    bar
-}
-
 fn selected(state: &State, job: &str) -> Option<RunView> {
     state
         .analysis
@@ -83,31 +56,51 @@ fn switcher(state: &State, run: &AnalysisRun, preferences: ViewPreferences, kit:
         .role("group")
         .label("Run details");
     let current = selected(state, &run.job_id);
-    for (tab, key, label) in [
-        (RunView::Analysis, "live-analysis", "Analysis"),
-        (RunView::Execution, "live-execution", "Execution"),
-        (RunView::Results, "live-results", "Results"),
-    ] {
-        let id = run.job_id.clone();
-        let expanded = current == Some(tab);
-        controls = controls.child(
-            ActionButton::new(label)
-                .key(key)
-                .finish(if expanded {
-                    MetalFinish::GoldCta
-                } else {
-                    MetalFinish::Gunmetal
-                })
-                .on_press(move |state: &mut State| {
-                    state.analysis.run_view = if selected(state, &id) == Some(tab) {
-                        None
+    let job = run.job_id.clone();
+    let open = current.is_some();
+    let first = if run.findings.is_empty() {
+        RunView::Execution
+    } else {
+        RunView::Results
+    };
+    controls = controls.child(
+        ActionButton::new(if open {
+            "Hide details"
+        } else if run.status == RunStatus::Running {
+            "Show live analysis"
+        } else {
+            "How was this found?"
+        })
+        .key("live-trace")
+        .on_press(move |state: &mut State| {
+            state.analysis.run_view = (!open).then(|| (job.clone(), first));
+        })
+        .build(kit, preferences, None)
+        .expanded(open),
+    );
+    if open {
+        for (tab, key, label) in [
+            (RunView::Analysis, "live-analysis", "Coverage"),
+            (RunView::Execution, "live-execution", "Model activity"),
+            (RunView::Results, "live-results", "Findings"),
+        ] {
+            let id = run.job_id.clone();
+            let expanded = current == Some(tab);
+            controls = controls.child(
+                ActionButton::new(label)
+                    .key(key)
+                    .finish(if expanded {
+                        MetalFinish::GoldCta
                     } else {
-                        Some((id.clone(), tab))
-                    };
-                })
-                .build(kit, preferences, None)
-                .expanded(expanded),
-        );
+                        MetalFinish::Gunmetal
+                    })
+                    .on_press(move |state: &mut State| {
+                        state.analysis.run_view = Some((id.clone(), tab));
+                    })
+                    .build(kit, preferences, None)
+                    .expanded(expanded),
+            );
+        }
     }
     if run.status == RunStatus::Running {
         if let Some(r) = Stage::ALL
@@ -115,7 +108,7 @@ fn switcher(state: &State, run: &AnalysisRun, preferences: ViewPreferences, kit:
             .filter_map(|s| metrics::receipt(run, s))
             .find(|r| r.status == StageStatus::Running)
         {
-            let mut label = format!("{} · Running", r.stage.label());
+            let mut label = r.stage.label().to_owned();
             if r.rows_read > 0 {
                 label.push_str(&format!(" · {} rows read", grouped_count(r.rows_read)));
             }
@@ -144,16 +137,13 @@ pub(super) fn panel(
     if !matches!(run.status, RunStatus::Running | RunStatus::Completed) {
         return None;
     }
-    let mut body = rune::col()
+    let body = rune::col()
         .key("analysis-live-work")
         .gap(6.0)
         .min_w(0.0)
         .w_full()
         .child(switcher(state, run, preferences, kit));
     let tab = selected(state, &run.job_id);
-    if run.status == RunStatus::Running && tab != Some(RunView::Execution) {
-        body = body.child(track(run, preferences, kit));
-    }
     let Some(tab) = tab else { return Some(body) };
     let selection = selection.filter(|s| s.schema_version == 1);
     let (key, content) = match tab {

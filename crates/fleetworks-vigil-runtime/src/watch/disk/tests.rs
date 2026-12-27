@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 
+use fleetworks_contracts::watch::sources::{SourceAvailability, SourceKind};
 use fleetworks_contracts::watch::Kind;
 use sha2::{Digest, Sha256};
 
@@ -22,7 +23,7 @@ fn observes_staged_revision_once_redacts_url_and_reports_removal() {
     let path = root.join(name);
     let data = b"host\nhttps://person:password@RELAY.invalid:443/file?secret=1\n";
     fs::write(&path, data).unwrap();
-    let mut scan = Collector::default();
+    let mut scan = Collector::new(true, true);
     let events = scan.sample(&root, 1);
     assert_eq!(events.len(), 1);
     let first = &events[0];
@@ -71,10 +72,13 @@ fn ignores_links_private_configuration_and_engine_storage() {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("data"), "private").unwrap();
     }
-    let mut scan = Collector::default();
+    let mut scan = Collector::new(true, true);
     assert!(scan.sample(&root, 1).is_empty());
     // Neither a symlinked root nor a different real directory changes scope.
     assert_eq!(scan.sample(&root.join("escape"), 2)[0].kind, Kind::Gap);
+    assert!(scan.sample(&root, 3).is_empty());
+    let mut scan = Collector::new(true, true);
+    assert!(scan.sample(&root, 1).is_empty());
     assert_eq!(scan.sample(&outside, 3)[0].kind, Kind::Gap);
 }
 
@@ -89,7 +93,8 @@ fn partial_hash_never_mixes_revisions_or_follows_a_substituted_directory() {
     let mut job = Pending {
         path: "first/file".to_owned(),
         revision: Revision::read(&file).unwrap(),
-        digest: Sha256::new(),
+        digest: Some(Sha256::new()),
+        extract_hosts: true,
         offset: 0,
         host: None,
         disguised: false,
@@ -112,16 +117,19 @@ fn pages_without_starving_later_files_or_fabricating_deletions() {
     for id in 0..super::MAX_EVENTS + 3 {
         fs::write(root.join(format!("{id}.csv")), b"sample").unwrap();
     }
-    let mut scan = Collector::default();
+    let mut scan = Collector::new(true, true);
     let first = scan.sample(&root, 1);
     assert_eq!(first.len(), super::MAX_EVENTS);
+    assert_eq!(scan.coverage.metadata, SourceAvailability::Partial);
     let second = scan.sample(&root, 2);
     assert_eq!(second.len(), 3);
+    assert_eq!(scan.coverage.metadata, SourceAvailability::Partial);
     assert!(first
         .iter()
         .chain(&second)
         .all(|event| event.kind == Kind::File));
     assert!(scan.sample(&root, 3).is_empty());
+    assert_eq!(scan.coverage.metadata, SourceAvailability::Present);
 }
 
 #[test]
@@ -130,12 +138,14 @@ fn finishes_large_digest_without_persisting_prefix_or_partial_digest() {
     let path = root.join("large.txt");
     let file = fs::File::create(&path).unwrap();
     file.set_len(super::SLICE + 1).unwrap();
-    let mut scan = Collector::default();
+    let mut scan = Collector::new(true, true);
     let first = scan.sample(&root, 1);
     assert_eq!(first.len(), 1);
     assert!(first[0].sha256.is_none());
+    assert_eq!(first[0].source, Some(SourceKind::FileMetadata));
     let complete = scan.sample(&root, 2);
     assert_eq!(complete.len(), 1);
+    assert_eq!(complete[0].source, Some(SourceKind::FileHashes));
     assert_eq!(
         complete[0].sha256,
         Some(format!("{:x}", Sha256::digest(fs::read(&path).unwrap())))
@@ -157,7 +167,7 @@ fn denied_scope_permissions_and_revocation_yield_zero_file_observations() {
     fs::write(root.join("visible.csv"), b"a,b\n1,2\n").unwrap();
 
     // Relative path, root `/`, and non-existent path are refused with an explicit gap.
-    let mut scan = Collector::default();
+    let mut scan = Collector::new(true, true);
     for denied in [
         PathBuf::from("relative/path"),
         PathBuf::from("/"),
@@ -187,5 +197,62 @@ fn denied_scope_permissions_and_revocation_yield_zero_file_observations() {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(revoked.len(), 1);
     assert_eq!(revoked[0].kind, Kind::Gap);
+    assert_eq!(scan.coverage.metadata, SourceAvailability::Denied);
     assert!(revoked.iter().all(|row| row.kind != Kind::File));
+    fs::write(root.join("new.csv"), "new observation").unwrap();
+    assert!(scan.sample(&root, 5).is_empty());
+    assert_eq!(scan.coverage.sampled_at_ms, Some(4));
+}
+
+#[test]
+fn metadata_covers_unreadable_file_without_inspecting_content() {
+    let (_dir, root) = workspace();
+    let path = root.join("sample.csv");
+    let bytes = b"\x7fELF https://example.invalid/secret\n";
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut scan = Collector::new(false, false);
+    let events = scan.sample(&root, 1);
+    assert_eq!(scan.coverage.metadata, SourceAvailability::Present);
+    assert_eq!(events.len(), 1);
+    let file = &events[0];
+    assert_eq!(file.kind, Kind::File);
+    assert_eq!(file.source, Some(SourceKind::FileMetadata));
+    assert_eq!(file.count, bytes.len() as u64);
+    assert!(file.sha256.is_none() && file.host.is_none() && file.warning.is_none());
+
+    fs::remove_file(&path).unwrap();
+    let removed = scan.sample(&root, 2);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].kind, Kind::Removed);
+    assert_eq!(scan.coverage.metadata, SourceAvailability::Present);
+}
+
+#[test]
+fn file_hash_and_host_choices_are_independent() {
+    let (_dir, root) = workspace();
+    let path = root.join("observed.csv");
+    let bytes = b"\x7fELF https://example.invalid/private\n";
+    fs::write(&path, bytes).unwrap();
+
+    let mut hashes = Collector::new(true, false);
+    let rows = hashes.sample(&root, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sha256, Some(format!("{:x}", Sha256::digest(bytes))));
+    assert!(rows[0].warning.is_some());
+    assert!(rows[0].host.is_none());
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(super::SLICE + 1)
+        .unwrap();
+    let mut hosts = Collector::new(false, true);
+    let rows = hosts.sample(&root, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].host.as_deref(), Some("example.invalid"));
+    assert!(rows[0].sha256.is_none() && rows[0].warning.is_none());
+    assert!(hosts.pending.is_empty());
 }

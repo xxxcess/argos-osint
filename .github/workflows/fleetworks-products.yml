@@ -117,6 +117,9 @@ jobs:
               --script-expect-key analysis-studio-pulse=live-analysis-body \
               --script analysis-exploration-publish=apps/fleetworks-desktop/tests/fixtures/scripts/live-results.json \
               --script-expect-key analysis-exploration-publish=live-results-body
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+              --revision "$SOURCE" --output "$ui/intelligence" --size 1440x844 --size 1024x768 --scale 1 \
+              --scene analysis-intelligence-roadmap --scene analysis-field-relationships
           else
             "target/agents/debug/fleetworks-$PRODUCT" --capture "$ui"
             python3 scripts/fleetworks_verify.py product-captures "$PRODUCT" "$ui"

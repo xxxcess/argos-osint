@@ -155,6 +155,9 @@ fn sample() -> Snapshot {
         result: None,
         policy_inventory: None,
         session_after_id: Some(0),
+        source_catalog: None,
+        intelligence: None,
+        correlation_recheck: None,
     }
 }
 

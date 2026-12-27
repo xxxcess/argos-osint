@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use fleetworks_contracts::watch::sources::{
+    SourceAvailability, SourceCatalog, SourceKind, SourceSelection,
+};
 use fleetworks_contracts::watch::{Kind, Observation};
 use sha2::{Digest, Sha256};
 use sysinfo::{IpNetwork, Networks};
@@ -20,33 +23,105 @@ const MAX_INTERVAL_MS: u64 = 30_000;
 
 /// Network state for a single active workstation session on the blocking pool.
 #[derive(Default)]
-pub struct Collector {
+pub(super) struct Collector {
     counters: BTreeMap<String, Counters>,
+    interfaces: bool,
     inbox: Option<Arc<requests::Inbox>>,
     #[cfg(target_os = "linux")]
-    sockets: linux::Sockets,
+    sockets: Option<linux::Sockets>,
     #[cfg(not(target_os = "linux"))]
-    reported_unsupported: bool,
+    report_unsupported: bool,
 }
 
 impl Collector {
+    #[cfg(all(
+        test,
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn has_request_subscription(&self) -> bool {
+        self.inbox.is_some()
+    }
+
     /// Start a fresh session for a registered workstation. Dropping the
     /// collector also drops its queue and detaches ongoing requests.
     #[must_use]
-    pub fn subscribe(events: &ToolEvents, owner: &str) -> Self {
+    pub(super) fn selected(
+        events: &ToolEvents,
+        owner: &str,
+        sources: SourceSelection,
+        legacy: bool,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        let _ = legacy;
         Self {
-            inbox: Some(events.subscribe(owner)),
+            interfaces: sources.interfaces,
+            inbox: sources.registered_requests.then(|| events.subscribe(owner)),
+            #[cfg(target_os = "linux")]
+            sockets: sources.tcp_sockets.then(linux::Sockets::default),
+            #[cfg(not(target_os = "linux"))]
+            report_unsupported: legacy,
             ..Self::default()
         }
     }
 
     /// Run on the blocking pool. Only delta intervals after a valid first
     /// reading count towards a baseline. At most 64 observations per pass.
-    pub fn sample(&mut self, now_ms: u64) -> Vec<Observation> {
+    pub(super) fn sample(&mut self, now_ms: u64, catalog: &mut SourceCatalog) -> Vec<Observation> {
         let mut events = Vec::new();
         if let Some(inbox) = &self.inbox {
             inbox.drain(now_ms, &mut events);
+            let gaps = gap_count(&events);
+            catalog.record(
+                SourceKind::RegisteredRequests,
+                if gaps == 0 {
+                    SourceAvailability::Present
+                } else {
+                    SourceAvailability::Partial
+                },
+                now_ms,
+                gaps,
+            );
         }
+        if self.interfaces {
+            self.sample_interfaces(now_ms, catalog, &mut events);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(availability) = self
+            .sockets
+            .as_mut()
+            .and_then(|sockets| sockets.sample(now_ms, &mut events))
+        {
+            catalog.record(
+                SourceKind::TcpSockets,
+                availability,
+                now_ms,
+                u64::from(availability != SourceAvailability::Present),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        if std::mem::take(&mut self.report_unsupported) {
+            events.push(gap(
+                now_ms,
+                SourceKind::TcpSockets,
+                "TCP snapshots",
+                "Application attribution and socket visibility unavailable on this platform",
+            ));
+        }
+        events
+    }
+
+    fn sample_interfaces(
+        &mut self,
+        now_ms: u64,
+        catalog: &mut SourceCatalog,
+        events: &mut Vec<Observation>,
+    ) {
         // Refresh from a new list to drop disconnected interfaces, including
         // interfaces whose old counters would mask an unreadable current sample.
         let networks = Networks::new_with_refreshed_list();
@@ -74,19 +149,23 @@ impl Collector {
                 truncated = true;
             }
         }
-        self.observe_counters(current, truncated, now_ms, &mut events);
-        #[cfg(target_os = "linux")]
-        self.sockets.sample(now_ms, &mut events);
-        #[cfg(not(target_os = "linux"))]
-        if !self.reported_unsupported {
-            self.reported_unsupported = true;
-            events.push(gap(
-                now_ms,
-                "TCP snapshots",
-                "Application attribution and socket visibility unavailable on this platform",
-            ));
-        }
-        events
+        let first = events.len();
+        let contexts = current.len();
+        self.observe_counters(current, truncated, now_ms, events);
+        let gaps = gap_count(&events[first..]);
+        let intervals = events.len() - first - gaps as usize;
+        let availability = if contexts == 0 {
+            SourceAvailability::Interrupted
+        } else if gaps > 0 {
+            SourceAvailability::Partial
+        } else if intervals == 0 {
+            SourceAvailability::Starting
+        } else if intervals < contexts {
+            SourceAvailability::Partial
+        } else {
+            SourceAvailability::Present
+        };
+        catalog.record(SourceKind::Interfaces, availability, now_ms, gaps);
     }
 
     fn observe_counters(
@@ -99,12 +178,14 @@ impl Collector {
         if current.is_empty() {
             events.push(gap(
                 now_ms,
+                SourceKind::Interfaces,
                 "Interfaces",
                 "No observable non-loopback interface",
             ));
         } else if truncated {
             events.push(gap(
                 now_ms,
+                SourceKind::Interfaces,
                 "Interfaces",
                 "Interface observation limit reached",
             ));
@@ -117,6 +198,7 @@ impl Collector {
         if dropped > 0 {
             let mut row = gap(
                 now_ms,
+                SourceKind::Interfaces,
                 "Interfaces",
                 "Previous network context no longer visible",
             );
@@ -128,6 +210,7 @@ impl Collector {
                 events.push(current_reading.interval(key, last).unwrap_or_else(|| {
                     gap(
                         now_ms,
+                        SourceKind::Interfaces,
                         key,
                         "Counter reset or time gap · baseline restarted",
                     )
@@ -138,9 +221,14 @@ impl Collector {
     }
 }
 
-fn gap(at_ms: u64, subject: &str, detail: &str) -> Observation {
+fn gap_count(events: &[Observation]) -> u64 {
+    events.iter().filter(|row| row.kind == Kind::Gap).count() as u64
+}
+
+fn gap(at_ms: u64, source: SourceKind, subject: &str, detail: &str) -> Observation {
     Observation {
         kind: Kind::Gap,
+        source: Some(source),
         at_ms,
         subject: subject.to_owned(),
         detail: detail.to_owned(),
@@ -198,6 +286,7 @@ impl Counters {
         Some(Observation {
             at_ms: self.at_ms,
             kind: Kind::Interface,
+            source: Some(SourceKind::Interfaces),
             subject: subject.to_owned(),
             detail: format!("{sent} B sent · {received} B received · {count} packets"),
             sent,
@@ -344,8 +433,11 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_collector_explicitly_labels_missing_socket_visibility() {
-        let mut collector = Collector::default();
-        let events = collector.sample(1000);
+        let sources = SourceSelection::default();
+        let mut catalog = SourceCatalog::new(&[], sources);
+        let tool_events = ToolEvents::default();
+        let mut collector = Collector::selected(&tool_events, "test", sources, true);
+        let events = collector.sample(1000, &mut catalog);
         let socket_gap = events
             .iter()
             .find(|row| row.kind == Kind::Gap && row.subject == "TCP snapshots")

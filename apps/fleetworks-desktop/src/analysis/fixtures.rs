@@ -63,6 +63,8 @@ use crate::app::State;
 use crate::backend::ActivityJob;
 use crate::backend::JobDetail;
 
+mod weather;
+
 fn dataset(
     key: DatasetKey,
     title: &str,
@@ -508,7 +510,15 @@ fn supplier_distribution(field: &str, groups: &[(&str, u64)]) -> Finding {
     finding
 }
 
-fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static str)> {
+struct StudioCase {
+    source: DatasetRef,
+    profile: DatasetProfile,
+    lens: Lens,
+    findings: Vec<Finding>,
+    reason: &'static str,
+}
+
+fn studio_case(scene: &str) -> Option<StudioCase> {
     let (name, fields, count, lens, reason) = match scene {
         "studio-delivery" | "studio-explore" | "studio-focus" | "studio-compact-evidence"
         | "studio-long-text" => (
@@ -785,11 +795,21 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         finding.lens = Some(lens);
         finding.id = Some(format!("{scene}-{index}"));
     }
-    Some((source, lens, findings, reason))
+    Some(StudioCase {
+        profile: profile_fixture(&source, false),
+        source,
+        lens,
+        findings,
+        reason,
+    })
 }
 
 impl State {
     fn seed_exploration_fixture(&mut self, scene: &str) -> bool {
+        self.seed_exploration_case(scene, studio_case(scene))
+    }
+
+    fn seed_exploration_case(&mut self, scene: &str, studio: Option<StudioCase>) -> bool {
         if scene == "history" {
             if !self.seed_exploration_fixture("publish") {
                 return false;
@@ -832,6 +852,7 @@ impl State {
         let intelligence = matches!(scene, "intelligence-roadmap" | "field-relationships");
         let numeric = matches!(scene, "numeric" | "field-relationships");
         let through = match scene {
+            "studio-products" if studio.is_some() => Stage::Publish,
             "entry" | "ready" | "initialize" | "numeric" => Stage::Ingest,
             "explore" | "reconnecting" => Stage::Analyze,
             "verify" => Stage::Verify,
@@ -876,7 +897,6 @@ impl State {
                 .push(Permission::ReadWorkstationActivity);
         }
 
-        let studio = studio_case(scene);
         let source = if numeric {
             dataset(
                 DatasetKey::Csv {
@@ -890,7 +910,7 @@ impl State {
         } else {
             studio
                 .as_ref()
-                .map_or_else(delivery_fixture, |case| case.0.clone())
+                .map_or_else(delivery_fixture, |case| case.source.clone())
         };
         let lens = studio.as_ref().map_or(
             if scene == "field-relationships" {
@@ -898,9 +918,12 @@ impl State {
             } else {
                 Lens::Pulse
             },
-            |case| case.1,
+            |case| case.lens,
         );
-        let mut profile = profile_fixture(&source, false);
+        let mut profile = studio.as_ref().map_or_else(
+            || profile_fixture(&source, false),
+            |case| case.profile.clone(),
+        );
         if numeric {
             profile.columns[0].numeric = 1000;
             profile.columns[1].missing = 200;
@@ -972,9 +995,9 @@ impl State {
                 }
                 run.receipts.push(receipt);
             }
-            let reason = if let Some((_, _, findings, reason)) = studio {
-                run.findings = findings;
-                reason
+            let reason = if let Some(case) = studio {
+                run.findings = case.findings;
+                case.reason
             } else {
                 if through >= Stage::Verify && !numeric && scene != "no-finding" {
                     // The live Verify scene has not yet completed its source rescan.
@@ -992,7 +1015,15 @@ impl State {
                 profile.job_id,
                 profile.columns,
                 profile.rows_profiled,
-                if scene == "publish" {
+                if scene == "studio-products" {
+                    vec![
+                        lens,
+                        Lens::Spectrum,
+                        Lens::Sentinel,
+                        Lens::Nexus,
+                        Lens::Pulse,
+                    ]
+                } else if scene == "publish" {
                     vec![lens, Lens::Spectrum, Lens::Sentinel, Lens::Ensemble]
                 } else if lens == Lens::Spectrum {
                     vec![lens, Lens::Sentinel]
@@ -1106,16 +1137,7 @@ impl State {
         true
     }
 
-    /// Install one synthetic analysis reply in the normal App, Data or Job view.
-    pub fn seed_analysis_fixture(&mut self, scene: &str) -> bool {
-        if !self.fixture {
-            return false;
-        }
-        let (scene, reviewed_finding) = match scene {
-            "product-text-review-selected" => ("product-text-review", Some(1)),
-            "product-spectrum-projection-selected" => ("product-spectrum-projection", Some(1)),
-            _ => (scene, None),
-        };
+    fn prepare_analysis_fixture(&mut self) {
         self.backend_kind = fleetworks_workstation::native::BackendKind::Local;
         let capabilities = self
             .connection
@@ -1141,6 +1163,19 @@ impl State {
                 capabilities.permissions.push(permission);
             }
         }
+    }
+
+    /// Install one synthetic analysis reply in the normal App, Data or Job view.
+    pub fn seed_analysis_fixture(&mut self, scene: &str) -> bool {
+        if !self.fixture {
+            return false;
+        }
+        let (scene, reviewed_finding) = match scene {
+            "product-text-review-selected" => ("product-text-review", Some(1)),
+            "product-spectrum-projection-selected" => ("product-spectrum-projection", Some(1)),
+            _ => (scene, None),
+        };
+        self.prepare_analysis_fixture();
 
         if let Some(name) = scene.strip_prefix("guided-") {
             if !self.seed_exploration_fixture(name) {

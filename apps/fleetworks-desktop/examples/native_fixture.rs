@@ -159,6 +159,12 @@ mod native {
         );
     }
 
+    fn weather_scene(state: &mut State, view: &str) {
+        readiness_scenes::embedded_status_checks(state);
+        let csv = include_str!("../../../tools/dataset-evaluation/snapshots/weather.csv");
+        assert!(state.seed_weather_fixture(view, csv));
+    }
+
     fn registered(state: &mut State) {
         workspaces_ready(state);
         let interface = NativeInterface {
@@ -1619,6 +1625,21 @@ mod native {
                 }),
                 ("analysis-studio-synthesis", |state| {
                     analysis_scene(state, "studio-synthesis")
+                }),
+                ("analysis-studio-products", |state| {
+                    weather_scene(state, "overview")
+                }),
+                ("analysis-studio-products-atlas", |state| {
+                    weather_scene(state, "atlas")
+                }),
+                ("analysis-studio-products-pulse", |state| {
+                    weather_scene(state, "pulse")
+                }),
+                ("analysis-studio-products-frontier", |state| {
+                    weather_scene(state, "frontier")
+                }),
+                ("analysis-studio-products-synthesis", |state| {
+                    weather_scene(state, "synthesis")
                 }),
                 ("analysis-studio-related", |state| {
                     analysis_scene(state, "studio-delivery")

@@ -184,6 +184,9 @@ enum Command {
     CompareSampledFields {
         #[arg(long)]
         input: PathBuf,
+        /// Audit all admitted plans and replay Embedded selection after ranking.
+        #[arg(long)]
+        audit_selection: bool,
     },
     /// Run a frozen model against JSONL tables without exporting features.
     EvaluateSampled {
@@ -307,7 +310,10 @@ fn main() -> Result<()> {
         Command::EncodeSampled { diagnostics } => {
             sampled::stream::stream(None, diagnostics.as_deref())
         }
-        Command::CompareSampledFields { input } => sampled::stream::compare_fields(&input),
+        Command::CompareSampledFields {
+            input,
+            audit_selection,
+        } => sampled::stream::compare_fields(&input, audit_selection),
         Command::EvaluateSampled { input, diagnostics } => {
             sampled::stream::stream(Some(&input), diagnostics.as_deref())
         }

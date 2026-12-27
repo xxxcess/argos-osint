@@ -4,7 +4,7 @@ import unittest
 
 from controlled_rank_protocol import cases, assert_disjoint, utility
 from lab_calibration import fit_platt
-from lab_decisions import shared_gate, cue
+from lab_decisions import shared_gate, null_aware_gate, cue
 from labs_scenarios import Candidate, STOP, WAIT
 
 
@@ -32,6 +32,24 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(shared_gate("kingdoms",[candidate(STOP)],[],fixed_work=True),STOP)
         with self.assertRaises(ValueError):
             shared_gate("kingdoms", low, [], pred={"plain_calibrated":{},"stop_calibrated":.1})
+
+    def test_null_aware_gate_contracts(self):
+        low = [candidate(0,.2),candidate(STOP)]
+        step0_null = {"plain_calibrated":{0:.30},"graph_calibrated":{0:.35},
+                      "stop_calibrated":.40,"null_calibrated":.90}
+        self.assertEqual(null_aware_gate("kingdoms",low,[],pred=step0_null),STOP)
+        # Preserves shared WAIT rule when pending arrival exists.
+        self.assertEqual(null_aware_gate("infil",[candidate(WAIT),*low],[],pred=step0_null),WAIT)
+        # Active episode (hits >= 1) protects against shift-induced false stops.
+        active_mid = {"plain_calibrated":{0:.09},"graph_calibrated":{0:.09},
+                      "stop_calibrated":.25,"null_calibrated":.10}
+        self.assertEqual(shared_gate("kingdoms",low,[(1,True)],pred=active_mid),STOP)
+        self.assertIsNone(null_aware_gate("kingdoms",low,[(1,True)],pred=active_mid))
+        active_exhausted = {"plain_calibrated":{0:.05},"graph_calibrated":{0:.06},
+                            "stop_calibrated":.12,"null_calibrated":.10}
+        self.assertEqual(null_aware_gate("kingdoms",low,[(1,True)],pred=active_exhausted),STOP)
+        with self.assertRaises(ValueError):
+            null_aware_gate("kingdoms",low,[],pred={"plain_calibrated":{},"graph_calibrated":{0:.1},"stop_calibrated":.1})
 
     def test_gate_matches_frozen_cue_controls(self):
         for s in cases("heldout",12345,2):

@@ -54,6 +54,27 @@ Use independent task labels to evaluate usefulness. An offline `verified` result
 does not establish a correct publication, persistence or restart recovery.
 This experiment cannot change runtime proposals, thresholds or installed weights.
 
+### Audit selection and fallback
+
+After frozen qualification, `sealed_panel_report.py` runs the Rust comparison
+with `--audit-selection` on 2,000 synthetic unseen-domain tables and 40 controls
+ineligible for Change and Link. This mode freezes both choices before verifying
+all admitted plans. The default command still verifies only winners.
+
+The `sealed-panel-comparison.json` summary and `sealed-panel-episodes.jsonl`
+records separate plan counts, verifier passes, cases verified on the intended
+roles, per-lens winners above cutoff and the final choice. The offline
+`k3_link_floor` arm retains every K1 Entity Link choice, including any that later
+fail verification, and otherwise uses K3. It uses neither task labels nor
+verification outcomes to choose. Compare the same rows against K1 to measure
+additional coverage at a fixed minimum Link count.
+
+The `embedded` section replays the shared Embedded selector at both original
+budgets and records its actual producer. A sampled abstention can still yield a
+deterministic plan. Only Change and Link have task labels here. Other lenses
+are counted separately as ungraded, including on controls. This synthetic
+audit leaves installed policies unchanged and cannot qualify real tasks.
+
 ## Train and verify offline
 
 Use the repository toolchain, Python 3.12 and NumPy 2.3.5. From the repository
@@ -83,9 +104,9 @@ OPENBLAS_NUM_THREADS=1 python3 -B tools/dataset-scenarios/train_policy.py \
 - A case can produce zero, one or two proposals. Only proposed examples in
   the 80,000 training cases contribute gradients. A missing proposal counts
   as a deferral during evaluation. With no admitted observation the scorer receives
-  no call; this is not a low learned confidence decision. The offline comparison
-  does not run the product's separate rule/finding fallback or checkpoint registry
-  fallback, so it cannot establish either fallback's product utility. Names, seeds, questions, answer keys and
+  no call; this is not a low learned confidence decision. Training metrics exclude rule and finding fallbacks and checkpoint
+  registry recovery. The separate post-qualification audit covers first-choice
+  rule selection only. Names, seeds, questions, answer keys and
   split identifiers are excluded from model features.
 - Each optimizer arm uses 400 deterministic updates with 2,048 examples per step.
   The four arms cross constant/cosine learning-rate schedule with Adam/AdamW.

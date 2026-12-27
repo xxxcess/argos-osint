@@ -16,10 +16,10 @@ from torch.nn import functional as F
 
 from features import MAX_ACTIONS
 from labs_scenarios import DOMAINS, FEATURE_DIM, STOP, WAIT
-from lab_decisions import shared_gate, cue, argmax
+from lab_decisions import shared_gate, null_aware_gate, cue, argmax
 from lab_calibration import fit_auxiliary, fit_platt, calibration_summary, _sigmoid
 from controlled_rank_protocol import (
-    TRAIN_SEED, CALIBRATION_SEED, FRESH_SEED, SHIFT_SEED, FIT_SEEDS,
+    TRAIN_SEED, CALIBRATION_SEED, FRESH_SEED, SHIFT_SEED, SEALED_SHIFT_SEED, FIT_SEEDS,
     TRAIN_PER_FAMILY, CALIBRATION_PER_FAMILY, TEST_PER_FAMILY, EPOCHS,
     BATCH, FUSION_WEIGHT, UTILITY_WEIGHTS, cases, assert_disjoint, utility,
 )
@@ -36,7 +36,7 @@ SPECS = {
     "moe_no_interactions": (True, False, False),
     "moe_no_memory": (True, True, True),
 }
-MODES = ("fixed_work", "guarded")
+MODES = ("fixed_work", "guarded", "null_aware")
 CONTROLS = ("domain_cues", "adaptive", "plain_probability", "frozen_moe", "semantic_moe")
 CONTRASTS = (
     ("moe", "standalone"), ("moe", "moe_no_interactions"),
@@ -231,7 +231,10 @@ def rollout(s, name, mode, frame_fn, backbone, semantic, auxiliary, model=None, 
         start=time.process_time_ns()
         # Independent gate always runs first and never receives ranker scores.
         # Rank state is still advanced on WAIT to preserve causal history.
-        gate=shared_gate(s.domain,candidates,history,auxiliary,fixed_work=mode=="fixed_work")
+        if mode == "null_aware":
+            gate = null_aware_gate(s.domain, candidates, history, auxiliary)
+        else:
+            gate = shared_gate(s.domain, candidates, history, auxiliary, fixed_work=mode == "fixed_work")
         if model is None:
             scores=control_rank(name,s.domain,candidates,history,frame_fn,backbone,semantic,auxiliary)
         else:
@@ -267,6 +270,22 @@ def comparisons(arms, summary, paired):
                       for a,b in CONTRASTS}}
 
 
+def gate_comparisons(guarded_arms, null_aware_arms, paired):
+    """Compare null_aware_gate against shared_gate with each ranker held frozen."""
+    out = {}
+    for name in guarded_arms:
+        a = null_aware_arms[name]
+        b = guarded_arms[name]
+        out[name] = {
+            **paired(a, b),
+            "utility_delta": sum(r["utility"] - s["utility"] for r, s in zip(a, b, strict=True)),
+            "work_delta": sum(r["work"] - s["work"] for r, s in zip(a, b, strict=True)),
+            "false_stops_delta": sum(int(r["false_stop"]) - int(s["false_stop"]) for r, s in zip(a, b, strict=True)),
+            "null_no_probe_delta": sum(int(r["null_no_probe"]) - int(s["null_no_probe"]) for r, s in zip(a, b, strict=True)),
+        }
+    return out
+
+
 def run_controlled(args, backbone, semantic, frame_fn, summary, paired, evaluate,
                    checkpoint_digest):
     start=time.monotonic()
@@ -274,13 +293,14 @@ def run_controlled(args, backbone, semantic, frame_fn, summary, paired, evaluate
     calibrate=cases("train",CALIBRATION_SEED,CALIBRATION_PER_FAMILY)
     fresh=cases("heldout",FRESH_SEED,TEST_PER_FAMILY)
     shifted=cases("heldout",SHIFT_SEED,TEST_PER_FAMILY,shifted=True)
-    populations=dict(zip(("train","calibration","fresh","shifted"),
-                         assert_disjoint(train,calibrate,fresh,shifted),strict=True))
+    sealed_shift=cases("heldout",SEALED_SHIFT_SEED,TEST_PER_FAMILY,shifted=True)
+    populations=dict(zip(("train","calibration","fresh","shifted","sealed_shift"),
+                         assert_disjoint(train,calibrate,fresh,shifted,sealed_shift),strict=True))
     frozen={k:v.clone() for k,v in backbone.state_dict().items()}
     auxiliary,aux_report=fit_auxiliary(train,calibrate)
     train_traces=training_trajectories(train,frame_fn,backbone)
     cal_trace=systematic_traces(calibrate,frame_fn,backbone)
-    panels={"fresh":fresh,"shifted":shifted}
+    panels={"fresh":fresh,"shifted":shifted,"sealed_shift":sealed_shift}
     audit_traces={label:systematic_traces(pop,frame_fn,backbone) for label,pop in panels.items()}
     controls={}
     for label,pop in panels.items():
@@ -303,10 +323,12 @@ def run_controlled(args, backbone, semantic, frame_fn, summary, paired, evaluate
             "scope":"synthetic research only; no live or native qualification",
             "populations":populations,"population_parameters":{"train_seed":TRAIN_SEED,
                 "calibration_seed":CALIBRATION_SEED,"fresh_seed":FRESH_SEED,"shift_seed":SHIFT_SEED,
+                "sealed_shift_seed":SEALED_SHIFT_SEED,
                 "train_per_family":TRAIN_PER_FAMILY,"calibration_per_family":CALIBRATION_PER_FAMILY,
                 "test_per_family":TEST_PER_FAMILY},
             "shift":"all cues + N(0,.10) clipped, quality*.70, attribution*.80, half pending arrivals +1",
-            "utility_weights":UTILITY_WEIGHTS,"fit_seeds":FIT_SEEDS,"gate":"#226 independent guarded opportunity + plain probability; shared fixed WAIT",
+            "utility_weights":UTILITY_WEIGHTS,"fit_seeds":FIT_SEEDS,
+            "gate":"shared (#226 guarded opportunity + plain probability) vs null_aware (contrast null-episode head + active-episode floor); shared fixed WAIT",
             "calibration_note":"monotone calibration of deployed pooled ranking score; gate uses independent auxiliary, calibration cannot change rank order",
             "rank_loss":"probe-only CE + .75 full legal-probe BCE; no STOP/WAIT target",
             "fusion_weight":FUSION_WEIGHT,"rank_specs":{n:{"frozen_backbone":v[0],"interactions":v[1],"reset_memory":v[2]} for n,v in SPECS.items()},
@@ -354,11 +376,15 @@ def run_controlled(args, backbone, semantic, frame_fn, summary, paired, evaluate
             for d in DOMAINS:
                 subset=[s for s in pop if s.domain==d]
                 fit["panels"][label][d]={}
+                arms_by_mode={}
                 for mode in MODES:
                     learned={n:[rollout(s,n,mode,frame_fn,backbone,semantic,auxiliary,m,specs[n])
                                 for s in subset] for n,m in models.items()}
                     all_arms={**controls[label][d][mode],**learned}
+                    arms_by_mode[mode]=all_arms
                     fit["panels"][label][d][mode]={**comparisons(all_arms,summary,paired),"records":learned}
+                fit["panels"][label][d]["gate_null_aware_vs_guarded"]=gate_comparisons(
+                    arms_by_mode["guarded"],arms_by_mode["null_aware"],paired)
                 fit["panels"][label][d]["native"]={n:summarize(rows,summary) for n,rows in controls[label][d]["native"].items()}
         report["fits"].append(fit)
     if any(not torch.equal(frozen[k],v) for k,v in backbone.state_dict().items()):

@@ -371,25 +371,14 @@ pub(super) fn view(
                     preferences,
                     kit,
                 ));
-            if let Some(value) = selection(finding, cursor, family) {
-                side = side.child(
-                    title_label(value, kit)
-                        .color(hex(MOLTEN_ACCENT))
-                        .key("analysis-product-selection")
-                        .role("status")
-                        .wrap_anywhere(),
-                );
-            }
             if story {
-                side = side.child(section_name("Whole finding", kit)).children(
-                    lessons::follow_up_lenses(snapshot).next().map(|lens| {
-                        quiet(
-                            format!("Next question · {}", super::super::guide::lens_scope(lens)),
-                            kit,
-                        )
-                        .wrap()
-                    }),
-                );
+                side = side.children(lessons::follow_up_lenses(snapshot).next().map(|lens| {
+                    quiet(
+                        format!("Next question · {}", super::super::guide::lens_scope(lens)),
+                        kit,
+                    )
+                    .wrap()
+                }));
             }
             let expanded = view.product_expanded;
             body = body.child(

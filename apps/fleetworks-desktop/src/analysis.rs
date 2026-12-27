@@ -3577,6 +3577,13 @@ mod tests {
                     .product_cursor,
                 3
             );
+            assert_eq!(
+                view.elements()
+                    .iter()
+                    .filter(|el| el.key.as_deref() == Some("analysis-product-selection"))
+                    .count(),
+                1
+            );
             press(&mut view, "analysis-product-expand");
             assert!(view.find("analysis-product-evidence").is_none());
             press(&mut view, "analysis-products-pulse");

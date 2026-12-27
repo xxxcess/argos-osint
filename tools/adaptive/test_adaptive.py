@@ -131,3 +131,23 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(replay(panel, scores, margin=0., per_work=True)["hits"], 1)
         low = [[-3., 2., -1.] + [0.] * 4] * 2
         self.assertTrue(replay(panel, low, margin=1., per_work=True)["stop"])
+
+    def test_panel_tensors_and_deterministic_masked_fit(self):
+        from train import fit, panel_tensors
+        c1 = Check((1., 0., .8, .2, .25, 1., 0., 1.), True)
+        c2 = Check((1., 0., .1, .0, .50, 0., 1., 1.), False)
+        c3 = Check((1., 0., .0, .0, .25, 0., 0., 1.), False)
+        panels = [Panel("p1", "f1", (c1, c2)), Panel("p2", "f2", (c3,)), Panel("empty", "f3", ())]
+        px, py, pvalid, plogw, putil = panel_tensors(panels)
+        self.assertEqual(tuple(px.shape), (2, 2, 8))
+        self.assertEqual(tuple(py.shape), (2, 2, 7))
+        self.assertTrue(bool(pvalid[0, 0]) and bool(pvalid[0, 1]) and bool(pvalid[1, 0]))
+        self.assertFalse(bool(pvalid[1, 1]))
+        self.assertAlmostEqual(float(putil[0, 0]), 1.0, places=5)
+        self.assertAlmostEqual(float(putil[0, 1]), 0.0, places=5)
+        self.assertAlmostEqual(float(plogw[0, 1]), 0.693147, places=4)
+        m1 = fit(panels, seed=31, excluded=("relationship",))
+        m2 = fit(panels, seed=31, excluded=("relationship",))
+        for k in m1.state_dict():
+            self.assertTrue(torch.equal(m1.state_dict()[k], m2.state_dict()[k]))
+        self.assertTrue(torch.equal(m1[0].weight[:, 5], torch.zeros(16)))

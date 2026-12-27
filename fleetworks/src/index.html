@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Fleetworks concepts</title><style>
+@font-face{font-family:Inter;font-weight:400;src:url(../node_modules/@fontsource/inter/files/inter-latin-400-normal.woff2)}
+@font-face{font-family:Inter;font-weight:600;src:url(../node_modules/@fontsource/inter/files/inter-latin-600-normal.woff2)}
+@font-face{font-family:Inter;font-weight:700;src:url(../node_modules/@fontsource/inter/files/inter-latin-700-normal.woff2)}
+@font-face{font-family:JBM;src:url(../node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2)}
+html,body{margin:0;background:#060709}svg{display:block;width:100vw;height:auto;font-family:Inter,sans-serif}</style></head>
+<body><svg id="stage" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg"></svg>
+<script src="engine.js"></script><script src="mech.js"></script><script src="hud.js"></script><script src="scenes.js"></script>
+<script>
+/* live playback: keys 1-5 switch concept, space pauses. ?capture disables the clock. */
+if(!location.search.includes('capture')){let i=(+location.hash.slice(1)||1)-1,p=false,t=0,l=performance.now();
+addEventListener('keydown',e=>{if(e.key>='1'&&e.key<='5')i=+e.key-1;if(e.key===' ')p=!p});
+(function loop(n){if(!p)t=(t+Math.max(0,n-l)/8000)%1;l=n;render(i,t);requestAnimationFrame(loop)})(l)}
+</script></body></html>

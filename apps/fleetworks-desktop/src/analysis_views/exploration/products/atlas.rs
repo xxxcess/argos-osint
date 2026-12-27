@@ -87,7 +87,7 @@ fn arc(a: [f32; 2], b: [f32; 2]) -> Path {
 }
 
 // Deduplicate by ID, preserving first appearance. Identical previews may be distinct nodes.
-fn endpoints<'a>(page: &'a [GraphEdge], left: bool) -> Vec<&'a str> {
+fn endpoints(page: &[GraphEdge], left: bool) -> Vec<&str> {
     let mut ids = Vec::new();
     for edge in page {
         let id = if left {

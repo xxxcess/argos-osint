@@ -8,6 +8,53 @@ use fleetworks_contracts::visual_discovery::Family;
 
 pub(super) const REVIEW: &str = "analysis-frontier-review";
 
+mod atlas;
+mod overview;
+mod pulse;
+
+use crate::theme::{hex, ACCENT, MOLTEN_ACCENT, SURFACE_RAISED};
+
+const TABS: [(ProductFamily, &str, &str); 4] = [
+    (ProductFamily::Atlas, "Atlas", "analysis-products-atlas"),
+    (ProductFamily::Pulse, "Pulse", "analysis-products-pulse"),
+    (
+        ProductFamily::Frontier,
+        "Frontier",
+        "analysis-products-frontier",
+    ),
+    (
+        ProductFamily::Synthesis,
+        "Synthesis",
+        "analysis-products-synthesis",
+    ),
+];
+
+fn switch(
+    family: Option<ProductFamily>,
+    active: bool,
+    key: &'static str,
+) -> impl Fn(&mut State, &mut Tx) + Copy {
+    move |state, tx| {
+        if let Some(e) = &mut state.analysis.exploration {
+            let view = &mut e.studio;
+            view.product_family = family.filter(|_| !active);
+            view.product_overview = family.is_none() && !active;
+            view.product_chapter = 0;
+            view.product_cursor = 0;
+            view.product_expanded = false;
+            focus_control(tx, key);
+        }
+    }
+}
+
+fn finish(active: bool) -> MetalFinish {
+    if active {
+        MetalFinish::GoldCta
+    } else {
+        MetalFinish::ObsidianPill
+    }
+}
+
 pub(super) fn selector(view: &StudioView, preferences: ViewPreferences, kit: &Kit) -> El {
     let mut row = rune::row()
         .key("analysis-products")
@@ -18,185 +65,378 @@ pub(super) fn selector(view: &StudioView, preferences: ViewPreferences, kit: &Ki
         .flex_wrap()
         .center_y()
         .gap(5.0);
-    for (family, title, key) in [
-        (ProductFamily::Atlas, "Atlas", "analysis-products-atlas"),
-        (ProductFamily::Pulse, "Pulse", "analysis-products-pulse"),
-        (
-            ProductFamily::Frontier,
-            "Frontier",
-            "analysis-products-frontier",
-        ),
-        (
-            ProductFamily::Synthesis,
-            "Synthesis",
-            "analysis-products-synthesis",
-        ),
-    ] {
-        let selected = view.product_family == Some(family);
+    for (family, title, key) in std::iter::once((None, "Overview", "analysis-products-overview"))
+        .chain(TABS.map(|(f, t, k)| (Some(f), t, k)))
+    {
+        let active = family.map_or(view.product_overview, |f| view.product_family == Some(f));
         row = row.child(
             finding_button(
-                ActionButton::new(title).key(key).finish(if selected {
-                    MetalFinish::GoldCta
-                } else {
-                    MetalFinish::ObsidianPill
-                }),
-                move |state, tx| {
-                    if let Some(e) = &mut state.analysis.exploration {
-                        e.studio.product_family = (!selected).then_some(family);
-                        focus_control(tx, key);
-                    }
-                },
+                ActionButton::new(title).key(key).finish(finish(active)),
+                switch(family, active, key),
                 true,
                 preferences,
                 kit,
             )
-            .checked(selected),
+            .checked(active),
         );
     }
     row
 }
 
+fn pick(index: usize) -> impl Fn(&mut State, &mut Tx) + Copy {
+    move |state, _| {
+        if let Some(e) = &mut state.analysis.exploration {
+            e.studio.product_cursor = index;
+        }
+    }
+}
+
+fn links(family: Family) -> bool {
+    matches!(family, Family::Relationship | Family::Association)
+}
+
+fn chapters(
+    product: ProductFamily,
+    snapshot: &AnalysisExploration,
+    candidates: &[(usize, &Finding)],
+    step: usize,
+) -> Vec<(usize, Family)> {
+    discovery::ranked(&snapshot.run, candidates, step, |family| match product {
+        ProductFamily::Atlas => links(family),
+        ProductFamily::Pulse => {
+            matches!(family, Family::Time | Family::Comparison | Family::Sequence)
+        }
+        ProductFamily::Synthesis => true,
+        ProductFamily::Frontier => false,
+    })
+}
+
+fn pager(cursor: usize, total: usize, unit: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+    let mut row = rune::row()
+        .center_y()
+        .flex_wrap()
+        .gap(8.0)
+        .child(quiet(format!("{unit} {} / {total}", cursor + 1), kit).role("status"));
+    for (label, key, index, enabled) in [
+        (
+            "Previous",
+            "analysis-product-prev",
+            cursor.saturating_sub(1),
+            cursor > 0,
+        ),
+        (
+            "Next",
+            "analysis-product-next",
+            cursor + 1,
+            cursor + 1 < total,
+        ),
+    ] {
+        row = row.child(finding_button(
+            ActionButton::new(label).key(key).disabled(!enabled),
+            pick(index),
+            enabled,
+            preferences,
+            kit,
+        ));
+    }
+    row
+}
+
+fn split(main: El, side: El, wide: bool) -> El {
+    let row = if wide {
+        rune::row()
+            .items_start()
+            .child(main.w(0.0).grow(1.0))
+            .child(side.w(260.0))
+    } else {
+        rune::col().child(main.w_full()).child(side.w_full())
+    };
+    row.w_full().min_w(0.0).gap(12.0)
+}
+
+fn well() -> El {
+    rune::col()
+        .min_w(0.0)
+        .gap(8.0)
+        .padding(12.0)
+        .radius(9.0)
+        .fill(hex(SURFACE_RAISED))
+}
+
+fn selection(finding: &Finding, cursor: usize, family: Family) -> Option<String> {
+    if links(family) {
+        if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
+            let edge = edges.get(cursor)?;
+            let endpoint = |id: &str| nodes.iter().find(|n| n.id == id).map(|n| n.label.as_str());
+            return Some(format!(
+                "{}  ↔  {}",
+                endpoint(&edge.from)?,
+                endpoint(&edge.to)?
+            ));
+        }
+    } else if let Some(chart) = &finding.chart {
+        let mark = chart.marks.get(cursor)?;
+        if let (ChartKind::Paired, Some(before)) = (chart.kind, &mark.comparison) {
+            return Some(format!(
+                "{} · {} → {} {}",
+                mark.label, before, mark.value, chart.unit
+            ));
+        }
+        if let (Some(count), Some(total)) = (mark.count, mark.denominator) {
+            return Some(format!(
+                "{} · {}",
+                mark.label,
+                count_with_total(count, Some(total), "record")
+            ));
+        }
+        return Some(visuals::mark_description(mark, chart));
+    }
+    let Some(FindingData::Table { rows, columns }) = &finding.data else {
+        return None;
+    };
+    Some(format!(
+        "{} · {}",
+        columns.first()?,
+        rows.get(cursor)?.first()?
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn view(
-    product: ProductFamily,
     state: &State,
     exploration: &Exploration,
     snapshot: &AnalysisExploration,
     candidates: &[(usize, &Finding)],
     step: usize,
-    sidebar: bool,
     width: f32,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let run = &snapshot.run;
-    let mut body = rune::col().w_full().min_w(0.0).gap(6.0);
-    if product == ProductFamily::Frontier {
-        body = body.child(frontier(
-            state,
-            exploration,
-            snapshot,
-            width,
-            preferences,
-            kit,
-        ));
-    } else {
-        let (title, empty) = match product {
-            ProductFamily::Atlas => (
-                "Relationship atlas",
-                "No observed relationships in this publication.",
-            ),
-            ProductFamily::Pulse => (
-                "Change & behavior",
-                "No supported comparison or ordered series in this publication.",
-            ),
-            ProductFamily::Synthesis => (
-                "Evidence brief",
-                "No observed or verified views with sufficient support.",
-            ),
-            ProductFamily::Frontier => unreachable!(),
-        };
-        body = body.child(heading(title, kit).role("heading"));
-        let selected = discovery::ranked(run, candidates, step, |family| match product {
-            ProductFamily::Atlas => matches!(family, Family::Relationship | Family::Association),
-            ProductFamily::Pulse => {
-                matches!(family, Family::Time | Family::Comparison | Family::Sequence)
-            }
-            ProductFamily::Synthesis => true,
-            ProductFamily::Frontier => false,
-        });
-        if selected.is_empty() {
-            body = body.child(quiet(empty, kit).role("status").wrap());
-        }
-        let wide = width >= 780.0;
-        let mut cards = if wide {
-            rune::row().items_start()
-        } else {
-            rune::col()
-        }
+    let view = &exploration.studio;
+    let mut body = rune::col()
+        .key("analysis-product-workspace")
         .w_full()
         .min_w(0.0)
-        .gap(8.0);
-        for (position, family) in selected {
+        .gap(10.0);
+    let wide = width >= 730.0;
+    let inner = (width
+        - if wide && !view.product_expanded {
+            272.0
+        } else {
+            0.0
+        }
+        - 42.0)
+        .max(220.0);
+    let product = view.product_family;
+    let workspace = match product {
+        None => overview::cards(snapshot, candidates, step, width, preferences, kit),
+        Some(ProductFamily::Frontier) => split(
+            overview::fields(snapshot, view.product_cursor, inner, preferences, kit),
+            well().child(frontier(
+                state,
+                exploration,
+                snapshot,
+                260.0,
+                preferences,
+                kit,
+            )),
+            wide,
+        ),
+        Some(product) => {
+            let ranked = chapters(product, snapshot, candidates, step);
+            let chapter = view.product_chapter.min(ranked.len().saturating_sub(1));
+            let Some(&(position, family)) = ranked.get(chapter) else {
+                let message = match product {
+                    ProductFamily::Atlas => "No observed relationships in this publication.",
+                    ProductFamily::Pulse => {
+                        "No supported comparison or ordered series in this publication."
+                    }
+                    _ => "No observed or verified views with sufficient support.",
+                };
+                return body.child(quiet(message, kit).role("status").wrap());
+            };
             let (index, finding) = candidates[position];
-            let mut card = rune::col().gap(4.0).min_w(0.0).w_full().child(
-                quiet(
-                    format!(
-                        "{} · {} · Finding {}",
-                        discovery::label(family),
-                        finding.verification.label(),
-                        index + 1
-                    ),
-                    kit,
-                )
-                .wrap(),
-            );
-            if product == ProductFamily::Synthesis {
-                card = card
-                    .child(line(&finding.title, kit).wrap_anywhere())
-                    .child(quiet(counts::detail(finding, run.lens), kit).wrap_anywhere())
-                    .child(quiet(&finding.method, kit).wrap_anywhere())
-                    .children(
-                        finding
-                            .limitations
-                            .iter()
-                            .map(|s| quiet(s, kit).wrap_anywhere()),
+            let story = product == ProductFamily::Synthesis;
+            if ranked.len() > 1 || story {
+                let mut rail = rune::row()
+                    .gap(5.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(section_name(if story { "Chapters" } else { "Views" }, kit));
+                for (i, &(_, kind)) in ranked.iter().enumerate() {
+                    let label = format!("{:02}  {}", i + 1, discovery::label(kind));
+                    rail = rail.child(
+                        finding_button(
+                            ActionButton::new(label)
+                                .key(format!("analysis-product-chapter-{i}"))
+                                .finish(finish(i == chapter)),
+                            move |state, _| {
+                                if let Some(e) = &mut state.analysis.exploration {
+                                    e.studio.product_chapter = i;
+                                    e.studio.product_cursor = 0;
+                                }
+                            },
+                            true,
+                            preferences,
+                            kit,
+                        )
+                        .checked(i == chapter),
                     );
+                }
+                body = body.child(rail);
             }
-            if position != step {
-                card = card.child(
-                    finding_button(
-                        ActionButton::new(if product == ProductFamily::Synthesis {
-                            "Inspect finding".to_owned()
-                        } else {
-                            finding.title.clone()
-                        })
-                        .key(format!("analysis-product-open-{index}"))
-                        .truncate_label(),
-                        select_step(Phase::Publish, position, sidebar),
-                        true,
-                        preferences,
+            let (total, unit) = if links(family) {
+                (
+                    atlas::len(finding),
+                    if matches!(finding.data, Some(FindingData::Graph { .. })) {
+                        "Link"
+                    } else {
+                        "Row"
+                    },
+                )
+            } else {
+                (
+                    pulse::len(finding),
+                    if finding.chart.is_some() {
+                        "Mark"
+                    } else {
+                        "Row"
+                    },
+                )
+            };
+            let cursor = view.product_cursor.min(total.saturating_sub(1));
+            let plot = if links(family) {
+                atlas::canvas(finding, cursor, inner, preferences, kit)
+            } else {
+                pulse::canvas(finding, cursor, inner, preferences, kit)
+            };
+            let mut main = well()
+                .key("analysis-product-canvas")
+                .child(title_label(&finding.title, kit).wrap_anywhere())
+                .child(plot);
+            if total > 1 {
+                main = main.child(pager(cursor, total, unit, preferences, kit));
+            }
+            let mut side = well()
+                .key("analysis-product-evidence")
+                .child(
+                    section_name(if story { "Evidence brief" } else { "Evidence" }, kit)
+                        .color(hex(ACCENT)),
+                )
+                .child(
+                    line(
+                        format!("{} · Finding {}", finding.verification.label(), index + 1),
                         kit,
                     )
-                    .help(finding.title.clone()),
+                    .wrap(),
+                );
+            if let Some(value) = selection(finding, cursor, family) {
+                side = side.child(
+                    title_label(value, kit)
+                        .color(hex(MOLTEN_ACCENT))
+                        .key("analysis-product-selection")
+                        .role("status")
+                        .wrap_anywhere(),
                 );
             }
+            if story {
+                side = side
+                    .child(section_name("Whole finding", kit))
+                    .child(line(counts::detail(finding, snapshot.run.lens), kit).wrap_anywhere());
+            }
             if let Some(n) = finding.denominator {
-                card = card.child(quiet(format!("Denominator · {n}"), kit).wrap());
+                side = side.child(
+                    quiet(format!("Denominator · {}", counts::grouped_count(n)), kit).wrap(),
+                );
             }
-            if product == ProductFamily::Synthesis {
-                card = super::super::panel(card, preferences);
-            }
-            cards = cards.child(if wide {
-                card.w(0.0).grow(1.0).min_w(0.0)
-            } else {
-                card
-            });
-        }
-        body = body.child(cards);
-        if product == ProductFamily::Synthesis {
-            body = body
-                .child(
-                    quiet(
-                        format!(
-                            "Revision {} · Job {} · {} rows profiled",
-                            run.scope.revision, run.job_id, snapshot.context.rows_profiled
-                        ),
-                        kit,
-                    )
-                    .wrap_anywhere(),
+            side = side
+                .child(quiet(&finding.method, kit).wrap_anywhere())
+                .children(
+                    finding
+                        .limitations
+                        .iter()
+                        .map(|s| quiet(s, kit).color(hex(MOLTEN_ACCENT)).wrap_anywhere()),
                 )
-                .children(lessons::follow_up_lenses(snapshot).next().map(|lens| {
+                .child(finding_button(
+                    ActionButton::new("Open finding").key(format!("analysis-product-open-{index}")),
+                    move |state, tx| {
+                        if let Some(e) = &mut state.analysis.exploration {
+                            e.studio.product_family = None;
+                            e.studio.product_expanded = false;
+                        }
+                        state.select_studio_finding(Phase::Publish, position, tx);
+                        focus_control(tx, "analysis-products-overview");
+                    },
+                    true,
+                    preferences,
+                    kit,
+                ));
+            if story {
+                side = side.children(lessons::follow_up_lenses(snapshot).next().map(|lens| {
                     quiet(
                         format!("Next question · {}", super::super::guide::lens_scope(lens)),
                         kit,
                     )
                     .wrap()
                 }));
+            }
+            let expanded = view.product_expanded;
+            body = body.child(
+                rune::row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        quiet(
+                            format!(
+                                "{}  /  {}  ·  Revision {}",
+                                discovery::label(family),
+                                snapshot.run.lens.label(),
+                                snapshot.run.scope.revision
+                            ),
+                            kit,
+                        )
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .wrap_anywhere(),
+                    )
+                    .child(
+                        finding_button(
+                            ActionButton::new(if expanded {
+                                "Show evidence"
+                            } else {
+                                "Expand canvas"
+                            })
+                            .key("analysis-product-expand"),
+                            move |state, _| {
+                                if let Some(e) = &mut state.analysis.exploration {
+                                    e.studio.product_expanded = !expanded;
+                                }
+                            },
+                            true,
+                            preferences,
+                            kit,
+                        )
+                        .checked(expanded),
+                    ),
+            );
+            if expanded {
+                main.w_full()
+            } else {
+                split(main, side, wide)
+            }
         }
-        body = body.child(quiet("Saved evidence · Rule-based selection", kit).wrap());
-    }
-    body.children((!candidates.is_empty()).then(|| section_name("Selected finding", kit)))
+    };
+    let workspace = workspace.key(format!(
+        "analysis-product-panel-{product:?}-{}",
+        view.product_chapter
+    ));
+    body.child(if preferences.reduced_motion {
+        workspace.instant_changes()
+    } else {
+        workspace.transition(rune::Transition::offset(0.0, 6.0))
+    })
 }
 
 fn frontier(

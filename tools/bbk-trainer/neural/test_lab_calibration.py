@@ -39,7 +39,7 @@ class AuxiliaryTests(unittest.TestCase):
             for name in ("plain_raw","graph_raw","plain_calibrated","graph_calibrated"):
                 self.assertEqual(set(p[name]),ids)
                 self.assertTrue(all(0<=v<=1 and math.isfinite(v) for v in p[name].values()))
-            for name in ("stop_raw","stop_calibrated"):
+            for name in ("stop_raw","stop_calibrated","null_raw","null_calibrated"):
                 self.assertTrue(0<=p[name]<=1 and math.isfinite(p[name]))
 
     def test_graph_pair_and_serialization(self):
@@ -52,6 +52,9 @@ class AuxiliaryTests(unittest.TestCase):
             self.assertGreater(h["stop"]["training_rows"],0)
             self.assertGreater(h["stop"]["training_positive"],0)
             self.assertGreater(h["stop"]["training_rows"]-h["stop"]["training_positive"],0)
+            self.assertEqual(h["null"]["training_rows"],h["stop"]["training_rows"])
+            self.assertGreater(h["null"]["training_positive"],0)
+            self.assertGreater(h["null"]["training_rows"]-h["null"]["training_positive"],0)
         self.assertEqual(self.models.to_dict(),
                          json.loads(json.dumps(self.models.to_dict(),allow_nan=False)))
 

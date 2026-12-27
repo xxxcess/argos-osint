@@ -213,3 +213,39 @@ FLEETWORKS_VIGIL_CHRONOLOGY="$PWD/chronology.jsonl" python3 scripts/agent_cargo.
 Use the separate `storage_bootstrap` tests with required Embedded storage to
 verify restart, owner isolation and saved decisions. Keep public stress results
 separate from the independent Vigil assessment.
+
+
+### Matched WAIT/rank challenger and retained-object saturation
+
+Run the development experiment without changing the installed v1 checkpoint:
+
+```sh
+python3 -B tools/watch-trainer/qualification_experiment.py --out /tmp/vigil-open-gate.json
+python3 -B tools/watch-trainer/history_comparison.py --dense
+```
+
+The experiment fits the same multiclass ranking network per seed, for all 15
+fitting seeds 913577–913591 with the predeclared 20-epoch budget. An independent
+binary WAIT model receives the same training examples and 20 epochs; this adds
+a complete fit per seed and must be counted as extra work. Its probability,
+the rank network's non-WAIT probability, and their equal-weight average compete
+as gating arms on calibration only. Rank among non-WAIT actions uses the same
+multiclass checkpoint and the eligibility mask in all arms. Calibration uses
+crossed and uncrossed legacy calibration episodes and separately generated
+stress and authored calibration panels. No open test labels choose the gate or
+cutoffs. The report includes all arm results, selected gate, calibration
+denominators, exact split hashes, missed and unnecessary counts, eligible
+singleton and ambiguity results, and worst-panel seed passage (<5% missed,
+<2% unnecessary, zero unsupported). The legacy holdout and repeatedly reviewed
+stress/shift seeds are public diagnostic regressions, not blind qualification.
+The additional stress (20261221) and authored shift (701939) instances are new
+to this selection procedure, not independently sealed customer scenarios.
+
+The saturation command measures the retained Python object graph after every
+admission for 48 keys × 16 points, at multiple string widths. Compact integer
+arrays and oldest-key eviction enforce 65,536 bytes; under byte pressure the
+research summary can evict earlier than the native implementation. The
+measurement excludes transient allocations, interpreter overhead outside retained
+history and native RSS. Neither the open simulation screens nor the Python
+memory test establishes native latency, parity, installed model identity, real
+device performance, or release qualification. All remain separate requirements.

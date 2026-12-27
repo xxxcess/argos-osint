@@ -146,6 +146,9 @@ enum Command {
         /// Experimental observation-only movement lookahead against the same MoE.
         #[arg(long)]
         predictive_worker: Option<PathBuf>,
+        /// Compare legacy exhaustive, new exhaustive or exact new pruned scoring.
+        #[arg(long, requires = "predictive_worker")]
+        predictive_scoring: Option<neural_benchmark::PredictiveScoring>,
         #[command(flatten)]
         matchup: NeuralMatchArgs,
     },
@@ -181,6 +184,9 @@ enum Command {
     CompareSampledFields {
         #[arg(long)]
         input: PathBuf,
+        /// Audit all admitted plans and replay Embedded selection after ranking.
+        #[arg(long)]
+        audit_selection: bool,
     },
     /// Run a frozen model against JSONL tables without exporting features.
     EvaluateSampled {
@@ -259,6 +265,7 @@ fn main() -> Result<()> {
             seed,
             reset_gru,
             predictive_worker,
+            predictive_scoring,
             matchup,
         } => {
             let schedule = matchup.schedule(pairs, seed)?;
@@ -269,7 +276,7 @@ fn main() -> Result<()> {
                         && matchup.opponent_checkpoint.as_ref() == Some(&matchup.checkpoint),
                     "predictive benchmark requires the same fused checkpoint on both seats"
                 );
-                WorkerMode::Predictive(script)
+                WorkerMode::Predictive(script, predictive_scoring.unwrap_or_default())
             } else if reset_gru {
                 WorkerMode::GreedyResetGru
             } else {
@@ -303,7 +310,10 @@ fn main() -> Result<()> {
         Command::EncodeSampled { diagnostics } => {
             sampled::stream::stream(None, diagnostics.as_deref())
         }
-        Command::CompareSampledFields { input } => sampled::stream::compare_fields(&input),
+        Command::CompareSampledFields {
+            input,
+            audit_selection,
+        } => sampled::stream::compare_fields(&input, audit_selection),
         Command::EvaluateSampled { input, diagnostics } => {
             sampled::stream::stream(Some(&input), diagnostics.as_deref())
         }

@@ -68,7 +68,7 @@ jobs:
   train:
     name: Fit and qualify sampled Dataset Studio policy on the synthetic benchmark
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 110
     env:
       SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
       PYTHONDONTWRITEBYTECODE: "1"
@@ -103,10 +103,11 @@ jobs:
           "$python" tools/dataset-scenarios/encode_policy.py --trainer "$trainer" --workers 4 \
             --output "$RUNNER_TEMP/cases.jsonl" --admission-report "$RUNNER_TEMP/admission.json"
           "$python" tools/dataset-scenarios/train_policy.py --trainer "$trainer" \
-            --cases "$RUNNER_TEMP/cases.jsonl" --out "$RUNNER_TEMP/policy"
+            --cases "$RUNNER_TEMP/cases.jsonl" --out "$RUNNER_TEMP/policy" \
+            --admission-report "$RUNNER_TEMP/admission.json"
           cp "$RUNNER_TEMP/admission.json" "$RUNNER_TEMP/policy/admission.json"
           printf '## Synthetic model qualification\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
-          jq '{qualified,checks,test,conditional_test_selection,partitions}' "$RUNNER_TEMP/policy/qualification.json" >> "$GITHUB_STEP_SUMMARY"
+          jq '{qualified,all_seeds_qualified,frozen_seeds_qualified,checks,test,conditional_test_selection,partitions,seed_runs}' "$RUNNER_TEMP/policy/qualification.json" >> "$GITHUB_STEP_SUMMARY"
           printf '```\n' >> "$GITHUB_STEP_SUMMARY"
       - name: Replay frozen weights on legacy regression snapshots
         env:
@@ -151,6 +152,22 @@ jobs:
           path: ${{ runner.temp }}/policy/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Enforce the frozen synthetic qualification screen after evidence upload
+        run: |
+          set -euo pipefail
+          jq -e '
+            .frozen_seeds_qualified == true and .all_seeds_qualified == true and
+            .seed_count == 5 and .primary_seed == 42 and
+            (.seeds | sort) == [42,137,2026,4099,98231] and
+            all(.seed_runs[]; .qualified == true and .test.unsupported == 0 and
+                .checks.per_lens_coverage == true and
+                all(.conditional_test_selection[]; .available > 0 and .useful * 10 >= .available * 7 and
+                    .matching_verified_proposals == .available and
+                    .oracle_opportunities >= .matching_encoded_proposals and
+                    .matching_encoded_proposals >= .matching_verified_proposals))
+          ' "$RUNNER_TEMP/policy/qualification.json"
+          test -f "$RUNNER_TEMP/policy/candidate.json"
 
   independent:
     name: Report independent real-task qualification availability

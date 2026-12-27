@@ -8,6 +8,7 @@
 //! 6. Mass Concurrent Cancellation Stress (30 parallel cancellation lifecycles)
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -24,6 +25,10 @@ use serde_json::json;
 use tokio::sync::watch;
 
 static INIT_STORAGE: Once = Once::new();
+
+// These tests share the process-wide Embedded runtime. Keep unrelated stress
+// waves out of the timed sample while preserving concurrency within each wave.
+static STORAGE_LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 async fn init_test_runtime() {
     INIT_STORAGE.call_once(|| {
@@ -268,6 +273,7 @@ async fn stress_test_inflight_leader_dropped_follower_fallback() {
 
 #[tokio::test]
 async fn stress_test_tool_runner_cancellation_responsiveness() {
+    let _load = STORAGE_LOAD.read().await;
     init_test_runtime().await;
     let dir = tempfile::tempdir().unwrap();
     let _ = ReconStore::open(dir.path()).await.unwrap();
@@ -402,6 +408,7 @@ async fn stress_test_holehe_cancellation_responsiveness() {
 
 #[tokio::test]
 async fn stress_test_mass_concurrent_cancellation_cycles() {
+    let _load = STORAGE_LOAD.read().await;
     init_test_runtime().await;
     let dir = tempfile::tempdir().unwrap();
     let _ = ReconStore::open(dir.path()).await.unwrap();
@@ -460,8 +467,37 @@ async fn stress_test_mass_concurrent_cancellation_cycles() {
     println!("stress: 20 concurrent cancellation cycles completed with 0 leaks.");
 }
 
+// A startup sleep can include initialization in the measurement or let a
+// fast offline fixture finish before cancellation. Signal only after the
+// operation has actually yielded, not merely when its task was spawned.
+async fn spawn_until_pending<F>(operation: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut ready = Some(ready);
+        tokio::pin!(operation);
+        std::future::poll_fn(|cx| {
+            let result = operation.as_mut().poll(cx);
+            if let (true, Some(signal)) = (result.is_pending(), ready.take()) {
+                let _ = signal.send(());
+            }
+            result
+        })
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("operation did not start")
+        .expect("operation finished without yielding");
+    task
+}
+
 #[tokio::test]
 async fn stress_test_prompt_cancellation_latency_via_service_cancel() {
+    let _load = STORAGE_LOAD.write().await;
     init_test_runtime().await;
     let dir = tempfile::tempdir().unwrap();
     let _ = ReconStore::open(dir.path()).await.unwrap();
@@ -471,18 +507,16 @@ async fn stress_test_prompt_cancellation_latency_via_service_cancel() {
     let runner = service.tool_runner();
 
     let num_tasks = 20;
-    let max_observed_latency = Arc::new(Mutex::new(Duration::ZERO));
     let mut handles = Vec::with_capacity(num_tasks);
 
     for i in 0..num_tasks {
         let runner_clone = runner.clone();
-        let max_lat = Arc::clone(&max_observed_latency);
 
         handles.push(tokio::spawn(async move {
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_clone = Arc::clone(&cancel);
 
-            let exec_fut = tokio::spawn(async move {
+            let exec_fut = spawn_until_pending(async move {
                 runner_clone
                     .execute_tool_without_reservation(
                         holehe::TOOL_ID,
@@ -491,10 +525,8 @@ async fn stress_test_prompt_cancellation_latency_via_service_cancel() {
                         &cancel_clone,
                     )
                     .await
-            });
-
-            // Allow task to initialize and enter select wait
-            tokio::time::sleep(Duration::from_millis(3 + (i % 4) as u64)).await;
+            })
+            .await;
 
             let cancel_time = Instant::now();
             if i % 2 == 0 {
@@ -506,45 +538,46 @@ async fn stress_test_prompt_cancellation_latency_via_service_cancel() {
             let res = tokio::time::timeout(Duration::from_millis(200), exec_fut).await;
             let latency = cancel_time.elapsed();
 
-            assert!(
-                res.is_ok(),
-                "Task {i} timed out after 200ms awaiting prompt cancellation"
-            );
-            let outcome = res.unwrap().unwrap();
-            let is_cancelled = match &outcome {
-                Err(e) => e.to_string().contains("cancelled"),
-                Ok(r) => r.status == "cancelled" || (r.observations.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false)),
+            let status = match res {
+                Err(_) => "timeout",
+                Ok(Err(_)) => "join error",
+                Ok(Ok(Err(error))) if error.to_string().contains("cancelled") => "cancelled",
+                Ok(Ok(Ok(result)))
+                    if result.status == "cancelled"
+                        || result
+                            .observations
+                            .get("cancelled")
+                            .and_then(|v| v.as_bool())
+                            == Some(true) =>
+                {
+                    "cancelled"
+                }
+                _ => "not cancelled",
             };
-            if !is_cancelled {
-                println!("Task {i} was not cancelled! outcome = {outcome:?}");
-            }
-            assert!(
-                is_cancelled,
-                "Task {i} must reflect cancellation (either Err('cancelled') or Ok(status='cancelled')), got: {outcome:?}"
-            );
-
-            let mut m = max_lat.lock().unwrap();
-            if latency > *m {
-                *m = latency;
-            }
-
-            assert!(
-                latency < Duration::from_millis(50),
-                "Task {i} prompt cancellation latency {:?} exceeded 50ms cap",
-                latency
-            );
+            (latency, status)
         }));
     }
 
-    for h in handles {
-        h.await.unwrap();
+    // Join the entire batch before asserting. A slow response must not poison
+    // a shared lock and hide the outcomes of the other nineteen tasks.
+    let mut samples = Vec::with_capacity(num_tasks);
+    for handle in handles {
+        samples.push(handle.await);
     }
-
-    let peak_lat = *max_observed_latency.lock().unwrap();
-    println!("stress: 20 prompt cancellations completed. Peak latency = {peak_lat:?}");
+    for (i, sample) in samples.iter().enumerate() {
+        let path = if i % 2 == 0 {
+            "Service::cancel"
+        } else {
+            "cancel_with_notify"
+        };
+        println!("Task {i} {path}: {sample:?}");
+    }
+    let cap = Duration::from_millis(50);
     assert!(
-        peak_lat < Duration::from_millis(50),
-        "Peak cancellation latency {peak_lat:?} exceeded 50ms threshold"
+        samples.iter().all(|sample| matches!(
+            sample, Ok((latency, "cancelled")) if *latency < cap
+        )),
+        "all {num_tasks} tasks must report cancellation in less than {cap:?}"
     );
 
     assert_eq!(
@@ -556,6 +589,7 @@ async fn stress_test_prompt_cancellation_latency_via_service_cancel() {
 
 #[tokio::test]
 async fn stress_test_rapid_concurrent_select_drops_on_tool_runner() {
+    let _load = STORAGE_LOAD.read().await;
     init_test_runtime().await;
     let dir = tempfile::tempdir().unwrap();
     let _ = ReconStore::open(dir.path()).await.unwrap();
@@ -618,6 +652,7 @@ async fn stress_test_rapid_concurrent_select_drops_on_tool_runner() {
 
 #[tokio::test]
 async fn stress_test_repeated_mass_cancellation_waves_zero_permit_leak() {
+    let _load = STORAGE_LOAD.read().await;
     init_test_runtime().await;
     let dir = tempfile::tempdir().unwrap();
     let _ = ReconStore::open(dir.path()).await.unwrap();

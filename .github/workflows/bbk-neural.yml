@@ -6,6 +6,8 @@ on:
       - '.github/workflows/bbk-neural.yml'
       - 'tools/bbk-trainer/neural/**'
       - 'tools/bbk-trainer/src/neural_benchmark.rs'
+      - 'tools/bbk-trainer/src/predictive.rs'
+      - 'tools/bbk-trainer/src/main.rs'
       - 'tools/bbk-trainer/src/dataset_fixture.rs'
       - 'crates/argos-osint-core/src/analysis/deep_sets.rs'
       - 'crates/argos-osint-core/src/analysis/sampled_policy.rs'
@@ -30,7 +32,7 @@ concurrency:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 65
     env:
       SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
       CARGO_INCREMENTAL: "0"
@@ -169,9 +171,11 @@ jobs:
             --checkpoint "$pack/models/bbk/fleetworks-moe.pt" \
             --source "$SOURCE" --output "$output"
           test -s "$output/two-labs-benchmark.json"
+          test -s "$output/two-labs-controlled.json"
           test "$(sha256sum "$pack/SHA256SUMS")" = "$checksum_before"
           (cd "$pack" && sha256sum --check SHA256SUMS)
       - name: Upload comparison reports and workstation model files
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: BBK-neural-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}

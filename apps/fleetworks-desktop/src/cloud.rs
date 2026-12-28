@@ -83,14 +83,45 @@ struct Event {
     label: &'static str,
     units: u64,
     at: f64,
-    route: [usize; 6],
+    route: [usize; 3],
 }
 
 struct Pulse {
     event: Event,
+    start: f64,
     until: f64,
     trail: Tween<[f32; 2]>,
     spark: Tween<[f32; 2]>,
+    wake: Tween<[f32; 2]>,
+    tail: Tween<[f32; 2]>,
+    follower: Tween<[f32; 2]>,
+}
+
+impl Pulse {
+    fn new(event: Event, start: f64, ms: u64) -> Self {
+        let duration = Duration::from_millis(ms);
+        let track = |length: f32, delay: f32| {
+            Tween::linear(
+                [-length - delay, -delay],
+                [1. - length - delay, 1. - delay],
+                duration,
+            )
+        };
+        Self {
+            event,
+            start,
+            until: start + duration.as_secs_f64(),
+            trail: track(1., 0.),
+            spark: track(0.012, 0.),
+            wake: track(0.075, 0.),
+            tail: track(0.22, 0.),
+            follower: track(0.015, 0.12),
+        }
+    }
+
+    fn progress(&self, now: f64) -> f32 {
+        ((now - self.start) / (self.until - self.start)).clamp(0., 1.) as f32
+    }
 }
 
 #[derive(Default)]
@@ -115,13 +146,7 @@ impl Lane {
             }
             // A burst shortens the next journey, never an in-flight journey.
             let ms = (1100 - self.pending.len() as u64 * 100).max(500);
-            let duration = Duration::from_millis(ms);
-            self.pulse = Some(Pulse {
-                event,
-                until: now + duration.as_secs_f64(),
-                trail: Tween::linear([0., 0.], [0., 1.], duration),
-                spark: Tween::linear([0., 0.07], [0.93, 1.], duration),
-            });
+            self.pulse = Some(Pulse::new(event, now, ms));
             return true;
         }
         changed
@@ -149,6 +174,8 @@ pub(crate) struct Cloud {
     lanes: [Lane; 4],
     pub(crate) open: bool,
     selected: Option<Event>,
+    replay: Option<Pulse>,
+    enlarged: bool,
     filter: Option<Signal>,
     picked: Option<Pick>,
     expanded: Option<Source>,
@@ -216,6 +243,7 @@ impl Cloud {
     }
 
     fn reset_selection(&mut self) {
+        self.replay = None;
         self.selected = None;
         self.picked = None;
         self.filter = None;
@@ -224,7 +252,15 @@ impl Cloud {
     fn advance(&mut self, now: f64, visible: bool) -> (bool, Option<f64>) {
         let animate = visible && !self.still && !self.reduced.get();
         let mut changed = std::mem::take(&mut self.dirty);
-        let mut next: Option<f64> = None;
+        let mut next = None;
+        if let Some(replay) = &self.replay {
+            if animate && self.open && now < replay.until {
+                next = Some(replay.until);
+            } else {
+                self.replay = None;
+                changed = true;
+            }
+        }
         for lane in &mut self.lanes {
             changed |= lane.advance(now, animate);
             if let Some(pulse) = &lane.pulse {
@@ -255,6 +291,7 @@ impl State {
     }
     pub(crate) fn close_cloud(&mut self, tx: &mut rune::Tx) {
         self.cloud.open = false;
+        self.cloud.replay = None;
         tx.focus("venture-cloud", tx.by_keys() || tx.focus_visible());
     }
 }
@@ -265,7 +302,8 @@ impl Cloud {
             return;
         }
         self.open = true;
-        self.processes = scene == "cloud-review";
+        self.enlarged = matches!(scene, "cloud-detail" | "cloud-critical");
+        self.processes = scene == "cloud-review" || self.enlarged;
         for (i, (source, signal, label, units)) in [
             (Source::Studio, Signal::Transfer, "Import accepted", 2400),
             (Source::Vigil, Signal::Process, "File activity", 9),
@@ -283,7 +321,18 @@ impl Cloud {
             self.record(source, signal, label, units, i as f64);
         }
         self.advance(9., false);
-        if scene == "cloud-pulse" {
+        if scene == "cloud-critical" {
+            self.record(
+                Source::Studio,
+                Signal::Critical,
+                "Duplicate join invalidated totals",
+                12,
+                9.,
+            );
+            self.advance(9., false);
+            self.expanded = Some(Source::Studio);
+            self.selected = self.events.back().copied();
+        } else if scene == "cloud-pulse" || self.enlarged {
             for (source, signal, label) in [
                 (Source::Studio, Signal::Aggregate, "Building product"),
                 (Source::Vigil, Signal::Warning, "Review requested"),
@@ -293,7 +342,7 @@ impl Cloud {
             }
             // The production poll starts these pulses when the window is focused.
         }
-        if self.processes {
+        if self.processes && !self.enlarged {
             self.expanded = Some(Source::Studio);
             self.selected = self.events.get(5).copied();
         }

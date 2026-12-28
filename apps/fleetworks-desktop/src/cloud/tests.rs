@@ -194,3 +194,26 @@ fn production_clock_animates_then_rests_and_drops_motion_when_unfocused() {
     assert!(rt.state.cloud.lanes[0].pulse.is_none());
     assert_eq!(rt.state.cloud.events.back().unwrap().label, "Analyze");
 }
+
+#[test]
+fn selection_replays_once_and_avatar_follows_live_traffic() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-pulse");
+    let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+    rt.poll = crate::app::spec().poll;
+    rt.frame(0.);
+    rt.frame(0.4);
+    click(&mut rt, "cloud-size");
+    assert!(rt.state.cloud.enlarged);
+    click(&mut rt, "cloud-event-12");
+    let cloud = &rt.state.cloud;
+    assert_eq!(cloud.replay.as_ref().unwrap().event.id, 12);
+    assert_eq!(cloud.lanes.iter().filter(|l| l.pulse.is_some()).count(), 3);
+    rt.frame(1.6);
+    assert!(rt.state.cloud.replay.is_none());
+    assert_eq!(rt.state.cloud.selected.unwrap().id, 12);
+    click(&mut rt, "cloud-motion");
+    click(&mut rt, "cloud-event-11");
+    assert!(rt.state.cloud.replay.is_none());
+    assert_eq!(rt.state.cloud.selected.unwrap().id, 11);
+}

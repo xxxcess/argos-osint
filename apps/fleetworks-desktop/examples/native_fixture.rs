@@ -1524,6 +1524,14 @@ mod native {
                     readiness_scenes::workstation_healthy(state);
                     state.fixture_venture("cloud-pulse")
                 }),
+                ("venture-cloud-detail", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("cloud-detail")
+                }),
+                ("venture-cloud-critical", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("cloud-critical")
+                }),
                 ("venture-cloud-controls", |state| {
                     readiness_scenes::workstation_healthy(state);
                     state.fixture_venture("cloud-idle");

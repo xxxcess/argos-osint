@@ -93,6 +93,9 @@ pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> 
 
 fn select(state: &mut State, e: Event) {
     state.cloud.selected = Some(e);
+    state.cloud.replay =
+        (!state.cloud.still && !state.cloud.reduced.get() && state.scoped_logs.window_focused)
+            .then(|| super::Pulse::new(e, state.clock, 1350));
 }
 
 fn event_row(e: Event, selected: bool, kit: &Kit, compact: bool) -> El {
@@ -264,7 +267,11 @@ pub(crate) fn overlay(
     }
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640., 480.]);
     let w = (width - crate::app::CONTEXT_RAIL_WIDTH - 12.).max(310.);
-    let h = (height * 0.39).clamp(220., 334.);
+    let h = if cloud.enlarged {
+        (height - 64.).max(220.)
+    } else {
+        (height * 0.39).clamp(220., 334.)
+    };
     let color = kit.c.text_base;
     let compact = w < 945.;
     let mut filters = rune::row()
@@ -329,6 +336,17 @@ pub(crate) fn overlay(
         );
     }
     controls = controls
+        .child(
+            chip(
+                "cloud-size",
+                if cloud.enlarged { "Shrink" } else { "Enlarge" },
+                cloud.enlarged,
+                color,
+                kit,
+                |state, _| state.cloud.enlarged = !state.cloud.enlarged,
+            )
+            .expanded(cloud.enlarged),
+        )
         .child(
             chip(
                 "cloud-processes",
@@ -411,7 +429,7 @@ pub(crate) fn overlay(
             },
         ));
     }
-    let side = (h - 70.).min(w * 0.28);
+    let side = (h - 70.).min(w * if cloud.enlarged { 0.44 } else { 0.28 });
     let mut body = rune::row().gap(10.).min_h(0.).grow(1.).child(
         rune::col()
             .center()

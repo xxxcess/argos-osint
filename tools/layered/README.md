@@ -1,6 +1,8 @@
 # Layered intelligence research
 
 Local CPU evaluation for Dataset Studio, Fleetworks Vigil and BBK. These are isolated experiment adapters with domain-specific weights. They have no production registration, installation, telemetry collection, model activation, external inference or alert authority. The repository's runtime models are not replaced.
+See the [execution signal study](cognition.md) for readability, sparse feedback, competing decisions and selective computation.
+
 
 See the [selective reorganization study](reorg.md) for switch supervision, task outcomes, paired timings and playback evidence.
 

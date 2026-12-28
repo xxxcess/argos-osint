@@ -63,7 +63,8 @@ jobs:
             --disable-pip-version-check --only-binary=:all: \
             --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
           "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
-            --disable-pip-version-check --only-binary=:all: 'numpy==2.3.5'
+            --disable-pip-version-check --only-binary=:all: \
+            'numpy==2.3.5' 'pandas==2.2.3' 'scikit-learn==1.8.0'
       - name: Test neural policies and verify the analysis fixtures
         run: |
           set -euo pipefail

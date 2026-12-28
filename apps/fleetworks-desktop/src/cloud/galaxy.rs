@@ -1,5 +1,6 @@
 //! Project three world points for each electrical trace. The same two
 //! straight segments drive the live view, replay, picker and rail icon.
+pub(super) mod decisions;
 pub(super) mod formation;
 mod space;
 

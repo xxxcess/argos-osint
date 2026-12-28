@@ -1,5 +1,6 @@
 //! Venture-only observation history. A path is a stable visual encoding of an
 //! operation, never a claim about hidden model activations or job dependencies.
+mod decision;
 mod galaxy;
 mod narrative;
 mod panel;
@@ -199,6 +200,7 @@ pub(crate) struct Cloud {
     events: VecDeque<Event>,
     sequence: u64,
     narrative: narrative::Narrative,
+    decision: Option<decision::Replay>,
     lanes: [Lane; 4],
     arrivals: Vec<Arrival>,
     pub(crate) open: bool,
@@ -337,6 +339,7 @@ impl State {
         let animate = visible && !self.cloud.still && !self.cloud.reduced.get();
         let (moved, frame) = self.cloud.formation.update(now, active, animate);
         let (changed, next) = self.cloud.advance(now, visible);
+        let replayed = self.cloud.tick_replay(now, animate, tx);
         if let Some(due) = next {
             tx.wake_at(due);
         }
@@ -349,10 +352,12 @@ impl State {
                 tx.wake_at(last.at + RECENT);
             }
         }
-        visible && (changed || moved)
+        visible && (changed || moved || replayed)
     }
     pub(crate) fn escape_cloud(&mut self, tx: &mut rune::Tx) {
-        if self.cloud.narrative.expanded {
+        if self.cloud.decision.is_some() {
+            self.leave_decision(tx);
+        } else if self.cloud.narrative.expanded {
             self.cloud.narrative.expanded = false;
             tx.focus("cloud-history", true);
         } else {
@@ -362,6 +367,7 @@ impl State {
 
     pub(crate) fn close_cloud(&mut self, tx: &mut rune::Tx) {
         self.cloud.narrative.expanded = false;
+        self.cloud.decision = None;
         self.cloud.open = false;
         self.cloud.replay = None;
         tx.focus("venture-cloud", tx.by_keys() || tx.focus_visible());

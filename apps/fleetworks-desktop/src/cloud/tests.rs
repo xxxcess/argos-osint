@@ -392,3 +392,65 @@ fn message_history_opens_the_whole_trace_and_preserves_keyboard_escape() {
         assert!(rt.state.cloud.narrative.messages.is_empty());
     }
 }
+
+#[test]
+fn recorded_decisions_are_reversible_and_live_updates_stay_separate() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-detail");
+    let mut rt = Runtime::new(state, crate::app::view, (640., 480.), Env::new(true, 1.));
+    rt.set_system_reduced_motion(true);
+    rt.poll = crate::app::spec().poll;
+    rt.on_key = crate::app::spec().on_key;
+    rt.frame(0.);
+    rt.frame(0.02);
+    click(&mut rt, "cloud-message-9");
+    click(&mut rt, "cloud-decisions");
+    assert!(rt.find("cloud-list").is_none());
+    let first = rt.state.cloud.decision.as_ref().unwrap();
+    assert!(!first.playing());
+    assert_eq!(first.scores(), first.example().after);
+    assert_eq!(first.winner(), 1);
+    click(&mut rt, "decision-restore");
+    let alternate = rt.state.cloud.decision.as_ref().unwrap();
+    assert_eq!(alternate.scores(), alternate.example().alternative);
+    assert_eq!(alternate.winner(), 0);
+    click(&mut rt, "decision-option-1");
+    assert_eq!(rt.state.cloud.decision.as_ref().unwrap().focus, Some(1));
+    click(&mut rt, "decision-option-1");
+    assert!(rt.state.cloud.decision.as_ref().unwrap().focus.is_none());
+    assert!(rt.state.cloud.decision.as_ref().unwrap().restored);
+    click(&mut rt, "decision-stage-0");
+    assert!(rt.find("decision-option-1").is_none() && rt.find("decision-restore").is_none());
+    click(&mut rt, "decision-replay");
+    assert_eq!(rt.state.cloud.decision.as_ref().unwrap().stage, 1);
+    assert!(rt.find("decision-option-1").is_some());
+    click(&mut rt, "decision-next");
+    assert_eq!(rt.state.cloud.decision.as_ref().unwrap().index, 1);
+    click(&mut rt, "decision-prev");
+    assert_eq!(rt.state.cloud.decision.as_ref().unwrap().index, 0);
+    assert_eq!(rt.state.cloud.events.len(), 12);
+    rt.update(|state, _| {
+        state.cloud.record(
+            Source::Jobs,
+            Signal::Verified,
+            "Job completed",
+            1,
+            state.clock,
+        )
+    });
+    rt.frame(0.02);
+    rt.key(rune::KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.02);
+    assert!(rt.state.cloud.decision.is_none() && rt.state.cloud.open);
+    assert_eq!(rt.state.cloud.narrative.active.unwrap().last.id, 9);
+    assert!(rt.find("cloud-message-13").is_some());
+    click(&mut rt, "cloud-live");
+    assert!(rt.find("cloud-event-13").is_some());
+    click(&mut rt, "cloud-decisions");
+    click(&mut rt, "decision-return");
+    assert!(rt.state.cloud.decision.is_none() && rt.state.cloud.open);
+    assert_eq!(rt.state.cloud.events.len(), 13);
+}

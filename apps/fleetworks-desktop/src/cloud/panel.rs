@@ -1,4 +1,5 @@
 //! Both Venture routes share the same avatar, selection and clock.
+mod decisions;
 mod messages;
 
 use rune::Color;
@@ -283,6 +284,22 @@ pub(crate) fn overlay(
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640., 480.]);
     let w = (width - crate::app::CONTEXT_RAIL_WIDTH - 12.).max(310.);
     let available = (height - 64.).max(220.);
+    if let Some(playback) = &cloud.decision {
+        let replay = decisions::view(
+            playback,
+            kit,
+            w,
+            available,
+            preferences.reduced_motion || cloud.still,
+        )
+        .absolute(6., (height - available - 6.).max(0.));
+        layers.push(
+            material::glass(replay, material::GlassSurface::Overlay, preferences)
+                .backdrop_blur(0.)
+                .fill(theme::hex("#101a29")),
+        );
+        return;
+    }
     let deck = messages::height(cloud, available);
     let reserve = if deck > 0. { deck + 8. } else { 0. };
     let h = if cloud.enlarged {
@@ -334,7 +351,18 @@ pub(crate) fn overlay(
                 .font(kit.ty.ui_medium)
                 .color(color),
         )
-        .child(filters);
+        .child(filters)
+        .child(
+            chip(
+                "cloud-decisions",
+                "Decision replay",
+                false,
+                theme::hex("#80dce8"),
+                kit,
+                |state, tx| state.start_decision(0, tx),
+            )
+            .help("Explore recorded model decisions on simulated inputs"),
+        );
     if !preferences.reduced_motion {
         controls = controls.child(
             chip(

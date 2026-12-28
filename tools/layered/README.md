@@ -62,7 +62,7 @@ Follow [board reproduction](board.md#reproduce) and [lab reproduction](labs.md#r
 
 Keep current defaults. The full pilot beat the PR 235 primary reference on F1 in only three of five fits per domain. Vigil without graph messages had better recall, and supervised graph memory beat full planning on F1 in every Kingdoms and Infil panel. The eight snapshots were already known regression data. Board results use a single retrained reference recipe, with paired starts and both seats. All board win intervals include zero. No candidate is qualified for deployment.
 
-## Selective execution follow-up
+## Original selective execution results
 
 The original report above is retained for comparison. The selective experiments rerun the controls and keep optional computation behind different gates for each decision contract.
 
@@ -72,3 +72,14 @@ The original report above is retained for comparison. The selective experiments 
 - [Kingdoms and Infil](labs.md) gate continuation planning. The independent panels used the planner on 25.83% and 33.14% of decisions. Infil lost 5.60 percentage points of recall relative to full planning.
 
 Run each linked protocol in its own output directory. For the original narration command, pass a copy of the labs report at `.agent-scratch/labs/summary.json` as well. The four gates have different units. Do not aggregate their activation percentages or infer device power from CPU times.
+
+## Checking the two early-stop regressions
+
+Run the [routing comparison](routing.md) and [lab comparison](labs.md) with the same seeds and shared frozen models across exits. The previous policies remain available for paired comparisons.
+
+| Task | Previous policy | Revised selective policy | Check |
+|---|---|---|---|
+| Dataset Studio | `gain` | Refine every proposed stop and uncertain inspection or verification | Compare finding F1, action digests and graph calls against `always` across all three panels. |
+| Infil | `utility_gate` | Reconsider stopping when another window can arrive or a visible probe warrants inspection | Compare recall, false probes, precision, F1, utility and planner calls against `layered` on all five panels. |
+
+Vigil retains its calibrated alert policy. Kingdoms keeps its existing planner gate. The review and board studies use separate policies. Rerun them with the linked protocols to check that the change stays confined to the intended tasks. Compare original cohorts for reproducibility and reserve the new cohorts for evaluation. A match on simulated sessions alone cannot establish behavior on installed systems.

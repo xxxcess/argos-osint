@@ -1,5 +1,6 @@
 """Refit incumbent and selective pilots on the same seeds. See routing.md."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -10,7 +11,10 @@ import numpy as np
 from compare import COHORTS, calibrate, decide, evaluate, fit_reference
 
 FRESH = (281201, 281202, 281203)
-PANELS = {"original": COHORTS, "fresh": FRESH}
+UNSEEN = (381201, 381202, 381203)
+PANELS = {"original": COHORTS, "fresh": FRESH, "unseen": UNSEEN}
+EXITS = {"vigil": ("light", "always", "selective"),
+         "workstation": ("light", "always", "gain", "selective")}
 REFERENCES = {"nightly": ("supervised_mlp", "supervised", "hybrid"),
               "pilot": ("supervised_mlp", "supervised", "hybrid"),
               "prior": ("layered", "imitation", "no_graph")}
@@ -43,8 +47,20 @@ def score(core, task, name, seed, predict, parameters, info):
     for panel, seeds in PANELS.items():
         if hasattr(predict, "reset_counts"):
             predict.reset_counts()
-        rows = [evaluate(core, task, predict, s, cutoff) for s in seeds]
+        if task == "workstation" and name in EXITS[task]:
+            actions = hashlib.sha256()
+
+            def record(x, mask, state):
+                q, h = predict(x, mask, state)
+                actions.update(decide(q, mask).astype(np.uint8).tobytes())
+                return q, h
+
+            rows = [evaluate(core, task, record, s, cutoff) for s in seeds]
+        else:
+            rows = [evaluate(core, task, predict, s, cutoff) for s in seeds]
         trials[panel] = dict(tests=rows)
+        if task == "workstation" and name in EXITS[task]:
+            trials[panel]["action_digest"] = actions.hexdigest()
         if hasattr(predict, "reset_counts"):
             trials[panel].update(predict.counts())
     return dict(arm=name, task=task, seed=seed, parameters=sum(w.size for w in parameters.values()),
@@ -56,7 +72,7 @@ def run(core, task, variant, seed):
     if variant == "routing":
         from routing import fit, Routed
         weights, info = fit(core, task, seed)
-        for mode in ("light", "always", "selective"):
+        for mode in EXITS[task]:
             yield score(core, task, mode, seed, Routed(task, weights, mode), weights, info)
     else:
         for arm in REFERENCES[variant]:

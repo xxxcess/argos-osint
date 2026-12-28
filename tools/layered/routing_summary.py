@@ -5,15 +5,14 @@ from pathlib import Path
 
 import numpy as np
 
-from routing_run import PANELS, REFERENCES
+from routing_run import EXITS, PANELS, REFERENCES
 
 SEEDS = (31, 47, 59, 71, 89)
-MODES = ("light", "always", "selective")
 
 
 def load_rows(folder, task):
     cohorts, weights, fits = {}, {}, {}
-    for variant, names in {**REFERENCES, "routing": MODES}.items():
+    for variant, names in {**REFERENCES, "routing": EXITS[task]}.items():
         rows = json.loads((folder / f"{task}-{variant}.json").read_text())
         arms = names if variant == "routing" else [variant + "/" + name for name in names]
         if [(row["seed"], row["arm"]) for row in rows] != [(s, a) for s in SEEDS for a in arms]:
@@ -65,10 +64,14 @@ def summary(folder, task):
             delta = values("selective", primary) - values(arm, primary)
             report.update(paired_delta=delta.mean(), selective_wins=int((delta > 0).sum()),
                           delta_interval=np.percentile(delta[indices].mean(1), [2.5, 97.5]).tolist())
-            if arm in MODES:
+            if arm in EXITS[task]:
                 for key in ("active_steps", "graph_steps"):
                     report[key] = sum(r["trials"][panel][key] for r in rows)
                 report["activation_rate"] = report["graph_steps"] / report["active_steps"]
+                if task == "workstation":
+                    report["matching_full_action_panels"] = sum(
+                        row["trials"][panel]["action_digest"] == full["trials"][panel]["action_digest"]
+                        for row, full in zip(rows, fits["always"]))
             result[panel][arm] = report
     return result
 

@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from compact import sigmoid, silu
+from compare import CALIBRATION
 from policy import Layered, collect
 
 
@@ -94,6 +95,41 @@ def fit_gate(model, batches):
         "mean_training_log_loss_gain": float(gain.mean()), "threshold": cutoff}
 
 
+def studio_margins(early, full, active):
+    """Guard near ties by early-winner family and always refine proposed STOP."""
+    early, full = early[active], full[active]
+    winner = early.argmax(1)
+    disagree = winner != full.argmax(1)
+    top = np.partition(early, -2, axis=1)[:, -2:]
+    gap = top[:, 1] - top[:, 0]
+    thresholds, counts = [], []
+    for family in range(3):
+        rows = winner // 5 == family  # inspect 0–4, verify 5–9, stop 10
+        changed = rows & disagree
+        # Never terminate on the early exit. Unsupported families also fail closed.
+        limit = np.inf
+        if family != 2 and rows.any():
+            limit = float(gap[changed].max(initial=0.)) + 1.
+        thresholds.append(limit)
+        counts.append(dict(active=int(rows.sum()), disagreements=int(changed.sum())))
+    return np.array(thresholds), counts
+
+
+def calibrate_studio(core, weights):
+    """Use only actor outputs on full-head paths. No labels or test sessions."""
+    early = Routed("workstation", weights, "light")
+    full = Routed("workstation", weights, "always")
+    env = core.make("workstation", CALIBRATION, 4096, True)
+    x, mask = env.reset()
+    state, rows = None, []
+    for _ in range(env.horizon):
+        direct, _ = early(x, mask, state)
+        refined, state = full(x, mask, state)
+        rows.append((direct, refined, mask.sum(1) > 1))
+        x, mask, *_ = env.step(refined.argmax(1))
+    return studio_margins(*(np.concatenate(group) for group in zip(*rows)))
+
+
 def fit(core, task, seed):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
@@ -111,20 +147,30 @@ def fit(core, task, seed):
     model.eval()
     gate, info = fit_gate(model, batches)
     weights = {k: v.detach().numpy() for k, v in model.named_parameters()}
+    if task == "workstation":
+        limits, counts = calibrate_studio(core, weights)
+        gate["studio_margins"] = limits
+        info.update(calibration_seed=CALIBRATION, family_counts=counts,
+                    family_limits=[float(v) if np.isfinite(v) else None for v in limits])
     return {**weights, **gate}, dict(info, active_train_steps=steps, optimizer_steps=320)
 
 
 class Routed:
     """One-step NumPy actor. Only the selected subbatch reaches the graph."""
     def __init__(self, task, weights, mode):
-        if task not in ("vigil", "workstation") or mode not in ("always", "light", "selective"):
+        valid_gain = task == "workstation" and mode == "gain"
+        if task not in ("vigil", "workstation") or (
+                mode not in ("always", "light", "selective") and not valid_gain):
             raise ValueError("invalid routed policy")
         self.vigil = task == "vigil"
         self.n = 2 if self.vigil else 5
         self.identity = np.eye(self.n, dtype=np.float32)
         self.edges = (1 - self.identity) / (self.n - 1)
         self.p, self.mode = weights, mode
-        if mode == "selective":
+        self.guarded = mode == "selective" and not self.vigil
+        if self.guarded:
+            self.limits = weights["studio_margins"]
+        elif mode in ("gain", "selective"):
             self.gap, self.square, self.legal, self.offset = weights["gate"][-4:].tolist()
             self.threshold = float(weights["cut"][0])
         self.reset_counts()
@@ -189,7 +235,10 @@ class Routed:
                 return direct, h
             self.active += 1
             use = self.mode == "always"
-            if self.mode == "selective":
+            if self.guarded:
+                second, top = sorted(direct[0].tolist())[-2:]
+                use = np.float32(top - second) <= self.limits[direct[0].argmax() // 5]
+            elif self.mode in ("gain", "selective"):
                 second, top = sorted(direct[0].tolist())[-2:]
                 gap = min(1., float(np.float32((top - second) / 8.)))
                 estimate = (float(pool[0] @ self.p["gate"][:-4]) + gap * self.gap +
@@ -206,7 +255,10 @@ class Routed:
         if self.mode == "light":
             return direct, h
         selected = active
-        if self.mode == "selective":
+        if self.guarded:
+            top = np.partition(direct, -2, axis=1)[:, -2:]
+            selected = active & ((top[:, 1] - top[:, 0]) <= self.limits[direct.argmax(1) // 5])
+        elif self.mode in ("gain", "selective"):
             selected = active & ((features(direct, mask, pool) @ self.p["gate"]) > self.p["cut"])
         if selected.any():
             self.selected += int(selected.sum())

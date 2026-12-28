@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from routing import DualExit, Routed, features, fit_gate
+from routing import DualExit, Routed, features, fit_gate, studio_margins
 from policy import collect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rl-pilot"))
@@ -49,7 +49,7 @@ class RoutingTests(unittest.TestCase):
         model = DualExit("workstation")
         weights = dict(self.weights(model), gate=np.zeros(20), cut=np.array([.25]))
         weights["gate"][-2] = 1.  # Force a split based on legal action count.
-        route = Routed("workstation", weights, "selective")
+        route = Routed("workstation", weights, "gain")
         x, mask = core.make("workstation", 908, 3, True).reset()
         mask[1, 1:-1] = False
         mask[2, :-1] = False
@@ -70,12 +70,44 @@ class RoutingTests(unittest.TestCase):
             data = collect(core.make(task, 418, 64, False), model, False)
             params, _ = fit_gate(model, [data])
             weights = {**self.weights(model), **params}
+            if task == "workstation":
+                weights["studio_margins"] = np.array([.2, .4, np.inf])
             scalar, batch = [Routed(task, weights, "selective") for _ in range(2)]
             x, m = core.make(task, 8088, 64, True).reset()
             expected, _ = batch(x, m, None)
             actual = np.concatenate([scalar(x[i:i+1], m[i:i+1], None)[0] for i in range(len(x))])
             np.testing.assert_allclose(actual, expected, atol=2.e-6)
             self.assertEqual(scalar.counts(), batch.counts())
+
+    def test_studio_routes_early_stop_and_unsupported_decisions(self):
+        early = np.zeros((4, 11))
+        early[:, 0] = [2., 4., 0., 9.]
+        early[2, 10] = 6.
+        full = early.copy()
+        full[[0, 3], 1] = 12.
+        limits, counts = studio_margins(early, full, np.array([True, True, True, False]))
+        np.testing.assert_array_equal(limits, [3., np.inf, np.inf])
+        self.assertEqual([row["disagreements"] for row in counts], [1, 0, 0])
+
+    def test_studio_full_head_on_tie_or_stop_bypasses_confident_inspection(self):
+        model = DualExit("workstation")
+        weights = dict(self.weights(model), studio_margins=np.array([1., 1., np.inf]))
+        x = np.zeros((4, 40), dtype=np.float32)
+        m = np.zeros((4, 11), dtype=bool)
+        m[:, -1] = True
+        m[:3, 0] = True
+        # Confident inspection, inspection exactly on boundary, early STOP, absorbed.
+        for single in (False, True):
+            actor = Routed("workstation", weights, "selective")
+            logits = np.zeros((4, 11), dtype=np.float32)
+            logits[:, 0] = [3., 1., -20., 0.]
+            with patch.object(actor, "refine", wraps=actor.refine) as refine:
+                for idx in (np.split(np.arange(4), 4) if single else [np.arange(4)]):
+                    with patch.object(actor, "order", side_effect=[logits[idx].copy(),
+                                                                  np.zeros((len(idx) if single else 2, 11))]):
+                        actor(x[idx], m[idx], None)
+                self.assertEqual(sum(call.args[0].shape[0] for call in refine.call_args_list), 2)
+                self.assertEqual(actor.counts()["active_steps"], 3)
 
     def test_gate_inputs_use_top_two_legal_scores(self):
         mask = np.array([[True, False, True]])

@@ -83,6 +83,45 @@ class Labs(unittest.TestCase):
         finally:
             handle.remove()
 
+    def test_infil_stop_reconsiders_buffered_window_without_planning(self):
+        # Give only one delayed probe a modest score. Its score stays below
+        # the immediate break-even point even once it becomes visible.
+        class WeakProbe(labs.Investigator):
+            def perceive(self, x, legal, adjacency, previous, state=None):
+                evidence, logits, state = super().perceive(x, legal, adjacency, previous, state)
+                logits.fill_(-10.)
+                logits[..., 1] = -2.5
+                return evidence, logits, state
+
+        model = WeakProbe().eval()
+        s = next(s for s in self.train if s.domain == "infil")
+        items = tuple(replace(i, arrival=int(i.action_id == 1), target=i.action_id == 1)
+                      for i in s._items)
+        stream = replace(s, _items=items)
+        closed = np.zeros(12)
+        original = labs.run(stream, "utility_gate", model, None, closed)
+        guarded = labs.run(stream, "selective", model, None, closed)
+        self.assertTrue(original["false_stop"])
+        self.assertFalse(any(guarded["activation"]))
+        self.assertEqual([r["action"] for r in guarded["receipts"]], [labs.WAIT, 1, labs.STOP])
+        self.assertEqual(guarded["hits"], 1)
+        self.assertEqual(guarded["work"], 2)
+        # An unreleased candidate cannot justify a probe or a useless final wait.
+        late = replace(stream, _items=tuple(replace(i, arrival=i.arrival * s.budget) for i in items))
+        result = labs.run(late, "selective", model, None, closed)
+        self.assertEqual(result["waits"], s.budget - 1)
+        self.assertEqual(result["receipts"][-1]["action"], labs.STOP)
+        self.assertEqual(result["probes"], 0)
+
+    def test_kingdoms_retains_original_gate(self):
+        router = labs.fit_router(self.policy, self.train)
+        for s in self.test:
+            if s.domain == "kingdoms":
+                before = labs.run(s, "utility_gate", self.policy, None, router)
+                after = labs.run(s, "selective", self.policy, None, router)
+                self.assertEqual(before["receipts"], after["receipts"])
+                self.assertEqual(before["activation"], after["activation"])
+
     def test_group_graph_has_no_self_edges_or_special_edges(self):
         candidates = self.test[0].new_episode().observe()
         _, _, adj, _ = labs.frame(candidates, np.zeros(18))

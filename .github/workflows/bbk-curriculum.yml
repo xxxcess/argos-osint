@@ -78,13 +78,21 @@ jobs:
             --disable-pip-version-check --only-binary=:all: \
             --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+      # The combined all lane exercises both the neural tests and full transfer verifier.
+      - name: Verify pinned neural research dependencies and tests
+        if: matrix.suite == 'classic-control' || matrix.suite == 'all'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
+            --disable-pip-version-check --only-binary=:all: \
+            'numpy==2.3.5' 'pandas==2.2.3' 'scikit-learn==1.8.0'
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
+            -s tools/bbk-trainer/neural -p 'test_*.py'
       - name: Check contracts and export the shared dataset fixtures
         if: matrix.suite == 'classic-control'
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
-            -s tools/bbk-trainer/neural -p 'test_*.py'
           python3 scripts/agent_cargo.py test --locked --release -p bbk-trainer -p fleetworks-contracts --lib --bins
           bash .github/scripts/bbk_curriculum_trainer.sh stage
           target/agents/release/bbk-trainer dataset-fixtures > "$RUNNER_TEMP/bbk-curriculum/dataset-fixtures.jsonl"

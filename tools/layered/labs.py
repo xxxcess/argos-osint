@@ -20,7 +20,9 @@ from lab_decisions import argmax, cue, null_aware_gate
 from lab_calibration import fit_auxiliary
 
 
-ARMS = ("domain_cues", "adaptive", "plain_null_aware", "graph_gru", "layered")
+ARMS = ("domain_cues", "adaptive", "plain_null_aware", "graph_gru", "layered", "selective")
+# Utility points per continuation call, fixed before evaluation.
+PLANNER_PRICE = .01
 SEEDS = (80121, 80122, 80123)
 # Index the STOP action last. The first ten positions are legal only when visible.
 WIDTH, ACTIONS, HORIZON = 16, WAIT + 2, 6
@@ -162,14 +164,58 @@ def fit(scenarios, seed):
     return model.eval()
 
 
+def routing_features(cs, logits):
+    """Cheap ordered features from visible cues and the shared supervised head."""
+    p = logits.sigmoid().flatten().tolist()
+    stop = next(c for c in cs if c.action_id == STOP)
+    hits, misses, budget, _, pending = stop.features[9:14]
+    visible = sorted((p[c.action_id] for c in cs if c.action_id not in (STOP, WAIT)),
+                     reverse=True)
+    first, second = (visible + [0., 0.])[:2]
+    return (1., budget, pending, hits, misses, p[STOP], first, first - second,
+            sum(visible)/10, pending*(1-first), float(first < .15), float(pending > 0))
+
+
+def fit_router(model, calibration):
+    """Estimate marginal value of a planner call with paired train-only rollouts."""
+    samples, gains = [], []
+    for s in calibration:
+        if s.split != "train":
+            raise ValueError("router calibration requires training scenarios")
+        logged = []
+        full = run(s, "layered", model, None, log=logged)
+        for step, (features, changes_action) in enumerate(logged):
+            if features[1] <= .251:  # no continuation is possible on the final turn
+                continue
+            delta = 0.
+            if changes_action:
+                skipped = run(s, "layered", model, None, skip=step)
+                delta = full["utility"] - skipped["utility"]
+            samples.append(features)
+            gains.append(delta)
+    if not samples:
+        raise ValueError("missing router samples")
+    x = np.asarray(samples)
+    # Ridge shrinkage reduces the influence of isolated counterfactual wins.
+    penalty = np.eye(x.shape[1]) * 2.
+    penalty[0, 0] = 0.
+    return np.linalg.solve(x.T @ x + penalty, x.T @ gains)
+
+
 @torch.no_grad()
-def run(s, arm, model, aux):
+def run(s, arm, model, aux, router=None, *, log=None, skip=None):
+    if arm not in ARMS or (arm == "selective" and router is None):
+        raise ValueError("unknown policy or missing trained router")
+    if s.split != "train" and (log is not None or skip is not None):
+        raise ValueError("counterfactual traces require training scenarios")
+    activation = []
     ep = s.new_episode()
     history, latency, receipts = [], [], []
     state = None
     previous = np.zeros(FEATURE_DIM + 2, dtype=np.float32)
     while not ep.done:
         start = time.process_time_ns()
+        use_planner = False
         if arm in ("adaptive", "domain_cues"):
             action = ep.control_action(arm)
         else:
@@ -182,27 +228,39 @@ def run(s, arm, model, aux):
             else:
                 x, legal, adj, prev = (torch.from_numpy(v)[None, None] for v in frame(cs, previous))
                 h, z, state = model.perceive(x, legal, adj, prev, state)
-                q = model.plan(x, legal, h, z, arm == "layered")
+                use_planner = arm == "layered" and len(history) != skip
+                if arm == "selective":
+                    features = routing_features(cs, z)
+                    use_planner = features[1] > .251 and float(router @ features) > PLANNER_PRICE
+                q = model.plan(x, legal, h, z, use_planner)
+                if log is not None:
+                    direct = model.plan(x, legal, h, z, False)
+                    log.append((routing_features(cs, z), direct.argmax().item() != q.argmax().item()))
                 if not q[legal].isfinite().all():
                     raise ValueError("invalid policy output")
                 index = q.argmax().item()
                 action = STOP if index == ACTIONS - 1 else index
         latency.append((time.process_time_ns() - start) / 1e6)
+        activation.append(use_planner)
         result = ep.step(action)  # simulator rejects illegal, repeated and unreleased probes
-        if arm in ("graph_gru", "layered"):
+        if arm in ("graph_gru", "layered", "selective"):
             previous = receipt(cs, result)
         history.append((action, result.hit))
         receipts.append({"action": action, "hit": result.hit, "work": result.work})
     metrics = ep.metrics()
     exact = metrics["hits"] == metrics["target_total"] and metrics["false_probes"] == 0
-    return dict(metrics, utility=utility(metrics), exact_session=exact, latency=latency, receipts=receipts)
+    return dict(metrics, utility=utility(metrics), exact_session=exact, latency=latency,
+                receipts=receipts, activation=activation)
 
 
 def summarize(rows):
     n = len(rows)
     hits, probes, targets = (sum(r[k] for r in rows) for k in ("hits", "probes", "target_total"))
     latency = [ms for r in rows for ms in r["latency"]]
+    calls = sum(sum(r["activation"]) for r in rows)
     return {
+        "planner_calls": calls, "activation": calls / len(latency),
+        "episodes_with_planner": sum(any(r["activation"]) for r in rows),
         "episodes": n, "decisions": len(latency), "hits": hits, "probes": probes,
         "targets": targets, "precision": hits/max(1, probes), "recall": hits/max(1, targets),
         "f1": 2*hits/max(1, probes + targets),
@@ -213,16 +271,16 @@ def summarize(rows):
     }
 
 
-def compare(arms):
+def compare(arms, candidate="layered"):
     """Descriptive paired changes, preserving the training seed as a block."""
     result = {}
     for name, baseline in arms.items():
-        if name == "layered":
+        if name == candidate:
             continue
         changes = {}
         for metric in ("utility", "exact_session", "work"):
             delta = np.array([float(a[metric]) - float(b[metric])
-                              for a, b in zip(arms["layered"], baseline, strict=True)])
+                              for a, b in zip(arms[candidate], baseline, strict=True)])
             changes[metric] = {"mean_delta": float(delta.mean()),
                                "seed_deltas": delta.reshape(len(SEEDS), -1).mean(1).tolist(),
                                "increased": int((delta > 1e-9).sum()),
@@ -233,15 +291,17 @@ def compare(arms):
 
 def experiment():
     torch.set_num_threads(1)
-    report = {"torch": str(torch.__version__), "numpy": np.__version__, "fits": [], "panels": {}, "paired": {}}
+    report = {"torch": str(torch.__version__), "numpy": np.__version__, "fits": [], "panels": {}, "paired": {},
+              "paired_selective": {}, "planner_price": PLANNER_PRICE}
     all_rows = {}
     blocks = [[cases("train", seed, 64), cases("train", seed+100, 16),
-               cases("heldout", seed+200, 48), cases("heldout", seed+300, 48, shifted=True)]
+               cases("heldout", seed+200, 48), cases("heldout", seed+300, 48, shifted=True),
+               cases("heldout", seed+400, 48)]
               for seed in SEEDS]
     checks = assert_disjoint(*(panel for block in blocks for panel in block))
     for index, (seed, populations) in enumerate(zip(SEEDS, blocks, strict=True)):
-        audit = checks[4*index:4*(index+1)]
-        train, cal, fresh, shift = populations
+        audit = checks[5*index:5*(index+1)]
+        train, cal, fresh, shift, independent = populations
         started = time.process_time()
         aux, _ = fit_auxiliary(train, cal)
         aux_time = time.process_time() - started
@@ -256,13 +316,19 @@ def experiment():
                 "sha256": hashlib.sha256(b"".join(w.detach().numpy().tobytes()
                                                   for w in model.parameters())).hexdigest(),
             }
-            for panel, scenarios in (("fresh", fresh), ("shift", shift)):
+            started = time.process_time()
+            router = fit_router(model, [s for s in cal if s.domain == domain])
+            fit_report[domain]["router"] = router.tolist()
+            fit_report[domain]["router_cpu_s"] = time.process_time() - started
+            for panel, scenarios in (("fresh", fresh), ("shift", shift), ("independent", independent)):
                 key = f"{domain}_{panel}"
                 test = [s for s in scenarios if s.domain == domain]
-                rows = {a: [run(s, a, model, aux) for s in test] for a in ARMS}
+                rows = {a: [run(s, a, model, aux, router) for s in test] for a in ARMS}
                 fit_report["panels"][key] = {a: summarize(v) for a, v in rows.items()}
                 fit_report["panels"][key]["trace"] = {
-                    "scenario": test[0].scenario_id, "receipts": rows["layered"][0]["receipts"]}
+                    "scenario": test[0].scenario_id, "receipts": rows["layered"][0]["receipts"],
+                    "selective_receipts": rows["selective"][0]["receipts"],
+                    "activation": rows["selective"][0]["activation"]}
                 for arm, values in rows.items():
                     all_rows.setdefault(key, {}).setdefault(arm, []).extend(values)
             print("completed", seed, domain, flush=True)
@@ -270,6 +336,7 @@ def experiment():
     for key, arms in all_rows.items():
         report["panels"][key] = {a: summarize(v) for a, v in arms.items()}
         report["paired"][key] = compare(arms)
+        report["paired_selective"][key] = compare(arms, "selective")
     return report
 
 

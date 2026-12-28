@@ -49,6 +49,40 @@ class Labs(unittest.TestCase):
         first = lambda case: labs.run(case, "layered", self.policy, None)["receipts"][0]
         self.assertEqual(first(s)["action"], first(altered)["action"])
 
+    def test_router_receives_only_train_rollouts(self):
+        with self.assertRaisesRegex(ValueError, "training scenarios"):
+            labs.fit_router(self.policy, self.test)
+        with self.assertRaisesRegex(ValueError, "training scenarios"):
+            labs.run(self.test[0], "layered", self.policy, None, skip=1)
+        with self.assertRaisesRegex(ValueError, "training scenarios"):
+            labs.run(self.test[0], "layered", self.policy, None, log=[])
+
+    def test_skip_really_bypasses_continuation_head(self):
+        weights = labs.fit_router(self.policy, self.train)
+        self.assertTrue(np.isfinite(weights).all())
+        calls = []
+        handle = self.policy.future.register_forward_hook(lambda *args: calls.append(True))
+        try:
+            for s in self.test:
+                closed = labs.run(s, "selective", self.policy, None, np.zeros_like(weights))
+                self.assertFalse(calls)
+                self.assertFalse(any(closed["activation"]))
+                self.assertEqual(closed["receipts"],
+                                 labs.run(s, "graph_gru", self.policy, None)["receipts"])
+                enabled = np.zeros_like(weights)
+                enabled[0] = 1.
+                opened = labs.run(s, "selective", self.policy, None, enabled)
+                self.assertGreater(len(calls), 0)
+                self.assertEqual(len(calls), sum(opened["activation"]))
+                self.assertEqual(opened["receipts"],
+                                 labs.run(s, "layered", self.policy, None)["receipts"])
+                calls.clear()
+                routed = labs.run(s, "selective", self.policy, None, weights)
+                self.assertEqual(len(calls), sum(routed["activation"]))
+                calls.clear()
+        finally:
+            handle.remove()
+
     def test_group_graph_has_no_self_edges_or_special_edges(self):
         candidates = self.test[0].new_episode().observe()
         _, _, adj, _ = labs.frame(candidates, np.zeros(18))

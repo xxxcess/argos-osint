@@ -66,3 +66,57 @@ worker startup. The game benchmark in `summary.json` includes worker costs.
 The output directory includes the summary, match reports, search reports,
 training logs, probe scores, private training exports and experimental
 checkpoints. Only the JSON reports belong in review evidence.
+
+## Selective BBK execution
+
+This experiment uses the frozen layered checkpoint in greedy mode. It keeps
+the spatial CNN, graph messages, GRU and temporal window active for every
+observation, including forced turns. One legal choice bypasses scoring. For
+multiple choices the worker first computes the shared action score and
+temporal contribution, then tests whether any expert could change the
+winner. If the test succeeds it skips expert routing and the nonlinear
+expert networks. An uncertain decision uses the original full head,
+including a repeated shared pass. These costs are included in probe timing.
+
+The router mixes experts with nonnegative weights summing to one, shared
+across actions. For each expert with weight matrices A, B and C in input
+order, a bound on the absolute score difference between two decision
+vectors x and y is
+
+```text
+1.14² |C| |B| |A (x − y)|
+```
+
+Absolute values are elementwise. The two SiLU activations each have
+derivative magnitude below 1.14. For positive z above 1 the derivative is
+bounded by 1 + (z − 1) exp(−z), maximized at z = 2. Between zero and one
+it is at most one, and the derivative at −z equals one minus the derivative
+at z. A shared winner must beat each rival by more than the largest
+expert bound plus a 0.001 numerical margin. This uses a batched linear
+projection through all experts' first-layer weights. The bound holds in
+real arithmetic. The margin is a practical safeguard for float32 rounding.
+This shortcut preserves a greedy choice under the bound. It does not
+preserve probability distributions and must stay out of sampling or PPO.
+
+After running the reference experiment above, use the same local trainer
+binary, checkpoints and planner probe. The script checks their SHA-256
+digests against that run before evaluating.
+
+```sh
+python3 tools/layered/board_select_tests.py
+select=.agent-scratch/select/board
+for stage in moe ppo layered selective probe report; do
+  python3 tools/layered/board_select.py "$trainer" "$out" "$select" "$stage" || exit 1
+done
+```
+
+Each policy repeats the original schedule and plays a fresh one on match
+seed 743018 and search seed 185452. The report rejects changes in prior
+control match and search records, unpaired starts, missing activation
+counts and differences between full and selective match or search records.
+The warm probe checks the chosen action and exact causal state on each
+frame while timing models in rotating order. It excludes transport,
+startup and frame construction. The reported expert fraction includes
+single-action decisions in its denominator. The `bounded` and `sole`
+counts allow readers to separate these two savings. A reduced fraction
+does not imply a proportional speedup or measured energy savings.

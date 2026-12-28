@@ -61,3 +61,14 @@ Follow [board reproduction](board.md#reproduce) and [lab reproduction](labs.md#r
 | Infil fresh, utility | 1.904 | 1.911 |
 
 Keep current defaults. The full pilot beat the PR 235 primary reference on F1 in only three of five fits per domain. Vigil without graph messages had better recall, and supervised graph memory beat full planning on F1 in every Kingdoms and Infil panel. The eight snapshots were already known regression data. Board results use a single retrained reference recipe, with paired starts and both seats. All board win intervals include zero. No candidate is qualified for deployment.
+
+## Selective execution follow-up
+
+The original report above is retained for comparison. The selective experiments rerun the controls and keep optional computation behind different gates for each decision contract.
+
+- [Studio and Vigil](routing.md) carry temporal state across both exits. Fresh Studio F1 was 75.50% selective versus 76.52% always refined. Vigil reached 58.43% versus 58.19%. Graph use was 25.13% and 34.89%, respectively. Keep the always-on option for Studio when retrieval quality matters most.
+- [Adaptive review](review.md) preserves the support-aware stop rule and skips the allocator on simple panels. Studio found 324 useful checks versus 323 under the reference with identical work. The eight previous tables tied at eight. Vigil used no allocator calls and matched the reference at 802 hits.
+- [Board execution](board.md) preserves memory and skips nonlinear experts only for greedy decisions whose outcome is already determined. Reruns matched the full layered game outcomes and Discovery V2 search records. Tail latency can still rise.
+- [Kingdoms and Infil](labs.md) gate continuation planning. The independent panels used the planner on 25.83% and 33.14% of decisions. Infil lost 5.60 percentage points of recall relative to full planning.
+
+Run each linked protocol in its own output directory. For the original narration command, pass a copy of the labs report at `.agent-scratch/labs/summary.json` as well. The four gates have different units. Do not aggregate their activation percentages or infer device power from CPU times.

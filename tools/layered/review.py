@@ -143,11 +143,11 @@ def panel_report(panels, scorer, per_work, margin, policy):
                 guarded={**totals(guarded), **paired(guarded, old)})
 
 
-def run(generate):
+def fit_domain(generate):
     groups = {k: [] for k in ("train", "calibration", "holdout")}
     for split, panel in generate(2400):
         groups[split].append(panel)
-    train, cal, test = groups.values()
+    train, cal = groups["train"], groups["calibration"]
     scorer, margin, ranking, seed = incumbent(train, cal)
     density = ranking == "per_work"
     data = pack(train, scorer, density)
@@ -156,11 +156,16 @@ def run(generate):
         r = panel_report(cal, scorer, density, margin, models[s])["layered"]
         return r["hits"], -r["work"]
     selected = max(models, key=score)
-    model = models[selected]
     report = dict(seed=seed, margin=margin, ranking=ranking, layered_seed=selected,
-                  holdout=panel_report(test, scorer, density, margin, model),
                   partitions={k: reference.digest(reference.encode([asdict(p) for p in v]))
                               for k, v in groups.items()})
+    return groups, scorer, models[selected], report
+
+
+def run(generate):
+    groups, scorer, model, report = fit_domain(generate)
+    density, margin = report["ranking"] == "per_work", report["margin"]
+    report["holdout"] = panel_report(groups["holdout"], scorer, density, margin, model)
     if generate == workstation:
         frozen = list(snapshots())
         data = [p for p, _ in frozen]

@@ -1,3 +1,6 @@
+mod activity;
+pub use activity::{Activity, ActivityOperation};
+
 use super::{
     data_dir, development, private_dir, registry, software, verified_entry, Action, Intent, Product,
 };
@@ -116,12 +119,21 @@ pub struct Instance {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     socket: PathBuf,
+    activity: activity::Channel,
     _scope: File,
     _running: File,
 }
 impl Instance {
     pub fn workspace(&self) -> &str {
         &self.workspace
+    }
+    /// Publish a local BBK operation without blocking or affecting gameplay.
+    pub fn report_activity(&self, operation: ActivityOperation) {
+        self.activity.publish(operation);
+    }
+    /// Receive at most one display hint for this Venture workspace, without waiting.
+    pub fn poll_activity(&self) -> Option<Activity> {
+        self.activity.poll()
     }
     pub fn poll(&self) -> Option<Intent> {
         self.poll_if(|_| true)
@@ -179,6 +191,8 @@ impl Instance {
             queue,
             stop,
             worker: Some(worker),
+            activity: activity::Channel::open(product, workspace, &socket)
+                .unwrap_or(activity::Channel::Disabled),
             socket,
             _scope: scope,
             _running: running,

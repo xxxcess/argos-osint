@@ -157,6 +157,37 @@ impl State {
             tx.wake_after(std::time::Duration::from_millis(250));
         }
         let mut changed = false;
+        // Only the current workspace may populate the cloud. Drain stale offline
+        // hints while registered, using the existing launch heartbeat.
+        for instance in self
+            .venture
+            .listener
+            .iter()
+            .chain(self.venture.primary.iter())
+        {
+            for _ in 0..16 {
+                let Some(activity) = instance.poll_activity() else {
+                    break;
+                };
+                if instance.workspace() != workspace {
+                    continue;
+                }
+                use crate::cloud::Signal;
+                use launch::ActivityOperation;
+                let (signal, label) = match activity.operation {
+                    ActivityOperation::BbkPlanning => (Signal::Process, "Planning move"),
+                    ActivityOperation::BbkCommitted => (Signal::Verified, "Command saved"),
+                    ActivityOperation::BbkRejected => (Signal::Warning, "Command rejected"),
+                };
+                self.cloud.record(
+                    crate::cloud::Source::Bbk,
+                    signal,
+                    label,
+                    u64::from(activity.units),
+                    self.clock,
+                );
+            }
+        }
         if self.clock >= self.venture.check_catalog_at {
             self.refresh_venture_catalog();
             changed = true;
@@ -577,6 +608,9 @@ impl State {
             return;
         }
         self.venture.open = true;
+        if scene.starts_with("cloud") {
+            self.cloud.fixture(scene);
+        }
         self.venture.bundled = matches!(scene, "bundled" | "bundled-installed" | "bbk-installed");
         self.venture.core.status.installed = Some("1.0.0".into());
         for product in PRODUCTS {

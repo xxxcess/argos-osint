@@ -1516,6 +1516,26 @@ mod native {
                     readiness_scenes::workstation_healthy(state);
                     state.fixture_venture("downloads-inbox");
                 }),
+                ("venture-cloud", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("cloud")
+                }),
+                ("venture-cloud-pulse", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("cloud-pulse")
+                }),
+                ("venture-cloud-controls", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("cloud-idle");
+                    state.fixture_show_connection_actions();
+                }),
+                ("venture-cloud-review", |state| {
+                    readiness_scenes::workstation_healthy(state);
+                    state.fixture_venture("cloud-review")
+                }),
+                ("venture-cloud-idle", |state| {
+                    state.fixture_venture("cloud-idle")
+                }),
                 ("venture-applications", |state| {
                     state.fixture_venture("applications")
                 }),

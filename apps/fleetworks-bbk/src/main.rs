@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use fleetworks_bbk_contracts::{Cell, Command, Controller, SessionStatus};
-use fleetworks_launch::{Action, Instance, Intent, Product};
+use fleetworks_launch::{Action, ActivityOperation, Instance, Intent, Product};
 use rune::{App, AppHandle, AppSpec, Key, Tx};
 
 use game::{Input, Setup};
@@ -198,7 +198,18 @@ impl State {
                 && self.position.as_ref().is_some_and(|p| p.summary.id == id),
             "Open a live match before playing"
         );
-        self.store()?.submit(id, revision, input)?;
+        if let (Some(instance), Input::Plan) = (&self.instance, &input) {
+            instance.report_activity(ActivityOperation::BbkPlanning);
+        }
+        let result = self.store()?.submit(id, revision, input);
+        if let Some(instance) = &self.instance {
+            instance.report_activity(if result.is_ok() {
+                ActivityOperation::BbkCommitted
+            } else {
+                ActivityOperation::BbkRejected
+            });
+        }
+        result?;
         // The final command may have just made this match read-only.
         let latest = self.store()?.load(id, None)?;
         self.present(latest, false);

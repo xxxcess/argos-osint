@@ -1,0 +1,166 @@
+use super::*;
+use rune::{Env, Key, Runtime};
+
+#[test]
+fn bulk_work_preserves_observations_and_limits_visual_backlog() {
+    let mut c = Cloud::default();
+    c.record(Source::Studio, Signal::Critical, "Import failed", 3, 0.);
+    for i in 1..60 {
+        c.record(Source::Studio, Signal::Transfer, "Bulk", i, 0.);
+    }
+    c.record(Source::Bbk, Signal::Process, "Move", 1, 0.);
+    assert_eq!(c.events.len(), 61);
+    assert_eq!(c.summarized, 52);
+    let (_, next) = c.advance(0., true);
+    assert_eq!(next, Some(0.5));
+    assert_eq!(
+        c.lanes[0].pulse.as_ref().unwrap().event.signal,
+        Signal::Critical
+    );
+    assert_eq!(c.lanes[2].pulse.as_ref().unwrap().until, 1.1);
+    let mut seq = 0;
+    let mut now = 0.;
+    while let (_, Some(deadline)) = c.advance(now, true) {
+        if let Some(p) = &c.lanes[0].pulse {
+            assert!(p.event.id >= seq);
+            seq = p.event.id;
+        }
+        assert!(deadline > now && deadline < 7.);
+        now = deadline;
+    }
+    assert_eq!(seq, 60);
+    for i in 0..200 {
+        c.record(Source::Jobs, Signal::Process, "Job", i, 10.);
+    }
+    assert_eq!(c.events.len(), HISTORY);
+    assert_eq!(c.events.front().unwrap().units, 72);
+}
+
+#[test]
+fn dormant_reduced_and_unfocused_clouds_have_no_animation_deadline() {
+    let mut c = Cloud::default();
+    assert_eq!(c.advance(0., true), (false, None));
+    c.record(Source::Vigil, Signal::Warning, "Review", 1, 0.);
+    assert!(c.advance(0., true).1.is_some());
+    assert_eq!(c.advance(0.1, false).1, None);
+    assert_eq!(c.advance(0.2, true).1, None);
+    c.reduced.set(true);
+    c.record(Source::Bbk, Signal::Process, "Planning", 1, 1.);
+    assert_eq!(c.advance(1., true).1, None);
+    c.advance(14., true);
+    for i in 0..600 {
+        assert_eq!(c.advance(15. + i as f64 / 60., true), (false, None));
+    }
+    assert_eq!(c.events.len(), 2);
+}
+
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.02);
+}
+#[test]
+fn native_rail_inspects_activity_on_both_routes_and_clears_on_authority_change() {
+    for (home, size) in [(true, (1366., 820.)), (false, (640., 480.))] {
+        let mut state = crate::tests::registered_fixture();
+        if home {
+            state.fixture_venture("installed");
+        }
+        let mut rt = Runtime::new(state, crate::app::view, size, Env::new(true, 1.));
+        rt.set_system_reduced_motion(true);
+        rt.on_key = crate::app::spec().on_key;
+        rt.frame(0.);
+        rt.frame(0.02);
+        let search = rt.find("workspace-command-trigger").unwrap();
+        let icon = rt.find("venture-cloud").unwrap();
+        assert!(search.1 < icon.1 && (search.0 - icon.0).abs() < 1.);
+        click(&mut rt, "venture-cloud");
+        assert!(rt.find("active-trace").is_some());
+        rt.update(|s, _| {
+            s.cloud
+                .record(Source::Studio, Signal::Finding, "Finding", 3, 0.);
+            s.cloud
+                .record(Source::Vigil, Signal::Warning, "Review", 1, 0.);
+            s.cloud.advance(0., true);
+        });
+        rt.frame(0.02);
+        click(&mut rt, "cloud-filter-Warning");
+        assert!(rt.find("cloud-event-1").is_none());
+        click(&mut rt, "cloud-event-2");
+        assert_eq!(rt.state.cloud.selected.unwrap().source, Source::Vigil);
+        click(&mut rt, "cloud-live");
+        click(&mut rt, "cloud-processes");
+        click(&mut rt, "cloud-source-Studio");
+        click(&mut rt, "cloud-operation-1");
+        assert_eq!(rt.state.cloud.selected.unwrap().source, Source::Studio);
+        rt.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.02);
+        assert!(!rt.state.cloud.open);
+        rt.state.invalidate_origin();
+        assert!(rt.state.cloud.selected.is_none() && rt.state.cloud.events.is_empty());
+    }
+}
+
+#[test]
+fn native_cloud_frame_sample() {
+    // Report CPU-side frame preparation separately from GPU presentation.
+    for (open, work) in [(false, false), (false, true), (true, true)] {
+        let mut state = crate::tests::registered_fixture();
+        state.fixture_venture("installed");
+        state.cloud.open = open;
+        let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.frame(0.1);
+        let mut us = Vec::with_capacity(360);
+        let mut advances = 0;
+        for frame in 0..360 {
+            let start = std::time::Instant::now();
+            let now = frame as f64 / 60.;
+            if work && frame % 60 == 0 {
+                for source in [Source::Studio, Source::Vigil, Source::Bbk] {
+                    rt.state
+                        .cloud
+                        .record(source, Signal::Process, "Working", 128, now);
+                }
+            }
+            if rt.state.cloud.advance(now, true).0 {
+                rt.state.clock = now;
+                rt.invalidate();
+                advances += 1;
+            }
+            rt.frame(1. / 60.);
+            us.push(start.elapsed().as_micros());
+        }
+        us.sort_unstable();
+        println!("trace open={open} traffic={work} advances={advances} frames={} p50_us={} p95_us={} max_us={} total_us={}",us.len(),us[180],us[341],us[359],us.iter().sum::<u128>());
+        assert!(advances <= 12);
+        if !work {
+            assert_eq!(advances, 0);
+        }
+    }
+}
+
+#[test]
+fn distributed_disconnect_is_explicit_and_drops_the_old_trace() {
+    let mut state = crate::tests::registered_fixture();
+    state.backend_kind = fleetworks_workstation::native::BackendKind::Remote;
+    state.fixture_venture("cloud");
+    let mut rt = Runtime::new(state, crate::app::view, (1180., 780.), Env::new(true, 1.));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    rt.frame(0.02);
+    click(&mut rt, crate::views::WORKSTATION_FOLDER_TOGGLE);
+    click(&mut rt, crate::views::CONNECT_DISTRIBUTED);
+    assert!(rt.state.connected());
+    click(&mut rt, "cloud-cancel-disconnect");
+    assert!(rt.state.connected());
+    click(&mut rt, crate::views::WORKSTATION_FOLDER_TOGGLE);
+    click(&mut rt, crate::views::CONNECT_DISTRIBUTED);
+    click(&mut rt, "cloud-confirm-disconnect");
+    assert!(!rt.state.connected());
+    assert!(rt.state.cloud.events.is_empty());
+}

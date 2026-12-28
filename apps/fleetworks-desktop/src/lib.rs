@@ -17,6 +17,7 @@ pub mod brain;
 mod bundled_datasets;
 mod catalog;
 mod chat_ui;
+mod cloud;
 pub mod command_panel;
 pub mod configuration;
 mod configuration_views;

@@ -303,3 +303,64 @@ fn resume_handoff_restores_only_the_authorized_live_head() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn live_activity_is_ordered_and_private() -> Result<()> {
+    use fleetworks_launch::{Activity, ActivityOperation, Instance, Product};
+
+    // Isolate launch sockets, settings, and locks without mutating the rest
+    // of the test process's environment.
+    if std::env::var_os("FLEETWORKS_BBK_ACTIVITY_TEST").is_none() {
+        let home = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "store::tests::live_activity_is_ordered_and_private",
+            ])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("FLEETWORKS_BBK_ACTIVITY_TEST", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    let mut player = State::empty();
+    player.instance = Some(Instance::listen(Product::Bbk, "session")?);
+    player.db = Some(memory()?);
+    for entry in player.setup.teams.iter_mut().flatten() {
+        entry.autopilot = true;
+    }
+    let frame = player.setup.start(42)?;
+    player.store()?.insert("private", &frame)?;
+    player.show("private", None, false)?;
+    let other = Instance::listen(Product::Venture, "different")?;
+    let venture = Instance::listen(Product::Venture, "session")?;
+    player.submit("private", 1, Input::Plan)?;
+    assert!(player
+        .submit("private", 1, Input::Play(Command::EndTurn))
+        .is_err());
+    player.show("private", Some(1), true)?;
+    assert!(player.submit("private", 1, Input::Plan).is_err());
+    for operation in [
+        ActivityOperation::BbkPlanning,
+        ActivityOperation::BbkCommitted,
+        ActivityOperation::BbkRejected,
+    ] {
+        assert_eq!(
+            venture.poll_activity(),
+            Some(Activity {
+                operation,
+                units: 1
+            })
+        );
+    }
+    assert!(other.poll_activity().is_none());
+    assert!(venture.poll_activity().is_none());
+    drop(venture);
+    player.show("private", None, false)?;
+    player.submit("private", 2, Input::Plan)?;
+    assert_eq!(player.store()?.load("private", None)?.summary.head, 3);
+    Ok(())
+}

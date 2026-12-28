@@ -1203,7 +1203,22 @@ impl State {
                     && matches!(&result, Ok(AnalysisResponse::Exploration(Some(_))))
                     && state.analysis_exploration_roadmap_supported());
             if let Some(exploration) = &mut state.analysis.exploration {
+                // Bookmarks and saved steps are historical reads, not new work.
+                let live =
+                    exploration.restoring_bookmark.is_none() && exploration.bookmark_live.is_none();
                 exploration.complete(operation, result);
+                let accepted = match operation {
+                    Operation::Read => exploration.read_error.is_none(),
+                    Operation::Start | Operation::Cancel => exploration.action_error.is_none(),
+                };
+                if let Some(snapshot) = exploration.snapshot.as_ref().filter(|_| live && accepted) {
+                    state.analysis.progress.observe(
+                        &snapshot.run,
+                        operation == Operation::Start,
+                        &mut state.cloud,
+                        state.clock,
+                    );
+                }
                 if refresh {
                     state.read_analysis_exploration();
                 }

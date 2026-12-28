@@ -15,7 +15,7 @@ mod location;
 #[cfg(feature = "nightly-authorization")]
 mod nightly;
 pub use bundled::BUNDLED_CATALOG;
-pub use ipc::{bridge_socket, launch, Instance};
+pub use ipc::{bridge_socket, launch, Activity, ActivityOperation, Instance};
 pub use location::{install_root, set_install_root, settings_lock, software, suite_config};
 #[cfg(feature = "nightly-authorization")]
 pub use nightly::{

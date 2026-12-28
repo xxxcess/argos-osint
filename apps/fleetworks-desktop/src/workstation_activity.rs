@@ -378,7 +378,14 @@ impl ActivityState {
         self.push(Source::Assistant(turn_id), title, detail, at, tone);
     }
 
-    fn observe_jobs(&mut self, query: &JobsQueryState, preview: bool, at: DateTime<Utc>) {
+    fn observe_jobs(
+        &mut self,
+        query: &JobsQueryState,
+        preview: bool,
+        at: DateTime<Utc>,
+        cloud: &mut crate::cloud::Cloud,
+        clock: f64,
+    ) {
         let revision = query.observation_revision();
         let seen_revision = if preview {
             &mut self.jobs.preview_revision
@@ -400,6 +407,18 @@ impl ActivityState {
         };
         for row in query.iter_rows().take(limit) {
             if let Some((source, title, detail, tone)) = self.jobs.observe(row, read_at) {
+                use crate::cloud::Signal;
+                let (signal, label) = match row.state.as_str() {
+                    "running" | "active" => (Signal::Process, "Job running"),
+                    "queued" | "pending" | "waiting" | "paused" => (Signal::Waiting, "Job waiting"),
+                    "completed" | "succeeded" => (Signal::Verified, "Job completed"),
+                    "failed" => (Signal::Critical, "Job failed"),
+                    "retry_scheduled" => (Signal::Waiting, "Retry scheduled"),
+                    "partial" => (Signal::Warning, "Job partially completed"),
+                    "reconciling" => (Signal::Process, "Reconciling job"),
+                    _ => (Signal::Warning, "Job stopped"),
+                };
+                cloud.record(crate::cloud::Source::Jobs, signal, label, 1, clock);
                 self.push(source, title, detail, at, tone);
             }
         }
@@ -542,6 +561,9 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, mut tx: Option<&mut Tx>) -> 
         .as_ref()
         .is_none_or(|scope| !scope.matches(state));
     if scope_changed {
+        if state.workstation_activity.scope.is_some() {
+            state.cloud.clear();
+        }
         let inbox_watermark = state.workstation_activity.inbox_watermark;
         state.workstation_activity = ActivityState {
             scope: Some(Scope {
@@ -591,8 +613,14 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, mut tx: Option<&mut Tx>) -> 
         activity.inbox_watermark = latest_notice;
     }
     if jobs {
-        activity.observe_jobs(&state.scoped_jobs, false, at);
-        activity.observe_jobs(&state.workstation_status.active_jobs, true, at);
+        activity.observe_jobs(&state.scoped_jobs, false, at, &mut state.cloud, state.clock);
+        activity.observe_jobs(
+            &state.workstation_status.active_jobs,
+            true,
+            at,
+            &mut state.cloud,
+            state.clock,
+        );
     }
     for event in assistant {
         activity.observe_assistant(

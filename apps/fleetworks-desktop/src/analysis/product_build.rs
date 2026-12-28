@@ -34,6 +34,8 @@ use sha2::Sha256;
 use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
+use crate::cloud::Signal;
+use crate::cloud::Source;
 use crate::connection::RequestTask;
 use crate::views::count_label;
 use crate::views::count_with_total;
@@ -774,6 +776,15 @@ impl State {
             },
         );
         if let Some(attempt) = self.analysis.builds.attempts.get_mut(key) {
+            if submit && request.is_some() {
+                self.cloud.record(
+                    Source::Studio,
+                    Signal::Process,
+                    "Request product build",
+                    0,
+                    self.clock,
+                );
+            }
             attempt.request = request;
             attempt.next_status_at = self.clock + STATUS_INTERVAL.as_secs_f64();
             if attempt.request.is_none() && !self.fixture {
@@ -805,11 +816,25 @@ impl State {
             .as_ref()
             .is_some_and(|context| context.registration_id == attempt.saved.registration_id);
         let previous = attempt.saved.state.clone();
+        // Journal restoration can return old terminal runs without a live transition.
+        let live =
+            current_registration && !matches!(&previous, SavedProductBuildState::Finished { .. });
+        let mut reported_failure = false;
+        let lost_contact = attempt.status_error.is_some();
         match result {
             Ok(AnalysisResponse::BuildAttempt(Some(received)))
                 if confirms_attempt(&attempt.saved, &received) =>
             {
                 attempt.status_error = None;
+                if live {
+                    self.analysis.progress.observe(
+                        &received.run,
+                        submit,
+                        &mut self.cloud,
+                        self.clock,
+                    );
+                    reported_failure = received.run.status == RunStatus::Failed;
+                }
                 observe_build(attempt, *received);
             }
             Ok(AnalysisResponse::BuildAttempt(None))
@@ -851,6 +876,25 @@ impl State {
                     _ => "The companion did not return the exact build attempt.".to_owned(),
                 };
                 attempt.status_error = Some(reason);
+            }
+        }
+        if live {
+            let event = match &attempt.status {
+                BuildStatus::Ready { .. } => Some((Signal::Finding, "Product ready")),
+                BuildStatus::Failed(_) if !reported_failure => {
+                    Some((Signal::Warning, "Product unavailable"))
+                }
+                _ if !lost_contact && attempt.status_error.is_some() => {
+                    Some((Signal::Warning, "Build status unavailable"))
+                }
+                _ if lost_contact && attempt.status_error.is_none() => {
+                    Some((Signal::Process, "Build status restored"))
+                }
+                _ => None,
+            };
+            if let Some((signal, label)) = event {
+                self.cloud
+                    .record(Source::Studio, signal, label, 0, self.clock);
             }
         }
         if previous != attempt.saved.state {

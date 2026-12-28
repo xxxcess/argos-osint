@@ -1,0 +1,304 @@
+//! Venture-only observation history. A path is a stable visual encoding of an
+//! operation, never a claim about hidden model activations or job dependencies.
+mod galaxy;
+mod panel;
+
+pub(crate) use panel::{avatar, overlay};
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use rune::Tween;
+
+use crate::State;
+
+const HISTORY: usize = 128;
+const QUEUE: usize = 8;
+const RECENT: f64 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Studio,
+    Vigil,
+    Bbk,
+    Jobs,
+}
+impl Source {
+    const ALL: [Self; 4] = [Self::Studio, Self::Vigil, Self::Bbk, Self::Jobs];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Studio => "Dataset Studio",
+            Self::Vigil => "Vigil",
+            Self::Bbk => "BBK",
+            Self::Jobs => "Jobs",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    Transfer,
+    Process,
+    Waiting,
+    Aggregate,
+    Finding,
+    Verified,
+    Warning,
+    Critical,
+}
+impl Signal {
+    const ALL: [Self; 8] = [
+        Self::Critical,
+        Self::Waiting,
+        Self::Warning,
+        Self::Finding,
+        Self::Verified,
+        Self::Transfer,
+        Self::Aggregate,
+        Self::Process,
+    ];
+    fn info(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Transfer => ("Transfer", "#37dcec"),
+            Self::Process => ("Process", "#c4d5fb"),
+            Self::Waiting => ("Waiting", "#79aaff"),
+            Self::Aggregate => ("Aggregate", "#c19bff"),
+            Self::Finding => ("Finding", "#ccfa64"),
+            Self::Verified => ("Verified", "#57e6b0"),
+            Self::Warning => ("Warning", "#ffae51"),
+            Self::Critical => ("Critical", "#ff646e"),
+        }
+    }
+    fn color(self) -> rune::Color {
+        crate::theme::hex(self.info().1)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Event {
+    id: u64,
+    source: Source,
+    signal: Signal,
+    label: &'static str,
+    units: u64,
+    at: f64,
+    route: [usize; 6],
+}
+
+struct Pulse {
+    event: Event,
+    until: f64,
+    trail: Tween<[f32; 2]>,
+    spark: Tween<[f32; 2]>,
+}
+
+#[derive(Default)]
+struct Lane {
+    pending: VecDeque<Event>,
+    pulse: Option<Pulse>,
+}
+
+impl Lane {
+    fn advance(&mut self, now: f64, animate: bool) -> bool {
+        if !animate {
+            self.pending.clear();
+            return self.pulse.take().is_some();
+        }
+        if self.pulse.as_ref().is_some_and(|p| p.until > now) {
+            return false;
+        }
+        let changed = self.pulse.take().is_some();
+        while let Some(event) = self.pending.pop_front() {
+            if now - event.at > 5.0 {
+                continue;
+            }
+            // A burst shortens the next journey, never an in-flight journey.
+            let ms = (1100 - self.pending.len() as u64 * 100).max(500);
+            let duration = Duration::from_millis(ms);
+            self.pulse = Some(Pulse {
+                event,
+                until: now + duration.as_secs_f64(),
+                trail: Tween::linear([0., 0.], [0., 1.], duration),
+                spark: Tween::linear([0., 0.07], [0.93, 1.], duration),
+            });
+            return true;
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Node(usize),
+    Edge(usize, usize),
+}
+impl Pick {
+    fn matches(self, event: Event) -> bool {
+        match self {
+            Self::Node(n) => event.route.contains(&n),
+            Self::Edge(a, b) => event.route.windows(2).any(|p| p == [a, b] || p == [b, a]),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Cloud {
+    events: VecDeque<Event>,
+    sequence: u64,
+    lanes: [Lane; 4],
+    pub(crate) open: bool,
+    selected: Option<Event>,
+    filter: Option<Signal>,
+    picked: Option<Pick>,
+    expanded: Option<Source>,
+    processes: bool,
+    still: bool,
+    reduced: Cell<bool>,
+    dirty: bool,
+    summarized: u64,
+    expired: usize,
+    turn: f32,
+}
+
+impl Cloud {
+    pub(crate) fn record(
+        &mut self,
+        source: Source,
+        signal: Signal,
+        label: &'static str,
+        units: u64,
+        at: f64,
+    ) {
+        self.sequence += 1;
+        let event = Event {
+            id: self.sequence,
+            source,
+            signal,
+            label,
+            units,
+            at,
+            route: galaxy::route(source, signal, label),
+        };
+        if self.events.len() == HISTORY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+        let queue = &mut self.lanes[source as usize].pending;
+        if queue.len() == QUEUE {
+            // Prefer keeping actionable observations. The list retains every
+            // observation independently of the shorter motion queue.
+            self.summarized += 1;
+            if let Some(i) = queue.iter().position(|e| {
+                !matches!(
+                    e.signal,
+                    Signal::Critical | Signal::Finding | Signal::Warning
+                )
+            }) {
+                queue.remove(i);
+            } else if matches!(signal, Signal::Critical | Signal::Finding | Signal::Warning) {
+                queue.pop_front();
+            } else {
+                self.dirty = true;
+                return;
+            }
+        }
+        queue.push_back(event);
+        self.dirty = true;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self {
+            still: self.still,
+            reduced: Cell::new(self.reduced.get()),
+            ..Self::default()
+        };
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected = None;
+        self.picked = None;
+        self.filter = None;
+    }
+
+    fn advance(&mut self, now: f64, visible: bool) -> (bool, Option<f64>) {
+        let animate = visible && !self.still && !self.reduced.get();
+        let mut changed = std::mem::take(&mut self.dirty);
+        let mut next: Option<f64> = None;
+        for lane in &mut self.lanes {
+            changed |= lane.advance(now, animate);
+            if let Some(pulse) = &lane.pulse {
+                next = Some(next.map_or(pulse.until, |t| t.min(pulse.until)));
+            }
+        }
+        // Fade in discrete steps on Venture's existing IPC heartbeat. Never
+        // create a repeating redraw timer for a dormant avatar.
+        let stage = self
+            .events
+            .back()
+            .map_or(0, |e| ((now - e.at).max(0.) / 3.).min(4.) as usize);
+        changed |= visible && stage != self.expired;
+        self.expired = stage;
+        (changed, next)
+    }
+}
+
+impl State {
+    pub(crate) fn poll_cloud(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let visible =
+            self.scoped_logs.window_focused && (self.venture.open || !self.startup.active());
+        let (changed, next) = self.cloud.advance(now, visible);
+        if let Some(due) = next {
+            tx.wake_at(due);
+        }
+        visible && changed
+    }
+    pub(crate) fn close_cloud(&mut self, tx: &mut rune::Tx) {
+        self.cloud.open = false;
+        tx.focus("venture-cloud", tx.by_keys() || tx.focus_visible());
+    }
+}
+
+impl Cloud {
+    pub(crate) fn fixture(&mut self, scene: &str) {
+        if scene == "cloud-idle" {
+            return;
+        }
+        self.open = true;
+        self.processes = scene == "cloud-review";
+        for (i, (source, signal, label, units)) in [
+            (Source::Studio, Signal::Transfer, "Import accepted", 2400),
+            (Source::Vigil, Signal::Process, "File activity", 9),
+            (Source::Studio, Signal::Waiting, "Profile queued", 1),
+            (Source::Bbk, Signal::Process, "Planning move", 1),
+            (Source::Vigil, Signal::Warning, "Coverage limited", 1),
+            (Source::Studio, Signal::Aggregate, "Profiling rows", 2400),
+            (Source::Bbk, Signal::Verified, "Command saved", 1),
+            (Source::Vigil, Signal::Transfer, "Network activity", 12),
+            (Source::Studio, Signal::Finding, "New findings", 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.record(source, signal, label, units, i as f64);
+        }
+        self.advance(9., false);
+        if scene == "cloud-pulse" {
+            for (source, signal, label) in [
+                (Source::Studio, Signal::Aggregate, "Building product"),
+                (Source::Vigil, Signal::Warning, "Review requested"),
+                (Source::Bbk, Signal::Process, "Planning move"),
+            ] {
+                self.record(source, signal, label, 1, 9.);
+            }
+            self.advance(9., true);
+        }
+        if self.processes {
+            self.expanded = Some(Source::Studio);
+            self.selected = self.events.get(5).copied();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

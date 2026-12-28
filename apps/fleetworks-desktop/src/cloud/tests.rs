@@ -154,12 +154,14 @@ fn distributed_disconnect_is_explicit_and_drops_the_old_trace() {
     rt.frame(0.);
     rt.frame(0.02);
     click(&mut rt, crate::views::WORKSTATION_FOLDER_TOGGLE);
-    click(&mut rt, crate::views::CONNECT_DISTRIBUTED);
+    assert!(rt.find(crate::views::CONNECT_DISTRIBUTED).is_some());
+    click(&mut rt, crate::views::DISCONNECT_DISTRIBUTED);
     assert!(rt.state.connected());
     click(&mut rt, "cloud-cancel-disconnect");
     assert!(rt.state.connected());
     click(&mut rt, crate::views::WORKSTATION_FOLDER_TOGGLE);
-    click(&mut rt, crate::views::CONNECT_DISTRIBUTED);
+    assert!(rt.find(crate::views::CONNECT_DISTRIBUTED).is_some());
+    click(&mut rt, crate::views::DISCONNECT_DISTRIBUTED);
     click(&mut rt, "cloud-confirm-disconnect");
     assert!(!rt.state.connected());
     assert!(rt.state.cloud.events.is_empty());

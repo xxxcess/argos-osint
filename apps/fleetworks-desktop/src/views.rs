@@ -1495,6 +1495,7 @@ pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
 pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
+pub(crate) const DISCONNECT_DISTRIBUTED: &str = "workstation-disconnect-distributed";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
 
@@ -1839,20 +1840,16 @@ pub(crate) fn workstation_switcher_options(
                         .key(CONNECT_EMBEDDED),
                 )
         };
+        let distributed = state.connected() && !state.is_local_backend();
         let panel = panel.child(
-            action(if state.connected() && !state.is_local_backend() {
-                "Disconnect Distributed"
+            action(if distributed {
+                "Change Distributed endpoint"
             } else {
                 "Connect to Distributed"
             })
             .disabled(state.connection_action_pending())
             .on_press_tx(|state: &mut State, tx| {
                 state.workstation_menu = None;
-                if state.connected() && !state.is_local_backend() {
-                    state.workstation_menu = Some(WorkstationMenu::ConfirmDisconnect);
-                    tx.focus("cloud-cancel-disconnect", tx.by_keys());
-                    return;
-                }
                 if !state.open_pairing_settings() {
                     if state.venture.open {
                         state.return_to_workstation(tx);
@@ -1867,6 +1864,16 @@ pub(crate) fn workstation_switcher_options(
             .build(kit)
             .key(CONNECT_DISTRIBUTED),
         );
+        let panel = panel.children(distributed.then(|| {
+            action("Disconnect Distributed")
+                .disabled(state.connection_action_pending())
+                .on_press_tx(|state: &mut State, tx| {
+                    state.workstation_menu = Some(WorkstationMenu::ConfirmDisconnect);
+                    tx.focus("cloud-cancel-disconnect", tx.by_keys());
+                })
+                .build(kit)
+                .key(DISCONNECT_DISTRIBUTED)
+        }));
         material::glass(panel, crate::material::GlassSurface::Overlay, preferences)
     })
 }

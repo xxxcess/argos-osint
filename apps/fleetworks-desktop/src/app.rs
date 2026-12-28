@@ -2267,9 +2267,14 @@ fn workstation_action_overlays(
         .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect)
         .unwrap_or([width - 50.0, height / 2.0, 44.0, 44.0]);
     if let Some(panel) = views::workstation_switcher_options(state, preferences, kit) {
+        let menu_height = if state.connected() && !state.is_local_backend() {
+            206.0
+        } else {
+            166.0
+        };
         let panel = panel.w(MENU_WIDTH).absolute(
             (x - MENU_WIDTH - 8.0).max(8.0),
-            (y + h - 166.0).clamp(8.0, (height - 178.0).max(8.0)),
+            (y + h - menu_height).clamp(8.0, (height - menu_height - 12.0).max(8.0)),
         );
         layers.push(
             if state

@@ -265,3 +265,42 @@ fn arrival_flashes_once_without_delaying_the_next_packet() {
     cloud.advance(2.1, true);
     assert!(cloud.arrivals.is_empty());
 }
+
+#[test]
+fn typed_routes_preserve_the_original_observations() {
+    let mut cloud = Cloud::default();
+    cloud.record(Source::Studio, Signal::Transfer, "Ingest rows", 20, 1.);
+    cloud.record(Source::Studio, Signal::Transfer, "Extract fields", 140, 2.);
+    cloud.record(
+        Source::Vigil,
+        Signal::Transfer,
+        "Network activity observed",
+        1,
+        3.,
+    );
+    cloud.record(Source::Bbk, Signal::Process, "Planning move", 1, 4.);
+    cloud.record(Source::Jobs, Signal::Process, "Job running", 1, 5.);
+    let events = &cloud.events;
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].route, events[1].route);
+    assert_eq!(
+        (events[1].label, events[1].units, events[1].at),
+        ("Extract fields", 140, 2.)
+    );
+    assert!(!events[0]
+        .route
+        .iter()
+        .any(|id| events[2].route.contains(id)));
+    assert_eq!(
+        galaxy::route_label(events[2]),
+        "Perception → Association → Memory"
+    );
+    assert_eq!(
+        galaxy::route_label(events[3]),
+        "Memory → Association → Prediction"
+    );
+    assert_eq!(
+        galaxy::route_label(events[4]),
+        "Attention → Association → Prediction"
+    );
+}

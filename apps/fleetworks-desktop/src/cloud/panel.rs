@@ -102,7 +102,14 @@ fn event_row(e: Event, selected: bool, kit: &Kit, compact: bool) -> El {
     let color = e.signal.color();
     let tag = e.signal.info().0;
     let name = e.source.label();
-    let detail = format!("{} · {} · {} · {} units", name, tag, e.label, e.units);
+    let detail = format!(
+        "{} · {} · {} · {} units · {}",
+        name,
+        tag,
+        e.label,
+        e.units,
+        galaxy::route_label(e)
+    );
     let seconds = e.at.max(0.) as u64;
     let mut row = action(
         format!("cloud-event-{}", e.id),
@@ -403,7 +410,7 @@ pub(crate) fn overlay(
         }else{"No matching events. Choose All to see the full trace."},kit));
     }
     let status = if let Some(e) = cloud.selected {
-        format!("{} · {}", e.source.label(), e.label)
+        format!("{} · {}", e.source.label(), galaxy::route_label(e))
     } else if cloud.picked.is_some() {
         format!("Shared path · {count} events")
     } else {

@@ -7,7 +7,7 @@ use super::{Cloud, Event, Pick, Pulse, Signal, Source};
 use crate::{theme, State};
 use rune::{Color, El, LineCap, Shape};
 pub(super) use space::route;
-use space::{Camera, CLUSTERS, COUNT, NODES, PARTICLES};
+use space::{Camera, CLUSTERS, COUNT, GROOVES, NODES, PARTICLES, ROLES};
 use std::f32::consts::TAU;
 
 type Point = [f32; 2];
@@ -33,6 +33,10 @@ fn visible(cloud: &Cloud, e: Event, now: f64, small: bool) -> bool {
 
 fn path(camera: &Camera, e: Event) -> [Point; 3] {
     e.route.map(|id| camera.project(NODES[id]).0)
+}
+
+pub(super) fn route_label(e: Event) -> String {
+    e.route.map(|id| formation::ARMS[id % ROLES].0).join(" → ")
 }
 
 fn reviewing(cloud: &Cloud, small: bool) -> bool {
@@ -91,6 +95,9 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
     let mut node = None;
     for e in displayed(cloud, now, false) {
         let pulse = pulse_for(cloud, e, false);
+        if pulse.is_some_and(|p| now < p.start) {
+            continue;
+        }
         let mut try_node = |id: usize| {
             let dist = distance(point, camera.project(NODES[id]).0);
             if dist < node_radius {
@@ -197,6 +204,23 @@ fn constellation(
     let scale = (side / 255.).clamp(0.62, 1.8);
     let cool = theme::hex("#95c4ff");
     let ice = theme::hex("#f3fdff");
+    if !small {
+        // The short hop follows the dense axis. Only a live packet, a
+        // review or Still mode adds a lit line or a selectable edge.
+        for groove in GROOVES.iter() {
+            let tint = theme::hex(formation::ARMS[groove.role].1);
+            for grain in &groove.points {
+                let (point, depth) = camera.project(grain.point);
+                let alpha = (0.16 + 0.38 * grain.light) * (1. + depth * 0.4);
+                mist = dot(
+                    mist,
+                    point,
+                    scale * (0.55 + grain.light * 0.68),
+                    tint.alpha(alpha * if reviewing { 0.6 } else { 1. }),
+                );
+            }
+        }
+    }
     for (g, light) in lights.into_iter().enumerate() {
         let (center, z) = camera.project(NODES[g]);
         let depth = 1. + z * 0.42;
@@ -279,6 +303,52 @@ fn constellation(
         stars = dot(stars, center, size, ice.alpha((power * 1.42).min(1.)));
     }
     sky.child(canvas(mist, side)).child(canvas(stars, side))
+}
+
+// The opening light is a visual cue only. Its endpoints come from the
+// live packets, but the rays never enter route geometry or hit testing.
+fn kickoff(
+    mut sky: El,
+    camera: &Camera,
+    moving: &[&Pulse],
+    now: f64,
+    side: f32,
+    small: bool,
+) -> El {
+    let scale = if small {
+        0.4
+    } else {
+        (side / 300.).clamp(0.7, 1.65)
+    };
+    let white = theme::hex("#f5fbff");
+    let mut rays = layer();
+    let mut power = 0_f32;
+    for pulse in moving.iter().filter(|p| p.start > now) {
+        let remaining = ((pulse.start - now) / formation::KICKOFF) as f32;
+        power = power.max(remaining);
+        let target = camera.project(NODES[pulse.event.route[0]]).0;
+        let along = |t: f32| target.map(|v| 0.5 + (v - 0.5) * t);
+        let tip = along(1. - remaining);
+        let tail = along((0.48 - remaining).max(0.));
+        let tint = pulse.event.signal.color();
+        rays = rays
+            .line(
+                [0.5; 2],
+                tip,
+                scale * 5.,
+                LineCap::Round,
+                tint.alpha(0.14 * remaining),
+            )
+            .line(tail, tip, scale * 1.35, LineCap::Round, tint.alpha(0.85));
+        rays = dot(rays, tip, 3. * scale, white);
+        sky = sky.child(bloom(tip, 10. * scale, side, tint, 0.84));
+    }
+    if power > 0. {
+        sky =
+            sky.child(canvas(rays, side))
+                .child(bloom([0.5; 2], side * 0.105, side, white, power));
+    }
+    sky
 }
 
 fn travelling(mut sky: El, camera: &Camera, pulse: &Pulse, side: f32, small: bool) -> El {
@@ -376,6 +446,10 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
             let color = e.signal.color();
             let weight = brightness(e.at);
             let pulse = pulse_for(cloud, *e, small);
+            if let Some(priming) = pulse.filter(|p| state.clock < p.start) {
+                moving.push(priming);
+                continue;
+            }
             let work = e.units.max(1).ilog2().min(16) as usize;
             for &id in &e.route {
                 if pulse.is_some() && id != e.route[0] {
@@ -436,6 +510,9 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
                     sky = sky.child(arrival(&camera, flash, side, small));
                 }
             }
+        }
+        if animate && !review {
+            sky = kickoff(sky, &camera, &moving, state.clock, side, small);
         }
         for pulse in moving {
             sky = travelling(sky, &camera, pulse, side, small);
@@ -533,6 +610,38 @@ mod tests {
     }
 
     #[test]
+    fn center_kickoff_is_visual_only_and_never_replaces_the_source() {
+        let mut cloud = Cloud::default();
+        cloud.record(Source::Studio, Signal::Transfer, "Import", 42, 0.);
+        cloud.formation.update(0., true, true);
+        cloud.advance(0., true);
+        let event = cloud.events[0];
+        let packet = pulse_for(&cloud, event, false).unwrap();
+        assert_eq!((packet.start, packet.until), (formation::KICKOFF, 1.1));
+        let origin = path(&Camera::new(0.), event)[0];
+        assert_eq!(packet.progress(0.12), 0.);
+        assert_eq!(pick(&cloud, 0.12, middle([0.5; 2], origin), 540.), None);
+        assert_eq!(pick(&cloud, 0.12, origin, 540.), None);
+        assert_eq!(
+            pick(&cloud, 0.28, origin, 540.),
+            Some(Pick::Node(event.route[0]))
+        );
+        cloud.record(Source::Vigil, Signal::Warning, "Coverage gaps", 1, 0.1);
+        cloud.formation.update(0.1, true, true);
+        cloud.advance(0.1, true);
+        assert_eq!(
+            cloud.lanes[1].pulse.as_ref().unwrap().start,
+            formation::KICKOFF
+        );
+        cloud.record(Source::Bbk, Signal::Process, "Planning move", 1, 0.42);
+        cloud.formation.update(0.42, true, true);
+        cloud.advance(0.42, true);
+        assert_eq!(cloud.lanes[2].pulse.as_ref().unwrap().start, 0.42);
+        assert_eq!(cloud.events.len(), 3);
+        assert_eq!(cloud.events[0].route, event.route);
+    }
+
+    #[test]
     fn cloud_and_trace_list_select_each_other_after_rotation() {
         use rune::{Env, Runtime};
         let mut state = crate::tests::registered_fixture();
@@ -595,7 +704,7 @@ mod tests {
         for source in Source::ALL {
             for signal in Signal::ALL {
                 for label in ["Import", "Profile", "Refresh"] {
-                    let ids = route(source, signal, label);
+                    let ids = route(source, signal);
                     let event = Event {
                         id: 1,
                         source,

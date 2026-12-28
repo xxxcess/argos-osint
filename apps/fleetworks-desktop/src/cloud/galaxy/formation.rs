@@ -16,6 +16,7 @@ pub(in crate::cloud) const ARMS: [(&str, &str); 5] = [
 ];
 
 const DURATION: f64 = 0.72;
+pub(in crate::cloud) const KICKOFF: f64 = 0.24;
 const STEPS: usize = 32;
 const DUST: usize = STEPS * 5;
 
@@ -28,6 +29,16 @@ pub(in crate::cloud) struct Formation {
 }
 
 impl Formation {
+    /// Only the first move from fully idle fans out. Reversals in flight,
+    /// Still, lost focus and reduced motion never restart the entrance.
+    pub(in crate::cloud) fn kickoff_remaining(&self, now: f64) -> f64 {
+        if self.sphere && self.from == 0. && self.amount < 1. {
+            (self.start + KICKOFF - now).clamp(0., KICKOFF)
+        } else {
+            0.
+        }
+    }
+
     /// Travel between two fixed poses, reversing from the last drawn pose if
     /// new activity interrupts the return. No simulation runs at either end.
     pub(in crate::cloud) fn update(
@@ -217,6 +228,25 @@ mod tests {
             let arrival = |i| feed(arm, i).phase;
             assert!(arrival(STEPS) < arrival(STEPS / 2) && arrival(STEPS / 2) < arrival(1));
         }
+    }
+
+    #[test]
+    fn kickoff_only_runs_once_on_entry_from_rest() {
+        let mut pose = Formation::default();
+        assert_eq!(pose.kickoff_remaining(0.), 0.);
+        pose.update(0., true, true);
+        assert_eq!(pose.kickoff_remaining(0.), KICKOFF);
+        pose.update(0.4, true, true);
+        assert_eq!(pose.kickoff_remaining(0.4), 0.);
+        pose.update(0.4, false, true);
+        pose.update(0.5, true, true);
+        assert_eq!(pose.kickoff_remaining(0.5), 0.);
+        pose.update(1., false, false);
+        pose.update(2., true, false);
+        assert_eq!(pose.kickoff_remaining(2.), 0.);
+        pose.update(2.1, false, false);
+        pose.update(3., true, true);
+        assert!(pose.kickoff_remaining(3.) > 0.);
     }
 
     #[test]

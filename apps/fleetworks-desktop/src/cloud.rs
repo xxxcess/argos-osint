@@ -101,11 +101,19 @@ impl Pulse {
     const TRAIL: f32 = 0.21;
 
     fn new(event: Event, start: f64, ms: u64) -> Self {
+        Self::with_kickoff(event, start, ms, 0.)
+    }
+
+    fn with_kickoff(event: Event, start: f64, ms: u64, delay: f64) -> Self {
         let duration = Duration::from_millis(ms);
-        let track = |length: f32| Tween::linear([-length, 0.], [1. - length, 1.], duration);
+        // Keep the lane deadline unchanged. Negative trim endpoints hide
+        // the local wake until the central light reaches its actual origin.
+        let offset = (delay / (duration.as_secs_f64() - delay)) as f32;
+        let track =
+            |length: f32| Tween::linear([-length - offset, -offset], [1. - length, 1.], duration);
         Self {
             event,
-            start,
+            start: start + delay,
             until: start + duration.as_secs_f64(),
             trail: track(Self::TRAIL),
             spark: track(0.009),
@@ -149,7 +157,7 @@ struct Lane {
 }
 
 impl Lane {
-    fn advance(&mut self, now: f64, animate: bool) -> bool {
+    fn advance(&mut self, now: f64, animate: bool, delay: f64) -> bool {
         if !animate {
             self.pending.clear();
             return self.pulse.take().is_some();
@@ -164,7 +172,7 @@ impl Lane {
             }
             // A burst shortens the next journey, never an in-flight journey.
             let ms = (1100 - self.pending.len() as u64 * 100).max(500);
-            self.pulse = Some(Pulse::new(event, now, ms));
+            self.pulse = Some(Pulse::with_kickoff(event, now, ms, delay));
             return true;
         }
         changed
@@ -225,7 +233,7 @@ impl Cloud {
             label,
             units,
             at,
-            route: galaxy::route(source, signal, label),
+            route: galaxy::route(source, signal),
         };
         if self.events.len() == HISTORY {
             self.events.pop_front();
@@ -296,8 +304,9 @@ impl Cloud {
                 changed = true;
             }
         }
+        let delay = self.formation.kickoff_remaining(now);
         for lane in &mut self.lanes {
-            changed |= lane.advance(now, animate);
+            changed |= lane.advance(now, animate, delay);
             if let Some(pulse) = &lane.pulse {
                 next = Some(next.map_or(pulse.until, |t| t.min(pulse.until)));
             }
@@ -318,13 +327,13 @@ impl State {
     pub(crate) fn poll_cloud(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let visible =
             self.scoped_logs.window_focused && (self.venture.open || !self.startup.active());
+        let active = self.cloud.recent(now);
+        let animate = visible && !self.cloud.still && !self.cloud.reduced.get();
+        let (moved, frame) = self.cloud.formation.update(now, active, animate);
         let (changed, next) = self.cloud.advance(now, visible);
         if let Some(due) = next {
             tx.wake_at(due);
         }
-        let active = self.cloud.recent(now);
-        let animate = visible && !self.cloud.still && !self.cloud.reduced.get();
-        let (moved, frame) = self.cloud.formation.update(now, active, animate);
         if let Some(due) = frame {
             tx.wake_at(due);
         }

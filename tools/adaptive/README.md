@@ -45,14 +45,19 @@ row-major output-by-input weights and f32 biases. Reference cases include
 zero, all-one, one-hot and held-out inputs. Values are scores, not probabilities.
 
 Five seeds per domain compare the full network and two input ablations with
-fixed optimizer steps. The calibration partition selects the full-model seed
-by verified hits per four-unit budget with fixed seed order breaking ties.
-Held-out reports retain every seed, per-family counters, three matched controls
-and paired episode bootstrap intervals. A false stop means a STOP with at least
-one useful check still unexamined. First-useful work and recall omit undefined
-episodes. Recipe nDCG compares two distinct slots per panel, with proxy relevance
-equal to the number of verified checks supporting each recipe. This separate
-offline ranking exercise uses the full checked pool regardless of search order.
+fixed optimizer steps (300 AdamW steps with cosine decay and final-60-step SWA
+over mini-batches of complete panels, combining balanced per-head BCE with a
+knapsack `log(work)` logit offset on the rank head, within-panel cost-density
+pairwise ranking loss, and smooth panel-max recipe ranking loss; the exported
+8 → 16 ReLU → 7 f32 ABI is unchanged). The calibration partition selects the
+full-model seed by verified hits per four-unit budget with fixed seed order
+breaking ties. Held-out reports retain every seed, per-family counters, three
+matched controls and paired episode bootstrap intervals. A false stop means a
+STOP with at least one useful check still unexamined. First-useful work and
+recall omit undefined episodes. Recipe nDCG compares two distinct slots per
+panel, with proxy relevance equal to the number of verified checks supporting
+each recipe. This separate offline ranking exercise uses the full checked pool
+regardless of search order.
 
 Real independent datasets, native replay and incumbent comparisons, calibrated
 decision thresholds, expert labels and blinded visual review, native parity,

@@ -304,3 +304,91 @@ fn typed_routes_preserve_the_original_observations() {
         "Attention → Association → Prediction"
     );
 }
+
+#[test]
+fn messages_require_observations_and_expire_with_their_first_contributor() {
+    let mut c = Cloud::default();
+    c.record(
+        Source::Studio,
+        Signal::Transfer,
+        "Import accepted",
+        2400,
+        0.,
+    );
+    assert!(c.narrative.messages.is_empty());
+    c.record(Source::Vigil, Signal::Warning, "New warnings", 1, 1.);
+    c.record(Source::Studio, Signal::Finding, "New findings", 3, 2.);
+    let m = c.narrative.messages[1];
+    assert_eq!(m.count, 2);
+    assert_eq!(m.text(), "Dataset Studio reported 3 new findings.");
+    assert!(m.includes(c.events[0]) && m.includes(c.events[2]));
+    assert!(!m.includes(c.events[1]));
+    c.narrative.active = Some(m);
+    for _ in c.events.len()..=HISTORY {
+        c.record(Source::Bbk, Signal::Process, "Planning move", 1, 3.);
+    }
+    assert!(c.narrative.active.is_none());
+    assert_eq!(c.narrative.messages[0].last.id, 2);
+    assert_eq!(c.narrative.messages[1].count, 6);
+    assert!(c.narrative.messages.iter().all(|m| m.last.id != 3));
+    c.clear();
+    assert!(c.narrative.messages.is_empty());
+    c.record(Source::Studio, Signal::Process, "Analyze", 1, 0.);
+    c.record(
+        Source::Studio,
+        Signal::Process,
+        "Analysis complete",
+        0,
+        RECENT,
+    );
+    assert_eq!(c.narrative.messages[0].count, 1);
+}
+
+#[test]
+fn message_history_opens_the_whole_trace_and_preserves_keyboard_escape() {
+    for size in [(1366., 820.), (640., 480.)] {
+        let mut state = crate::tests::registered_fixture();
+        state.fixture_venture("cloud-detail");
+        let mut rt = Runtime::new(state, crate::app::view, size, Env::new(true, 1.));
+        rt.set_system_reduced_motion(true);
+        rt.on_key = crate::app::spec().on_key;
+        rt.frame(0.);
+        rt.frame(0.02);
+        assert!(rt.find("cloud-message-5").is_none());
+        for id in [11, 9, 7] {
+            let (x, y) = rt.find(&format!("cloud-message-{id}")).unwrap();
+            let ([l, t, w, h], _) = rt.presented("cloud-messages").unwrap();
+            assert!((l..l + w).contains(&x) && (t..t + h).contains(&y) && y < size.1);
+        }
+        click(&mut rt, "cloud-message-9");
+        assert_eq!(rt.state.cloud.narrative.active.unwrap().count, 4);
+        for id in 1..=12 {
+            assert_eq!(
+                rt.find(&format!("cloud-event-{id}")).is_some(),
+                [1, 3, 6, 9].contains(&id)
+            );
+        }
+        click(&mut rt, "cloud-live");
+        click(&mut rt, "cloud-history");
+        let (_, y) = rt.find("cloud-message-5").unwrap();
+        let ([_, t, _, h], _) = rt.presented("cloud-messages").unwrap();
+        assert!((t..t + h).contains(&y));
+        click(&mut rt, "cloud-message-5");
+        assert_eq!(rt.state.cloud.narrative.active.unwrap().count, 2);
+        assert!(rt.find("cloud-event-2").is_some() && rt.find("cloud-event-8").is_none());
+        let escape = rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        rt.key(escape);
+        rt.frame(0.02);
+        assert!(rt.state.cloud.open && !rt.state.cloud.narrative.expanded);
+        click(&mut rt, "cloud-event-2");
+        assert!(rt.state.cloud.narrative.expanded);
+        assert_eq!(rt.state.cloud.selected.unwrap().id, 2);
+        assert!(rt.state.cloud.replay.is_none());
+        assert!(rt.state.cloud.linked(rt.state.cloud.narrative.messages[0]));
+        rt.state.invalidate_origin();
+        assert!(rt.state.cloud.narrative.messages.is_empty());
+    }
+}

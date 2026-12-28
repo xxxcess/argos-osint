@@ -1448,7 +1448,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !state.startup.distributed_dialog_open()
     {
         if !tx.key_repeat() {
-            state.close_cloud(tx);
+            state.escape_cloud(tx);
         }
         return true;
     }

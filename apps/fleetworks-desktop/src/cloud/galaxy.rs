@@ -17,6 +17,9 @@ fn visible(cloud: &Cloud, e: Event, now: f64, small: bool) -> bool {
         if let Some(target) = cloud.selected {
             return e.id == target.id;
         }
+        if let Some(message) = cloud.narrative.active {
+            return message.includes(e);
+        }
         if let Some(pick) = cloud.picked {
             return pick.matches(e);
         }
@@ -40,7 +43,11 @@ pub(super) fn route_label(e: Event) -> String {
 }
 
 fn reviewing(cloud: &Cloud, small: bool) -> bool {
-    !small && (cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some())
+    !small
+        && (cloud.selected.is_some()
+            || cloud.picked.is_some()
+            || cloud.filter.is_some()
+            || cloud.narrative.active.is_some())
 }
 
 // Replay and in-flight packets can outlive their history rows. Use exactly
@@ -74,6 +81,9 @@ fn distance(a: Point, b: Point) -> f32 {
 fn pulse_for(cloud: &Cloud, e: Event, small: bool) -> Option<&Pulse> {
     if !small && cloud.selected.is_some() {
         return cloud.replay.as_ref().filter(|p| p.event.id == e.id);
+    }
+    if !small && cloud.narrative.active.is_some() {
+        return None;
     }
     cloud.lanes[e.source as usize]
         .pulse
@@ -208,7 +218,18 @@ fn constellation(
         // The short hop follows the dense axis. Only a live packet, a
         // review or Still mode adds a lit line or a selectable edge.
         for groove in GROOVES.iter() {
-            let tint = theme::hex(formation::ARMS[groove.role].1);
+            let selected = lights[groove.node].filter(|light| light.ring);
+            let tint = selected.map_or_else(
+                || theme::hex(formation::ARMS[groove.node % ROLES].1),
+                |light| light.color,
+            );
+            let gain = if selected.is_some() {
+                1.5
+            } else if reviewing {
+                0.6
+            } else {
+                1.
+            };
             for grain in &groove.points {
                 let (point, depth) = camera.project(grain.point);
                 let alpha = (0.16 + 0.38 * grain.light) * (1. + depth * 0.4);
@@ -216,7 +237,7 @@ fn constellation(
                     mist,
                     point,
                     scale * (0.55 + grain.light * 0.68),
-                    tint.alpha(alpha * if reviewing { 0.6 } else { 1. }),
+                    tint.alpha((alpha * gain).min(1.)),
                 );
             }
         }
@@ -405,7 +426,7 @@ fn arrival(camera: &Camera, flash: &super::Arrival, side: f32, small: bool) -> E
     canvas(dot(rays, [x, y], 5. * scale, white), side).live_opacity(&flash.opacity)
 }
 
-pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
+pub(super) fn sphere(state: &State, side: f32, small: bool, compact: bool) -> El {
     let cloud = &state.cloud;
     let camera = Camera::new(if small { 0. } else { cloud.turn });
     let review = reviewing(cloud, small);
@@ -434,7 +455,10 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
         let mut fibres = layer();
         let mut moving = Vec::with_capacity(4);
         let events = displayed(cloud, state.clock, small);
-        let focus = !small && (cloud.selected.is_some() || cloud.picked.is_some());
+        let focus = !small
+            && (cloud.selected.is_some()
+                || cloud.picked.is_some()
+                || cloud.narrative.active.is_some());
         let brightness = |at: f64| {
             if review {
                 1.
@@ -502,7 +526,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
             small,
             review,
         );
-        if animate {
+        if animate && (small || cloud.narrative.active.is_none()) {
             for flash in &cloud.arrivals {
                 if flash.replay == (!small && cloud.selected.is_some())
                     && events.iter().any(|e| e.id == flash.event.id)
@@ -524,7 +548,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
     sky.key("cloud-projection")
         .role("img")
         .label(if idle { "Neural cloud · Idle · Five arms for Perception, Memory, Association, Prediction and Attention. Drag to rotate." } else { "Neural cloud · Drag to rotate or select a highlighted connection" })
-        .on_drag(|state: &mut State, drag, tx| {
+        .on_drag(move |state: &mut State, drag, tx| {
             let cloud = &mut state.cloud;
             match drag.phase {
                 rune::Phase::Down => drag.data = cloud.turn,
@@ -539,6 +563,10 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
                     );
                     cloud.reset_selection();
                     cloud.picked = hit;
+                    if hit.is_some() {
+                        cloud.reveal_link(tx);
+                        if compact { cloud.processes = false; }
+                    }
                     tx.scroll_to("cloud-list", 0., 0.);
                 }
                 _ => {}
@@ -724,5 +752,37 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn review_includes_both_legs_of_every_contributor_while_rail_stays_live() {
+        let mut c = Cloud::default();
+        c.fixture("cloud-detail");
+        c.advance(9., true);
+        c.narrative.active = Some(c.narrative.messages[2]);
+        c.turn = 0.36;
+        let camera = Camera::new(c.turn);
+        let events = displayed(&c, 9.2, false);
+        assert_eq!(
+            events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [9, 6, 3, 1]
+        );
+        for e in events {
+            assert!(pulse_for(&c, e, false).is_none());
+            for p in path(&camera, e).windows(2) {
+                let center = std::array::from_fn(|i| (p[0][i] + p[1][i]) * 0.5);
+                let hit = pick(&c, 9.2, center, 600.).expect("selectable route");
+                assert!(hit.matches(e));
+            }
+        }
+        assert!(displayed(&c, 9.2, true).iter().any(|e| e.id == 12));
+        c.advance(22., true);
+        assert_eq!(displayed(&c, 22., false).len(), 4);
+        assert!(displayed(&c, 22., true).is_empty());
     }
 }

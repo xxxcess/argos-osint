@@ -1,6 +1,7 @@
 //! Venture-only observation history. A path is a stable visual encoding of an
 //! operation, never a claim about hidden model activations or job dependencies.
 mod galaxy;
+mod narrative;
 mod panel;
 
 pub(crate) use panel::{avatar, overlay};
@@ -197,6 +198,7 @@ impl Pick {
 pub(crate) struct Cloud {
     events: VecDeque<Event>,
     sequence: u64,
+    narrative: narrative::Narrative,
     lanes: [Lane; 4],
     arrivals: Vec<Arrival>,
     pub(crate) open: bool,
@@ -236,9 +238,12 @@ impl Cloud {
             route: galaxy::route(source, signal),
         };
         if self.events.len() == HISTORY {
-            self.events.pop_front();
+            if let Some(old) = self.events.pop_front() {
+                self.narrative.expire(old.id);
+            }
         }
         self.events.push_back(event);
+        self.narrative.observe(event);
         let queue = &mut self.lanes[source as usize].pending;
         if queue.len() == QUEUE {
             // Prefer keeping actionable observations. The list retains every
@@ -271,6 +276,7 @@ impl Cloud {
     }
 
     fn reset_selection(&mut self) {
+        self.narrative.active = None;
         self.replay = None;
         self.selected = None;
         self.picked = None;
@@ -345,7 +351,17 @@ impl State {
         }
         visible && (changed || moved)
     }
+    pub(crate) fn escape_cloud(&mut self, tx: &mut rune::Tx) {
+        if self.cloud.narrative.expanded {
+            self.cloud.narrative.expanded = false;
+            tx.focus("cloud-history", true);
+        } else {
+            self.close_cloud(tx);
+        }
+    }
+
     pub(crate) fn close_cloud(&mut self, tx: &mut rune::Tx) {
+        self.cloud.narrative.expanded = false;
         self.cloud.open = false;
         self.cloud.replay = None;
         tx.focus("venture-cloud", tx.by_keys() || tx.focus_visible());

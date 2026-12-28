@@ -1,4 +1,6 @@
 //! Both Venture routes share the same avatar, selection and clock.
+mod messages;
+
 use rune::Color;
 use rune::El;
 use rune::Key;
@@ -84,15 +86,17 @@ pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> 
     .expanded(open)
     .size(44., 44.)
     .center()
-    .child(galaxy::sphere(state, 40., true));
+    .child(galaxy::sphere(state, 40., true, false));
     if open {
         control = control.fill(theme::hex("#193342"));
     }
     crate::app::venture_action_caption(control, "Cloud", kit)
 }
 
-fn select(state: &mut State, e: Event) {
+fn select(state: &mut State, e: Event, tx: &mut Tx) {
+    state.cloud.narrative.active = None;
     state.cloud.selected = Some(e);
+    state.cloud.reveal_link(tx);
     state.cloud.replay =
         (!state.cloud.still && !state.cloud.reduced.get() && state.scoped_logs.window_focused)
             .then(|| super::Pulse::new(e, state.clock, 1350));
@@ -115,7 +119,7 @@ fn event_row(e: Event, selected: bool, kit: &Kit, compact: bool) -> El {
         format!("cloud-event-{}", e.id),
         detail,
         kit,
-        move |state, _| select(state, e),
+        move |state, tx| select(state, e, tx),
     )
     .px(7.)
     .gap(7.)
@@ -228,7 +232,7 @@ fn processes(state: &State, kit: &Kit, compact: bool) -> El {
                     kit,
                     move |state, tx| {
                         state.cloud.reset_selection();
-                        select(state, e);
+                        select(state, e, tx);
                         if compact {
                             state.cloud.processes = false;
                             tx.focus(format!("cloud-event-{}", e.id), tx.by_keys());
@@ -243,11 +247,15 @@ fn processes(state: &State, kit: &Kit, compact: bool) -> El {
                 .child(
                     rune::text(e.label)
                         .font(kit.ty.small)
-                        .color(if cloud.selected.is_some_and(|s| s.id == e.id) {
-                            e.signal.color()
-                        } else {
-                            kit.c.text_base
-                        })
+                        .color(
+                            if cloud.selected.is_some_and(|s| s.id == e.id)
+                                || cloud.narrative.active.is_some_and(|m| m.includes(e))
+                            {
+                                e.signal.color()
+                            } else {
+                                kit.c.text_base
+                            },
+                        )
                         .single_line(),
                 );
                 list = list.child(op);
@@ -274,10 +282,13 @@ pub(crate) fn overlay(
     }
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640., 480.]);
     let w = (width - crate::app::CONTEXT_RAIL_WIDTH - 12.).max(310.);
+    let available = (height - 64.).max(220.);
+    let deck = messages::height(cloud, available);
+    let reserve = if deck > 0. { deck + 8. } else { 0. };
     let h = if cloud.enlarged {
-        (height - 64.).max(220.)
+        available
     } else {
-        (height * 0.39).clamp(220., 334.)
+        ((height * 0.39).clamp(220., 334.) + reserve).min(available)
     };
     let color = kit.c.text_base;
     let compact = w < 945.;
@@ -291,7 +302,7 @@ pub(crate) fn overlay(
         .child(chip(
             "cloud-all",
             "All",
-            cloud.filter.is_none() && cloud.picked.is_none(),
+            cloud.filter.is_none() && cloud.picked.is_none() && cloud.narrative.active.is_none(),
             color,
             kit,
             |state, tx| {
@@ -385,12 +396,14 @@ pub(crate) fn overlay(
         });
     let mut count = 0;
     for e in cloud.events.iter().rev().copied().filter(|e| {
-        cloud.filter.is_none_or(|s| e.signal == s) && cloud.picked.is_none_or(|p| p.matches(*e))
+        cloud.filter.is_none_or(|s| e.signal == s)
+            && cloud.picked.is_none_or(|p| p.matches(*e))
+            && cloud.narrative.active.is_none_or(|m| m.includes(*e))
     }) {
         count += 1;
         events = events.child(event_row(
             e,
-            cloud.selected.is_some_and(|s| s.id == e.id),
+            cloud.narrative.active.is_some() || cloud.selected.is_some_and(|s| s.id == e.id),
             kit,
             compact,
         ));
@@ -411,6 +424,9 @@ pub(crate) fn overlay(
     }
     let status = if let Some(e) = cloud.selected {
         format!("{} · {}", e.source.label(), galaxy::route_label(e))
+    } else if let Some(message) = cloud.narrative.active {
+        let noun = if count == 1 { "event" } else { "events" };
+        format!("{} · {count} linked {noun}", message.last.source.label())
     } else if cloud.picked.is_some() {
         format!("Shared path · {count} events")
     } else {
@@ -425,14 +441,19 @@ pub(crate) fn overlay(
         )
     };
     let mut footer = rune::row().center_y().gap(6.).h(28.).child(
-        rune::text(status)
-            .single_line()
+        rune::text(status.clone())
+            .truncate()
+            .help_when_truncated(status)
             .min_w(0.)
             .grow(1.)
             .font(kit.ty.small)
             .color(kit.c.text_muted),
     );
-    if cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some() {
+    if cloud.selected.is_some()
+        || cloud.picked.is_some()
+        || cloud.filter.is_some()
+        || cloud.narrative.active.is_some()
+    {
         footer = footer.child(chip(
             "cloud-live",
             "Back to live",
@@ -445,12 +466,12 @@ pub(crate) fn overlay(
             },
         ));
     }
-    let side = (h - 70.).min(w * if cloud.enlarged { 0.44 } else { 0.28 });
+    let side = (h - reserve - 70.).min(w * if cloud.enlarged { 0.44 } else { 0.28 });
     let mut body = rune::row().gap(10.).min_h(0.).grow(1.).child(
         rune::col()
             .center()
             .w(side)
-            .child(galaxy::sphere(state, side, false)),
+            .child(galaxy::sphere(state, side, false, compact)),
     );
     if !compact || !cloud.processes {
         body = body.child(
@@ -466,7 +487,7 @@ pub(crate) fn overlay(
         let list = processes(state, kit, compact);
         body = body.child(if compact { list.grow(1.) } else { list.w(236.) });
     }
-    let panel = rune::col()
+    let mut panel = rune::col()
         .key("active-trace")
         .role("group")
         .label("Active trace")
@@ -482,6 +503,9 @@ pub(crate) fn overlay(
         ))
         .child(controls)
         .child(body);
+    if deck > 0. {
+        panel = panel.child(messages::deck(cloud, deck, compact, kit));
+    }
     layers.push(
         material::glass(panel, material::GlassSurface::Overlay, preferences)
             .backdrop_blur(0.)

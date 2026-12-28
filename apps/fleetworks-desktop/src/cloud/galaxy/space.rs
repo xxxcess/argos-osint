@@ -139,7 +139,7 @@ impl Camera {
 // specks stay in place across events, reverse traversal and camera turns.
 // These faint, unlit populations carry no event or hit target of their own.
 pub(super) struct Groove {
-    pub role: usize,
+    pub node: usize,
     pub points: Vec<Particle>,
 }
 
@@ -172,10 +172,7 @@ pub(super) static GROOVES: LazyLock<Vec<Groove>> = LazyLock::new(|| {
                     }
                 })
                 .collect();
-            grooves.push(Groove {
-                role: role as usize,
-                points,
-            });
+            grooves.push(Groove { node: id, points });
         }
     }
     grooves
@@ -204,7 +201,7 @@ mod tests {
                         .nth(source as usize)
                         .unwrap()
                         .iter()
-                        .find(|g| g.role == node % ROLES)
+                        .find(|g| g.node == node)
                         .unwrap();
                     // Every quarter of the line has a nearby population.
                     for t in [0., 0.25, 0.5, 0.75, 1.] {

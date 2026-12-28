@@ -246,3 +246,22 @@ fn production_clock_folds_arms_in_and_out_without_creating_events() {
     assert_eq!(rt.state.cloud.formation.amount, 0.);
     assert_eq!(rt.state.cloud.events.len(), 1);
 }
+
+#[test]
+fn arrival_flashes_once_without_delaying_the_next_packet() {
+    let mut cloud = Cloud::default();
+    cloud.record(Source::Studio, Signal::Transfer, "Import", 1, 0.);
+    cloud.record(Source::Studio, Signal::Aggregate, "Profile", 1, 0.);
+    cloud.advance(0., true);
+    cloud.advance(0.99, true);
+    assert!(cloud.arrivals.is_empty());
+    cloud.advance(1., true);
+    assert_eq!(cloud.arrivals.len(), 1);
+    assert_eq!(cloud.arrivals[0].event.id, 1);
+    assert_eq!(cloud.lanes[0].pulse.as_ref().unwrap().event.id, 2);
+    cloud.advance(1.2, true);
+    assert!(cloud.arrivals.is_empty());
+    cloud.reduced.set(true);
+    cloud.advance(2.1, true);
+    assert!(cloud.arrivals.is_empty());
+}

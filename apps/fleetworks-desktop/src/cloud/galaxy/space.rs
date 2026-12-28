@@ -1,13 +1,12 @@
 //! The Venture presentation's four triplets, inner relay nuclei and local
-//! particle branches. World geometry is shared by the avatar, trace and picker.
-use std::f32::consts::{PI, TAU};
+//! particle fields. World geometry is shared by the avatar, trace and picker.
+use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
 use super::{Point, Signal, Source};
 
 pub(super) type World = [f32; 3];
 pub(super) const COUNT: usize = 16;
-pub(super) const SAMPLES: usize = 24;
 pub(super) const PARTICLES: usize = 54;
 
 pub(super) fn noise(seed: usize) -> f32 {
@@ -112,67 +111,4 @@ pub(crate) fn route(source: Source, signal: Signal, label: &str) -> [usize; 3] {
         Signal::Process => [input, base + 2, base + 1 - input % 3],
         _ => [input, base + 2, relay],
     }
-}
-
-// The strand is canonical per undirected pair. Reversals use the exact same
-// coordinates. Sample the curved fibre in 3D before applying perspective.
-fn strand(i: usize, j: usize) -> [World; SAMPLES + 1] {
-    let a = NODES[i];
-    let b = NODES[j];
-    let phi = (i * COUNT + j) as f32 * 2.399;
-    let span = distance(a, b);
-    let bend = (span * 0.19).min(37. / 254.);
-    let mut pts = std::array::from_fn(|k| {
-        if k == 0 {
-            return a;
-        }
-        if k == SAMPLES {
-            return b;
-        }
-        let t = k as f32 / SAMPLES as f32;
-        let [x, y, z]: World = std::array::from_fn(|n| a[n] + (b[n] - a[n]) * t);
-        let h = (PI * t).sin() * bend;
-        // Sample the same flow field as the resting pose. A fixed phase
-        // means a return journey retraces the same curve even after a drag.
-        contain([
-            x + h * (0.67 * phi.sin() + 0.5 * (y * 8.128 + 6.75).cos()),
-            y + h * (0.79 * phi.cos() + 0.46 * (z * 5.842 + 7.02).sin()),
-            z + h * (x * 5.588 + phi + 4.05).sin(),
-        ])
-    });
-    for _ in 0..4 {
-        for k in 1..SAMPLES {
-            let mut p = pts[k];
-            for (d, v) in p.iter_mut().enumerate() {
-                *v += 0.27 * (pts[k - 1][d] + pts[k + 1][d] - 2. * *v);
-            }
-            for (other, &hub) in NODES.iter().enumerate() {
-                if other == i || other == j {
-                    continue;
-                }
-                let pressure = (1. - (distance(p, hub) / 0.28).powi(2)).max(0.).powi(2) * 0.52;
-                for d in 0..3 {
-                    p[d] += (p[d] - hub[d]) * pressure;
-                }
-            }
-            pts[k] = contain(p);
-        }
-    }
-    pts
-}
-
-static STRANDS: LazyLock<Vec<[World; SAMPLES + 1]>> = LazyLock::new(|| {
-    (1..COUNT)
-        .flat_map(|j| (0..j).map(move |i| strand(i, j)))
-        .collect()
-});
-
-pub(super) fn project_edge(camera: &Camera, a: usize, b: usize) -> [Point; SAMPLES + 1] {
-    let j = a.max(b);
-    let strand = &STRANDS[j * (j - 1) / 2 + a.min(b)];
-    std::array::from_fn(|i| {
-        camera
-            .project(strand[if a < b { i } else { SAMPLES - i }])
-            .0
-    })
 }

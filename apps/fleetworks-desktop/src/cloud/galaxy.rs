@@ -1,5 +1,5 @@
-//! Native adaptation of the Venture demo's Synaptic dome. The same sampled
-//! fibres drive illumination, selection, hit testing and the small avatar.
+//! Project three world points for each electrical trace. The same two
+//! straight segments drive the live view, replay, picker and rail icon.
 pub(super) mod formation;
 mod space;
 
@@ -7,7 +7,7 @@ use super::{Cloud, Event, Pick, Pulse, Signal, Source};
 use crate::{theme, State};
 use rune::{Color, El, LineCap, Shape};
 pub(super) use space::route;
-use space::{noise, project_edge, Camera, CLUSTERS, COUNT, NODES, PARTICLES, SAMPLES};
+use space::{Camera, CLUSTERS, COUNT, NODES, PARTICLES};
 use std::f32::consts::TAU;
 
 type Point = [f32; 2];
@@ -31,12 +31,36 @@ fn visible(cloud: &Cloud, e: Event, now: f64, small: bool) -> bool {
             .any(|p| p.id == e.id)
 }
 
-fn fibre(camera: &Camera, e: Event) -> Vec<Point> {
-    let [a, b, c] = e.route;
-    let mut path = Vec::with_capacity(2 * SAMPLES + 1);
-    path.extend(project_edge(camera, a, b));
-    path.extend_from_slice(&project_edge(camera, b, c)[1..]);
-    path
+fn path(camera: &Camera, e: Event) -> [Point; 3] {
+    e.route.map(|id| camera.project(NODES[id]).0)
+}
+
+fn reviewing(cloud: &Cloud, small: bool) -> bool {
+    !small && (cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some())
+}
+
+// Replay and in-flight packets can outlive their history rows. Use exactly
+// the same event set for picking and painting, even after a burst.
+fn displayed(cloud: &Cloud, now: f64, small: bool) -> Vec<Event> {
+    if let Some(selected) = cloud.selected.filter(|_| !small) {
+        return vec![selected];
+    }
+    let mut events: Vec<_> = cloud
+        .events
+        .iter()
+        .rev()
+        .copied()
+        .filter(|e| visible(cloud, *e, now, small))
+        .take(if small { 10 } else { 32 })
+        .collect();
+    if !reviewing(cloud, small) {
+        for packet in cloud.lanes.iter().filter_map(|lane| lane.pulse.as_ref()) {
+            if !events.iter().any(|e| e.id == packet.event.id) {
+                events.push(packet.event);
+            }
+        }
+    }
+    events
 }
 
 fn distance(a: Point, b: Point) -> f32 {
@@ -56,10 +80,7 @@ fn pulse_for(cloud: &Cloud, e: Event, small: bool) -> Option<&Pulse> {
 // Finished traffic leaves lit regions, not permanent links. Explicit review
 // and motion-free traces retain a static representation of the chosen route.
 fn static_routes(cloud: &Cloud, small: bool) -> bool {
-    cloud.still
-        || cloud.reduced.get()
-        || (!small
-            && (cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some()))
+    cloud.still || cloud.reduced.get() || reviewing(cloud, small)
 }
 
 fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
@@ -68,14 +89,7 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
     let mut hit = None;
     let mut node_radius = 6. / side;
     let mut node = None;
-    for e in cloud
-        .events
-        .iter()
-        .rev()
-        .copied()
-        .filter(|e| visible(cloud, *e, now, false))
-        .take(32)
-    {
+    for e in displayed(cloud, now, false) {
         let pulse = pulse_for(cloud, e, false);
         let mut try_node = |id: usize| {
             let dist = distance(point, camera.project(NODES[id]).0);
@@ -94,7 +108,7 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
                 continue;
             }
         }
-        let path = fibre(&camera, e);
+        let path = path(&camera, e);
         // Clip both ends of the hit area to the same projected arc as live_trim.
         let (back, front) = pulse.map_or((0., f32::INFINITY), |p| {
             let length = path.windows(2).map(|w| distance(w[0], w[1])).sum::<f32>();
@@ -102,7 +116,7 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
             ((progress - Pulse::TRAIL) * length, progress * length)
         });
         let mut at = 0.;
-        for (i, w) in path.windows(2).enumerate() {
+        for (edge, w) in path.windows(2).enumerate() {
             let [x, y] = w[0];
             let (dx, dy) = (w[1][0] - x, w[1][1] - y);
             let len = dx.hypot(dy).max(1e-7);
@@ -114,12 +128,11 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
             }
             let t = (((point[0] - x) * dx + (point[1] - y) * dy) / (len * len)).clamp(from, to);
             let dist = distance(point, [x + dx * t, y + dy * t]);
-            let edge = i / SAMPLES;
             if dist < closest {
                 hit = Some(Pick::Edge(e.route[edge], e.route[edge + 1]));
                 closest = dist;
             }
-            if (i + 1) % SAMPLES == 0 && to >= 1. {
+            if to >= 1. {
                 try_node(e.route[edge + 1]);
             }
         }
@@ -271,65 +284,61 @@ fn constellation(
 fn travelling(mut sky: El, camera: &Camera, pulse: &Pulse, side: f32, small: bool) -> El {
     let e = pulse.event;
     let c = e.signal.color();
-    let path = fibre(camera, e);
+    let points = path(camera, e);
     let scale = if small {
         0.54
     } else {
         (side / 260.).clamp(0.76, 1.65)
     };
-    let volume = e.units.max(1).ilog2().min(18) as f32;
-    let strength = scale * (1. + volume * 0.025);
-    let track = |points: &[Point], w: f32, color: Color, span: &rune::Tween<[f32; 2]>| {
+    let strength = scale * (1. + e.units.max(1).ilog2().min(18) as f32 * 0.025);
+    let track = |w: f32, color: Color, span: &rune::Tween<[f32; 2]>| {
         canvas(layer().stroke(points, w * strength, color), side).live_trim(span)
     };
-    // The tip lights each nucleus only on arrival. A narrow white core,
-    // two shorter wakes and a fading tail share Rune's render clock.
-    // A single contiguous stroke gives both legs the same distance clock.
-    // Thin, low-opacity afterglow falls behind the two brighter wake layers.
-    sky = sky.child(track(&path, 1.3, c.alpha(0.40), &pulse.trail));
+    // A single distance clock carries the tight white core across the relay.
+    sky = sky.child(track(1.1, c.alpha(0.54), &pulse.trail));
     if !small {
         sky = sky
-            .child(track(&path, 6., c.alpha(0.12), &pulse.tail))
-            .child(track(&path, 1.9, c.alpha(0.62), &pulse.tail))
-            .child(track(&path, 2.8, c.alpha(0.86), &pulse.wake));
-        if matches!(
-            e.signal,
-            Signal::Transfer | Signal::Aggregate | Signal::Critical
-        ) {
-            for sign in [-1., 1.] {
-                let mut branch = path.clone();
-                for i in 1..path.len() - 1 {
-                    let [dx, dy] = [
-                        path[i + 1][0] - path[i - 1][0],
-                        path[i + 1][1] - path[i - 1][1],
-                    ];
-                    let offset = sign * 0.011 * (i as f32 * TAU / (SAMPLES * 2) as f32).sin().abs()
-                        / dx.hypot(dy).max(0.0001);
-                    branch[i] = [path[i][0] - dy * offset, path[i][1] + dx * offset];
-                }
-                sky = sky
-                    .child(track(&branch, 0.86, c.alpha(0.52), &pulse.tail))
-                    .child(track(&branch, 1.75, c.alpha(0.88), &pulse.follower));
-            }
-        }
+            .child(track(4.8, c.alpha(0.12), &pulse.tail))
+            .child(track(1.5, c.alpha(0.82), &pulse.tail))
+            .child(track(2.0, c, &pulse.wake))
+            .child(track(12., c.alpha(0.12), &pulse.spark));
     }
-    if !small {
-        sky = sky
-            .child(track(&path, 29., c.alpha(0.035), &pulse.spark))
-            .child(track(&path, 17., c.alpha(0.10), &pulse.spark))
-            .child(track(&path, 9., c.alpha(0.30), &pulse.spark));
+    sky.child(track(6., c.alpha(0.54), &pulse.spark))
+        .child(track(3.1, theme::hex("#fcffff"), &pulse.spark))
+}
+
+fn arrival(camera: &Camera, flash: &super::Arrival, side: f32, small: bool) -> El {
+    let [x, y] = camera.project(NODES[flash.event.route[2]]).0;
+    let scale = if small {
+        0.28
+    } else {
+        (side / 310.).clamp(0.7, 1.65)
+    };
+    let reach = 12. * scale / side;
+    let color = flash.event.signal.color();
+    let white = theme::hex("#fcffff");
+    let mut rays = dot(layer(), [x, y], 10. * scale, color.alpha(0.4));
+    for [dx, dy] in [
+        [reach, 0.],
+        [0., reach],
+        [reach * 0.4, reach * 0.4],
+        [reach * 0.4, -reach * 0.4],
+    ] {
+        rays = rays.line(
+            [x - dx, y - dy],
+            [x + dx, y + dy],
+            1.2 * scale,
+            LineCap::Round,
+            white,
+        );
     }
-    for (w, alpha) in [(22., 0.055), (13., 0.17), (6., 0.74)] {
-        sky = sky.child(track(&path, w, c.alpha(alpha), &pulse.spark));
-    }
-    sky.child(track(&path, 3.3, theme::hex("#fcffff"), &pulse.spark))
+    canvas(dot(rays, [x, y], 5. * scale, white), side).live_opacity(&flash.opacity)
 }
 
 pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
     let cloud = &state.cloud;
     let camera = Camera::new(if small { 0. } else { cloud.turn });
-    let review =
-        !small && (cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some());
+    let review = reviewing(cloud, small);
     let idle = !review && !cloud.recent(state.clock);
     let animate = state.scoped_logs.window_focused && !cloud.still && !cloud.reduced.get();
     let amount = if review {
@@ -354,27 +363,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
         let show_routes = static_routes(cloud, small);
         let mut fibres = layer();
         let mut moving = Vec::with_capacity(4);
-        let mut events: Vec<_> = cloud
-            .events
-            .iter()
-            .rev()
-            .copied()
-            .filter(|e| visible(cloud, *e, state.clock, small))
-            .take(if small { 10 } else { 32 })
-            .collect();
-        if let Some(selected) = cloud.selected.filter(|_| !small) {
-            events = vec![selected];
-        } else if !review {
-            // A burst may push a moving event beyond the history window.
-            // Finish the visible packet before advancing to its successor.
-            for lane in &cloud.lanes {
-                if let Some(p) = &lane.pulse {
-                    if !events.iter().any(|e| e.id == p.event.id) {
-                        events.push(p.event);
-                    }
-                }
-            }
-        }
+        let events = displayed(cloud, state.clock, small);
         let focus = !small && (cloud.selected.is_some() || cloud.picked.is_some());
         let brightness = |at: f64| {
             if review {
@@ -416,7 +405,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
                     continue;
                 }
                 linked[a][b] = true;
-                let curve = project_edge(&camera, a, b);
+                let segment = [a, b].map(|id| camera.project(NODES[id]).0);
                 let strength = if review { 0.94 } else { 0.68 * weight };
                 let width = if small {
                     0.65
@@ -426,24 +415,9 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
                     0.94
                 };
                 if !small {
-                    fibres = fibres.stroke(curve, width * 3.4, color.alpha(0.09 * strength));
-                    for (i, &[x, y]) in curve.iter().enumerate().skip(1) {
-                        let jitter =
-                            0.018 * (i as f32 * std::f32::consts::PI / SAMPLES as f32).sin();
-                        let seed = (a * COUNT + b) * SAMPLES + i;
-                        let p = [
-                            x + jitter * (noise(seed) - 0.5),
-                            y + jitter * (noise(seed + 1) - 0.5),
-                        ];
-                        fibres = dot(
-                            fibres,
-                            p,
-                            1.14,
-                            color.alpha((0.14 + noise(seed + 2)) * strength),
-                        );
-                    }
+                    fibres = fibres.stroke(segment, width * 3.4, color.alpha(0.09 * strength));
                 }
-                fibres = fibres.stroke(curve, width, color.alpha(strength));
+                fibres = fibres.stroke(segment, width, color.alpha(strength));
             }
         }
         sky = constellation(
@@ -454,6 +428,15 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
             small,
             review,
         );
+        if animate {
+            for flash in &cloud.arrivals {
+                if flash.replay == (!small && cloud.selected.is_some())
+                    && events.iter().any(|e| e.id == flash.event.id)
+                {
+                    sky = sky.child(arrival(&camera, flash, side, small));
+                }
+            }
+        }
         for pulse in moving {
             sky = travelling(sky, &camera, pulse, side, small);
         }
@@ -508,39 +491,77 @@ mod tests {
         assert_eq!(matching, vec![1, 3]);
     }
 
+    fn middle(a: Point, b: Point) -> Point {
+        std::array::from_fn(|i| (a[i] + b[i]) * 0.5)
+    }
+
     #[test]
-    fn curved_fibres_reverse_exactly_and_pick_only_visited_segments() {
+    fn live_and_replayed_hops_only_expose_the_visible_wake() {
         let mut cloud = Cloud::default();
         cloud.record(Source::Studio, Signal::Critical, "Join failed", 300, 0.);
         cloud.advance(0., true);
-        let camera = Camera::new(0.);
-        let [a, b, c] = cloud.events[0].route;
-        let curve = project_edge(&camera, a, b);
-        let mut reversed = project_edge(&camera, b, a);
-        reversed.reverse();
-        assert_eq!(curve, reversed);
-        assert_eq!(curve[0], camera.project(NODES[a]).0);
-        assert_eq!(curve[SAMPLES], camera.project(NODES[b]).0);
-        let chord = std::array::from_fn(|i| (curve[0][i] + curve[SAMPLES][i]) * 0.5);
-        let arc = curve[SAMPLES / 2];
-        assert!(distance(chord, arc) > 0.015);
-        assert!(pick(&cloud, 0.01, arc, 540.).is_none());
-        let path = fibre(&camera, cloud.events[0]);
-        let length =
-            |points: &[Point]| points.windows(2).map(|w| distance(w[0], w[1])).sum::<f32>();
-        let first = length(&path[..=SAMPLES / 2]) / length(&path);
-        let second = length(&path[..=SAMPLES + SAMPLES / 2]) / length(&path);
-        let arrival = |fraction: f32| f64::from(fraction + 0.03) * 1.1;
-        assert!(
-            matches!(pick(&cloud,arrival(first),arc,540.),Some(Pick::Edge(x,y)) if x==a && y==b)
+        let event = cloud.events[0];
+        let [a, b, c] = event.route;
+        for replay in [false, true] {
+            if replay {
+                cloud.selected = Some(event);
+                cloud.open = true;
+                cloud.replay = Some(Pulse::new(event, 21., 1350));
+                // The selected copy must still draw and pick after history eviction.
+                cloud.events.clear();
+            }
+            let pulse = pulse_for(&cloud, event, false).unwrap();
+            let [x, y, z] = path(&Camera::new(0.), event);
+            let relay = distance(x, y) / (distance(x, y) + distance(y, z));
+            let when =
+                |fraction: f32| pulse.start + f64::from(fraction) * (pulse.until - pulse.start);
+            let first = when(relay * 0.5 + 0.03);
+            let second = when((1. + relay) * 0.5 + 0.03);
+            assert_eq!(pick(&cloud, pulse.start, middle(x, y), 540.), None);
+            assert_eq!(
+                pick(&cloud, first, middle(x, y), 540.),
+                Some(Pick::Edge(a, b))
+            );
+            assert_eq!(pick(&cloud, first, middle(y, z), 540.), None);
+            assert_eq!(pick(&cloud, first, z, 540.), None);
+            assert_eq!(pick(&cloud, second, middle(x, y), 540.), None);
+            assert_eq!(
+                pick(&cloud, second, middle(y, z), 540.),
+                Some(Pick::Edge(b, c))
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_and_trace_list_select_each_other_after_rotation() {
+        use rune::{Env, Runtime};
+        let mut state = crate::tests::registered_fixture();
+        state.fixture_venture("cloud-detail");
+        state.cloud.turn = 0.36;
+        let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+        rt.poll = crate::app::spec().poll;
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        rt.frame(0.02);
+        let (x, y) = rt.find("cloud-event-12").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        let event = rt.state.cloud.selected.unwrap();
+        assert_eq!(event.id, 12);
+        let [a, b, _] = path(&Camera::new(rt.state.cloud.turn), event);
+        let [u, v] = middle(a, b);
+        let ([left, top, w, h], _) = rt.presented("cloud-projection").unwrap();
+        rt.pointer_down(left + u * w, top + v * h);
+        rt.pointer_up(left + u * w, top + v * h);
+        rt.frame(0.02);
+        assert_eq!(
+            rt.state.cloud.picked,
+            Some(Pick::Edge(event.route[0], event.route[1]))
         );
-        let later = path[SAMPLES + SAMPLES / 2];
-        assert!(pick(&cloud, arrival(first), later, 540.).is_none());
-        assert!(
-            matches!(pick(&cloud,arrival(second),later,540.),Some(Pick::Edge(x,y)) if x==b && y==c)
-        );
-        assert!(pick(&cloud, 1.09, arc, 540.).is_none());
-        assert!(pick(&cloud, 0.01, camera.project(NODES[c]).0, 540.).is_none());
+        assert!(rt.state.cloud.selected.is_none());
+        assert!(rt.find("cloud-event-12").is_some());
+        assert!(rt.find("cloud-event-11").is_none());
     }
 
     #[test]
@@ -552,7 +573,7 @@ mod tests {
         let event = cloud.events[0];
         let [a, b, _] = event.route;
         let camera = Camera::new(0.);
-        let arc = project_edge(&camera, a, b)[SAMPLES / 2];
+        let arc = middle(camera.project(NODES[a]).0, camera.project(NODES[b]).0);
         assert!(pick(&cloud, 1.2, arc, 540.).is_none());
         assert_eq!(
             pick(&cloud, 1.2, camera.project(NODES[b]).0, 540.),
@@ -575,12 +596,21 @@ mod tests {
             for signal in Signal::ALL {
                 for label in ["Import", "Profile", "Refresh"] {
                     let ids = route(source, signal, label);
-                    for pair in ids.windows(2) {
-                        assert_ne!(pair[0], pair[1]);
-                        for turn in [0., 0.7, 2.8] {
-                            let points = project_edge(&Camera::new(turn), pair[0], pair[1]);
-                            assert!(points.iter().all(|&p| distance([0.5; 2], p) < 0.47));
-                        }
+                    let event = Event {
+                        id: 1,
+                        source,
+                        signal,
+                        label,
+                        units: 1,
+                        at: 0.,
+                        route: ids,
+                    };
+                    for turn in [0., 0.7, 2.8] {
+                        let camera = Camera::new(turn);
+                        let points = path(&camera, event);
+                        assert_eq!(points, ids.map(|id| camera.project(NODES[id]).0));
+                        assert!(points.windows(2).all(|w| w[0] != w[1]));
+                        assert!(points.iter().all(|&p| distance([0.5; 2], p) < 0.47));
                     }
                 }
             }

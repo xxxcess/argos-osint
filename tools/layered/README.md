@@ -2,6 +2,8 @@
 
 Local CPU evaluation for Dataset Studio, Fleetworks Vigil and BBK. These are isolated experiment adapters with domain-specific weights. They have no production registration, installation, telemetry collection, model activation, external inference or alert authority. The repository's runtime models are not replaced.
 
+See the [five-primitive parallel experiment](parallel.md) for paired trials, scheduling checks and bundled-model controls.
+
 ## Decision path
 
 1. In the [Studio and Vigil actor](policy.py) a supervised encoder maps each analytical lens or activity channel to its own node. Observation-dependent messages pass between nodes. These edges represent learned context, not established relationships.

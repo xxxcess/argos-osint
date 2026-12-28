@@ -389,6 +389,15 @@ pub(crate) fn overlay(
         ));
     }
     if count == 0 {
+        if cloud.events.is_empty() {
+            for (name, hex) in galaxy::formation::ARMS {
+                events = events.child(
+                    rune::text(name)
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(hex)),
+                );
+            }
+        }
         events=events.child(crate::views::quiet(if cloud.events.is_empty() {
             "No activity yet. Studio, Vigil, BBK and authorized jobs appear here as they report work."
         }else{"No matching events. Choose All to see the full trace."},kit));

@@ -217,3 +217,32 @@ fn selection_replays_once_and_avatar_follows_live_traffic() {
     assert!(rt.state.cloud.replay.is_none());
     assert_eq!(rt.state.cloud.selected.unwrap().id, 11);
 }
+
+#[test]
+fn production_clock_folds_arms_in_and_out_without_creating_events() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-spiral");
+    let mut rt = Runtime::new(state, crate::app::view, (960., 640.), Env::new(true, 1.));
+    rt.poll = crate::app::spec().poll;
+    rt.frame(0.);
+    assert!(rt.find("cloud-projection").is_some());
+    assert!(rt.state.cloud.events.is_empty());
+    rt.state
+        .cloud
+        .record(Source::Studio, Signal::Process, "Sampling", 1, 0.);
+    rt.frame(0.02);
+    rt.frame(0.36);
+    let unfolding = rt.state.cloud.formation.amount;
+    assert!(unfolding > 0. && unfolding < 1.);
+    rt.frame(0.5);
+    assert_eq!(rt.state.cloud.formation.amount, 1.);
+    // Rune replays intervening deadlines even on a coarse frame. Land
+    // exactly at the event expiry before sampling the return.
+    rt.frame(RECENT - rt.state.clock);
+    rt.frame(0.36);
+    let returning = rt.state.cloud.formation.amount;
+    assert!(returning > 0. && returning < 1.);
+    rt.frame(0.5);
+    assert_eq!(rt.state.cloud.formation.amount, 0.);
+    assert_eq!(rt.state.cloud.events.len(), 1);
+}

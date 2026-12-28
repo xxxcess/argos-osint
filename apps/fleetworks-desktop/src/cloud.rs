@@ -186,6 +186,7 @@ pub(crate) struct Cloud {
     summarized: u64,
     expired: usize,
     turn: f32,
+    formation: galaxy::formation::Formation,
 }
 
 impl Cloud {
@@ -249,6 +250,10 @@ impl Cloud {
         self.filter = None;
     }
 
+    fn recent(&self, now: f64) -> bool {
+        self.events.back().is_some_and(|e| now - e.at < RECENT)
+    }
+
     fn advance(&mut self, now: f64, visible: bool) -> (bool, Option<f64>) {
         let animate = visible && !self.still && !self.reduced.get();
         let mut changed = std::mem::take(&mut self.dirty);
@@ -287,7 +292,19 @@ impl State {
         if let Some(due) = next {
             tx.wake_at(due);
         }
-        visible && changed
+        let active = self.cloud.recent(now);
+        let animate = visible && !self.cloud.still && !self.cloud.reduced.get();
+        let (moved, frame) = self.cloud.formation.update(now, active, animate);
+        if let Some(due) = frame {
+            tx.wake_at(due);
+        }
+        if visible && active {
+            // An isolated event must return to idle even without a later job.
+            if let Some(last) = self.cloud.events.back() {
+                tx.wake_at(last.at + RECENT);
+            }
+        }
+        visible && (changed || moved)
     }
     pub(crate) fn close_cloud(&mut self, tx: &mut rune::Tx) {
         self.cloud.open = false;
@@ -298,6 +315,11 @@ impl State {
 
 impl Cloud {
     pub(crate) fn fixture(&mut self, scene: &str) {
+        if scene == "cloud-spiral" {
+            self.open = true;
+            self.enlarged = true;
+            return;
+        }
         if scene == "cloud-idle" {
             return;
         }

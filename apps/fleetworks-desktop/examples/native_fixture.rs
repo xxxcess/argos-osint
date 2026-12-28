@@ -1541,6 +1541,9 @@ mod native {
                     readiness_scenes::workstation_healthy(state);
                     state.fixture_venture("cloud-review")
                 }),
+                ("venture-cloud-spiral", |state| {
+                    state.fixture_venture("cloud-spiral")
+                }),
                 ("venture-cloud-idle", |state| {
                     state.fixture_venture("cloud-idle")
                 }),

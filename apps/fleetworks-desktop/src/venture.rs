@@ -611,7 +611,8 @@ impl State {
         if scene.starts_with("cloud") {
             // Headless windows receive no OS focus event. The pulse scenes
             // represent an actively watched, moving foreground trace.
-            self.scoped_logs.window_focused = matches!(scene, "cloud-pulse" | "cloud-detail");
+            self.scoped_logs.window_focused =
+                matches!(scene, "cloud-pulse" | "cloud-detail" | "cloud-spiral");
             self.cloud.fixture(scene);
         }
         self.venture.bundled = matches!(scene, "bundled" | "bundled-installed" | "bbk-installed");

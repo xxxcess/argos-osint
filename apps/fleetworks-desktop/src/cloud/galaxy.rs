@@ -1,5 +1,6 @@
 //! Native adaptation of the Venture demo's Synaptic dome. The same sampled
 //! fibres drive illumination, selection, hit testing and the small avatar.
+pub(super) mod formation;
 mod space;
 
 use super::{Cloud, Event, Pick, Pulse, Signal, Source};
@@ -133,55 +134,6 @@ fn bloom([x, y]: Point, r: f32, side: f32, c: Color, power: f32) -> El {
         )
         .inert()
         .a11y_hidden()
-}
-
-fn dust(camera: &Camera, small: bool, idle: bool, reviewing: bool) -> Shape {
-    let ice = theme::hex("#b8ddff");
-    let mut sky = layer();
-    let count = match (small, idle) {
-        (true, true) => 74,
-        (true, false) => 22,
-        (false, true) => 430,
-        _ => 310,
-    };
-    for i in 0..count {
-        let t = (i as f32 + 0.5) / count as f32;
-        let light = noise(11 * i + 4);
-        let p = if idle {
-            let r = t.powf(1.52) * 0.465;
-            let a = t * 7.6 + (i % 3) as f32 * TAU / 3. + (noise(i) - 0.5) * 0.74;
-            let (u, v) = (
-                a.cos() * r,
-                a.sin() * r * 0.67 + (noise(i + 3) - 0.5) * 0.024,
-            );
-            [0.5 + u * 0.88 + v * 0.46, 0.5 + v * 0.88 - u * 0.46]
-        } else {
-            let z = noise(i * 3 + 2) * 2. - 1.;
-            let a = i as f32 * 2.399;
-            let r = 0.92 * t.cbrt();
-            let d = (1. - z * z).sqrt() * r;
-            camera.project([d * a.cos(), d * a.sin(), z * r]).0
-        };
-        let alpha = if idle {
-            0.87 - t * 0.48
-        } else if reviewing {
-            0.10
-        } else {
-            0.26
-        };
-        let c = if light > 0.75 {
-            ice
-        } else {
-            theme::hex("#7ba4ed")
-        };
-        sky = dot(
-            sky,
-            p,
-            0.66 + light.powi(6) * 1.1,
-            c.alpha(alpha * (0.35 + 0.65 * light)),
-        );
-    }
-    sky
 }
 
 #[derive(Clone, Copy)]
@@ -379,11 +331,19 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
     let camera = Camera::new(if small { 0. } else { cloud.turn });
     let review =
         !small && (cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some());
-    let idle = !review
-        && cloud
-            .events
-            .back()
-            .is_none_or(|e| state.clock - e.at >= super::RECENT);
+    let idle = !review && !cloud.recent(state.clock);
+    let animate = state.scoped_logs.window_focused && !cloud.still && !cloud.reduced.get();
+    let amount = if review {
+        1.
+    } else if !animate {
+        if idle {
+            0.
+        } else {
+            1.
+        }
+    } else {
+        cloud.formation.amount
+    };
     let mut sky = rune::el()
         .size(side, side)
         .radius(side / 2.)
@@ -400,25 +360,9 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
                 (0.98, theme::hex("#15243b").alpha(0.65)),
                 (1., Color::TRANSPARENT),
             ],
-        )
-        .child(canvas(dust(&camera, small, idle, review), side));
-    if idle {
-        sky = sky
-            .child(bloom(
-                [0.5; 2],
-                side * 0.24,
-                side,
-                theme::hex("#599fff"),
-                0.74,
-            ))
-            .child(bloom(
-                [0.5; 2],
-                side * 0.085,
-                side,
-                theme::hex("#d5f2ff"),
-                0.98,
-            ));
-    } else {
+        );
+    sky = formation::draw(sky, &camera, amount, side, small, animate && idle);
+    if !idle {
         let mut lights = [None; COUNT];
         let mut heat = [[0u8; COUNT]; COUNT];
         let mut fibres = layer();
@@ -544,7 +488,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
     }
     sky.key("cloud-projection")
         .role("img")
-        .label("Neural cloud · Drag to rotate or select a highlighted connection")
+        .label(if idle { "Neural cloud · Idle · Five arms for Perception, Memory, Association, Prediction and Attention. Drag to rotate." } else { "Neural cloud · Drag to rotate or select a highlighted connection" })
         .on_drag(|state: &mut State, drag, tx| {
             let cloud = &mut state.cloud;
             match drag.phase {

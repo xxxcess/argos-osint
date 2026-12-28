@@ -8,7 +8,7 @@ use super::{Point, Signal, Source};
 pub(super) type World = [f32; 3];
 pub(super) const COUNT: usize = 16;
 pub(super) const SAMPLES: usize = 24;
-pub(super) const PARTICLES: usize = 74;
+pub(super) const PARTICLES: usize = 54;
 
 pub(super) fn noise(seed: usize) -> f32 {
     let mut n = (seed as u32).wrapping_add(0x9e3779b9);
@@ -50,44 +50,31 @@ pub(super) const NODES: [World; COUNT] = [
 
 pub(super) struct Particle {
     pub point: World,
-    pub parent: usize,
     pub light: f32,
 }
 
-// Allocate and find nearest neighbours once. Prefixes stay connected as volume rises.
+// Diffuse three-dimensional neighborhoods. Each uses a stable sample order
+// so increasing event volume adds specks without moving the existing ones.
 pub(super) static CLUSTERS: LazyLock<Vec<Vec<Particle>>> = LazyLock::new(|| {
     NODES
         .iter()
         .enumerate()
         .map(|(g, &origin)| {
-            let mut local: Vec<Particle> = Vec::with_capacity(PARTICLES);
-            local.push(Particle {
-                point: origin,
-                parent: 0,
-                light: 1.,
-            });
-            for n in 1..PARTICLES {
-                let r = |j| noise((g * PARTICLES + n) * 8 + j);
-                let d = 0.009 + 0.183 * r(0).powf(1.35);
-                let a =
-                    noise(g) * TAU + (r(1) * 7.).floor() * TAU / 7. + 0.57 * (r(2) - 0.5) + d * 3.3;
-                let point = contain([
-                    origin[0] + d * (a.cos() + 0.57 * (r(3) - 0.5)),
-                    origin[1] + d * (0.76 * a.sin() + 0.55 * (r(4) - 0.5)),
-                    origin[2] + d * (r(5) - 0.5) * 1.32,
-                ]);
-                let parent = (0..n)
-                    .min_by(|&a, &b| {
-                        distance(local[a].point, point).total_cmp(&distance(local[b].point, point))
-                    })
-                    .unwrap_or(0);
-                local.push(Particle {
-                    point,
-                    parent,
-                    light: r(6),
-                });
-            }
-            local
+            (0..PARTICLES)
+                .map(|n| {
+                    let r = |j| noise((g * PARTICLES + n) * 4 + j);
+                    let radius = 0.016 + 0.25 * r(0).powf(0.83);
+                    let z = 2. * r(1) - 1.;
+                    let radial = radius * (1. - z * z).sqrt();
+                    let (s, c) = (r(2) * TAU).sin_cos();
+                    let point = contain([
+                        origin[0] + radial * c,
+                        origin[1] + radial * s,
+                        origin[2] + radius * z,
+                    ]);
+                    Particle { point, light: r(3) }
+                })
+                .collect()
         })
         .collect()
 });

@@ -17,7 +17,7 @@ pub(in crate::cloud) const ARMS: [(&str, &str); 5] = [
 
 const DURATION: f64 = 0.72;
 const STEPS: usize = 32;
-const DUST: usize = STEPS * 7;
+const DUST: usize = STEPS * 5;
 
 #[derive(Default)]
 pub(in crate::cloud) struct Formation {
@@ -90,12 +90,12 @@ static PARTICLES: LazyLock<Vec<Vec<Particle>>> = LazyLock::new(|| {
                 .map(|i| {
                     let seed = (arm * DUST + i) * 8;
                     let u = (i as f32 + 0.5) / DUST as f32;
-                    let width = if i % 5 == 0 { 0.59 } else { 0.21 };
+                    let width = if i % 4 == 0 { 0.90 } else { 0.46 };
                     let disk = spiral(
                         arm,
                         u,
                         width * (noise(seed) - 0.5),
-                        u.sqrt() * (noise(seed + 1) - 0.5) * width * 0.46,
+                        u.sqrt() * (noise(seed + 1) - 0.5) * width * 0.32,
                     );
                     let z = 2. * noise(seed + 2) - 1.;
                     let (s, c) = (TAU * noise(seed + 3)).sin_cos();
@@ -138,52 +138,38 @@ pub(super) fn draw(
     let disk = 1. - amount;
     for (arm, (_, hex)) in ARMS.into_iter().enumerate() {
         let tint = theme::hex(hex);
-        if disk > 0. {
+        // The miniature rail icon needs a hairline spine at this scale.
+        // In the panel only dust and a travelling pool of light define each arm.
+        if small && disk > 0. {
             let mut last = [0.5; 2];
             for step in 1..=STEPS {
                 let u = step as f32 / STEPS as f32;
                 let p = camera.project(spiral(arm, u, 0., 0.)).0;
-                let brightness = disk * (1. - u * u * 0.89);
                 stars = stars.line(
                     last,
                     p,
-                    if small { 1. } else { 1.1 * scale },
+                    1.,
                     LineCap::Round,
-                    tint.alpha(brightness * if small { 0.87 } else { 0.30 }),
+                    tint.alpha(0.87 * disk * (1. - u * u * 0.89)),
                 );
-                if !small {
-                    stars = stars.line(
-                        last,
-                        p,
-                        scale * 6.,
-                        LineCap::Round,
-                        tint.alpha(0.075 * brightness),
-                    );
-                    if animate && amount == 0. {
-                        let r = 1.6 * scale;
-                        sky = sky.child(
-                            rune::el()
-                                .absolute(p[0] * side - r, p[1] * side - r)
-                                .size(r * 2., r * 2.)
-                                .pixel_snap(false)
-                                .radius(r)
-                                .fill(tint)
-                                .cycle(feed(arm, step))
-                                .inert()
-                                .a11y_hidden(),
-                        );
-                    }
-                }
                 last = p;
             }
+        } else if !small && animate && amount == 0. {
+            for step in 1..=STEPS {
+                let u = step as f32 / STEPS as f32;
+                let p = camera.project(spiral(arm, u, 0., 0.)).0;
+                sky = sky.child(
+                    bloom(p, (6. + 9. * u) * scale, side, tint, 0.54).cycle(feed(arm, step)),
+                );
+            }
         }
-        for particle in PARTICLES[arm].iter().step_by(if small { 14 } else { 1 }) {
+        for particle in PARTICLES[arm].iter().step_by(if small { 10 } else { 1 }) {
             let (p, z) = camera.project(particle.at(amount));
             let shine = particle.light.powi(6);
             let intensity = (0.55 + 0.44 * particle.light) * (1. + z * 0.5) * (0.26 + disk * 0.74);
-            let width = scale * (1.03 + shine * 1.67);
-            if !small && shine > 0.38 {
-                stars = dot(stars, p, width * 3.5, tint.alpha(intensity * 0.15));
+            let width = scale * (1.03 + shine * 1.43);
+            if !small && shine > 0.55 {
+                stars = dot(stars, p, width * 2.7, tint.alpha(intensity * 0.09));
             }
             stars = dot(stars, p, width, tint.alpha(intensity.min(1.)));
         }

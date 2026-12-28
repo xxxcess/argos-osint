@@ -98,6 +98,9 @@ struct Pulse {
 }
 
 impl Pulse {
+    // Share the visible length with projected arc-length picking.
+    const TRAIL: f32 = 0.38;
+
     fn new(event: Event, start: f64, ms: u64) -> Self {
         let duration = Duration::from_millis(ms);
         let track = |length: f32, delay: f32| {
@@ -111,7 +114,7 @@ impl Pulse {
             event,
             start,
             until: start + duration.as_secs_f64(),
-            trail: track(1., 0.),
+            trail: track(Self::TRAIL, 0.),
             spark: track(0.012, 0.),
             wake: track(0.075, 0.),
             tail: track(0.22, 0.),

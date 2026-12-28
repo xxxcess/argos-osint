@@ -53,6 +53,15 @@ fn pulse_for(cloud: &Cloud, e: Event, small: bool) -> Option<&Pulse> {
         .filter(|p| p.event.id == e.id)
 }
 
+// Finished traffic leaves lit regions, not permanent links. Explicit review
+// and motion-free traces retain a static representation of the chosen route.
+fn static_routes(cloud: &Cloud, small: bool) -> bool {
+    cloud.still
+        || cloud.reduced.get()
+        || (!small
+            && (cloud.selected.is_some() || cloud.picked.is_some() || cloud.filter.is_some()))
+}
+
 fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
     let camera = Camera::new(cloud.turn);
     let mut closest = 7. / side;
@@ -67,35 +76,51 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
         .filter(|e| visible(cloud, *e, now, false))
         .take(32)
     {
+        let pulse = pulse_for(cloud, e, false);
+        let mut try_node = |id: usize| {
+            let dist = distance(point, camera.project(NODES[id]).0);
+            if dist < node_radius {
+                node = Some(Pick::Node(id));
+                node_radius = dist;
+            }
+        };
+        // A live pulse initially lights the source. Completed events retain
+        // their endpoints even after the moving connection has disappeared.
+        try_node(e.route[0]);
+        if pulse.is_none() {
+            try_node(e.route[1]);
+            try_node(e.route[2]);
+            if !static_routes(cloud, false) {
+                continue;
+            }
+        }
         let path = fibre(&camera, e);
-        // Rune trims by projected arc length. Do not expose unvisited spans.
-        let mut remaining = pulse_for(cloud, e, false).map_or(f32::INFINITY, |p| {
-            p.progress(now) * path.windows(2).map(|w| distance(w[0], w[1])).sum::<f32>()
+        // Clip both ends of the hit area to the same projected arc as live_trim.
+        let (back, front) = pulse.map_or((0., f32::INFINITY), |p| {
+            let length = path.windows(2).map(|w| distance(w[0], w[1])).sum::<f32>();
+            let progress = p.progress(now);
+            ((progress - Pulse::TRAIL) * length, progress * length)
         });
+        let mut at = 0.;
         for (i, w) in path.windows(2).enumerate() {
             let [x, y] = w[0];
             let (dx, dy) = (w[1][0] - x, w[1][1] - y);
             let len = dx.hypot(dy).max(1e-7);
-            let edge = i / SAMPLES;
-            let t = (((point[0] - x) * dx + (point[1] - y) * dy) / (len * len))
-                .clamp(0., (remaining / len).min(1.));
+            let from = ((back - at) / len).max(0.);
+            let to = ((front - at) / len).min(1.);
+            at += len;
+            if from > to {
+                continue;
+            }
+            let t = (((point[0] - x) * dx + (point[1] - y) * dy) / (len * len)).clamp(from, to);
             let dist = distance(point, [x + dx * t, y + dy * t]);
+            let edge = i / SAMPLES;
             if dist < closest {
                 hit = Some(Pick::Edge(e.route[edge], e.route[edge + 1]));
                 closest = dist;
             }
-            for (k, p) in [(i, w[0]), (i + 1, w[1])] {
-                if k % SAMPLES == 0
-                    && (k == i || remaining >= len)
-                    && distance(point, p) < node_radius
-                {
-                    node = Some(Pick::Node(e.route[k / SAMPLES]));
-                    node_radius = distance(point, p);
-                }
-            }
-            remaining -= len;
-            if remaining <= 0. {
-                break;
+            if (i + 1) % SAMPLES == 0 && to >= 1. {
+                try_node(e.route[edge + 1]);
             }
         }
     }
@@ -145,7 +170,7 @@ struct Light {
 }
 
 // The small avatar samples the same clusters, without paying for the full
-// particle field, branch filaments or the selection rings.
+// particle field or the selection rings.
 fn constellation(
     mut sky: El,
     camera: &Camera,
@@ -177,10 +202,10 @@ fn constellation(
         let radius = if small {
             4.2
         } else {
-            scale * (27. + volume as f32 * 0.64)
+            scale * (35. + volume as f32 * 0.72)
         };
         if !small || lit {
-            sky = sky.child(bloom(center, radius * depth, side, color, power * 0.98));
+            sky = sky.child(bloom(center, radius * depth, side, color, power * 0.76));
         }
         let quota = if small {
             if lit {
@@ -189,39 +214,16 @@ fn constellation(
                 1
             }
         } else if lit {
-            (55 + volume * 2).min(PARTICLES)
+            (38 + volume * 2).min(PARTICLES)
         } else {
-            26
+            14
         };
-        let local = &CLUSTERS[g];
-        let mut points = [center; PARTICLES];
-        for (i, dust) in local.iter().enumerate().take(quota).skip(1) {
+        for dust in CLUSTERS[g].iter().take(quota) {
             let (point, z) = camera.project(dust.point);
-            points[i] = point;
-            let alpha = (power * (0.27 + 0.6 * dust.light) * (1. + 0.37 * z)).min(1.);
+            let alpha = (power * (0.29 + 0.66 * dust.light) * (1. + 0.37 * z)).min(1.);
             let c = if dust.light > 0.87 { ice } else { color };
-            if lit && !small {
-                mist = mist.line(
-                    points[dust.parent],
-                    point,
-                    (scale * 0.64).min(0.95),
-                    LineCap::Round,
-                    color.alpha(alpha * 0.20),
-                );
-                // Short sprays of fainter points give the glow a granular edge.
-                if i % 2 == 0 {
-                    for n in 0..3 {
-                        let seed = (g * PARTICLES + i) * 9 + n;
-                        let q = [
-                            point[0] + (noise(seed) - 0.5) * 0.032,
-                            point[1] + (noise(seed + 3) - 0.5) * 0.028,
-                        ];
-                        mist = dot(mist, q, 0.71 * scale, c.alpha(alpha * 0.66));
-                    }
-                }
-                if dust.light > 0.91 {
-                    mist = dot(mist, point, 5. * scale, color.alpha(alpha * 0.12));
-                }
+            if lit && !small && dust.light > 0.88 {
+                mist = dot(mist, point, 5. * scale, color.alpha(alpha * 0.09));
             }
             stars = dot(
                 stars,
@@ -282,16 +284,13 @@ fn travelling(mut sky: El, camera: &Camera, pulse: &Pulse, side: f32, small: boo
     };
     // The tip lights each nucleus only on arrival. A narrow white core,
     // two shorter wakes and a fading tail share Rune's render clock.
-    let mut drawn = layer();
-    for piece in path.windows(SAMPLES + 1).step_by(SAMPLES) {
-        drawn = dot(drawn, piece[0], 3.5 * strength, c);
-        drawn = drawn.stroke(piece, 1.25 * strength, c.alpha(0.68));
-    }
-    sky = sky.child(canvas(drawn, side).live_trim(&pulse.trail));
+    // A single contiguous stroke gives both legs the same distance clock.
+    // Thin, low-opacity afterglow falls behind the two brighter wake layers.
+    sky = sky.child(track(&path, 1.3, c.alpha(0.40), &pulse.trail));
     if !small {
         sky = sky
-            .child(track(&path, 5., c.alpha(0.1), &pulse.tail))
-            .child(track(&path, 2., c.alpha(0.43), &pulse.tail))
+            .child(track(&path, 6., c.alpha(0.12), &pulse.tail))
+            .child(track(&path, 1.9, c.alpha(0.62), &pulse.tail))
             .child(track(&path, 2.8, c.alpha(0.86), &pulse.wake));
         if matches!(
             e.signal,
@@ -344,27 +343,15 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
     } else {
         cloud.formation.amount
     };
-    let mut sky = rune::el()
-        .size(side, side)
-        .radius(side / 2.)
-        .radial_gradient(
-            [0.5, 0.5],
-            side * 0.5,
-            [
-                (0., theme::hex("#0b1528")),
-                (0.65, theme::hex("#0f1c32")),
-                (0.84, theme::hex("#13223b")),
-                (0.905, theme::hex("#182c4b")),
-                (0.93, theme::hex("#20385a")),
-                (0.946, theme::hex("#1b304f")),
-                (0.98, theme::hex("#15243b").alpha(0.65)),
-                (1., Color::TRANSPARENT),
-            ],
-        );
+    // The gesture area is transparent. Geometry already interpolates in 3D
+    // and the wake uses its own clock, so avoid a second layout spring when
+    // layers enter or leave the scene.
+    let mut sky = rune::el().size(side, side).motion(rune::Spring::NONE);
     sky = formation::draw(sky, &camera, amount, side, small, animate && idle);
     if !idle {
         let mut lights = [None; COUNT];
-        let mut heat = [[0u8; COUNT]; COUNT];
+        let mut linked = [[false; COUNT]; COUNT];
+        let show_routes = static_routes(cloud, small);
         let mut fibres = layer();
         let mut moving = Vec::with_capacity(4);
         let mut events: Vec<_> = cloud
@@ -420,29 +407,17 @@ pub(super) fn sphere(state: &State, side: f32, small: bool) -> El {
                 moving.push(pulse);
                 continue;
             }
-            for edge in e.route.windows(2) {
-                let (a, b) = (edge[0].min(edge[1]), edge[0].max(edge[1]));
-                heat[a][b] += 1;
-            }
-        }
-        for e in events {
-            let weight = brightness(e.at);
-            if pulse_for(cloud, e, small).is_some() {
+            if !show_routes {
                 continue;
             }
             for edge in e.route.windows(2) {
                 let (a, b) = (edge[0].min(edge[1]), edge[0].max(edge[1]));
-                let hits = std::mem::take(&mut heat[a][b]);
-                if hits == 0 {
+                if linked[a][b] {
                     continue;
                 }
+                linked[a][b] = true;
                 let curve = project_edge(&camera, a, b);
-                let color = e.signal.color();
-                let strength = if review {
-                    0.94
-                } else {
-                    (0.11 + (hits.min(5) as f32) * 0.041) * weight
-                };
+                let strength = if review { 0.94 } else { 0.68 * weight };
                 let width = if small {
                     0.65
                 } else if focus {
@@ -550,8 +525,48 @@ mod tests {
         let arc = curve[SAMPLES / 2];
         assert!(distance(chord, arc) > 0.015);
         assert!(pick(&cloud, 0.01, arc, 540.).is_none());
-        assert!(matches!(pick(&cloud,1.09,arc,540.),Some(Pick::Edge(x,y)) if x==a && y==b));
+        let path = fibre(&camera, cloud.events[0]);
+        let length =
+            |points: &[Point]| points.windows(2).map(|w| distance(w[0], w[1])).sum::<f32>();
+        let first = length(&path[..=SAMPLES / 2]) / length(&path);
+        let second = length(&path[..=SAMPLES + SAMPLES / 2]) / length(&path);
+        let arrival = |fraction: f32| f64::from(fraction + 0.03) * 1.1;
+        assert!(
+            matches!(pick(&cloud,arrival(first),arc,540.),Some(Pick::Edge(x,y)) if x==a && y==b)
+        );
+        let later = path[SAMPLES + SAMPLES / 2];
+        assert!(pick(&cloud, arrival(first), later, 540.).is_none());
+        assert!(
+            matches!(pick(&cloud,arrival(second),later,540.),Some(Pick::Edge(x,y)) if x==b && y==c)
+        );
+        assert!(pick(&cloud, 1.09, arc, 540.).is_none());
         assert!(pick(&cloud, 0.01, camera.project(NODES[c]).0, 540.).is_none());
+    }
+
+    #[test]
+    fn spent_wakes_leave_nodes_but_only_review_and_motion_free_modes_keep_edges() {
+        let mut cloud = Cloud::default();
+        cloud.record(Source::Studio, Signal::Critical, "Join failed", 300, 0.);
+        cloud.advance(0., true);
+        cloud.advance(1.2, true);
+        let event = cloud.events[0];
+        let [a, b, _] = event.route;
+        let camera = Camera::new(0.);
+        let arc = project_edge(&camera, a, b)[SAMPLES / 2];
+        assert!(pick(&cloud, 1.2, arc, 540.).is_none());
+        assert_eq!(
+            pick(&cloud, 1.2, camera.project(NODES[b]).0, 540.),
+            Some(Pick::Node(b))
+        );
+        cloud.selected = Some(event);
+        assert_eq!(pick(&cloud, 21., arc, 540.), Some(Pick::Edge(a, b)));
+        cloud.reset_selection();
+        cloud.still = true;
+        assert_eq!(pick(&cloud, 1.2, arc, 540.), Some(Pick::Edge(a, b)));
+        cloud.still = false;
+        cloud.reduced.set(true);
+        assert_eq!(pick(&cloud, 1.2, arc, 540.), Some(Pick::Edge(a, b)));
+        assert!(pick(&cloud, 21., arc, 540.).is_none());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::State;
 type Point = [f32; 2];
 const COUNT: usize = 128;
 const POOL: usize = 30;
-const NODES: LazyLock<[[f32; 3]; COUNT]> = LazyLock::new(|| {
+static NODES: LazyLock<[[f32; 3]; COUNT]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let sample = |salt: usize| {
             let n = (i * 47 + salt * 191) as f32;

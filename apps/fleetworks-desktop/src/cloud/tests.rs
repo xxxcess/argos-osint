@@ -164,3 +164,31 @@ fn distributed_disconnect_is_explicit_and_drops_the_old_trace() {
     assert!(!rt.state.connected());
     assert!(rt.state.cloud.events.is_empty());
 }
+
+#[test]
+fn production_clock_animates_then_rests_and_drops_motion_when_unfocused() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-pulse");
+    let mut rt = Runtime::new(state, crate::app::view, (960., 640.), Env::new(true, 1.));
+    rt.poll = crate::app::spec().poll;
+    rt.frame(0.);
+    assert!(rt.frame(0.12));
+    assert_eq!(
+        rt.state
+            .cloud
+            .lanes
+            .iter()
+            .filter(|l| l.pulse.is_some())
+            .count(),
+        3
+    );
+    rt.frame(1.15);
+    assert!(rt.state.cloud.lanes.iter().all(|l| l.pulse.is_none()));
+    rt.state.scoped_logs.window_focused = false;
+    rt.state
+        .cloud
+        .record(Source::Studio, Signal::Process, "Analyze", 7, 1.3);
+    rt.frame(0.02);
+    assert!(rt.state.cloud.lanes[0].pulse.is_none());
+    assert_eq!(rt.state.cloud.events.back().unwrap().label, "Analyze");
+}

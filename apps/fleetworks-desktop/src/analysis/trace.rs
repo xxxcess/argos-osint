@@ -22,11 +22,14 @@ pub(super) fn profile(
     profile: &DatasetProfile,
 ) -> Option<(Signal, &'static str)> {
     match previous {
-        Load::Ready(old) if old.job_id == profile.job_id => {
-            if old.status == profile.status && old.rows_profiled == profile.rows_profiled {
-                return None;
-            }
+        Load::Ready(old)
+            if old.job_id == profile.job_id
+                && old.status == profile.status
+                && old.rows_profiled == profile.rows_profiled =>
+        {
+            return None
         }
+        Load::Ready(old) if old.job_id == profile.job_id => {}
         _ if !matches!(profile.status, RunStatus::Queued | RunStatus::Running) => return None,
         _ => {}
     }

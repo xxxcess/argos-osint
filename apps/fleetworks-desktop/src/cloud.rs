@@ -291,7 +291,7 @@ impl Cloud {
             ] {
                 self.record(source, signal, label, 1, 9.);
             }
-            self.advance(9., true);
+            // The production poll starts these pulses when the window is focused.
         }
         if self.processes {
             self.expanded = Some(Source::Studio);

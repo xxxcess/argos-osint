@@ -125,6 +125,8 @@ The narration uses revision-scoped Observe, Posture, Route, Execute and Publishe
 
 The `bbk-trainer` command records V4 transitions using the same observation and candidate contracts as live play. It supports paired starts in Classic, Control and Discovery, including comparison against the planner. It also retains deterministic V2/V3 balance diagnostics and a synthetic encoder profile. See the [trainer guide](../../../tools/bbk-trainer/README.md).
 
+The offline intelligence curriculum compares frozen representations derived from unit-local Classic, Control and Discovery observations and procedural Kingdoms and Infiltration scenarios. The transfer adapter generates separate Workstation and Vigil proxy targets and compares against matched target-only controls on fresh synthetic cohorts. Native monitoring, real datasets and model qualification each require their own evidence. [Curriculum commands](../../../tools/bbk-trainer/README.md#intelligence-curriculum-transfer)
+
 ## Service and storage
 
 - `argos_osint_api::bbk::BbkService` serializes each session, validates turn, controller epoch, AP and rules, and commits each atomic action before acknowledging it. Retrying a committed request ID reconciles its accepted steps with the live board without applying them again. An Auto pilot retry also restores the batch's saved decisions in the requested perspective. A stale revision is rejected without spending AP or drawing RNG.

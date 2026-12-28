@@ -1,0 +1,189 @@
+name: Fleetworks offline intelligence experiments
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/intelligence-experiments.yml'
+      - 'tools/rl-pilot/**'
+      - 'tools/vigil-correlation/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intelligence-experiments-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  policy:
+    name: Full five-seed ${{ matrix.task }} control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [workstation, vigil, patrol, patrol_higher_miss]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Fit all five policy arms on identical episode and update budgets
+        env:
+          TASK: ${{ matrix.task }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m venv "$RUNNER_TEMP/research"
+          python="$RUNNER_TEMP/research/bin/python"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.3.5
+          output="$RUNNER_TEMP/policy"
+          mkdir -p "$output"
+          printf '%s\n' "$SOURCE" > "$output/revision.txt"
+          if [[ "$TASK" == vigil ]]; then
+            "$python" tools/rl-pilot/vigil_env.py
+          fi
+          case "$TASK" in
+            workstation|vigil)
+              "$python" tools/rl-pilot/train_rl.py --task "$TASK" --rounds 80 --seeds 5 --output "$output/report.json"
+              ;;
+            patrol|patrol_higher_miss)
+              "$python" tools/rl-pilot/vigil_patrol.py --profile "$TASK" --rounds 80 --seeds 5 --output "$output/report.json"
+              ;;
+          esac
+          "$python" tools/rl-pilot/verify_full_evidence.py "$TASK" "$output/report.json" \
+            | tee "$output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: intelligence-policy-${{ matrix.task }}-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/policy/
+          if-no-files-found: error
+          retention-days: 14
+
+  policy-summary:
+    name: Verify paired patrol reward-objective controls
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: intelligence-policy-*-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/policy-results/
+      - name: Measure whether higher missed-alert cost changes the Huber-clipped objective
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          input="$RUNNER_TEMP/policy-results"
+          test "$(find "$input" -name revision.txt | wc -l)" -eq 4
+          while IFS= read -r file; do
+            test "$(cat "$file")" = "$SOURCE"
+          done < <(find "$input" -name revision.txt)
+          output="$RUNNER_TEMP/policy-summary"
+          mkdir -p "$output"
+          printf '%s\n' "$SOURCE" > "$output/revision.txt"
+          python3 tools/rl-pilot/verify_full_evidence.py patrol_compare "$input" \
+            | tee "$output/patrol-comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: intelligence-policy-summary-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/policy-summary/
+          if-no-files-found: error
+          retention-days: 14
+
+  correlation:
+    name: Full correlation and fresh finalist seed ${{ matrix.seed }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [31, 47, 59, 71, 89]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Fit the eight controls and independently calibrated finalists
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m venv "$RUNNER_TEMP/research"
+          python="$RUNNER_TEMP/research/bin/python"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.3.5
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          output="$RUNNER_TEMP/correlation"
+          mkdir -p "$output"
+          printf '%s\n' "$SOURCE" > "$output/revision.txt"
+          "$python" tools/vigil-correlation/scenarios.py
+          "$python" tools/vigil-correlation/models.py
+          "$python" tools/vigil-correlation/run.py --seed "$SEED" --train 6144 --epochs 10 \
+            --cal 2048 --test 512 --output "$output/seed-$SEED.json"
+          "$python" tools/vigil-correlation/followup.py --seed "$SEED" --output "$output/finalist-$SEED.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: intelligence-correlation-${{ matrix.seed }}-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/correlation/
+          if-no-files-found: error
+          retention-days: 14
+
+  correlation-summary:
+    name: Verify all full correlation controls and independent cohorts
+    needs: correlation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: intelligence-correlation-*-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/correlation-results/
+      - name: Verify exact-head receipts and report profiles and uncertainty
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          input="$RUNNER_TEMP/correlation-results"
+          test "$(find "$input" -name revision.txt | wc -l)" -eq 5
+          while IFS= read -r file; do
+            test "$(cat "$file")" = "$SOURCE"
+          done < <(find "$input" -name revision.txt)
+          python3 -m venv "$RUNNER_TEMP/research"
+          python="$RUNNER_TEMP/research/bin/python"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.3.5
+          output="$RUNNER_TEMP/summary"
+          mkdir -p "$output"
+          printf '%s\n' "$SOURCE" > "$output/revision.txt"
+          "$python" tools/rl-pilot/verify_full_evidence.py correlation "$input" \
+            | tee "$output/verification.md" >> "$GITHUB_STEP_SUMMARY"
+          "$python" tools/vigil-correlation/summarize.py "$input" --output "$output/summary.json" \
+            | tee "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: intelligence-correlation-summary-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/summary/
+          if-no-files-found: error
+          retention-days: 14

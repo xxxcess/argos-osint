@@ -1,6 +1,8 @@
 //! Reduce authorized Studio responses to content-free activity. Reading a saved
 //! result does not imply the analysis is running again.
 
+mod decision;
+
 use std::collections::VecDeque;
 
 use fleetworks_contracts::analysis::AnalysisRun;
@@ -48,6 +50,7 @@ pub(super) fn profile(
 #[derive(Default)]
 pub(super) struct Progress {
     jobs: VecDeque<Cursor>,
+    recommended: VecDeque<String>,
 }
 
 #[derive(Default)]
@@ -56,6 +59,8 @@ struct Cursor {
     status: Option<RunStatus>,
     stages: [Option<Reading>; Stage::ALL.len()],
     findings: usize,
+    selection_pending: bool,
+    selection_shown: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -25,6 +25,7 @@ pub mod connection;
 pub mod connection_profiles;
 mod data_catalog;
 mod presentation;
+mod telemetry;
 pub(crate) use presentation::{evidence_inspector, visual_primitives};
 mod github_dataset;
 mod guided;

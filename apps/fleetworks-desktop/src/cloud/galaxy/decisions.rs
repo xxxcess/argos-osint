@@ -27,8 +27,8 @@ impl Branch {
         .map(|p| camera.project(p).0);
         // Rerun the selected route at settlement, leaving the losing route
         // visible for comparison. Never interpolate a numerical model score.
-        let winner = r.winner();
-        let front = if r.stage == index {
+        let winner = r.leader();
+        let front = if r.stage == (index ^ r.first()) {
             (r.progress * 5.4).min(4.)
         } else {
             4.
@@ -36,7 +36,7 @@ impl Branch {
         let power = match r.focus {
             Some(focus) if focus != index => 0.18,
             Some(_) => 1.,
-            None if r.stage == 2 && winner != index => 1. - r.progress.min(0.65),
+            None if r.stage == 2 && winner != Some(index) => 1. - r.progress.min(0.65),
             _ => 1.,
         };
         Self {
@@ -76,7 +76,7 @@ impl Branch {
 }
 
 fn routes(r: &Replay) -> impl Iterator<Item = Branch> + '_ {
-    (0..=usize::from(r.stage > 0)).map(|index| Branch::new(r, index))
+    (0..=usize::from(r.stage > 0)).map(|index| Branch::new(r, index ^ r.first()))
 }
 
 fn pick(r: &Replay, point: Point, side: f32) -> Option<usize> {
@@ -105,9 +105,9 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
     for b in routes(r) {
         let tint = theme::hex(COLORS[b.index]);
         let selected = r.focus == Some(b.index)
-            || (r.focus.is_none() && r.stage == 2 && b.index == r.winner());
+            || (r.focus.is_none() && r.stage == 2 && r.leader() == Some(b.index));
         for (i, &point) in b.points.iter().enumerate() {
-            if b.index == 1 && i < 2 {
+            if b.index != r.first() && i < 2 {
                 continue;
             }
             let strength = if i < 2 { 1. } else { b.power };
@@ -148,7 +148,7 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
             }
         }
         for i in 0..4 {
-            if i == 0 && b.index == 1 {
+            if i == 0 && b.index != r.first() {
                 continue;
             }
             let Some([a, end]) = b.segment(i) else {
@@ -185,9 +185,9 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
                     color.alpha(strength * 0.93),
                 );
         }
-        let pulse = if r.stage == 2 && r.winner() == b.index {
+        let pulse = if r.stage == 2 && r.leader() == Some(b.index) {
             r.progress * 5.4
-        } else if r.stage == b.index {
+        } else if r.stage == (b.index ^ r.first()) {
             b.front
         } else {
             4.
@@ -210,20 +210,33 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
     for label in markers {
         sky = sky.child(label);
     }
-    sky.key("decision-branches").role("img")
-        .label("Simulated routes through Perception, Memory, Association, Prediction and Attention. Drag to rotate or select a route.")
-        .on_drag(|s:&mut State, drag, tx| {
-            let Some(play) = &mut s.cloud.decision else {return;};
+    let label = if r.receipt.is_some() {
+        "Live decision. Illustrative routes through Perception, Memory, Association, Prediction and Attention. Drag to rotate or select a route."
+    } else {
+        "Simulated routes through Perception, Memory, Association, Prediction and Attention. Drag to rotate or select a route."
+    };
+    sky.key("decision-branches")
+        .role("img")
+        .label(label)
+        .on_drag(|s: &mut State, drag, tx| {
+            let Some(play) = &mut s.cloud.decision else {
+                return;
+            };
             match drag.phase {
-                rune::Phase::Down => drag.data=play.turn,
-                rune::Phase::Move => play.turn=drag.data+drag.dx*0.012,
-                rune::Phase::Up if drag.cancelled()=> play.turn=drag.data,
-                rune::Phase::Up if drag.dx.hypot(drag.dy)<4. => {
-                    let hit=pick(play,[drag.x/drag.w,drag.y/drag.h],drag.w);
-                    play.select(hit);
-                    if let Some(i)=hit {tx.scroll_into_view(format!("decision-option-{i}"));}
+                rune::Phase::Down => drag.data = play.turn,
+                rune::Phase::Move => {
+                    play.follow = false;
+                    play.turn = drag.data + drag.dx * 0.012;
                 }
-                _=>{}
+                rune::Phase::Up if drag.cancelled() => play.turn = drag.data,
+                rune::Phase::Up if drag.dx.hypot(drag.dy) < 4. => {
+                    let hit = pick(play, [drag.x / drag.w, drag.y / drag.h], drag.w);
+                    play.select(hit);
+                    if let Some(i) = hit {
+                        tx.scroll_into_view(format!("decision-option-{i}"));
+                    }
+                }
+                _ => {}
             }
         })
 }

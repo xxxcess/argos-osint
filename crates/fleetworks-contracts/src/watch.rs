@@ -119,6 +119,44 @@ pub struct InferenceCoverage {
     pub retained_gaps: u8,
 }
 
+/// Eligible alternatives before the confidence guard moves Wait to the front.
+/// All confidences use the same normalization as the leading action.
+/// Use a fixed three-item array in this field to fit the bounded receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "(Action, u32, u32)", into = "(Action, u32, u32)")]
+pub struct InferenceCompetition {
+    pub runner_up_action: Action,
+    pub runner_up_confidence_millionths: u32,
+    /// Wait is always eligible and may rank below both leading actions.
+    pub wait_confidence_millionths: u32,
+}
+
+impl From<(Action, u32, u32)> for InferenceCompetition {
+    fn from(
+        (runner_up_action, runner_up_confidence_millionths, wait_confidence_millionths): (
+            Action,
+            u32,
+            u32,
+        ),
+    ) -> Self {
+        Self {
+            runner_up_action,
+            runner_up_confidence_millionths,
+            wait_confidence_millionths,
+        }
+    }
+}
+
+impl From<InferenceCompetition> for (Action, u32, u32) {
+    fn from(pair: InferenceCompetition) -> Self {
+        (
+            pair.runner_up_action,
+            pair.runner_up_confidence_millionths,
+            pair.wait_confidence_millionths,
+        )
+    }
+}
+
 /// The leading eligible output before confidence fallback. Scores are stored
 /// in millionths for compact, comparable receipts with finite values.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -128,6 +166,9 @@ pub struct InferenceScores {
     pub runner_up_margin_millionths: i32,
     pub confidence_millionths: u32,
     pub threshold_millionths: u32,
+    /// Absent on earlier receipts. The final action order may reflect a guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub competition: Option<InferenceCompetition>,
 }
 
 /// What produced the selected action. A loaded policy does not necessarily act.
@@ -407,6 +448,20 @@ mod tests {
             serde_json::from_value::<Snapshot>(payload).unwrap(),
             snapshot
         );
+    }
+
+    #[test]
+    fn scores_without_competition_remain_readable() {
+        let old = serde_json::json!({
+            "top_action": "baseline",
+            "top_logit_millionths": 900_000,
+            "runner_up_margin_millionths": 20_000,
+            "confidence_millionths": 410_000,
+            "threshold_millionths": 500_000
+        });
+        let scores: InferenceScores = serde_json::from_value(old.clone()).unwrap();
+        assert!(scores.competition.is_none());
+        assert_eq!(serde_json::to_value(scores).unwrap(), old);
     }
 
     #[test]

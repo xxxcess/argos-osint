@@ -1,5 +1,6 @@
 //! Both Venture routes share the same avatar, selection and clock.
 mod decisions;
+mod live;
 mod messages;
 
 use rune::Color;
@@ -284,15 +285,15 @@ pub(crate) fn overlay(
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640., 480.]);
     let w = (width - crate::app::CONTEXT_RAIL_WIDTH - 12.).max(310.);
     let available = (height - 64.).max(220.);
-    if let Some(playback) = &cloud.decision {
-        let replay = decisions::view(
-            playback,
-            kit,
-            w,
-            available,
-            preferences.reduced_motion || cloud.still,
-        )
-        .absolute(6., (height - available - 6.).max(0.));
+    if cloud.live.waiting || cloud.decision.is_some() {
+        let still = preferences.reduced_motion || cloud.still;
+        let replay =
+            if let Some(playback) = cloud.decision.as_ref().filter(|p| p.receipt.is_none()) {
+                decisions::view(playback, kit, w, available, still)
+            } else {
+                live::view(cloud, kit, w, available, still)
+            }
+            .absolute(6., (height - available - 6.).max(0.));
         layers.push(
             material::glass(replay, material::GlassSurface::Overlay, preferences)
                 .backdrop_blur(0.)
@@ -301,7 +302,8 @@ pub(crate) fn overlay(
         return;
     }
     let deck = messages::height(cloud, available);
-    let reserve = if deck > 0. { deck + 8. } else { 0. };
+    let wrap_filters = w < 750.;
+    let reserve = if deck > 0. { deck + 8. } else { 0. } + if wrap_filters { 34. } else { 0. };
     let h = if cloud.enlarged {
         available
     } else {
@@ -343,15 +345,30 @@ pub(crate) fn overlay(
             },
         ));
     }
-    let mut controls = rune::row()
-        .gap(5.)
-        .center_y()
+    let mut controls = rune::row().gap(5.).center_y().child(
+        rune::text("Active trace")
+            .font(kit.ty.ui_medium)
+            .color(color),
+    );
+    let extra_filters = if wrap_filters {
+        controls = controls.child(rune::el().grow(1.));
+        Some(rune::row().h(26.).center_y().child(filters))
+    } else {
+        controls = controls.child(filters);
+        None
+    };
+    controls = controls
         .child(
-            rune::text("Active trace")
-                .font(kit.ty.ui_medium)
-                .color(color),
+            chip(
+                "cloud-live-decisions",
+                "Live decisions",
+                false,
+                theme::hex("#54efaf"),
+                kit,
+                State::open_live_decisions,
+            )
+            .help("Follow measured choices in this workspace"),
         )
-        .child(filters)
         .child(
             chip(
                 "cloud-decisions",
@@ -529,8 +546,11 @@ pub(crate) fn overlay(
             preferences.reduced_motion || cloud.still,
             rune::Transition::offset(-22., 0.),
         ))
-        .child(controls)
-        .child(body);
+        .child(controls);
+    if let Some(row) = extra_filters {
+        panel = panel.child(row);
+    }
+    panel = panel.child(body);
     if deck > 0. {
         panel = panel.child(messages::deck(cloud, deck, compact, kit));
     }

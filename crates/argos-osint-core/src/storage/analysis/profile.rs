@@ -254,12 +254,15 @@ pub async fn recommend_product_with_policy(
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    let (ranked, receipt) = rank_product(&profile, policy, proposals, |_| true)?;
+    let (ranked, mut receipt, comparison) = rank_product(&profile, policy, proposals, |_| true)?;
     let plan = match ranked {
         Some((plan, _)) => Some(plan),
         None => recommendation::suggest(&profile)?,
     };
     Ok(plan.map(|mut plan| {
+        if comparison.is_some() {
+            continuation::attach_evidence(&profile, &plan, &mut receipt, comparison);
+        }
         plan.selection_receipt = Some(receipt);
         plan
     }))

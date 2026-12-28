@@ -1206,6 +1206,8 @@ impl State {
                 // Bookmarks and saved steps are historical reads, not new work.
                 let live =
                     exploration.restoring_bookmark.is_none() && exploration.bookmark_live.is_none();
+                let submitted = operation == Operation::Start
+                    || operation == Operation::Read && exploration.start_request.is_some();
                 exploration.complete(operation, result);
                 let accepted = match operation {
                     Operation::Read => exploration.read_error.is_none(),
@@ -1214,10 +1216,19 @@ impl State {
                 if let Some(snapshot) = exploration.snapshot.as_ref().filter(|_| live && accepted) {
                     state.analysis.progress.observe(
                         &snapshot.run,
-                        operation == Operation::Start,
+                        submitted,
                         &mut state.cloud,
                         state.clock,
                     );
+                    if operation != Operation::Cancel && !exploration.viewing_guided_history() {
+                        if let Some(decision) = state
+                            .analysis
+                            .progress
+                            .selection(snapshot, submitted, refresh)
+                        {
+                            state.cloud.record_decision(decision, state.clock);
+                        }
+                    }
                 }
                 if refresh {
                     state.read_analysis_exploration();

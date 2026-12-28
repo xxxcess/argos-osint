@@ -2,6 +2,7 @@
 //! operation, never a claim about hidden model activations or job dependencies.
 mod decision;
 mod galaxy;
+mod live;
 mod narrative;
 mod panel;
 
@@ -201,6 +202,7 @@ pub(crate) struct Cloud {
     sequence: u64,
     narrative: narrative::Narrative,
     decision: Option<decision::Replay>,
+    live: live::History,
     lanes: [Lane; 4],
     arrivals: Vec<Arrival>,
     pub(crate) open: bool,
@@ -355,7 +357,7 @@ impl State {
         visible && (changed || moved || replayed)
     }
     pub(crate) fn escape_cloud(&mut self, tx: &mut rune::Tx) {
-        if self.cloud.decision.is_some() {
+        if self.cloud.decision.is_some() || self.cloud.live.waiting {
             self.leave_decision(tx);
         } else if self.cloud.narrative.expanded {
             self.cloud.narrative.expanded = false;
@@ -368,6 +370,7 @@ impl State {
     pub(crate) fn close_cloud(&mut self, tx: &mut rune::Tx) {
         self.cloud.narrative.expanded = false;
         self.cloud.decision = None;
+        self.cloud.live.waiting = false;
         self.cloud.open = false;
         self.cloud.replay = None;
         tx.focus("venture-cloud", tx.by_keys() || tx.focus_visible());
@@ -385,6 +388,9 @@ impl Cloud {
             return;
         }
         self.open = true;
+        if scene == "cloud-detail" {
+            live::fixture(self);
+        }
         self.enlarged = matches!(scene, "cloud-detail" | "cloud-critical");
         self.processes = scene == "cloud-review" || self.enlarged;
         for (i, (source, signal, label, units)) in [

@@ -1,9 +1,9 @@
-//! Local paired score examples. No model runs, network calls or Cloud events.
+//! Shared playback clock for recorded examples and measured decisions.
 //! A replay never supplies a score between the two measured conditions.
-use super::Cloud;
+use super::{live::Receipt, Cloud};
 use crate::State;
 use serde::Deserialize;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Deserialize)]
 pub(super) struct Example {
@@ -29,6 +29,8 @@ const STEP: f64 = 2.8;
 
 pub(super) struct Replay {
     pub index: usize,
+    pub receipt: Option<Arc<Receipt>>,
+    pub follow: bool,
     pub stage: usize,
     pub progress: f32,
     pub focus: Option<usize>,
@@ -41,6 +43,8 @@ impl Replay {
     fn new(index: usize, now: f64, animate: bool) -> Self {
         Self {
             index,
+            receipt: None,
+            follow: false,
             stage: if animate { 0 } else { 2 },
             progress: if animate { 0. } else { 1. },
             focus: None,
@@ -50,7 +54,38 @@ impl Replay {
         }
     }
 
+    pub fn live(receipt: Arc<Receipt>, now: f64, animate: bool, follow: bool) -> Self {
+        Self {
+            receipt: Some(receipt),
+            follow,
+            ..Self::new(0, now, animate)
+        }
+    }
+
+    pub fn first(&self) -> usize {
+        self.receipt
+            .as_ref()
+            .and_then(|r| r.data.initial)
+            .unwrap_or(0)
+    }
+
+    pub fn leader(&self) -> Option<usize> {
+        if let Some(r) = &self.receipt {
+            if self.stage == 2 {
+                Some(r.data.winner)
+            } else {
+                r.data.initial
+            }
+        } else {
+            Some(self.winner())
+        }
+    }
+
     pub fn example(&self) -> &Example {
+        debug_assert!(
+            self.receipt.is_none(),
+            "live decisions cannot access example data"
+        );
         &EXAMPLES[self.index]
     }
 
@@ -75,6 +110,7 @@ impl Replay {
     }
 
     pub fn inspect(&mut self, stage: usize) {
+        self.follow = false;
         self.stage = stage;
         self.restored = false;
         self.progress = 1.;
@@ -83,11 +119,12 @@ impl Replay {
     }
 
     pub fn select(&mut self, route: Option<usize>) {
+        self.follow = false;
         let previous = self.focus;
         self.started = None;
         self.progress = 1.;
         self.focus = route
-            .filter(|&i| i == 0 || self.stage > 0)
+            .filter(|&i| i == self.first() || self.stage > 0)
             .filter(|&i| Some(i) != previous);
     }
 
@@ -98,7 +135,9 @@ impl Replay {
         let steps = ((now - start) / STEP).max(0.);
         let end = start + 3. * STEP;
         if !animate || now >= end || steps >= 3. {
+            let follow = self.follow;
             self.inspect(2);
+            self.follow = follow;
             return None;
         }
         self.stage = steps as usize;
@@ -109,13 +148,20 @@ impl Replay {
 
 impl Cloud {
     pub(super) fn tick_replay(&mut self, now: f64, animate: bool, tx: &mut rune::Tx) -> bool {
-        let Some(replay) = self.decision.as_mut().filter(|r| r.playing()) else {
-            return false;
-        };
-        if let Some(deadline) = replay.update(now, animate && self.open) {
-            tx.wake_at(deadline);
+        let mut changed = false;
+        if let Some(replay) = self.decision.as_mut().filter(|r| r.playing()) {
+            changed = true;
+            if let Some(deadline) = replay.update(now, animate && self.open) {
+                tx.wake_at(deadline);
+            }
         }
-        true
+        if self.follow_latest(now, animate) {
+            if animate {
+                tx.wake_at(now + 1. / 24.);
+            }
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -137,8 +183,22 @@ impl State {
     }
 
     pub(super) fn leave_decision(&mut self, tx: &mut rune::Tx) {
+        let live = self.cloud.live.waiting
+            || self
+                .cloud
+                .decision
+                .as_ref()
+                .is_some_and(|p| p.receipt.is_some());
         self.cloud.decision = None;
-        tx.focus("cloud-decisions", tx.by_keys() || tx.focus_visible());
+        self.cloud.live.waiting = false;
+        tx.focus(
+            if live {
+                "cloud-live-decisions"
+            } else {
+                "cloud-decisions"
+            },
+            tx.by_keys() || tx.focus_visible(),
+        );
     }
 }
 

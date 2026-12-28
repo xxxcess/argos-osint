@@ -313,6 +313,16 @@ impl State {
                 state.analysis.builds.recommendation_request = None;
                 state.analysis.builds.recommendation = match result {
                     Ok(AnalysisResponse::Recommendation(plan)) => {
+                        let current = plan.as_deref().filter(|plan| {
+                            plan.config.scope.dataset == key.0
+                                && plan.config.scope.revision == key.1
+                                && plan.config.profile_job_id == key.2
+                        });
+                        if let Some(decision) =
+                            current.and_then(|p| state.analysis.progress.recommendation(p))
+                        {
+                            state.cloud.record_decision(decision, state.clock);
+                        }
                         Load::Ready(plan.map(|plan| *plan))
                     }
                     Err(error) => Load::Failed(error),

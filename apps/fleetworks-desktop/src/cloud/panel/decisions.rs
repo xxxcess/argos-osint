@@ -6,12 +6,10 @@ use crate::{theme, State};
 use rune::{El, ScrollSpec};
 use rune_kit::Kit;
 
-fn option(play: &Replay, i: usize, roomy: bool, kit: &Kit) -> El {
+fn recorded_option(play: &Replay, i: usize) -> (String, String, String) {
     let e = play.example();
-    let color = theme::hex(COLORS[i]);
-    let letter = ["A", "B"][i];
     let selected = play.focus == Some(i);
-    let name = format!("{letter}   {}", e.options[i]);
+
     let scores = play.scores();
     let values = if play.restored {
         format!("{:.3} → {:.3}", e.after[i], scores[i])
@@ -29,16 +27,28 @@ fn option(play: &Replay, i: usize, roomy: bool, kit: &Kit) -> El {
     } else {
         "Rival"
     };
-    action(
-        format!("decision-option-{i}"),
-        format!("{name} · {tag} · {values}"),
-        kit,
-        move |s, _| {
-            if let Some(replay) = &mut s.cloud.decision {
-                replay.select(Some(i));
-            }
-        },
-    )
+    (e.options[i].clone(), values, tag.to_owned())
+}
+
+pub(super) fn option(play: &Replay, i: usize, roomy: bool, kit: &Kit) -> El {
+    let color = theme::hex(COLORS[i]);
+    let selected = play.focus == Some(i);
+    let (option, values, tag) = if play.receipt.is_some() {
+        super::live::option_details(play, i)
+    } else {
+        recorded_option(play, i)
+    };
+    let name = format!("{}   {option}", ["A", "B"][i]);
+    let detail = if values.is_empty() {
+        format!("{name} · {tag}")
+    } else {
+        format!("{name} · {tag} · {values}")
+    };
+    action(format!("decision-option-{i}"), detail, kit, move |s, _| {
+        if let Some(replay) = &mut s.cloud.decision {
+            replay.select(Some(i));
+        }
+    })
     .help("")
     .w_full()
     .h(if roomy { 60. } else { 42. })
@@ -50,7 +60,7 @@ fn option(play: &Replay, i: usize, roomy: bool, kit: &Kit) -> El {
         1.,
         color.alpha(if selected {
             0.9
-        } else if play.winner() == i {
+        } else if play.leader() == Some(i) {
             0.48
         } else {
             0.2
@@ -62,8 +72,9 @@ fn option(play: &Replay, i: usize, roomy: bool, kit: &Kit) -> El {
             .grow(1.)
             .gap(2.)
             .child(
-                rune::text(name)
+                rune::text(name.clone())
                     .truncate()
+                    .help_when_truncated(name)
                     .font(if roomy {
                         kit.ty.body_medium
                     } else {
@@ -84,7 +95,7 @@ fn option(play: &Replay, i: usize, roomy: bool, kit: &Kit) -> El {
     )
 }
 
-fn timeline(play: &Replay, kit: &Kit) -> El {
+pub(super) fn timeline(play: &Replay, kit: &Kit) -> El {
     let mut list = rune::col()
         .gap(4.)
         .key("decision-stages")
@@ -92,20 +103,30 @@ fn timeline(play: &Replay, kit: &Kit) -> El {
         .label("Decision stages");
     for (i, name) in STAGES.iter().enumerate() {
         let current = i == play.stage;
-        let name = if i == 2 && play.restored {
+        let name = if i == 0
+            && play
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.data.initial.is_none())
+        {
+            "Candidate"
+        } else if i == 2 && play.restored {
             "What if"
         } else {
             name
         };
         let text = if i > play.stage {
             "Select to inspect this stage"
+        } else if let Some(r) = &play.receipt {
+            &r.data.story[i]
         } else if i == 2 && play.restored {
             &play.example().influence
         } else {
             &play.example().story[i]
         };
         let color = if current {
-            theme::hex(COLORS[play.winner()])
+            play.leader()
+                .map_or(kit.c.text_base, |i| theme::hex(COLORS[i]))
         } else {
             kit.c.text_base
         };
@@ -143,6 +164,8 @@ fn timeline(play: &Replay, kit: &Kit) -> El {
                         kit.c.text_base
                     })
                     .wrap()
+                    .max_lines(2)
+                    .help_when_truncated(text.to_owned())
                     .min_w(0.)
                     .grow(1.),
             ),

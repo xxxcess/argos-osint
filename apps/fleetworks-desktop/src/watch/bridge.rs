@@ -2,6 +2,7 @@
 //! Only typed observation commands cross this boundary. Embedded remains
 //! the single legacy writer and rechecks registration on every request.
 mod activity;
+mod decision;
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -105,6 +106,9 @@ impl State {
                     event.units,
                     self.clock,
                 );
+                for decision in event.details {
+                    self.cloud.record_decision(decision, self.clock);
+                }
                 changed = true;
             }
             return changed;

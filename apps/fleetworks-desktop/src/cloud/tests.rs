@@ -454,3 +454,125 @@ fn recorded_decisions_are_reversible_and_live_updates_stay_separate() {
     assert!(rt.state.cloud.decision.is_none() && rt.state.cloud.open);
     assert_eq!(rt.state.cloud.events.len(), 13);
 }
+
+#[test]
+fn live_decisions_follow_only_when_requested_and_survive_bursts_during_inspection() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-detail");
+    let mut rt = Runtime::new(state, crate::app::view, (640., 480.), Env::new(true, 1.));
+    rt.set_system_reduced_motion(true);
+    rt.poll = crate::app::spec().poll;
+    rt.on_key = crate::app::spec().on_key;
+    rt.frame(0.);
+    rt.frame(0.02);
+    click(&mut rt, "cloud-message-9");
+    click(&mut rt, "cloud-live-decisions");
+    let play = rt.state.cloud.decision.as_ref().unwrap();
+    assert!(play.follow && !play.playing());
+    assert_eq!(play.leader(), Some(0));
+    click(&mut rt, "decision-stage-0");
+    let play = rt.state.cloud.decision.as_ref().unwrap();
+    assert_eq!(play.leader(), Some(1));
+    assert!(rt.find("decision-option-1").is_some() && rt.find("decision-option-0").is_none());
+    click(&mut rt, "live-older");
+    click(&mut rt, "decision-stage-1");
+    assert_eq!(rt.state.cloud.decision.as_ref().unwrap().leader(), None);
+    click(&mut rt, "decision-stage-2");
+    let play = rt.state.cloud.decision.as_ref().unwrap();
+    assert_eq!(play.leader(), Some(0));
+    assert!(rt.find("decision-restore").is_none());
+    let receipt = play.receipt.as_ref().unwrap();
+    let sample = receipt.data.clone();
+    assert_eq!(sample.after, Some([0.44, 0.48]));
+    click(&mut rt, "live-older");
+    let play = rt.state.cloud.decision.as_ref().unwrap();
+    assert!(play.receipt.as_ref().unwrap().data.after.is_none());
+    click(&mut rt, "live-newer");
+    click(&mut rt, "decision-option-0");
+    rt.update(|s, _| {
+        for _ in 0..48 {
+            s.cloud.record_decision(sample.clone(), s.clock);
+        }
+    });
+    rt.frame(0.1);
+    let play = rt.state.cloud.decision.as_ref().unwrap();
+    assert_eq!(play.receipt.as_ref().unwrap().id, 2);
+    assert_eq!(play.focus, Some(0));
+    assert_eq!(rt.state.cloud.live.records.len(), 32);
+    click(&mut rt, "live-follow");
+    assert_eq!(
+        rt.state
+            .cloud
+            .decision
+            .as_ref()
+            .unwrap()
+            .receipt
+            .as_ref()
+            .unwrap()
+            .id,
+        51
+    );
+    rt.update(|s, _| s.cloud.record_decision(sample.clone(), s.clock));
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state
+            .cloud
+            .decision
+            .as_ref()
+            .unwrap()
+            .receipt
+            .as_ref()
+            .unwrap()
+            .id,
+        52
+    );
+    click(&mut rt, "decision-return");
+    assert_eq!(rt.state.cloud.narrative.active.unwrap().last.id, 9);
+    assert_eq!(rt.state.cloud.events.len(), 12);
+    click(&mut rt, "cloud-decisions");
+    rt.update(|s, _| s.cloud.record_decision(sample.clone(), s.clock));
+    rt.frame(0.1);
+    assert!(rt.state.cloud.decision.as_ref().unwrap().receipt.is_none());
+    rt.state.invalidate_origin();
+    assert!(rt.state.cloud.decision.is_none() && rt.state.cloud.live.records.is_empty());
+}
+
+#[test]
+fn empty_live_view_rejects_malformed_decisions_then_waits_for_a_real_one() {
+    let mut sample = Cloud::default();
+    live::fixture(&mut sample);
+    let mut d = sample.live.records[1].data.clone();
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-spiral");
+    let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+    rt.poll = crate::app::spec().poll;
+    rt.frame(0.);
+    rt.frame(0.02);
+    click(&mut rt, "cloud-live-decisions");
+    d.after = Some([f64::NAN, 0.5]);
+    rt.update(|s, _| s.cloud.record_decision(d.clone(), s.clock));
+    rt.frame(0.05);
+    assert!(rt.state.cloud.live.waiting && rt.state.cloud.live.records.is_empty());
+    assert!(rt.find("decision-option-0").is_none());
+    d.after = Some([0.44, 0.48]);
+    rt.update(|s, _| s.cloud.record_decision(d.clone(), s.clock));
+    rt.frame(0.1);
+    let play = rt.state.cloud.decision.as_ref().unwrap();
+    assert!(play.playing() && play.follow && play.leader().is_none());
+    rt.update(|s, _| s.cloud.record_decision(d.clone(), s.clock));
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state
+            .cloud
+            .decision
+            .as_ref()
+            .unwrap()
+            .receipt
+            .as_ref()
+            .unwrap()
+            .id,
+        1
+    );
+    click(&mut rt, "decision-close");
+    assert!(rt.state.cloud.decision.is_none() && !rt.state.cloud.open);
+}

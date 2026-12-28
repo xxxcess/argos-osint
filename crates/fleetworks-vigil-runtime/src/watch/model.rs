@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Action;
 use fleetworks_contracts::watch::ActionProducer;
+use fleetworks_contracts::watch::InferenceCompetition;
 use fleetworks_contracts::watch::InferenceCoverage;
 use fleetworks_contracts::watch::InferenceReason;
 use fleetworks_contracts::watch::InferenceReceipt;
@@ -349,7 +350,19 @@ fn rank_with_model(
         .map(|(_, score)| (score - best).exp())
         .sum::<f32>()
         .recip();
+    // Capture the eligible order before the guard can promote Wait. A guarded
+    // action can be outside the top two, so retain its own score separately.
+    let scaled = |logit: f32| ((logit - best).exp() * confidence * MILLION).round() as u32;
+    let competition = ranked
+        .iter()
+        .find(|(action, _)| *action == Action::Wait)
+        .map(|(_, wait)| InferenceCompetition {
+            runner_up_action: ranked[1].0,
+            runner_up_confidence_millionths: scaled(ranked[1].1),
+            wait_confidence_millionths: scaled(*wait),
+        });
     receipt.scores = Some(InferenceScores {
+        competition,
         top_action,
         top_logit_millionths: (best * MILLION).round() as i32,
         runner_up_margin_millionths: ((best - ranked[1].1) * MILLION).round() as i32,
@@ -486,6 +499,35 @@ mod tests {
     }
 
     #[test]
+    fn guard_preserves_both_leaders_even_when_wait_ranked_third() {
+        let mut model = Model::load(include_bytes!("model/v1.json")).unwrap();
+        model.weights.out = [[0.0; WIDTH + 1]; ACTIONS.len()];
+        model.weights.out[2][WIDTH] = 0.50;
+        model.weights.out[3][WIDTH] = 0.25;
+        model.threshold = 0.5;
+        let focus = Observation {
+            kind: Kind::Interface,
+            ..Observation::default()
+        };
+        let (ranked, receipt) = rank_with_model(&[], &focus, &focus.eligible(), Some(&model));
+        assert_eq!(
+            ranked,
+            [Action::Wait, Action::Baseline, Action::Applications]
+        );
+        assert_eq!(receipt.reason, InferenceReason::LowConfidence);
+        let scores = receipt.scores.unwrap();
+        assert_eq!(scores.top_action, Action::Baseline);
+        let pair = scores.competition.unwrap();
+        assert_eq!(pair.runner_up_action, Action::Applications);
+        assert!(scores.confidence_millionths > pair.runner_up_confidence_millionths);
+        assert!(pair.runner_up_confidence_millionths > pair.wait_confidence_millionths);
+        let total = scores.confidence_millionths
+            + pair.runner_up_confidence_millionths
+            + pair.wait_confidence_millionths;
+        assert!(total.abs_diff(1_000_000) <= 1);
+    }
+
+    #[test]
     fn reports_model_wait_confidence_fallback_and_unavailable_separately() {
         let cases = probes();
         let (focus, prior) = cases[0].events.split_last().unwrap();
@@ -599,6 +641,10 @@ mod tests {
             Some("ec42f91af66e82940ade563b378bc36be6580dae858c1c338dee4925f1176fbd")
         );
         let json = serde_json::to_string(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InferenceReceipt>(&json).unwrap(),
+            receipt
+        );
         let admission = receipt.admission.as_ref().unwrap();
         assert_eq!(admission.event_cutoff_ms, Some(focus.at_ms));
         assert_eq!(admission.support, 9);

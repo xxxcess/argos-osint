@@ -128,6 +128,9 @@ impl State {
         }
         let workspace = self.suite_workspace();
         if self.venture.workspace != workspace {
+            if !self.venture.workspace.is_empty() {
+                self.cloud.clear();
+            }
             let open = self.venture.open;
             self.venture = Venture {
                 open,
@@ -166,12 +169,22 @@ impl State {
             .chain(self.venture.primary.iter())
         {
             for _ in 0..16 {
-                let Some(activity) = instance.poll_activity() else {
+                let Some(hint) = instance.poll_hint() else {
                     break;
                 };
                 if instance.workspace() != workspace {
                     continue;
                 }
+                let activity = match hint {
+                    launch::ActivityHint::Operation(activity) => activity,
+                    launch::ActivityHint::Decision(decision) => {
+                        if let Some(receipt) = crate::telemetry::bbk(decision) {
+                            self.cloud.record_decision(receipt, self.clock);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                };
                 use crate::cloud::Signal;
                 use launch::ActivityOperation;
                 let (signal, label) = match activity.operation {

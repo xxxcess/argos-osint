@@ -107,7 +107,7 @@ def build_pack(trainer, output, pack, source, *, seeds=FROZEN_FIT_SEEDS):
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("seeds must be a non-empty sequence of unique integers")
     pack.mkdir(parents=True, exist_ok=True)
-    for name in ("runner.py", "features.py", "decision_head.py"):
+    for name in ("runner.py", "features.py", "decision_head.py", "cloud_telemetry.py"):
         shutil.copyfile(NEURAL / name, pack / name)
     shutil.copyfile(output / "imitated.pt", pack / "imitated.pt")
 
@@ -150,6 +150,7 @@ def build_pack(trainer, output, pack, source, *, seeds=FROZEN_FIT_SEEDS):
             "model": "Fleetworks MoE",
             "checkpoint": CHECKPOINT_NAME,
             "checkpoint_sha256": primary["checkpoint_sha256"],
+            "cloud_telemetry_sha256": sha256(pack / "cloud_telemetry.py"),
             "checkpoint_version": CHECKPOINT_VERSION,
             "encoder_checkpoint_sha256": primary["encoder_checkpoint_sha256"],
             "training_mode_suite": "all",

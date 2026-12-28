@@ -1,10 +1,13 @@
 //! The engine owns legality, observation boundaries, action costs and randomness.
 use anyhow::{bail, ensure, Context, Result};
+use fleetworks_bbk_contracts::telemetry::Decision;
 use fleetworks_bbk_contracts::{
-    Command, Controller, DecisionSource, EventRecord, RosterEntry, Ruleset, SessionCreateRequest,
-    SessionStatus, SimulationConfig, UnitKind, RULESET_V4,
+    Command, Controller, DecisionSource, EventRecord, GameMode, RosterEntry, Ruleset,
+    SessionCreateRequest, SessionStatus, SimulationConfig, UnitKind, RULESET_V4,
 };
-use fleetworks_bbk_engine::{observed_policy, perspective, planner, Actor, GameState, Step};
+use fleetworks_bbk_engine::{
+    decision, observed_policy, perspective, planner, Actor, GameState, Step,
+};
 
 pub struct Setup {
     pub teams: [Vec<RosterEntry>; 2],
@@ -60,6 +63,15 @@ pub struct Frame {
 }
 
 pub fn transition(state: &GameState, expected: u64, input: Input) -> Result<Frame> {
+    scored_transition(state, expected, input).map(|(frame, _)| frame)
+}
+
+/// Keep ephemeral decision data outside both persisted frames and previews.
+pub fn scored_transition(
+    state: &GameState,
+    expected: u64,
+    input: Input,
+) -> Result<(Frame, Option<Decision>)> {
     ensure!(state.is_classic(), "This match is unavailable in Classic");
     ensure!(
         expected == state.revision,
@@ -73,20 +85,24 @@ pub fn transition(state: &GameState, expected: u64, input: Input) -> Result<Fram
         controller_epoch: state.controller_epoch,
         source: DecisionSource::Manual,
     };
+    let mut decision = None;
     let (command, receipt, step) = match input {
         Input::Resume => {
             ensure!(state.status == SessionStatus::Paused, "Match is not paused");
             let (state, events) = state
                 .resume(&[])
                 .map_err(|code| anyhow::anyhow!(code.message()))?;
-            return Ok(Frame {
-                state,
-                events,
-                actor: None,
-                command: None,
-                receipt: None,
-                closed: None,
-            });
+            return Ok((
+                Frame {
+                    state,
+                    events,
+                    actor: None,
+                    command: None,
+                    receipt: None,
+                    closed: None,
+                },
+                None,
+            ));
         }
         Input::Play(command) => {
             ensure!(
@@ -110,35 +126,47 @@ pub fn transition(state: &GameState, expected: u64, input: Input) -> Result<Fram
                 "This unit is under manual control"
             );
             actor.source = DecisionSource::Fallback;
-            plan(state, rules, &actor)?
+            plan(state, rules, &actor, &mut decision)?
         }
     };
-    Ok(Frame {
-        state: step.state,
-        events: step.events,
-        actor: Some(unit.id.clone()),
-        command: Some(command),
-        receipt: Some(receipt),
-        closed: step.closed.map(|turn| turn.snapshot),
-    })
+    Ok((
+        Frame {
+            state: step.state,
+            events: step.events,
+            actor: Some(unit.id.clone()),
+            command: Some(command),
+            receipt: Some(receipt),
+            closed: step.closed.map(|turn| turn.snapshot),
+        },
+        decision,
+    ))
 }
 
-fn plan(state: &GameState, rules: &Ruleset, actor: &Actor<'_>) -> Result<(Command, String, Step)> {
+fn plan(
+    state: &GameState,
+    rules: &Ruleset,
+    actor: &Actor<'_>,
+    signal: &mut Option<Decision>,
+) -> Result<(Command, String, Step)> {
     // Check candidates in order, without consulting hidden state or future RNG for scoring.
     if let Some(observation) = perspective::observe(state, actor.unit) {
-        for candidate in observed_policy::candidates(&observation) {
+        let candidates = observed_policy::candidates(&observation);
+        for (index, candidate) in candidates.iter().enumerate() {
             if let Ok(step) = state.apply(rules, actor, &candidate.command) {
                 let reason = format!("Local planner · {}", candidate.reason);
-                return Ok((candidate.command, reason, step));
+                *signal = decision::planner(GameMode::Classic, &candidates, index);
+                return Ok((candidate.command.clone(), reason, step));
             }
         }
     } else {
         let belief = perspective::belief_state(state, state.active_team);
-        for plan in planner::shortlist(&belief, rules) {
+        let plans = planner::shortlist(&belief, rules);
+        for (index, plan) in plans.iter().enumerate() {
             let Some(command) = plan.commands.first() else {
                 continue;
             };
             if let Ok(step) = state.apply(rules, actor, command) {
+                *signal = decision::legacy(&plans, index);
                 return Ok((
                     command.clone(),
                     format!("Local planner · {}", plan.summary()),

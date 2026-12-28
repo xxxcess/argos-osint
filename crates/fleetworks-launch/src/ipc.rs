@@ -1,5 +1,5 @@
 mod activity;
-pub use activity::{Activity, ActivityOperation};
+pub use activity::{report_training_decision, Activity, ActivityHint, ActivityOperation};
 
 use super::{
     data_dir, development, private_dir, registry, software, verified_entry, Action, Intent, Product,
@@ -134,6 +134,12 @@ impl Instance {
     /// Receive at most one display hint for this Venture workspace, without waiting.
     pub fn poll_activity(&self) -> Option<Activity> {
         self.activity.poll()
+    }
+    pub fn report_decision(&self, decision: fleetworks_bbk_contracts::telemetry::Decision) {
+        self.activity.report(decision);
+    }
+    pub fn poll_hint(&self) -> Option<ActivityHint> {
+        self.activity.poll_hint()
     }
     pub fn poll(&self) -> Option<Intent> {
         self.poll_if(|_| true)

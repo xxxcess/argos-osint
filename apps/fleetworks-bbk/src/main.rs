@@ -201,7 +201,11 @@ impl State {
         if let (Some(instance), Input::Plan) = (&self.instance, &input) {
             instance.report_activity(ActivityOperation::BbkPlanning);
         }
-        let result = self.store()?.submit(id, revision, input);
+        let authorized = self.planner().is_some_and(|p| {
+            p.frame.state.revision == revision
+                && self.observer.as_deref() == p.frame.state.active_unit.as_deref()
+        });
+        let result = self.store()?.submit_recorded(id, revision, input);
         if let Some(instance) = &self.instance {
             instance.report_activity(if result.is_ok() {
                 ActivityOperation::BbkCommitted
@@ -209,7 +213,9 @@ impl State {
                 ActivityOperation::BbkRejected
             });
         }
-        result?;
+        if let (true, Some(instance), Some(decision)) = (authorized, &self.instance, result?) {
+            instance.report_decision(decision);
+        }
         // The final command may have just made this match read-only.
         let latest = self.store()?.load(id, None)?;
         self.present(latest, false);

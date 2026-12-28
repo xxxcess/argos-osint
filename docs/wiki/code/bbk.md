@@ -98,6 +98,59 @@ Toggle **Auto pilot** per unit during setup. The companion reports its startup c
 
 The deterministic planner is the training and evaluation baseline. The companion also uses it for legacy rulesets and as a fallback when the model cannot score a V4 decision. Auto pilot runs independently of the Inbox Assistant.
 
+### Local decision activity in Venture
+
+With both apps open in the same workspace, Venture can display a comparison
+from the standalone Classic planner. BBK sends this only after the saved
+move commits and only for the active planner's authorized perspective.
+The display compares the top two proposals or, if the first failed a legal
+check, the original leader and the accepted choice. A tie records the
+planner's deterministic tie-break. A single ranking supplies one pair of
+scores. A legal fallback keeps the original scores and identifies the
+changed choice without assigning a new score. Single-option decisions,
+manual actions, previews and replay supply no planner comparison.
+
+The local notification carries the mode, two action or route categories,
+bounded numeric scores when available, the selected side of the pair,
+an earlier preference when available and a reason category. Two routes
+can have the same category. The channel excludes command text, target
+names, coordinates, identifiers, board snapshots and private receipts.
+The comparison stays out of saved games. Delivery is best effort, so a
+busy or closed viewer can miss events. BBK works independently.
+
+For a local Rust trainer run on Linux or macOS, opt in by setting
+`FLEETWORKS_CLOUD_WORKSPACE` to the workspace ID used by the listening
+Venture instance. Omit the variable to leave training activity off.
+For example, with a built trainer on the path and the workspace ID
+in `WORKSPACE_ID`, these commands exercise the three V4 objectives,
+the Rust graph readout and both Discovery V2 teacher and control runs.
+
+```sh
+(
+  export FLEETWORKS_CLOUD_WORKSPACE="$WORKSPACE_ID"
+  bbk-trainer neural-training --mode-suite all --games 3 --seed 42 >/dev/null
+  bbk-trainer benchmark-policy --training-games 1 --pairs 2 --seed 42 >/dev/null
+  bbk-trainer discovery-v2-training --games 4 --budget 8 --seed 42 >/dev/null
+  bbk-trainer discovery-v2-benchmark --games 4 --budget 8 --seed 42 >/dev/null
+)
+```
+
+The display uses each policy's own units. The planner reports heuristic
+points, the Rust graph readout reports logits and the V2 route comparison
+uses negative remaining distance to a goal selected from the observed
+map. A random choice has no measured ranking. Hidden target placement
+and privileged training features stay outside the activity channel.
+Trainer stdout retains its usual reports or training examples.
+
+The same opt-in applies to local neural workers and the Kingdoms and
+Infiltration evaluation scripts. In the two labs, independent gates can
+stop or wait without comparing a probe logit against a gate probability.
+Hybrid runs can report a normalized neural rank followed by a blended
+score for the same pair. These are different units. Compare the ordering
+within each pass. A tie in the first pass supplies no initial preference.
+Training scenarios, oracle labels and outcomes are excluded from the
+packet. Run latency benchmarks with the display disabled.
+
 ### Install, verify, or remove the local MoE pack
 
 The neural comparison workflow produces the `workstation-models` artifact and benchmarks its Fleetworks MoE checkpoint against the Planner. Use an extracted artifact from the companion’s full source revision and the trusted SHA-256 of that artifact’s `SHA256SUMS`. Prepare a local Python virtual environment with CPU PyTorch before starting. [Neural comparison workflow](../../../.github/workflows/bbk-neural.yml)

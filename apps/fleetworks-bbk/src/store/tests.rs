@@ -120,6 +120,32 @@ fn recording_gaps_corrupt_heads_and_unreadable_files_are_preserved() -> Result<(
 }
 
 #[test]
+fn only_committed_planner_choices_return_an_ephemeral_comparison() -> Result<()> {
+    use fleetworks_bbk_contracts::telemetry::Mode;
+
+    let mut store = memory()?;
+    let setup = Setup {
+        teams: Team::BOTH.map(|_| vec![RosterEntry::new(UnitKind::Knight, true)]),
+    };
+    store.insert("planner", &setup.start(42)?)?;
+    let signal = store.submit_recorded("planner", 1, Input::Plan)?.unwrap();
+    assert_eq!(signal.mode, Mode::Classic);
+    assert!(signal.is_valid());
+    let frame = store.load("planner", None)?;
+    assert_eq!(
+        signal.options[usize::from(signal.winner)],
+        fleetworks_bbk_engine::decision::choice(frame.frame.command.as_ref().unwrap())
+    );
+    assert!(frame.project(None)?.2.is_none());
+    assert!(store.submit_recorded("planner", 1, Input::Plan).is_err());
+    let manual = store.start(&Setup::new(false))?;
+    assert!(store
+        .submit_recorded(&manual, 1, Input::Play(Command::EndTurn))?
+        .is_none());
+    Ok(())
+}
+
+#[test]
 fn planner_receipts_are_scoped_and_record_the_actual_fallback() -> Result<()> {
     let mut store = memory()?;
     let mut setup = Setup::new(true);

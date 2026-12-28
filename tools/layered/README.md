@@ -2,6 +2,8 @@
 
 Local CPU evaluation for Dataset Studio, Fleetworks Vigil and BBK. These are isolated experiment adapters with domain-specific weights. They have no production registration, installation, telemetry collection, model activation, external inference or alert authority. The repository's runtime models are not replaced.
 
+See the [learned topology study](topology.md) for the opening survey, conditional graph experiments and transfer results.
+
 See the [five-primitive parallel experiment](parallel.md) for paired trials, scheduling checks and bundled-model controls.
 
 ## Decision path

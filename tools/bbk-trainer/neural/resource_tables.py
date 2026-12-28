@@ -33,32 +33,35 @@ def sources():
     yield "seattle_25mm", w.precipitation.to_numpy(), 30, (wind, narrow)
 
 
-def cues(ids, observed, block, side):
+def cues(ids, observed, block, side, *, features=True):
     """Observed positive neighbors, block evidence, support and proxy strength."""
     groups = np.arange(len(observed)) // block
-    good = np.bincount(groups, weights=observed == 1)[groups[ids]]
-    seen = np.bincount(groups, weights=observed >= 0)[groups[ids]]
-    density = good / (1 + seen)
+    selected = groups[ids]
     near = np.zeros(len(ids))
     for offset in (-3, -2, -1, 1, 2, 3):
         j = (ids + offset).clip(0, len(observed) - 1)
         near = np.maximum(
-            near, ((observed[j] == 1) & (groups[j] == groups[ids])) / abs(offset)
+            near, ((observed[j] == 1) & (groups[j] == selected)) / abs(offset)
         )
+    if side is not None:
+        wind, narrow = side
+        signal = wind[ids]
+        dev = narrow[ids]
+        cheap = 0.5 * signal + 0.3 * dev + 0.2 * near
+        if not features:
+            return cheap, None
+    good = np.bincount(groups, weights=observed == 1)[selected]
+    seen = np.bincount(groups, weights=observed >= 0)[selected]
+    density = good / (1 + seen)
     if side is None:
+        cheap = 0.65 * near + 0.35 * density
+        if not features:
+            return cheap, None
         signal = np.maximum(near, density)
         dev = signal
         link = near
     else:
-        wind, narrow = side
-        signal = wind[ids]
-        dev = narrow[ids]
         link = signal * dev
-    cheap = (
-        0.5 * signal + 0.3 * dev + 0.2 * near
-        if side is not None
-        else 0.65 * near + 0.35 * density
-    )
     support = seen / (1 + seen)
     return cheap, np.column_stack(
         (
@@ -126,7 +129,7 @@ def sample(values, block, side, arm, seed, model):
             explore = round(0.2 * need) if end == hold else 0
             focus = need - explore
             if focus:
-                scores, _ = cues(ids, mask, block, side)
+                scores, _ = cues(ids, mask, block, side, features=False)
                 screens += len(ids)
                 probe(ids[np.argsort(-scores, kind="stable")[:focus]])
             if explore:
@@ -145,7 +148,7 @@ def sample(values, block, side, arm, seed, model):
                 reserve = needed
             focus = needed - reserve
             if focus:
-                scores, x = cues(ids, mask, block, side)
+                scores, x = cues(ids, mask, block, side, features=arm == "shared")
                 screens += len(ids)
                 if arm == "shared":
                     scores = model.score(x)

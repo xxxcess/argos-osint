@@ -35,6 +35,12 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(sustained([0.0, 0.0, 0.0, 10.0]), 0)
         self.assertEqual(sustained([-2.0, -2.0, -2.0, -2.0]), -1)
 
+    def test_quadratic_weight_order(self):
+        x = np.arange(24, dtype=float).reshape(3, 8) / 24
+        expected = [[*row, *(row[i] * row[j] for i in range(8) for j in range(i, 8))]
+                    for row in x]
+        np.testing.assert_array_equal(Allocator.expand(x, True), expected)
+
     def test_split_and_io(self):
         with self.assertRaises(ValueError):
             Allocator.fit(cases("heldout", 400, 1))
@@ -71,6 +77,18 @@ class ResourceTests(unittest.TestCase):
 
 
 class ProtectedSampleTests(unittest.TestCase):
+    def test_screen_only_preserves_order_and_ties(self):
+        from resource_tables import cues
+
+        observed = np.array([-1, 1, 0, -1, -1, 0, 1, -1], dtype=np.int8)
+        ids = np.array([7, 0, 4, 3])
+        for side in (None, (np.ones(8), np.zeros(8))):
+            full, features = cues(ids, observed, 4, side)
+            scores, skipped = cues(ids, observed, 4, side, features=False)
+            np.testing.assert_array_equal(scores, full)
+            self.assertEqual(features.shape, (4, 8))
+            self.assertIsNone(skipped)
+
     def test_budget_and_sentinel_retention(self):
         from resource_tables import sample
 

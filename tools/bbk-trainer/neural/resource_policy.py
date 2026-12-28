@@ -61,6 +61,10 @@ class Memory:
         return m
 
 
+# Fixed quadratic terms in the serialized eight-cue weight order.
+_PAIR_I, _PAIR_J = np.triu_indices(8)
+
+
 class Allocator:
     """Model fit to two simulator domains. Does not read private outcomes at inference."""
 
@@ -91,8 +95,7 @@ class Allocator:
             raise ValueError("eight normalized public cues required")
         if not nonlinear:
             return x
-        i, j = np.triu_indices(8)
-        return np.column_stack([x, x[:, i] * x[:, j]])
+        return np.column_stack([x, x[:, _PAIR_I] * x[:, _PAIR_J]])
 
     def save(self, path):
         Path(path).write_text(

@@ -64,6 +64,19 @@ class NightlyRelease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publisher.inventory(self.root, self.version, self.sha, target)
 
+    def test_inventory_hashes_the_final_partial_block(self):
+        payload = bytes(range(256)) * 4096 + b"tail"
+        self.path.write_bytes(payload)
+        data, _ = publisher.inventory(self.root, self.version, self.sha, self.target)
+        package = data["packages"][0]
+        self.assertEqual(package["bytes"], len(payload))
+        self.assertEqual(package["sha256"], hashlib.sha256(payload).hexdigest())
+        with self.path.open("r+b") as installer:
+            installer.seek(-1, os.SEEK_END)
+            installer.write(b"!")
+        changed, _ = publisher.inventory(self.root, self.version, self.sha, self.target)
+        self.assertNotEqual(changed["packages"][0]["sha256"], package["sha256"])
+
     def test_native_receipt_is_checked_before_upload(self):
         meta = self.root / f"nightly-{self.target}.json"
         meta.write_text(json.dumps(dict(profile="nightly-suite", channel="nightly", version=self.version,

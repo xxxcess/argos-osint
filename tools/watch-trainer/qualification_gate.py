@@ -68,39 +68,48 @@ def calibrate_gate(panels):
             g=(kinds==kind)&multi
             if not np.any(g):
                 continue
-            mg=miss_group[g];ug=unnecessary_group[g]
-            for ti,t in enumerate(GRID):
-                choose = np.where(score[g]>=t,rank[g],WAIT)
-                incorrect=~accepted[g][np.arange(g.sum()),choose]
-                misses=(choose==WAIT)&mg
-                unnecessary=(choose!=WAIT)&ug
-                counts[ki,ti,pi] = [
-                    misses.sum(),unnecessary.sum(),(incorrect&~misses&~unnecessary).sum(),incorrect.sum()
-                ]
+            # Each row either uses its fixed eligible rank or waits. Gather
+            # accepted outcomes once, then compare all cutoffs together.
+            rows = np.flatnonzero(g)
+            act = score[rows, None] >= GRID
+            incorrect = ~np.where(act, accepted[rows, rank[rows], None],
+                                  accepted[rows, WAIT, None])
+            misses = ~act & miss_group[rows, None]
+            unnecessary = act & unnecessary_group[rows, None]
+            counts[ki, :, pi] = np.stack([
+                misses.sum(axis=0), unnecessary.sum(axis=0),
+                (incorrect & ~misses & ~unnecessary).sum(axis=0), incorrect.sum(axis=0)
+            ], axis=1)
     if np.any(denom<=0):
         raise ValueError("calibration panels require both WAIT and non-WAIT controls")
-    def objective(indices):
-        m=counts[np.arange(len(KINDS)),indices].sum(axis=0)
-        load = np.maximum(m[:,0]/denom[:,0]/MISS_CEILING,
-                          m[:,1]/denom[:,1]/UNNECESSARY_CEILING).max()
-        violation = max(0., load-1.)
-        return (float(violation), float(load), float((m[:,3]/denom[:,2]).mean()),
-                float((m[:,1]/denom[:,1]).mean()), -int(np.sum(indices)))
-    finalists=[]
-    for start in (24,49,74,94):
-        idx=np.full(len(KINDS),start)
+
+    def objectives(totals, index_sums):
+        # Axis 0 enumerates trials, axis 1 calibration panels. Retain the
+        # original lexicographic order, including the deferral tie-break.
+        load = np.maximum(totals[:, :, 0] / denom[:, 0] / MISS_CEILING,
+                          totals[:, :, 1] / denom[:, 1] / UNNECESSARY_CEILING).max(axis=1)
+        error = (totals[:, :, 3] / denom[:, 2]).mean(axis=1)
+        deferral = (totals[:, :, 1] / denom[:, 1]).mean(axis=1)
+        return list(zip(np.maximum(0., load - 1.).tolist(), load.tolist(),
+                        error.tolist(), deferral.tolist(), (-index_sums).tolist(), strict=True))
+
+    kinds_idx = np.arange(len(KINDS))
+    grid_idx = np.arange(len(GRID))
+    finalists = []
+    for start in (24, 49, 74, 94):
+        idx = np.full(len(KINDS), start)
         for _ in range(8):
-            before=idx.copy()
-            for k in range(len(KINDS)):
-                options=[]
-                for j in range(len(GRID)):
-                    trial=idx.copy()
-                    trial[k]=j
-                    options.append((objective(trial),j))
-                idx[k]=min(options)[1]
-            if np.array_equal(idx,before):
+            before = idx.copy()
+            for k in kinds_idx:
+                # Sweep one coordinate at a time. Other kinds' integer counts
+                # are fixed across the grid, but change after each winner.
+                other = counts[kinds_idx, idx].sum(axis=0) - counts[k, idx[k]]
+                options = objectives(other + counts[k], idx.sum() - idx[k] + grid_idx)
+                idx[k] = min(range(len(GRID)), key=options.__getitem__)
+            if np.array_equal(idx, before):
                 break
-        finalists.append((objective(idx),tuple(idx.tolist())))
+        # The final coordinate was swept with all other winners in place.
+        finalists.append((options[idx[-1]], tuple(idx.tolist())))
     objective_value,idx=min(finalists)
     totals=counts[np.arange(len(KINDS)),np.array(idx)].sum(axis=0)
     return dict(thresholds=dict(zip(KINDS,GRID[list(idx)].tolist(),strict=True)),

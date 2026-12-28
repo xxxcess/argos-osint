@@ -32,10 +32,8 @@ def inventory(root, value, source, target):
     path = root / f"Venture-{value}-{target}.{TARGETS[target]}"
     if root.is_symlink() or not path.is_file() or path.is_symlink() or not path.stat().st_size:
         raise ValueError(f"Missing {path.name}")
-    digest = hashlib.sha256()
     with path.open("rb") as file:
-        for block in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(block)
+        digest = hashlib.file_digest(file, "sha256")
     package = dict(target=target, name=path.name, bytes=path.stat().st_size, sha256=digest.hexdigest())
     return dict(format=1, channel="nightly", version=value, revision=source, packages=[package]), path
 

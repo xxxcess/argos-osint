@@ -7,6 +7,8 @@ mod neural;
 mod sound;
 mod store;
 mod studio_summary;
+mod tactics;
+mod tournament;
 mod view;
 
 use std::path::Path;
@@ -362,6 +364,9 @@ fn main() -> Result<()> {
         return health_check();
     }
     if let [option, workspace, offset] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        if option == "--benchmark-classic" {
+            return tournament::run(workspace.parse()?, offset.parse()?);
+        }
         if option == "--studio-summary" {
             return studio_summary::export(workspace, offset.parse()?);
         }

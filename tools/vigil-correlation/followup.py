@@ -51,7 +51,9 @@ def frozen_heads(model,training,seed):
     neg=int(valid.sum())-pos
     weight=torch.tensor(float(min(12,max(1,neg/max(1,pos)))))
     rng=np.random.default_rng(seed+841000)
-    optimizer=torch.optim.AdamW(trainable,lr=.002,weight_decay=.0001)
+    optimizer=torch.optim.AdamW(trainable,lr=.005,weight_decay=.01)
+    total_head_updates=3*((len(training['y'])+core.BATCH-1)//core.BATCH)
+    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=max(1,total_head_updates),eta_min=.0003)
     updates=0
     t=time.perf_counter()
     final.train()
@@ -67,7 +69,7 @@ def frozen_heads(model,training,seed):
             assert torch.isfinite(loss)
             optimizer.zero_grad(set_to_none=True);loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable,5.,error_if_nonfinite=True)
-            optimizer.step();updates+=1
+            optimizer.step();scheduler.step();updates+=1
     for k,v in before.items():
         torch.testing.assert_close(final.state_dict()[k],v,atol=0,rtol=0)
     return final,dict(width=model.hidden,parameters=core.count(final),weight_bytes=core.count(final)*4,

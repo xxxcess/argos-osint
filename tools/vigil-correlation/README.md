@@ -9,12 +9,11 @@ BBK mode or production checkpoint is involved.
 
 A: deterministic observed-data rule, including typed attribution and event-time
 comparison. Tune its two salience thresholds on independent calibration only.
-B: relational GNN, pool per-frame nodes and mean over time.
-C: same GNN with a shared per-node GRU tracking persistent entity slots before
-pooling. A missing node retains history but contributes no current evidence.
-D: C plus masked attention pooling over valid time states.
-E: D plus separately supervised domain-anomaly and evidence-node heads.
-All graph arms have a small MLP primary six-class correlation head.
+B: two-hop shared-weight relational GNN with coverage-aware node pooling (`mean`, `max`, and observed node fraction) and masked temporal `mean`+`max` pooling.
+C: same 2-hop R-GNN with a shared per-node GRU tracking persistent entity slots plus a permutation-invariant persistent entity-trajectory readout (`final`, `peak`, `mean`, and per-entity observation fraction pooled with `mean` and `max`). A missing node retains history but contributes no current evidence.
+D: C plus 4-head masked temporal attention pooling over valid time states.
+E: D plus separately supervised domain-anomaly and evidence-node heads (the evidence head also reads each entity's persistent final trajectory state).
+All graph arms have a LayerNorm fusion layer and linear primary six-class correlation head.
 The auxiliary heads are not fed ground-truth labels at inference. Losses include
 masked BCE (0.30 domain; 0.20 evidence); unknown domains and absent nodes
 contribute no auxiliary target. Evidence labels mark supporting synthetic
@@ -26,7 +25,9 @@ E(24)'s parameter count as capacity sensitivity arms. This is not perfect
 parameter matching. Recurrence tracks consistently scoped observed entities,
 with no raw identifiers or identity as a feature. All learned arms use identical
 seeds, training session budget, shuffle schedule, 10 epochs, 128 sessions/batch,
-480 AdamW updates, inverse-square-root training-class weights and CPU threads.
+480 cosine-annealed AdamW updates (`lr 0.005 -> 0.0003`, `weight_decay 0.01`),
+final-3-epoch SWA, inverse-square-root training-class weights with mild label
+smoothing (`0.03`), and single CPU thread.
 No hyperparameter search after held-out evaluation. Five seeds; A repeats its
 deterministic outputs for paired reporting and timing (no model fitting).
 

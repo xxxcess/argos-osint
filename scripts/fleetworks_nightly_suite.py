@@ -166,6 +166,24 @@ def verify_installed(bundle, receipt):
     candidate._validate_extracted_inbox_pack(bundle, receipt["inbox_qa_pack"], receipt["target"])
     exe = bundle / ("Contents/MacOS" if mac else "bin") / candidate.NATIVE_BINARY
     subprocess.run([exe, "--version"], check=True, timeout=30)
+    if os.environ.get("VENTURE_MODEL_REPLAY"):
+        verify_installed_models(bundle, receipt)
+
+
+def verify_installed_models(bundle, receipt):
+    """Run offline checks against the mounted DMG or unpacked Linux installer."""
+    target = receipt["target"]
+    resources = Path(candidate._inbox_pack_path(target)).parent
+    for model, source in candidate.COMPILED_MODELS.items():
+        if candidate.sha256(bundle / resources / candidate.MODEL_RESOURCES[model]) != candidate.sha256(source):
+            raise ValueError(f"Unexpected installed {model} model")
+    manifest_digest = receipt["files"][candidate.embedded_manifest_path(target)]["sha256"]
+    command = [sys.executable, "-B", str(candidate.ROOT / "tools/watch-trainer/qualify_native_replay.py"),
+               "--bundle", str(bundle), "--target", target, "--manifest-sha256", manifest_digest]
+    report = json.loads(subprocess.check_output(command, timeout=180))
+    if report["revision"] != receipt["revision"] or report["runtime"]["debug_assertions"]:
+        raise ValueError("Vigil replay requires the packaged release revision")
+    print("Installed model verification", json.dumps(report, sort_keys=True), flush=True)
 
 
 def stage_workstation(bundle, target, revision, pack_dir):

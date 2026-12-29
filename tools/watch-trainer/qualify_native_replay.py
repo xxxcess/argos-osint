@@ -33,7 +33,7 @@ def qualify(bundle, target, manifest_sha256):
         raise ValueError("Unexpected native package format or target")
     linux = target in candidate.LINUX_NATIVE_TARGETS
     companion_relative = f"{'bin' if linux else 'Contents/MacOS'}/{candidate.COMPANION_BINARY}"
-    resource_relative = (Path(candidate.embedded_manifest_path(target)).parent
+    resource_relative = (Path(candidate._inbox_pack_path(target)).parent
                          / candidate.MODEL_RESOURCES["vigil"]).as_posix()
     companion = manifest["companion"]
     model = manifest["model_assets"]["vigil"]
@@ -76,8 +76,8 @@ def qualify(bundle, target, manifest_sha256):
         "schema": "fleetworks-vigil-packaged-replay-v1",
         "target": target,
         "revision": manifest["revision"],
-        "run_id": manifest["run_id"],
-        "run_attempt": manifest["run_attempt"],
+        "run_id": manifest.get("run_id"),
+        "run_attempt": manifest.get("run_attempt"),
         "manifest_sha256": manifest_sha256,
         "companion_sha256": binary_digest,
         "reference_sha256": replay_digest,

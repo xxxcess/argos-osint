@@ -2448,6 +2448,7 @@ mod tests {
                 plan_rejection: None,
                 observation: None,
                 score: None,
+                distilled_upper_bound: None,
             });
             diagnostics.record_score(id, Some(score), 0., eligible, "fixture");
         }

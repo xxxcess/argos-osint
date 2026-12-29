@@ -604,6 +604,7 @@ fn paired_games(
                     replay: (benchmark_neural && config.mode == GameMode::Classic)
                         .then(|| ReplayTranscript::new(&setup, &start, &initial_events)),
                     critic_for: centralized_critic.then_some(gnn_seat),
+                    ranked_elsewhere: Team::BOTH.map(|team| team == gnn_seat || learned_opponent),
                 },
                 |critic, observation, candidates, forced| {
                     if observation.unit.team == gnn_seat {
@@ -913,6 +914,8 @@ impl<'a> ReplayTranscript<'a> {
 struct DecisionChecks<'a> {
     replay: Option<ReplayTranscript<'a>>,
     critic_for: Option<Team>,
+    // GNN and Python workers report their own comparisons, once per decision.
+    ranked_elsewhere: [bool; 2],
 }
 
 fn play(
@@ -932,6 +935,7 @@ fn play(
     let DecisionChecks {
         mut replay,
         critic_for,
+        ranked_elsewhere,
     } = checks;
     let mut actions_this_turn = 0;
     let mut completed_turns = 0;
@@ -996,6 +1000,13 @@ fn play(
                     reason.message(),
                 )
             })?;
+        if !ranked_elsewhere[observation.unit.team.index()] && !forced {
+            crate::telemetry::report(crate::bbk::decision::planner(
+                config.mode,
+                choices,
+                selected,
+            ));
+        }
         let closed_turn = step.closed.is_some();
         let next_observation = perspective::observe(&step.state, &unit.id)
             .context("actor has no post-action observation")?;

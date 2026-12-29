@@ -24,6 +24,14 @@ from features import (
 )
 
 
+# Legacy workstation packs copy the runner without the trainer publisher.
+# Do not search the system environment for a replacement in those packs.
+if Path(__file__).with_name("cloud_telemetry.py").is_file():
+    import cloud_telemetry
+else:
+    cloud_telemetry = None
+
+
 COMBINED_VARIANT = "cnn-gnn-gru-tcn"
 VARIANTS = ("cnn-gnn", "cnn-gnn-gru", "cnn-gnn-tcn", COMBINED_VARIANT)
 CHECKPOINT_VERSION = 1
@@ -52,6 +60,7 @@ class LiveGame:
     memory: dict[str, TemporalState] = field(default_factory=dict)
     pending: tuple[int, str, TemporalState | None] | None = None
     committed_revision: int | None = None
+    pending_choice: tuple[dict, list[float], int] | None = None
 
     def commit(self, revision):
         if self.pending is None or self.pending[0] != revision:
@@ -61,6 +70,11 @@ class LiveGame:
             self.memory[unit] = state
         self.pending = None
         self.committed_revision = revision
+        # A rejected, superseded or reset proposal never becomes a played action.
+        choice, self.pending_choice = self.pending_choice, None
+        if choice is not None and cloud_telemetry is not None and cloud_telemetry.enabled():
+            row, logits, selected = choice
+            cloud_telemetry.board(row, logits, selected, greedy=selected)
         return True
 
 
@@ -428,9 +442,23 @@ def serve(args):
                     log_probs = F.log_softmax(logits[0] / ROLLOUT_TEMPERATURE, dim=-1)
                     selected = torch.multinomial(log_probs.exp(), 1, generator=sampler).item()
                     reply = {"selected": selected, "log_probability": log_probs[selected].item()}
+            pending_choice = None
+            if (len(row["actions"]) > 1 and not row.get("forced")
+                    and cloud_telemetry is not None and cloud_telemetry.enabled()):
+                legal = logits[0, :len(row["actions"])]
+                selected = reply["selected"]
+                if session is None:
+                    cloud_telemetry.board(row, legal.tolist(), selected, greedy=legal.argmax().item(),
+                                          basis="Exploration" if sampler is not None else "Neural")
+                else:
+                    # Hold only action kinds and mode alongside scores until commit.
+                    public = {"observation": {"board": {"mode": row["observation"]["board"]["mode"]}},
+                              "actions": [{"kind": a["kind"]} for a in row["actions"]]}
+                    pending_choice = public, legal.tolist(), selected
             if session is not None:
                 # Product observations enter history only after the engine accepts the action.
                 session.pending = revision, unit, state
+                session.pending_choice = pending_choice
             elif state is not None:
                 memory[unit] = state
             print(json.dumps(reply, allow_nan=False), flush=True)

@@ -21,6 +21,7 @@ mod report;
 #[allow(dead_code)]
 mod sampled;
 mod simulation;
+mod telemetry;
 
 use std::fs;
 use std::io;

@@ -2,6 +2,7 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
+use fleetworks_bbk_contracts::telemetry::Decision;
 use fleetworks_bbk_contracts::{
     AutopilotAvailability, EventRecord, Ruleset, SessionStatus, SessionView,
 };
@@ -243,6 +244,16 @@ impl Store {
     }
 
     pub fn submit(&mut self, id: &str, expected: u64, input: Input) -> Result<()> {
+        self.submit_recorded(id, expected, input).map(|_| ())
+    }
+
+    /// Return an optional planner comparison only after a successful commit.
+    pub fn submit_recorded(
+        &mut self,
+        id: &str,
+        expected: u64,
+        input: Input,
+    ) -> Result<Option<Decision>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -260,7 +271,7 @@ impl Store {
             "Stale move. Resume the latest saved position."
         );
         let before = read(&tx, id, expected)?;
-        let next = game::transition(&before.state, expected, input)?;
+        let (next, decision) = game::scored_transition(&before.state, expected, input)?;
         write(&tx, id, &next)?;
         let changed = tx.execute(
             "UPDATE matches SET head=?1, resumable=?2 WHERE id=?3 AND head=?4",
@@ -273,7 +284,7 @@ impl Store {
         )?;
         ensure!(changed == 1, "Position changed while saving");
         tx.commit()?;
-        Ok(())
+        Ok(decision)
     }
 }
 

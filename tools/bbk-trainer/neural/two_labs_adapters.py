@@ -439,7 +439,7 @@ def _train_epoch(model, trajectories, optimizer, *, seed, batch_size=16, stop_we
 
 
 def pick_adapter_action(model, candidates, history, state, frame_fn, backbone, *,
-                        reset_memory=False, step_cache=None, cache_key=None):
+                        reset_memory=False, step_cache=None, cache_key=None, scores_out=None):
     feats, legal, fb = prepare_step(
         candidates, history, frame_fn, backbone, cache=step_cache, cache_key=cache_key
     )
@@ -451,6 +451,8 @@ def pick_adapter_action(model, candidates, history, state, frame_fn, backbone, *
         legal_scores = logits[0, :len(candidates)]
         if not torch.isfinite(legal_scores).all():
             raise ValueError("nonfinite adapter policy score")
+        if scores_out is not None:
+            scores_out.update(zip((c.action_id for c in candidates), legal_scores.tolist(), strict=True))
         return candidates[int(legal_scores.argmax())].action_id, next_state
 
 

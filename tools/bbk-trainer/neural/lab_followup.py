@@ -5,6 +5,7 @@ No production routing, native collection, worker ABI or packaged weights are
 changed. The prior experiment is reproduced as part of the calling workflow,
 then its freshly fitted semantic checkpoint is exercised on fresh paired seeds.
 """
+import cloud_telemetry
 import argparse
 from dataclasses import replace
 import hashlib
@@ -105,10 +106,17 @@ def moe_scores(model, candidates, history, state, domain, memory):
         return {c.action_id: float(v) for c,v in zip(candidates, legal)}, state
 
 
-def choose(policy, domain, model, auxiliary, forecast, candidates, history, state):
+def choose(policy, domain, model, auxiliary, forecast, candidates, history, state, *, trace=None):
     """Decision interface intentionally receives only the public observation."""
     by_id = {c.action_id:c for c in candidates}
     probes = {a:c for a,c in by_id.items() if a not in (STOP, WAIT)}
+    def select(scores, gate=None, *, prior=None, basis="Neural"):
+        if trace is not None:
+            trace.update(scores=scores, prior=prior, basis="Threshold" if gate is not None else basis)
+        return (gate if gate is not None else argmax(scores)), state
+
+    if trace is not None:
+        trace.update(basis="Threshold" if probes else "Objective")
     if not probes:
         return (WAIT if WAIT in by_id else STOP), state
     if policy == "plain_probability_guarded":
@@ -117,7 +125,7 @@ def choose(policy, domain, model, auxiliary, forecast, candidates, history, stat
         if set(scores) != set(probes):
             raise ValueError("candidate score support differs from legal probes")
         gated = shared_gate(domain, candidates, history, auxiliary, pred=pred)
-        return (gated if gated is not None else argmax(scores)), state
+        return select(scores, gated)
     raw_stop = policy in ("semantic_independent_stop_raw", "combined_raw")
     calibrated_stop = policy in ("semantic_independent_stop", "combined_calibrated")
     need_aux = raw_stop or calibrated_stop or "probability" in policy or policy in (
@@ -136,7 +144,7 @@ def choose(policy, domain, model, auxiliary, forecast, candidates, history, stat
         if policy.startswith("semantic_"):
             # Same legal non-stop shortlist, same weights. The separate stop
             # head is the only difference between the independent-stop arms.
-            return argmax({a:v for a,v in logits.items() if a!=STOP}), state
+            return select({a:v for a,v in logits.items() if a!=STOP})
         neural = rank01({a:logits[a] for a in probes})
 
     # Fixed-budget ranking arms use the identical WAIT rule except the
@@ -144,20 +152,20 @@ def choose(policy, domain, model, auxiliary, forecast, candidates, history, stat
     cue_scores = {a:cue(domain,c) for a,c in probes.items()}
     wait_rule = WAIT in by_id and max(cue_scores.values()) < FIXED_WAIT_CUE
     if policy == "cues_budget":
-        return (WAIT if wait_rule else argmax(cue_scores)), state
+        return select(cue_scores, WAIT if wait_rule else None, basis="Objective")
     if policy == "hybrid_cue_budget":
         fused = {a:MOE_WEIGHT*neural[a]+(1-MOE_WEIGHT)*cue_scores[a] for a in probes}
-        return (WAIT if wait_rule else argmax(fused)), state
+        return select(fused, WAIT if wait_rule else None, prior=neural, basis="CueFusion")
     if policy in ("plain_probability_budget","graph_probability_budget"):
         key = "plain_calibrated" if policy.startswith("plain") else "graph_calibrated"
-        return (WAIT if wait_rule else argmax(pred[key])), state
+        return select(pred[key], WAIT if wait_rule else None)
 
     probability_key = "plain_calibrated" if policy=="hybrid_plain_budget" else (
         "graph_raw" if policy=="combined_raw" else "graph_calibrated")
     prob = pred[probability_key]
     if policy in ("hybrid_plain_budget","hybrid_graph_budget"):
         fused = {a:MOE_WEIGHT*neural[a]+(1-MOE_WEIGHT)*prob[a] for a in probes}
-        return (WAIT if wait_rule else argmax(fused)), state
+        return select(fused, WAIT if wait_rule else None, prior=neural, basis="ProbabilityFusion")
     if policy not in ("information_gain_budget","combined_raw","combined_calibrated"):
         raise ValueError(f"unknown policy {policy}")
     look = forecast.score(domain, candidates, history, prob)
@@ -168,7 +176,7 @@ def choose(policy, domain, model, auxiliary, forecast, candidates, history, stat
              + .05*min(1.,look[a]["peer_information_gain"]) for a in probes}
     if WAIT in by_id:
         fused[WAIT] = .50*look[WAIT]["arrival_opportunity"] + .10*look[WAIT]["expected_next"]
-    return argmax(fused), state
+    return select(fused, prior=neural, basis="ForecastFusion")
 
 
 def run_policy(scenario, policy, original, semantic, auxiliary, forecast):
@@ -179,12 +187,15 @@ def run_policy(scenario, policy, original, semantic, auxiliary, forecast):
     history, state, latency, decisions = [], None, [], []
     while not episode.done:
         candidates=episode.observe()
+        trace = {} if cloud_telemetry.enabled() else None
         start=time.process_time_ns()
-        action,state=choose(policy,scenario.domain,semantic,auxiliary,forecast,candidates,history,state)
+        action,state=choose(policy,scenario.domain,semantic,auxiliary,forecast,candidates,history,state,trace=trace)
         latency.append((time.process_time_ns()-start)/1e6)
         if action not in {c.action_id for c in candidates}:
             raise ValueError("policy returned unavailable action")
         result=episode.step(action)
+        if trace is not None:
+            cloud_telemetry.lab(scenario.domain, candidates, action, **trace)
         history.append((action,bool(result.hit)))
         decisions.append({"action":action,"hit":bool(result.hit)})
     return {**episode.metrics(),"scenario_id":scenario.scenario_id,"family":scenario.family,

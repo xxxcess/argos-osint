@@ -5,6 +5,7 @@ budget, except the declared compute-matched single (3x updates). No held-out
 outcome changes model weights, policy thresholds, or shift configuration.
 """
 from dataclasses import dataclass
+import cloud_telemetry
 import hashlib
 import math
 import json
@@ -244,6 +245,10 @@ def rollout(s, name, mode, frame_fn, backbone, semantic, auxiliary, model=None, 
         if action not in {c.action_id for c in candidates}:
             raise ValueError("invalid rank/gate action")
         result=ep.step(action)
+        if cloud_telemetry.enabled():
+            basis = "Threshold" if gate is not None else (
+                "Objective" if name in ("domain_cues", "adaptive") else "Neural")
+            cloud_telemetry.lab(s.domain, candidates, action, scores, basis=basis)
         history.append((action,bool(result.hit)))
         decisions.append({"action":action,"hit":bool(result.hit),"gate":"rank" if gate is None else
                           "wait" if gate==WAIT else "stop"})

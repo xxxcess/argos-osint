@@ -15,6 +15,7 @@ use fleetworks_contracts::analysis::SelectionStage;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::OPERATOR_SELECTED_EXPLORATION_POLICY;
+use fleetworks_contracts::evidence::LensComparison;
 
 use anyhow::Result;
 use fleetworks_contracts::analysis::AnalysisScope;
@@ -48,9 +49,12 @@ pub(super) fn select_exploration(
     let mut rules = rule_exploration(&profile, scope, eligible)?;
     let follow_up = previous.and_then(|prior| prefer(prior, &rules));
     // A finding can reorder already validated plans, never admit a new one.
-    let (ranked, mut receipt) = if let Some((index, _)) = follow_up {
+    let (ranked, mut receipt, comparison) = if let Some((index, _)) = follow_up {
         let receipt = selection_receipt(&profile, policy, SelectionProducer::FindingsContinuation);
-        (Some((rules.remove(index), Vec::new())), receipt)
+        let order = (rules.len() > 1).then(|| LensComparison::Finding {
+            first_rule: rules[0].config.lens,
+        });
+        (Some((rules.remove(index), Vec::new())), receipt, order)
     } else {
         rank_product(&profile, policy, proposals, eligible)?
     };
@@ -80,7 +84,7 @@ pub(super) fn select_exploration(
         rules.extend(additional);
     }
     let reason = follow_up.map_or_else(|| selected.reason.clone(), |(_, why)| why.to_owned());
-    receipt.evidence = Some(roadmap::selection_evidence(&selected, &profile, &receipt));
+    attach_evidence(&profile, &selected, &mut receipt, comparison);
     let mut exploration = selection_context(
         profile,
         source_title,
@@ -222,6 +226,17 @@ fn selection_receipt(
     receipt
 }
 
+pub(super) fn attach_evidence(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+    receipt: &mut SelectionReceipt,
+    comparison: Option<LensComparison>,
+) {
+    let mut evidence = roadmap::selection_evidence(plan, profile, receipt);
+    evidence.lens_comparison = comparison.map(Box::new);
+    receipt.evidence = Some(evidence);
+}
+
 type RankedProduct = Option<(ProductBuildPlan, Vec<Lens>)>;
 
 pub(super) fn rank_product(
@@ -229,7 +244,7 @@ pub(super) fn rank_product(
     policy: Option<&DeepSetsPolicy>,
     proposals: ProposalLimit,
     eligible: impl Fn(Lens) -> bool,
-) -> Result<(RankedProduct, SelectionReceipt)> {
+) -> Result<(RankedProduct, SelectionReceipt, Option<LensComparison>)> {
     let mut receipt = selection_receipt(profile, policy, SelectionProducer::DeterministicRule);
     let Some(policy) = policy.filter(|policy| {
         policy
@@ -238,7 +253,7 @@ pub(super) fn rank_product(
             .is_some()
     }) else {
         receipt.model_stage = Some(SelectionStage::ModelUnavailable);
-        return Ok((None, receipt));
+        return Ok((None, receipt, None));
     };
     let mut diagnostics = recommendation::SelectionDiagnostics::default();
     let ranked = recommendation::model_ranked_with_options(
@@ -253,6 +268,7 @@ pub(super) fn rank_product(
     if ranked.is_some() {
         receipt.producer = SelectionProducer::NeuralPolicy;
     }
+    let comparison = diagnostics.comparison();
     receipt.model_stage = Some(diagnostics.stage);
     receipt.used_model = diagnostics.used_model;
     if let (Some(used), Some(activation)) = (&receipt.used_model, &receipt.model) {
@@ -274,7 +290,7 @@ pub(super) fn rank_product(
         diagnostics.sample_count,
         recommendation::SelectionDiagnostics::SAMPLE_ID_SCHEME.to_owned(),
     ));
-    Ok((ranked, receipt))
+    Ok((ranked, receipt, comparison))
 }
 
 fn rule_exploration(
@@ -551,7 +567,7 @@ mod tests {
             profile.total_rows = Some(row_count);
 
             let expected_digest = format!("{:x}", Sha256::digest(bytes));
-            let (ranked, receipt) =
+            let (ranked, receipt, _) =
                 rank_product(&profile, Some(&policy), ProposalLimit::One, |_| true).unwrap();
             assert_eq!(
                 receipt.producer,
@@ -575,7 +591,7 @@ mod tests {
                 receipt
             );
 
-            let (ranked, receipt) =
+            let (ranked, receipt, _) =
                 rank_product(&profile, Some(&policy), ProposalLimit::One, |_| false).unwrap();
             assert!(ranked.is_none());
             assert_eq!(receipt.producer, SelectionProducer::DeterministicRule);
@@ -652,6 +668,16 @@ mod tests {
             receipt.used_model_digest,
             policy.sampled_activation().loaded_digest
         );
+        assert!(matches!(
+            receipt
+                .evidence
+                .as_ref()
+                .and_then(|e| e.lens_comparison.as_deref()),
+            Some(LensComparison::Threshold {
+                logit_micros: 0,
+                ..
+            })
+        ));
         let counts = receipt.model_funnel.expect("scoring counts").counts;
         assert!(counts.score_calls > 0);
         assert_eq!(counts.above_threshold, 0);
@@ -676,6 +702,15 @@ mod tests {
             assert_eq!(context.policy_version, "findings-based-v1");
             let receipt = context.selection_receipt.as_ref().unwrap();
             assert_eq!(receipt.producer, SelectionProducer::FindingsContinuation);
+            assert!(matches!(
+                receipt
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.lens_comparison.as_deref()),
+                Some(LensComparison::Finding {
+                    first_rule: Lens::ChangeInvestigation
+                })
+            ));
             assert!(receipt.model_stage.is_none());
             assert!(receipt.used_model.is_none());
             assert!(context.selection_reason.contains(explanation));

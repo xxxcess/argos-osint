@@ -7,6 +7,8 @@
 //! viewer may not see. BBK is served by the Embedded companion over private
 //! IPC only; Distributed HTTP gateways do not route these paths.
 
+pub mod telemetry;
+
 use std::fmt;
 
 use serde::Deserialize;

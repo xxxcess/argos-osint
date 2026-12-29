@@ -13,6 +13,7 @@ use anyhow::ensure;
 use anyhow::Context as _;
 use anyhow::Result;
 use clap::Args;
+use fleetworks_contracts::bbk::telemetry::{Basis, Decision, Mode};
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::DecisionSource;
@@ -392,11 +393,28 @@ fn choose_move(
     candidates: &[PrimitiveCandidate],
     random: &mut Random,
 ) -> usize {
+    let (chosen, comparison) = ranked_move(policy, observation, candidates, random);
+    crate::telemetry::report(comparison);
+    chosen
+}
+
+fn ranked_move(
+    policy: Policy,
+    observation: &UnitObservation,
+    candidates: &[PrimitiveCandidate],
+    random: &mut Random,
+) -> (usize, Option<Decision>) {
     if candidates.len() == 1 {
-        return 0;
+        return (0, None);
     }
+    let sample = |random: &mut Random, basis| {
+        let chosen = random.index(candidates.len());
+        let comparison =
+            crate::telemetry::comparison(Mode::DiscoveryV2, candidates, chosen, basis, |_| None);
+        (chosen, comparison)
+    };
     if policy == Policy::Random {
-        return random.index(candidates.len());
+        return sample(random, Basis::Exploration);
     }
     let grid = SearchGrid::from_observation(observation);
     let unknown = uninspected(observation, &grid);
@@ -431,19 +449,24 @@ fn choose_move(
         })
     };
     let Some(goal) = goal else {
-        return random.index(candidates.len());
+        return sample(random, Basis::Fallback);
     };
-    // Route to the selected search region using only public geometry.
+    // The actual route comparison uses only observed geometry, never the
+    // target placement or the score from the ordinary Discovery planner.
     let toward_goal = grid.distances(goal);
-    candidates
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, entry)| match &entry.command {
-            Command::Move { to } => toward_goal[cell_index(*to)],
-            _ => u16::MAX,
-        })
-        .map(|(index, _)| index)
-        .unwrap_or(0)
+    let distance = |i: usize| match &candidates[i].command {
+        Command::Move { to } => toward_goal[cell_index(*to)],
+        _ => u16::MAX,
+    };
+    let chosen = (0..candidates.len())
+        .min_by_key(|&i| distance(i))
+        .unwrap_or(0);
+    let comparison =
+        crate::telemetry::comparison(Mode::DiscoveryV2, candidates, chosen, Basis::Search, |i| {
+            let steps = distance(i);
+            (steps != u16::MAX).then_some(-f64::from(steps))
+        });
+    (chosen, comparison)
 }
 
 fn apply(state: &GameState, command: &Command) -> Result<GameState> {
@@ -660,7 +683,7 @@ pub(crate) fn benchmark(args: BenchmarkArgs) -> Result<BenchmarkReport> {
             &script,
             &checkpoint,
             args.variant,
-            WorkerMode::Greedy,
+            WorkerMode::DiscoveryV2,
         )?;
         let mut episodes = Vec::new();
         for game in 0..args.games {
@@ -754,9 +777,35 @@ mod tests {
             crate::bbk::neural_input::request(0, &second_view, &candidates, false).unwrap();
         assert_eq!(one, two);
         assert_eq!(
-            choose_move(Policy::Adaptive, &first_view, &candidates, &mut Random(1)),
-            choose_move(Policy::Adaptive, &second_view, &candidates, &mut Random(1))
+            ranked_move(Policy::Adaptive, &first_view, &candidates, &mut Random(1)),
+            ranked_move(Policy::Adaptive, &second_view, &candidates, &mut Random(1))
         );
+    }
+
+    #[test]
+    fn search_reports_actual_distances_and_leaves_random_scores_absent() {
+        let observation = start();
+        let candidates = move_choices(&observation);
+        let (_, search) = ranked_move(Policy::Adaptive, &observation, &candidates, &mut Random(1));
+        let search = search.unwrap();
+        assert_eq!(search.mode, Mode::DiscoveryV2);
+        let scores = search.after.unwrap();
+        let i = usize::from(search.winner);
+        assert!(scores[i] >= scores[1 - i]);
+        assert!(scores.iter().all(|score| *score <= 0.0));
+        assert_eq!(search.before, None);
+        let (_, sample) = ranked_move(Policy::Random, &observation, &candidates, &mut Random(1));
+        let sample = sample.unwrap();
+        assert_eq!(sample.basis, Basis::Exploration);
+        assert_eq!(sample.after, None);
+        assert!(ranked_move(
+            Policy::Adaptive,
+            &observation,
+            &candidates[..1],
+            &mut Random(1)
+        )
+        .1
+        .is_none());
     }
 
     #[test]

@@ -30,6 +30,7 @@ const MAX_REPLY_BYTES: u64 = 256;
 
 pub(crate) enum WorkerMode {
     Greedy,
+    DiscoveryV2,
     GreedyResetGru,
     Sample(u64),
     Predictive(PathBuf, PredictiveScoring),
@@ -179,6 +180,7 @@ impl Worker {
         };
         let mut command = std::process::Command::new(python);
         command
+            .env_remove("FLEETWORKS_BBK_DISCOVERY_V2")
             .arg(script)
             .arg("serve")
             .arg("--checkpoint")
@@ -187,6 +189,10 @@ impl Worker {
             .arg(name);
         match &mode {
             WorkerMode::Greedy => {}
+            WorkerMode::DiscoveryV2 => {
+                // V2 intentionally shares the ordinary Discovery wire encoding.
+                command.env("FLEETWORKS_BBK_DISCOVERY_V2", "1");
+            }
             WorkerMode::Predictive(_, scoring) => {
                 let value = scoring
                     .to_possible_value()

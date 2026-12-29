@@ -903,6 +903,7 @@ dependencies = [
  "clap",
  "fleetworks-bbk-engine",
  "fleetworks-contracts",
+ "fleetworks-launch",
  "rayon",
  "serde",
  "serde_json",
@@ -2695,6 +2696,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "dirs",
+ "fleetworks-bbk-contracts",
  "getrandom 0.4.3",
  "libc",
  "semver",

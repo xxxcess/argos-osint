@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use anyhow::ensure;
 use anyhow::Context as _;
 use anyhow::Result;
+use fleetworks_contracts::bbk::telemetry::Basis;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::GameMode;
@@ -140,6 +141,13 @@ impl Policy {
                 })
             })
             .context("the graph policy has no scored actions")?;
+        crate::telemetry::report(crate::telemetry::comparison(
+            crate::bbk::decision::mode(observation.board.mode),
+            candidates,
+            selected,
+            Basis::Neural,
+            |i| Some(f64::from(logits[i])),
+        ));
         Ok(selected)
     }
 

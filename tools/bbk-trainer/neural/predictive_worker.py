@@ -13,6 +13,8 @@ import math
 import sys
 from pathlib import Path
 
+import cloud_telemetry
+
 BONUS = 0.35
 MAX_BRANCHES = 4
 SCORING_MODES = ("legacy-exhaustive", "new-exhaustive", "new-pruned")
@@ -168,6 +170,11 @@ def serve(checkpoint, variant, scoring="new-pruned"):
             # The hypothetical recurrent states never enter the actual history.
             if state is not None:
                 memory[unit] = state
+            # Publish only the root. Search scores cover a pruned subset and
+            # use a different scale, so there is no comparable second vector.
+            if len(row["actions"]) > 1 and not row.get("forced") and cloud_telemetry.enabled():
+                cloud_telemetry.board(row, logits.tolist(), selected, greedy=greedy,
+                                      basis="Search" if evaluated_ids else "Neural")
             print(json.dumps({
                 "selected": selected,
                 "greedy": greedy,

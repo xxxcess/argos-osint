@@ -18,6 +18,7 @@ import tempfile
 
 CHECKPOINT = "fleetworks-moe.pt"
 PACK_FILES = (CHECKPOINT, "imitated.pt", "runner.py", "features.py", "decision_head.py", "manifest.json")
+TELEMETRY = "cloud_telemetry.py"
 MAX_PACK_FILE_BYTES = 4 * 1024 * 1024
 PACK_SUMS = "SHA256SUMS"
 INSTALL_RECEIPT = ".fleetworks-bbk-install.json"
@@ -94,6 +95,17 @@ def verified_pack(root, revision, sums_sha256, *, installed=False):
             "BBK manifest checkpoint SHA-256 mismatch")
     require(type(manifest["checkpoint_version"]) is int and manifest["checkpoint_version"] > 0,
             "BBK manifest checkpoint version is invalid")
+    # The publisher is executable code. Legacy packs omit it entirely.
+    relative = f"models/bbk/{TELEMETRY}"
+    module = TELEMETRY if installed else relative
+    if "cloud_telemetry_sha256" in manifest:
+        data = read_small(regular_file(root, module))
+        require(pins.get(relative) == sha256_bytes(data) == manifest["cloud_telemetry_sha256"],
+                "BBK telemetry SHA-256 mismatch")
+        files[TELEMETRY] = data
+    else:
+        require(relative not in pins and not os.path.lexists(root / module),
+                "Undeclared BBK telemetry module")
     return VerifiedPack(files, manifest, sums)
 
 
@@ -169,17 +181,21 @@ def stopped_workspace(root):
 
 def managed_receipt(model):
     check_owned_dir(model, private=True)
-    require({path.name for path in model.iterdir()} == INSTALLED_FILES,
+    installed = {path.name for path in model.iterdir()}
+    require(installed in (INSTALLED_FILES, INSTALLED_FILES | {TELEMETRY}),
             "BBK directory is unmanaged or contains unexpected files")
-    for name in INSTALLED_FILES - {"venv"}:
+    for name in installed - {"venv"}:
         path = regular_file(model, name)
         info = path.lstat()
         require(info.st_uid == os.geteuid() and info.st_nlink == 1 and not (info.st_mode & 0o077),
                 f"Installed BBK file is not private and owned: {name}")
     receipt = json.loads(read_small(model / INSTALL_RECEIPT))
     require(isinstance(receipt, dict) and receipt.keys() == INSTALL_FIELDS
-            and type(receipt["schema_version"]) is int and receipt["schema_version"] == 1,
+            and type(receipt["schema_version"]) is int and receipt["schema_version"] in (1, 2),
             "BBK installation receipt is invalid")
+    # Do not adopt or remove an extra file dropped beside a legacy worker.
+    require((receipt["schema_version"] == 2) == (TELEMETRY in installed),
+            "BBK installation contains missing or unexpected files")
     for field, length in [("source_sha", 40), ("pack_sums_sha256", 64), ("checkpoint_sha256", 64)]:
         require(isinstance(receipt[field], str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", receipt[field]),
                 f"BBK installation receipt has an invalid {field}")
@@ -231,7 +247,8 @@ def install(model, source, revision, sums_sha256, venv):
         return {"status": "already_installed", **verify_installed(model, revision, sums_sha256)}
 
     pack = verified_pack(source, revision, sums_sha256)
-    receipt = {"schema_version": 1, "source_sha": revision, "pack_sums_sha256": sums_sha256,
+    receipt = {"schema_version": 2 if TELEMETRY in pack.files else 1,
+               "source_sha": revision, "pack_sums_sha256": sums_sha256,
                "checkpoint_sha256": pack.manifest["checkpoint_sha256"], "cpu_venv": str(venv)}
     with tempfile.TemporaryDirectory(prefix=".bbk-install-", dir=model.parent) as directory:
         work = Path(directory)

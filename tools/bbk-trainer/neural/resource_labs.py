@@ -1,5 +1,6 @@
 """Run BBK action allocation with lazy per-case neural inference."""
 
+import cloud_telemetry
 import argparse, csv, heapq
 from pathlib import Path
 import numpy as np
@@ -66,6 +67,9 @@ def evaluate(pool, model, rank, back, seed):
             if action is None:
                 action = argmax(scores)
             hit = ep.step(action).hit
+            if cloud_telemetry.enabled():
+                cloud_telemetry.lab(pool[i].domain, cs, action, scores,
+                                    basis="Threshold" if action in (WAIT, STOP) else "Neural")
             history[i].append((action, hit))
             if action != WAIT:
                 memory[i].add(action, float(hit), hit)

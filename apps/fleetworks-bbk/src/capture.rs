@@ -110,8 +110,16 @@ fn capture(dir: &Path, scene: &str, width: u32, height: u32, scale: u32, fps: u3
     } else {
         dir.join(format!("bbk-{scene}-{width}-{scale}x"))
     };
+    let scene_state = || -> Result<State> {
+        let mut state = fixture(scene)?;
+        if scene == "setup" {
+            state.setup.set_pilot(0, 0, crate::game::Pilot::Neural);
+            state.setup.set_pilot(0, 1, crate::game::Pilot::Planner);
+        }
+        Ok(state)
+    };
     let mut runtime = Runtime::new(
-        fixture(scene)?,
+        scene_state()?,
         crate::view::render,
         (width as f32, height as f32),
         Env::new(true, scale as f32),
@@ -123,7 +131,7 @@ fn capture(dir: &Path, scene: &str, width: u32, height: u32, scale: u32, fps: u3
         file.with_extension("json"),
         serde_json::to_vec_pretty(&runtime.accessibility_json())?,
     )?;
-    let state = fixture(scene)?;
+    let state = scene_state()?;
     App::new(crate::spec())
         .init(move || state)
         .args([
@@ -244,7 +252,12 @@ mod tests {
             click(&mut rt, "unit-0-0", size);
             click(&mut rt, "select-Banner", size);
             click(&mut rt, "auto-1-0", size);
+            click(&mut rt, "select-neural", size);
+            assert_eq!(rt.state.setup.pilot(1, 0).label(), "BBK neural net");
+            assert_eq!(rt.state.setup.pilot(0, 0).label(), "Human");
+            click(&mut rt, "auto-1-0", size);
             click(&mut rt, "select-planner", size);
+            assert_eq!(rt.state.setup.pilot(1, 0).label(), "Local planner");
             assert!(rt.state.screen == Screen::Setup);
             assert_eq!(rt.state.setup.teams[0][0].kind, UnitKind::Banner);
             assert!(rt.state.setup.teams[1][0].autopilot);

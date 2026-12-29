@@ -32,6 +32,7 @@ pub(super) const CLASSIC_HEAD: &str = "CASE WHEN json_valid(f.state)
 
 pub struct Position {
     pub summary: Summary,
+    pub neural_units: Vec<String>,
     pub frame: Frame,
     pub turns: Vec<(u32, u64)>,
     pub previous: Option<u64>,
@@ -148,6 +149,12 @@ impl Store {
             ))?;
             tx.commit()?;
         }
+        // Existing saves have no neural assignments and keep their original controllers.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS neural_units (
+            game TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+            unit TEXT NOT NULL, PRIMARY KEY(game, unit))",
+        )?;
         Ok(Self(conn))
     }
 
@@ -211,7 +218,13 @@ impl Store {
                 ))
             },
         )?;
+        let neural_units = self
+            .0
+            .prepare("SELECT unit FROM neural_units WHERE game=?1")?
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Position {
+            neural_units,
             previous,
             next,
             summary,
@@ -226,11 +239,26 @@ impl Store {
                 .query_row("SELECT lower(hex(randomblob(16))), random()", [], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
-        self.insert(&id, &setup.start(seed as u64)?)?;
+        let frame = setup.start(seed as u64)?;
+        let units = setup
+            .neural_slots
+            .iter()
+            .filter(|&&(team, slot)| setup.pilot(team, slot) == game::Pilot::Neural)
+            .map(|&(team, slot)| frame.state.order[team][slot].as_str());
+        self.insert_with_pilots(&id, &frame, units)?;
         Ok(id)
     }
 
     pub(crate) fn insert(&mut self, id: &str, frame: &Frame) -> Result<()> {
+        self.insert_with_pilots(id, frame, std::iter::empty())
+    }
+
+    fn insert_with_pilots<'a>(
+        &mut self,
+        id: &str,
+        frame: &Frame,
+        units: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -238,6 +266,12 @@ impl Store {
             "INSERT INTO matches(id, head, resumable, perspectives) VALUES (?1, ?2, 1, 3)",
             params![id, i64::try_from(frame.state.revision)?],
         )?;
+        for unit in units {
+            tx.execute(
+                "INSERT INTO neural_units(game, unit) VALUES (?1, ?2)",
+                params![id, unit],
+            )?;
+        }
         write(&tx, id, frame)?;
         tx.commit()?;
         Ok(())
@@ -271,7 +305,16 @@ impl Store {
             "Stale move. Resume the latest saved position."
         );
         let before = read(&tx, id, expected)?;
-        let (next, decision) = game::scored_transition(&before.state, expected, input)?;
+        let neural = if let (Input::Plan, Some(unit)) = (&input, before.state.active()) {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM neural_units WHERE game=?1 AND unit=?2)",
+                params![id, unit.id],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        let (next, decision) = game::scored_transition(&before.state, expected, input, neural)?;
         write(&tx, id, &next)?;
         let changed = tx.execute(
             "UPDATE matches SET head=?1, resumable=?2 WHERE id=?3 AND head=?4",

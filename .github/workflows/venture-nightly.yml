@@ -17,6 +17,8 @@ on:
       - 'patches/**'
       - 'tools/assistant-bert/**'
       - 'scripts/fleetworks_distill.py'
+      - 'tools/bbk-trainer/neural/distill_classic.py'
+      - 'tools/bbk-trainer/neural/classic-v1.json.gz'
       - 'tools/dataset-scenarios/export_studio.py'
       - 'tools/dataset-scenarios/release/**'
       - 'tools/watch-trainer/**'
@@ -49,6 +51,8 @@ on:
       - 'patches/**'
       - 'tools/assistant-bert/**'
       - 'scripts/fleetworks_distill.py'
+      - 'tools/bbk-trainer/neural/distill_classic.py'
+      - 'tools/bbk-trainer/neural/classic-v1.json.gz'
       - 'tools/dataset-scenarios/export_studio.py'
       - 'tools/dataset-scenarios/release/**'
       - 'tools/watch-trainer/**'
@@ -92,6 +96,14 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/distill"
           "$RUNNER_TEMP/distill/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
           "$RUNNER_TEMP/distill/bin/python" -B scripts/fleetworks_distill.py --report "$RUNNER_TEMP/models.json"
+      - name: Refit and verify the Classic neural controller for release
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/distill/bin/python"
+          "$python" -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          "$python" -B tools/bbk-trainer/neural/distill_classic.py \
+            --replay tools/bbk-trainer/neural/classic-v1.json.gz apps/fleetworks-bbk/src/neural-v1.json --verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: venture-distillation-${{ github.run_id }}.${{ github.run_attempt }}

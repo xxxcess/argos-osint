@@ -9,7 +9,7 @@ use fleetworks_ui::{button, icons, theme};
 use rune::{col, row, text, Cx, El, Key, Tx};
 
 use crate::classic_icons;
-use crate::game::Input;
+use crate::game::{Input, Pilot};
 use crate::landing::{activate, back, label, primary, primary_with_icon, secondary};
 use crate::store::{Position, PAGE};
 use crate::{Screen, State};
@@ -259,21 +259,18 @@ fn setup_options(choice: SetupChoice) -> El {
             }),
         ),
         SetupChoice::Controller { team, slot } => menu.children(
-            [(false, "Human"), (true, "Local planner")].map(|(autopilot, label)| {
-                action(
-                    if autopilot {
-                        "select-planner"
-                    } else {
-                        "select-human"
-                    },
-                    label,
-                    move |state, tx| {
-                        state.setup.teams[team][slot].autopilot = autopilot;
-                        state.setup_choice = None;
-                        tx.focus(choice.key(), true);
-                        Ok(())
-                    },
-                )
+            [
+                (Pilot::Human, "select-human"),
+                (Pilot::Planner, "select-planner"),
+                (Pilot::Neural, "select-neural"),
+            ]
+            .map(|(pilot, key)| {
+                action(key, pilot.label(), move |state, tx| {
+                    state.setup.set_pilot(team, slot, pilot);
+                    state.setup_choice = None;
+                    tx.focus(choice.key(), true);
+                    Ok(())
+                })
             }),
         ),
     }
@@ -335,11 +332,7 @@ fn setup(state: &State, compact: bool) -> El {
                                 .color(theme::hex(theme::TEXT_SECONDARY)),
                         ),
                 );
-            let controller_name = if entry.autopilot {
-                "Local planner"
-            } else {
-                "Human"
-            };
+            let controller_name = state.setup.pilot(index, slot).label();
             let controller_field = row()
                 .center_y()
                 .h(40.)
@@ -351,7 +344,11 @@ fn setup(state: &State, compact: bool) -> El {
                 .border(1., theme::hex("#2A414F"))
                 .hover(theme::hex("#294756"))
                 .press(theme::hex("#172A39"))
-                .child(label(controller_name, 14., 690.))
+                .child(label(
+                    controller_name,
+                    if compact { 12. } else { 14. },
+                    690.,
+                ))
                 .child(rune::el().grow(1.));
             let row = row()
                 .center_y()
@@ -386,6 +383,9 @@ fn setup(state: &State, compact: bool) -> El {
             options = options.child(
                 action(&format!("remove-{index}"), "Remove last", move |s, tx| {
                     s.setup.teams[index].pop();
+                    s.setup
+                        .neural_slots
+                        .remove(&(index, s.setup.teams[index].len()));
                     s.setup_choice = None;
                     tx.focus(format!("add-{index}"), true);
                     Ok(())
@@ -417,7 +417,7 @@ fn setup(state: &State, compact: bool) -> El {
                         options
                             .mt(4.)
                             .child(rune::el().grow(1.))
-                            .child(note("Local planner available")),
+                            .child(note("Planner or neural net")),
                     ),
                 ),
         );
@@ -698,6 +698,7 @@ fn play(state: &State, compact: bool, width: f32, height: f32) -> Result<El> {
             replay,
             compact,
             state.labels,
+            position.neural_units.contains(&unit.id),
         ));
     }
     if !replay && view.outcome.is_none() {
@@ -946,6 +947,7 @@ fn unit_profile(
     replay: bool,
     compact: bool,
     labels: bool,
+    neural: bool,
 ) -> El {
     let accent = if unit.team == Team::P1 {
         shell::mint()
@@ -954,7 +956,8 @@ fn unit_profile(
     };
     let controller = match unit.controller {
         Controller::Manual => "Human",
-        Controller::Autopilot => "Local planner",
+        Controller::Autopilot if neural => Pilot::Neural.label(),
+        Controller::Autopilot => Pilot::Planner.label(),
     };
     let slot = view.order[unit.team.index()]
         .iter()
@@ -1456,7 +1459,11 @@ fn actions(state: &State, position: &Position, view: &SessionView, compact: bool
         return note("No active unit");
     };
     if unit.controller == Controller::Autopilot {
-        return note("Local planner is playing");
+        return note(if position.neural_units.contains(&unit.id) {
+            "BBK neural net is playing"
+        } else {
+            "Local planner is playing"
+        });
     }
     let rules = board_rules(view);
     let revision = view.revision;

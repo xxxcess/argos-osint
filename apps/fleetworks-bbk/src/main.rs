@@ -3,6 +3,7 @@ mod capture;
 mod classic_icons;
 mod game;
 mod landing;
+mod neural;
 mod sound;
 mod store;
 mod studio_summary;
@@ -337,6 +338,19 @@ fn health_check() -> Result<()> {
     );
     let replay = store.load(&id, Some(opening.summary.head))?;
     ensure!(replay.frame.state == opening.frame.state, "Replay changed");
+    let mut setup = Setup::new(false);
+    setup.set_pilot(0, 0, game::Pilot::Neural);
+    setup.set_pilot(1, 0, game::Pilot::Neural);
+    let id = store.start(&setup)?;
+    store.submit(&id, 1, Input::Plan)?;
+    let turn = store.load(&id, None)?;
+    ensure!(
+        turn.frame
+            .receipt
+            .as_deref()
+            .is_some_and(|text| text.starts_with("BBK neural net")),
+        "Classic neural controller unavailable"
+    );
     Ok(())
 }
 

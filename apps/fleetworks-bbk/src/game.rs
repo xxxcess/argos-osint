@@ -9,18 +9,56 @@ use fleetworks_bbk_engine::{
     decision, observed_policy, perspective, planner, Actor, GameState, Step,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pilot {
+    Human,
+    Planner,
+    Neural,
+}
+
+impl Pilot {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Human => "Human",
+            Self::Planner => "Local planner",
+            Self::Neural => "BBK neural net",
+        }
+    }
+}
+
 pub struct Setup {
+    pub neural_slots: std::collections::BTreeSet<(usize, usize)>,
     pub teams: [Vec<RosterEntry>; 2],
 }
 
 impl Setup {
     pub fn new(opponent: bool) -> Self {
         Self {
+            neural_slots: Default::default(),
             teams: [false, opponent].map(|auto| {
                 [UnitKind::Knight, UnitKind::Bomber, UnitKind::Banner]
                     .map(|kind| RosterEntry::new(kind, auto))
                     .to_vec()
             }),
+        }
+    }
+
+    pub fn pilot(&self, team: usize, slot: usize) -> Pilot {
+        if !self.teams[team][slot].autopilot {
+            Pilot::Human
+        } else if self.neural_slots.contains(&(team, slot)) {
+            Pilot::Neural
+        } else {
+            Pilot::Planner
+        }
+    }
+
+    pub fn set_pilot(&mut self, team: usize, slot: usize, pilot: Pilot) {
+        self.teams[team][slot].autopilot = pilot != Pilot::Human;
+        if pilot == Pilot::Neural {
+            self.neural_slots.insert((team, slot));
+        } else {
+            self.neural_slots.remove(&(team, slot));
         }
     }
 
@@ -63,7 +101,7 @@ pub struct Frame {
 }
 
 pub fn transition(state: &GameState, expected: u64, input: Input) -> Result<Frame> {
-    scored_transition(state, expected, input).map(|(frame, _)| frame)
+    scored_transition(state, expected, input, false).map(|(frame, _)| frame)
 }
 
 /// Keep ephemeral decision data outside both persisted frames and previews.
@@ -71,6 +109,7 @@ pub fn scored_transition(
     state: &GameState,
     expected: u64,
     input: Input,
+    neural: bool,
 ) -> Result<(Frame, Option<Decision>)> {
     ensure!(state.is_classic(), "This match is unavailable in Classic");
     ensure!(
@@ -107,7 +146,7 @@ pub fn scored_transition(
         Input::Play(command) => {
             ensure!(
                 unit.controller == Controller::Manual,
-                "The local planner controls this unit"
+                "Autopilot controls this unit"
             );
             if let Some(visible) = perspective::observe(state, &unit.id) {
                 ensure!(
@@ -125,8 +164,12 @@ pub fn scored_transition(
                 unit.controller == Controller::Autopilot,
                 "This unit is under manual control"
             );
-            actor.source = DecisionSource::Fallback;
-            plan(state, rules, &actor, &mut decision)?
+            if neural {
+                actor.source = DecisionSource::Autopilot;
+            } else {
+                actor.source = DecisionSource::Fallback;
+            }
+            plan(state, rules, &mut actor, &mut decision)?
         }
     };
     Ok((
@@ -145,20 +188,65 @@ pub fn scored_transition(
 fn plan(
     state: &GameState,
     rules: &Ruleset,
-    actor: &Actor<'_>,
+    actor: &mut Actor<'_>,
     signal: &mut Option<Decision>,
 ) -> Result<(Command, String, Step)> {
-    // Check candidates in order, without consulting hidden state or future RNG for scoring.
+    let neural = actor.source == DecisionSource::Autopilot;
+    let planner = if neural {
+        "Local planner (neural fallback)"
+    } else {
+        "Local planner"
+    };
     if let Some(observation) = perspective::observe(state, actor.unit) {
         let candidates = observed_policy::candidates(&observation);
+        if neural {
+            if let Some(scores) = crate::neural::scores(&observation, &candidates)
+                .filter(|s| s.len() == candidates.len() && s.iter().all(|v| v.is_finite()))
+            {
+                let mut order: Vec<_> = (0..scores.len()).collect();
+                order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                for &index in &order {
+                    let pick = &candidates[index];
+                    if let Ok(step) = state.apply(rules, actor, &pick.command) {
+                        use fleetworks_bbk_contracts::telemetry::{Basis, Mode};
+                        if let Some(&other) = order.iter().find(|&&i| i != index) {
+                            let pair = [other, index];
+                            let values = pair.map(|i| f64::from(scores[i]));
+                            let rejected = other == order[0];
+                            *signal = Some(Decision {
+                                mode: Mode::Classic,
+                                options: pair.map(|i| decision::choice(&candidates[i].command)),
+                                before: rejected.then_some(values),
+                                after: (!rejected).then_some(values),
+                                initial: rejected.then_some(0),
+                                winner: 1,
+                                basis: if rejected {
+                                    Basis::Legality
+                                } else {
+                                    Basis::Neural
+                                },
+                            });
+                        }
+                        return Ok((
+                            pick.command.clone(),
+                            format!("BBK neural net · {}", pick.reason),
+                            step,
+                        ));
+                    }
+                }
+                bail!("No legal neural action. The saved position has not changed.")
+            }
+            actor.source = DecisionSource::Fallback;
+        }
         for (index, candidate) in candidates.iter().enumerate() {
             if let Ok(step) = state.apply(rules, actor, &candidate.command) {
-                let reason = format!("Local planner · {}", candidate.reason);
+                let reason = format!("{planner} · {}", candidate.reason);
                 *signal = decision::planner(GameMode::Classic, &candidates, index);
                 return Ok((candidate.command.clone(), reason, step));
             }
         }
     } else {
+        actor.source = DecisionSource::Fallback;
         let belief = perspective::belief_state(state, state.active_team);
         let plans = planner::shortlist(&belief, rules);
         for (index, plan) in plans.iter().enumerate() {
@@ -169,7 +257,7 @@ fn plan(
                 *signal = decision::legacy(&plans, index);
                 return Ok((
                     command.clone(),
-                    format!("Local planner · {}", plan.summary()),
+                    format!("{planner} · {}", plan.summary()),
                     step,
                 ));
             }

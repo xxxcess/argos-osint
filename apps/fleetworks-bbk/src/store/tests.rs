@@ -125,6 +125,7 @@ fn only_committed_planner_choices_return_an_ephemeral_comparison() -> Result<()>
 
     let mut store = memory()?;
     let setup = Setup {
+        neural_slots: Default::default(),
         teams: Team::BOTH.map(|_| vec![RosterEntry::new(UnitKind::Knight, true)]),
     };
     store.insert("planner", &setup.start(42)?)?;
@@ -388,5 +389,46 @@ fn live_activity_is_ordered_and_private() -> Result<()> {
     player.show("private", None, false)?;
     player.submit("private", 2, Input::Plan)?;
     assert_eq!(player.store()?.load("private", None)?.summary.head, 3);
+    Ok(())
+}
+
+#[test]
+fn neural_choice_follows_only_the_selected_unit_after_reopen() -> Result<()> {
+    use crate::game::Pilot;
+    use fleetworks_bbk_contracts::telemetry::Basis;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pilots.sqlite3");
+    let mut setup = Setup::new(false);
+    setup.set_pilot(0, 0, Pilot::Neural);
+    setup.set_pilot(0, 1, Pilot::Planner);
+    let id = Store::open(&path)?.start(&setup)?;
+    let mut store = Store::open(&path)?;
+    let before = store.load(&id, None)?;
+    let unit = before.frame.state.order[0][0].clone();
+    if before.frame.state.active().unwrap().id != unit {
+        store.submit(&id, 1, Input::Play(Command::EndTurn))?;
+    }
+    let head = store.load(&id, None)?.summary.head;
+    assert_eq!(before.neural_units, [unit.clone()]);
+    assert_eq!(setup.pilot(0, 1), Pilot::Planner);
+    assert_eq!(setup.pilot(1, 0), Pilot::Human);
+    let comparison = store.submit_recorded(&id, head, Input::Plan)?.unwrap();
+    assert_eq!(comparison.basis, Basis::Neural);
+    assert!(comparison.is_valid());
+    let saved = store.load(&id, None)?;
+    assert_eq!(saved.neural_units, before.neural_units);
+    assert!(saved
+        .frame
+        .receipt
+        .as_deref()
+        .unwrap()
+        .starts_with("BBK neural net"));
+    assert_eq!(
+        comparison.options[usize::from(comparison.winner)],
+        fleetworks_bbk_engine::decision::choice(saved.frame.command.as_ref().unwrap())
+    );
+    assert!(saved.project(None)?.2.is_none());
+    assert!(store.submit(&id, 1, Input::Plan).is_err());
+    assert_eq!(store.load(&id, Some(1))?.frame.state, before.frame.state);
     Ok(())
 }

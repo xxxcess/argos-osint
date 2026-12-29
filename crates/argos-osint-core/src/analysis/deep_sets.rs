@@ -93,6 +93,57 @@ impl Dense {
     }
 }
 
+// Sparse heads fitted by tools/dataset-scenarios/distill_studio.py. A changed
+// checkpoint always uses the full scorer, including sampled v2.
+fn student_mask(digest: &str) -> Option<u16> {
+    match digest {
+        "f88b80297b0d1fb41a40770449dc476325cd63319410a4d63668c96019d82c5c" => Some(0x75be),
+        "4ef2fcc386bc130a578033e278dd3d5b235c82f5cc2039cb92e8e98a4aa04a35" => Some(0xe07f),
+        _ => None,
+    }
+}
+
+pub(crate) fn distilled_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FLEETWORKS_DISTILLED_STUDIO").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+// All omitted terms are nonpositive after ReLU. Summing in the teacher's
+// original order keeps the bound monotone even under f32 rounding. Use it
+// only to certify abstention. Every passing score must be exact.
+fn selective_head(
+    input: &[f32],
+    hidden: &Dense,
+    scorer: &Dense,
+    mask: Option<u16>,
+    cutoff: f32,
+) -> (f32, bool) {
+    let mut activations = [0.0; WIDTH];
+    let evaluate = |i| hidden.output(input, i).max(0.0);
+    if let Some(mask) = mask {
+        for (i, value) in activations.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 || scorer.weights[0][i] >= 0.0 {
+                *value = evaluate(i);
+            }
+        }
+        let upper = scorer.output(&activations, 0);
+        if upper.is_finite() && upper <= cutoff {
+            return (upper, true);
+        }
+        for (i, value) in activations.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 && scorer.weights[0][i] < 0.0 {
+                *value = evaluate(i);
+            }
+        }
+    } else {
+        activations = std::array::from_fn(evaluate);
+    }
+    (scorer.output(&activations, 0), false)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Qualification {
@@ -330,6 +381,14 @@ impl CompleteModel {
     }
 
     pub(crate) fn score(&self, candidate: &CandidateSet) -> Option<f32> {
+        self.rank_score(candidate, false).map(|(score, _)| score)
+    }
+
+    pub(crate) fn rank_score(
+        &self,
+        candidate: &CandidateSet,
+        distilled: bool,
+    ) -> Option<(f32, bool)> {
         if !candidate.valid() {
             return None;
         }
@@ -340,9 +399,18 @@ impl CompleteModel {
         input[..WIDTH].copy_from_slice(&self.artifact.columns.pooled(&candidate.columns));
         input[WIDTH..2 * WIDTH].copy_from_slice(&self.artifact.pairs.pooled(&candidate.pairs));
         input[2 * WIDTH + lens] = 1.0;
-        let hidden: [f32; WIDTH] =
-            std::array::from_fn(|index| self.artifact.hidden.output(&input, index).max(0.0));
-        Some(self.artifact.scorer.output(&hidden, 0))
+        let mask = if distilled {
+            student_mask(&self.digest)
+        } else {
+            None
+        };
+        Some(selective_head(
+            &input,
+            &self.artifact.hidden,
+            &self.artifact.scorer,
+            mask,
+            self.abstain_logit(),
+        ))
     }
 
     fn verify_parity(&self, case: &ParityCase) -> bool {
@@ -412,6 +480,62 @@ mod tests {
         assert_eq!(
             pair_features(rows.into_iter()),
             pair_features(rows.into_iter().rev())
+        );
+    }
+}
+
+#[cfg(test)]
+mod distilled_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_masks_certify_or_reconstruct_scores() {
+        let complete = CompleteModel::from_json(include_bytes!(
+            "../../../../services/api-host/models/analysis-deep-sets.json"
+        ))
+        .unwrap();
+        assert!(student_mask(&complete.digest).is_some());
+        assert_eq!(student_mask("different checkpoint"), None);
+        for candidate in complete
+            .artifact
+            .parity_cases
+            .iter()
+            .flat_map(|case| &case.candidate_sets)
+        {
+            let exact = complete.score(candidate).unwrap();
+            let (result, bounded) = complete.rank_score(candidate, true).unwrap();
+            if bounded {
+                assert!(exact <= result && result <= complete.abstain_logit());
+            } else {
+                assert_eq!(exact.to_bits(), result.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn upper_bound_at_cutoff_rejects_and_near_miss_runs_teacher() {
+        let hidden = Dense {
+            weights: vec![vec![1.0]; WIDTH],
+            bias: vec![0.0; WIDTH],
+        };
+        let mut weights = vec![0.0; WIDTH];
+        weights[0] = 1.0;
+        weights[1] = -2.0;
+        let scorer = Dense {
+            weights: vec![weights],
+            bias: vec![0.0],
+        };
+        assert_eq!(
+            selective_head(&[1.0], &hidden, &scorer, Some(0), 1.0),
+            (1.0, true)
+        );
+        assert_eq!(
+            selective_head(&[1.0], &hidden, &scorer, Some(0), 0.99),
+            (-1.0, false)
+        );
+        assert_eq!(
+            selective_head(&[1.0], &hidden, &scorer, None, 1.0),
+            (-1.0, false)
         );
     }
 }

@@ -2,6 +2,8 @@
 //! observations from one age range. A GRU processes those sets oldest first,
 //! then the focus event. A score never authorizes a tool or creates a warning.
 
+mod distilled;
+pub(super) use distilled::SCHEMA as DISTILLED_SCHEMA;
 #[cfg(any(test, feature = "embedded"))]
 mod replay;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -280,14 +282,31 @@ pub(super) fn rank(
     focus: &Observation,
     eligible: &[Action],
 ) -> (Vec<Action>, InferenceReceipt) {
-    rank_with_model(previous, focus, eligible, POLICY.as_ref())
+    routed(
+        previous,
+        focus,
+        eligible,
+        POLICY.as_ref(),
+        *distilled::ENABLED,
+    )
 }
 
+#[cfg(test)]
 fn rank_with_model(
     previous: &[Observation],
     focus: &Observation,
     eligible: &[Action],
     model: Option<&Model>,
+) -> (Vec<Action>, InferenceReceipt) {
+    routed(previous, focus, eligible, model, false)
+}
+
+fn routed(
+    previous: &[Observation],
+    focus: &Observation,
+    eligible: &[Action],
+    model: Option<&Model>,
+    enabled: bool,
 ) -> (Vec<Action>, InferenceReceipt) {
     let permitted = focus.eligible();
     let mask: u8 = ACTIONS.iter().enumerate().fold(0, |mask, (i, action)| {
@@ -336,9 +355,12 @@ fn rank_with_model(
         receipt.reason = InferenceReason::ModelUnavailable;
         return (vec![Action::Wait], receipt);
     };
+    let student = enabled
+        .then(|| distilled::scores(model, &history, focus, mask))
+        .flatten();
     let mut ranked: Vec<_> = ACTIONS
         .into_iter()
-        .zip(model.logits(&history, focus))
+        .zip(student.unwrap_or_else(|| model.logits(&history, focus)))
         .enumerate()
         .filter_map(|(i, entry)| ((mask & (1 << i)) != 0).then_some(entry))
         .collect();
@@ -356,7 +378,14 @@ fn rank_with_model(
         confidence_millionths: (confidence * MILLION).round() as u32,
         threshold_millionths: (model.threshold * MILLION).round() as u32,
     });
-    receipt.producer = Some(ActionProducer::GruV1);
+    if student.is_some() {
+        // The v1 wire enum cannot identify a student. Keep older clients readable.
+        receipt.producer = None;
+        receipt.feature_schema = distilled::SCHEMA.into();
+        receipt.checkpoint_sha256 = Some(distilled::SHA.clone());
+    } else {
+        receipt.producer = Some(ActionProducer::GruV1);
+    }
     receipt.reason = if confidence < model.threshold {
         receipt.producer = Some(ActionProducer::ConfidenceGuardV1);
         ranked.sort_by_key(|(a, _)| *a != Action::Wait);

@@ -148,10 +148,20 @@ class Policy(nn.Module):
             self.temporal_query = nn.Linear(WIDTH, WIDTH)
 
     def forward(self, frame, steps, state=None, *, reset_gru=False, with_value_features=False):
+        nodes = self.encode_frame(frame)
+        return self.score_encoded(frame, nodes, steps, state, reset_gru=reset_gru,
+                                  with_value_features=with_value_features)
+
+    def encode_frame(self, frame):
+        """Share immutable spatial features within one decision and encoder revision."""
         # Encode each board independently. Tile embeddings attach to nodes by cell.
         tiles = self.spatial(frame.board.float()).flatten(2).transpose(1, 2)
         tile_features = tiles.gather(1, frame.cells.unsqueeze(-1).expand(-1, -1, SPATIAL_CHANNELS))
         nodes = F.silu(self.node_input(torch.cat((frame.nodes, tile_features), dim=-1)))
+        return nodes
+
+    def score_encoded(self, frame, nodes, steps, state=None, *, reset_gru=False, with_value_features=False):
+        """Each exit starts at the incoming history. Commit only the chosen exit's state."""
         edges = frame.relations[:, None] == self.edge_types[None, :, None, None]
         # Average neighbors of each type. No action slot or teacher score is an input.
         adjacency = edges.float() / edges.sum(dim=-1, keepdim=True).clamp_min(1)

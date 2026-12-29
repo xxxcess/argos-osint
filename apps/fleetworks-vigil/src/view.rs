@@ -1545,6 +1545,9 @@ fn detail(state: &WatchState, reply: &WindowReply, width: f32) -> El {
                 Some(ActionProducer::EligibilityV1) => "Choice by eligibility rule",
                 Some(ActionProducer::ConfidenceGuardV1) => "Choice by confidence guard",
                 Some(ActionProducer::UnavailableWaitV1) => "Model unavailable · wait rule",
+                None if trace.feature_schema == "watch-distilled-counts-v1" => {
+                    "Choice by distilled Vigil v1"
+                }
                 None => "Choice producer unavailable",
             }));
         if let Some(scores) = &trace.scores {

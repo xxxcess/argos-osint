@@ -154,6 +154,14 @@ impl Model {
     }
 
     pub(crate) fn score(&self, observation: &Observation) -> Option<f32> {
+        self.rank_score(observation, false).map(|(score, _)| score)
+    }
+
+    pub(crate) fn rank_score(
+        &self,
+        observation: &Observation,
+        distilled: bool,
+    ) -> Option<(f32, bool)> {
         let fields = &observation.fields;
         if !fields.valid()
             || !fields.eligible
@@ -181,10 +189,19 @@ impl Model {
             Lens::EntityLinkReview => input[INPUT - 1] = 1.0,
             _ => return None,
         }
-        let hidden: [f32; WIDTH] =
-            std::array::from_fn(|i| weights.hidden.output(&input, i).max(0.0));
-        let logit = weights.scorer.output(&hidden, 0);
-        logit.is_finite().then_some(logit)
+        let mask = if distilled {
+            super::student_mask(&self.digest)
+        } else {
+            None
+        };
+        let result = super::selective_head(
+            &input,
+            &weights.hidden,
+            &weights.scorer,
+            mask,
+            self.cutoff(fields.lens),
+        );
+        result.0.is_finite().then_some(result)
     }
 
     pub(crate) fn cutoff(&self, lens: Lens) -> f32 {
@@ -200,5 +217,29 @@ impl Model {
     pub(crate) fn rank(&self, observation: &Observation) -> Option<f32> {
         self.score(observation)
             .filter(|v| *v > self.cutoff(observation.fields.lens))
+    }
+}
+
+#[cfg(test)]
+mod distilled_tests {
+    use super::*;
+
+    #[test]
+    fn sampled_student_preserves_cutoff_and_falls_back_exactly() {
+        let model = Model::load(include_bytes!(
+            "../../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        assert!(super::super::student_mask(&model.digest).is_some());
+        for probe in &model.weights.probes {
+            let input = &probe.observation;
+            let exact = model.score(input).unwrap();
+            let (result, bounded) = model.rank_score(input, true).unwrap();
+            if bounded {
+                assert!(exact <= result && result <= model.cutoff(input.fields.lens));
+            } else {
+                assert_eq!(exact.to_bits(), result.to_bits());
+            }
+        }
     }
 }

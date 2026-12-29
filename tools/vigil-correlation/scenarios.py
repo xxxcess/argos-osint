@@ -59,15 +59,15 @@ def _pair_masks(x, adj, eligible):
     is present only if it arrived by cutoff. Each pair implies timing and
     observed attribution, never any transfer of bytes or causation.
     """
-    actors = _actor_visibility(adj)
+    actors = _actor_visibility(adj) & eligible[..., None]
     event_t = np.rint(x[..., :2, TIME] * (T - 1)).astype(np.int16)
     near = np.abs(event_t[:, :, 0, None] - event_t[:, None, :, 1]) <= LINK_LAG
-    left = actors[:, :, 0, :]
-    right = actors[:, :, 1, :]
-    same = ((left[:, :, None, :] & right[:, None, :, :]).any(axis=-1)
-            & near & eligible[:, :, 0, None] & eligible[:, None, :, 1])
-    different = ((left[:, :, None, :] & right[:, None, :, ::-1]).any(axis=-1)
-                 & near & eligible[:, :, 0, None] & eligible[:, None, :, 1])
+    # The two actor slots are fixed. Match each slot directly to avoid
+    # materializing a batch x T x T x actor tensor for each comparison.
+    file_a, file_b = actors[:, :, 0, 0, None], actors[:, :, 0, 1, None]
+    net_a, net_b = actors[:, None, :, 1, 0], actors[:, None, :, 1, 1]
+    same = near & ((file_a & net_a) | (file_b & net_b))
+    different = near & ((file_a & net_b) | (file_b & net_a))
     return same, different
 
 
@@ -344,7 +344,31 @@ def deterministic_scores(data, thresholds=None):
     return out
 
 
+def _check_pair_masks():
+    # Exhaust all actor subsets, including missing and ambiguous attribution.
+    # Reverse the arrival order and check both sides of the source-time cutoff.
+    x = np.zeros((16, T, N, F), np.float32)
+    adj = np.zeros((16, T, R, N, N), np.float32)
+    eligible = np.zeros((16, T, 2), bool)
+    eligible[:, -1, 0] = eligible[:, 0, 1] = True
+    for i in range(16):
+        adj[i, -1, ATTR_FILE, 0, 2:4] = [bool(i & 1), bool(i & 2)]
+        adj[i, 0, ATTR_NET, 1, 2:4] = [bool(i & 4), bool(i & 8)]
+    x[:, -1, 0, TIME] = LINK_LAG / (T - 1)
+    same, different = _pair_masks(x, adj, eligible)
+    for i in range(16):
+        left, right = i & 3, i >> 2
+        assert same[i, -1, 0] == bool(left & right)
+        assert different[i, -1, 0] == bool(left & ((right >> 1) | (right << 1)))
+    x[:, -1, 0, TIME] = (LINK_LAG + 1) / (T - 1)
+    assert not any(mask.any() for mask in _pair_masks(x, adj, eligible))
+    x[:, -1, 0, TIME] = 0
+    eligible[:, 0, 1] = False
+    assert not any(mask.any() for mask in _pair_masks(x, adj, eligible))
+
+
 def _check():
+    _check_pair_masks()
     for shift in (False, True):
         for p in (*PROFILES, "mixed"):
             d = generate(1024, 333, p, shift=shift)

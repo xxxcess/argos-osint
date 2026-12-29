@@ -31,16 +31,16 @@ def _groups(values, keys, k):
     return score, np.maximum(count - 1, 0).sum(axis=1)/size, repeated
 
 
-def _summaries(fields, idx):
+def _summaries(fields):
     """Two features per lens calculated from selected rows, without labels."""
-    t, v1, keys, v2, groups, v3, missing, v5 = (
-        np.take_along_axis(x, idx, axis=1) for x in fields)
+    t, v1, keys, v2, groups, v3, missing, v5 = fields
     sd = v1.std(axis=1) + 1.e-5
     early = t < .43
     late = t >= .57
-    early_mean = (v1*early).sum(1)/np.maximum(1, early.sum(1))
-    late_mean = (v1*late).sum(1)/np.maximum(1, late.sum(1))
-    temporal = np.where((early.sum(1) >= 2) & (late.sum(1) >= 2),
+    early_n, late_n = early.sum(1), late.sum(1)
+    early_mean = (v1*early).sum(1)/np.maximum(1, early_n)
+    late_mean = (v1*late).sum(1)/np.maximum(1, late_n)
+    temporal = np.where((early_n >= 2) & (late_n >= 2),
                         abs(late_mean-early_mean)/sd, 0.)
     zt = t - t.mean(axis=1, keepdims=True)
     zv = v1 - v1.mean(axis=1, keepdims=True)
@@ -50,15 +50,24 @@ def _summaries(fields, idx):
     med = np.median(v5, axis=1, keepdims=True)
     mad = np.median(abs(v5-med), axis=1, keepdims=True)*1.4826+1.e-4
     spike = abs(v5-med)/mad
+    missing_rate = missing.mean(axis=1)
     # A coverage measure complements the signal. No label or cause is exposed.
     return np.stack((
         np.stack((temporal/2, corr), axis=1),
         np.stack((link, repeated), axis=1),
         np.stack((group, group_repeated), axis=1),
-        np.stack((missing.mean(axis=1)/.25,
-                  np.sqrt(missing.mean(axis=1)*(1.-missing.mean(axis=1))/idx.shape[1])/.1), axis=1),
+        np.stack((missing_rate/.25,
+                  np.sqrt(missing_rate*(1.-missing_rate)/missing.shape[1])/.1), axis=1),
         np.stack(((spike > 3.5).mean(axis=1)/.08, spike.max(axis=1)/10), axis=1),
     ), axis=1).clip(0, 2).astype(np.float32)
+
+
+def _sample_summaries(fields, order, coarse_k, detail_k):
+    # Both samples use the same row order. Gather once and reuse the prefix.
+    rows = np.arange(order.shape[0])[:, None]
+    idx = order[:, :detail_k]
+    sample = tuple(x[rows, idx] for x in fields)
+    return _summaries(tuple(x[:, :coarse_k] for x in sample)), _summaries(sample)
 
 
 class Workstation:
@@ -113,10 +122,9 @@ class Workstation:
         v5 += injected[:,4,None]*sp*r.choice([-1,1],(n,rows))*r.uniform(4.5,9.0,(n,rows))
         fields = t, v1, keys, v2, groups, v3, missing, v5
         order = np.argsort(r.random((n,rows)),axis=1)
-        coarse_k = 22 if self.test else 32
-        self.coarse = _summaries(fields, order[:,:coarse_k])
-        self.detail = _summaries(fields, order[:,:72 if self.test else 96])
-        full = _summaries(fields, np.tile(np.arange(rows),(n,1)))
+        coarse_k, detail_k = (22, 72) if self.test else (32, 96)
+        self.coarse, self.detail = _sample_summaries(fields, order, coarse_k, detail_k)
+        full = _summaries(fields)
         # A synthetic verifier considers the independently generated mechanism
         # and full-table effect. A sampled score alone cannot establish truth.
         effect_min = np.array([.22, .17, .045, .25, .16])

@@ -10,6 +10,8 @@ use fleetworks_contracts::analysis::ModelArtifactSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "change_fallback.rs"]
+mod change_fallback;
 #[path = "sampled_policy.rs"]
 pub mod sampled_policy;
 

@@ -300,15 +300,27 @@ pub(super) fn summarize(
 
 /// Rank intersected local candidates, retaining Wait even if the caller
 /// omitted it. Missing weights and low confidence fail closed to Wait.
+#[cfg(any(test, feature = "embedded"))]
 pub(super) fn rank(
     previous: &[Observation],
     focus: &Observation,
     eligible: &[Action],
 ) -> (Vec<Action>, InferenceReceipt) {
+    rank_with_link(previous, focus, eligible, false)
+}
+
+pub(super) fn rank_with_link(
+    previous: &[Observation],
+    focus: &Observation,
+    eligible: &[Action],
+    #[cfg_attr(not(fleetworks_distilled), allow(unused_variables))] verified_file: bool,
+) -> (Vec<Action>, InferenceReceipt) {
     routed(
         previous,
         focus,
         eligible,
+        #[cfg(fleetworks_distilled)]
+        verified_file,
         POLICY.as_ref(),
         #[cfg(not(fleetworks_distilled))]
         *distilled::ENABLED,
@@ -326,6 +338,8 @@ fn rank_with_model(
         previous,
         focus,
         eligible,
+        #[cfg(fleetworks_distilled)]
+        false,
         model,
         #[cfg(not(fleetworks_distilled))]
         false,
@@ -336,6 +350,7 @@ fn routed(
     previous: &[Observation],
     focus: &Observation,
     eligible: &[Action],
+    #[cfg(fleetworks_distilled)] verified_file: bool,
     model: Option<&Model>,
     #[cfg(not(fleetworks_distilled))] enabled: bool,
 ) -> (Vec<Action>, InferenceReceipt) {
@@ -393,7 +408,7 @@ fn routed(
     #[cfg(not(fleetworks_distilled))]
     let logits = student.unwrap_or_else(|| model.logits(&history, focus));
     #[cfg(fleetworks_distilled)]
-    let logits = model.logits(&history, focus);
+    let logits = model.logits_with_link(&history, focus, verified_file);
     let mut ranked: Vec<_> = ACTIONS
         .into_iter()
         .zip(logits)

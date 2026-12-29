@@ -33,14 +33,27 @@ impl Model {
         Some(model)
     }
 
+    #[cfg(any(test, feature = "embedded"))]
     pub(super) fn logits(
         &self,
         history: &History<'_>,
         focus: &Observation,
     ) -> [f32; ACTIONS.len()] {
+        self.logits_with_link(history, focus, false)
+    }
+
+    pub(super) fn logits_with_link(
+        &self,
+        history: &History<'_>,
+        focus: &Observation,
+        verified_file: bool,
+    ) -> [f32; ACTIONS.len()] {
         let current = features(focus, focus, true);
         let mut x = [0_f32; 20];
         x[..11].copy_from_slice(&current[..11]);
+        // Feed the existing binary relation, never boost a logit twice or
+        // bypass eligibility, abstention or checkpoint validation.
+        x[11] = f32::from(u8::from(verified_file && focus.kind == Kind::Request));
         let mut peak = 0_f32;
         let mut samples = 0;
         // Binary presence over the last ten minutes prevents burst amplification.

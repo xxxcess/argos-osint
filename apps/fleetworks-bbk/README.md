@@ -8,6 +8,8 @@ Select a square with the pointer or arrow keys, then choose an action below the 
 
 The launch protocol chooses a private workspace under the platform's local application data directory. The database is `Fleetworks/bbk/<workspace>/classic.sqlite3`. It stores private engine state. Keep it under the same operating-system user and never publish a copy as a replay. Each accepted command, ordered events, optional end-of-turn snapshot, receipt and updated head commit together. Replay loads one frame at a time. Recorded gaps are labelled. A corrupt head or unreadable database blocks affected commands. Close BBK and preserve the entire workspace directory, including SQLite sidecars, for recovery.
 
+When Venture is listening in the same workspace, its Active trace can show planner requests and whether live commands were saved or rejected. After a successful planner commit, the active planner’s authorized perspective can also supply [two competing action categories and their scores](../../docs/wiki/code/bbk.md#local-decision-activity-in-venture). These one-way local notifications omit match identifiers, unit positions, targets, executable commands and private receipt text. An unavailable or busy listener can miss events. Replay produces no notifications and play stays available without Venture.
+
 Only Venture edits preferences. The optional system cue at the end of a turn uses the macOS system sound player or Linux canberra-gtk-play when present. Its absence has no effect on play.
 
 ## Verification

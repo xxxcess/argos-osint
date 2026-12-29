@@ -12,6 +12,7 @@
 //! versioned [`fleetworks_bbk_contracts::Ruleset`].
 
 pub mod autopilot;
+pub mod decision;
 mod environment;
 pub mod graph;
 pub mod neural_input;

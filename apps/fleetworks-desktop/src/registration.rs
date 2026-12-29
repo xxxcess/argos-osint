@@ -54,6 +54,7 @@ impl State {
     pub(crate) fn invalidate_origin(&mut self) {
         self.origin_revision = self.origin_revision.wrapping_add(1);
         self.clear_host_metrics();
+        self.cloud.clear();
         self.reset_inbox_for_authority();
         self.close_actor_catalog();
         self.watch = Default::default();
@@ -161,6 +162,7 @@ impl State {
                     || !previous.same_request_context(&registered.context)
             })
         }) {
+            self.cloud.clear();
             self.reset_inbox_for_authority();
             self.reset_inbox_qa_authority();
             self.watch = Default::default();
@@ -172,6 +174,9 @@ impl State {
         }
         match result {
             Ok(registered) => {
+                if self.registration.context.is_none() {
+                    self.cloud.clear();
+                }
                 self.registration.context = Some(registered.context);
                 self.sync_jobs_binding();
                 self.registration.receipt = Load::Ready(registered.receipt);

@@ -93,6 +93,60 @@ class BbkPackTests(unittest.TestCase):
         self.assertEqual((self.downloaded_pack / pack.CHECKPOINT).read_bytes(), WEIGHTS)
         self.assertTrue((self.venv / "bin/python").is_file())
 
+    def declare_publisher(self, *, pin=True, digest=None):
+        publisher = self.downloaded_pack / pack.TELEMETRY
+        publisher.write_bytes(b"optional telemetry fixture")
+        self.manifest["cloud_telemetry_sha256"] = digest or pack.sha256_bytes(publisher.read_bytes())
+        (self.downloaded_pack / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+        names = (*pack.PACK_FILES, pack.TELEMETRY) if pin else pack.PACK_FILES
+        sums = "".join(f"{pack.sha256_bytes((self.downloaded_pack / name).read_bytes())}  models/bbk/{name}\n"
+                       for name in names)
+        (self.source / pack.PACK_SUMS).write_text(sums, encoding="utf-8")
+        self.sums_sha256 = pack.sha256_bytes(sums.encode("utf-8"))
+        return publisher
+
+    def test_pinned_publisher_installs_and_verifies_with_the_worker(self):
+        publisher = self.declare_publisher()
+        self.assertEqual(self.install()["schema_version"], 2)
+        installed = self.model / pack.TELEMETRY
+        self.assertEqual(installed.read_bytes(), publisher.read_bytes())
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
+        with mock.patch.object(pack, "cpu_probe", side_effect=self.probe):
+            self.assertEqual(pack.run(self.args("verify"))["status"], "verified")
+        installed.write_bytes(b"changed after installation")
+        with self.assertRaisesRegex(ValueError, "telemetry SHA-256 mismatch"):
+            pack.run(self.args("verify"))
+        self.assertEqual(pack.run(self.args("remove"))["status"], "removed")
+
+    def test_legacy_packs_cannot_adopt_unpinned_telemetry(self):
+        extra = self.downloaded_pack / pack.TELEMETRY
+        extra.write_bytes(b"unverified")
+        with self.assertRaisesRegex(ValueError, "Undeclared"):
+            self.install()
+        extra.unlink()
+        self.assertEqual(self.install()["schema_version"], 1)
+        unexpected = self.model / pack.TELEMETRY
+        pack.write_private(unexpected, b"unmanaged file")
+        for action in ("verify", "remove"):
+            with self.assertRaisesRegex(ValueError, "unexpected files"):
+                pack.run(self.args(action))
+        self.assertTrue(unexpected.exists())
+
+    def test_publisher_requires_both_pins_and_a_regular_file_before_execution(self):
+        with mock.patch.object(pack, "cpu_probe") as probe:
+            for fields in ({"pin": False}, {"digest": "0" * 64}):
+                self.declare_publisher(**fields)
+                with self.assertRaisesRegex(ValueError, "telemetry SHA-256 mismatch"):
+                    pack.run(self.args("install"))
+            path = self.declare_publisher()
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing regular"):
+                pack.run(self.args("install"))
+            path.symlink_to(self.downloaded_pack / "features.py")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                pack.run(self.args("install"))
+            probe.assert_not_called()
+
     def test_busy_workspace_rejects_all_actions_without_taking_ownership(self):
         lock = self.state / pack.STATE_LOCK
         lock.write_bytes(b"old PID\n")

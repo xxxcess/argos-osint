@@ -94,7 +94,16 @@ def verify_pack(output, source):
         "Discovery V2 must start from the exact packaged hybrid checkpoint for this source",
     )
     worker_digests = {}
-    for name in ("runner.py", "features.py", "decision_head.py"):
+    names = ["runner.py", "features.py", "decision_head.py"]
+    telemetry = pack / "cloud_telemetry.py"
+    require(not telemetry.is_symlink(), "unexpected telemetry symlink")
+    if "cloud_telemetry_sha256" in manifest:
+        require(telemetry.is_file() and sha256(telemetry) == manifest["cloud_telemetry_sha256"],
+                "packaged telemetry digest mismatch")
+        names.append(telemetry.name)
+    else:
+        require(not telemetry.exists(), "undeclared telemetry module")
+    for name in names:
         worker_digest = sha256(pack / name)
         require(worker_digest == sha256(NEURAL / name), f"packaged worker source mismatch: {name}")
         worker_digests[name] = worker_digest

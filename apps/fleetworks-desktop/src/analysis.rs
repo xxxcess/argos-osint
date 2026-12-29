@@ -39,6 +39,8 @@ use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
 use crate::backend::ActivityJob;
+use crate::cloud::Signal;
+use crate::cloud::Source;
 use crate::connection::RequestTask;
 use crate::data_catalog::CatalogOpener;
 
@@ -110,6 +112,7 @@ pub(crate) enum RunView {
 
 #[derive(Default)]
 pub(crate) struct AnalysisState {
+    progress: trace::Progress,
     /// A local display preference pinned to the job that was inspected.
     pub(crate) run_view: Option<(String, RunView)>,
     pub(crate) builds: product_build::ProductBuilds,
@@ -787,6 +790,13 @@ impl State {
                 state.analysis.import_request = None;
                 match result {
                     Ok(profile) => {
+                        state.cloud.record(
+                            Source::Studio,
+                            Signal::Transfer,
+                            "CSV imported",
+                            profile.row_count.unwrap_or_default(),
+                            state.clock,
+                        );
                         if state.page == Page::Brain
                             && state.analysis.data == Some(DataPage::Import)
                             && state.analysis.import_generation == generation
@@ -801,13 +811,28 @@ impl State {
                         state.refresh_analysis_catalog();
                     }
                     Err(error) => {
+                        state.cloud.record(
+                            Source::Studio,
+                            Signal::Warning,
+                            "Import not confirmed",
+                            0,
+                            state.clock,
+                        );
                         state.analysis.csv.error = Some(error);
                         state.record_analysis_import_issue();
                     }
                 }
             },
         );
-        if self.analysis.import_request.is_none() {
+        if self.analysis.import_request.is_some() {
+            self.cloud.record(
+                Source::Studio,
+                Signal::Transfer,
+                "Importing CSV",
+                0,
+                self.clock,
+            );
+        } else {
             self.analysis.csv.uploading = false;
             self.analysis.csv.error = Some(
                 "CSV ingestion is unavailable. Check the Embedded connection and retry.".to_owned(),
@@ -825,6 +850,13 @@ impl State {
         self.analysis.upload_generation = self.analysis.upload_generation.wrapping_add(1);
         self.analysis.import_request = None;
         self.analysis.csv.uploading = false;
+        self.cloud.record(
+            Source::Studio,
+            Signal::Warning,
+            "Import interrupted",
+            0,
+            self.clock,
+        );
         self.analysis.csv.error = Some(
             "Import interrupted. Check Data for a completed import or retry this file.".to_owned(),
         );
@@ -967,6 +999,17 @@ impl State {
                 state.analysis.workspace_request = None;
                 match result {
                     Ok(AnalysisResponse::Profile(profile)) => {
+                        if let Some((signal, label)) =
+                            trace::profile(&state.analysis.workspace, &profile)
+                        {
+                            state.cloud.record(
+                                Source::Studio,
+                                signal,
+                                label,
+                                profile.rows_profiled,
+                                state.clock,
+                            );
+                        }
                         state.analysis.workspace = Load::Ready(profile);
                         state.analysis.workspace_error = None;
                     }
@@ -1702,6 +1745,10 @@ impl State {
                 state.analysis.status_request = None;
                 state.analysis.job_reading = false;
                 if let Ok(AnalysisResponse::Latest(Some(run))) = result {
+                    state
+                        .analysis
+                        .progress
+                        .observe(&run, false, &mut state.cloud, state.clock);
                     state.analysis.set_run(run);
                 }
             },
@@ -1849,6 +1896,10 @@ impl State {
         state.analysis.command_request = None;
         match result {
             Ok(AnalysisResponse::Run(run)) => {
+                state
+                    .analysis
+                    .progress
+                    .observe(&run, true, &mut state.cloud, state.clock);
                 state.analysis.set_run(run);
                 state.analysis.next_status_at = state.clock;
                 state.analysis.error = None;
@@ -1937,6 +1988,10 @@ impl State {
                             state.bind_analysis_job_dataset();
                             state.reveal_control("analysis-findings");
                         }
+                        state
+                            .analysis
+                            .progress
+                            .observe(&run, false, &mut state.cloud, state.clock);
                         state.analysis.set_run(run);
                         state.analysis.error = None;
                     }
@@ -2121,6 +2176,7 @@ mod fixtures;
 mod guided_history_tests;
 mod import_preview;
 pub(crate) mod product_build;
+mod trace;
 
 #[cfg(test)]
 mod tests {

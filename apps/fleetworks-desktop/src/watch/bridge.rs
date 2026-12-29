@@ -1,6 +1,9 @@
 //! Registered, user-private connection for the standalone Vigil window.
 //! Only typed observation commands cross this boundary. Embedded remains
 //! the single legacy writer and rechecks registration on every request.
+mod activity;
+mod decision;
+
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
@@ -16,9 +19,11 @@ use fleetworks_contracts::{Client, ClientError};
 use fleetworks_launch::{bridge_socket, preferences, registry, verified_entry, Product};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::{RequestTask, State, Tx};
+use crate::cloud::Source;
 
 /// Expose only the narrow bridge, and only to the currently installed Vigil.
 /// The same-directory override is strictly for local debug development.
@@ -52,6 +57,7 @@ pub(super) struct Broker {
     epoch: u64,
     maintenance: bool,
     source_catalog: bool,
+    activity: mpsc::Receiver<activity::Event>,
     task: RequestTask,
     socket: PathBuf,
     inode: u64,
@@ -69,10 +75,10 @@ impl Drop for Broker {
 }
 
 impl State {
-    pub(crate) fn poll_vigil(&mut self, _tx: &mut Tx) {
+    pub(crate) fn poll_vigil(&mut self, _tx: &mut Tx) -> bool {
         if !self.watch_supported() || self.fixture {
             self.watch.bridge = None;
-            return;
+            return false;
         }
         let maintenance = self.watch_can_write();
         let source_catalog = self.connection.capabilities.as_ref().is_some_and(|caps| {
@@ -80,17 +86,36 @@ impl State {
                 .iter()
                 .any(|feature| feature == WATCH_SOURCE_CATALOG_FEATURE)
         });
-        if self.watch.bridge.as_ref().is_some_and(|broker| {
+        // Discard queued events with the broker on any change of authority.
+        if let Some(broker) = self.watch.bridge.as_mut().filter(|broker| {
             Some(&broker.context) == self.registration.context.as_ref()
                 && broker.epoch == self.connection.epoch
                 && broker.maintenance == maintenance
                 && broker.source_catalog == source_catalog
                 && !broker.task.0.is_finished()
         }) {
-            return;
+            let mut changed = false;
+            for _ in 0..activity::CAPACITY {
+                let Ok(event) = broker.activity.try_recv() else {
+                    break;
+                };
+                self.cloud.record(
+                    Source::Vigil,
+                    event.signal,
+                    event.label,
+                    event.units,
+                    self.clock,
+                );
+                for decision in event.details {
+                    self.cloud.record_decision(decision, self.clock);
+                }
+                changed = true;
+            }
+            return changed;
         }
         self.watch.bridge = None;
         self.watch.bridge = self.bind_vigil(maintenance, source_catalog).ok();
+        false
     }
 
     fn bind_vigil(&self, maintenance: bool, source_catalog: bool) -> Result<Broker> {
@@ -126,6 +151,7 @@ impl State {
         let listener = UnixListener::bind(&socket)?;
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
         let inode = fs::symlink_metadata(&socket)?.ino();
+        let (events, activity) = mpsc::channel(activity::CAPACITY);
         let task = services.runtime.spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let Some(pid) = stream
@@ -146,6 +172,7 @@ impl State {
                 let mut owned = false;
                 let mut session = Session {
                     client: &client,
+                    trace: activity::Trace::new(&events),
                     maintenance,
                     source_catalog,
                     workspace: &workspace,
@@ -160,15 +187,19 @@ impl State {
                 .await
                 {}
                 if owned {
-                    let _ = timeout(
+                    let stopped = timeout(
                         Duration::from_secs(3),
                         client.watch(&Command::WindowStop { lease }),
                     )
                     .await;
+                    session
+                        .trace
+                        .finish(matches!(stopped, Ok(Ok(snapshot)) if !snapshot.enabled));
                 }
             }
         });
         Ok(Broker {
+            activity,
             context,
             epoch: self.connection.epoch,
             maintenance,
@@ -182,6 +213,7 @@ impl State {
 
 struct Session<'a> {
     client: &'a Client,
+    trace: activity::Trace<'a>,
     maintenance: bool,
     source_catalog: bool,
     workspace: &'a str,
@@ -264,9 +296,14 @@ impl Session<'_> {
                 Command::WindowLookup { id, sha256 }
             }
         };
-        let snapshot = self.client.watch(&command).await?;
+        let snapshot = self
+            .client
+            .watch(&command)
+            .await
+            .inspect_err(|_| self.trace.failed())?;
         self.catalog.clone_from(&snapshot.source_catalog);
         *owned &= snapshot.enabled && !matches!(command, Command::WindowStop { .. });
+        self.trace.observe(&command, &snapshot, *owned);
         let exact = match selected {
             Some(id) if !snapshot.observations.iter().any(|row| row.id == id) => {
                 retained_record(self.client.watch_observation(id).await)?

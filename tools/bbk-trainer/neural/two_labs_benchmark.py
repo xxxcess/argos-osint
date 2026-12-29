@@ -7,6 +7,7 @@ representation differs. These are simulated analytical probes, not the native
 product's decision ABI, live telemetry or security verdicts. Never install the
 candidate checkpoints.
 """
+import cloud_telemetry
 import argparse
 import hashlib
 import json
@@ -216,12 +217,12 @@ def fit(model, demos, mode):
             "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad)}
 
 
-def model_pick(policy, model, candidates, history, state, backbone=None):
+def model_pick(policy, model, candidates, history, state, backbone=None, *, scores_out=None):
     if policy in ("calibrated_set_moe", "calibrated_set_moe_reset", "set_attention_mlp"):
         active_backbone = backbone if policy.startswith("calibrated_set_moe") else None
         return pick_adapter_action(
             model, candidates, history, state, observation_frame, active_backbone,
-            reset_memory=(policy == "calibrated_set_moe_reset"),
+            reset_memory=(policy == "calibrated_set_moe_reset"), scores_out=scores_out,
         )
     with torch.inference_mode():
         if policy == "semantic_mlp":
@@ -235,6 +236,8 @@ def model_pick(policy, model, candidates, history, state, backbone=None):
         legal_score = score[:len(candidates)]
         if not torch.isfinite(legal_score).all():
             raise ValueError("nonfinite policy score")
+        if scores_out is not None:
+            scores_out.update(zip((c.action_id for c in candidates), legal_score.tolist(), strict=True))
         return candidates[int(legal_score.argmax())].action_id, state
 
 
@@ -244,9 +247,11 @@ def evaluate(scenario, policy, model=None, backbone=None):
     rng = random.Random(f"{TEST_SEED}/{scenario.scenario_id}")
     while not episode.done:
         candidates = episode.observe()
+        measured = {} if cloud_telemetry.enabled() else None
         start = time.process_time_ns()
         if model is not None:
-            chosen, state = model_pick(policy, model, candidates, history, state, backbone=backbone)
+            chosen, state = model_pick(policy, model, candidates, history, state, backbone=backbone,
+                                       scores_out=measured)
         elif policy == "random":
             useful = [c.action_id for c in candidates if c.action_id != STOP]
             chosen = rng.choice(useful or [STOP])
@@ -255,7 +260,16 @@ def evaluate(scenario, policy, model=None, backbone=None):
         latency.append((time.process_time_ns() - start)/1e6)
         if chosen not in [c.action_id for c in candidates]:
             raise ValueError("invalid policy decision")
+        if measured is not None:
+            basis = "Neural" if model is not None else "Exploration" if policy == "random" else "Objective"
+            if model is None and policy in ("domain_cues", "adaptive"):
+                measured.update((c.action_id, episode._cue_score(c, policy == "adaptive"))
+                                for c in candidates if 0 <= c.action_id < WAIT)
+                if chosen in (WAIT, STOP) and measured:
+                    basis = "Threshold"
         result = episode.step(chosen)
+        if measured is not None:
+            cloud_telemetry.lab(scenario.domain, candidates, chosen, measured, basis=basis)
         history.append((chosen, result.hit))
         decisions.append({"action": chosen, "hit": bool(result.hit)})
     return {**episode.metrics(), "scenario_id": scenario.scenario_id, "family": scenario.family,

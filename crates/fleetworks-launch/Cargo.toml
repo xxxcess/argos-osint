@@ -10,6 +10,7 @@ publish = false
 nightly-authorization = ["dep:semver", "dep:tough"]
 
 [dependencies]
+fleetworks-bbk-contracts = { path = "../fleetworks-bbk-contracts" }
 anyhow.workspace = true
 dirs.workspace = true
 semver = { version = "1", optional = true }

@@ -16,6 +16,7 @@ use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::SelectionStage;
+use fleetworks_contracts::evidence::LensComparison;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -161,6 +162,8 @@ enum ObservationStatus {
 
 #[derive(Serialize)]
 struct ScoreDiagnostic {
+    #[serde(skip)]
+    eligible: bool,
     logit: f32,
     cutoff: f32,
     margin: f32,
@@ -812,6 +815,7 @@ impl SelectionDiagnostics {
             self.above_threshold += usize::from(above_threshold);
             if let Some(candidate) = self.candidate(candidate_id) {
                 candidate.score = Some(ScoreDiagnostic {
+                    eligible,
                     logit,
                     cutoff,
                     margin: logit - cutoff,
@@ -827,6 +831,55 @@ impl SelectionDiagnostics {
             candidate.observation = Some(ObservationStatus::RejectedByScorer);
             candidate.rejection_stage = RejectionStage::ScorerRejected;
         }
+    }
+
+    /// Reuse the scores from this invocation. Enumeration order alone is
+    /// neither a ranking nor evidence of a preference before scoring.
+    pub(super) fn comparison(&self) -> Option<LensComparison> {
+        fn micros(value: f32) -> Option<i64> {
+            let scaled = (f64::from(value) * 1_000_000.).round();
+            (scaled.is_finite() && scaled.abs() <= 1e15).then_some(scaled as i64)
+        }
+
+        let mut scored: Vec<_> = self
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let score = candidate.score.as_ref()?;
+                (score.eligible && score.logit.is_finite() && score.cutoff.is_finite())
+                    .then_some((candidate, score))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.logit.total_cmp(&a.1.logit));
+        let (candidate, score) = if let Some(selected) = &self.selected_candidate_id {
+            let (winner, top) = scored
+                .iter()
+                .copied()
+                .find(|(c, s)| &c.candidate_id == selected && s.above_threshold)?;
+            if let Some((rival, second)) = scored
+                .iter()
+                .copied()
+                .find(|(c, s)| &c.candidate_id != selected && s.above_threshold)
+            {
+                return Some(LensComparison::Scored {
+                    selected: winner.lens,
+                    rival: rival.lens,
+                    logits_micros: [micros(top.logit)?, micros(second.logit)?],
+                });
+            }
+            (winner, top)
+        } else {
+            let (candidate, score) = *scored.first()?;
+            if score.above_threshold || self.stage != SelectionStage::AllScoresBelowThreshold {
+                return None;
+            }
+            (candidate, score)
+        };
+        Some(LensComparison::Threshold {
+            candidate: candidate.lens,
+            logit_micros: micros(score.logit)?,
+            cutoff_micros: micros(score.cutoff)?,
+        })
     }
 
     pub(super) fn finish(&mut self, selected: Option<(String, Lens)>, encoding: bool) {
@@ -2348,6 +2401,37 @@ mod tests {
             .limitations
             .iter()
             .any(|detail| detail.contains("16 MiB")));
+    }
+
+    #[test]
+    fn comparison_uses_actual_winner_and_strongest_other_admitted_score() {
+        let mut diagnostics = SelectionDiagnostics::default();
+        for (id, lens, score, eligible) in [
+            ("first", Lens::ChangeInvestigation, 1.0, true),
+            ("masked", Lens::EntityLinkReview, 4.0, false),
+            ("other", Lens::EntityLinkReview, 2.0, true),
+            ("winner", Lens::ChangeInvestigation, 3.0, true),
+        ] {
+            diagnostics.candidates.push(CandidateDiagnostic {
+                candidate_id: id.into(),
+                lens,
+                primary: true,
+                rejection_stage: RejectionStage::None,
+                plan_rejection: None,
+                observation: None,
+                score: None,
+            });
+            diagnostics.record_score(id, Some(score), 0., eligible, "fixture");
+        }
+        diagnostics.finish(Some(("winner".into(), Lens::ChangeInvestigation)), false);
+        assert_eq!(
+            diagnostics.comparison(),
+            Some(LensComparison::Scored {
+                selected: Lens::ChangeInvestigation,
+                rival: Lens::EntityLinkReview,
+                logits_micros: [3_000_000, 2_000_000],
+            })
+        );
     }
 
     #[test]

@@ -233,6 +233,7 @@ pub enum Intent {
 
 /// One state owns navigation, context, client and asynchronous request guards.
 pub struct State {
+    pub(crate) cloud: crate::cloud::Cloud,
     pub(crate) venture: crate::venture::Venture,
     pub accessibility: Accessibility,
     /// Cold-launch splash and connection choice. Finished by default so fixtures skip it.
@@ -353,6 +354,7 @@ impl Default for State {
             commands: crate::command_panel::CommandPanel::default(),
             page: Page::Workstation,
             venture: crate::venture::Venture::default(),
+            cloud: Default::default(),
             workspace_destination: None,
             workspace_return: None,
             workspace_areas_open: false,
@@ -1369,7 +1371,8 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let previous_clock = state.clock;
     state.clock = now;
     let mut changed = state.poll_venture(tx) | state.poll_workstation_menu(now);
-    state.poll_vigil(tx);
+    changed |= state.poll_vigil(tx);
+    changed |= state.poll_cloud(now, tx);
     state.publish_settings_window();
     if state.startup.active() && !state.setup_gateway && !state.connected() {
         return state.poll_startup_default(tx) || changed;
@@ -1433,6 +1436,22 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.cloud.open
+        && event.key == Key::Escape
+        && !state.commands.open
+        && !state.has_active_confirmation()
+        && state.workstation_menu.is_none()
+        && !state.host_pulse_open
+        && !state.settings_modal_open()
+        && !state.venture_search_blocked()
+        && !state.inbox_modal_visible()
+        && !state.startup.distributed_dialog_open()
+    {
+        if !tx.key_repeat() {
+            state.escape_cloud(tx);
+        }
+        return true;
+    }
     if state.venture.open {
         return state.application_key(event, tx);
     }
@@ -1669,6 +1688,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut kit = theme::kit();
     let mut layers = Vec::new();
     crate::material::configure_kit(&mut kit, preferences);
+    crate::cloud::overlay(state, cx, &kit, preferences, &mut layers);
     if state.venture.open {
         let library = crate::venture::view(state, cx, &kit, preferences, &mut layers);
         workstation_action_overlays(state, cx, preferences, &kit, &mut layers);
@@ -2157,6 +2177,7 @@ pub(crate) fn venture_action_rail(
                 .inert()
                 .a11y_hidden(),
         )
+        .child(crate::cloud::avatar(state, kit, preferences))
         .child(views::workstation_switcher(state, preferences, kit));
     rune::col()
         .w(width)
@@ -2246,9 +2267,14 @@ fn workstation_action_overlays(
         .layout_with(views::WORKSTATION_FOLDER_TOGGLE, |rect| rect)
         .unwrap_or([width - 50.0, height / 2.0, 44.0, 44.0]);
     if let Some(panel) = views::workstation_switcher_options(state, preferences, kit) {
+        let menu_height = if state.connected() && !state.is_local_backend() {
+            206.0
+        } else {
+            166.0
+        };
         let panel = panel.w(MENU_WIDTH).absolute(
             (x - MENU_WIDTH - 8.0).max(8.0),
-            (y + h - 166.0).clamp(8.0, (height - 178.0).max(8.0)),
+            (y + h - menu_height).clamp(8.0, (height - menu_height - 12.0).max(8.0)),
         );
         layers.push(
             if state

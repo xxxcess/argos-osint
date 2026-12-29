@@ -1,0 +1,170 @@
+[
+  {
+    "task": "Vigil",
+    "id": "V627.12",
+    "options": [
+      "Wait",
+      "Flag new destinations"
+    ],
+    "before": [
+      4.102960586547852,
+      3.8315329551696777
+    ],
+    "after": [
+      3.9348294734954834,
+      4.16369104385376
+    ],
+    "story": [
+      "“Wait” led on the first pass.",
+      "“Flag new destinations” was 0.27 points behind.",
+      "New destinations stood out. Vigil switched from waiting to an alert."
+    ],
+    "influence": "Restoring only the previous destination novelty score makes “Wait” win.",
+    "feature": "destination novelty",
+    "test": "destination novelty",
+    "alternative": [
+      4.512343168258667,
+      0.17285215854644775
+    ]
+  },
+  {
+    "task": "Dataset Studio",
+    "id": "S335.2",
+    "options": [
+      "Verify spikes",
+      "Check group patterns"
+    ],
+    "before": [
+      1.5638034343719482,
+      1.0692238807678223
+    ],
+    "after": [
+      1.4147347211837769,
+      1.5233750343322754
+    ],
+    "story": [
+      "“Verify spikes” led on the first pass.",
+      "“Check group patterns” was 0.49 points behind.",
+      "Spikes looked less frequent in the larger sample. Group patterns took the lead."
+    ],
+    "influence": "Restoring only the initial spike rate score makes “Verify spikes” win.",
+    "feature": "spike rate",
+    "test": "sample signal",
+    "alternative": [
+      6.581892490386963,
+      1.5195503234863281
+    ]
+  },
+  {
+    "task": "Vigil",
+    "id": "V855.11",
+    "options": [
+      "Wait",
+      "Flag new files"
+    ],
+    "before": [
+      3.9141154289245605,
+      3.787395477294922
+    ],
+    "after": [
+      3.987776279449463,
+      4.2050018310546875
+    ],
+    "story": [
+      "“Wait” led on the first pass.",
+      "“Flag new files” was 0.13 points behind.",
+      "The share of unfamiliar files rose. Vigil switched to a file alert."
+    ],
+    "influence": "Restoring only the previous file novelty score makes “Wait” win.",
+    "feature": "file novelty",
+    "test": "file novelty",
+    "alternative": [
+      4.236465930938721,
+      2.2797491550445557
+    ]
+  },
+  {
+    "task": "Dataset Studio",
+    "id": "S84.2",
+    "options": [
+      "Verify missing values",
+      "Stop"
+    ],
+    "before": [
+      1.2784175872802734,
+      0.9187518358230591
+    ],
+    "after": [
+      1.0028870105743408,
+      1.512905478477478
+    ],
+    "story": [
+      "“Verify missing values” led on the first pass.",
+      "“Stop” was 0.36 points behind.",
+      "The larger sample had a lower missing rate. Studio chose to stop."
+    ],
+    "influence": "Restoring only the initial missing rate score makes “Verify missing values” win.",
+    "feature": "missing rate",
+    "test": "sample signal",
+    "alternative": [
+      4.520251274108887,
+      1.3017163276672363
+    ]
+  },
+  {
+    "task": "Vigil",
+    "id": "V886.10",
+    "options": [
+      "Flag new destinations",
+      "Wait"
+    ],
+    "before": [
+      4.3813347816467285,
+      4.28542947769165
+    ],
+    "after": [
+      5.052593231201172,
+      4.607901096343994
+    ],
+    "story": [
+      "“Flag new destinations” led on the first pass.",
+      "“Wait” was 0.10 points behind.",
+      "More destinations looked unfamiliar. The alert kept its lead."
+    ],
+    "influence": "Restoring only the previous destination novelty score makes “Wait” win.",
+    "feature": "destination novelty",
+    "test": "destination novelty",
+    "alternative": [
+      3.723422050476074,
+      4.72755241394043
+    ]
+  },
+  {
+    "task": "Dataset Studio",
+    "id": "S830.2",
+    "options": [
+      "Stop",
+      "Verify time shift"
+    ],
+    "before": [
+      0.9639139175415039,
+      0.8277564644813538
+    ],
+    "after": [
+      1.5373895168304443,
+      0.7356925010681152
+    ],
+    "story": [
+      "“Stop” led on the first pass.",
+      "“Verify time shift” was 0.14 points behind.",
+      "The time shift weakened in the larger sample. Studio still chose to stop."
+    ],
+    "influence": "Restoring only the initial time shift score makes “Verify time shift” win.",
+    "feature": "time shift",
+    "test": "sample signal",
+    "alternative": [
+      1.0985544919967651,
+      5.424869537353516
+    ]
+  }
+]

@@ -7,28 +7,64 @@ use fleetworks_contracts::watch::{Kind, Observation};
 
 use super::model::summary::LINK_WINDOW_MS;
 
-const SLOTS: usize = 2_171;
-const WIDTH: usize = 30;
-type Entry = [u8; WIDTH];
+const SLOTS: usize = 4_352;
+const BUCKETS: usize = 2_048;
 
-/// One index per capture epoch. Drop on stop, reset or source change.
-/// Two independent per-instance keys prevent sharing host fingerprints.
-pub struct FileHosts {
-    keys: [RandomState; 2],
-    entries: Box<[Entry]>,
-    next: usize,
-    sweep: usize,
+// A one-based link leaves zero for an empty chain. Store the full millisecond
+// timestamp so expired and future hits don't trigger reads of older records.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    tag: [u8; 4],
+    time: [u8; 6],
+    offset: u16,
+    previous: u16,
 }
 
-const _: () = assert!(size_of::<FileHosts>() + SLOTS * WIDTH <= 64 * 1024);
+impl Entry {
+    fn timestamp(&self) -> u64 {
+        let mut bytes = [0; 8];
+        bytes[..6].copy_from_slice(&self.time);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn expire(&mut self) {
+        // Earlier arrivals in this chain may still have valid timestamps.
+        *self = Self {
+            previous: self.previous,
+            ..Self::default()
+        };
+    }
+}
+
+/// One private, keyed index per capture epoch. Drop on stop, reset or source
+/// change. No host strings or prior decisions are retained here.
+pub struct FileHosts {
+    key: RandomState,
+    entries: Box<[Entry]>,
+    heads: Box<[u16]>,
+    base: u64,
+    next: usize,
+    sweep: usize,
+    last: Option<u64>,
+    repeated: bool,
+}
+
+// Maximum retained state of the original index, including the struct.
+const _: () = assert!(
+    size_of::<FileHosts>() + SLOTS * size_of::<Entry>() + BUCKETS * size_of::<u16>() <= 65_194
+);
 
 impl Default for FileHosts {
     fn default() -> Self {
         Self {
-            keys: [RandomState::new(), RandomState::new()],
-            entries: vec![[0; WIDTH]; SLOTS].into_boxed_slice(),
+            key: RandomState::new(),
+            entries: vec![Entry::default(); SLOTS].into_boxed_slice(),
+            heads: vec![0; BUCKETS].into_boxed_slice(),
+            base: 0,
             next: 0,
             sweep: 0,
+            last: None,
+            repeated: false,
         }
     }
 }
@@ -40,13 +76,8 @@ fn host(row: &Observation) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn timestamp(entry: &Entry) -> u64 {
-    let mut bytes = [0; 8];
-    bytes[..6].copy_from_slice(&entry[16..22]);
-    u64::from_le_bytes(bytes)
-}
-
-pub(super) fn matches(file: &Observation, request: &Observation) -> bool {
+/// Require the full source row from the current owner, including both cutoffs.
+pub fn matches(file: &Observation, request: &Observation) -> bool {
     file.kind == Kind::File
         && request.kind == Kind::Request
         && file.id != 0
@@ -61,60 +92,110 @@ pub(super) fn matches(file: &Observation, request: &Observation) -> bool {
 }
 
 impl FileHosts {
-    fn key(&self, row: &Observation) -> Option<[u8; 16]> {
-        let value = host(row)?.to_ascii_lowercase();
-        let mut key = [0; 16];
-        for (bytes, hasher) in key.chunks_exact_mut(8).zip(&self.keys) {
-            bytes.copy_from_slice(&hasher.hash_one(&value).to_le_bytes());
+    fn hash(&self, row: &Observation) -> Option<u64> {
+        let value = host(row)?;
+        Some(if value.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.key.hash_one(value.to_ascii_lowercase())
+        } else {
+            self.key.hash_one(value)
+        })
+    }
+
+    // Rebase instead of wrapping IDs. For a continuous sampler this keeps
+    // 32,767 preceding arrivals (ordinary storage holds 8,192) and amortizes
+    // the pass over at least 32,768 new arrivals.
+    fn rebase(&mut self, id: u64) {
+        let new_base = id - (1 << 15);
+        let shift = (new_base - self.base).min(u16::MAX as u64) as u16;
+        for entry in &mut self.entries {
+            if entry.offset > shift {
+                entry.offset -= shift;
+            } else {
+                entry.expire();
+            }
         }
-        Some(key)
+        self.base = new_base;
     }
 
     /// Record only after persistence succeeds. Consecutive bursts share
     /// two slots so one busy host cannot displace all other links.
     pub fn observe(&mut self, row: &Observation) {
-        let stale = &mut self.entries[self.sweep];
-        if row.at_ms.saturating_sub(timestamp(stale)) > LINK_WINDOW_MS {
-            stale.fill(0);
-        }
-        self.sweep = (self.sweep + 1) % SLOTS;
-        if row.kind != Kind::File || row.id == 0 || row.at_ms >= 1 << 48 {
+        if row.at_ms >= 1 << 48 {
             return;
         }
-        let Some(key) = self.key(row) else { return };
-        let last = (self.next + SLOTS - 1) % SLOTS;
-        let prior = (last + SLOTS - 1) % SLOTS;
-        if self.entries[last].starts_with(&key) && self.entries[prior].starts_with(&key) {
-            self.next = last;
+        let stale = &mut self.entries[self.sweep];
+        if row.at_ms.saturating_sub(stale.timestamp()) > LINK_WINDOW_MS {
+            stale.expire();
         }
-        let entry = &mut self.entries[self.next];
-        entry[..16].copy_from_slice(&key);
-        entry[16..22].copy_from_slice(&row.at_ms.to_le_bytes()[..6]);
-        entry[22..].copy_from_slice(&row.id.to_le_bytes());
-        self.next = (self.next + 1) % SLOTS;
+        self.sweep = (self.sweep + 1) % SLOTS;
+        if row.kind != Kind::File || row.id <= self.base {
+            return;
+        }
+        let Some(hash) = self.hash(row) else { return };
+        if row.id - self.base > u16::MAX as u64 {
+            self.rebase(row.id);
+        }
+        let bucket = hash as usize % BUCKETS;
+        let index = if self.last == Some(hash) && self.repeated {
+            (self.next + SLOTS - 1) % SLOTS
+        } else {
+            self.repeated = self.last == Some(hash);
+            self.last = Some(hash);
+            let index = self.next;
+            self.entries[index].previous = self.heads[bucket];
+            self.heads[bucket] = (index + 1) as u16;
+            self.next = (index + 1) % SLOTS;
+            index
+        };
+        let entry = &mut self.entries[index];
+        entry.tag = (hash as u32).to_le_bytes();
+        entry.time.copy_from_slice(&row.at_ms.to_le_bytes()[..6]);
+        entry.offset = (row.id - self.base) as u16;
     }
 
-    /// Return the most recent candidate ID only within the causal window.
-    #[must_use]
-    pub fn candidate(&self, row: &Observation) -> Option<u64> {
-        if row.kind != Kind::Request {
-            return None;
-        }
-        let key = self.key(row)?;
-        let (older, newer) = self.entries.split_at(self.next);
-        older
-            .iter()
-            .rev()
-            .chain(newer.iter().rev())
-            .find_map(|entry| {
-                if !entry.starts_with(&key)
-                    || row.at_ms.checked_sub(timestamp(entry))? > LINK_WINDOW_MS
-                {
+    /// Return causal hints newest arrival first. A tag collision or unavailable
+    /// record must not mask a valid older match. The caller checks each source.
+    pub fn candidates(&self, row: &Observation) -> impl Iterator<Item = u64> + '_ {
+        let hash = (row.kind == Kind::Request)
+            .then(|| self.hash(row))
+            .flatten();
+        let mut link = hash.map_or(0, |h| self.heads[h as usize % BUCKETS]);
+        let tag = (hash.unwrap_or_default() as u32).to_le_bytes();
+        let (id, at) = (row.id, row.at_ms);
+        let mut previous_age = 0;
+        std::iter::from_fn(move || {
+            while link != 0 {
+                let index = usize::from(link) - 1;
+                // Slots are reused in FIFO order. A link to a slot of equal
+                // or younger age crossed the overwrite boundary. Stop there,
+                // even if the overwritten slot reused this exact tag.
+                let age = (self.next + SLOTS - 1 - index) % SLOTS + 1;
+                if age <= previous_age {
                     return None;
                 }
-                let id = u64::from_le_bytes(entry[22..].try_into().ok()?);
-                (id != 0 && id < row.id).then_some(id)
-            })
+                previous_age = age;
+                let entry = &self.entries[index];
+                link = entry.previous;
+                if entry.offset == 0 || entry.tag != tag {
+                    continue;
+                }
+                let target = self.base + u64::from(entry.offset);
+                if target < id
+                    && at
+                        .checked_sub(entry.timestamp())
+                        .is_some_and(|ms| ms <= LINK_WINDOW_MS)
+                {
+                    return Some(target);
+                }
+            }
+            None
+        })
+    }
+
+    /// Most recent hint only. Use `candidates` when resolving source rows.
+    #[must_use]
+    pub fn candidate(&self, row: &Observation) -> Option<u64> {
+        self.candidates(row).next()
     }
 }
 
@@ -141,25 +222,103 @@ mod tests {
             memory.observe(&event(id, Kind::File, &format!("{id}.invalid")));
         }
         query.at_ms = file.at_ms + LINK_WINDOW_MS;
-        assert_eq!(memory.candidate(&query), Some(1));
+        assert!(memory.candidates(&query).any(|id| id == file.id));
         query.at_ms += 1;
-        assert_eq!(memory.candidate(&query), None);
+        assert!(!memory.candidates(&query).any(|id| id == file.id));
         query.at_ms = file.at_ms - 1;
         assert_eq!(memory.candidate(&query), None);
         query.at_ms = file.at_ms;
         query.id = 1;
         assert_eq!(memory.candidate(&query), None);
         query.id = 4098;
-        for id in 2050..4098 {
+        for id in 2050..=SLOTS as u64 {
             memory.observe(&event(id, Kind::File, &format!("{id}.invalid")));
         }
-        assert_eq!(memory.candidate(&query), None);
+        assert!(memory.candidates(&query).any(|id| id == file.id));
+        memory.observe(&event(SLOTS as u64 + 1, Kind::File, "overflow.invalid"));
+        assert!(!memory.candidates(&query).any(|id| id == file.id));
         memory.observe(&file);
         for id in 2..10002 {
             memory.observe(&event(id, Kind::File, "burst.invalid"));
         }
-        assert_eq!(memory.candidate(&query), Some(1));
+        assert!(memory.candidates(&query).any(|id| id == file.id));
         assert_eq!(FileHosts::default().candidate(&query), None);
+    }
+
+    #[test]
+    fn expired_or_future_arrivals_do_not_mask_older_valid_matches() {
+        let mut index = FileHosts::default();
+        let query = event(5, Kind::Request, "FoO.invalid.");
+        let first = event(1, Kind::File, "foo.invalid");
+        let mut future = event(2, Kind::File, "foo.invalid");
+        future.at_ms = query.at_ms + 1;
+        index.observe(&first);
+        index.observe(&future);
+        assert_eq!(index.candidate(&query), Some(first.id));
+        let mut stale = event(3, Kind::File, "foo.invalid");
+        stale.at_ms = query.at_ms - LINK_WINDOW_MS - 1;
+        index.observe(&stale);
+        assert_eq!(index.candidate(&query), Some(first.id));
+        let mut newer = event(4, Kind::File, "foo.invalid");
+        newer.at_ms = query.at_ms;
+        index.observe(&newer);
+        assert_eq!(index.candidates(&query).collect::<Vec<_>>(), [4, 1]);
+        let mut earlier_query = query;
+        earlier_query.id = 4;
+        assert_eq!(index.candidate(&earlier_query), Some(1));
+        assert!(!matches(&newer, &earlier_query));
+        assert!(!matches(&future, &earlier_query));
+        assert!(!matches(&stale, &earlier_query));
+    }
+
+    #[test]
+    fn rollover_and_repeated_wrap_keep_exact_source_ids() {
+        let mut index = FileHosts::default();
+        let start = (1_u64 << 40) + 19;
+        for offset in 0..=65_536 {
+            let id = start + offset;
+            let host = format!("{}.invalid", id % SLOTS as u64);
+            index.observe(&event(id, Kind::File, &host));
+        }
+        let newest = start + 65_536;
+        for id in newest + 1 - SLOTS as u64..=newest {
+            let host = format!("{}.invalid", id % SLOTS as u64);
+            let request = event(newest + 1, Kind::Request, &host);
+            // The full host is determined by the ID modulo SLOTS. Exclude
+            // other valid hints sharing a compact tag.
+            let hits: Vec<_> = index
+                .candidates(&request)
+                .filter(|hint| *hint % SLOTS as u64 == id % SLOTS as u64)
+                .collect();
+            assert_eq!(hits, [id]);
+        }
+    }
+
+    #[test]
+    fn a_tag_collision_is_only_a_hint_and_a_missing_row_cannot_mask_a_match() {
+        let mut index = FileHosts::default();
+        let query = event(4, Kind::Request, "first.invalid");
+        let first = event(1, Kind::File, "FIRST.INVALID.");
+        index.observe(&first);
+        index.observe(&event(2, Kind::File, "second.invalid"));
+        index.observe(&event(3, Kind::File, "third.invalid"));
+        // Force the same compact tag / bucket. The newest record has gone
+        // missing, and the middle one has a different full host.
+        let hash = index.hash(&query).unwrap();
+        let bucket = hash as usize % BUCKETS;
+        index.heads[bucket] = 3;
+        for i in 0..3 {
+            index.entries[i].tag = (hash as u32).to_le_bytes();
+            index.entries[i].previous = i as u16;
+        }
+        let wrong = event(2, Kind::File, "second.invalid");
+        let rows = [first, wrong];
+        let found = index.candidates(&query).find_map(|id| {
+            rows.get(id as usize - 1)
+                .filter(|file| matches(file, &query))
+        });
+        assert_eq!(found.unwrap().id, 1);
+        assert!(!matches(&rows[1], &query));
     }
 
     #[cfg(fleetworks_distilled)]
@@ -189,7 +348,7 @@ mod tests {
     fn live_student_respects_capacity_and_ten_minute_limit() {
         use crate::watch::evidence::observe_with_file;
         use fleetworks_contracts::watch::Action;
-        for lag in [2048, 4096] {
+        for lag in [2048, 4096, SLOTS as u64 - 1, SLOTS as u64] {
             let file = event(1, Kind::File, "first.invalid");
             let mut memory = FileHosts::default();
             memory.observe(&file);
@@ -205,16 +364,17 @@ mod tests {
                     let mut query = event(lag + 2, Kind::Request, host);
                     query.at_ms = file.at_ms + age;
                     let hit = memory
-                        .candidate(&query)
-                        .filter(|id| *id == file.id)
+                        .candidates(&query)
+                        .find(|id| *id == file.id)
                         .map(|_| &file);
                     observe_with_file(recent, &mut query, hit, &[]);
                     let decision = query.decision.unwrap();
-                    let expected = if lag == 2048 && host == "first.invalid" && age == 600_000 {
-                        Action::LinkHost
-                    } else {
-                        Action::Destination
-                    };
+                    let expected =
+                        if lag < SLOTS as u64 && host == "first.invalid" && age == 600_000 {
+                            Action::LinkHost
+                        } else {
+                            Action::Destination
+                        };
                     let score = decision.inference.unwrap().scores.unwrap();
                     println!(
                         "{lag} {age} {host} {:?} {}",

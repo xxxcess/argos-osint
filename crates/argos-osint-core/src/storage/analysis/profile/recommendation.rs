@@ -37,6 +37,9 @@ use crate::analysis::deep_sets::DeepSetsPolicy;
 #[path = "role_evidence.rs"]
 mod role_evidence;
 
+#[path = "weekly_support.rs"]
+mod weekly_support;
+
 #[path = "value_pairs.rs"]
 mod value_pairs;
 
@@ -238,6 +241,9 @@ struct RowRoles {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     non_attribute: Option<u64>,
     fingerprints: Vec<u32>,
+    // One UTC bucket per set temporal bit, in field order. No cell text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weeks: Vec<i32>,
 }
 
 impl RowRoles {
@@ -269,6 +275,12 @@ impl JointSample {
         self.0.values().all(|row| row.non_attribute.is_some())
     }
 
+    pub(super) fn drop_week_detail(&mut self) {
+        for sample in self.0.values_mut() {
+            sample.weeks = Vec::new();
+        }
+    }
+
     pub(super) fn observe(&mut self, columns: &mut [ColumnFacts], row: &AnalysisRow) {
         let digest = Sha256::digest(row.id.as_bytes());
         let mut key = [0; 8];
@@ -293,8 +305,10 @@ impl JointSample {
             if cell.numeric {
                 sample.numeric |= bit;
             }
-            if cell.temporal {
+            if let Some(week) = cell.week {
                 sample.temporal |= bit;
+                // An i64 microsecond timestamp spans fewer than 16M weeks either way.
+                sample.weeks.push(week as i32);
             }
             if cell.integer {
                 sample.integer |= bit;
@@ -1072,9 +1086,14 @@ fn change_configs(profile: &Checkpoint, limit: usize) -> Vec<ProductBuildConfig>
                 if !joint.covers(roles) {
                     continue;
                 }
+                let support = weekly_support::assess(profile, roles);
+                if support == Some(weekly_support::Support::Insufficient) {
+                    continue;
+                }
                 let displayable_group =
                     group.is_some_and(|index| profile.columns[index].column.distinct_at_least <= 6);
                 let score = (
+                    support == Some(weekly_support::Support::Recurring),
                     target.is_some(),
                     target.map(|(index, _)| {
                         let (varied, recurring, _) = measure_support(&profile.columns[index]);
@@ -1436,6 +1455,10 @@ pub(super) fn model_ranked_with_options(
             trace.change_fallback = declined
                 .into_iter()
                 .filter_map(|(plan, candidate, score)| {
+                    let roles = resolve_roles(profile, &plan.config).ok()?;
+                    if weekly_support::assess(profile, roles) != Some(weekly_support::Support::Recurring) {
+                        return None;
+                    }
                     model
                         .change_fallback(&candidate, score)
                         .map(|value| (value, plan))
@@ -1443,7 +1466,7 @@ pub(super) fn model_ranked_with_options(
                 .max_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, mut plan)| {
                     plan.reason = format!(
-                        "Model abstained. Column statistics suggest a weekly comparison. {}",
+                        "Model abstained. Two or more groups have repeated numeric observations in both weeks. {}",
                         plan.reason
                     );
                     plan
@@ -1503,13 +1526,21 @@ pub(super) fn profile_products(profile: &Checkpoint, complete: bool) -> Vec<Data
             .iter_mut()
             .find(|p| p.lens == Lens::ChangeInvestigation)
         {
+            let support = resolve_roles(profile, &config)
+                .ok()
+                .and_then(|roles| weekly_support::assess(profile, roles));
             let scope = config.scope;
             product.order_field = scope.order_field;
             product.group_field = scope.group_field;
             product.measure_field = scope.target_field;
             product.fields = scope.fields;
             product.status = ProductStatus::Available;
-            product.reason = "Dated weeks, recurring groups and a varying measure overlap in the profile. Verify the comparison on build.".to_owned();
+            product.reason = match support {
+                Some(weekly_support::Support::Mix) => weekly_support::MIX_NOTE,
+                Some(weekly_support::Support::Recurring) =>
+                    "At least two groups have repeated measurements in both weeks. Verify the comparison on build.",
+                _ => "Dates, groups and a varying measure overlap in the profile. Verify the weekly groups on build.",
+            }.to_owned();
         }
     }
     if let Some(config) = link_config(profile) {
@@ -2058,6 +2089,15 @@ pub(super) fn plan(
             facts
         }
     };
+    if result.config.lens == Lens::ChangeInvestigation {
+        match weekly_support::assess(profile, roles) {
+            Some(weekly_support::Support::Mix) =>
+                result.limitations.push(weekly_support::MIX_NOTE.to_owned()),
+            Some(weekly_support::Support::Insufficient) =>
+                result.limitations.push("One week has fewer than two measurements with a group. Choose a different grouping or measure.".to_owned()),
+            _ => {}
+        }
+    }
     if uncorroborated {
         result.limitations.push("No reviewable pair repeats both selected values together. A shared value in one field alone does not establish a match.".to_owned());
     }
@@ -2163,6 +2203,130 @@ mod tests {
         checkpoint.rows_profiled = rows;
         checkpoint.total_rows = Some(rows);
         checkpoint
+    }
+
+    #[test]
+    fn change_admission_uses_joint_latest_week_support_before_scoring() {
+        let student = DeepSetsPolicy::from_json(include_bytes!(
+            "../../../../../../services/api-host/models/students/analysis-deep-sets.json"
+        ))
+        .unwrap();
+        for rows in [60, 120, 256] {
+            // Whole-table coverage remains high. Only one group + numeric row
+            // survives in the latest week, despite four dated observations.
+            let profile = checkpoint(&["date", "region", "amount"], rows, |i, field| {
+                let i = rows - i - 1;
+                match field {
+                    "date" => Some(
+                        if i < rows - 4 {
+                            "2026-08-03"
+                        } else {
+                            "2026-08-10"
+                        }
+                        .into(),
+                    ),
+                    "region" => (i != rows - 3).then(|| format!("area-{}", i % 2)),
+                    _ => (i < rows - 2).then(|| (i % 12).to_string()),
+                }
+            });
+            let mut diagnostics = SelectionDiagnostics::default();
+            let result = model_ranked_with_options(
+                &profile,
+                &student,
+                EnumerationOptions::BASELINE_K1,
+                |lens| lens == Lens::ChangeInvestigation,
+                Some(&mut diagnostics),
+            )
+            .unwrap();
+            assert!(result.is_none());
+            assert_eq!(diagnostics.score_calls, 0);
+            assert!(diagnostics.change_fallback.is_none());
+            assert!(profile_products(&profile, true).iter().any(|product| {
+                product.lens == Lens::ChangeInvestigation
+                    && product.status == ProductStatus::Available
+            }));
+        }
+    }
+
+    #[test]
+    fn automatic_change_prefers_recurring_cohorts_but_manual_mix_stays_valid() {
+        let mut profile = checkpoint(
+            &["other", "date", "region", "cohort", "price"],
+            60,
+            |i, field| {
+                Some(match field {
+                    "other" => "2025-12-01".into(),
+                    "date" => if i < 30 { "2026-08-03" } else { "2026-08-10" }.into(),
+                    "region" => format!("area-{}", i / 30),
+                    "cohort" => format!("team-{}", i % 2),
+                    _ => (i % 13).to_string(),
+                })
+            },
+        );
+        let configs = change_configs(&profile, 2);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].scope.group_field.as_deref(), Some("cohort"));
+        assert_eq!(configs[1].scope.group_field.as_deref(), Some("region"));
+        let manual = plan(&profile, configs[1].clone()).unwrap().unwrap();
+        assert!(manual
+            .limitations
+            .iter()
+            .any(|s| s == weekly_support::MIX_NOTE));
+        // A partial prefix cannot rule out a cohort in an unread page.
+        profile.total_rows = Some(100);
+        let roles = resolve_roles(&profile, &configs[0]).unwrap();
+        assert_eq!(weekly_support::assess(&profile, roles), None);
+    }
+
+    #[test]
+    fn complete_student_and_statistical_fallback_require_distinct_evidence() {
+        let student = DeepSetsPolicy::from_json(include_bytes!(
+            "../../../../../../services/api-host/models/students/analysis-deep-sets.json"
+        ))
+        .unwrap();
+        let rank = |profile: &Checkpoint| {
+            let mut trace = SelectionDiagnostics::default();
+            let result = model_ranked_with_options(
+                profile,
+                &student,
+                EnumerationOptions::BASELINE_K1,
+                |lens| lens == Lens::ChangeInvestigation,
+                Some(&mut trace),
+            )
+            .unwrap();
+            assert_eq!(trace.score_calls, 1);
+            (result.is_some(), trace.change_fallback.is_some())
+        };
+        for rows in [60, 120, 256] {
+            for (variant, expected) in [
+                ("matched", (true, false)),
+                ("mix", (false, true)),
+                ("disjoint", (false, false)),
+            ] {
+                let mut profile = checkpoint(&["date", "region", "amount"], rows, |i, field| {
+                    let later = i >= rows / 2;
+                    let day = 3 + 7 * i / rows + 7 * u64::from(later);
+                    let group = match variant {
+                        "matched" => i % 4,
+                        "mix" => u64::from(i % 5 >= if later { 4 } else { 1 }),
+                        _ => u64::from(later),
+                    };
+                    Some(match field {
+                        "date" => format!("2026-08-{day:02}"),
+                        "region" => format!("area-{group}"),
+                        _ if variant == "matched" => {
+                            (30 + i % 6 + 8 * u64::from(later)).to_string()
+                        }
+                        _ => if group == 0 { "80" } else { "20" }.into(),
+                    })
+                });
+                assert_eq!(rank(&profile), expected, "{variant} {rows}");
+                profile.joint_sample.drop_week_detail();
+                let encoded = serde_json::to_value(profile).unwrap();
+                let reopened: Checkpoint = serde_json::from_value(encoded).unwrap();
+                assert_eq!(rank(&reopened), (expected.0, false));
+            }
+        }
     }
 
     #[test]

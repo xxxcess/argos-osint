@@ -1,6 +1,6 @@
 //! Embedded Watch. One sampler belongs to an explicitly enabled workstation.
 //! Local rules always run, even when the learned selector chooses to wait.
-use fleetworks_vigil_runtime::watch::host_memory::FileHosts;
+use fleetworks_vigil_runtime::watch::host_memory::{self, FileHosts};
 use fleetworks_vigil_runtime::watch::intelligence::{Detector, Tick};
 pub(crate) use fleetworks_vigil_runtime::watch::net;
 use fleetworks_vigil_runtime::watch::{enrich, evidence, model};
@@ -177,15 +177,42 @@ impl Session {
         for row in &mut rows {
             id += 1;
             row.id = id;
-            let candidate = self.file_hosts.candidate(row);
-            candidates.push(candidate);
-            if let Some(target) =
-                candidate.filter(|t| self.recent.first().is_none_or(|first| *t < first.id))
-            {
-                if let std::collections::btree_map::Entry::Vacant(slot) = older.entry(target) {
-                    slot.insert(store::observation(&self.repo, &self.owner, target).await?);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let mut candidate = None;
+            for target in self.file_hosts.candidates(row) {
+                if target <= self.hosts_after_id {
+                    break;
+                }
+                let file = if self.recent.first().is_some_and(|first| target >= first.id) {
+                    self.recent
+                        .binary_search_by_key(&target, |record| record.id)
+                        .ok()
+                        .map(|index| &self.recent[index])
+                } else {
+                    // The same-batch source takes precedence in observe_with_file.
+                    // Do not make a storage round trip for the superseded hint.
+                    if rows[..i]
+                        .iter()
+                        .rev()
+                        .any(|file| host_memory::matches(file, row))
+                    {
+                        break;
+                    }
+                    match older.entry(target) {
+                        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(store::observation(&self.repo, &self.owner, target).await?)
+                        }
+                    }
+                    .as_ref()
+                };
+                if file.is_some_and(|file| host_memory::matches(file, row)) {
+                    candidate = Some(target);
+                    break;
                 }
             }
+            candidates.push(candidate);
         }
         let start = self.recent.len();
         for (mut row, candidate) in rows.into_iter().zip(candidates) {

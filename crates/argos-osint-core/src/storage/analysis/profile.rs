@@ -87,12 +87,17 @@ impl Checkpoint {
         let mut payload =
             serde_json::to_string(self).map_err(|_| abort("dataset_profile_invalid"))?;
         // A guide is optional and must never crowd out a viable checkpoint.
-        if payload.len() > MAX_PROFILE_BYTES && self.distributions.is_some() {
+        if payload.len() > MAX_PROFILE_BYTES {
             let mut original: Self =
                 serde_json::from_str(&payload).map_err(|_| abort("dataset_profile_invalid"))?;
-            original.distributions = None;
+            // Optional row-week details must never cost an existing profile its guide.
+            original.joint_sample.drop_week_detail();
             payload =
                 serde_json::to_string(&original).map_err(|_| abort("dataset_profile_invalid"))?;
+            if payload.len() > MAX_PROFILE_BYTES && original.distributions.take().is_some() {
+                payload = serde_json::to_string(&original)
+                    .map_err(|_| abort("dataset_profile_invalid"))?;
+            }
         }
         if payload.len() > MAX_PROFILE_BYTES {
             return Err(abort("dataset_profile_exceeds_budget"));

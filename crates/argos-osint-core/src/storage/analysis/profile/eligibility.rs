@@ -50,7 +50,7 @@ pub(super) struct ColumnFacts {
 pub(super) struct ObservedCell {
     pub(super) numeric: bool,
     pub(super) integer: bool,
-    pub(super) temporal: bool,
+    pub(super) week: Option<i64>,
     pub(super) fingerprint: u32,
 }
 
@@ -76,12 +76,12 @@ impl ColumnFacts {
         self.value_bytes = self.value_bytes.saturating_add(value.len() as u64);
         let numeric = analysis::numeric(value).is_some();
         let integer = value.parse::<i64>().is_ok();
-        let time = analysis::date_time(value);
+        let week = analysis::date_time(value)
+            .map(|time| (time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS));
         self.column.numeric += u64::from(numeric);
         self.integer_values += u64::from(integer);
-        if let Some(time) = time {
+        if let Some(week) = week {
             self.column.temporal += 1;
-            let week = (time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS);
             if let Some(recent_weeks) = &mut self.recent_weeks {
                 *recent_weeks.entry(week).or_default() += 1;
                 if recent_weeks.len() > 2 {
@@ -111,7 +111,7 @@ impl ColumnFacts {
         Some(ObservedCell {
             numeric,
             integer,
-            temporal: time.is_some(),
+            week,
             fingerprint: (fingerprint >> 32) as u32,
         })
     }

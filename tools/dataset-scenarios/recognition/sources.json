@@ -1,0 +1,102 @@
+{
+  "Weather.csv": {
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/mosaicData/Weather.csv",
+    "sha256": "c1a43828e6a509e93e3c5a9387c3f4ec6c65e130c736deb143225d618c1ab0ea"
+  },
+  "air.csv": {
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/datasets/airquality.csv",
+    "sha256": "65d2c4afd976c169af9bb0bd97e9e78e1e8a185f1b52e2e3153e30f90c7fb5f8"
+  },
+  "apple.csv": {
+    "url": "https://raw.githubusercontent.com/plotly/datasets/0c447c47b757ad74edecab31f0d72f849d2e67c2/finance-charts-apple.csv",
+    "sha256": "24c7604edfd5afe862ddb9f9535e2fd7351f43711bfc442bca52055e15e37bcd"
+  },
+  "bikes.csv": {
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/bayesrules/bikes.csv",
+    "sha256": "913743368619a543c88e50277940f4d2f35e8c7d914d68fbd34a29c55da2520d"
+  },
+  "brent.csv": {
+    "url": "https://raw.githubusercontent.com/datasets/oil-prices/f2bffc92469d58597d379c605a11090e528c3afb/data/brent-daily.csv",
+    "sha256": "bb1ed9add45f1678464f7f01f268d11fad311b67c834b13822eded89ca2b4223"
+  },
+  "er-Amazon-Google-test.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Amazon-Google/test.txt",
+    "sha256": "fb4a50692f296435d9ecd4b310acc1318ff7d6d1e13924f0b211d1f906dacbef"
+  },
+  "er-Beer-test.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Beer/test.txt",
+    "sha256": "c715fb3e78c09e80b86202fc190a9d1faa4499fc9cf5df389662e85561a9f26a"
+  },
+  "er-Beer-train.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Beer/train.txt",
+    "sha256": "88efa35036f8f8c2c60bd10abfb79a2207517faaac7c1c0a12eaca29e868a2bc"
+  },
+  "er-Beer-valid.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Beer/valid.txt",
+    "sha256": "1c8974c31b49cc73925cca57226df2152ae5af3f715a9a26bef542a636f26cdf"
+  },
+  "er-DBLP-ACM-test.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/DBLP-ACM/test.txt",
+    "sha256": "ded891e469b1d08e21269038c984dc761ae2fd5b142b00c46c30fce45adc6e68"
+  },
+  "er-Fodors-Zagats-test.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Fodors-Zagats/test.txt",
+    "sha256": "e821b18cb1f12911d809acd0dfff4e3a5dcf9c0cea160155800d160ef3d60396"
+  },
+  "er-Fodors-Zagats-train.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Fodors-Zagats/train.txt",
+    "sha256": "5bc0d4095183b325811460407086ced9ec65e634d6b4e713a87b0e823d32b28a"
+  },
+  "er-Fodors-Zagats-valid.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Fodors-Zagats/valid.txt",
+    "sha256": "c9022749f6c396b75c8cd0e28e3e17710282cfa3b066c6a72172a0c3e3a3453b"
+  },
+  "er-Walmart-Amazon-test.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/Walmart-Amazon/test.txt",
+    "sha256": "85ee132c4e45073a4b5ab8168d5db8af3e354b7b46dae19fd111757c0a6a97f6"
+  },
+  "er-iTunes-Amazon-test.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/iTunes-Amazon/test.txt",
+    "sha256": "9eb2cca4636a6f8d598e5ee8b78e033a85627270b805c6de94592c7dd535b135"
+  },
+  "er-iTunes-Amazon-train.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/iTunes-Amazon/train.txt",
+    "sha256": "2a6fa5bcbf2b91af2418631db5235ac5a3ba53594509902b43a8b2abc87cea64"
+  },
+  "er-iTunes-Amazon-valid.txt": {
+    "url": "https://raw.githubusercontent.com/megagonlabs/ditto/52985564a93fb11308439516d3e17a033d43ec8f/data/er_magellan/Structured/iTunes-Amazon/valid.txt",
+    "sha256": "5c17220ad1f6e721c3ecb5ebb3afa73022865c0618573beeb060a735a796fc42"
+  },
+  "football.csv": {
+    "url": "https://raw.githubusercontent.com/footballcsv/england/52b7e5f5f37b28db72dba1fdc8dbec1adae4c8d0/2010s/2019-20/eng.1.csv",
+    "sha256": "745510c542bfe33526ce84a3be974351b0eb17e363fc187a448969a4f2db004f"
+  },
+  "hotel_bookings.csv": {
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/bayesrules/hotel_bookings.csv",
+    "sha256": "23ea7419f202903985808e1d1af1ccd206ada7ad0eb5424380f7482c26827b5c"
+  },
+  "mta.csv": {
+    "url": "https://raw.githubusercontent.com/plotly/datasets/0c447c47b757ad74edecab31f0d72f849d2e67c2/App-Challenges/MTA-NYC/MTA_Daily_Ridership.csv",
+    "sha256": "6e3ff89e6cb35a0fda4c668b86f4388c2b111d446b42d7f745c00ef60c644dbf"
+  },
+  "nycb.csv": {
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/tsibbledata/nyc_bikes.csv",
+    "sha256": "62e13671b30d93fdcbfd55b485e54e64352e731e0639d045796aad8658d238bc"
+  },
+  "quakes.csv": {
+    "url": "https://raw.githubusercontent.com/plotly/datasets/0c447c47b757ad74edecab31f0d72f849d2e67c2/earthquakes-23k.csv",
+    "sha256": "e03a6ef53617c7614272def82dcaa2e5a463426c4abbb2b3a26936de1c88a622"
+  },
+  "seattle.csv": {
+    "url": "https://raw.githubusercontent.com/vega/vega-datasets/d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171/data/seattle-weather.csv",
+    "sha256": "0845078a290b48e3149ab8639966824110a251db4e06fc144c06ebb534af23be"
+  },
+  "taxis.csv": {
+    "url": "https://raw.githubusercontent.com/mwaskom/seaborn-data/71e2436a092d714350de0fc409ca8a8714e7e78f/taxis.csv",
+    "sha256": "08d6d71784dbaa2651fee37fc03389754194c05d72d2d19cbc2c799dea6ac09d"
+  },
+  "weather_perth.csv": {
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/bayesrules/weather_perth.csv",
+    "sha256": "4f3aa83c4b736f5a0589f4b548316ec025ed589a6a8c801f012cd2cbc99696e5"
+  }
+}

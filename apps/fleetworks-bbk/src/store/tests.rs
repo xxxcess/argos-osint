@@ -409,7 +409,7 @@ fn neural_choice_follows_only_the_selected_unit_after_reopen() -> Result<()> {
         store.submit(&id, 1, Input::Play(Command::EndTurn))?;
     }
     let head = store.load(&id, None)?.summary.head;
-    assert_eq!(before.neural_units, [unit.clone()]);
+    assert_eq!(before.neural_units, [unit]);
     assert_eq!(setup.pilot(0, 1), Pilot::Planner);
     assert_eq!(setup.pilot(1, 0), Pilot::Human);
     let comparison = store.submit_recorded(&id, head, Input::Plan)?.unwrap();

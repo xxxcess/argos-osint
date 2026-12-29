@@ -8,7 +8,8 @@ import subprocess
 import sys
 import tempfile
 
-from train import ROOT, export_native_replay
+from train import ROOT
+from release_vigil import export_release_replay
 
 sys.path.insert(0, str(ROOT.parents[1] / "scripts"))
 import fleetworks_candidate as candidate
@@ -47,7 +48,7 @@ def qualify(bundle, target, manifest_sha256):
 
     with tempfile.TemporaryDirectory() as directory:
         replay = Path(directory) / "reference.jsonl"
-        reference = export_native_replay(replay)
+        reference = export_release_replay(replay)
         if reference["checkpoint_sha256"] != checkpoint_digest:
             raise ValueError("Packaged Vigil checkpoint differs from the Python reference")
         replay_digest = candidate.sha256(replay)

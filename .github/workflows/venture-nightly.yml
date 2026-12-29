@@ -16,6 +16,10 @@ on:
       - 'services/**'
       - 'patches/**'
       - 'tools/assistant-bert/**'
+      - 'scripts/fleetworks_distill.py'
+      - 'tools/dataset-scenarios/export_studio.py'
+      - 'tools/dataset-scenarios/release/**'
+      - 'tools/watch-trainer/**'
       - 'tools/atlas-bert/scripts/verify_linux.py'
       - '.github/workflows/fleetworks-inbox-qa-pack.yml'
       - 'scripts/agent_cargo.py'
@@ -44,6 +48,10 @@ on:
       - 'services/**'
       - 'patches/**'
       - 'tools/assistant-bert/**'
+      - 'scripts/fleetworks_distill.py'
+      - 'tools/dataset-scenarios/export_studio.py'
+      - 'tools/dataset-scenarios/release/**'
+      - 'tools/watch-trainer/**'
       - 'tools/atlas-bert/scripts/verify_linux.py'
       - '.github/workflows/fleetworks-inbox-qa-pack.yml'
       - 'scripts/agent_cargo.py'
@@ -75,6 +83,21 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Regenerate and qualify the distilled release models
+        env:
+          SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          python3 -m venv "$RUNNER_TEMP/distill"
+          "$RUNNER_TEMP/distill/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
+          "$RUNNER_TEMP/distill/bin/python" -B scripts/fleetworks_distill.py --report "$RUNNER_TEMP/models.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: venture-distillation-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/models.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Test offline packaging and select trusted component receipts
         id: pin
         env:

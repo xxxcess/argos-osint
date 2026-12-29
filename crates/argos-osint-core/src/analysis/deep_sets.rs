@@ -93,12 +93,16 @@ impl Dense {
     }
 }
 
+const COMPLETE_TEACHER: &str = "f88b80297b0d1fb41a40770449dc476325cd63319410a4d63668c96019d82c5c";
+
+const SAMPLED_TEACHER: &str = "4ef2fcc386bc130a578033e278dd3d5b235c82f5cc2039cb92e8e98a4aa04a35";
+
 // Sparse heads fitted by tools/dataset-scenarios/distill_studio.py. A changed
 // checkpoint always uses the full scorer, including sampled v2.
 fn student_mask(digest: &str) -> Option<u16> {
     match digest {
-        "f88b80297b0d1fb41a40770449dc476325cd63319410a4d63668c96019d82c5c" => Some(0x75be),
-        "4ef2fcc386bc130a578033e278dd3d5b235c82f5cc2039cb92e8e98a4aa04a35" => Some(0xe07f),
+        COMPLETE_TEACHER => Some(0x75be),
+        SAMPLED_TEACHER => Some(0xe07f),
         _ => None,
     }
 }
@@ -123,6 +127,14 @@ fn selective_head(
 ) -> (f32, bool) {
     let mut activations = [0.0; WIDTH];
     let evaluate = |i| hidden.output(input, i).max(0.0);
+    // Bundled compact heads have no teacher tail. Evaluate only stored units.
+    if hidden.bias.len() < WIDTH {
+        let active = &mut activations[..hidden.bias.len()];
+        for (i, value) in active.iter_mut().enumerate() {
+            *value = evaluate(i);
+        }
+        return (scorer.output(active, 0), false);
+    }
     if let Some(mask) = mask {
         for (i, value) in activations.iter_mut().enumerate() {
             if mask & (1 << i) != 0 || scorer.weights[0][i] >= 0.0 {
@@ -174,6 +186,7 @@ struct ParityCase {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
+    distilled_from: Option<String>,
     version: u16,
     feature_schema: String,
     lenses: [Lens; SUPPORTED_LENSES.len()],
@@ -309,6 +322,11 @@ impl CompleteModel {
             "analysis policy artifact exceeds its byte limit"
         );
         let artifact: Artifact = serde_json::from_slice(bytes)?;
+        let width = match artifact.distilled_from.as_deref() {
+            None => WIDTH,
+            Some(COMPLETE_TEACHER) => 8,
+            Some(_) => anyhow::bail!("unknown complete student lineage"),
+        };
         ensure!(
             artifact.version == 1
                 && artifact.feature_schema == FEATURE_SCHEMA
@@ -316,8 +334,8 @@ impl CompleteModel {
                 && artifact.abstain_logit.abs() <= 64.0
                 && artifact.columns.valid(COLUMN_WIDTH, WIDTH)
                 && artifact.pairs.valid(PAIR_WIDTH, WIDTH)
-                && artifact.hidden.valid(HEAD_WIDTH, WIDTH)
-                && artifact.scorer.valid(WIDTH, 1),
+                && artifact.hidden.valid(HEAD_WIDTH, width)
+                && artifact.scorer.valid(width, 1),
             "analysis policy has an incompatible feature schema or tensor shape"
         );
         let gate = &artifact.qualification;
@@ -487,6 +505,36 @@ mod tests {
 #[cfg(test)]
 mod distilled_tests {
     use super::*;
+
+    #[test]
+    fn compact_complete_matches_teacher_probes() {
+        let teacher = CompleteModel::from_json(include_bytes!(
+            "../../../../services/api-host/models/analysis-deep-sets.json"
+        ))
+        .unwrap();
+        let bytes =
+            include_bytes!("../../../../services/api-host/models/students/analysis-deep-sets.json");
+        let student = CompleteModel::from_json(bytes).unwrap();
+        assert_eq!(
+            student.artifact.distilled_from.as_ref(),
+            Some(&teacher.digest)
+        );
+        assert_eq!(student.artifact.hidden.bias.len(), 8);
+        for input in teacher
+            .artifact
+            .parity_cases
+            .iter()
+            .flat_map(|case| &case.candidate_sets)
+        {
+            assert_eq!(
+                student.rank_score(input, true),
+                teacher.rank_score(input, false)
+            );
+        }
+        let mut invalid: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        invalid["distilled_from"] = serde_json::Value::Null;
+        assert!(CompleteModel::from_json(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
 
     #[test]
     fn bundled_masks_certify_or_reconstruct_scores() {

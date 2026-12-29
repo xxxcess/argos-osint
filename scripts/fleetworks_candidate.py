@@ -648,10 +648,24 @@ MODEL_RESOURCES = {
 
 # Mirror the two include_bytes! inputs of a freshly built companion. Do not
 # infer provenance for externally packaged or retained companions.
-COMPILED_MODELS = {
+RESEARCH_MODELS = {
     "dense": ROOT / "services/api-host/models/analysis-deep-sets.json",
     "vigil": ROOT / "crates/fleetworks-vigil-runtime/src/watch/model/v1.json",
 }
+
+
+COMPILED_MODELS = {
+    "dense": ROOT / "services/api-host/models/students/analysis-deep-sets.json",
+    "vigil": ROOT / "crates/fleetworks-vigil-runtime/src/watch/model/release-v2.json",
+}
+
+
+def release_model_inputs(resources):
+    """Fail closed on optional weights that bypass the release qualification."""
+    for model, relative in MODEL_RESOURCES.items():
+        source = resources / relative
+        if source.exists() and (model not in COMPILED_MODELS or sha256(source) != sha256(COMPILED_MODELS[model])):
+            raise ValueError(f"Unqualified release model: {model}")
 
 
 def _validate_resource_tree(resources):
@@ -1094,10 +1108,11 @@ def package_native(destination, binary, resources, *, version, target, revision,
             bundle_resources = bundled_resources
         _bundle_default_datasets(bundle_resources, dataset_pins)
         model_paths = {}
+        compiled_sources = COMPILED_MODELS if profile == "release" else RESEARCH_MODELS
         for model, relative in MODEL_RESOURCES.items():
             source = resources / relative
-            if compiled_models and model in COMPILED_MODELS:
-                pinned = COMPILED_MODELS[model]
+            if compiled_models and model in compiled_sources:
+                pinned = compiled_sources[model]
                 if companion_binary is None or pinned.is_symlink() or not pinned.is_file():
                     raise ValueError(f"Missing compiled companion or model: {model}")
                 if source.exists() and sha256(source) != sha256(pinned):
@@ -1804,6 +1819,8 @@ def native_main(args):
         _inbox_pack_receipt(Path(inbox_pack_archive), Path(inbox_pack_digests), target, revision)
     rune_revision = locked_rune_revision()
     resources = args.resources or ROOT / "apps/fleetworks-desktop/resources"
+    if args.profile == "release":
+        release_model_inputs(resources)
     if command:
         if target in DARWIN_NATIVE_TARGETS:
             _progress("Checking Xcode command-line tools and the macOS SDK")

@@ -1,8 +1,22 @@
-//! Watch's read-only action policy. Each step pools an unordered set of
-//! observations from one age range. A GRU processes those sets oldest first,
-//! then the focus event. A score never authorizes a tool or creates a warning.
+//! Watch's read-only action policy. Student builds score pooled causal
+//! relations directly. Research builds retain the GRU and optional cascade.
+//! A score never authorizes a tool or creates a warning.
 
+#[cfg(not(fleetworks_distilled))]
 mod distilled;
+#[cfg(fleetworks_distilled)]
+mod release;
+#[cfg(fleetworks_distilled)]
+use release::Model;
+#[cfg(fleetworks_distilled)]
+pub const VERSION: &str = "watch-distilled-relations-v2";
+#[cfg(fleetworks_distilled)]
+pub(super) const DISTILLED_SCHEMA: &str = VERSION;
+#[cfg(fleetworks_distilled)]
+const FEATURE_SCHEMA: &str = VERSION;
+#[cfg(fleetworks_distilled)]
+const BUNDLED_CHECKPOINT: &[u8] = include_bytes!("model/release-v2.json");
+#[cfg(not(fleetworks_distilled))]
 pub(super) use distilled::SCHEMA as DISTILLED_SCHEMA;
 #[cfg(any(test, feature = "embedded"))]
 mod replay;
@@ -31,8 +45,11 @@ use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+#[cfg(not(fleetworks_distilled))]
 pub const VERSION: &str = "watch-event-gru-v1";
+#[cfg(not(fleetworks_distilled))]
 const FEATURE_SCHEMA: &str = "watch-event-features-v1";
+#[cfg(not(fleetworks_distilled))]
 const WIDTH: usize = 12;
 const ACTIONS: [Action; 7] = Action::INFERENCE_ORDER;
 const HISTORY_LIMIT: usize = 32;
@@ -62,6 +79,7 @@ const FEATURES: [&str; 21] = [
     "focus",
 ];
 
+#[cfg(not(fleetworks_distilled))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Weights {
@@ -71,6 +89,7 @@ struct Weights {
     out: [[f32; WIDTH + 1]; ACTIONS.len()],
 }
 
+#[cfg(not(fleetworks_distilled))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
@@ -85,6 +104,7 @@ struct Model {
 }
 
 // Embedded weights only. No file path supplied by the workstation is opened.
+#[cfg(not(fleetworks_distilled))]
 const BUNDLED_CHECKPOINT: &[u8] = include_bytes!("model/v1.json");
 static BUNDLE_SHA256: LazyLock<String> =
     LazyLock::new(|| format!("{:x}", Sha256::digest(BUNDLED_CHECKPOINT)));
@@ -145,6 +165,7 @@ fn affine(weights: &[f32], values: &[f32]) -> f32 {
     output
 }
 
+#[cfg(not(fleetworks_distilled))]
 fn sigmoid(x: f32) -> f32 {
     (1.0 + (-x).exp()).recip()
 }
@@ -193,6 +214,7 @@ fn retain<'a>(previous: &'a [Observation], focus: &Observation) -> History<'a> {
     History { buckets, coverage }
 }
 
+#[cfg(not(fleetworks_distilled))]
 impl Model {
     fn load(bytes: &[u8]) -> Option<Self> {
         let mut model: Self = serde_json::from_slice(bytes).ok()?;
@@ -287,6 +309,7 @@ pub(super) fn rank(
         focus,
         eligible,
         POLICY.as_ref(),
+        #[cfg(not(fleetworks_distilled))]
         *distilled::ENABLED,
     )
 }
@@ -298,7 +321,14 @@ fn rank_with_model(
     eligible: &[Action],
     model: Option<&Model>,
 ) -> (Vec<Action>, InferenceReceipt) {
-    routed(previous, focus, eligible, model, false)
+    routed(
+        previous,
+        focus,
+        eligible,
+        model,
+        #[cfg(not(fleetworks_distilled))]
+        false,
+    )
 }
 
 fn routed(
@@ -306,7 +336,7 @@ fn routed(
     focus: &Observation,
     eligible: &[Action],
     model: Option<&Model>,
-    enabled: bool,
+    #[cfg(not(fleetworks_distilled))] enabled: bool,
 ) -> (Vec<Action>, InferenceReceipt) {
     let permitted = focus.eligible();
     let mask: u8 = ACTIONS.iter().enumerate().fold(0, |mask, (i, action)| {
@@ -355,12 +385,17 @@ fn routed(
         receipt.reason = InferenceReason::ModelUnavailable;
         return (vec![Action::Wait], receipt);
     };
+    #[cfg(not(fleetworks_distilled))]
     let student = enabled
         .then(|| distilled::scores(model, &history, focus, mask))
         .flatten();
+    #[cfg(not(fleetworks_distilled))]
+    let logits = student.unwrap_or_else(|| model.logits(&history, focus));
+    #[cfg(fleetworks_distilled)]
+    let logits = model.logits(&history, focus);
     let mut ranked: Vec<_> = ACTIONS
         .into_iter()
-        .zip(student.unwrap_or_else(|| model.logits(&history, focus)))
+        .zip(logits)
         .enumerate()
         .filter_map(|(i, entry)| ((mask & (1 << i)) != 0).then_some(entry))
         .collect();
@@ -378,6 +413,7 @@ fn routed(
         confidence_millionths: (confidence * MILLION).round() as u32,
         threshold_millionths: (model.threshold * MILLION).round() as u32,
     });
+    #[cfg(not(fleetworks_distilled))]
     if student.is_some() {
         // The v1 wire enum cannot identify a student. Keep older clients readable.
         receipt.producer = None;
@@ -385,6 +421,11 @@ fn routed(
         receipt.checkpoint_sha256 = Some(distilled::SHA.clone());
     } else {
         receipt.producer = Some(ActionProducer::GruV1);
+    }
+    #[cfg(fleetworks_distilled)]
+    {
+        // v1 clients infer the scorer from the schema and checkpoint.
+        receipt.producer = None;
     }
     receipt.reason = if confidence < model.threshold {
         receipt.producer = Some(ActionProducer::ConfidenceGuardV1);
@@ -408,6 +449,7 @@ mod tests {
     #[derive(Deserialize)]
     struct Probe {
         events: Vec<Observation>,
+        #[cfg(not(fleetworks_distilled))]
         logits: [f32; ACTIONS.len()],
         selected: Action,
     }
@@ -417,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires JSONL exported with tools/watch-trainer/train.py --native-replay"]
+    #[ignore = "requires --native-replay JSONL from release_vigil.py (student) or train.py (research)"]
     fn native_replay_parity() {
         let path = env::var_os("FLEETWORKS_VIGIL_REPLAY").expect("native replay JSONL path");
         let file = std::fs::File::open(path).expect("open replay JSONL");
@@ -430,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(fleetworks_distilled))]
     fn rejects_incompatible_vigil_checkpoints() {
         let original: serde_json::Value =
             serde_json::from_slice(BUNDLED_CHECKPOINT).expect("bundled checkpoint JSON");
@@ -458,6 +501,7 @@ mod tests {
 
     #[test]
     fn exported_observations_reproduce_cpu_scores_and_selections() {
+        #[cfg(not(fleetworks_distilled))]
         let model = POLICY.as_ref().expect("bundled Watch policy");
         let cases = probes();
         assert_eq!(cases.len(), ACTIONS.len());
@@ -472,6 +516,7 @@ mod tests {
                 receipt.coverage.retained,
                 retain(prior, focus).coverage.retained
             );
+            #[cfg(not(fleetworks_distilled))]
             for (actual, expected) in model
                 .logits(&retain(prior, focus), focus)
                 .into_iter()
@@ -515,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(fleetworks_distilled))]
     fn reports_model_wait_confidence_fallback_and_unavailable_separately() {
         let cases = probes();
         let (focus, prior) = cases[0].events.split_last().unwrap();
@@ -625,7 +671,7 @@ mod tests {
         );
         assert_eq!(
             receipt.checkpoint_sha256.as_deref(),
-            Some("ec42f91af66e82940ade563b378bc36be6580dae858c1c338dee4925f1176fbd")
+            Some(BUNDLE_SHA256.as_str())
         );
         let json = serde_json::to_string(&receipt).unwrap();
         let admission = receipt.admission.as_ref().unwrap();

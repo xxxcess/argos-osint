@@ -184,18 +184,19 @@ def replay_boundaries():
     yield "caller-mask", arrived(history([0]), focus), ("file_history", "destination")
 
 
-def export_native_replay(path):
+def export_native_replay(path, checkpoint=MODEL / "v1.json", scorer=None):
     _, _, _, legacy, receipt = build("holdout", None)
-    model_bytes = (MODEL / "v1.json").read_bytes()
+    model_bytes = checkpoint.read_bytes()
     model = json.loads(model_bytes)
-    weights = {key: np.array(value) for key, value in model["weights"].items()}
+    if scorer is None:
+        weights = {key: np.array(value) for key, value in model["weights"].items()}
     cases = [(f"legacy-{i}", row["observations"], ACTIONS) for i, row in enumerate(legacy)]
     cases.extend(replay_boundaries())
     x = np.stack([encode(events) for _, events, _ in cases])
     masks = np.array([[selected and (action in allowed or action == "wait")
                        for action, selected in zip(ACTIONS, eligible(events[-1]), strict=True)]
                       for _, events, allowed in cases])
-    logits, _ = forward(x, weights)
+    logits = forward(x, weights)[0] if scorer is None else scorer(x)
     selected = predict(logits, masks, model["threshold"])
     manifest = dict(schema="watch-native-replay-v1", cases=len(cases),
                     legacy_cases=len(legacy), legacy_sha256=receipt["sha256"],

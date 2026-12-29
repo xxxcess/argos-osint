@@ -53,6 +53,8 @@ class NightlyInputs(unittest.TestCase):
         previous = self.baseline
         for name, expected in [
             ("docs/guide.md", set()),
+            ("tools/watch-trainer/release_vigil.py", {"embedded"}),
+            ("tools/dataset-scenarios/release/complete.jsonl.gz", {"embedded"}),
             ("apps/fleetworks-bbk/src/main.rs", {"bbk"}),
             ("apps/fleetworks-vigil/src/main.rs", {"vigil"}),
             ("apps/fleetworks-desktop/src/main.rs", {"venture"}),

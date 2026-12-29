@@ -24,7 +24,7 @@ import fleetworks_packs
 from fleetworks_candidate import (
     COMPANION_BINARY, COMPANION_PACKAGE, MAX_NATIVE_ARCHIVE_BYTES, MAX_NATIVE_UNPACKED_BYTES,
     DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, MODEL_RESOURCES, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
-    NATIVE_MANIFEST, COMPILED_MODELS,
+    NATIVE_MANIFEST, RESEARCH_MODELS,
 )
 from fleetworks_candidate import _json_bytes, _validated_dataset_pins, _verify_bundled_datasets
 from fleetworks_candidate import main, native_main, open_native, _run_cargo, apple_versions, cargo_companion_command, cargo_executable, cargo_native_command
@@ -364,7 +364,7 @@ class NativeAppTests(unittest.TestCase):
                            inbox_pack_archive=pack, inbox_pack_digests=digests)
         models = result["package_inventory"]["model_assets"]
         self.assertEqual(set(models), {"dense", "vigil"})
-        for name, source in COMPILED_MODELS.items():
+        for name, source in RESEARCH_MODELS.items():
             staged = Path(result["app"]) / models[name]["relative_path"]
             self.assertEqual(staged.read_bytes(), source.read_bytes())
             self.assertEqual(models[name]["sha256"], sha256(source))
@@ -1070,7 +1070,7 @@ class LinuxNativeCandidateTests(unittest.TestCase):
                            inbox_pack_archive=pack, inbox_pack_digests=digests)
         models = result["package_inventory"]["model_assets"]
         self.assertEqual(set(models), {"dense", "vigil"})
-        for name, source in COMPILED_MODELS.items():
+        for name, source in RESEARCH_MODELS.items():
             staged = Path(result["app"]) / models[name]["relative_path"]
             self.assertEqual(staged.read_bytes(), source.read_bytes())
             self.assertEqual(models[name]["sha256"], sha256(source))

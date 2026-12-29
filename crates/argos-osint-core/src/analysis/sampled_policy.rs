@@ -38,6 +38,7 @@ struct Probe {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Weights {
+    distilled_from: Option<String>,
     schema: String,
     sample_rows: usize,
     fixtures_sha256: String,
@@ -80,6 +81,11 @@ impl Model {
         );
         let weights: Weights = serde_json::from_slice(bytes)?;
         let v2 = weights.schema == "profile-bottom-k-v2";
+        let width = match weights.distilled_from.as_deref() {
+            None => WIDTH,
+            Some(super::SAMPLED_TEACHER) if !v2 => 4,
+            Some(_) => anyhow::bail!("unknown sampled student lineage"),
+        };
         ensure!(
             (weights.schema == "profile-bottom-k-v1" || v2)
                 && v2 == weights.link_threshold.is_some()
@@ -102,8 +108,8 @@ impl Model {
                 && weights.pairs.valid(super::PAIR_WIDTH, WIDTH)
                 && weights
                     .hidden
-                    .valid(if v2 { INPUT + 8 } else { INPUT }, WIDTH)
-                && weights.scorer.valid(WIDTH, 1)
+                    .valid(if v2 { INPUT + 8 } else { INPUT }, width)
+                && weights.scorer.valid(width, 1)
                 && weights.fixtures_sha256.len() == 64
                 && weights
                     .fixtures_sha256
@@ -223,6 +229,30 @@ impl Model {
 #[cfg(test)]
 mod distilled_tests {
     use super::*;
+
+    #[test]
+    fn compact_sampled_matches_teacher_probes() {
+        let teacher = Model::load(include_bytes!(
+            "../../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        let student = Model::load(include_bytes!(
+            "../../../../services/api-host/models/students/analysis-sampled.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            student.weights.distilled_from.as_ref(),
+            Some(&teacher.digest)
+        );
+        assert_eq!(student.weights.hidden.bias.len(), 4);
+        for probe in &teacher.weights.probes {
+            let input = &probe.observation;
+            assert_eq!(
+                student.rank_score(input, true),
+                teacher.rank_score(input, false)
+            );
+        }
+    }
 
     #[test]
     fn sampled_student_preserves_cutoff_and_falls_back_exactly() {

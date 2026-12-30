@@ -38,6 +38,7 @@ struct Probe {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Weights {
+    distilled_from: Option<String>,
     schema: String,
     sample_rows: usize,
     fixtures_sha256: String,
@@ -80,6 +81,11 @@ impl Model {
         );
         let weights: Weights = serde_json::from_slice(bytes)?;
         let v2 = weights.schema == "profile-bottom-k-v2";
+        let width = match weights.distilled_from.as_deref() {
+            None => WIDTH,
+            Some(super::SAMPLED_TEACHER) if !v2 => 4,
+            Some(_) => anyhow::bail!("unknown sampled student lineage"),
+        };
         ensure!(
             (weights.schema == "profile-bottom-k-v1" || v2)
                 && v2 == weights.link_threshold.is_some()
@@ -102,8 +108,8 @@ impl Model {
                 && weights.pairs.valid(super::PAIR_WIDTH, WIDTH)
                 && weights
                     .hidden
-                    .valid(if v2 { INPUT + 8 } else { INPUT }, WIDTH)
-                && weights.scorer.valid(WIDTH, 1)
+                    .valid(if v2 { INPUT + 8 } else { INPUT }, width)
+                && weights.scorer.valid(width, 1)
                 && weights.fixtures_sha256.len() == 64
                 && weights
                     .fixtures_sha256
@@ -154,6 +160,14 @@ impl Model {
     }
 
     pub(crate) fn score(&self, observation: &Observation) -> Option<f32> {
+        self.rank_score(observation, false).map(|(score, _)| score)
+    }
+
+    pub(crate) fn rank_score(
+        &self,
+        observation: &Observation,
+        distilled: bool,
+    ) -> Option<(f32, bool)> {
         let fields = &observation.fields;
         if !fields.valid()
             || !fields.eligible
@@ -181,10 +195,19 @@ impl Model {
             Lens::EntityLinkReview => input[INPUT - 1] = 1.0,
             _ => return None,
         }
-        let hidden: [f32; WIDTH] =
-            std::array::from_fn(|i| weights.hidden.output(&input, i).max(0.0));
-        let logit = weights.scorer.output(&hidden, 0);
-        logit.is_finite().then_some(logit)
+        let mask = if distilled {
+            super::student_mask(&self.digest)
+        } else {
+            None
+        };
+        let result = super::selective_head(
+            &input,
+            &weights.hidden,
+            &weights.scorer,
+            mask,
+            self.cutoff(fields.lens),
+        );
+        result.0.is_finite().then_some(result)
     }
 
     pub(crate) fn cutoff(&self, lens: Lens) -> f32 {
@@ -200,5 +223,53 @@ impl Model {
     pub(crate) fn rank(&self, observation: &Observation) -> Option<f32> {
         self.score(observation)
             .filter(|v| *v > self.cutoff(observation.fields.lens))
+    }
+}
+
+#[cfg(test)]
+mod distilled_tests {
+    use super::*;
+
+    #[test]
+    fn compact_sampled_matches_teacher_probes() {
+        let teacher = Model::load(include_bytes!(
+            "../../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        let student = Model::load(include_bytes!(
+            "../../../../services/api-host/models/students/analysis-sampled.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            student.weights.distilled_from.as_ref(),
+            Some(&teacher.digest)
+        );
+        assert_eq!(student.weights.hidden.bias.len(), 4);
+        for probe in &teacher.weights.probes {
+            let input = &probe.observation;
+            assert_eq!(
+                student.rank_score(input, true),
+                teacher.rank_score(input, false)
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_student_preserves_cutoff_and_falls_back_exactly() {
+        let model = Model::load(include_bytes!(
+            "../../../../services/api-host/models/analysis-sampled.json"
+        ))
+        .unwrap();
+        assert!(super::super::student_mask(&model.digest).is_some());
+        for probe in &model.weights.probes {
+            let input = &probe.observation;
+            let exact = model.score(input).unwrap();
+            let (result, bounded) = model.rank_score(input, true).unwrap();
+            if bounded {
+                assert!(exact <= result && result <= model.cutoff(input.fields.lens));
+            } else {
+                assert_eq!(exact.to_bits(), result.to_bits());
+            }
+        }
     }
 }

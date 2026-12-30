@@ -144,6 +144,8 @@ pub(super) struct CandidateDiagnostic {
     observation: Option<ObservationStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<ScoreDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) distilled_upper_bound: Option<f32>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -799,6 +801,27 @@ impl SelectionDiagnostics {
         }
     }
 
+    fn record_rank(
+        &mut self,
+        id: &str,
+        result: Option<(f32, bool)>,
+        cutoff: f32,
+        eligible: bool,
+        model: &str,
+    ) {
+        if let Some((upper, true)) = result {
+            self.score_calls += 1;
+            self.scores += 1;
+            self.used_model.get_or_insert_with(|| model.to_owned());
+            if let Some(candidate) = self.candidate(id) {
+                candidate.distilled_upper_bound = Some(upper);
+                candidate.rejection_stage = RejectionStage::BelowCutoff;
+            }
+        } else {
+            self.record_score(id, result.map(|r| r.0), cutoff, eligible, model);
+        }
+    }
+
     fn record_score(
         &mut self,
         candidate_id: &str,
@@ -1262,6 +1285,7 @@ pub(super) fn validated_candidates_with_options(
                 plan_rejection: result.as_ref().err().copied(),
                 observation: None,
                 score: None,
+                distilled_upper_bound: None,
             });
         }
         if let Ok(plan) = result {
@@ -1317,12 +1341,12 @@ pub(super) fn rank_sampled(
     )?;
     let lens = plan.config.lens;
     let cutoff = model.cutoff(lens);
-    let logit = model.score(&input);
+    let logit = model.rank_score(&input, crate::analysis::deep_sets::distilled_enabled());
     if let Some(diagnostics) = diagnostics {
         let id = candidate_id(profile, &plan.config);
-        diagnostics.record_score(&id, logit, cutoff, true, model.artifact_identity());
+        diagnostics.record_rank(&id, logit, cutoff, true, model.artifact_identity());
     }
-    logit.filter(|value| *value > cutoff)
+    logit.map(|r| r.0).filter(|value| *value > cutoff)
 }
 
 /// Rank only validated plans with explicit enumeration options.
@@ -1381,13 +1405,17 @@ pub(super) fn model_ranked_with_options(
         for plan in plans {
             let candidate = candidate_features(profile, &plan.config);
             let lens = candidate.lens;
-            let logit = model.score(&candidate);
+            let logit =
+                model.rank_score(&candidate, crate::analysis::deep_sets::distilled_enabled());
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                 let id = candidate_id(profile, &plan.config);
                 diagnostics.record_observation(&id, ObservationStatus::Ready);
-                diagnostics.record_score(&id, logit, cutoff, candidate.eligible, model.identity());
+                diagnostics.record_rank(&id, logit, cutoff, candidate.eligible, model.identity());
             }
-            if let Some(logit) = logit.filter(|&value| candidate.eligible && value > cutoff) {
+            if let Some(logit) = logit
+                .map(|r| r.0)
+                .filter(|&value| candidate.eligible && value > cutoff)
+            {
                 lenses.push(lens);
                 if logit > highest {
                     highest = logit;
@@ -2420,6 +2448,7 @@ mod tests {
                 plan_rejection: None,
                 observation: None,
                 score: None,
+                distilled_upper_bound: None,
             });
             diagnostics.record_score(id, Some(score), 0., eligible, "fixture");
         }

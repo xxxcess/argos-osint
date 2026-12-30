@@ -357,6 +357,31 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Regenerate and qualify the distilled release models
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
+        env:
+          SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          python3 -m venv "$RUNNER_TEMP/distill"
+          "$RUNNER_TEMP/distill/bin/python" -m pip install --only-binary=:all: numpy==2.3.5
+          "$RUNNER_TEMP/distill/bin/python" -B scripts/fleetworks_distill.py --report "$RUNNER_TEMP/models.json"
+      - name: Refit and verify the Classic neural controller for release
+        if: github.event_name == 'push' && github.ref != 'refs/heads/nightly'
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/distill/bin/python"
+          "$python" -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          "$python" -B tools/bbk-trainer/neural/distill_classic.py \
+            --replay tools/bbk-trainer/neural/classic-v1.json.gz apps/fleetworks-bbk/src/neural-v1.json --verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
+        with:
+          name: fleetworks-distillation-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/models.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Check documentation and repository policy
         if: steps.parent.outputs.target == 'standard' || steps.parent.outputs.target == 'stacked'
         run: |

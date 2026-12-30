@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/bbk-neural.yml'
       - 'tools/bbk-trainer/neural/**'
+      - 'apps/fleetworks-bbk/src/neural*'
       - 'tools/bbk-trainer/src/neural_benchmark.rs'
       - 'tools/bbk-trainer/src/predictive.rs'
       - 'tools/bbk-trainer/src/main.rs'
@@ -70,6 +71,8 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
             -s tools/bbk-trainer/neural -p 'test_*.py'
+          "$RUNNER_TEMP/bbk-venv/bin/python" -B tools/bbk-trainer/neural/distill_classic.py \
+            --replay tools/bbk-trainer/neural/classic-v1.json.gz apps/fleetworks-bbk/src/neural-v1.json --verify
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
           target/agents/release/bbk-trainer validate-dataset-policy \
             --input services/api-host/models/analysis-deep-sets.json

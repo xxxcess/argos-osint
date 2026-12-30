@@ -139,6 +139,9 @@ def fingerprints(revision, target, *, root=ROOT):
         extra = COMMON + (ASSISTANT if assistant else NATIVE)
         if product in ("bbk", "vigil", "venture"):
             extra += APP_RESOURCES
+        if product == "embedded":
+            extra += ("scripts/fleetworks_distill.py", "tools/dataset-scenarios/export_studio.py",
+                      "tools/dataset-scenarios/release/", "tools/watch-trainer/")
         if product == "venture":
             extra += DESKTOP
         local = set()

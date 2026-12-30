@@ -1,7 +1,23 @@
-//! Watch's read-only action policy. Each step pools an unordered set of
-//! observations from one age range. A GRU processes those sets oldest first,
-//! then the focus event. A score never authorizes a tool or creates a warning.
+//! Watch's read-only action policy. Student builds score pooled causal
+//! relations directly. Research builds retain the GRU and optional cascade.
+//! A score never authorizes a tool or creates a warning.
 
+#[cfg(not(fleetworks_distilled))]
+mod distilled;
+#[cfg(fleetworks_distilled)]
+mod release;
+#[cfg(fleetworks_distilled)]
+use release::Model;
+#[cfg(fleetworks_distilled)]
+pub const VERSION: &str = "watch-distilled-relations-v2";
+#[cfg(fleetworks_distilled)]
+pub(super) const DISTILLED_SCHEMA: &str = VERSION;
+#[cfg(fleetworks_distilled)]
+const FEATURE_SCHEMA: &str = VERSION;
+#[cfg(fleetworks_distilled)]
+const BUNDLED_CHECKPOINT: &[u8] = include_bytes!("model/release-v2.json");
+#[cfg(not(fleetworks_distilled))]
+pub(super) use distilled::SCHEMA as DISTILLED_SCHEMA;
 #[cfg(any(test, feature = "embedded"))]
 mod replay;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -30,8 +46,11 @@ use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+#[cfg(not(fleetworks_distilled))]
 pub const VERSION: &str = "watch-event-gru-v1";
+#[cfg(not(fleetworks_distilled))]
 const FEATURE_SCHEMA: &str = "watch-event-features-v1";
+#[cfg(not(fleetworks_distilled))]
 const WIDTH: usize = 12;
 const ACTIONS: [Action; 7] = Action::INFERENCE_ORDER;
 const HISTORY_LIMIT: usize = 32;
@@ -61,6 +80,7 @@ const FEATURES: [&str; 21] = [
     "focus",
 ];
 
+#[cfg(not(fleetworks_distilled))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Weights {
@@ -70,6 +90,7 @@ struct Weights {
     out: [[f32; WIDTH + 1]; ACTIONS.len()],
 }
 
+#[cfg(not(fleetworks_distilled))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
@@ -84,6 +105,7 @@ struct Model {
 }
 
 // Embedded weights only. No file path supplied by the workstation is opened.
+#[cfg(not(fleetworks_distilled))]
 const BUNDLED_CHECKPOINT: &[u8] = include_bytes!("model/v1.json");
 static BUNDLE_SHA256: LazyLock<String> =
     LazyLock::new(|| format!("{:x}", Sha256::digest(BUNDLED_CHECKPOINT)));
@@ -144,6 +166,7 @@ fn affine(weights: &[f32], values: &[f32]) -> f32 {
     output
 }
 
+#[cfg(not(fleetworks_distilled))]
 fn sigmoid(x: f32) -> f32 {
     (1.0 + (-x).exp()).recip()
 }
@@ -192,6 +215,7 @@ fn retain<'a>(previous: &'a [Observation], focus: &Observation) -> History<'a> {
     History { buckets, coverage }
 }
 
+#[cfg(not(fleetworks_distilled))]
 impl Model {
     fn load(bytes: &[u8]) -> Option<Self> {
         let mut model: Self = serde_json::from_slice(bytes).ok()?;
@@ -281,14 +305,39 @@ pub(super) fn rank(
     focus: &Observation,
     eligible: &[Action],
 ) -> (Vec<Action>, InferenceReceipt) {
-    rank_with_model(previous, focus, eligible, POLICY.as_ref())
+    routed(
+        previous,
+        focus,
+        eligible,
+        POLICY.as_ref(),
+        #[cfg(not(fleetworks_distilled))]
+        *distilled::ENABLED,
+    )
 }
 
+#[cfg(test)]
 fn rank_with_model(
     previous: &[Observation],
     focus: &Observation,
     eligible: &[Action],
     model: Option<&Model>,
+) -> (Vec<Action>, InferenceReceipt) {
+    routed(
+        previous,
+        focus,
+        eligible,
+        model,
+        #[cfg(not(fleetworks_distilled))]
+        false,
+    )
+}
+
+fn routed(
+    previous: &[Observation],
+    focus: &Observation,
+    eligible: &[Action],
+    model: Option<&Model>,
+    #[cfg(not(fleetworks_distilled))] enabled: bool,
 ) -> (Vec<Action>, InferenceReceipt) {
     let permitted = focus.eligible();
     let mask: u8 = ACTIONS.iter().enumerate().fold(0, |mask, (i, action)| {
@@ -337,9 +386,17 @@ fn rank_with_model(
         receipt.reason = InferenceReason::ModelUnavailable;
         return (vec![Action::Wait], receipt);
     };
+    #[cfg(not(fleetworks_distilled))]
+    let student = enabled
+        .then(|| distilled::scores(model, &history, focus, mask))
+        .flatten();
+    #[cfg(not(fleetworks_distilled))]
+    let logits = student.unwrap_or_else(|| model.logits(&history, focus));
+    #[cfg(fleetworks_distilled)]
+    let logits = model.logits(&history, focus);
     let mut ranked: Vec<_> = ACTIONS
         .into_iter()
-        .zip(model.logits(&history, focus))
+        .zip(logits)
         .enumerate()
         .filter_map(|(i, entry)| ((mask & (1 << i)) != 0).then_some(entry))
         .collect();
@@ -369,7 +426,20 @@ fn rank_with_model(
         confidence_millionths: (confidence * MILLION).round() as u32,
         threshold_millionths: (model.threshold * MILLION).round() as u32,
     });
-    receipt.producer = Some(ActionProducer::GruV1);
+    #[cfg(not(fleetworks_distilled))]
+    if student.is_some() {
+        // The v1 wire enum cannot identify a student. Keep older clients readable.
+        receipt.producer = None;
+        receipt.feature_schema = distilled::SCHEMA.into();
+        receipt.checkpoint_sha256 = Some(distilled::SHA.clone());
+    } else {
+        receipt.producer = Some(ActionProducer::GruV1);
+    }
+    #[cfg(fleetworks_distilled)]
+    {
+        // v1 clients infer the scorer from the schema and checkpoint.
+        receipt.producer = None;
+    }
     receipt.reason = if confidence < model.threshold {
         receipt.producer = Some(ActionProducer::ConfidenceGuardV1);
         ranked.sort_by_key(|(a, _)| *a != Action::Wait);
@@ -392,6 +462,7 @@ mod tests {
     #[derive(Deserialize)]
     struct Probe {
         events: Vec<Observation>,
+        #[cfg(not(fleetworks_distilled))]
         logits: [f32; ACTIONS.len()],
         selected: Action,
     }
@@ -401,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires JSONL exported with tools/watch-trainer/train.py --native-replay"]
+    #[ignore = "requires --native-replay JSONL from release_vigil.py (student) or train.py (research)"]
     fn native_replay_parity() {
         let path = env::var_os("FLEETWORKS_VIGIL_REPLAY").expect("native replay JSONL path");
         let file = std::fs::File::open(path).expect("open replay JSONL");
@@ -414,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(fleetworks_distilled))]
     fn rejects_incompatible_vigil_checkpoints() {
         let original: serde_json::Value =
             serde_json::from_slice(BUNDLED_CHECKPOINT).expect("bundled checkpoint JSON");
@@ -442,6 +514,7 @@ mod tests {
 
     #[test]
     fn exported_observations_reproduce_cpu_scores_and_selections() {
+        #[cfg(not(fleetworks_distilled))]
         let model = POLICY.as_ref().expect("bundled Watch policy");
         let cases = probes();
         assert_eq!(cases.len(), ACTIONS.len());
@@ -456,6 +529,7 @@ mod tests {
                 receipt.coverage.retained,
                 retain(prior, focus).coverage.retained
             );
+            #[cfg(not(fleetworks_distilled))]
             for (actual, expected) in model
                 .logits(&retain(prior, focus), focus)
                 .into_iter()
@@ -500,10 +574,23 @@ mod tests {
 
     #[test]
     fn guard_preserves_both_leaders_even_when_wait_ranked_third() {
-        let mut model = Model::load(include_bytes!("model/v1.json")).unwrap();
-        model.weights.out = [[0.0; WIDTH + 1]; ACTIONS.len()];
-        model.weights.out[2][WIDTH] = 0.50;
-        model.weights.out[3][WIDTH] = 0.25;
+        let mut weights = serde_json::from_slice::<serde_json::Value>(BUNDLED_CHECKPOINT).unwrap();
+        // Use the same constant logits with either output head. The final
+        // coefficient in each row is the bias.
+        #[cfg(fleetworks_distilled)]
+        let head = &mut weights["weights"];
+        #[cfg(not(fleetworks_distilled))]
+        let head = &mut weights["weights"]["out"];
+        for (index, row) in head.as_array_mut().unwrap().iter_mut().enumerate() {
+            let values = row.as_array_mut().unwrap();
+            values.fill(serde_json::json!(0.0));
+            *values.last_mut().unwrap() = serde_json::json!(match index {
+                2 => 0.50,
+                3 => 0.25,
+                _ => 0.0,
+            });
+        }
+        let mut model = Model::load(&serde_json::to_vec(&weights).unwrap()).unwrap();
         model.threshold = 0.5;
         let focus = Observation {
             kind: Kind::Interface,
@@ -528,6 +615,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(fleetworks_distilled))]
     fn reports_model_wait_confidence_fallback_and_unavailable_separately() {
         let cases = probes();
         let (focus, prior) = cases[0].events.split_last().unwrap();
@@ -638,7 +726,7 @@ mod tests {
         );
         assert_eq!(
             receipt.checkpoint_sha256.as_deref(),
-            Some("ec42f91af66e82940ade563b378bc36be6580dae858c1c338dee4925f1176fbd")
+            Some(BUNDLE_SHA256.as_str())
         );
         let json = serde_json::to_string(&receipt).unwrap();
         assert_eq!(

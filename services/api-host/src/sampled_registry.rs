@@ -21,6 +21,9 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+#[cfg(fleetworks_distilled)]
+const BUNDLED: &[u8] = include_bytes!("../models/students/analysis-sampled.json");
+#[cfg(not(fleetworks_distilled))]
 const BUNDLED: &[u8] = include_bytes!("../models/analysis-sampled.json");
 const MAX_REGISTRY_BYTES: usize = 8 * 1024;
 const MAX_RECEIPT_BYTES: usize = 64 * 1024;

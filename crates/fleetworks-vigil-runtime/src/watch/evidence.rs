@@ -212,7 +212,12 @@ pub fn observe(history: &[Observation], row: &mut Observation) {
         selected,
         result,
         related,
-        model: model::VERSION.to_owned(),
+        model: if inference.feature_schema == model::DISTILLED_SCHEMA {
+            model::DISTILLED_SCHEMA
+        } else {
+            model::VERSION
+        }
+        .to_owned(),
         inference: Some(inference),
     });
 }

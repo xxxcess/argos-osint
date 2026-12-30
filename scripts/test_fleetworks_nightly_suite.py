@@ -67,6 +67,31 @@ class NightlySuiteTests(unittest.TestCase):
             "model_target": "gpt2-small", "archive_sha256": "d" * 64,
         }
 
+    def test_replay_checks_installed_models_and_release_identity(self):
+        candidate = suite.candidate
+        for target in (LINUX, *suite.DARWIN_NATIVE_TARGETS):
+            bundle = self.base / target
+            resources = bundle / Path(candidate._inbox_pack_path(target)).parent
+            for key, model in candidate.COMPILED_MODELS.items():
+                path = resources / candidate.MODEL_RESOURCES[key]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(model, path)
+            manifest = candidate.embedded_manifest_path(target)
+            receipt = {"target": target, "revision": HEAD, "files": {manifest: {"sha256": "b" * 64}}}
+            with mock.patch.object(subprocess, "check_output") as replay:
+                for commit, debug in ((HEAD, False), (HEAD, True), ("c" * 40, False)):
+                    replay.return_value = json.dumps({"revision": commit, "runtime": {"debug_assertions": debug}})
+                    if commit == HEAD and not debug:
+                        suite.verify_installed_models(bundle, receipt)
+                        self.assertEqual(replay.call_args.args[0][-1], "b" * 64)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "release revision"):
+                            suite.verify_installed_models(bundle, receipt)
+                path.write_bytes(b"stale")
+                with self.assertRaisesRegex(ValueError, "Unexpected installed"):
+                    suite.verify_installed_models(bundle, receipt)
+                self.assertEqual(replay.call_count, 3)
+
     def test_stage_workstation_uses_native_paths_and_locked_companion(self):
         candidate = suite.candidate
         for target in (LINUX, *suite.DARWIN_NATIVE_TARGETS):

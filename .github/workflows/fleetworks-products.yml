@@ -93,6 +93,8 @@ jobs:
           if [[ "$PRODUCT" == venture ]]; then
             python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
               --revision "$SOURCE" --output "$ui" --size 640x480 --size 1280x800 --scale 1 \
+              --scene venture-cloud-idle --scene venture-cloud --scene venture-cloud-detail \
+              --scene venture-cloud-critical --scene venture-cloud-review \
               --scene venture-applications --scene venture-vigil --scene venture-bbk \
               --scene venture-apps-library --scene venture-bbk-installed --scene venture-downloads-inbox \
               --scene venture-bundled --scene venture-bundled-installed \

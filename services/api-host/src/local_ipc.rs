@@ -783,6 +783,9 @@ mod embedded {
         }
     }
 
+    #[cfg(fleetworks_distilled)]
+    const COMPLETE_BUNDLED: &[u8] = include_bytes!("../models/students/analysis-deep-sets.json");
+    #[cfg(not(fleetworks_distilled))]
     const COMPLETE_BUNDLED: &[u8] = include_bytes!("../models/analysis-deep-sets.json");
 
     fn load_analysis_policy(state_root: &Path) -> DeepSetsPolicy {

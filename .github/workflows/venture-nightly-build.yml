@@ -188,7 +188,12 @@ jobs:
         env:
           VENTURE_PLAN: ${{ steps.resolve.outputs.plan }}
         run: printf 'VENTURE_PLAN=%s\n' "$VENTURE_PLAN" >> "$GITHUB_ENV"
+      - name: Prepare offline packaged model replay
+        run: |
+          python3 -m pip install --only-binary=:all: numpy==2.3.5
       - name: Build installers with pinned companion archives
+        env:
+          VENTURE_MODEL_REPLAY: '1'
         id: package
         shell: bash
         run: |

@@ -8,7 +8,7 @@ from collections import Counter
 
 from development import EPOCHS, FIT_SEEDS, crossed, inputs
 from holdout_v2 import STRATA
-from network import fit, forward
+from network import fit, forward, probabilities
 from scenarios import ACTIONS, FEATURES, eligible, encode, record, retained_rows
 from summary import BoundedPastSummary
 from train import MODEL, build, calibrate, predict, serialized
@@ -198,19 +198,20 @@ def training_split(split, feature_set="relational"):
 def calibrate_cost_sensitive(logits, masks, truth, *, miss_weight=1.15, unnecessary_weight=1.25):
     """Select probability threshold on calibration split with fine grid and balanced cost."""
     wait_idx = ACTIONS.index("wait")
-    best_threshold = 0.50
-    best_cost = float("inf")
-    for pct in range(50, 96, 2):
-        threshold = pct / 100.0
-        pred = predict(logits, masks, threshold)
-        missed = int(np.sum((pred == wait_idx) & (truth != wait_idx)))
-        unnecessary = int(np.sum((pred != wait_idx) & (truth == wait_idx)))
-        wrong_tool = int(np.sum((pred != wait_idx) & (truth != wait_idx) & (pred != truth)))
-        cost = miss_weight * missed + unnecessary_weight * unnecessary + 1.25 * wrong_tool
-        if cost <= best_cost:
-            best_cost = cost
-            best_threshold = threshold
-    return best_threshold
+    # Only the act/wait decision depends on the cutoff. Share the masked
+    # softmax and top choice across the entire 23-point sweep.
+    probs = probabilities(logits, masks)
+    choices = probs.argmax(axis=1)
+    grid = np.arange(50, 96, 2) / 100.0
+    confident = probs.max(axis=1) >= grid.astype(probs.dtype)[:, None]
+    acts = confident & (choices != wait_idx)
+    required = truth != wait_idx
+    missed = np.count_nonzero(~acts & required, axis=1)
+    unnecessary = np.count_nonzero(acts & ~required, axis=1)
+    wrong_tool = np.count_nonzero(acts & required & (choices != truth), axis=1)
+    costs = miss_weight * missed + unnecessary_weight * unnecessary + 1.25 * wrong_tool
+    # Equal costs favor the highest threshold, as in the ascending sweep.
+    return float(grid[::-1][costs[::-1].argmin()])
 
 
 def run(compare):

@@ -70,8 +70,13 @@ export function checkVersions(root = ROOT, tag) {
     return stringField(member, "name");
   });
   const lock = read("Cargo.lock").split(/^\[\[package\]\][ \t]*\r?\n/m).slice(1);
-  for (const name of names) {
-    const entries = lock.filter(entry => stringField(entry, "name") === name);
+  // Parse each package name once and retain all workspace matches so a
+  // duplicate lock entry still fails the uniqueness check.
+  const matches = new Map(names.map(name => [name, []]));
+  for (const entry of lock) {
+    matches.get(stringField(entry, "name"))?.push(entry);
+  }
+  for (const [name, entries] of matches) {
     if (entries.length !== 1 || stringField(entries[0], "version") !== version || /^source\s*=/m.test(entries[0])) {
       throw new Error(`Cargo.lock local package ${name} differs from workspace version`);
     }

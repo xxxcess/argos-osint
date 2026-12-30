@@ -717,6 +717,23 @@ class PrepareReviewTests(unittest.TestCase):
 
 
 class BootstrapCatalogTests(unittest.TestCase):
+    def test_catalog_checks_every_byte_of_partial_final_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "datasets/argos_actors.csv"
+            source.parent.mkdir()
+            payload = bytes(range(256)) * 4096 + b"tail"
+            source.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            native_review.verify_bootstrap_actor_catalog(
+                root, expected_size=len(payload), expected_sha256=digest
+            )
+            source.write_bytes(payload[:-1] + b"!")
+            with self.assertRaisesRegex(native_review.ReviewConfigurationError, "SHA-256"):
+                native_review.verify_bootstrap_actor_catalog(
+                    root, expected_size=len(payload), expected_sha256=digest
+                )
+
     def test_up_rejects_missing_catalog_before_docker(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -58,8 +58,9 @@ def verify_bootstrap_actor_catalog(root, *, expected_size=None, expected_sha256=
             raise ReviewConfigurationError("Actor catalog is missing, modified, or an unmaterialized Git LFS pointer")
         digest = hashlib.sha256()
         with source.open("rb") as catalog:
-            for chunk in iter(lambda: catalog.read(1024 * 1024), b""):
-                digest.update(chunk)
+            buffer = memoryview(bytearray(256 * 1024))
+            while size := catalog.readinto(buffer):
+                digest.update(buffer[:size])
         if digest.hexdigest() != expected_sha256:
             raise ReviewConfigurationError("Actor catalog SHA-256 differs from the pinned bootstrap dataset")
     except OSError as error:

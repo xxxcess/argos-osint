@@ -60,6 +60,22 @@ test("drift in each source baseline version is rejected", t => {
   }
 });
 
+test("each workspace package needs exactly one local lock entry", t => {
+  const root = fixture(t);
+  const path = join(root, "Cargo.lock");
+  const lock = readFileSync(path, "utf8");
+  const entry = '[[package]]\nname = "argos-osint-core"\n';
+  assert.ok(lock.includes(entry));
+  for (const changed of [
+    lock + `\n${entry}version = "${checkVersions(root)}"\n`,
+    lock.replace(entry, '[[package]]\nname = "other"\n'),
+    lock.replace(entry, `${entry}source = "registry+test"\n`),
+  ]) {
+    writeFileSync(path, changed);
+    assert.throws(() => checkVersions(root), /Cargo.lock local package argos-osint-core differs/);
+  }
+});
+
 test("individual crate version overrides are rejected", t => {
   const root = fixture(t);
   const member = join(root, "crates/argos-osint-core/Cargo.toml");

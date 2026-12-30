@@ -13,7 +13,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 NUMBA_NUM_THREADS=1
-python -m unittest -v test_policy test_scagnostics explore_test test_shortlist
+python -m unittest -v test_policy test_readiness test_scagnostics explore_test test_shortlist
 python policy_bench.py --out policy_results
 python explore_test.py
 python shortlist.py cache/history cache/new --fetch
@@ -30,17 +30,30 @@ Use the last complete observation and the committed sampled examples. Preserve e
 
 [Controller](policy.py) defaults to the release replay. Every arm returns `primary` and a separate `suggestion`. On complete profiles a guard withholds a proposed link from suggestions when no pair has positive joint recurrence in blocks of 2–24. This is the third pair feature in the native Deep Sets inputs. Only original abstentions can gain a review-only change investigation. Blocked links never become review candidates. Sampled inputs bypass the guard and all secondary models because missing sampled evidence cannot establish absence.
 
+### Evidence for readiness
+
+For a complete binary categorical target with integer ordering, [split_support](readiness.py) counts both classes in the chronological training, validation and holdout partitions. The boundaries are floor(3n/5) and floor(4n/5). Require 24, 8 and 8 rows respectively, with at least two instances of each class per partition. This mirrors the class support rule in the native oracle. It cannot establish readiness by itself. The guard only vetoes a readiness suggestion. Do not substitute these counts for the regression or multiclass contracts.
+
+For real data, use `candidate["support"] = split_support(ordered_rows)` on the model-readiness candidate before calling the reviewer. Each input record is an integer ordering value and a categorical label. Unknown support, invalid targets and ties across a split boundary cannot greenlight a review. The unmodified primary decision is retained. The last split in each of the 12 failing fixtures had 12–15 examples of one class and none of the other.
+
+The hash-checked archive lacks raw rows. Its replay uses an **additional, fixture-specific source adapter**. It regenerates the admissible binary streams using the pinned [source generator](../bbk-trainer/src/dataset_fixture.rs), matching 24 observed amount means and the target frequency sketches across three prefixes. It requires a unique match. No ID, variant, fixture verdict or product receipt enters the adapter. An independent test uses the generator seed and variant to verify class counts on all 96 eligible sources. This adapter is only valid on those synthetic sources. It cannot infer the ordering of arbitrary real labels from summary statistics.
+
 | Complete profiles | Useful | Unsupported | Correct abstentions | Accuracy | Median batch ms |
 |---|---:|---:|---:|---:|---:|
-| Release | 36 | 24 | 72 | 75.0% | 1.45 |
-| Link guard | 36 | 12 | 84 | 83.3% | 1.43 |
-| Guard and eligible change | 48 | 12 | 84 | 91.7% | 1.58 |
-| Guard and full-feature neighbors | 48 | 12 | 84 | 91.7% | 2.75 |
-| Guard and PCA neighbors | 48 | 12 | 84 | 91.7% | 3.12 |
-| Guard and selective PCA plus pursuit | 48 | 12 | 84 | 91.7% | 4.31 |
-| Same projections on all proposals | 48 | 12 | 84 | 91.7% | 5.33 |
+| Release | 36 | 24 | 72 | 75.0% | 1.35 |
+| Link check only | 36 | 12 | 84 | 83.3% | 1.43 |
+| Split check only | 36 | 12 | 84 | 83.3% | 1.39 |
+| Previous selective review | 48 | 12 | 84 | 91.7% | 3.72 |
+| Both checks | 36 | 0 | 96 | 91.7% | 1.54 |
+| Both and eligible change | 48 | 0 | 96 | 100.0% | 1.63 |
+| Both and full-feature neighbors | 48 | 0 | 96 | 100.0% | 2.59 |
+| Both and PCA neighbors | 48 | 0 | 96 | 100.0% | 2.81 |
+| Both and selective PCA plus pursuit | 48 | 0 | 96 | 100.0% | 3.75 |
+| Same projections on all proposals | 48 | 0 | 96 | 100.0% | 4.51 |
 
-Accuracy credits useful suggestions and correct abstentions. All arms preserve the primary decisions. The table grades what a reviewer would see if the second channel were used. The guard removes 12 unsupported links. Eligibility alone recovers all 12 missed composition shifts. Every eligible change in these training and evaluation fixtures was useful, so the comparison cannot establish discrimination against bad change proposals. All arms still miss 12 cases where the holdout lacks a class. A reliable check requires class support by split. Keep the defaults until a new panel includes hard negatives and independent evidence.
+Accuracy credits useful suggestions and correct abstentions. All arms preserve the primary decisions. The table grades what a reviewer would see. The old selective control reproduces the rule in f200d93. Exactly 12 decisions changed, all to correct abstentions. All 12 valid readiness choices were retained. Every eligible change in these fixtures was useful, so the comparison cannot establish discrimination against bad change proposals.
+
+Readiness counts were prepared once outside warm timing. The source adapter took another 2.90 ms for 36 eligible held-out inputs. The benchmark records this separately in `scores.csv` and writes the counts and check result to `readiness.csv`. Preparing data from real rows has a different cost.
 
 The projected reviewer fits PCA and bounded projection pursuit on training profiles. Each uses up to three dimensions, k-means and an inverse-distance vote over 11 neighbors with 30% smoothed cluster support. Both scores must reach 0.90. This heuristic is uncalibrated. The raw control uses standardized features and local votes alone. Selective review scored 12 of 84 eligible proposals. Scoring every proposal returned the same suggestions. On 480 sampled cases every arm retained 396 useful choices and 84 correct abstentions.
 

@@ -3,9 +3,12 @@
 import gzip
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import numpy as np
+
+from readiness import fixture_support
 
 SHA = "37a7986c5201723a6381448e1f31cdb834a746dc"
 ROOT = Path(__file__).resolve().parent
@@ -52,6 +55,7 @@ def load_panel(panel):
         assert hashlib.sha256(b"".join(lines)).hexdigest() == model["fixtures_sha256"]
     out = {}
     for split in ("train", "held_out"):
+        preparation_ns = 0
         items = []
         answer = []
         ids = []
@@ -86,6 +90,13 @@ def load_panel(panel):
                         and 0 < e["context"][0] < 1
                     )
             for t in allowed:
+                if panel == "complete" and t["lens"] == "model_readiness":
+                    # Adapter for this exact hash-verified fixture collection only.
+                    # Real rows supply split_support directly. Never use the oracle receipts.
+                    start = time.perf_counter_ns()
+                    counts = fixture_support(case["observations"])
+                    preparation_ns += time.perf_counter_ns() - start
+                    t = {**t, "support": counts}
                 items.append(t)
                 answer.append(t.get("fields", t)["lens"] in valid)
                 groups.append(len(ids))
@@ -100,6 +111,7 @@ def load_panel(panel):
             "truth": truth,
             "groups": np.array(groups),
             "cohorts": cohorts,
+            "support_preparation_ms": preparation_ns / 1e6,
         }
     return model, out["train"], out["held_out"]
 

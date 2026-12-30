@@ -49,13 +49,13 @@ class TestReplay(unittest.TestCase):
                 np.testing.assert_array_equal(
                     result.primary, outputs["release"].primary
                 )
-                expected = (
-                    (36, 24)
-                    if arm == "release"
-                    else (36, 12)
-                    if arm == "guard"
-                    else (48, 12)
-                )
+                expected = {
+                    "release": (36, 24),
+                    "link_only": (36, 12),
+                    "readiness": (36, 12),
+                    "previous": (48, 12),
+                    "guard": (36, 0),
+                }.get(arm, (48, 0))
                 rows = grade(result, self.test)
                 score = metrics(rows)
                 self.assertEqual((score["useful"], score["unsupported"]), expected)
@@ -68,7 +68,9 @@ class TestReplay(unittest.TestCase):
                         self.assertIsNone(r["primary"])
                         self.assertEqual(r["suggestion"], "change_investigation")
                     if r["withheld"]:
-                        self.assertEqual(r["primary"], "entity_link_review")
+                        self.assertIn(
+                            r["primary"], ("entity_link_review", "model_readiness")
+                        )
                         self.assertIsNone(r["suggestion"])
         np.testing.assert_array_equal(
             outputs["eager"].recommendation, outputs["selective"].recommendation
@@ -76,6 +78,47 @@ class TestReplay(unittest.TestCase):
         np.testing.assert_array_equal(
             outputs["guard_eligible"].recommendation,
             outputs["selective"].recommendation,
+        )
+
+    def test_readiness_fails_closed_without_changing_the_release(self):
+        worker = Controller("complete", self.model, None, "guard")
+        worker.primary.predict = lambda x: (
+            np.array([worker.primary.threshold + 1]),
+            None,
+        )
+        item = next(t for t in self.test["items"] if t["lens"] == "model_readiness")
+        for evidence, withheld in [
+            (None, True),
+            (((12, 12), (4, 4), (7, 1)), True),
+            (((12, 12), (4, 4), (6, 2)), False),
+        ]:
+            candidate = {k: v for k, v in item.items() if k != "support"}
+            if evidence is not None:
+                candidate["support"] = evidence
+            result = worker.recommend([candidate], [0], 1)
+            self.assertEqual(result.primary[0], 0)
+            self.assertEqual(result.withheld[0], withheld)
+            self.assertEqual(result.recommendation[0], -1 if withheld else 0)
+
+    def test_only_old_readiness_errors_change(self):
+        with threadpool_limits(limits=1):
+            outputs = [
+                Controller("complete", self.model, self.train, arm).recommend(
+                    *self.inputs
+                )
+                for arm in ("previous", "selective")
+            ]
+        old, new = outputs
+        changed = np.flatnonzero(old.recommendation != new.recommendation)
+        self.assertEqual(len(changed), 12)
+        for i in changed:
+            self.assertEqual(old.decisions()[i]["suggestion"], "model_readiness")
+            self.assertTrue(new.withheld[i])
+            self.assertFalse(self.test["truth"][i])
+            support = self.test["items"][old.primary[i]]["support"]
+            self.assertEqual(support[2][1], 0)
+        self.assertEqual(
+            sum(d["suggestion"] == "model_readiness" for d in new.decisions()), 12
         )
 
     def test_empty_tied_and_invalid(self):

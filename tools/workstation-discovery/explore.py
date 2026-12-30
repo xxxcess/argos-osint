@@ -13,6 +13,7 @@ from sklearn.preprocessing import StandardScaler
 
 from projection import View, pursue
 from scagnostics import select_pairs
+from shift import nominate, validate_shift
 
 THRESHOLD = 3.25
 
@@ -150,7 +151,14 @@ def _fields(names):
 
 
 def discover(
-    train, test, fields=None, seed=42, relationships="auto", neighborhoods=False
+    train,
+    test,
+    fields=None,
+    seed=42,
+    relationships="auto",
+    neighborhoods=False,
+    *,
+    legacy=False,
 ):
     """Fit on training rows only and return held-out scores, flags, geometry and audit."""
     start = last = time.perf_counter()
@@ -258,20 +266,32 @@ def discover(
 
     # Select exactly one signed direction before looking at calibration rows.
     eligible = [item for item in candidates if item[0]["eligible"]]
-    chosen = max(eligible, key=lambda item: item[0]["strength"]) if eligible else None
+    nomination = None
+    if legacy:
+        chosen = (
+            max(eligible, key=lambda item: item[0]["strength"]) if eligible else None
+        )
+    else:
+        nomination = nominate(eligible, n)
+        chosen = nomination[0] if nomination else None
     accepted = False
     evidence = {
         "tested": len(candidates),
+        "screen_threshold": THRESHOLD,
         "eligible": len(eligible),
         "threshold": THRESHOLD,
     }
     if chosen is not None:
         info, signed, geometry = chosen
-        accepted, facts = _validate(chosen, n, n_train)
+        accepted, facts = (
+            _validate(chosen, n, n_train)
+            if legacy
+            else validate_shift(nomination, n, n_train)
+        )
         evidence.update(facts)
     if accepted:
         scores, coords, route = signed[n_train:], geometry[n_train:], info["view"]
-        flags = scores > THRESHOLD
+        flags = scores > evidence["threshold"]
         reason = "The same side has excess tail observations in calibration."
     else:
         scores, coords, route = raw_scores, z[n_train:, :3], "raw"
@@ -279,9 +299,16 @@ def discover(
         reason = (
             "The candidate failed calibration or tail concentration checks."
             if chosen is not None
+            else "No fitted minority component had enough separation and support."
+            if eligible
             else "No direction met the minimum training support and asymmetry."
         )
-    stage("calibration", "accept" if accepted else "abstain", reason, **evidence)
+    stage(
+        "calibration",
+        "accept" if accepted else "abstain",
+        evidence.pop("reason", reason),
+        **evidence,
+    )
 
     neighborhood = None
     if neighborhoods:
@@ -302,6 +329,7 @@ def discover(
         "fields": names,
         "varying_fields": columns,
         "seed": int(seed),
+        "validation": "legacy" if legacy else "mixture",
         "fitting_rows": n,
         "calibration_rows": n_train - n,
         "scored_rows": len(test),

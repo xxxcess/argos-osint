@@ -117,6 +117,7 @@ def trial(case, seed, examples, points):
         "raw": lambda: raw_reference(seed, train, test),
         "exhaustive": lambda: predict(seed, train, test)["adaptive"],
         "raw_gate": lambda: gated_reference(train, test),
+        "previous": lambda: discover(train, test, CASES[case], seed, legacy=True),
         "selective": lambda: discover(train, test, CASES[case], seed),
     }
     measured = {}
@@ -127,7 +128,7 @@ def trial(case, seed, examples, points):
             1000 * (time.perf_counter() - wall),
             1000 * (time.process_time() - cpu),
         )
-        if name == "selective":
+        if name in {"previous", "selective"}:
             for k in ("route", "accepted"):
                 view[k] = view["report"][k]
             assert view["neighborhood"] is None
@@ -191,6 +192,7 @@ def null_stress():
                 x = rng.standard_t(4, size=size)
             else:
                 x = rng.lognormal(size=size)
+            old = discover(x[:600], x[600:], seed=seed, legacy=True)["report"]
             v = discover(x[:600], x[600:], seed=seed)
             r = v["report"]
             yield {
@@ -199,6 +201,8 @@ def null_stress():
                 "held_out": 600,
                 "accepted": r["accepted"],
                 "false_alarms": r["flagged"],
+                "previous_false_alarms": old["flagged"],
+                "previous_accepted": old["accepted"],
                 "route": r["route"],
                 "wall_ms": r["elapsed_ms"],
             }
@@ -238,6 +242,56 @@ class CheckDiscovery(unittest.TestCase):
         for bad in (x[:30], x[:80] * 0, x[:80] * np.nan):
             with self.assertRaises(ValueError):
                 discover(bad, x[600:])
+
+    def test_shift_boundary_and_direction(self):
+        x, truth = fixture("sensor", 57001)
+        for sign in (1, -1):
+            data = x.copy()
+            data[:, 0] = 5 + sign * data[:, 0]
+            old = discover(data[:600], data[600:], seed=57001, legacy=True)
+            new = discover(data[:600], data[600:], seed=57001)
+            altered = discover(data[:600], data[600:] * 100, seed=57001)
+            self.assertTrue(new["report"]["accepted"])
+            calibration = new["report"]["stages"][4]
+            self.assertEqual(calibration["candidate"]["sign"], sign)
+            self.assertEqual(
+                calibration["threshold"], altered["report"]["stages"][4]["threshold"]
+            )
+            np.testing.assert_array_equal(
+                new["flags"], new["scores"] > calibration["threshold"]
+            )
+            self.assertGreater(
+                (new["flags"] & truth[600:]).sum(), (old["flags"] & truth[600:]).sum()
+            )
+            self.assertLessEqual((new["flags"] & ~truth[600:]).sum(), 3)
+            self.assertGreaterEqual(calibration["calibration_gain"], np.log(10))
+
+    def test_shift_is_not_masked_by_unrelated_skew(self):
+        x, truth = fixture("sensor", 57001)
+        x[:, 3:6] = np.random.default_rng(12).lognormal(size=(len(x), 3))
+        result = discover(x[:600], x[600:], seed=57001)
+        evidence = result["report"]["stages"][4]
+        self.assertGreater(evidence["eligible"], 1)
+        self.assertTrue(result["report"]["accepted"])
+        self.assertGreater((result["flags"] & truth[600:]).sum(), 30)
+        # Calibration has no say in which direction is nominated.
+        x[400:600, 0] = 0
+        second = discover(x[:600], x[600:], seed=57001)
+        self.assertEqual(
+            second["report"]["stages"][4]["candidate"], evidence["candidate"]
+        )
+        self.assertFalse(second["flags"].any())
+
+    def test_skew_regression_and_abstention(self):
+        x = np.random.default_rng(61228).lognormal(size=(1200, 8))
+        old = discover(x[:600], x[600:], seed=61228, legacy=True)
+        self.assertEqual(old["report"]["flagged"], 56)
+        for sign in (1, -1):
+            data = 10 + sign * x
+            result = discover(data[:600], data[600:], seed=61228)
+            self.assertFalse(result["report"]["accepted"])
+            self.assertFalse(result["flags"].any())
+            np.testing.assert_array_equal(result["scores"], result["raw_scores"])
 
     def test_csv(self):
         with tempfile.TemporaryDirectory() as folder:

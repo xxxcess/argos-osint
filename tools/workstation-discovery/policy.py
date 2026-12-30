@@ -6,10 +6,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from neighbors import Readout
+from readiness import qualified
 from studio import LENSES, Release, decide, features, packed
 
 ARMS = (
     "release",
+    "link_only",
+    "readiness",
+    "previous",
     "guard",
     "guard_eligible",
     "guard_raw",
@@ -58,7 +62,13 @@ class Controller:
         self.primary = Release(model)
         self.experts = {}
         # The sampled release head is authoritative. Skip even the cost of fitting reviewers.
-        if panel == "complete" and arm not in ("release", "guard", "guard_eligible"):
+        if panel == "complete" and arm in (
+            "previous",
+            "guard_raw",
+            "guard_pca",
+            "selective",
+            "eager",
+        ):
             names = {"guard_raw": ("raw",), "guard_pca": ("pca",)}.get(
                 arm, ("pca", "pursuit")
             )
@@ -143,7 +153,8 @@ class Controller:
         withheld = np.zeros(n, bool)
         reviewed = np.zeros(n, bool)
         enabled = self.panel == "complete" and self.arm != "release"
-        if enabled:
+        check_links = enabled and self.arm != "readiness"
+        if check_links:
             # CandidateSet.pairs[*][2] is the row fraction in jointly recurring blocks of size 2..24.
             # Full profiles alone can support this absence check. Marginal recurrence is insufficient.
             candidates = np.flatnonzero(launched & (lens[best] == 1))
@@ -154,12 +165,26 @@ class Controller:
             "Attention",
             "Require a repeated pair",
             f"{int(withheld.sum())} link proposals lacked a recurring pair and were withheld."
-            if enabled
+            if check_links
             else "A sampled absence cannot rule out a link. Keep the shipped result."
             if self.panel == "sampled"
             else "Release replay without the optional evidence check.",
-            enabled,
+            check_links,
         )
+        # A group can be withheld only for the lens the scorer selected.
+        # The primary outcome always records the unmodified model decision.
+        check_support = enabled and self.arm not in ("link_only", "previous")
+        if check_support:
+            ready = np.flatnonzero(launched & (lens[best] == 2))
+            for group in ready:
+                if not qualified(items[primary[group]].get("support")):
+                    withheld[group] = True
+                    chosen[group] = -1
+            stage(
+                "Attention",
+                "Verify class support",
+                f"{int(withheld[ready].sum())} of {len(ready)} readiness suggestions lacked verified support across all three ordered splits.",
+            )
         if self.experts or (enabled and self.arm == "guard_eligible"):
             # No promotion of a blocked link or an unqualified readiness check.
             # Consider a runner-up change plan only when the release head originally abstained.

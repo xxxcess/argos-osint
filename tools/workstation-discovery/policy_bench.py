@@ -10,6 +10,7 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 from policy import ARMS, Controller
+from readiness import qualified
 from studio import SHA, Release, load_panel, metrics
 
 
@@ -44,12 +45,29 @@ def run(out, repeats=15):
     decisions = []
     timings = []
     traces = {}
+    evidence = []
     for panel in ["complete", "sampled"]:
         model, train, test = load_panel(panel)
         assert not set(train["ids"]) & set(test["ids"])
         parity = Release(model).parity(model)
         print(panel, parity, flush=True)
         inputs = test["items"], test["groups"], len(test["ids"])
+        if panel == "complete":
+            for item, group in zip(test["items"], test["groups"], strict=True):
+                if item["lens"] == "model_readiness":
+                    counts = item.get("support")
+                    evidence.append(
+                        {
+                            "case": test["ids"][group],
+                            "support": json.dumps(counts),
+                            "sufficient": qualified(counts),
+                        }
+                    )
+            dump(out / "readiness.csv", evidence)
+            print(
+                "Fixture support preparation, held-out panel ms",
+                test["support_preparation_ms"],
+            )
         for seed in (42, 137, 941):
             controllers = {}
             fits = {}
@@ -126,6 +144,10 @@ def run(out, repeats=15):
                             if cohort == "all"
                             else "",
                             setup_ms=fits[arm] if cohort == "all" else "",
+                            support_preparation_ms=test["support_preparation_ms"]
+                            if cohort == "all"
+                            and arm not in ("release", "link_only", "previous")
+                            else "",
                         )
                     )
                 decisions.extend(dict(**info, **r) for r in rows)

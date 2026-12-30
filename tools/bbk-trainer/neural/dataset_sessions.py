@@ -17,7 +17,19 @@ from torch import nn
 from torch.nn import functional as F
 
 from dataset_benchmark import (
-    NODE_INPUTS, OBSERVED_NODES, PRODUCTS, VARIANT, encode, load_cases, read_candidate_sets, rule,
+    HISTORY_STEPS,
+    MULTISCALE_NODE_INPUTS,
+    OBSERVED_NODES,
+    PRODUCTS,
+    SERIES_SIGNALS,
+    SERIES_SUMMARY_INPUTS,
+    VARIANT,
+    encode,
+    load_cases,
+    multiscale_nodes,
+    read_candidate_sets,
+    rule,
+    summarize_series,
 )
 from decision_head import HEADS, DecisionHead
 from runner import WIDTH, configure_torch, load_checkpoint
@@ -33,6 +45,11 @@ EVENT_WIDTH = ACTION_COUNT + len(OUTCOMES)
 DATA_SEED = 42031
 EPOCHS = 16
 BATCH_SIZE = 64
+LEARNING_RATE = 0.005
+SWA_EPOCHS = 4
+EARLY_STOP_WEIGHT = 0.35
+INELIGIBLE_PENALTY = 0.25
+LOAD_BALANCE_WEIGHT = 0.02
 TIMED_STATES = 480
 WARMUP_STATES = 24
 
@@ -44,6 +61,8 @@ class Scope(NamedTuple):
     adjacency: torch.Tensor
     eligible: tuple[bool, ...]
     receipts: tuple[str, ...]
+    history: torch.Tensor | None = None
+    history_length: int = 0
 
 
 class Event(NamedTuple):
@@ -64,6 +83,8 @@ class ActorInput(NamedTuple):
     progress: torch.Tensor
     checked: torch.Tensor
     eligible: torch.Tensor
+    history: torch.Tensor
+    history_length: torch.Tensor
 
 
 def load_scope(case):
@@ -95,7 +116,10 @@ def load_scope(case):
     eligible = tuple(entry["eligible"] for entry in read_candidate_sets(snapshot["candidate_sets"]))
     if any(status == "verified" and not available for status, available in zip(statuses, eligible)):
         raise ValueError("a credited finding must be reachable through preflight eligibility")
-    return Scope(case["fixture_id"], snapshot, frame.nodes, frame.adjacency, eligible, tuple(statuses))
+    return Scope(
+        case["fixture_id"], snapshot, frame.nodes, frame.adjacency, eligible, tuple(statuses),
+        frame.history, int(frame.history_length.item()),
+    )
 
 
 def source_seed(case):
@@ -176,7 +200,12 @@ def actor_input(scope, state, eligible):
         [(BUDGET - len(state.events)) / BUDGET, state.scope / (SCOPE_COUNT - 1),
          len(seen_findings(state.events)) / SCOPE_COUNT],
     )
-    return ActorInput(scope.nodes, scope.adjacency, events, progress, checked, torch.tensor(eligible))
+    history = scope.history if scope.history is not None else torch.zeros(HISTORY_STEPS, SERIES_SIGNALS)
+    history_length = torch.tensor(scope.history_length, dtype=torch.long)
+    return ActorInput(
+        scope.nodes, scope.adjacency, events, progress, checked, torch.tensor(eligible),
+        history, history_length,
+    )
 
 
 def transition(session, state, action):
@@ -255,26 +284,43 @@ class SessionPolicy(nn.Module):
         super().__init__()
         self.graph = donor.graph.requires_grad_(False)
         self.temporal = donor.temporal.requires_grad_(False)
-        self.nodes = nn.Linear(NODE_INPUTS, WIDTH)
-        self.receipts = nn.Linear(EVENT_WIDTH, WIDTH, bias=False)
+        self.nodes = nn.Linear(MULTISCALE_NODE_INPUTS, WIDTH)
+        self.node_skip = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.skip_gate = nn.Parameter(torch.zeros(WIDTH))
+        self.series_summary = nn.Sequential(
+            nn.Linear(SERIES_SUMMARY_INPUTS, WIDTH),
+            nn.SiLU(),
+            nn.Linear(WIDTH, WIDTH),
+        )
+        self.receipts = nn.Linear(EVENT_WIDTH, WIDTH, bias=True)
         self.progress = nn.Linear(3, WIDTH)
-        self.checked = nn.Linear(2, WIDTH, bias=False)
+        self.checked = nn.Linear(3, WIDTH, bias=False)
         self.context = nn.Linear(2 * WIDTH, WIDTH, bias=False)
         self.advance = nn.Parameter(torch.zeros(WIDTH))
+        self.current_norm = nn.LayerNorm(WIDTH)
+        self.memory_norm = nn.LayerNorm(WIDTH)
+        self.candidate_norm = nn.LayerNorm(WIDTH)
         self.head = DecisionHead(kind)
 
     def forward(self, observed):
-        nodes = F.silu(self.nodes(observed.nodes))
+        raw_nodes = F.silu(self.nodes(multiscale_nodes(observed.nodes)))
+        nodes = raw_nodes
         for layer in self.graph:
             nodes = layer(nodes, observed.adjacency)
+        nodes = nodes + torch.tanh(self.skip_gate) * self.node_skip(raw_nodes)
         temporal, _ = self.temporal(self.receipts(observed.events), None)
         current = nodes[:, 0]
+        summary_features, has_history = summarize_series(observed.history, observed.history_length)
+        current = current + self.series_summary(summary_features) * has_history
         memory = self.context(temporal[:, -1]) + self.progress(observed.progress)
+        current = self.current_norm(current)
+        memory = self.memory_norm(memory)
         route = torch.cat((current, memory), dim=-1)
         context = (current + memory)[:, None]
         advance = self.advance.expand(len(nodes), 1, WIDTH)
         candidates = torch.cat((nodes[:, OBSERVED_NODES:], advance), dim=1)
-        candidates = candidates + self.checked(observed.checked)
+        candidate_status = torch.cat((observed.checked, observed.eligible.float().unsqueeze(-1)), dim=-1)
+        candidates = self.candidate_norm(candidates + self.checked(candidate_status))
         features = torch.cat((context.expand_as(candidates), candidates, context * candidates), dim=-1)
         return self.head(features, route), route
 
@@ -283,21 +329,64 @@ def fit(kind, checkpoint, inputs, labels, seed):
     torch.manual_seed(seed)
     model = SessionPolicy(load_checkpoint(checkpoint, VARIANT), kind)
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(parameters, lr=0.003)
+    optimizer = torch.optim.AdamW(parameters, lr=LEARNING_RATE, weight_decay=0.01)
+    total_steps = max(1, EPOCHS * math.ceil(len(labels) / BATCH_SIZE))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps, eta_min=LEARNING_RATE * 0.05,
+    )
     schedule = torch.Generator().manual_seed(seed)
-    for _ in range(EPOCHS):
+    swa_state = None
+    swa_count = 0
+    for epoch in range(EPOCHS):
         for indices in torch.randperm(len(labels), generator=schedule).split(BATCH_SIZE):
             batch = ActorInput(*(value.index_select(0, indices) for value in inputs))
-            scores, _ = model(batch)
+            scores, route = model(batch)
             expected = labels.index_select(0, indices)
             logp = F.log_softmax(scores, dim=-1)
-            loss = -logp.masked_fill(~expected, -torch.inf).logsumexp(dim=-1).mean()
+            per_example = -logp.masked_fill(~expected, -torch.inf).logsumexp(dim=-1)
+            # Under partial observability, a clairvoyant early STOP when ADVANCE is still
+            # eligible and >= 2 slots remain forfeits unseen-scope findings.
+            early_stop = (
+                expected[:, STOP]
+                & ~expected[:, ADVANCE]
+                & batch.eligible[:, ADVANCE]
+                & (batch.progress[:, 0] > (1.5 / BUDGET))
+            )
+            weights = torch.where(
+                early_stop, torch.full_like(per_example, EARLY_STOP_WEIGHT), torch.ones_like(per_example),
+            )
+            loss = (per_example * weights).sum() / weights.sum().clamp_min(1.0)
+            ineligible = ~batch.eligible
+            if ineligible.any():
+                loss = loss + INELIGIBLE_PENALTY * (logp.exp() * ineligible.float()).sum(dim=-1).mean()
+            if model.head.router is not None:
+                router_probs = model.head.router(route).softmax(dim=-1)
+                expert_fraction = F.one_hot(
+                    router_probs.argmax(dim=-1), router_probs.size(-1),
+                ).float().mean(dim=0)
+                loss = loss + LOAD_BALANCE_WEIGHT * router_probs.size(-1) * (
+                    expert_fraction * router_probs.mean(dim=0)
+                ).sum()
             if not torch.isfinite(loss):
                 raise ValueError("non-finite dataset action loss")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
             optimizer.step()
+            scheduler.step()
+        if epoch >= EPOCHS - SWA_EPOCHS:
+            if swa_state is None:
+                swa_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+            else:
+                for key, value in model.state_dict().items():
+                    if value.is_floating_point():
+                        swa_state[key] += value.detach()
+            swa_count += 1
+    if swa_count > 0:
+        for key, value in swa_state.items():
+            if value.is_floating_point():
+                swa_state[key] /= swa_count
+        model.load_state_dict(swa_state)
     return model.eval()
 
 

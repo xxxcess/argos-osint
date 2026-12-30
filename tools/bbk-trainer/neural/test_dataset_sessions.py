@@ -50,6 +50,34 @@ class DatasetSessionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ended"):
             transition(session, state, 1)
 
+    def test_session_policy_preserves_frozen_backbone_across_all_heads(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import dataset_sessions as sessions_mod
+        from decision_head import HEADS
+        from runner import Policy, save_checkpoint
+
+        shared = scope("same")
+        episodes = [(shared, scope("different"), shared)]
+        inputs, labels = sessions_mod.training_examples(episodes, sessions_mod.DATA_SEED)
+        donor = Policy(sessions_mod.VARIANT)
+        with tempfile.TemporaryDirectory() as directory, patch.object(sessions_mod, "EPOCHS", 2):
+            checkpoint = Path(directory) / "donor.pt"
+            save_checkpoint(donor, checkpoint, sessions_mod.VARIANT)
+            for kind in HEADS:
+                with self.subTest(head=kind):
+                    first = sessions_mod.fit(kind, checkpoint, inputs, labels, seed=42)
+                    second = sessions_mod.fit(kind, checkpoint, inputs, labels, seed=42)
+                    for name in ("graph", "temporal"):
+                        backbone = getattr(first, name)
+                        self.assertTrue(all(not p.requires_grad for p in backbone.parameters()))
+                        expected = getattr(donor, name).state_dict()
+                        for key, value in backbone.state_dict().items():
+                            torch.testing.assert_close(value, expected[key], atol=0, rtol=0)
+                    with torch.inference_mode():
+                        torch.testing.assert_close(first(inputs)[0], second(inputs)[0], atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

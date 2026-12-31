@@ -16,7 +16,7 @@ pub(in crate::cloud) const ARMS: [(&str, &str); 5] = [
 ];
 
 const DURATION: f64 = 0.72;
-pub(in crate::cloud) const KICKOFF: f64 = 0.24;
+pub(in crate::cloud) const KICKOFF: f64 = 0.36;
 const STEPS: usize = 32;
 const DUST: usize = STEPS * 5;
 
@@ -186,7 +186,10 @@ pub(super) fn draw(
         }
     }
     sky = sky.child(canvas(stars, side));
-    if disk > 0. {
+    // Let the existing idle glow recede in place as the source emerges.
+    // It sends no rays into the cloud and never brightens during the opening.
+    let afterglow = (1. - amount * 4.).max(0.);
+    if afterglow > 0. {
         for (size, color, power) in [
             (0.19, "#d4a5ff", 0.58),
             (0.092, "#ffba65", 0.87),
@@ -197,7 +200,7 @@ pub(super) fn draw(
                 side * size,
                 side,
                 theme::hex(color),
-                disk * power,
+                afterglow * power,
             ));
         }
     }

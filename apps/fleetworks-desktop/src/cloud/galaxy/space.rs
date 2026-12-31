@@ -117,6 +117,31 @@ pub(super) static CLUSTERS: LazyLock<Vec<Vec<Particle>>> = LazyLock::new(|| {
         .collect()
 });
 
+// Pick actual neighbors once in world space. Each of the three junctions
+// leads to two more distant grains. Rotation never changes the topology.
+pub(super) static FORKS: LazyLock<[[[World; 3]; 3]; COUNT]> = LazyLock::new(|| {
+    std::array::from_fn(|id| {
+        let [x, y, z] = NODES[id];
+        let mut pool: Vec<_> = CLUSTERS[id].iter().map(|p| p.point).collect();
+        std::array::from_fn(|i| {
+            let angle = TAU * (noise(id) + i as f32 / 3.);
+            let depth = (noise(id * 3 + i) - 0.5) * 0.16;
+            let mut nearest = |a: f32, r: f32, dz: f32| {
+                let goal = [x + r * a.cos(), y + r * a.sin(), z + dz];
+                let index = (0..pool.len())
+                    .min_by(|&a, &b| distance(pool[a], goal).total_cmp(&distance(pool[b], goal)))
+                    .expect("nine distinct grains from a full cluster");
+                pool.swap_remove(index)
+            };
+            [
+                nearest(angle, 0.11, depth),
+                nearest(angle + 0.28, 0.23, depth + 0.05),
+                nearest(angle - 0.28, 0.23, depth - 0.05),
+            ]
+        })
+    })
+});
+
 pub(super) struct Camera {
     s: f32,
     c: f32,

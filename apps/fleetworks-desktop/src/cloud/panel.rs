@@ -101,7 +101,7 @@ fn select(state: &mut State, e: Event, tx: &mut Tx) {
     state.cloud.reveal_link(tx);
     state.cloud.replay =
         (!state.cloud.still && !state.cloud.reduced.get() && state.scoped_logs.window_focused)
-            .then(|| super::Pulse::new(e, state.clock, 1350));
+            .then(|| super::Pulse::replay(e, state.clock));
 }
 
 fn event_row(e: Event, selected: bool, kit: &Kit, compact: bool) -> El {

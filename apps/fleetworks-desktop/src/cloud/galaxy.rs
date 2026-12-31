@@ -106,9 +106,6 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
     let mut node = None;
     for e in displayed(cloud, now, false) {
         let pulse = pulse_for(cloud, e, false);
-        if pulse.is_some_and(|p| now < p.start) {
-            continue;
-        }
         let mut try_node = |id: usize| {
             let dist = distance(point, camera.project(NODES[id]).0);
             if dist < node_radius {
@@ -119,6 +116,9 @@ fn pick(cloud: &Cloud, now: f64, point: Point, side: f32) -> Option<Pick> {
         // A live pulse initially lights the source. Completed events retain
         // their endpoints even after the moving connection has disappeared.
         try_node(e.route[0]);
+        if pulse.is_some_and(|p| now < p.start) {
+            continue;
+        }
         if pulse.is_none() {
             try_node(e.route[1]);
             try_node(e.route[2]);
@@ -196,6 +196,7 @@ fn bloom([x, y]: Point, r: f32, side: f32, c: Color, power: f32) -> El {
 struct Light {
     color: Color,
     power: f32,
+    reveal: f32,
     volume: usize,
     ring: bool,
 }
@@ -209,6 +210,7 @@ fn constellation(
     side: f32,
     small: bool,
     reviewing: bool,
+    amount: f32,
 ) -> El {
     let mut mist = layer();
     let mut stars = layer();
@@ -224,13 +226,8 @@ fn constellation(
                 || theme::hex(formation::ARMS[groove.node % ROLES].1),
                 |light| light.color,
             );
-            let gain = if selected.is_some() {
-                1.5
-            } else if reviewing {
-                0.6
-            } else {
-                1.
-            };
+            let ambient = if reviewing { 0.6 } else { amount };
+            let gain = selected.map_or(ambient, |light| ambient + (1.5 - ambient) * light.reveal);
             for grain in &groove.points {
                 let (point, depth) = camera.project(grain.point);
                 let alpha = (0.16 + 0.38 * grain.light) * (1. + depth * 0.4);
@@ -247,24 +244,31 @@ fn constellation(
         let (center, z) = camera.project(NODES[g]);
         let depth = 1. + z * 0.42;
         let lit = light.is_some();
+        let ambient = if reviewing { 0.13 } else { 0.27 * amount };
         let Light {
             color,
             power,
+            reveal,
             volume,
             ring,
         } = light.unwrap_or(Light {
             color: cool,
-            power: if reviewing { 0.13 } else { 0.27 },
+            power: 0.,
+            reveal: 0.,
             volume: 0,
             ring: false,
         });
+        // Preserve the resting dust while new particles fade into view.
+        let base_power = power + (1. - reveal) * ambient;
+        let color = cool.mix(color, reveal);
         let radius = if small {
             4.2
         } else {
             scale * (35. + volume as f32 * 0.72)
         };
         if !small || lit {
-            sky = sky.child(bloom(center, radius * depth, side, color, power * 0.76));
+            let glow = if small { power } else { base_power };
+            sky = sky.child(bloom(center, radius * depth, side, color, glow * 0.76));
         }
         let quota = if small {
             if lit {
@@ -277,9 +281,11 @@ fn constellation(
         } else {
             14
         };
-        for dust in CLUSTERS[g].iter().take(quota) {
+        let resting = if small { 1 } else { 14 };
+        for (index, dust) in CLUSTERS[g].iter().take(quota).enumerate() {
             let (point, z) = camera.project(dust.point);
-            let alpha = (power * (0.29 + 0.66 * dust.light) * (1. + 0.37 * z)).min(1.);
+            let intensity = if index < resting { base_power } else { power };
+            let alpha = (intensity * (0.29 + 0.66 * dust.light) * (1. + 0.37 * z)).min(1.);
             let c = if dust.light > 0.87 { ice } else { color };
             if lit && !small && dust.light > 0.88 {
                 mist = dot(mist, point, 5. * scale, color.alpha(alpha * 0.09));
@@ -294,7 +300,7 @@ fn constellation(
         let size = if small {
             1.48
         } else {
-            scale * depth * (1.8 + power * 1.7)
+            scale * depth * (1.8 + base_power * 1.7)
         };
         if lit {
             stars = dot(stars, center, size * 2.9, color.alpha(power * 0.16));
@@ -320,15 +326,60 @@ fn constellation(
                     [center[0] + r * a.cos(), center[1] + r * a.sin()]
                 })
                 .collect();
-            stars = stars.stroke_with(points, true, 1.3 * scale, LineCap::Round, color.alpha(0.94));
+            stars = stars.stroke_with(
+                points,
+                true,
+                1.3 * scale,
+                LineCap::Round,
+                color.alpha(0.94 * power),
+            );
         }
-        stars = dot(stars, center, size, ice.alpha((power * 1.42).min(1.)));
+        stars = dot(stars, center, size, ice.alpha((base_power * 1.42).min(1.)));
     }
     sky.child(canvas(mist, side)).child(canvas(stars, side))
 }
 
-// The opening light is a visual cue only. Its endpoints come from the
-// live packets, but the rays never enter route geometry or hit testing.
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// The local fan is illumination only. Neither the event list nor the picker
+// sees these extra strokes. Tips start only after the trunk reaches its grain.
+fn local_branches(
+    camera: &Camera,
+    source: usize,
+    phase: f32,
+    small: bool,
+) -> impl Iterator<Item = [Point; 2]> + '_ {
+    let origin = camera.project(NODES[source]).0;
+    space::FORKS[source]
+        .iter()
+        .enumerate()
+        .flat_map(move |(i, fork)| {
+            let start = 0.44 + i as f32 * 0.035;
+            let junction = camera.project(fork[0]).0;
+            fork.iter()
+                .take(if small { 1 } else { 3 })
+                .enumerate()
+                .filter_map(move |(j, point)| {
+                    let (from, delay) = if j == 0 {
+                        (origin, 0.)
+                    } else {
+                        (junction, 0.20)
+                    };
+                    let t = smoothstep((phase - start - delay) / 0.20);
+                    if t == 0. {
+                        return None;
+                    }
+                    let target = camera.project(*point).0;
+                    let tip =
+                        std::array::from_fn(|axis| from[axis] + t * (target[axis] - from[axis]));
+                    Some([from, tip])
+                })
+        })
+}
+
 fn kickoff(
     mut sky: El,
     camera: &Camera,
@@ -344,33 +395,83 @@ fn kickoff(
     };
     let white = theme::hex("#f5fbff");
     let mut rays = layer();
-    let mut power = 0_f32;
+    let mut active = false;
     for pulse in moving.iter().filter(|p| p.start > now) {
-        let remaining = ((pulse.start - now) / formation::KICKOFF) as f32;
-        power = power.max(remaining);
-        let target = camera.project(NODES[pulse.event.route[0]]).0;
-        let along = |t: f32| target.map(|v| 0.5 + (v - 0.5) * t);
-        let tip = along(1. - remaining);
-        let tail = along((0.48 - remaining).max(0.));
+        active = true;
+        let phase = pulse.opening_phase(now);
+        let rise = smoothstep(phase / 0.55);
+        let handoff = smoothstep((phase - 0.56) / 0.44);
+        let source = pulse.event.route[0];
+        let origin = camera.project(NODES[source]).0;
         let tint = pulse.event.signal.color();
-        rays = rays
-            .line(
-                [0.5; 2],
-                tip,
-                scale * 5.,
-                LineCap::Round,
-                tint.alpha(0.14 * remaining),
-            )
-            .line(tail, tip, scale * 1.35, LineCap::Round, tint.alpha(0.85));
-        rays = dot(rays, tip, 3. * scale, white);
-        sky = sky.child(bloom(tip, 10. * scale, side, tint, 0.84));
+        let power = smoothstep((phase - 0.44) / 0.23) * smoothstep((1. - phase) / 0.23);
+        for [a, b] in local_branches(camera, source, phase, small) {
+            rays = rays.line(a, b, scale, LineCap::Round, tint.alpha(0.54 * power));
+            rays = dot(rays, b, 1.9 * scale, white.alpha(0.74 * power));
+        }
+        let size = scale * (1.65 + 3.15 * rise - 1.2 * handoff);
+        let glow = rise * (1. - handoff);
+        sky = sky.child(bloom(origin, size * 4.6, side, tint, 0.62 * glow));
+        rays = dot(rays, origin, size * 1.8, tint.alpha(0.32 * glow));
+        rays = dot(
+            rays,
+            origin,
+            size,
+            white.alpha((0.14 + 0.78 * rise) * (1. - handoff)),
+        );
     }
-    if power > 0. {
-        sky =
-            sky.child(canvas(rays, side))
-                .child(bloom([0.5; 2], side * 0.105, side, white, power));
+    if active {
+        sky = sky.child(canvas(rays, side));
     }
     sky
+}
+
+fn relay_at(camera: &Camera, pulse: &Pulse) -> f64 {
+    let [a, b, c] = path(camera, pulse.event);
+    let first = distance(a, b);
+    let fraction = first / (first + distance(b, c)).max(f32::EPSILON);
+    pulse.start + f64::from(fraction) * (pulse.until - pulse.start)
+}
+
+impl Cloud {
+    // One deadline at the actual projected bend. The subsequent fade runs
+    // on Rune's render clock, without polling through the whole journey.
+    pub(super) fn poll_relays(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let camera = Camera::new(self.turn);
+        let mut changed = false;
+        let live = self.lanes.iter_mut().filter_map(|l| l.pulse.as_mut());
+        for pulse in live.chain(self.replay.iter_mut()) {
+            if pulse.opening == 0. || pulse.relay.is_some() {
+                continue;
+            }
+            let due = relay_at(&camera, pulse);
+            if now < due {
+                tx.wake_at(due);
+            } else {
+                let remaining = (due + super::Arrival::FADE.as_secs_f64() - now).max(0.);
+                if remaining > 0. {
+                    pulse.relay = Some(rune::Tween::linear(
+                        1.,
+                        0.,
+                        std::time::Duration::from_secs_f64(remaining),
+                    ));
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+// Reuse the same neighboring grains at each visited node. Later forks are
+// quieter than the opening and fade with the passing signal.
+fn echo(camera: &Camera, node: usize, color: Color, scale: f32, small: bool) -> Shape {
+    let mut rays = layer();
+    for [a, b] in local_branches(camera, node, 1., small) {
+        rays = rays.line(a, b, scale, LineCap::Round, color.alpha(0.43));
+        rays = dot(rays, b, 1.8 * scale, color.alpha(0.67));
+    }
+    rays
 }
 
 fn travelling(mut sky: El, camera: &Camera, pulse: &Pulse, side: f32, small: bool) -> El {
@@ -389,6 +490,10 @@ fn travelling(mut sky: El, camera: &Camera, pulse: &Pulse, side: f32, small: boo
     // A single distance clock carries the tight white core across the relay.
     sky = sky.child(track(1.1, c.alpha(0.54), &pulse.trail));
     if !small {
+        if let Some(fade) = &pulse.relay {
+            sky = sky
+                .child(canvas(echo(camera, e.route[1], c, scale, false), side).live_opacity(fade));
+        }
         sky = sky
             .child(track(4.8, c.alpha(0.12), &pulse.tail))
             .child(track(1.5, c.alpha(0.82), &pulse.tail))
@@ -406,24 +511,11 @@ fn arrival(camera: &Camera, flash: &super::Arrival, side: f32, small: bool) -> E
     } else {
         (side / 310.).clamp(0.7, 1.65)
     };
-    let reach = 12. * scale / side;
+
     let color = flash.event.signal.color();
     let white = theme::hex("#fcffff");
-    let mut rays = dot(layer(), [x, y], 10. * scale, color.alpha(0.4));
-    for [dx, dy] in [
-        [reach, 0.],
-        [0., reach],
-        [reach * 0.4, reach * 0.4],
-        [reach * 0.4, -reach * 0.4],
-    ] {
-        rays = rays.line(
-            [x - dx, y - dy],
-            [x + dx, y + dy],
-            1.2 * scale,
-            LineCap::Round,
-            white,
-        );
-    }
+    let rays = echo(camera, flash.event.route[2], color, scale, small);
+    let rays = dot(rays, [x, y], 10. * scale, color.alpha(0.4));
     canvas(dot(rays, [x, y], 5. * scale, white), side).live_opacity(&flash.opacity)
 }
 
@@ -450,7 +542,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool, compact: bool) -> El
     let mut sky = rune::el().size(side, side).motion(rune::Spring::NONE);
     sky = formation::draw(sky, &camera, amount, side, small, animate && idle);
     if !idle {
-        let mut lights = [None; COUNT];
+        let mut lights: [Option<Light>; COUNT] = [None; COUNT];
         let mut linked = [[false; COUNT]; COUNT];
         let show_routes = static_routes(cloud, small);
         let mut fibres = layer();
@@ -471,25 +563,39 @@ pub(super) fn sphere(state: &State, side: f32, small: bool, compact: bool) -> El
             let color = e.signal.color();
             let weight = brightness(e.at);
             let pulse = pulse_for(cloud, *e, small);
-            if let Some(priming) = pulse.filter(|p| state.clock < p.start) {
-                moving.push(priming);
-                continue;
-            }
+            // Crossfade the source glow into the normal cluster before travel.
+            let phase = pulse.map_or(1., |p| p.opening_phase(state.clock));
+            let cluster = smoothstep((phase - 0.56) / 0.44);
             let work = e.units.max(1).ilog2().min(16) as usize;
             for &id in &e.route {
-                if pulse.is_some() && id != e.route[0] {
+                let reached = pulse.is_none_or(|p| {
+                    id == e.route[0] || (id == e.route[1] && state.clock >= relay_at(&camera, p))
+                });
+                if cluster == 0. || !reached {
                     continue;
                 }
-                lights[id].get_or_insert(Light {
+                let light = Light {
                     color,
                     power: if focus {
-                        1.
+                        cluster
                     } else {
-                        weight * (0.71 + work as f32 * 0.015)
+                        cluster * weight * (0.71 + work as f32 * 0.015)
                     },
+                    reveal: cluster,
                     volume: work,
                     ring: focus,
-                });
+                };
+                // A fresh source may already be lit by earlier traffic. Blend
+                // against that light instead of dipping back to resting power.
+                match &mut lights[id] {
+                    None => lights[id] = Some(light),
+                    Some(front) if front.reveal < 1. && light.reveal == 1. => {
+                        front.power += light.power * (1. - front.reveal);
+                        front.color = light.color.mix(front.color, front.reveal);
+                        front.reveal = 1.;
+                    }
+                    _ => {}
+                }
             }
             if let Some(pulse) = pulse {
                 moving.push(pulse);
@@ -526,6 +632,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool, compact: bool) -> El
             side,
             small,
             review,
+            amount,
         );
         if animate && (small || cloud.narrative.active.is_none()) {
             for flash in &cloud.arrivals {
@@ -536,7 +643,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool, compact: bool) -> El
                 }
             }
         }
-        if animate && !review {
+        if animate {
             sky = kickoff(sky, &camera, &moving, state.clock, side, small);
         }
         for pulse in moving {
@@ -548,7 +655,7 @@ pub(super) fn sphere(state: &State, side: f32, small: bool, compact: bool) -> El
     }
     sky.key("cloud-projection")
         .role("img")
-        .label(if idle { "Neural cloud · Idle · Five arms for Perception, Memory, Association, Prediction and Attention. Drag to rotate." } else { "Neural cloud · Drag to rotate or select a highlighted connection" })
+        .label(if idle { "Neural cloud · Idle · Five arms for Perception, Memory, Association, Prediction and Attention. Drag to rotate." } else { "Neural cloud · Drag to rotate or select a lit node or connection" })
         .on_drag(move |state: &mut State, drag, tx| {
             let cloud = &mut state.cloud;
             match drag.phase {
@@ -612,7 +719,7 @@ mod tests {
             if replay {
                 cloud.selected = Some(event);
                 cloud.open = true;
-                cloud.replay = Some(Pulse::new(event, 21., 1350));
+                cloud.replay = Some(Pulse::replay(event, 21.));
                 // The selected copy must still draw and pick after history eviction.
                 cloud.events.clear();
             }
@@ -639,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn center_kickoff_is_visual_only_and_never_replaces_the_source() {
+    fn opening_exposes_only_the_actual_source_until_travel_starts() {
         let mut cloud = Cloud::default();
         cloud.record(Source::Studio, Signal::Transfer, "Import", 42, 0.);
         cloud.formation.update(0., true, true);
@@ -650,24 +757,157 @@ mod tests {
         let origin = path(&Camera::new(0.), event)[0];
         assert_eq!(packet.progress(0.12), 0.);
         assert_eq!(pick(&cloud, 0.12, middle([0.5; 2], origin), 540.), None);
-        assert_eq!(pick(&cloud, 0.12, origin, 540.), None);
+        for now in [0., 0.06, 0.12, 0.23, formation::KICKOFF - 0.01] {
+            assert_eq!(
+                pick(&cloud, now, origin, 540.),
+                Some(Pick::Node(event.route[0]))
+            );
+            let [_, relay, end] = path(&Camera::new(0.), event);
+            for p in [middle(origin, relay), relay, end] {
+                assert_eq!(pick(&cloud, now, p, 540.), None);
+            }
+        }
         assert_eq!(
-            pick(&cloud, 0.28, origin, 540.),
+            pick(&cloud, formation::KICKOFF + 0.04, origin, 540.),
             Some(Pick::Node(event.route[0]))
         );
         cloud.record(Source::Vigil, Signal::Warning, "Coverage gaps", 1, 0.1);
         cloud.formation.update(0.1, true, true);
         cloud.advance(0.1, true);
-        assert_eq!(
-            cloud.lanes[1].pulse.as_ref().unwrap().start,
-            formation::KICKOFF
-        );
+        let late = cloud.lanes[1].pulse.as_ref().unwrap();
+        assert_eq!(late.start, formation::KICKOFF);
+        assert_eq!(late.opening_phase(0.1), 0.);
+        assert_eq!(late.opening_phase(late.start), 1.);
         cloud.record(Source::Bbk, Signal::Process, "Planning move", 1, 0.42);
         cloud.formation.update(0.42, true, true);
         cloud.advance(0.42, true);
         assert_eq!(cloud.lanes[2].pulse.as_ref().unwrap().start, 0.42);
         assert_eq!(cloud.events.len(), 3);
         assert_eq!(cloud.events[0].route, event.route);
+    }
+
+    #[test]
+    fn local_branches_start_at_the_rotated_source_after_the_fade() {
+        for source in Source::ALL {
+            for signal in Signal::ALL {
+                let id = route(source, signal)[0];
+                for turn in [0., 0.7, 2.8] {
+                    let camera = Camera::new(turn);
+                    let origin = camera.project(NODES[id]).0;
+                    for small in [false, true] {
+                        assert!(local_branches(&camera, id, 0.43, small).next().is_none());
+                        let mut reached = vec![origin];
+                        for [start, tip] in local_branches(&camera, id, 0.95, small) {
+                            assert!(reached.iter().any(|p| distance(*p, start) < 1e-6));
+                            assert!(CLUSTERS[id]
+                                .iter()
+                                .any(|p| distance(camera.project(p.point).0, tip) < 1e-6));
+                            reached.push(tip);
+                        }
+                        assert_eq!(reached.len(), if small { 4 } else { 10 });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_bursts_keep_time_for_travel_after_the_fade() {
+        let mut cloud = Cloud::default();
+        for _ in 0..8 {
+            cloud.record(Source::Studio, Signal::Transfer, "Import", 1, 0.);
+        }
+        cloud.formation.update(0., true, true);
+        cloud.advance(0., true);
+        let pulse = cloud.lanes[0].pulse.as_ref().unwrap();
+        assert_eq!(pulse.until, 0.5);
+        assert!(pulse.start > 0. && pulse.start <= pulse.until / 2.);
+        assert_eq!(pulse.opening_phase(0.), 0.);
+        assert_eq!(pulse.opening_phase(pulse.start / 2.), 0.5);
+        assert_eq!(pulse.opening_phase(pulse.start), 1.);
+    }
+
+    #[test]
+    fn replay_starts_on_the_source_and_stops_extra_wakes_after_the_opening() {
+        let mut cloud = Cloud::default();
+        cloud.record(Source::Bbk, Signal::Process, "Planning", 1, 0.);
+        cloud.advance(0., false);
+        let event = cloud.events[0];
+        cloud.open = true;
+        cloud.selected = Some(event);
+        cloud.replay = Some(Pulse::replay(event, 0.));
+        let [source, relay, _] = path(&Camera::new(0.), event);
+        let (changed, deadline) = cloud.advance(0.1, true);
+        assert!(changed && deadline.is_some_and(|t| t > 0.1 && t <= formation::KICKOFF));
+        assert_eq!(
+            pick(&cloud, 0.1, source, 540.),
+            Some(Pick::Node(event.route[0]))
+        );
+        assert_eq!(pick(&cloud, 0.1, middle(source, relay), 540.), None);
+        assert_eq!(cloud.advance(formation::KICKOFF, true), (true, Some(1.35)));
+        assert_eq!(
+            cloud.advance(formation::KICKOFF + 0.01, true),
+            (false, Some(1.35))
+        );
+        assert_eq!(cloud.advance(1.35, true).1, None);
+        assert!(cloud.replay.is_none());
+        assert_eq!(cloud.events.len(), 1);
+    }
+
+    #[test]
+    fn rune_fades_in_the_source_before_drawing_outward_branches() {
+        use rune::render::KIND_SEGMENT;
+        use rune::{Env, Runtime};
+
+        let mut state = crate::tests::registered_fixture();
+        state.fixture_venture("cloud-spiral");
+        let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+        rt.poll = crate::app::spec().poll;
+        rt.frame(0.);
+        rt.state
+            .cloud
+            .record(Source::Studio, Signal::Transfer, "Import", 1, 0.);
+        rt.frame(0.02);
+
+        // At 1x the drawn projection and Rune's segment endpoints use the same
+        // coordinates. A dot is a subpixel stroke, a branch extends beyond it.
+        let event = rt.state.cloud.events[0];
+        let sample = |rt: &Runtime<State>| {
+            let ([left, top, w, h], _) = rt.presented("cloud-projection").unwrap();
+            let [u, v] = path(&Camera::new(rt.state.cloud.turn), event)[0];
+            let source = [left + u * w, top + v * h];
+            let mut peak = 0.0_f32;
+            let mut branches = 0;
+            for ink in &rt.instances {
+                let [x, y, end_x, end_y] = ink.radii;
+                if ink.params[1] != KIND_SEGMENT || distance([x, y], source) > 1. {
+                    continue;
+                }
+                if distance([x, y], [end_x, end_y]) < 1. {
+                    peak = peak.max(ink.fill[3]);
+                } else {
+                    branches += 1;
+                }
+            }
+            (peak, branches)
+        };
+        let source_only = |rt: &Runtime<State>| {
+            let (peak, branches) = sample(rt);
+            assert_eq!(branches, 0, "a branch appeared during the fade");
+            peak
+        };
+        let start = source_only(&rt);
+        rt.frame(formation::KICKOFF * 0.30);
+        let rising = source_only(&rt);
+        rt.frame(formation::KICKOFF * 0.12);
+        let lit = source_only(&rt);
+        assert!(
+            start < rising && rising < lit,
+            "source alpha {start} → {rising} → {lit}"
+        );
+        rt.frame(formation::KICKOFF * 0.33);
+        let (_, branches) = sample(&rt);
+        assert!(branches >= 2, "expected a fan, got {branches} branches");
     }
 
     #[test]

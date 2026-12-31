@@ -91,6 +91,8 @@ struct Event {
 
 struct Pulse {
     event: Event,
+    opening: f64,
+    relay: Option<Tween<f32>>,
     start: f64,
     until: f64,
     trail: Tween<[f32; 2]>,
@@ -103,19 +105,23 @@ impl Pulse {
     // Share the visible length with projected arc-length picking.
     const TRAIL: f32 = 0.21;
 
-    fn new(event: Event, start: f64, ms: u64) -> Self {
-        Self::with_kickoff(event, start, ms, 0.)
+    fn replay(event: Event, start: f64) -> Self {
+        Self::with_kickoff(event, start, 1350, galaxy::formation::KICKOFF)
     }
 
     fn with_kickoff(event: Event, start: f64, ms: u64, delay: f64) -> Self {
         let duration = Duration::from_millis(ms);
+        // Reserve at least half of even the shortest burst for travel.
+        let delay = delay.min(duration.as_secs_f64() * 0.5);
         // Keep the lane deadline unchanged. Negative trim endpoints hide
-        // the local wake until the central light reaches its actual origin.
+        // the wake while the source lights its own neighborhood.
         let offset = (delay / (duration.as_secs_f64() - delay)) as f32;
         let track =
             |length: f32| Tween::linear([-length - offset, -offset], [1. - length, 1.], duration);
         Self {
             event,
+            opening: delay,
+            relay: None,
             start: start + delay,
             until: start + duration.as_secs_f64(),
             trail: track(Self::TRAIL),
@@ -123,6 +129,14 @@ impl Pulse {
             wake: track(0.048),
             tail: track(0.12),
         }
+    }
+
+    // A source joining a transition in progress still starts at low intensity.
+    fn opening_phase(&self, now: f64) -> f32 {
+        if self.opening == 0. {
+            return 1.;
+        }
+        (1. - (self.start - now) / self.opening).clamp(0., 1.) as f32
     }
 
     fn progress(&self, now: f64) -> f32 {
@@ -308,7 +322,15 @@ impl Cloud {
         }
         if let Some(replay) = &self.replay {
             if animate && self.open && now < replay.until {
-                next = Some(replay.until);
+                // Live openings already share the formation clock. A selected
+                // trace can start at rest, so only wake for its short opening.
+                if now < replay.start {
+                    next = Some((now + 1. / 30.).min(replay.start));
+                    changed = true;
+                    self.dirty = true; // Remove the last cue when the wake takes over.
+                } else {
+                    next = Some(replay.until);
+                }
             } else {
                 self.replay = None;
                 changed = true;
@@ -341,6 +363,7 @@ impl State {
         let animate = visible && !self.cloud.still && !self.cloud.reduced.get();
         let (moved, frame) = self.cloud.formation.update(now, active, animate);
         let (changed, next) = self.cloud.advance(now, visible);
+        let relayed = animate && self.cloud.open && self.cloud.poll_relays(now, tx);
         let replayed = self.cloud.tick_replay(now, animate, tx);
         if let Some(due) = next {
             tx.wake_at(due);
@@ -354,7 +377,7 @@ impl State {
                 tx.wake_at(last.at + RECENT);
             }
         }
-        visible && (changed || moved || replayed)
+        visible && (changed || moved || relayed || replayed)
     }
     pub(crate) fn escape_cloud(&mut self, tx: &mut rune::Tx) {
         if self.cloud.decision.is_some() || self.cloud.live.waiting {
@@ -379,9 +402,18 @@ impl State {
 
 impl Cloud {
     pub(crate) fn fixture(&mut self, scene: &str) {
-        if scene == "cloud-spiral" {
+        if matches!(scene, "cloud-spiral" | "cloud-origin") {
             self.open = true;
             self.enlarged = true;
+            if scene == "cloud-origin" {
+                self.record(
+                    Source::Studio,
+                    Signal::Transfer,
+                    "Import accepted",
+                    2400,
+                    0.,
+                );
+            }
             return;
         }
         if scene == "cloud-idle" {

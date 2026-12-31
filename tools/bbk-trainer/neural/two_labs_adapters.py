@@ -22,8 +22,21 @@ INTERACTION_DIM = 6  # 4 bilinear confounder-separation cues + min_core_cue + sh
 ADAPTER_DIM = 32
 TEMPORAL_DIM = 16
 HEAD_COUNT = 2
-RAW_DIM = FEATURE_DIM + 2 * CUE_AXES + INTERACTION_DIM + 2  # 40 public features
+BACKBONE_DIM = 2
+RAW_DIM = FEATURE_DIM + 2 * CUE_AXES + INTERACTION_DIM + BACKBONE_DIM  # 40 public features
+PUBLIC_RAW_DIM = RAW_DIM - BACKBONE_DIM
 STEP_FEEDBACK_DIM = 4
+
+
+def pairwise_rank_loss(scores, legal, targets):
+    """RankNet pairwise logistic loss over all (positive, negative) legal candidate pairs."""
+    pos = legal & (targets > 0.5)
+    neg = legal & (targets <= 0.5)
+    pair_mask = pos.unsqueeze(2) & neg.unsqueeze(1)
+    if not pair_mask.any():
+        return scores.sum() * 0.0
+    diff = scores.unsqueeze(2) - scores.unsqueeze(1)
+    return F.softplus(-diff)[pair_mask].mean()
 
 
 def _group_and_shortlist_features(candidates, moe_logits=None):
@@ -150,11 +163,14 @@ class CalibratedSetAdapter(nn.Module):
     def __init__(self, *, use_backbone=True):
         super().__init__()
         self.use_backbone = use_backbone
-        self.input_proj = nn.Sequential(
-            nn.Linear(RAW_DIM, ADAPTER_DIM),
-            nn.LayerNorm(ADAPTER_DIM),
-            nn.SiLU(),
-        )
+        self.public_proj = nn.Linear(PUBLIC_RAW_DIM, ADAPTER_DIM)
+        # Zero-initialized, bias-free channel gate inside input LayerNorm prevents
+        # noisy frozen backbone logits from corrupting public-cue representations
+        # or drifting STOP/WAIT activation scales while keeping parameter counts
+        # identical across standalone and MoE arms.
+        self.backbone_proj = nn.Linear(BACKBONE_DIM, ADAPTER_DIM, bias=False)
+        self.backbone_gate = nn.Parameter(torch.zeros(ADAPTER_DIM))
+        self.input_norm = nn.LayerNorm(ADAPTER_DIM)
         self.set_block = SetAttentionBlock(ADAPTER_DIM, HEAD_COUNT)
         self.step_proj = nn.Linear(ADAPTER_DIM * 2 + STEP_FEEDBACK_DIM, TEMPORAL_DIM)
         self.temporal_gru = nn.GRU(TEMPORAL_DIM, TEMPORAL_DIM, batch_first=True)
@@ -182,7 +198,10 @@ class CalibratedSetAdapter(nn.Module):
         bt = feats.size(0)
         batch_size = bt // steps
         mask_f = legal.unsqueeze(-1).float()
-        h = self.input_proj(feats) * mask_f
+        public_feats = feats[..., :-BACKBONE_DIM]
+        backbone_feats = feats[..., -BACKBONE_DIM:]
+        pre_norm = self.public_proj(public_feats) + torch.tanh(self.backbone_gate) * self.backbone_proj(backbone_feats)
+        h = F.silu(self.input_norm(pre_norm)) * mask_f
         h = self.set_block(h, legal)
 
         mean_pool = (h * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp_min(1.0)

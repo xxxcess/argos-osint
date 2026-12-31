@@ -872,15 +872,15 @@ mod tests {
         // At 1x the drawn projection and Rune's segment endpoints use the same
         // coordinates. A dot is a subpixel stroke, a branch extends beyond it.
         let event = rt.state.cloud.events[0];
-        let sample = |rt: &Runtime<State>| {
+        let sample = |rt: &Runtime<State>, hop: usize| {
             let ([left, top, w, h], _) = rt.presented("cloud-projection").unwrap();
-            let [u, v] = path(&Camera::new(rt.state.cloud.turn), event)[0];
-            let source = [left + u * w, top + v * h];
+            let [u, v] = path(&Camera::new(rt.state.cloud.turn), event)[hop];
+            let node = [left + u * w, top + v * h];
             let mut peak = 0.0_f32;
             let mut branches = 0;
             for ink in &rt.instances {
                 let [x, y, end_x, end_y] = ink.radii;
-                if ink.params[1] != KIND_SEGMENT || distance([x, y], source) > 1. {
+                if ink.params[1] != KIND_SEGMENT || distance([x, y], node) > 1. {
                     continue;
                 }
                 if distance([x, y], [end_x, end_y]) < 1. {
@@ -892,7 +892,7 @@ mod tests {
             (peak, branches)
         };
         let source_only = |rt: &Runtime<State>| {
-            let (peak, branches) = sample(rt);
+            let (peak, branches) = sample(rt, 0);
             assert_eq!(branches, 0, "a branch appeared during the fade");
             peak
         };
@@ -906,8 +906,20 @@ mod tests {
             "source alpha {start} → {rising} → {lit}"
         );
         rt.frame(formation::KICKOFF * 0.33);
-        let (_, branches) = sample(&rt);
+        let (_, branches) = sample(&rt, 0);
         assert!(branches >= 2, "expected a fan, got {branches} branches");
+
+        let pulse = rt.state.cloud.lanes[0].pulse.as_ref().unwrap();
+        let due = relay_at(&Camera::new(rt.state.cloud.turn), pulse);
+        let until = pulse.until;
+        rt.frame(due - rt.state.clock - 0.04);
+        assert_eq!(sample(&rt, 1).1, 0, "relay lit before the pulse arrived");
+        rt.frame(0.08);
+        assert!(sample(&rt, 1).1 >= 2, "missing relay branches");
+        assert_eq!(sample(&rt, 2).1, 0, "destination lit ahead of the relay");
+        rt.frame(until - rt.state.clock + 0.04);
+        assert!(sample(&rt, 2).1 >= 2, "missing destination branches");
+        assert_eq!(rt.state.cloud.events.len(), 1);
     }
 
     #[test]

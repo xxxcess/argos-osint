@@ -467,17 +467,16 @@ pub(crate) fn overlay(
             "No activity yet. Studio, Vigil, BBK and authorized jobs appear here as they report work."
         }else{"No matching events. Choose All to see the full trace."},kit));
     }
+    let noun = if count == 1 { "event" } else { "events" };
     let status = if let Some(e) = cloud.selected {
         format!("{} · {}", e.source.label(), galaxy::route_label(e))
     } else if let Some(message) = cloud.narrative.active {
-        let noun = if count == 1 { "event" } else { "events" };
         format!("{} · {count} linked {noun}", message.last.source.label())
     } else if cloud.picked.is_some() {
-        format!("Shared path · {count} events")
+        format!("Shared path · {count} {noun}")
     } else {
         format!(
-            "{} events · Session time{}",
-            count,
+            "{count} {noun} · Session time{}",
             if cloud.summarized > 0 {
                 " · Motion condensed"
             } else {

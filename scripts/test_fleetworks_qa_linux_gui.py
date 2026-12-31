@@ -16,6 +16,37 @@ import fleetworks_qa_linux_gui as linux_gui
 import fleetworks_qa_smoke as smoke
 
 
+class JournalReaderTests(unittest.TestCase):
+    def test_only_complete_new_lines_are_decoded_and_previous_polls_stay_stable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "journal.jsonl"
+            read = linux_gui.journal_reader(journal)
+            journal.write_text('{"cursor":1}\n{"cursor":')
+            with mock.patch.object(json, "loads", wraps=json.loads) as decode:
+                first = read()
+                self.assertEqual(read(), [{"cursor": 1}])
+                with journal.open("a") as stream:
+                    stream.write('2}\n')
+                self.assertEqual(read(), [{"cursor": 1}, {"cursor": 2}])
+                self.assertEqual(first, [{"cursor": 1}])
+                self.assertEqual(decode.call_count, 2)
+
+    def test_rewrite_truncate_and_malformed_append_cannot_reuse_stale_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "journal.jsonl"
+            read = linux_gui.journal_reader(journal)
+            for cursor in (1, 2):
+                journal.write_text(json.dumps({"cursor": cursor}) + "\n")
+                self.assertEqual(read(), [{"cursor": cursor}])
+            journal.write_text("")
+            self.assertEqual(read(), [])
+            journal.write_text('{"cursor":3}\nbad\n')
+            with self.assertRaises(json.JSONDecodeError):
+                read()
+            journal.write_text('{"cursor":3}\n')
+            self.assertEqual(read(), [{"cursor": 3}])
+
+
 class HealthNavigationTests(unittest.TestCase):
     def test_gateway_search_reverses_at_boundaries_and_stops_on_the_check(self):
         previous = "workstation-health-previous"

@@ -75,6 +75,20 @@ class QualificationTests(unittest.TestCase):
                                       inventory_sha256=self.receipt["inventory_sha256"], **self.pins))
         self.assertEqual(self.verify(), report)
 
+    def test_partial_final_block_is_hashed_exactly_once(self):
+        weights = self.artifacts / self.entry["weights"]
+        body = bytes(range(256)) * 4096 + b"end"
+        weights.write_bytes(body)
+        digest = hashlib.sha256(body).hexdigest()
+        self.entry["checkpoint_sha256"] = self.evaluation["checkpoint_sha256"] = digest
+        self.write_inputs()
+        self.assertEqual(self.verify()["status"], "verified")
+        with weights.open("r+b") as stream:
+            stream.seek(-1, 2)
+            stream.write(b"!")
+        with self.assertRaisesRegex(ValueError, "weights SHA-256 mismatch"):
+            self.verify()
+
     def test_receipt_must_cover_exactly_the_frozen_inventory(self):
         sampled = self.receipt["checkpoints"]["sampled_dense"]
         last = sampled.pop()

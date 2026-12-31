@@ -91,8 +91,9 @@ def artifact_digest(root_fd, path, name):
             info = os.fstat(stream.fileno())
             require(stat.S_ISREG(info.st_mode) and info.st_size > 0, f"invalid {name} file")
             hashed = hashlib.sha256()
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                hashed.update(block)
+            block = memoryview(bytearray(min(info.st_size, 256 * 1024)))
+            while size := stream.readinto(block):
+                hashed.update(block[:size])
             return hashed.hexdigest()
 
 

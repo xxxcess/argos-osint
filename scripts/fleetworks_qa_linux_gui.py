@@ -145,9 +145,27 @@ def companion_proxy(home, app, pack_override=None, *, legacy=False):
     return proxy, journal, companion_stderr
 
 
-def read_journal(journal):
-    # Ignore an in-progress write, if any. The observer owns an exclusive fixture file.
-    return [json.loads(line) for line in journal.read_text().splitlines(keepends=True) if line.endswith("\n")]
+def journal_reader(journal):
+    """Reuse decoded rows only while the complete prefix matches this window's journal."""
+    prefix = ""
+    rows = []
+
+    def read_journal():
+        nonlocal prefix, rows
+        text = journal.read_text()
+        # The observer appends one JSON line at a time. Ignore any unfinished write.
+        complete = text[:text.rfind("\n") + 1]
+        if not complete.startswith(prefix):
+            prefix, rows = "", []
+        if len(complete) > len(prefix):
+            lines = complete[len(prefix):].splitlines(keepends=True)
+            added = [json.loads(line) for line in lines if line.endswith("\n")]
+            rows.extend(added)
+            prefix = complete
+        # Consumers inspect rows without modifying them. Keep prior snapshots stable.
+        return rows.copy()
+
+    return read_journal
 
 
 def screen_bounds(node, atspi):
@@ -354,6 +372,7 @@ def gateway_step(available, direction):
 
 
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
+    read_journal = journal_reader(journal)
     button_roles = (atspi.ROLE_PUSH_BUTTON, atspi.ROLE_TOGGLE_BUTTON)
 
     def find(key, *, button=False, label=None):
@@ -453,7 +472,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     wait_for(lambda: focused_button("startup-start-embedded", "Start Embedded"),
              app, "explicit Embedded start after selecting a folder")
     require(not journal.is_file() or not any(
-        "companion_pid" in row for row in read_journal(journal)
+        "companion_pid" in row for row in read_journal()
     ), "selecting an Embedded folder started its companion")
     button("startup-start-embedded", "Start Embedded")
 
@@ -486,7 +505,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         return True
 
     def require_no_seed():
-        require(not any(row.get("op") == "seed_actors" for row in read_journal(journal)),
+        require(not any(row.get("op") == "seed_actors" for row in read_journal()),
                 "the app accepted an actor seed without operator confirmation")
 
     wait_for(embedded_checks_ready, app, "Embedded health checks ready to enter")
@@ -649,7 +668,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         require(starter.getRole() == atspi.ROLE_LINK and prompt == "Which status checks are unresolved?"
                 and shown_composer() is None and visible_node("inbox-qa-general-briefing") is not None,
                 "Guided General displayed an unexpected starter, briefing, or editor")
-        records = read_journal(journal)
+        records = read_journal()
         capabilities = [row for row in records if row.get("op") == "qa_settings_capabilities"]
         companions = [row["companion_pid"] for row in records if "companion_pid" in row]
         require(len(capabilities) == len(companions) == 1
@@ -661,7 +680,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         click_node(starter)
 
         def admitted():
-            turns = [row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]
+            turns = [row for row in read_journal() if row.get("op") == "qa_turn_submit"]
             if not turns:
                 return None
             require(len(turns) == 1 and turns[0].get("general_thread") is True,
@@ -672,7 +691,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
 
         def finished():
             require(admitted() == turn_id, "the active General turn changed")
-            pages = event_pages(read_journal(journal), turn_id)
+            pages = event_pages(read_journal(), turn_id)
             if pages and pages[-1]["state"] in TERMINAL and find("inbox-qa-stop") is None:
                 return pages
 
@@ -781,7 +800,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         return submitted_at
 
     def held_turn(expected_admissions, submitted_at, checkpoint):
-        records = read_journal(journal)
+        records = read_journal()
         admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
         if len(admitted) < expected_admissions:
             return None
@@ -838,7 +857,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     # freshness window must cover Sources and release, with screenshots after it.
     attach_gateway()
     wait_for(focus_composer, app, "focused editable QA composer", timeout=110)
-    companions = [row["companion_pid"] for row in read_journal(journal) if "companion_pid" in row]
+    companions = [row["companion_pid"] for row in read_journal() if "companion_pid" in row]
     require(len(companions) == 1, "expected one IPC companion before the first Thinking pass")
     started = submit(GATEWAY_QUESTION, timeout=110, thinking_companion=companions[0])
     _, _, toggle, _ = wait_for(lambda: first_frame(1, started, expanded=False), app,
@@ -855,7 +874,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
             "the early Gateway citation omitted its title, source ID, observation, or time")
 
     def completed_frame():
-        records = read_journal(journal)
+        records = read_journal()
         pages = event_pages(records, early["turn_id"])
         if not pages or pages[-1]["state"] not in TERMINAL:
             return None
@@ -919,7 +938,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     release_gate(companion, worker)
 
     def grounded_memory(*, expanded):
-        records = read_journal(journal)
+        records = read_journal()
         admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
         if len(admitted) < 2:
             return None
@@ -1007,7 +1026,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True, timeout=5)
     wait_for(lambda: transcript_shows(MEMORY_QUESTION, hidden_arrow=NEXT_EXCHANGE),
              app, "latest memory exchange with the next arrow hidden", timeout=8)
-    require(len([row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]) == 2,
+    require(len([row for row in read_journal() if row.get("op") == "qa_turn_submit"]) == 2,
             "browsing the transcript submitted another turn")
 
     attach_gateway()
@@ -1039,7 +1058,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     visible_cancel_ms = measure_visible_cancellation(position, canceled_view, app)
 
     def canceled_frame():
-        records = read_journal(journal)
+        records = read_journal()
         stopped = [row for row in records if row.get("op") == "qa_cancel"]
         audits = [row for row in records if row.get("op") == "qa_cancel_audit"]
         if not stopped or not audits or find("inbox-qa-stop") is not None:
@@ -1162,7 +1181,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
     trace_released_ms = round((time.monotonic() - trace_started) * 1000, 1)
 
     def completed_trace():
-        pages = event_pages(read_journal(journal), trace_early["turn_id"])
+        pages = event_pages(read_journal(), trace_early["turn_id"])
         if not pages or pages[-1]["state"] not in TERMINAL:
             return None
         elapsed_ms = (time.monotonic() - trace_started) * 1000
@@ -1211,11 +1230,11 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
                      "reopened Writing meter", timeout=4) == writing_usage,
             "reopening the transcript changed the current context meter")
     verify_draft(unsent)
-    require(sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal)) == trace_admissions,
+    require(sum(row.get("op") == "qa_turn_submit" for row in read_journal()) == trace_admissions,
             "collapsing and reopening submitted the draft")
 
     require_no_seed()
-    receipts = [row["transport_attestation"] for row in read_journal(journal) if "transport_attestation" in row]
+    receipts = [row["transport_attestation"] for row in read_journal() if "transport_attestation" in row]
     require(len(receipts) == 1, "Expected one actual packaged companion handshake")
     result = {
         "runtime": receipts[0]["transport"], "transport_attestation": receipts[0],

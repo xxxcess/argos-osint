@@ -343,4 +343,62 @@ mod tests {
         scope.fields.clear();
         assert!(discover(&scope, &rows).is_empty());
     }
+
+    // Exercise the actual Rust controls rather than trusting a transcription.
+    // The fixture generator makes rows in partition order. Fill values *after*
+    // sorting the synthetic IDs to give Sentinel the very same partitions.
+    #[test]
+    fn numeric_reference_matches_native_findings() {
+        let runtime = super::Runtime::new().unwrap();
+        let context = super::Context::full(&runtime).unwrap();
+        let (mut scope, mut dataset, rows) = fixture();
+        let mut rows: Vec<_> = super::learned_sentinel::partition_order(&rows)
+            .into_iter()
+            .cloned()
+            .collect();
+        context.with(|ctx| {
+            let fixtures = include_str!("../../../../tools/workstation-data-vision/fixtures.js");
+            ctx.eval::<(), _>(fixtures).unwrap();
+            for (track, stress, seed, index, expected) in [
+                ("spatial", false, 11, 1, &[1_usize][..]),
+                ("spatial", false, 11, 3, &[]),
+                ("spatial", true, 37, 5, &[]),
+                ("layout", false, 11, 0, &[]),
+                ("layout", false, 11, 8, &[383]),
+                ("layout", false, 11, 9, &[310]),
+                ("layout", false, 37, 14, &[323, 370]),
+                ("layout", true, 11, 11, &[370, 347, 349]),
+                ("layout", true, 89, 5, &[307, 338, 330, 316]),
+            ] {
+                let make = if stress { "challenge" } else { "makeCase" };
+                let expr = format!("JSON.stringify({make}('{track}', {index}, {seed}).columns)");
+                let json: String = ctx.eval(expr).unwrap();
+                let columns: Vec<Vec<f64>> = serde_json::from_str(&json).unwrap();
+                scope.fields = (0..columns.len()).map(|i| format!("measure{i}")).collect();
+                dataset.fields.clone_from(&scope.fields);
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.values = columns.iter().map(|c| Some(c[i].to_string())).collect();
+                }
+                if track == "spatial" {
+                    let mut pca = super::super::pca::Projection::new(&scope, &dataset, 0..2);
+                    for row in &rows {
+                        pca.observe(row);
+                    }
+                    let hit = pca.finding(&dataset, 384, Some(384)).is_some();
+                    assert_eq!(hit, !expected.is_empty());
+                } else {
+                    let finding = super::learned_sentinel::analyze(&Source {
+                        scope: &scope,
+                        dataset: &dataset,
+                        rows: &rows,
+                        total_rows: Some(384),
+                        fields: (0..6).collect(),
+                    });
+                    let actual = finding.map(|f| f.evidence).unwrap_or_default();
+                    let ids: Vec<_> = expected.iter().map(|&i| rows[i].id.clone()).collect();
+                    assert_eq!(actual, ids);
+                }
+            }
+        });
+    }
 }

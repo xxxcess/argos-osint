@@ -14,7 +14,7 @@ From the repository root with Node at the repository version:
 ```sh
 node tools/workstation-data-vision/train.cjs --check
 node tools/workstation-data-vision/benchmark.cjs > vision-results.json
-python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features nlp analysis::data_vision
+python3 scripts/agent_cargo.py test --locked -p argos-osint-core --features embedded,nlp --lib analysis::data_vision
 ```
 
 The first command refits only the synthetic spatial encoders. Without
@@ -22,7 +22,9 @@ The first command refits only the synthetic spatial encoders. Without
 The second runs decision contracts, two panels per method and a descriptive
 Palmer penguins check using four fields. The public snapshot is excluded from
 training. It is a known example and cannot qualify predictive accuracy.
-The third command exercises the actual core adapter and scan replay.
+The third command exercises the actual core adapter and scan replay. It also cross-checks
+three projection decisions and six ordered sets of Sentinel example IDs against
+the Rust implementations on identical numeric fixtures.
 
 ## What the experiment measures
 

@@ -68,6 +68,31 @@ Use **Build product** to run the selected lens through Analyze and Verify. Embed
 - **Resolve** examines the first 512 rows and up to eight selected fields. A classifier learns recurring combinations and compares them with swapped values on separate rows. Suggestions require observed support in both directions. Inspect both cited records before deciding whether a pair is related. A compatibility score does not establish identity.
 - **Pulse** needs an order field and a numeric measure with at least 40 regularly spaced observations. It uses the first 60% for training and tests one-step errors on two later periods. A forecast appears only when mean absolute error improves by at least 5% over repeating the last value on both periods. If grouped, it evaluates the largest eligible series.
 
+### Fleetworks Data Vision
+
+In an NLP-enabled build, run **Sentinel** with two to six explicitly selected,
+varying numeric measurements on a complete CSV of 160–4,096 rows within
+the existing analysis window. Data Vision can append up to four inferred
+leads. The original Sentinel findings stay available. The field numbers in a
+lead refer to the mapping under limitations. Open its evidence to inspect
+examples. Verification replays the calculation. It cannot establish cause.
+
+- The spatial scan ranks pairs by four votes, then checks a single winner on
+  separate rows. With four or more fields, two image layouts also check for
+  unusual combinations of values in the review partition.
+- When the scope includes a categorical group, compare the first two
+  measurements inside and outside a selected group. A numeric order field
+  with a unique regular step enables a search for repeated windows of the
+  first measure. Neither role is guessed from file position.
+- When the first two measurements are explicitly named endpoints such as
+  `src` and `dst`, only the graph test runs. Supply numeric endpoints.
+  A suggested link pattern does not identify a person or prove identity.
+
+Missing values can make a field ineligible. Targets, exact target copies and
+identifier fields are excluded. Sparse groups, incomplete windows, excessive
+graph size or a failed computation can produce no lead. A quiet scan does not
+rule out a pattern. Results are exploratory. See the [comparison protocol](../../../tools/workstation-data-vision/README.md).
+
 ### Combined products
 
 The stored profile suggests these products as it accumulates evidence for their roles. Each builds as a distinct private Jobs run and verifies the result against the same SurrealDB revision.

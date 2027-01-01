@@ -31,6 +31,9 @@ use sha2::Sha256;
 // The offline fixture runner includes this pure module without the datastore.
 #[path = "analysis/composition.rs"]
 mod composition;
+#[cfg(feature = "nlp")]
+#[path = "analysis/data_vision.rs"]
+mod data_vision;
 #[path = "analysis/deep_sets.rs"]
 pub mod deep_sets;
 #[path = "analysis/history.rs"]
@@ -587,6 +590,10 @@ fn compute(stage: Stage, lens: Lens, source: &Source<'_>) -> Result<Vec<Finding>
         (Err(_), Some(finding)) => vec![finding],
         (Err(reason), None) => return Err(reason),
     };
+    #[cfg(feature = "nlp")]
+    if stage == Stage::Analyze && lens == Lens::Sentinel {
+        findings.extend(data_vision::analyze(source));
+    }
     for finding in &mut findings {
         finding.stage = stage;
     }

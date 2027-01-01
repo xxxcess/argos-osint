@@ -24,7 +24,10 @@ pub(super) struct Sample<'a> {
 
 impl<'a> Sample<'a> {
     fn identity(self) -> Option<&'a str> {
-        self.row.identity.as_deref().filter(|id| !id.trim().is_empty())
+        self.row
+            .identity
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
     }
 }
 
@@ -87,7 +90,10 @@ fn neighborhoods<'a>(rows: &[Sample<'a>], rare: bool) -> Vec<Group<'a>> {
     let mut kinds = BTreeMap::new();
     let mut ids = BTreeMap::new();
     for &sample in rows {
-        kinds.entry(&sample.row.kind).or_insert_with(Vec::new).push(sample);
+        kinds
+            .entry(&sample.row.kind)
+            .or_insert_with(Vec::new)
+            .push(sample);
         if let Some(id) = sample.identity() {
             ids.entry(id).or_insert_with(Vec::new).push(sample);
         }
@@ -110,7 +116,9 @@ fn neighborhoods<'a>(rows: &[Sample<'a>], rare: bool) -> Vec<Group<'a>> {
                 let band: Vec<_> = members
                     .iter()
                     .copied()
-                    .filter(|s| feature(s).is_some_and(|v| if upper { v > middle } else { v < middle }))
+                    .filter(|s| {
+                        feature(s).is_some_and(|v| if upper { v > middle } else { v < middle })
+                    })
                     .collect();
                 let side = if upper { "above" } else { "below" };
                 pool.push(Group {
@@ -137,7 +145,10 @@ fn neighborhoods<'a>(rows: &[Sample<'a>], rare: bool) -> Vec<Group<'a>> {
     }
     pool.retain(|g| !g.members.is_empty() && (g.members.len() < 3) == rare);
     pool.sort_by(|a, b| {
-        b.members.len().cmp(&a.members.len()).then_with(|| a.key.cmp(&b.key))
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.key.cmp(&b.key))
     });
     // Prefer coverage before overlapping bands, and collapse identical member sets.
     let mut seen = BTreeSet::new();
@@ -180,10 +191,16 @@ fn compare<'a>(seed: Sample<'a>, sample: Sample<'a>) -> Option<Hit<'a>> {
         (None, None) => {}
         _ => return None,
     }
-    let id = seed.identity().zip(sample.identity()).map(|(x, y)| u8::from(x == y) as f64);
+    let id = seed
+        .identity()
+        .zip(sample.identity())
+        .map(|(x, y)| u8::from(x == y) as f64);
     let mut traits = [None, id, None];
     if a.kind == b.kind {
-        traits[0] = seed.gap.zip(sample.gap).map(|(x, y)| similarity(x as f64, y as f64));
+        traits[0] = seed
+            .gap
+            .zip(sample.gap)
+            .map(|(x, y)| similarity(x as f64, y as f64));
         traits[2] = measure(a).zip(measure(b)).map(|(x, y)| similarity(x, y));
     } else if id != Some(1.) {
         return None;
@@ -200,17 +217,28 @@ fn rank(hits: &mut [Hit<'_>], seed: Sample<'_>, weights: [f64; 3]) {
         // A quarter for family membership. Missing facets earn no support and
         // never count as a shared ID. The index is not a calibrated probability.
         let family = u8::from(seed.row.kind == hit.sample.row.kind) as f64;
-        let evidence: f64 = hit.traits.iter().zip(weights).map(|(v, w)| v.unwrap_or(0.) * w).sum();
+        let evidence: f64 = hit
+            .traits
+            .iter()
+            .zip(weights)
+            .map(|(v, w)| v.unwrap_or(0.) * w)
+            .sum();
         hit.score = 0.25 * family + 0.75 * evidence;
     }
     hits.sort_by(|a, b| {
-        b.score.total_cmp(&a.score)
+        b.score
+            .total_cmp(&a.score)
             .then_with(|| b.sample.row.at_ms.cmp(&a.sample.row.at_ms))
             .then_with(|| a.sample.row.id.cmp(&b.sample.row.id))
     });
 }
 
-fn weights(hits: &[Hit<'_>], path: &Path, available: [bool; 3], seed: Option<Sample<'_>>) -> ([f64; 3], usize) {
+fn weights(
+    hits: &[Hit<'_>],
+    path: &Path,
+    available: [bool; 3],
+    seed: Option<Sample<'_>>,
+) -> ([f64; 3], usize) {
     let mut logits = [0_f64; 3];
     if let Some(i) = path.priority {
         logits[i] = 8_f64.ln();
@@ -246,15 +274,30 @@ impl<'a> Analysis<'a> {
     pub(super) fn new(rows: &'a [Observation], path: &Path) -> Self {
         let samples = samples(rows);
         let groups = neighborhoods(&samples, path.rare);
-        let active = groups.iter().position(|g| Some(&g.key) == path.group.as_ref()).unwrap_or(0);
+        let active = groups
+            .iter()
+            .position(|g| Some(&g.key) == path.group.as_ref())
+            .unwrap_or(0);
         let group = groups.get(active);
         let reference = group.and_then(|g| g.members.first().copied());
-        let pinned = group.filter(|g| Some(&g.key) == path.group.as_ref()).and_then(|g| {
-            g.members.iter().find(|s| Some(&s.row.id) == path.seed.as_ref()).copied()
-        });
-        let seed = if path.custom { pinned.or(reference) } else { reference };
+        let pinned = group
+            .filter(|g| Some(&g.key) == path.group.as_ref())
+            .and_then(|g| {
+                g.members
+                    .iter()
+                    .find(|s| Some(&s.row.id) == path.seed.as_ref())
+                    .copied()
+            });
+        let seed = if path.custom {
+            pinned.or(reference)
+        } else {
+            reference
+        };
         let candidates = |anchor: Option<Sample<'a>>| {
-            samples.iter().filter_map(|&s| compare(anchor?, s)).collect::<Vec<_>>()
+            samples
+                .iter()
+                .filter_map(|&s| compare(anchor?, s))
+                .collect::<Vec<_>>()
         };
         let mut automatic = candidates(reference);
         let mut matches = candidates(seed);
@@ -263,7 +306,8 @@ impl<'a> Analysis<'a> {
         };
         let available = supported(&matches);
         let baseline = Path::default();
-        let fresh = path.group.is_none() || group.is_some_and(|g| Some(&g.key) == path.group.as_ref());
+        let fresh =
+            path.group.is_none() || group.is_some_and(|g| Some(&g.key) == path.group.as_ref());
         let guidance = if path.custom && fresh && (path.seed.is_none() || pinned.is_some()) {
             path
         } else {
@@ -271,7 +315,8 @@ impl<'a> Analysis<'a> {
         };
         let (weights, feedback) = weights(&matches, guidance, available, seed);
         if let (Some(original), Some(current)) = (reference, seed) {
-            let (balanced, _) = self::weights(&automatic, &baseline, supported(&automatic), reference);
+            let (balanced, _) =
+                self::weights(&automatic, &baseline, supported(&automatic), reference);
             rank(&mut automatic, original, balanced);
             if guidance.strict {
                 matches.retain(|hit| hit.traits[1] == Some(1.));

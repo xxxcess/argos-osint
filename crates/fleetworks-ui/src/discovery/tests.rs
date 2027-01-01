@@ -41,7 +41,10 @@ fn guidance_keeps_an_automatic_baseline_and_undo_restores_order() {
     assert_eq!(ids(&guided.automatic), ids(&original.matches));
     assert!((guided.weights[1] - 0.8).abs() < 1e-9);
     s.undo();
-    let order = ids(&original.matches).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let order = ids(&original.matches)
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     rows.reverse();
     assert_eq!(ids(&Analysis::new(&rows, &s.path).matches), order);
 }

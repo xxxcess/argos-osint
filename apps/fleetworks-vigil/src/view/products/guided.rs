@@ -12,7 +12,8 @@ const LIMIT: usize = 256;
 
 fn window<'a>(rows: impl Iterator<Item = &'a Record>) -> impl Iterator<Item = &'a Record> {
     // Input is newest arrival first. A coverage gap is not an activity sample.
-    rows.take(LIMIT).filter(|r| r.id != 0 && r.kind != Kind::Gap)
+    rows.take(LIMIT)
+        .filter(|r| r.id != 0 && r.kind != Kind::Gap)
 }
 
 fn observation(record: &Record) -> Observation {

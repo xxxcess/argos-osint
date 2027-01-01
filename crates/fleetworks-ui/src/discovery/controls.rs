@@ -74,7 +74,11 @@ impl<S: 'static> Panel<'_, S> {
         let action = Rc::new(edit);
         let press = action.clone();
         let kit = self.kit;
-        let color = theme::hex(if selected { theme::MOLTEN_ACCENT } else { theme::TEXT_PRIMARY });
+        let color = theme::hex(if selected {
+            theme::MOLTEN_ACCENT
+        } else {
+            theme::TEXT_PRIMARY
+        });
         rune::row()
             .key(key.to_owned())
             .role("button")
@@ -131,24 +135,42 @@ impl<S: 'static> Panel<'_, S> {
                         s.edit(|p| *p = Path::default());
                     }))
                     .child(self.chip("discover-rare", "Rare leads", path.rare, |s| {
-                        s.edit(|p| *p = Path { rare: true, ..Path::default() });
+                        s.edit(|p| {
+                            *p = Path {
+                                rare: true,
+                                ..Path::default()
+                            }
+                        });
                     })),
             );
         if path.rare {
-            panel = panel.child(self.note("One or two observations. Check these leads against their sources."));
+            panel = panel.child(
+                self.note("One or two observations. Check these leads against their sources."),
+            );
         }
         let start = a.active / 6 * 6;
         for (i, group) in a.groups.iter().enumerate().skip(start).take(6) {
             let key = group.key.clone();
             let label = format!("{}   {}", group.members.len(), group.name);
-            panel = panel.child(self.chip(&format!("discover-group-{i}"), &label, i == a.active, move |s| {
-                s.choose(key.clone());
-            }));
+            panel = panel.child(self.chip(
+                &format!("discover-group-{i}"),
+                &label,
+                i == a.active,
+                move |s| {
+                    s.choose(key.clone());
+                },
+            ));
         }
         if a.groups.len() > 6 {
             let next = a.groups.get(start + 6).unwrap_or(&a.groups[0]).key.clone();
-            let label = format!("More groups   ·   {} / {}", start / 6 + 1, a.groups.len().div_ceil(6));
-            panel = panel.child(self.chip("discover-more", &label, false, move |s| s.choose(next.clone())));
+            let label = format!(
+                "More groups   ·   {} / {}",
+                start / 6 + 1,
+                a.groups.len().div_ceil(6)
+            );
+            panel = panel.child(self.chip("discover-more", &label, false, move |s| {
+                s.choose(next.clone())
+            }));
         }
         if a.groups.is_empty() {
             return panel.child(self.note(if path.rare {
@@ -157,17 +179,17 @@ impl<S: 'static> Panel<'_, S> {
                 "No group has three observations. Check Rare leads."
             }));
         }
-        panel = panel
-            .child(self.caption("GUIDE   /   Session only"))
-            .child(
-                strip()
-                    .child(self.chip("discover-auto", "Automatic", !path.custom, |s| {
-                        s.edit(|p| p.custom = false);
-                    }))
-                    .child(self.chip("discover-guide", "Custom path", path.custom, |s| {
+        panel = panel.child(self.caption("GUIDE   /   Session only")).child(
+            strip()
+                .child(self.chip("discover-auto", "Automatic", !path.custom, |s| {
+                    s.edit(|p| p.custom = false);
+                }))
+                .child(
+                    self.chip("discover-guide", "Custom path", path.custom, |s| {
                         s.edit(|p| p.custom = true);
-                    })),
-            );
+                    }),
+                ),
+        );
         if path.custom {
             panel = self.guidance(panel);
         } else {
@@ -197,20 +219,31 @@ impl<S: 'static> Panel<'_, S> {
         for (i, name) in FACETS.iter().enumerate() {
             if a.available[i] {
                 let label = format!("{name}    {:.0}%", 100. * a.weights[i]);
-                panel = panel.child(self.chip(&format!("discover-weight-{i}"), &label, path.priority == Some(i), move |s| {
-                    s.edit(|p| p.priority = (p.priority != Some(i)).then_some(i));
-                }));
+                panel = panel.child(self.chip(
+                    &format!("discover-weight-{i}"),
+                    &label,
+                    path.priority == Some(i),
+                    move |s| {
+                        s.edit(|p| p.priority = (p.priority != Some(i)).then_some(i));
+                    },
+                ));
             } else {
                 panel = panel.child(self.note(format!("{name}   ·   unavailable")));
             }
         }
         if a.available[1] || path.strict {
-            panel = panel.child(self.chip("discover-strict", "Require shared ID", path.strict, |s| {
-                s.edit(|p| p.strict = !p.strict);
-            }));
+            panel =
+                panel.child(
+                    self.chip("discover-strict", "Require shared ID", path.strict, |s| {
+                        s.edit(|p| p.strict = !p.strict);
+                    }),
+                );
         }
         panel
-            .child(self.note(format!("{} examples in use. Votes adjust trait weights for this observation.", a.feedback)))
+            .child(self.note(format!(
+                "{} examples in use. Votes adjust trait weights for this observation.",
+                a.feedback
+            )))
             .child(self.chip("discover-reset", "Reset guidance", false, |s| {
                 s.edit(|p| {
                     p.seed = None;
@@ -224,27 +257,52 @@ impl<S: 'static> Panel<'_, S> {
     fn cloud(&self, side: f32) -> El {
         let a = &self.analysis;
         let s = self.session;
-        let nodes = a.groups.iter().skip(a.active / 6 * 6).take(6)
+        let nodes = a
+            .groups
+            .iter()
+            .skip(a.active / 6 * 6)
+            .take(6)
             .map(|g| (g.key.clone(), compact(&g.name)))
             .collect();
-        let links = a.matches.iter().take(3)
+        let links = a
+            .matches
+            .iter()
+            .take(3)
             .map(|m| (m.sample.row.id.clone(), compact(&m.sample.row.label)))
             .collect();
         let mut panel = card()
             .child(self.caption("COGNITIVE STATE"))
             .child(
                 strip()
-                    .child(self.chip("discover-patterns", "Patterns", !s.activity, |s| s.activity = false))
-                    .child(self.chip("discover-activity", "Activity", s.activity, |s| s.activity = true)),
+                    .child(
+                        self.chip("discover-patterns", "Patterns", !s.activity, |s| {
+                            s.activity = false
+                        }),
+                    )
+                    .child(self.chip("discover-activity", "Activity", s.activity, |s| {
+                        s.activity = true
+                    })),
             )
             .child(rune::row().center().w_full().child(sky::sky(
-                side, nodes, links, a.active % 6, self.access, s, self.kit,
+                side,
+                nodes,
+                links,
+                a.active % 6,
+                self.access,
+                s,
+                self.kit,
             )))
             .child(
                 strip()
-                    .child(self.chip("discover-out", "−", false, |s| s.zoom = (s.zoom - 0.15).max(0.75)))
-                    .child(self.chip("discover-in", "+", false, |s| s.zoom = (s.zoom + 0.15).min(1.5)))
-                    .child(self.chip("discover-isolate", "Isolate", s.isolated, |s| s.isolated = !s.isolated))
+                    .child(self.chip("discover-out", "−", false, |s| {
+                        s.zoom = (s.zoom - 0.15).max(0.75)
+                    }))
+                    .child(self.chip("discover-in", "+", false, |s| {
+                        s.zoom = (s.zoom + 0.15).min(1.5)
+                    }))
+                    .child(self.chip("discover-isolate", "Isolate", s.isolated, |s| {
+                        s.isolated = !s.isolated
+                    }))
                     .child(self.chip("discover-fit", "Recenter", false, |s| {
                         s.zoom = 1.;
                         s.turn = 0.;
@@ -306,22 +364,32 @@ impl<S: 'static> Panel<'_, S> {
             let id = member.row.id.clone();
             let group_key = group.key.clone();
             let label = format!("{}   {}", i + 1, member.row.label);
-            panel = panel.child(self.chip(&format!("discover-seed-{i}"), &label, id == seed.row.id, move |s| {
-                s.edit(|p| {
-                    p.custom = true;
-                    p.group = Some(group_key.clone());
-                    p.seed = Some(id.clone());
-                    p.votes.clear();
-                });
-                s.page = page;
-                s.step = 0;
-            }));
+            panel = panel.child(self.chip(
+                &format!("discover-seed-{i}"),
+                &label,
+                id == seed.row.id,
+                move |s| {
+                    s.edit(|p| {
+                        p.custom = true;
+                        p.group = Some(group_key.clone());
+                        p.seed = Some(id.clone());
+                        p.votes.clear();
+                    });
+                    s.page = page;
+                    s.step = 0;
+                },
+            ));
         }
         if count > 3 {
             let pages = count.div_ceil(3);
-            panel = panel.child(self.chip("discover-records", &format!("Next records   ·   {} / {pages}", page + 1), false, move |s| {
-                s.page = (page + 1) % pages;
-            }));
+            panel = panel.child(self.chip(
+                "discover-records",
+                &format!("Next records   ·   {} / {pages}", page + 1),
+                false,
+                move |s| {
+                    s.page = (page + 1) % pages;
+                },
+            ));
         }
         panel
     }
@@ -330,11 +398,20 @@ impl<S: 'static> Panel<'_, S> {
         let a = &self.analysis;
         let old = a.automatic.iter().take(5);
         let new = a.matches.iter().take(5);
-        let entered = new.clone().filter(|hit| !old.clone().any(|x| hit.sample.row.id == x.sample.row.id)).count();
-        let left = old.filter(|hit| !new.clone().any(|x| hit.sample.row.id == x.sample.row.id)).count();
+        let entered = new
+            .clone()
+            .filter(|hit| !old.clone().any(|x| hit.sample.row.id == x.sample.row.id))
+            .count();
+        let left = old
+            .filter(|hit| !new.clone().any(|x| hit.sample.row.id == x.sample.row.id))
+            .count();
         let mut lists = strip();
         for (label, list) in [("Automatic", &a.automatic), ("Custom path", &a.matches)] {
-            let mut column = rune::col().gap(5.).min_w(0.).grow(1.).child(self.title(label));
+            let mut column = rune::col()
+                .gap(5.)
+                .min_w(0.)
+                .grow(1.)
+                .child(self.title(label));
             for (i, hit) in list.iter().take(5).enumerate() {
                 let text = format!("{}   {}", i + 1, hit.sample.row.label);
                 column = column.child(
@@ -348,7 +425,9 @@ impl<S: 'static> Panel<'_, S> {
             lists = lists.child(column);
         }
         card()
-            .child(self.caption(format!("TOP FIVE   /   {entered} entered   ·   {left} left")))
+            .child(self.caption(format!(
+                "TOP FIVE   /   {entered} entered   ·   {left} left"
+            )))
             .child(lists)
     }
 
@@ -362,7 +441,8 @@ impl<S: 'static> Panel<'_, S> {
         let anchor = seed.row.id.clone();
         let id = hit.sample.row.id.clone();
         let group = self.analysis.groups[self.analysis.active].key.clone();
-        let selected = s.path.custom && s.path.voted_seed.as_ref() == Some(&anchor)
+        let selected = s.path.custom
+            && s.path.voted_seed.as_ref() == Some(&anchor)
             && s.path.votes.get(&id) == Some(&sign);
         self.chip(key, label, selected, move |s| {
             s.edit(|p| {
@@ -385,7 +465,11 @@ impl<S: 'static> Panel<'_, S> {
 
     fn evidence(&self, hit: &Hit<'_>, seed: Sample<'_>) -> El {
         let row = hit.sample.row;
-        let family = if seed.row.kind == row.kind { "Same kind" } else { "Different kind" };
+        let family = if seed.row.kind == row.kind {
+            "Same kind"
+        } else {
+            "Different kind"
+        };
         let identity = match hit.traits[1] {
             Some(1.) => "Shared ID",
             Some(_) => "Different IDs",
@@ -408,7 +492,11 @@ impl<S: 'static> Panel<'_, S> {
         let mut reasons = Vec::new();
         for (i, value) in hit.traits.iter().enumerate() {
             if let Some(v) = value {
-                reasons.push(format!("{} +{:.1}", FACETS[i], self.analysis.weights[i] * v * 75.));
+                reasons.push(format!(
+                    "{} +{:.1}",
+                    FACETS[i],
+                    self.analysis.weights[i] * v * 75.
+                ));
             }
         }
         if seed.row.kind == row.kind {
@@ -418,8 +506,12 @@ impl<S: 'static> Panel<'_, S> {
             .child(self.note(reasons.join("   ·   ")))
             .child(self.note("Points measure similarity. Missing fields add no points."))
             .child(self.source(hit.sample, true));
-        if hit.traits.iter().flatten().count() > 0 && self.analysis.available.iter().filter(|&&x| x).count() > 1 {
-            panel = panel.child(self.vote(hit, seed, 1)).child(self.vote(hit, seed, -1));
+        if hit.traits.iter().flatten().count() > 0
+            && self.analysis.available.iter().filter(|&&x| x).count() > 1
+        {
+            panel = panel
+                .child(self.vote(hit, seed, 1))
+                .child(self.vote(hit, seed, -1));
         }
         panel
     }
@@ -428,7 +520,11 @@ impl<S: 'static> Panel<'_, S> {
         let a = &self.analysis;
         let s = self.session;
         let count = a.matches.len();
-        let heading = if seed.row.at_ms.is_some() { "Earlier matches" } else { "Similar observations · Undated" };
+        let heading = if seed.row.at_ms.is_some() {
+            "Earlier matches"
+        } else {
+            "Similar observations · Undated"
+        };
         let mut panel = card().child(self.title(format!("{heading}   ·   {count}")));
         if count == 0 {
             return panel.child(self.note(if s.path.custom && s.path.strict {
@@ -437,49 +533,90 @@ impl<S: 'static> Panel<'_, S> {
                 "No comparable evidence in this window. Choose another observation."
             }));
         }
-        let chosen = a.matches.iter().position(|m| Some(&m.sample.row.id) == s.inspected.as_ref());
+        let chosen = a
+            .matches
+            .iter()
+            .position(|m| Some(&m.sample.row.id) == s.inspected.as_ref());
         let page = chosen.map_or(s.match_page.min((count - 1) / 5), |i| i / 5);
         let index = chosen.unwrap_or(page * 5);
         for (i, hit) in a.matches.iter().enumerate().skip(page * 5).take(5) {
             let id = hit.sample.row.id.clone();
-            let label = format!("{}   ·   {:.1} pts    {}", i + 1, hit.score * 100., hit.sample.row.label);
-            panel = panel.child(self.chip(&format!("discover-hit-{i}"), &label, index == i, move |s| s.inspect(id.clone())));
+            let label = format!(
+                "{}   ·   {:.1} pts    {}",
+                i + 1,
+                hit.score * 100.,
+                hit.sample.row.label
+            );
+            panel = panel.child(self.chip(
+                &format!("discover-hit-{i}"),
+                &label,
+                index == i,
+                move |s| s.inspect(id.clone()),
+            ));
         }
         if count > 5 {
             let pages = count.div_ceil(5);
-            panel = panel.child(self.chip("discover-matches", &format!("Next matches   ·   {} / {pages}", page + 1), false, move |s| {
-                s.match_page = (page + 1) % pages;
-                s.inspected = None;
-            }));
+            panel = panel.child(self.chip(
+                "discover-matches",
+                &format!("Next matches   ·   {} / {pages}", page + 1),
+                false,
+                move |s| {
+                    s.match_page = (page + 1) % pages;
+                    s.inspected = None;
+                },
+            ));
         }
-        rune::col().gap(8.).min_w(0.)
+        rune::col()
+            .gap(8.)
+            .min_w(0.)
             .child(panel)
             .child(self.evidence(&a.matches[index], seed))
     }
 
     pub(super) fn render(&self, width: f32) -> El {
         let a = &self.analysis;
-        let body = rune::col().key("guided-discovery").w_full().min_w(0.).gap(10.);
+        let body = rune::col()
+            .key("guided-discovery")
+            .w_full()
+            .min_w(0.)
+            .gap(10.);
         let Some(seed) = a.seed else {
             return if a.count == 0 {
-                body.child(self.note("No observations with unique source references in this scope."))
+                body.child(
+                    self.note("No observations with unique source references in this scope."),
+                )
             } else {
                 body.child(self.neighborhoods())
             };
         };
         let wide = width >= 895.;
         let medium = width >= 610.;
-        let side = if wide { width - 566. } else if medium { width - 282. } else { width - 32. };
+        let side = if wide {
+            width - 566.
+        } else if medium {
+            width - 282.
+        } else {
+            width - 32.
+        };
         let guide = self.neighborhoods();
-        let mut center = rune::col().gap(8.).min_w(0.).child(self.cloud(side.clamp(180., 480.)));
+        let mut center = rune::col()
+            .gap(8.)
+            .min_w(0.)
+            .child(self.cloud(side.clamp(180., 480.)));
         if self.session.path.custom {
             center = center.child(self.comparison());
         }
-        let right = rune::col().gap(8.).min_w(0.)
+        let right = rune::col()
+            .gap(8.)
+            .min_w(0.)
             .child(self.records(&a.groups[a.active], seed))
             .child(self.investigation(seed));
         if medium {
-            let row = rune::row().w_full().gap(10.).child(guide.w(232.)).child(center.grow(1.));
+            let row = rune::row()
+                .w_full()
+                .gap(10.)
+                .child(guide.w(232.))
+                .child(center.grow(1.));
             if wide {
                 body.child(row.child(right.w(278.)))
             } else {

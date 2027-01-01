@@ -268,7 +268,14 @@ pub(super) fn panel(
                 )
                 .wrap(),
             )
-            .child(discovery::view::<State>(session, rows, width, kit, access, open_source));
+            .child(discovery::view::<State>(
+                session,
+                rows,
+                width,
+                kit,
+                access,
+                open_source,
+            ));
     }
     Some(body)
 }

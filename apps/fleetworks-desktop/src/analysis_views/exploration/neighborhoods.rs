@@ -239,9 +239,9 @@ pub(super) fn panel(
     let button = ActionButton::new(label)
         .key(TOGGLE)
         .icon(&icons::OBSERVE)
-        .expanded(session.is_some())
         .on_press_tx(toggle)
-        .build(kit, preferences, None);
+        .build(kit, preferences, None)
+        .expanded(session.is_some());
     let mut body = rune::col().w_full().min_w(0.0).gap(8.0).child(button);
     if let Some(session) = session {
         let rows = sources(snapshot, &pin)

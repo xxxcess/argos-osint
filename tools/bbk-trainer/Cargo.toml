@@ -21,3 +21,8 @@ tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 fleetworks-launch = { path = "../../crates/fleetworks-launch" }
+
+# This binary includes core's analysis.rs by path. Recognize the host crate's
+# conditional without exposing an NLP feature or linking QuickJS in the trainer.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("nlp"))'] }

@@ -142,3 +142,37 @@ fn visible_group_selection_and_view_changes_do_not_reorder_scores() {
     }
     assert_eq!(s.undo.len(), 32);
 }
+
+#[test]
+fn evicted_selections_never_silently_change_the_starting_point() {
+    let rows = fixture();
+    let mut path = Path {
+        group: Some("kind/count".into()),
+        seed: Some("d".into()),
+        custom: true,
+        strict: true,
+        ..Path::default()
+    };
+    assert!(!Analysis::new(&rows, &path).expired);
+    let stale = Analysis::new(&rows[..3], &path);
+    assert!(stale.expired && stale.seed.is_none());
+    assert!(stale.matches.is_empty() && stale.automatic.is_empty());
+    path.seed = None;
+    path.group = Some("kind/removed".into());
+    assert!(Analysis::new(&rows, &path).expired);
+    assert!(Analysis::new(&rows, &Path::default()).seed.is_some());
+}
+
+#[test]
+fn cloud_keeps_the_inspected_match_visible_on_later_pages() {
+    let mut rows = fixture();
+    rows.extend([reading("e", 90, "x", 3.), reading("f", 100, "x", 7.)]);
+    rows.push(reading("g", 110, "x", 10.));
+    let a = Analysis::new(&rows, &Path::default());
+    let last = &a.matches[5].sample.row.id;
+    assert_eq!(a.selection(Some(last)), 5);
+    let links: Vec<_> = a.links(Some(last)).collect();
+    assert_eq!(links.len(), 3);
+    assert_eq!(&links[2].sample.row.id, last);
+    assert_eq!(a.links(None).count(), 3);
+}

@@ -45,6 +45,7 @@ pub(super) struct Hit<'a> {
 
 pub(super) struct Analysis<'a> {
     pub count: usize,
+    pub expired: bool,
     pub groups: Vec<Group<'a>>,
     pub active: usize,
     pub seed: Option<Sample<'a>>,
@@ -271,6 +272,19 @@ fn weights(
 }
 
 impl<'a> Analysis<'a> {
+    pub(super) fn selection(&self, inspected: Option<&String>) -> usize {
+        self.matches
+            .iter()
+            .position(|m| Some(&m.sample.row.id) == inspected)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn links(&self, inspected: Option<&String>) -> impl Iterator<Item = &Hit<'a>> {
+        let index = self.selection(inspected);
+        let third = self.matches.get(index.max(2));
+        self.matches.iter().take(2).chain(third)
+    }
+
     pub(super) fn new(rows: &'a [Observation], path: &Path) -> Self {
         let samples = samples(rows);
         let groups = neighborhoods(&samples, path.rare);
@@ -288,7 +302,14 @@ impl<'a> Analysis<'a> {
                     .find(|s| Some(&s.row.id) == path.seed.as_ref())
                     .copied()
             });
-        let seed = if path.custom {
+        // A live window can evict a selection between frames. Never present a
+        // different observation as the user's saved starting point.
+        let missing_group =
+            path.group.is_some() && group.is_none_or(|g| Some(&g.key) != path.group.as_ref());
+        let expired = missing_group || (path.custom && path.seed.is_some() && pinned.is_none());
+        let seed = if expired {
+            None
+        } else if path.custom {
             pinned.or(reference)
         } else {
             reference
@@ -299,20 +320,14 @@ impl<'a> Analysis<'a> {
                 .filter_map(|&s| compare(anchor?, s))
                 .collect::<Vec<_>>()
         };
-        let mut automatic = candidates(reference);
+        let mut automatic = candidates(reference.filter(|_| !expired));
         let mut matches = candidates(seed);
         let supported = |hits: &[Hit<'_>]| {
             std::array::from_fn(|i| hits.iter().any(|hit| hit.traits[i].is_some()))
         };
         let available = supported(&matches);
         let baseline = Path::default();
-        let fresh =
-            path.group.is_none() || group.is_some_and(|g| Some(&g.key) == path.group.as_ref());
-        let guidance = if path.custom && fresh && (path.seed.is_none() || pinned.is_some()) {
-            path
-        } else {
-            &baseline
-        };
+        let guidance = if path.custom { path } else { &baseline };
         let (weights, feedback) = weights(&matches, guidance, available, seed);
         if let (Some(original), Some(current)) = (reference, seed) {
             let (balanced, _) =
@@ -325,6 +340,7 @@ impl<'a> Analysis<'a> {
         }
         Self {
             count: samples.len(),
+            expired,
             groups,
             active,
             seed,

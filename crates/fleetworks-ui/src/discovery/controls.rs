@@ -21,7 +21,7 @@ pub(super) struct Panel<'a, S> {
 
 fn card() -> El {
     rune::col()
-        .p(12.)
+        .padding(12.)
         .gap(8.)
         .min_w(0.)
         .fill(theme::hex(theme::SURFACE))
@@ -265,9 +265,7 @@ impl<S: 'static> Panel<'_, S> {
             .map(|g| (g.key.clone(), compact(&g.name)))
             .collect();
         let links = a
-            .matches
-            .iter()
-            .take(3)
+            .links(s.inspected.as_ref())
             .map(|m| (m.sample.row.id.clone(), compact(&m.sample.row.label)))
             .collect();
         let mut panel = card()
@@ -312,7 +310,7 @@ impl<S: 'static> Panel<'_, S> {
         if s.activity {
             panel = panel.child(self.note("Select a stage to follow the retrieval steps."));
         } else {
-            panel = panel.child(self.note("Drag to rotate. Links show the top three matches. Distance on screen does not determine rank."));
+            panel = panel.child(self.note("Drag to rotate. Links include the selected match and up to two other high-ranking matches."));
         }
         let trace = match s.step {
             0 => format!("Read {} observations within this scope.", a.count),
@@ -533,12 +531,8 @@ impl<S: 'static> Panel<'_, S> {
                 "No comparable evidence in this window. Choose another observation."
             }));
         }
-        let chosen = a
-            .matches
-            .iter()
-            .position(|m| Some(&m.sample.row.id) == s.inspected.as_ref());
-        let page = chosen.map_or(s.match_page.min((count - 1) / 5), |i| i / 5);
-        let index = chosen.unwrap_or(page * 5);
+        let index = a.selection(s.inspected.as_ref());
+        let page = index / 5;
         for (i, hit) in a.matches.iter().enumerate().skip(page * 5).take(5) {
             let id = hit.sample.row.id.clone();
             let label = format!(
@@ -556,14 +550,12 @@ impl<S: 'static> Panel<'_, S> {
         }
         if count > 5 {
             let pages = count.div_ceil(5);
+            let next = a.matches[((page + 1) % pages) * 5].sample.row.id.clone();
             panel = panel.child(self.chip(
                 "discover-matches",
                 &format!("Next matches   ·   {} / {pages}", page + 1),
                 false,
-                move |s| {
-                    s.match_page = (page + 1) % pages;
-                    s.inspected = None;
-                },
+                move |s| s.inspect(next.clone()),
             ));
         }
         rune::col()
@@ -580,6 +572,16 @@ impl<S: 'static> Panel<'_, S> {
             .w_full()
             .min_w(0.)
             .gap(10.);
+        if a.expired {
+            return body.child(
+                card()
+                    .child(self.title("Selection outside this window"))
+                    .child(self.note("The group or starting point is no longer available."))
+                    .child(self.chip("discover-restart", "Choose a new group", false, |s| {
+                        s.edit(|p| *p = Path::default());
+                    })),
+            );
+        }
         let Some(seed) = a.seed else {
             return if a.count == 0 {
                 body.child(

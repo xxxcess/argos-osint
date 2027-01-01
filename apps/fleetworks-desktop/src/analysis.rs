@@ -3821,6 +3821,13 @@ mod tests {
             assert!(view.find("guided-discovery").is_none());
             press(&mut view, "analysis-studio-discovery");
             assert!(view.find("guided-discovery").is_some());
+            press(&mut view, "discover-guide");
+            assert!(view.find("discover-reset").is_some());
+            press(&mut view, "discover-activity");
+            press(&mut view, "discover-next");
+            press(&mut view, "discover-patterns");
+            press(&mut view, "discover-undo");
+            assert!(view.find("discover-reset").is_none());
             press(&mut view, "discovery-source");
             assert!(view.find("analysis-selected-evidence-row").is_some());
             let modal = view.state.analysis.product_modal.as_ref().unwrap();

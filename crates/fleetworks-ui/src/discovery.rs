@@ -39,7 +39,6 @@ pub struct Session {
     saved: Option<Path>,
     inspected: Option<String>,
     page: usize,
-    match_page: usize,
     step: usize,
     activity: bool,
     isolated: bool,
@@ -55,7 +54,6 @@ impl Default for Session {
             saved: None,
             inspected: None,
             page: 0,
-            match_page: 0,
             step: 2,
             activity: false,
             isolated: false,
@@ -73,7 +71,6 @@ impl Session {
         self.undo.push(self.path.clone());
         change(&mut self.path);
         self.inspected = None;
-        self.match_page = 0;
         self.page = 0;
         self.step = 4;
     }
@@ -96,7 +93,6 @@ impl Session {
         if let Some(path) = self.undo.pop() {
             self.path = path;
             self.inspected = None;
-            self.match_page = 0;
             self.page = 0;
             self.step = 2;
         }

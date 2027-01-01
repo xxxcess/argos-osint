@@ -68,7 +68,7 @@ With a published run open, choose **Discover patterns**. The view reads up to 25
 
 Use **Custom path** to prioritize timing, shared ID or comparable volume. The selected trait starts with eight times the weight of each other available trait. Require an exact shared ID to exclude unknown and different IDs. When several traits are available, mark an example or a counterexample to adjust the weights. Compare both lists, undo a change or save one path for this session. Closing discovery drops these changes. The original findings and model weights stay unchanged.
 
-A matching kind contributes 25 points. The three weighted traits can contribute up to 75 more. Timing compares gaps to the previous distinct time within the same kind. Volume compares numeric values within that kind. Unavailable comparisons add no points. Scores describe similarity only. The [shared view](../../../crates/fleetworks-ui/src/discovery.rs) links up to three ranked matches. **Activity** lets you step through retrieval and ranking. The glow, angles and spacing are illustrative.
+A matching kind contributes 25 points. The three weighted traits can contribute up to 75 more. Timing compares gaps to the previous distinct time within the same kind. Volume compares numeric values within that kind. Unavailable comparisons add no points. Scores describe similarity only. The [shared view](../../../crates/fleetworks-ui/src/discovery.rs) links the selected match and up to two other high-ranking observations. **Activity** lets you step through retrieval and ranking. The glow, angles and spacing are illustrative.
 
 ### Learned findings in Studio
 

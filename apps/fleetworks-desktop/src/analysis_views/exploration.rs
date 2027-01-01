@@ -4,6 +4,7 @@ mod combined;
 mod guided;
 mod intelligence;
 mod lessons;
+mod neighborhoods;
 mod products;
 mod profile;
 
@@ -209,6 +210,7 @@ pub(super) fn page(
         } else {
             WINDOW_PADDING
         };
+        let body = body.children(neighborhoods::panel(state, width - inset, preferences, kit));
         if let Some(panel) = intelligence_panel {
             body.child(intelligence::view(
                 panel,

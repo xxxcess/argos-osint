@@ -172,6 +172,7 @@ pub(crate) enum ProductFamily {
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) discovery: Option<(String, fleetworks_ui::discovery::Session)>,
     pub(crate) product_overview: bool,
     pub(crate) product_chapter: usize,
     pub(crate) product_cursor: usize,
@@ -354,6 +355,11 @@ impl Exploration {
             self.snapshot = Some(snapshot);
             return true;
         }
+        if self.snapshot.as_ref().is_some_and(|prior| {
+            prior.run.scope != snapshot.run.scope || prior.run.findings != snapshot.run.findings
+        }) {
+            self.studio.discovery = None;
+        }
         if changed_run {
             self.review_phase = self.pending_manual_start.then_some(Phase::Ingest);
             self.review_step = 0;
@@ -528,6 +534,25 @@ impl State {
                 .exploration
                 .as_mut()
                 .is_some_and(|exploration| exploration.accept(snapshot, true))
+    }
+
+    // Reuse the bookmark fence for origin, registration, access epoch and dataset revision.
+    // A guided history step can display a different job on that same revision.
+    pub(crate) fn studio_discovery(&self) -> Option<(&AnalysisExploration, String)> {
+        let exploration = self.analysis.exploration.as_ref()?;
+        let snapshot = exploration.displayed_snapshot()?;
+        let scope = &snapshot.run.scope;
+        if !exploration.open
+            || !published_snapshot(snapshot)
+            || scope.dataset != exploration.scope.dataset
+            || scope.revision != exploration.scope.revision
+            || self.analysis_scope_revision_changed(scope)
+        {
+            return None;
+        }
+        let owner = self.analysis_bookmark_scope()?;
+        let key = serde_json::to_vec(&(owner, &snapshot.run.job_id, scope)).ok()?;
+        Some((snapshot, format!("{:x}", Sha256::digest(key))))
     }
 
     fn analysis_bookmark_scope(&self) -> Option<String> {

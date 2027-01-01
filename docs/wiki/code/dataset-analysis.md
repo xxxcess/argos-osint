@@ -60,6 +60,16 @@ Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run
 
 Studio ranks a small set of complementary views from the **already published** findings in the selected run and stage. The shared [visual discovery selector](../../../crates/fleetworks-contracts/src/visual_discovery.rs) groups semantic equivalents and prioritizes distinct analytical questions. The primary view remains selected; related results open the existing authorized chart and evidence surface rather than creating new computations or automatically starting another lens. Recommendations do not bypass the manual finding controls or the operator-started continuation. Estimated, inferred, unsupported or empty results do not become verified recommendations. Priority is a display preference, not model confidence. No new result, significance, relationship or source coverage is inferred by this selector.
 
+### Discover patterns
+
+With a published run open, choose **Discover patterns**. The view reads up to 256 published chart marks, table rows, links and findings. One mark may summarize many rows. Choose **Open source** to inspect its original evidence under the current access checks.
+
+**Patterns** shows up to six neighborhoods at a time. Each groups records by kind, a repeated source ID or values and elapsed gaps above or below their within-kind median. Recurring groups need at least three members. **Rare leads** shows smaller groups separately. Select a group or a starting observation. Dated records retrieve strictly earlier observations. Undated records compare only with other undated records. No ordering is inferred from row position.
+
+Use **Custom path** to prioritize timing, shared ID or comparable volume. The selected trait starts with eight times the weight of each other available trait. Require an exact shared ID to exclude unknown and different IDs. When several traits are available, mark an example or a counterexample to adjust the weights. Compare both lists, undo a change or save one path for this session. Closing discovery drops these changes. The original findings and model weights stay unchanged.
+
+A matching kind contributes 25 points. The three weighted traits can contribute up to 75 more. Timing compares gaps to the previous distinct time within the same kind. Volume compares numeric values within that kind. Unavailable comparisons add no points. Scores describe similarity only. The [shared view](../../../crates/fleetworks-ui/src/discovery.rs) links up to three ranked matches. **Activity** lets you step through retrieval and ranking. The glow, angles and spacing are illustrative.
+
 ### Learned findings in Studio
 
 Use **Build product** to run the selected lens through Analyze and Verify. Embedded fits these small networks locally on complete revisions within the 4,096-row and 16 MiB analysis limits. The existing analyses remain available when a model lacks support. Each learned finding records its own model version and fit digest, separately from the policy that picked the lens. Verify recomputes the finding from the same revision. A successful replay establishes reproducibility only.

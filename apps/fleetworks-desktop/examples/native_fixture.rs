@@ -1660,6 +1660,9 @@ mod native {
                 ("analysis-studio-products", |state| {
                     weather_scene(state, "overview")
                 }),
+                ("analysis-studio-discovery", |state| {
+                    weather_scene(state, "discovery")
+                }),
                 ("analysis-studio-products-atlas", |state| {
                     weather_scene(state, "atlas")
                 }),

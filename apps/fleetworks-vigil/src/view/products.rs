@@ -1,12 +1,15 @@
 //! Inspector for the same retained, filtered records as the Studio list.
 //! Navigation is read-only. Only the second step of a Frontier review
 //! requests a local check, and never an external lookup or a new sample.
+mod guided;
+
 use std::collections::BTreeMap;
 
 use fleetworks_contracts::adaptive::{rank, Cue, Domain};
 use fleetworks_contracts::watch::{
     nonempty, Action, Kind, Observation, WindowReply, WindowRequest,
 };
+use fleetworks_ui::discovery::Session;
 use rune::El;
 
 use super::{
@@ -23,6 +26,7 @@ pub(crate) enum Product {
     Atlas,
     Pulse,
     Frontier,
+    Discovery,
     #[default]
     Synthesis,
 }
@@ -30,6 +34,7 @@ pub(crate) enum Product {
 #[derive(Default)]
 pub(crate) struct Studio {
     pub(crate) product: Product,
+    discovery: Session,
     edge: Option<u64>,
     jobs_only: bool,
     interval: Option<(u64, u64)>,
@@ -41,6 +46,7 @@ pub(crate) struct Studio {
 
 impl Studio {
     pub(super) fn clear_selection(&mut self) {
+        self.discovery = Session::default();
         self.edge = None;
         self.interval = None;
         self.review = None;
@@ -71,6 +77,7 @@ pub(super) fn view(
         ("Pulse", "watch-pulse", Product::Pulse),
         ("Frontier", "watch-frontier", Product::Frontier),
         ("Synthesis", "watch-synthesis", Product::Synthesis),
+        ("Discover", guided::TAB, Product::Discovery),
     ] {
         let selected = product == studio.product;
         let tab = rune::row()
@@ -127,6 +134,7 @@ pub(super) fn view(
             frontier(state, &scoped, width)
         }
         Product::Synthesis => synthesis(state, rows, width),
+        Product::Discovery => guided::view(state, rows, width),
     }).child(note("Studio uses deterministic summaries and ranking. Inspect a record’s Replay for its original policy receipt."))
 }
 

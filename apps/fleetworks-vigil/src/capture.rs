@@ -298,6 +298,30 @@ fn add_discovery_fixture(state: &mut WatchState) {
     }
 }
 
+fn add_guided_samples(state: &mut WatchState) {
+    let records = &mut state.reply.as_mut().unwrap().snapshot.observations;
+    for offset in 0..24 {
+        let mut record = Observation {
+            id: 27 + offset,
+            at_ms: 1_730_001_810_000 + offset * 5000,
+            ..Default::default()
+        };
+        if offset % 3 == 0 {
+            record.kind = Kind::Request;
+            record.subject = "Catalog sync".into();
+            record.host = Some("example.invalid".into());
+            record.detail = "Registered send attempt".into();
+        } else {
+            record.kind = Kind::Interface;
+            record.subject = "test0".into();
+            record.duration_ms = 5000;
+            record.sent = [0, 8192, 4096, 32768][offset as usize % 4];
+            record.detail = "Sampled interface counters".into();
+        }
+        records.push(record);
+    }
+}
+
 pub fn health_check() -> Result<()> {
     let mut runtime = Runtime::new(
         fixture(Screen::Current),
@@ -353,6 +377,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
         ("studio-discovery", Screen::Patterns),
+        ("studio-guided-discovery", Screen::Patterns),
         ("studio-atlas", Screen::Patterns),
         ("studio-pulse", Screen::Patterns),
         ("studio-frontier", Screen::Patterns),
@@ -395,6 +420,10 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                     use view::products::Product;
                     add_discovery_fixture(&mut state);
                     state.studio.product = match scene {
+                        "studio-guided-discovery" => {
+                            add_guided_samples(&mut state);
+                            Product::Discovery
+                        }
                         "studio-atlas" => Product::Atlas,
                         "studio-pulse" => Product::Pulse,
                         "studio-frontier" => Product::Frontier,
@@ -765,6 +794,10 @@ mod tests {
                 time += 0.1;
                 rt.frame(time);
                 let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                assert!(
+                    (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+                    "{key}"
+                );
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 time += 0.1;
@@ -788,10 +821,38 @@ mod tests {
             assert!(rt.find("watch-new-exploration").is_some());
             tap(&mut rt, "watch-synthesis");
             assert!(rt.find("watch-synthesis-brief").is_some());
+            tap(&mut rt, "watch-guided-discovery");
+            assert!(rt.find("guided-discovery").is_some());
+            tap(&mut rt, "discovery-source");
+            assert!(rt.state.screen == Screen::Investigate);
+            let id = rt.state.selected.expect("Missing source selection");
+            assert_eq!(rt.state.record(id).unwrap().kind, Kind::Request);
+            tap(&mut rt, "watch-back");
+            assert!(rt.state.screen == Screen::Patterns);
+            assert!(rt.find("guided-discovery").is_some());
             assert!(rt.state.reply.as_ref().unwrap().snapshot.enabled);
             assert!(!rt.state.pending);
             assert!(rt.state.confirmation.is_none());
         }
+    }
+
+    #[test]
+    fn discovery_survives_refresh_only_with_continuous_access() {
+        use view::products::Product;
+
+        let mut state = fixture(Screen::Patterns);
+        state.studio.product = Product::Discovery;
+        let fresh = || fixture(Screen::Patterns).reply.unwrap();
+        state.accept(Instant::now(), fresh());
+        assert!(state.studio.product == Product::Discovery);
+        state.read_at = Some(Instant::now() - crate::MAX_AGE);
+        state.accept(Instant::now(), fresh());
+        assert!(state.studio.product == Product::Synthesis);
+        state.studio.product = Product::Discovery;
+        let mut read_only = fresh();
+        read_only.maintenance = false;
+        state.accept(Instant::now(), read_only);
+        assert!(state.studio.product == Product::Synthesis);
     }
 
     #[test]

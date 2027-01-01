@@ -3815,6 +3815,38 @@ mod tests {
     }
 
     #[test]
+    fn studio_discovery_opens_the_selected_evidence_and_respects_registration() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut view = runtime("studio-delivery", size);
+            assert!(view.find("guided-discovery").is_none());
+            press(&mut view, "analysis-studio-discovery");
+            assert!(view.find("guided-discovery").is_some());
+            press(&mut view, "discovery-source");
+            assert!(view.find("analysis-selected-evidence-row").is_some());
+            let modal = view.state.analysis.product_modal.as_ref().unwrap();
+            assert_eq!(modal.finding, Some(0));
+            let seed = modal.mark.unwrap();
+            view.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            view.frame(1.0);
+            assert_visible_focus(&view, "discovery-source");
+            press(&mut view, "discovery-match-source");
+            let modal = view.state.analysis.product_modal.as_ref().unwrap();
+            assert_eq!(modal.finding, Some(0));
+            assert_ne!(modal.mark.unwrap(), seed);
+            view.update(|state, tx| {
+                state.dismiss_analysis_output(tx);
+                state.registration.context = None;
+                assert!(state.studio_discovery().is_none());
+            });
+            view.frame(1.5);
+            assert!(view.find("guided-discovery").is_none());
+        }
+    }
+
+    #[test]
     fn studio_saved_evidence_keeps_the_selected_comparison_row() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("studio-suppliers", size);

@@ -577,9 +577,11 @@ impl<S: 'static> Panel<'_, S> {
                 card()
                     .child(self.title("Selection outside this window"))
                     .child(self.note("The group or starting point is no longer available."))
-                    .child(self.chip("discover-restart", "Choose a new group", false, |s| {
-                        s.edit(|p| *p = Path::default());
-                    })),
+                    .child(
+                        self.chip("discover-restart", "Choose a new group", false, |s| {
+                            s.edit(|p| *p = Path::default());
+                        }),
+                    ),
             );
         }
         let Some(seed) = a.seed else {

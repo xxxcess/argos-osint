@@ -277,6 +277,33 @@ impl Cloud {
         self.filter = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_labels(&self) -> Vec<&'static str> {
+        self.events.iter().map(|event| event.label).collect()
+    }
+
+    pub(crate) fn reset_visualization(&mut self, now: f64) {
+        self.reset_selection();
+        self.narrative.expanded = false;
+        self.expanded = None;
+        self.processes = false;
+        self.decision = None;
+        self.live.waiting = false;
+        self.arrivals.clear();
+        self.expired = 0;
+        let active = self.recent(now);
+        let animate = !self.still && !self.reduced.get();
+        self.formation = galaxy::formation::Formation::default();
+        self.formation.update(now, active, animate);
+        self.dirty = true;
+        self.advance(now, true);
+    }
+
     fn recent(&self, now: f64) -> bool {
         self.events.back().is_some_and(|e| now - e.at < RECENT)
     }
@@ -313,9 +340,41 @@ impl Cloud {
 }
 
 impl State {
+    fn cloud_visible(&self) -> bool {
+        self.scoped_logs.window_focused && (self.venture.open || !self.startup.active())
+    }
+
+    pub(crate) fn toggle_cloud_motion(&mut self, tx: &mut rune::Tx) {
+        self.cloud.still = !self.cloud.still;
+        let now = self.clock;
+        if self.cloud.still {
+            self.cloud
+                .formation
+                .update(now, self.cloud.recent(now), false);
+            self.cloud.advance(now, false);
+        } else {
+            let visible = self.cloud_visible();
+            let active = self.cloud.recent(now);
+            let animate = visible && !self.cloud.reduced.get();
+            let (_, frame) = self.cloud.formation.update(now, active, animate);
+            self.cloud.dirty = true;
+            let (_, next) = self.cloud.advance(now, visible);
+            if let Some(due) = next {
+                tx.wake_at(due);
+            }
+            if let Some(due) = frame {
+                tx.wake_at(due);
+            }
+            if visible && active {
+                if let Some(last) = self.cloud.events.back() {
+                    tx.wake_at(last.at + RECENT);
+                }
+            }
+        }
+    }
+
     pub(crate) fn poll_cloud(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        let visible =
-            self.scoped_logs.window_focused && (self.venture.open || !self.startup.active());
+        let visible = self.cloud_visible();
         let active = self.cloud.recent(now);
         let animate = visible && !self.cloud.still && !self.cloud.reduced.get();
         let (moved, frame) = self.cloud.formation.update(now, active, animate);

@@ -93,6 +93,13 @@ pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> 
         } else {
             state.workstation_menu = None;
             state.host_pulse_open = false;
+            if state.inbox.open
+                && !state.general_assistant_inline()
+                && !state.has_active_confirmation()
+                && !state.settings_modal_open()
+            {
+                state.close_inbox(tx);
+            }
             state.cloud.open = true;
             tx.focus("cloud-close", tx.by_keys());
         }
@@ -351,7 +358,15 @@ pub(crate) fn overlay(
         return;
     }
     let [width, height] = cx.layout_size("native-canvas").unwrap_or([640., 480.]);
-    let w = (width - crate::app::CONTEXT_RAIL_WIDTH - 12.).max(310.);
+    let dock = if state.venture.open {
+        0.
+    } else {
+        state
+            .inbox_dock_width()
+            .filter(|_| !state.has_active_confirmation() && !state.general_assistant_inline())
+            .unwrap_or(0.)
+    };
+    let w = (width - crate::app::CONTEXT_RAIL_WIDTH - dock - 12.).max(310.);
     let available = (height - 64.).max(220.);
     if cloud.live.waiting || cloud.decision.is_some() {
         let still = preferences.reduced_motion || cloud.still;
@@ -447,6 +462,26 @@ pub(crate) fn overlay(
                 |state, tx| state.start_decision(0, tx),
             )
             .help("Explore recorded model decisions on simulated inputs"),
+        )
+        .child(
+            chip(
+                "cloud-reset-view",
+                "Reset view",
+                false,
+                color,
+                kit,
+                |state, tx| {
+                    state.cloud.reset_visualization(state.clock);
+                    if state.scoped_logs.window_focused
+                        && !state.cloud.still
+                        && !state.cloud.reduced.get()
+                    {
+                        tx.wake_at(state.clock);
+                    }
+                    tx.scroll_to("cloud-list", 0., 0.);
+                },
+            )
+            .help("Reset trace filters, selection, and view without clearing history"),
         );
     if !preferences.reduced_motion {
         controls = controls.child(
@@ -456,12 +491,7 @@ pub(crate) fn overlay(
                 cloud.still,
                 color,
                 kit,
-                |state, _| {
-                    state.cloud.still = !state.cloud.still;
-                    if state.cloud.still {
-                        state.cloud.advance(state.clock, false);
-                    }
-                },
+                State::toggle_cloud_motion,
             )
             .help("Toggle motion without stopping activity collection"),
         );

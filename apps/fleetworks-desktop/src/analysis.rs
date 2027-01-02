@@ -132,7 +132,12 @@ impl PatternView {
             return None;
         }
         if self.current(&pin).is_none() {
-            self.pinned = Some(Box::new((pin, Session::default())));
+            let mut next = self
+                .pinned
+                .take()
+                .map_or_else(Session::default, |boxed| boxed.1);
+            next.reset_visualization();
+            self.pinned = Some(Box::new((pin, next)));
         }
         self.pinned.as_deref_mut().map(|(_, session)| session)
     }

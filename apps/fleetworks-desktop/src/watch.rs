@@ -5,13 +5,14 @@ mod fixtures;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fleetworks_contracts::context::{Permission, RegisteredContext};
-use fleetworks_contracts::watch::{Command, Observation, Snapshot};
+use fleetworks_contracts::watch::{Command, Kind, Observation, Snapshot};
 use rune::Tx;
 
 use crate::app::State;
+use crate::cloud::{Signal, Source};
 use crate::connection::RequestTask;
 use crate::workspace_navigation::WorkspaceRoute;
 
@@ -27,9 +28,19 @@ pub(crate) struct WatchState {
     refresh_at: f64,
     revision: u64,
     request: Option<RequestTask>,
+    status_monitoring_at: Option<Instant>,
+    status_shown: bool,
+    status_monitoring: bool,
+    status_newest_id: u64,
 }
 
 impl WatchState {
+    fn bridge_monitoring(&self, now: Instant) -> bool {
+        self.bridge
+            .as_ref()
+            .is_some_and(|broker| broker.is_monitoring(now))
+    }
+
     fn record(&self, id: u64) -> Option<&Observation> {
         self.snapshot
             .as_ref()?
@@ -180,10 +191,12 @@ impl State {
                 match result {
                     Ok((snapshot, exact)) => {
                         state.watch.exact_observation = exact;
+                        state.observe_watch_status(&snapshot);
                         state.watch.snapshot = Some(snapshot);
                         state.watch.error = None;
                     }
                     Err(_) => {
+                        state.clear_watch_status();
                         state.watch.snapshot = None;
                         state.watch.error = Some("Vigil history unavailable".into());
                     }
@@ -191,5 +204,159 @@ impl State {
             });
         });
         self.watch.request = Some(RequestTask(task.abort_handle()));
+    }
+
+    fn clear_watch_status(&mut self) {
+        self.watch.status_monitoring_at = None;
+        self.watch.status_shown = false;
+        self.watch.status_monitoring = false;
+    }
+
+    // Only project confirmed status counts already returned to Studio. Never
+    // infer running state from retained rows or copy raw subjects/details.
+    fn observe_watch_status(&mut self, snapshot: &Snapshot) {
+        let now = Instant::now();
+        let bridge_active = self.watch.bridge_monitoring(now);
+        if !snapshot.enabled {
+            self.watch.status_monitoring_at = None;
+            self.watch.status_shown = false;
+            if std::mem::take(&mut self.watch.status_monitoring) && !bridge_active {
+                self.cloud.record(
+                    Source::Vigil,
+                    Signal::Verified,
+                    "Monitoring stopped",
+                    1,
+                    self.clock,
+                );
+            }
+            return;
+        }
+        self.watch.status_monitoring_at = Some(now);
+        self.watch.status_shown = true;
+        let started = !std::mem::replace(&mut self.watch.status_monitoring, true);
+        if started && !bridge_active {
+            self.cloud.record(
+                Source::Vigil,
+                Signal::Process,
+                "Monitoring started",
+                1,
+                self.clock,
+            );
+        }
+        let Some(boundary) = snapshot.session_after_id else {
+            return;
+        };
+        let after = boundary.max(self.watch.status_newest_id);
+        let (mut files, mut network, mut gaps, mut lookups, mut warnings) = (0, 0, 0, 0, 0);
+        for row in snapshot.observations.iter().filter(|row| row.id > after) {
+            self.watch.status_newest_id = self.watch.status_newest_id.max(row.id);
+            match row.kind {
+                Kind::File | Kind::Removed => files += 1,
+                Kind::Socket | Kind::Interface | Kind::Request => network += 1,
+                Kind::Gap => gaps += 1,
+                Kind::Lookup => lookups += 1,
+            }
+            warnings += u64::from(row.warning.is_some() && !row.reviewed);
+        }
+        if bridge_active {
+            return;
+        }
+        for (signal, label, units) in [
+            (Signal::Transfer, "File activity observed", files),
+            (Signal::Transfer, "Network activity observed", network),
+            (Signal::Process, "Lookup results recorded", lookups),
+            (Signal::Warning, "Coverage gaps", gaps),
+            (Signal::Warning, "New warnings", warnings),
+        ] {
+            if units > 0 {
+                self.cloud
+                    .record(Source::Vigil, signal, label, units, self.clock);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod status_sync_tests {
+    use super::*;
+
+    fn row(id: u64, kind: Kind) -> Observation {
+        Observation {
+            id,
+            kind,
+            subject: "private-path".into(),
+            detail: "private-detail".into(),
+            ..Observation::default()
+        }
+    }
+
+    #[test]
+    fn studio_status_projects_confirmed_monitoring_and_counts_without_private_text() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        state.advertise_watch_fixture();
+        state.watch.scope = state.registration.context.clone();
+        assert!(state.watch_supported());
+        let mut snapshot = Snapshot {
+            enabled: true,
+            session_after_id: Some(10),
+            observations: vec![
+                row(12, Kind::Socket),
+                Observation {
+                    warning: Some("secret-warning".into()),
+                    ..row(11, Kind::File)
+                },
+                row(10, Kind::Gap),
+            ],
+            ..Snapshot::default()
+        };
+        state.observe_watch_status(&snapshot);
+        assert!(state.vigil_monitoring());
+        let labels = state.cloud.event_labels();
+        assert_eq!(
+            labels,
+            vec![
+                "Monitoring started",
+                "File activity observed",
+                "Network activity observed",
+                "New warnings",
+            ]
+        );
+        let count_after_first = state.cloud.event_count();
+        state.observe_watch_status(&snapshot);
+        assert_eq!(state.cloud.event_count(), count_after_first);
+
+        // Missing boundary never infers that retained rows just arrived.
+        let no_boundary = Snapshot {
+            enabled: true,
+            session_after_id: None,
+            observations: vec![row(13, Kind::File)],
+            ..Snapshot::default()
+        };
+        state.observe_watch_status(&no_boundary);
+        assert_eq!(state.cloud.event_count(), count_after_first);
+
+        // Confirmed stop emits one verified event and drops monitoring state.
+        snapshot.enabled = false;
+        state.observe_watch_status(&snapshot);
+        assert!(!state.vigil_monitoring());
+        assert_eq!(state.cloud.event_count(), count_after_first + 1);
+        assert_eq!(
+            state.cloud.event_labels().last(),
+            Some(&"Monitoring stopped")
+        );
+
+        // Transient failure clears monitoring freshness without latching.
+        snapshot.enabled = true;
+        state.observe_watch_status(&snapshot);
+        assert!(state.vigil_monitoring());
+        state.clear_watch_status();
+        assert!(!state.vigil_monitoring());
+
+        // Dropping registration immediately suppresses monitoring even if fresh.
+        state.observe_watch_status(&snapshot);
+        assert!(state.vigil_monitoring());
+        state.registration.context = None;
+        assert!(!state.vigil_monitoring());
     }
 }

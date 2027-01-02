@@ -165,10 +165,14 @@ struct Scope {
 }
 
 impl Scope {
-    fn matches(&self, state: &State) -> bool {
+    fn authority_matches(&self, state: &State) -> bool {
         self.origin == state.origin_revision()
             && self.connection == state.connection.epoch
             && self.context.as_ref() == state.registration.context.as_ref()
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        self.authority_matches(state)
             && self.jobs == can_read_jobs(state)
             && self.assistant == can_read_assistant(state)
             && self.health == state.permission(Permission::ReadBackend)
@@ -555,13 +559,18 @@ pub(crate) fn observe(state: &mut State, tx: &mut Tx) -> bool {
 
 fn observe_at(state: &mut State, at: DateTime<Utc>, mut tx: Option<&mut Tx>) -> bool {
     let activity_visible = !state.startup.active() && crate::views::shows_workstation_status(state);
+    let authority_changed = state
+        .workstation_activity
+        .scope
+        .as_ref()
+        .is_some_and(|scope| !scope.authority_matches(state));
     let scope_changed = state
         .workstation_activity
         .scope
         .as_ref()
         .is_none_or(|scope| !scope.matches(state));
     if scope_changed {
-        if state.workstation_activity.scope.is_some() {
+        if authority_changed {
             state.cloud.clear();
         }
         let inbox_watermark = state.workstation_activity.inbox_watermark;
@@ -1184,3 +1193,101 @@ fn event_row(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cloud_scope_tests {
+    use super::*;
+
+    fn seed_cloud(state: &mut State) {
+        state.cloud.record(
+            crate::cloud::Source::Vigil,
+            crate::cloud::Signal::Warning,
+            "New warnings",
+            1,
+            1.0,
+        );
+    }
+
+    #[test]
+    fn permission_flips_preserve_cloud_while_authority_changes_clear_it() {
+        let mut state = crate::tests::registered_fixture();
+        seed_cloud(&mut state);
+        assert_eq!(state.cloud.event_count(), 1);
+
+        // Initial scope capture must not wipe previously recorded events.
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_000, 0).expect("t0"),
+            None,
+        );
+        assert_eq!(state.cloud.event_count(), 1);
+
+        // Secondary permission flips reset workstation_activity without clearing Cloud.
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .expect("capabilities")
+            .permissions
+            .retain(|p| *p != Permission::ReadBackend);
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_001, 0).expect("t1"),
+            None,
+        );
+        assert_eq!(state.cloud.event_count(), 1);
+
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .expect("capabilities")
+            .permissions
+            .retain(|p| *p != Permission::ReadWorkstationActivity);
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_002, 0).expect("t2"),
+            None,
+        );
+        assert_eq!(state.cloud.event_count(), 1);
+
+        // Origin revision change clears Cloud.
+        state.origin_revision = state.origin_revision.wrapping_add(1);
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_004, 0).expect("t4"),
+            None,
+        );
+        assert_eq!(state.cloud.event_count(), 0);
+
+        // Connection epoch change clears Cloud.
+        seed_cloud(&mut state);
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_005, 0).expect("t5"),
+            None,
+        );
+        state.connection.epoch = state.connection.epoch.wrapping_add(1);
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_006, 0).expect("t6"),
+            None,
+        );
+        assert_eq!(state.cloud.event_count(), 0);
+
+        // Registered context change clears Cloud.
+        seed_cloud(&mut state);
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_007, 0).expect("t7"),
+            None,
+        );
+        state.registration.context = None;
+        observe_at(
+            &mut state,
+            DateTime::from_timestamp(1_786_800_008, 0).expect("t8"),
+            None,
+        );
+        assert_eq!(state.cloud.event_count(), 0);
+    }
+}

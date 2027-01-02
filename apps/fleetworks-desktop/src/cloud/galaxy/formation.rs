@@ -16,7 +16,7 @@ pub(in crate::cloud) const ARMS: [(&str, &str); 5] = [
 ];
 
 const DURATION: f64 = 0.72;
-pub(in crate::cloud) const KICKOFF: f64 = 0.24;
+pub(in crate::cloud) const KICKOFF: f64 = 0.36;
 const STEPS: usize = 32;
 const DUST: usize = STEPS * 5;
 

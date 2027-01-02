@@ -1,5 +1,8 @@
 //! All actions use source keys. Projected positions never participate in ranking.
 
+mod bridge;
+mod lenses;
+mod overlap;
 mod product;
 
 use std::rc::Rc;
@@ -577,6 +580,33 @@ impl<S: 'static> Panel<'_, S> {
             .child(self.evidence(&a.matches[index], seed))
     }
 
+    fn overview(
+        &self,
+        seed: Sample<'_>,
+        medium: bool,
+        sidebar: bool,
+        product_width: f32,
+        side: f32,
+    ) -> El {
+        let graph = self.cloud(side, seed, sidebar).grow(1.);
+        let product = rune::col()
+            .min_w(0.)
+            .gap(6.)
+            .children(sidebar.then(|| self.navigation()))
+            .child(self.product(seed, product_width, sidebar));
+        if medium {
+            rune::row()
+                .w_full()
+                .gap(10.)
+                .child(graph)
+                .child(product.w(product_width))
+        } else if self.session.inlay {
+            rune::col().w_full().gap(8.).child(product).child(graph)
+        } else {
+            rune::col().w_full().gap(8.).child(graph).child(product)
+        }
+    }
+
     pub(super) fn render(&self, width: f32) -> El {
         let a = &self.analysis;
         let body = rune::col()
@@ -634,22 +664,10 @@ impl<S: 'static> Panel<'_, S> {
             width - 32.
         };
         let side = space.clamp(180., if sidebar { 238. } else { 480. });
-        let graph = self.cloud(side, seed, sidebar).grow(1.);
-        let product = rune::col()
-            .min_w(0.)
-            .gap(6.)
-            .children(sidebar.then(|| self.navigation()))
-            .child(self.product(seed, product_width, sidebar));
-        let top = if medium {
-            rune::row()
-                .w_full()
-                .gap(10.)
-                .child(graph)
-                .child(product.w(product_width))
-        } else if s.inlay {
-            rune::col().w_full().gap(8.).child(product).child(graph)
+        let top = if let Some(bridge) = self.bridge(seed, width) {
+            bridge
         } else {
-            rune::col().w_full().gap(8.).child(graph).child(product)
+            self.overview(seed, medium, sidebar, product_width, side)
         };
         let access = self.access;
         let mut body = body.child(top).on_key(move |state: &mut S, event, tx| {
@@ -659,12 +677,14 @@ impl<S: 'static> Panel<'_, S> {
             let Some(session) = access(state) else {
                 return false;
             };
-            if !session.inlay && session.undo.is_empty() {
+            if !session.inlay && session.pinned.is_none() && session.undo.is_empty() {
                 return false;
             }
             if !tx.key_repeat() {
                 if session.inlay {
                     session.toggle_inlay();
+                } else if session.pinned.is_some() {
+                    session.pinned = None;
                 } else {
                     session.undo();
                 }
@@ -673,6 +693,9 @@ impl<S: 'static> Panel<'_, S> {
             }
             true
         });
+        if s.inlay || s.group_pin.is_some() || s.details {
+            body = body.children(self.overlap());
+        }
         let show = s.details || (s.path.custom && (s.path.priority.is_some() || s.path.strict));
         if !show {
             return body.child(

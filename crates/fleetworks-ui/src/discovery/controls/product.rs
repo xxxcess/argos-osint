@@ -9,7 +9,7 @@ use crate::discovery::model::Sample;
 use crate::discovery::{sky, traversal, Evidence, Observation, Session};
 use crate::theme::hex;
 
-const PINNED: &str = "#CB9DF9";
+pub(super) const PINNED: &str = "#CB9DF9";
 
 pub(super) fn legend(kit: &Kit) -> El {
     let mut key = strip()
@@ -45,7 +45,7 @@ fn window(count: usize, focus: usize, width: f32) -> Range<usize> {
 
 // Only connect neighboring dated buckets in the same source series.
 // A missing bucket or a gap in monitoring is never an interpolated reading.
-fn connected(left: &Observation, right: &Observation) -> bool {
+pub(super) fn connected(left: &Observation, right: &Observation) -> bool {
     let bucket = |row: &Observation| match row.evidence {
         Evidence::Chart {
             line: true,
@@ -97,7 +97,7 @@ impl<S: 'static> Panel<'_, S> {
         view.child(self.note(note))
     }
 
-    fn plot(&self, points: &[&Observation], current: &Observation, width: f32) -> El {
+    pub(super) fn plot(&self, points: &[&Observation], current: &Observation, width: f32) -> El {
         let kit = self.kit;
         let height = if self.session.inlay { 162. } else { 96. };
         let mut panel = rune::col().w_full().gap(5.).key("patterns-plot");
@@ -125,6 +125,14 @@ impl<S: 'static> Panel<'_, S> {
         panel = panel.child(self.note(title));
         let w = ((width - 38.) / visible.len() as f32).clamp(22., 70.);
         let mut marks = strip().gap(0.);
+        let cutoff = if self.session.inlay || self.session.pinned.is_some() {
+            super::lenses::cutoff(&self.analysis, self.session, current)
+        } else {
+            None
+        };
+        let pin = points
+            .iter()
+            .position(|p| Some(&p.id) == self.session.pinned.as_ref());
         if matches!(current.evidence, Evidence::Chart { line: true, .. }) {
             let length = w * visible.len() as f32;
             let mut line = Shape::new().view_box(length, height);
@@ -168,13 +176,20 @@ impl<S: 'static> Panel<'_, S> {
             } else {
                 sky::MATCH
             });
+            let below = cutoff.is_some_and(|floor| value < floor);
+            let tint = if below && !active && !pinned {
+                tint.alpha(0.35)
+            } else {
+                tint
+            };
             let label = format!(
-                "{} · {} {}{}{}",
+                "{} · {} {}{}{}{}",
                 row.label,
                 traversal::show(row),
                 traversal::unit(row),
                 if active { " · selected" } else { "" },
-                if pinned { " · pinned" } else { "" }
+                if pinned { " · pinned" } else { "" },
+                if below { " · below threshold" } else { "" }
             );
             let access = self.access;
             let navigate = move |state: &mut S| {
@@ -202,6 +217,11 @@ impl<S: 'static> Panel<'_, S> {
                     .size(w * 0.7, (top - zero).abs().max(2.))
                     .radius(2.)
             };
+            let inside = pin.is_some_and(|other| {
+                current.at_ms.is_some()
+                    && points[other].at_ms.is_some()
+                    && (other.min(focus)..=other.max(focus)).contains(&(range.start + index))
+            });
             let mark = rune::el()
                 .key(key)
                 .role("button")
@@ -209,6 +229,7 @@ impl<S: 'static> Panel<'_, S> {
                 .help(label)
                 .size(w, height)
                 .min_w(w)
+                .fill(hex(sky::MATCH).alpha(if inside { 0.08 } else { 0. }))
                 .focusable(true)
                 .focus_ring(1.5, 1., kit.c.border_focus)
                 .hover(kit.c.layer_03)
@@ -241,6 +262,13 @@ impl<S: 'static> Panel<'_, S> {
                         .fill(kit.c.text_muted)
                         .inert(),
                 )
+                .children(cutoff.map(|floor| {
+                    rune::el()
+                        .absolute(0., y(floor))
+                        .size(w, 1.5)
+                        .fill(hex(sky::FOCUS).alpha(0.70))
+                        .inert()
+                }))
                 .child(glyph.fill(tint).inert());
             marks = marks.child(mark);
         }
@@ -310,6 +338,9 @@ impl<S: 'static> Panel<'_, S> {
         }
         if points.len() >= 2 || s.pinned.is_some() {
             panel = panel.child(self.reference(row));
+        }
+        if s.inlay || s.pinned.is_some() {
+            panel = panel.child(self.lenses(row));
         }
         if let Some(hit) = hit {
             let label = format!(

@@ -295,6 +295,7 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
     struct Harness {
         session: Session,
         rows: Vec<Observation>,
+        opened: Vec<String>,
     }
 
     fn harness_view(state: &Harness, _cx: &mut rune::Cx<Harness>) -> rune::El {
@@ -305,7 +306,7 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
             960.0,
             &kit,
             |s| Some(&mut s.session),
-            |_, _, _| {},
+            |s, id, _| s.opened.push(id.to_owned()),
         )
     }
 
@@ -356,6 +357,7 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
         Harness {
             session,
             rows: fixture(),
+            opened: Vec::new(),
         },
         harness_view,
         (960.0, 800.0),
@@ -440,10 +442,17 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
     press(&mut rt, "patterns-mark-0", &mut time);
     assert_eq!(rt.state.session.selected_id(), Some("a"));
     assert!(has_active_key(&rt, "patterns-compare"));
+    press(&mut rt, "discovery-match-source", &mut time);
+    press(&mut rt, "discovery-source", &mut time);
+    assert_eq!(rt.state.opened, ["d", "a"]);
     press(&mut rt, "patterns-inlay", &mut time);
     assert!(rt.state.session.inlay);
     assert!(has_active_key(&rt, "patterns-legend"));
+    press(&mut rt, "patterns-threshold", &mut time);
+    press(&mut rt, "patterns-next-hit", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("b"));
     press(&mut rt, "discover-restart", &mut time);
+    assert!(rt.state.session.threshold.is_none());
     assert!(!rt.state.session.inlay);
     assert!(rt.state.session.pinned.is_none());
 }

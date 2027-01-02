@@ -190,6 +190,39 @@ fn cluster(mut shape: Shape, camera: &Camera, index: usize, marker: &Marker) -> 
     shape
 }
 
+// Fixed camera for the two source buttons flanking a shared chart. Reuse
+// the cloud's static dust and palette without adding a second animation loop.
+pub(super) fn endpoint(width: f32, tint: Color, pinned: bool) -> El {
+    let height = (width * 0.72).clamp(66., 146.);
+    let point = [width * 0.5, height * 0.5];
+    let edge = [if pinned { width } else { 0. }, point[1]];
+    let camera = Camera::new(height * 1.6, 0., 1.);
+    let mut ink = Shape::new()
+        .view_box(width, height)
+        .stroke([point, edge], 4., tint.alpha(0.09))
+        .stroke([point, edge], 1.2, tint.alpha(0.72));
+    let marker = Marker {
+        target: Target::Seed,
+        name: String::new(),
+        point,
+        color: tint,
+        lit: true,
+        label: None,
+    };
+    ink = cluster(ink, &camera, usize::from(pinned), &marker);
+    for radius in [12., 18., 24.] {
+        ink = ring(ink, point, radius, tint.alpha(7. / radius));
+    }
+    ink = dot(ink, point, 15., tint);
+    ink = dot(ink, point, 8., Color::WHITE);
+    rune::el()
+        .size(width, height)
+        .inert()
+        .a11y_hidden()
+        .child(bloom(point, height * 0.48, tint, 0.64))
+        .child(rune::canvas(ink).absolute(0., 0.).size(width, height))
+}
+
 fn distance(a: Point, b: Point) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }

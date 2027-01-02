@@ -6215,7 +6215,12 @@ mod tests {
         runtime.frame(0.75);
         let route = runtime.state.workspace_route();
         assert!(runtime.find("analysis-studio-workspace").is_some());
-        press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.0);
+        // Patterns opens first. Follow the same route to the published finding as the user.
+        assert!(runtime.find("guided-discovery").is_some());
+        press_disclosure(&mut runtime, "analysis-studio-discovery", 1.0);
+        assert!(runtime.find("guided-discovery").is_none());
+        assert!(runtime.find(crate::analysis::ASK_PRODUCT).is_some());
+        press_disclosure(&mut runtime, crate::analysis::ASK_PRODUCT, 1.5);
         assert_eq!(runtime.state.workspace_route(), route);
         assert!(runtime.find("analysis-studio-workspace").is_some());
         assert!(runtime.find("inbox-qa-source-context").is_some());
@@ -6226,7 +6231,7 @@ mod tests {
             .selected_thread()
             .and_then(QaThreadScope::analysis_finding_id)
             .is_some());
-        press_disclosure(&mut runtime, inbox::CLOSE_TOGGLE, 1.5);
+        press_disclosure(&mut runtime, inbox::CLOSE_TOGGLE, 2.0);
         assert_eq!(runtime.state.workspace_route(), route);
         assert!(runtime.find(crate::analysis::ASK_PRODUCT).is_some());
         assert!(runtime.find(COMPOSER).is_none());

@@ -63,6 +63,9 @@ pub struct Session {
     zoom: f32,
     repaint_epoch: u64,
     pinned: Option<String>,
+    threshold: Option<String>,
+    group_pin: Option<String>,
+    group_pair: Option<String>,
     inlay: bool,
     details: bool,
 }
@@ -80,6 +83,9 @@ impl Default for Session {
             zoom: 1.,
             repaint_epoch: 0,
             pinned: None,
+            threshold: None,
+            group_pin: None,
+            group_pair: None,
             inlay: false,
             details: false,
         }
@@ -107,7 +113,7 @@ impl Session {
     /// The explicit source key, if any. Recheck the live scope before using it.
     #[must_use]
     pub fn selected_id(&self) -> Option<&str> {
-        self.inspected.as_deref().or_else(|| {
+        self.inspected.as_deref().or({
             if self.path.custom {
                 self.path.seed.as_deref()
             } else {
@@ -145,6 +151,7 @@ impl Session {
 
     fn edit(&mut self, change: impl FnOnce(&mut Path)) {
         self.remember();
+        self.group_pair = None;
         change(&mut self.path);
         self.inspected = None;
         self.page = 0;
@@ -182,6 +189,7 @@ impl Session {
     }
 
     fn restore(&mut self, visit: Visit) {
+        self.group_pair = None;
         self.path = visit.path;
         self.inspected = visit.inspected;
         self.page = visit.page;

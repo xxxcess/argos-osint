@@ -4,8 +4,14 @@ import json
 import math
 import unittest
 
-from lab_calibration import calibration_summary, fit_auxiliary
-from labs_scenarios import DOMAINS, STOP, WAIT, generate_scenarios
+from lab_calibration import (
+    BinaryModel,
+    ResidualTree,
+    calibration_summary,
+    fit_auxiliary,
+    fit_platt,
+)
+from labs_scenarios import Candidate, DOMAINS, STOP, WAIT, generate_scenarios
 
 
 class AuxiliaryTests(unittest.TestCase):
@@ -42,6 +48,24 @@ class AuxiliaryTests(unittest.TestCase):
             for name in ("stop_raw","stop_calibrated","null_raw","null_calibrated"):
                 self.assertTrue(0<=p[name]<=1 and math.isfinite(p[name]))
 
+    def test_plain_head_ignores_group_ids_and_group_receipts(self):
+        for d in DOMAINS:
+            s = generate_scenarios(d, "heldout", 1, 987)[0]
+            obs = s.new_episode().observe()
+            perturbed = []
+            for c in obs:
+                if c.action_id in (STOP, WAIT):
+                    perturbed.append(c)
+                else:
+                    feats = list(c.features)
+                    feats[9] = 1.0 - feats[9]
+                    feats[10] = 1.0 - feats[10]
+                    perturbed.append(replace(c, features=tuple(feats), group=(c.group + 1) % 4))
+            base_pred = self.models.predict(d, obs, [])
+            pert_pred = self.models.predict(d, tuple(perturbed), [])
+            self.assertEqual(base_pred["plain_raw"], pert_pred["plain_raw"])
+            self.assertEqual(base_pred["plain_calibrated"], pert_pred["plain_calibrated"])
+
     def test_graph_pair_and_serialization(self):
         for d in DOMAINS:
             h=self.report["heads"][d]
@@ -55,8 +79,32 @@ class AuxiliaryTests(unittest.TestCase):
             self.assertEqual(h["null"]["training_rows"],h["stop"]["training_rows"])
             self.assertGreater(h["null"]["training_positive"],0)
             self.assertGreater(h["null"]["training_rows"]-h["null"]["training_positive"],0)
+            for name in ("plain", "graph", "stop", "null"):
+                self.assertGreater(h[name]["l2"], 0.)
+                self.assertGreaterEqual(h[name]["residual_trees"], 0)
         self.assertEqual(self.models.to_dict(),
                          json.loads(json.dumps(self.models.to_dict(),allow_nan=False)))
+
+    def test_residual_tree_binary_model_contract(self):
+        tree = ResidualTree(0, 0.0, 1, 0.0, -0.5, 0.25, 1, 0.0, 0.1, 0.75)
+        model = BinaryModel((0.0, 0.0), (1.0, 1.0), (0.5, -0.5, 0.1), 1.2, -0.1, (tree,))
+        self.assertAlmostEqual(model.logit((-1.0, -1.0)), 0.1 - 0.5 + 0.5 - 0.5)
+        self.assertAlmostEqual(model.logit((1.0, 1.0)), 0.1 + 0.5 - 0.5 + 0.75)
+        payload = model.to_dict()
+        self.assertEqual(len(payload["trees"]), 1)
+        self.assertEqual(payload, json.loads(json.dumps(payload, allow_nan=False)))
+        with self.assertRaisesRegex(ValueError, "wrong auxiliary feature width"):
+            model.logit((0.0,))
+
+    def test_newton_platt_monotonicity_and_calibration(self):
+        pairs = [(-2.5, 0), (-1.2, 0), (-0.4, 0), (0.3, 1), (1.4, 1), (2.2, 1)]
+        a, b = fit_platt(pairs)
+        self.assertGreater(a, 0.)
+        self.assertTrue(math.isfinite(a) and math.isfinite(b))
+        # Constant logits remain finite and strictly positive slope.
+        a_const, b_const = fit_platt([(0.5, 0), (0.5, 1), (0.5, 0)])
+        self.assertGreaterEqual(a_const, 0.001)
+        self.assertTrue(math.isfinite(b_const))
 
     def test_deterministic_refit(self):
         other,report=fit_auxiliary(self.train,self.cal)

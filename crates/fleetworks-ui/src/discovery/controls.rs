@@ -307,7 +307,7 @@ impl<S: 'static> Panel<'_, S> {
                     .min_w(0.)
                     .wrap_anywhere()
             }))
-            .children((!sidebar).then(|| product::legend(self.kit)))
+            .child(product::legend(self.kit))
             .child(rune::row().center().w_full().child(sky::sky(
                 side,
                 scene,
@@ -315,7 +315,6 @@ impl<S: 'static> Panel<'_, S> {
                 s,
                 self.kit,
             )))
-            .children(sidebar.then(|| product::legend(self.kit)))
             .child(
                 strip()
                     .flex_wrap()
@@ -663,7 +662,7 @@ impl<S: 'static> Panel<'_, S> {
         } else {
             width - 32.
         };
-        let side = space.clamp(180., if sidebar { 238. } else { 480. });
+        let side = space.clamp(180., if sidebar { 216. } else { 480. });
         let top = if let Some(bridge) = self.bridge(seed, width) {
             bridge
         } else {

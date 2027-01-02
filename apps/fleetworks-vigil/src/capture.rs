@@ -322,6 +322,35 @@ fn add_guided_samples(state: &mut WatchState) {
     }
 }
 
+// Use real keyboard actions before capturing the synthetic comparison. A
+// missing control must fail the scene rather than yield a second overview.
+fn pin_comparison(state: WatchState) -> Result<WatchState> {
+    let mut rt = Runtime::new(state, view::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let mut time = 0.0;
+    for key in ["patterns-pin", "patterns-mark-1"] {
+        rt.update(|_, tx| {
+            tx.scroll_into_view(key);
+            tx.focus(key, true);
+        });
+        time += 0.1;
+        rt.frame(time);
+        ensure!(rt.find(key).is_some(), "Missing comparison control {key}");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        time += 0.1;
+        rt.frame(time);
+    }
+    ensure!(
+        rt.find("patterns-neighbor-0-0").is_some() && rt.find("patterns-legend").is_some(),
+        "Expected pinned comparison with a neighboring mark and legend"
+    );
+    Ok(std::mem::take(&mut rt.state))
+}
+
 pub fn health_check() -> Result<()> {
     let mut runtime = Runtime::new(
         fixture(Screen::Current),
@@ -378,6 +407,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("tools", Screen::Tools),
         ("studio-discovery", Screen::Patterns),
         ("studio-guided-discovery", Screen::Patterns),
+        ("studio-pinned-comparison", Screen::Patterns),
         ("studio-atlas", Screen::Patterns),
         ("studio-pulse", Screen::Patterns),
         ("studio-frontier", Screen::Patterns),
@@ -420,7 +450,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                     use view::products::Product;
                     add_discovery_fixture(&mut state);
                     state.studio.product = match scene {
-                        "studio-guided-discovery" => {
+                        "studio-guided-discovery" | "studio-pinned-comparison" => {
                             add_guided_samples(&mut state);
                             Product::Discovery
                         }
@@ -429,6 +459,9 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                         "studio-frontier" => Product::Frontier,
                         _ => Product::Synthesis,
                     };
+                    if scene == "studio-pinned-comparison" {
+                        state = pin_comparison(state)?;
+                    }
                 }
                 _ => {}
             }
@@ -789,6 +822,7 @@ mod tests {
         rt.frame(0.1);
         for key in [
             "discovery-explanation",
+            "patterns-legend",
             "discovery-source",
             "discover-restart",
             "watch-filter",
@@ -797,6 +831,7 @@ mod tests {
             assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y));
         }
         let (x, y) = rt.find("discovery-sky").unwrap();
+        assert!(rt.find("patterns-legend").unwrap().1 < y);
         assert!((0.0..640.0).contains(&x));
         assert!((0.0..480.0).contains(&y));
         rt.update(|state, _| state.read_at = Some(Instant::now() - crate::MAX_AGE));

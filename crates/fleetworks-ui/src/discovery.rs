@@ -1,6 +1,7 @@
 //! Local, reversible discovery over the current product's bounded evidence window.
 //! Only the caller can resolve a source ID or open an authorized inspector.
 
+mod caption;
 mod controls;
 mod model;
 mod sky;
@@ -8,6 +9,7 @@ mod sky;
 use rune::{El, Tx};
 use rune_kit::Kit;
 
+pub use self::caption::Evidence;
 use self::controls::Panel;
 use self::model::{Analysis, Destination, Path};
 
@@ -28,6 +30,8 @@ pub struct Observation {
     pub identity: Option<String>,
     /// Comparable measurement within this kind, if one exists.
     pub value: Option<f64>,
+    /// Source semantics for the explanation only. Does not change ranking.
+    pub evidence: Evidence,
 }
 
 #[derive(Clone, Debug)]

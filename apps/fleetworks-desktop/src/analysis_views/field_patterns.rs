@@ -72,6 +72,11 @@ fn fields(profile: &DatasetProfile, pin: &str, coverage: bool) -> Vec<Observatio
                     column.missing, column.distinct_at_least
                 ),
                 value: Some(value as f64),
+                evidence: if coverage {
+                    discovery::Evidence::Present(value)
+                } else {
+                    discovery::Evidence::DistinctMinimum(value)
+                },
                 ..Default::default()
             })
         })

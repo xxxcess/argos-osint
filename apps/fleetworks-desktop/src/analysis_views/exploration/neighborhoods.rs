@@ -3,6 +3,7 @@
 use chrono::DateTime;
 use chrono::NaiveDate;
 use fleetworks_contracts::analysis::AnalysisExploration;
+use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdgeKind;
@@ -42,6 +43,30 @@ fn line_time(label: &str) -> Option<i64> {
     Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis())
 }
 
+// Preserve series and bucket boundaries. Rates, ranges and paired marks
+// need their own explanations, so only describe their group here.
+fn chart_evidence(chart: &ChartData, finding: usize, index: usize) -> Option<discovery::Evidence> {
+    let mark = chart.marks.get(index)?;
+    let kind = chart.kind;
+    let simple = matches!(kind, ChartKind::Line | ChartKind::Bars | ChartKind::Dots);
+    if !simple
+        || mark.bounds.is_some()
+        || mark.comparison.is_some()
+        || mark.denominator.is_some()
+        || chart.unit.contains('%')
+        || chart.unit.to_ascii_lowercase().contains("percent")
+    {
+        return None;
+    }
+    Some(discovery::Evidence::Chart {
+        finding,
+        section: mark.section.clone(),
+        unit: chart.unit.clone(),
+        line: chart.kind == ChartKind::Line,
+        position: mark.position,
+    })
+}
+
 fn sources(snapshot: &AnalysisExploration, pin: &str) -> Vec<Source> {
     let mut result = Vec::new();
     for (index, finding) in stage_findings(snapshot, Phase::Publish) {
@@ -56,6 +81,9 @@ fn sources(snapshot: &AnalysisExploration, pin: &str) -> Vec<Source> {
         let prefix = format!("{pin}-{index}-{:x}", Sha256::digest(bytes));
         let remaining = LIMIT - result.len();
         let mut push = |mark: Option<usize>, label, kind, detail, at_ms, identity, value| {
+            let evidence = mark
+                .and_then(|i| chart_evidence(finding.chart.as_ref()?, index, i))
+                .unwrap_or_default();
             result.push(Source {
                 observation: Observation {
                     id: format!("{prefix}-{}", mark.unwrap_or_default()),
@@ -65,6 +93,7 @@ fn sources(snapshot: &AnalysisExploration, pin: &str) -> Vec<Source> {
                     at_ms,
                     identity,
                     value,
+                    evidence,
                 },
                 finding: index,
                 mark,

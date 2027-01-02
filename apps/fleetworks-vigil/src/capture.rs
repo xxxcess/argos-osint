@@ -787,13 +787,21 @@ mod tests {
         rt.set_system_reduced_motion(true);
         rt.frame(0.0);
         rt.frame(0.1);
-        for key in ["discovery-source", "discover-restart", "watch-filter"] {
+        for key in [
+            "discovery-explanation",
+            "discovery-source",
+            "discover-restart",
+            "watch-filter",
+        ] {
             let (x, y) = rt.find(key).unwrap();
             assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y));
         }
         let (x, y) = rt.find("discovery-sky").unwrap();
         assert!((0.0..640.0).contains(&x));
         assert!((0.0..480.0).contains(&y));
+        rt.update(|state, _| state.read_at = Some(Instant::now() - crate::MAX_AGE));
+        rt.frame(0.2);
+        assert!(rt.find("discovery-explanation").is_none());
     }
 
     #[test]
@@ -823,6 +831,15 @@ mod tests {
                 rt.frame(time);
             };
             assert!(rt.find("guided-discovery").is_some());
+            let caption = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("discovery-explanation"))
+                .expect("missing Patterns explanation");
+            assert!(caption.visible[2] > 0.0 && caption.visible[3] > 0.0);
+            let sentence = caption.text.as_deref().expect("missing explanation text");
+            assert!(!sentence.trim().is_empty());
+            assert_eq!(caption.label.as_deref(), Some(sentence));
             assert!(rt.find("discover-activity").is_none());
             tap(&mut rt, "discover-guide");
             assert!(rt.find("discover-reset").is_some());
@@ -830,6 +847,7 @@ mod tests {
             tap(&mut rt, "watch-filter");
             assert!(rt.find("discover-reset").is_none());
             tap(&mut rt, "watch-atlas");
+            assert!(rt.find("discovery-explanation").is_none());
             assert!(rt.find("watch-edge-25").is_none());
             tap(&mut rt, "watch-edge-21");
             assert!(rt.find("watch-edge-source-21").is_some());
@@ -849,13 +867,16 @@ mod tests {
             assert!(rt.find("watch-synthesis-brief").is_some());
             tap(&mut rt, "watch-guided-discovery");
             assert!(rt.find("guided-discovery").is_some());
+            assert!(rt.find("discovery-explanation").is_some());
             tap(&mut rt, "discovery-source");
             assert!(rt.state.screen == Screen::Investigate);
+            assert!(rt.find("discovery-explanation").is_none());
             let id = rt.state.selected.expect("Missing source selection");
             assert_eq!(rt.state.record(id).unwrap().kind, Kind::Request);
             tap(&mut rt, "watch-back");
             assert!(rt.state.screen == Screen::Patterns);
             assert!(rt.find("guided-discovery").is_some());
+            assert!(rt.find("discovery-explanation").is_some());
             assert!(rt.state.reply.as_ref().unwrap().snapshot.enabled);
             assert!(!rt.state.pending);
             assert!(rt.state.confirmation.is_none());

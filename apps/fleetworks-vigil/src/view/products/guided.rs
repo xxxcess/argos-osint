@@ -71,6 +71,7 @@ fn observation(record: &Record) -> Observation {
         at_ms: i64::try_from(record.at_ms).ok().filter(|ms| *ms > 0),
         identity,
         value,
+        evidence: discovery::Evidence::Vigil,
     }
 }
 

@@ -2360,16 +2360,33 @@ mod tests {
         }
     }
 
+    fn assert_visible_pattern_explanation(view: &mut rune::Runtime<State>) {
+        const KEY: &str = "discovery-explanation";
+        view.update(|_, tx| tx.scroll_into_view(KEY));
+        view.frame(0.5);
+        let caption = view
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(KEY) && !element.exiting)
+            .expect("missing Patterns explanation");
+        assert!(caption.visible[2] > 0.0 && caption.visible[3] > 0.0);
+        let sentence = caption.text.as_deref().expect("missing explanation text");
+        assert!(!sentence.trim().is_empty());
+        assert_eq!(caption.label.as_deref(), Some(sentence));
+    }
+
     #[test]
     fn csv_field_patterns_bind_the_guide_to_the_current_profile_only() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("profile", size);
             assert!(view.find("discovery-sky").is_some());
+            assert_visible_pattern_explanation(&mut view);
             assert!(view.find("discover-activity").is_none());
             press(&mut view, "discover-guide");
             press(&mut view, "discovery-source");
             assert!(view.find("analysis-guide-present").is_some());
             assert!(view.find("discovery-sky").is_none());
+            assert!(view.find("discovery-explanation").is_none());
             let selected = view.state.analysis.guide_field;
             press(&mut view, "analysis-guide-back");
             assert!(view.find("discover-reset").is_some());
@@ -2384,15 +2401,18 @@ mod tests {
             });
             view.frame(1.0);
             assert!(view.find("discovery-sky").is_some());
+            assert!(view.find("discovery-explanation").is_some());
             assert!(view.find("discover-reset").is_none());
             assert!(view.state.analysis.last_request.is_none());
             view.update(|state, _| state.registration.context = None);
             view.frame(1.5);
             assert!(view.find("discovery-sky").is_none());
+            assert!(view.find("discovery-explanation").is_none());
         }
         for scene in ["profiling", "actors-profile"] {
             let view = runtime(scene, (640.0, 480.0));
             assert!(view.find("discovery-sky").is_none());
+            assert!(view.find("discovery-explanation").is_none());
         }
     }
 
@@ -3890,10 +3910,13 @@ mod tests {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("studio-delivery", size);
             assert!(view.find("guided-discovery").is_some());
+            assert_visible_pattern_explanation(&mut view);
             press(&mut view, "analysis-studio-discovery");
             assert!(view.find("guided-discovery").is_none());
+            assert!(view.find("discovery-explanation").is_none());
             press(&mut view, "analysis-studio-discovery");
             assert!(view.find("guided-discovery").is_some());
+            assert!(view.find("discovery-explanation").is_some());
             press(&mut view, "discover-guide");
             assert!(view.find("discover-reset").is_some());
             assert!(view.find("discover-activity").is_none());
@@ -3926,6 +3949,7 @@ mod tests {
             });
             view.frame(1.5);
             assert!(view.find("guided-discovery").is_none());
+            assert!(view.find("discovery-explanation").is_none());
         }
     }
 

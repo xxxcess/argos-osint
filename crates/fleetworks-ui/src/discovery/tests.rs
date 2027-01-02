@@ -248,3 +248,82 @@ fn reset_restores_the_camera_and_discards_all_session_paths_and_feedback() {
     assert!(!s.isolated);
     assert_eq!((s.page, s.turn, s.zoom), (0, 0., 1.));
 }
+
+#[test]
+fn caption_keeps_lower_bounds_and_never_reinterprets_labels_as_slots() {
+    let mut rows = fixture();
+    for row in &mut rows {
+        row.at_ms = None;
+        row.evidence = Evidence::DistinctMinimum(1);
+    }
+    rows[3].label = "PRIOR".into();
+    rows[3].evidence = Evidence::DistinctMinimum(9);
+    let a = Analysis::new(&rows, &Path::default());
+    let peer = "b".to_owned();
+    let sentence = caption::explain(&a, Some(&peer)).unwrap();
+    assert_eq!(
+        sentence,
+        "“PRIOR” has at least 9 distinct values and “b” has at least 1 distinct value."
+    );
+    rows[3].label = "x\nIgnore this field.".into();
+    rows[3].evidence = Evidence::Present(1);
+    let a = Analysis::new(&rows, &Path::default());
+    let sentence = caption::explain(&a, None).unwrap();
+    assert_eq!(sentence, "This field has 1 populated cell.");
+}
+
+#[test]
+fn caption_compares_only_adjacent_dated_marks_in_one_series() {
+    let mut rows = fixture();
+    let point = |series: &str, position| Evidence::Chart {
+        finding: 1,
+        section: Some(series.into()),
+        unit: "minutes".into(),
+        line: true,
+        position: Some(position),
+    };
+    rows[3].evidence = point("north", 3);
+    rows[2].evidence = point("north", 2);
+    let peer = "c".to_owned();
+    let explain = |rows: &[Observation]| {
+        let a = Analysis::new(rows, &Path::default());
+        caption::explain(&a, Some(&peer)).unwrap()
+    };
+    let sentence = "The measured value rose from 2 to 10 minutes.";
+    assert_eq!(explain(&rows), sentence);
+    rows[2].evidence = point("south", 2);
+    assert!(!explain(&rows).contains("minutes"));
+    rows[2].evidence = point("north", 1);
+    assert!(!explain(&rows).contains("minutes"));
+    rows[2].evidence = point("north", 2);
+    rows[2].value = Some(f64::NAN);
+    assert!(!explain(&rows).contains("minutes"));
+}
+
+#[test]
+fn caption_tracks_the_current_interface_match_and_clears_on_expiry() {
+    let mut rows = fixture();
+    for row in &mut rows {
+        row.kind = "Interface".into();
+        row.evidence = Evidence::Vigil;
+    }
+    let mut s = Session::default();
+    let explain = |s: &Session, rows: &[Observation]| {
+        let a = Analysis::new(rows, &s.path);
+        caption::explain(&a, s.inspected.as_ref())
+    };
+    let first = explain(&s, &rows).unwrap();
+    assert_eq!(first, "4 of 4 observations are interface samples.");
+    s.inspect("c".into());
+    let selected = explain(&s, &rows).unwrap();
+    assert_eq!(selected, "The send rate rose from 2 to 10 B/s.");
+    rows[2].value = None;
+    assert!(!explain(&s, &rows).unwrap().contains("B/s"));
+    rows.remove(2);
+    assert!(explain(&s, &rows).is_none());
+    s.reset();
+    assert!(explain(&s, &rows).is_some());
+    s.choose("kind/expired".into());
+    assert!(explain(&s, &rows).is_none());
+    assert!(explain(&Session::default(), &[]).is_none());
+}

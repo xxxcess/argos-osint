@@ -149,6 +149,11 @@ def selections(args, root):
     expected = mapping(args.script_expect_key, label="--script-expect-key")
     if any(scene not in scripts or len(key) > 256 or any(character.isspace() for character in key) for scene, key in expected.items()):
         raise ValueError("Script key expectations need a selected scripted scene and bounded key")
+    # The Studio preview covers the transition from profiling to explorable fields.
+    # Keep scripts tied to explicit selections and count the extra baselines below.
+    if (args.agent and "analysis-profiling" in scenes and "analysis-studio-related" in scenes
+            and "analysis-profile" not in scenes):
+        scenes.append("analysis-profile")
     profiles = parse_profiles(args.size, args.scale)
     # Studio's source chat mounts in the dock after the initial workspace layout.
     settled = {"analysis-studio-assistant": 0.45}

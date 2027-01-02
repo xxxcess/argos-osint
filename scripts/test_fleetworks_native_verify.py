@@ -100,6 +100,22 @@ class ProductCaptureTests(unittest.TestCase):
 
 
 class NativeSelectionTests(unittest.TestCase):
+    def test_studio_agent_preview_pairs_running_and_completed_profiles_once_per_size(self):
+        pending = ("--scene", "analysis-profiling")
+        related = ("--scene", "analysis-studio-related")
+        complete = ("--scene", "analysis-profile")
+        for explicit in ((), complete):
+            args = options("--agent", *pending, *related, *explicit, "--size", "640x480", "--size", "1280x800")
+            scenes, cases = native.selections(args, Path.cwd())
+            self.assertEqual(scenes, [pending[1], related[1], complete[1]])
+            self.assertEqual([(c["scene"], c["size"]) for c in cases],
+                             [(scene, size) for scene in scenes for size in ("640x480", "1280x800")])
+        for flags in (("--agent", *pending), ("--agent", *related), (*pending, *related)):
+            scenes, _ = native.selections(options(*flags), Path.cwd())
+            self.assertNotIn(complete[1], scenes)
+        with mock.patch.object(native, "MAX_CASES", 2), self.assertRaisesRegex(ValueError, "captures"):
+            native.selections(options("--agent", *pending, *related), Path.cwd())
+
     def test_studio_assistant_defaults_to_settled_layout_with_first_frame_override(self):
         scenes = ("--scene", "analysis-studio-assistant", "--scene", "analysis-studio-delivery")
         _, cases = native.selections(options(*scenes), Path.cwd())

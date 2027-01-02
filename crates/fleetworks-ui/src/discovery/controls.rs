@@ -6,7 +6,7 @@ use rune::{El, Key, Mods, Tx};
 use rune_kit::Kit;
 
 use super::model::{Analysis, Group, Hit, Path, Sample};
-use super::{sky, Access, Session};
+use super::{caption, sky, Access, Session};
 use crate::theme;
 
 const FACETS: [&str; 3] = ["Timing", "Shared ID", "Volume"];
@@ -279,6 +279,14 @@ impl<S: 'static> Panel<'_, S> {
             .collect();
         let mut panel = card()
             .children((!sidebar).then(|| self.navigation()))
+            .children(caption::explain(a, s.inspected.as_ref()).map(|sentence| {
+                self.title(sentence.clone())
+                    .key("discovery-explanation")
+                    .label(sentence)
+                    .w_full()
+                    .min_w(0.)
+                    .wrap_anywhere()
+            }))
             .child(rune::row().center().w_full().child(sky::sky(
                 side,
                 nodes,

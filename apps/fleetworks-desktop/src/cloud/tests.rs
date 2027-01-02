@@ -37,6 +37,34 @@ fn bulk_work_preserves_observations_and_limits_visual_backlog() {
 }
 
 #[test]
+fn job_revocation_removes_messages_motion_and_selection_only_for_jobs() {
+    let mut c = Cloud::default();
+    c.record(Source::Vigil, Signal::Warning, "Review", 1, 0.);
+    c.record(Source::Jobs, Signal::Verified, "Job completed", 1, 0.);
+    c.advance(0., true);
+    c.selected = c.events.back().copied();
+    c.expanded = Some(Source::Jobs);
+    c.narrative.active = c.narrative.messages.back().copied();
+    c.record(Source::Jobs, Signal::Process, "Job running", 1, 1.);
+    c.advance(1.11, true);
+    c.record(Source::Jobs, Signal::Waiting, "Job waiting", 1, 1.12);
+    c.clear_jobs();
+    assert_eq!(c.event_labels(), vec!["Review"]);
+    assert!(c.selected.is_none() && c.expanded.is_none());
+    assert!(c.narrative.active.is_none());
+    assert_eq!(c.narrative.messages.len(), 1);
+    assert_eq!(c.narrative.messages[0].last.source, Source::Vigil);
+    let lane = &c.lanes[Source::Jobs as usize];
+    assert!(lane.pulse.is_none() && lane.pending.is_empty());
+    assert_eq!(c.arrivals.len(), 1);
+    assert_eq!(c.arrivals[0].event.source, Source::Vigil);
+
+    // A later grant cannot group new activity with a previously pending job.
+    c.record(Source::Jobs, Signal::Verified, "Job completed", 1, 2.);
+    assert_eq!(c.narrative.messages.back().unwrap().count, 1);
+}
+
+#[test]
 fn dormant_reduced_and_unfocused_clouds_have_no_animation_deadline() {
     let mut c = Cloud::default();
     assert_eq!(c.advance(0., true), (false, None));

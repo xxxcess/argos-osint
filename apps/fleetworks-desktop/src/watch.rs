@@ -18,6 +18,11 @@ use crate::workspace_navigation::WorkspaceRoute;
 
 const REFRESH_SECONDS: f64 = 5.0;
 
+enum StatusReporter {
+    Studio,
+    Bridge,
+}
+
 #[derive(Default)]
 pub(crate) struct WatchState {
     bridge: Option<bridge::Broker>,
@@ -30,7 +35,7 @@ pub(crate) struct WatchState {
     request: Option<RequestTask>,
     status_monitoring_at: Option<Instant>,
     status_shown: bool,
-    status_monitoring: bool,
+    status_reporter: Option<StatusReporter>,
     status_newest_id: u64,
 }
 
@@ -209,18 +214,21 @@ impl State {
     fn clear_watch_status(&mut self) {
         self.watch.status_monitoring_at = None;
         self.watch.status_shown = false;
-        self.watch.status_monitoring = false;
+        self.watch.status_reporter = None;
     }
 
     // Only project confirmed status counts already returned to Studio. Never
     // infer running state from retained rows or copy raw subjects/details.
     fn observe_watch_status(&mut self, snapshot: &Snapshot) {
         let now = Instant::now();
-        let bridge_active = self.watch.bridge_monitoring(now);
+        self.project_watch_status(snapshot, now, self.watch.bridge_monitoring(now));
+    }
+
+    fn project_watch_status(&mut self, snapshot: &Snapshot, now: Instant, bridge_active: bool) {
         if !snapshot.enabled {
-            self.watch.status_monitoring_at = None;
-            self.watch.status_shown = false;
-            if std::mem::take(&mut self.watch.status_monitoring) && !bridge_active {
+            let studio = matches!(self.watch.status_reporter, Some(StatusReporter::Studio));
+            self.clear_watch_status();
+            if studio && !bridge_active {
                 self.cloud.record(
                     Source::Vigil,
                     Signal::Verified,
@@ -233,8 +241,12 @@ impl State {
         }
         self.watch.status_monitoring_at = Some(now);
         self.watch.status_shown = true;
-        let started = !std::mem::replace(&mut self.watch.status_monitoring, true);
-        if started && !bridge_active {
+        // A broker clears its heartbeat before Studio sees the disabled snapshot.
+        // Keep its ownership through that gap so only its trace reports the stop.
+        if bridge_active {
+            self.watch.status_reporter = Some(StatusReporter::Bridge);
+        } else if self.watch.status_reporter.is_none() {
+            self.watch.status_reporter = Some(StatusReporter::Studio);
             self.cloud.record(
                 Source::Vigil,
                 Signal::Process,
@@ -288,6 +300,30 @@ mod status_sync_tests {
             detail: "private-detail".into(),
             ..Observation::default()
         }
+    }
+
+    #[test]
+    fn studio_does_not_repeat_a_broker_stop_after_the_heartbeat_clears() {
+        let mut state = crate::tests::registered_fixture();
+        let now = Instant::now();
+        let active = Snapshot {
+            enabled: true,
+            ..Snapshot::default()
+        };
+        let stopped = Snapshot::default();
+        state.project_watch_status(&active, now, true);
+        state.project_watch_status(&active, now, false);
+        state.project_watch_status(&stopped, now, false);
+        assert!(state.cloud.event_labels().is_empty());
+
+        // A subsequent Studio-only session still emits both transitions once.
+        state.project_watch_status(&active, now, false);
+        state.project_watch_status(&stopped, now, false);
+        state.project_watch_status(&stopped, now, false);
+        assert_eq!(
+            state.cloud.event_labels(),
+            vec!["Monitoring started", "Monitoring stopped"]
+        );
     }
 
     #[test]

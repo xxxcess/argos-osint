@@ -270,6 +270,25 @@ impl Cloud {
         };
     }
 
+    pub(crate) fn clear_jobs(&mut self) {
+        // Removing history alone leaves linked messages and in-flight pulses visible.
+        for event in &self.events {
+            if event.source == Source::Jobs {
+                self.narrative.expire(event.id);
+            }
+        }
+        self.events.retain(|e| e.source != Source::Jobs);
+        self.lanes[Source::Jobs as usize] = Lane::default();
+        self.arrivals.retain(|a| a.event.source != Source::Jobs);
+        if self.selected.is_some_and(|e| e.source == Source::Jobs) {
+            self.reset_selection();
+        }
+        if self.expanded == Some(Source::Jobs) {
+            self.expanded = None;
+        }
+        self.dirty = true;
+    }
+
     fn reset_selection(&mut self) {
         self.narrative.active = None;
         self.selected = None;

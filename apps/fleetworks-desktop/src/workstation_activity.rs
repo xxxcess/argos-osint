@@ -570,8 +570,11 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, mut tx: Option<&mut Tx>) -> 
         .as_ref()
         .is_none_or(|scope| !scope.matches(state));
     if scope_changed {
+        let jobs = can_read_jobs(state);
         if authority_changed {
             state.cloud.clear();
+        } else if !jobs {
+            state.cloud.clear_jobs();
         }
         let inbox_watermark = state.workstation_activity.inbox_watermark;
         state.workstation_activity = ActivityState {
@@ -579,7 +582,7 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, mut tx: Option<&mut Tx>) -> 
                 origin: state.origin_revision(),
                 connection: state.connection.epoch,
                 context: state.registration.context.clone(),
-                jobs: can_read_jobs(state),
+                jobs,
                 assistant: can_read_assistant(state),
                 health: state.permission(Permission::ReadBackend),
             }),
@@ -1222,7 +1225,16 @@ mod cloud_scope_tests {
         );
         assert_eq!(state.cloud.event_count(), 1);
 
-        // Secondary permission flips reset workstation_activity without clearing Cloud.
+        assert!(can_read_jobs(&state));
+        state.cloud.record(
+            crate::cloud::Source::Jobs,
+            crate::cloud::Signal::Verified,
+            "Job completed",
+            1,
+            2.0,
+        );
+
+        // A backend permission change preserves both authorized streams.
         state
             .connection
             .capabilities
@@ -1235,8 +1247,9 @@ mod cloud_scope_tests {
             DateTime::from_timestamp(1_786_800_001, 0).expect("t1"),
             None,
         );
-        assert_eq!(state.cloud.event_count(), 1);
+        assert_eq!(state.cloud.event_count(), 2);
 
+        // Losing job access removes only the job stream.
         state
             .connection
             .capabilities
@@ -1250,6 +1263,7 @@ mod cloud_scope_tests {
             None,
         );
         assert_eq!(state.cloud.event_count(), 1);
+        assert_eq!(state.cloud.event_labels(), vec!["New warnings"]);
 
         // Origin revision change clears Cloud.
         state.origin_revision = state.origin_revision.wrapping_add(1);

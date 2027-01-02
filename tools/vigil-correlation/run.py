@@ -89,19 +89,24 @@ def train(arm,seed,training,epochs):
     neg=int(em.sum())-pos
     positive_weight=torch.tensor(float(min(12,max(1,neg/max(1,pos)))),dtype=torch.float32)
     rng=np.random.default_rng(seed+831000)
-    optimizer=torch.optim.AdamW(model.parameters(),lr=.002,weight_decay=.0001)
+    optimizer=torch.optim.AdamW(model.parameters(),lr=.005,weight_decay=.01)
+    total_updates=epochs*((n+BATCH-1)//BATCH)
+    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=max(1,total_updates),eta_min=.0003)
+    swa_epochs=min(3,epochs)
+    swa_state=None
+    swa_n=0
     updates=0
     begun=time.perf_counter()
     losses=[]
     model.train()
-    for _ in range(epochs):
+    for ep in range(epochs):
         epoch=[]
         order=rng.permutation(n)
         for i in range(0,n,BATCH):
             ids=torch.from_numpy(order[i:i+BATCH])
             mask=dt['present'][ids]
             out=model(dt['x'][ids],dt['adj'][ids],mask)
-            primary=nf.cross_entropy(out['logits'],dt['y'][ids].long(),weight=weights)
+            primary=nf.cross_entropy(out['logits'],dt['y'][ids].long(),weight=weights,label_smoothing=.03)
             loss=primary
             if arm=="E":
                 dm=dt['domain_mask'][ids].bool()
@@ -115,9 +120,20 @@ def train(arm,seed,training,epochs):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(),5.,error_if_nonfinite=True)
             optimizer.step()
+            scheduler.step()
             updates+=1
             epoch.append(float(primary.detach()))
         losses.append(round(float(np.mean(epoch)),5))
+        if swa_epochs>0 and ep>=epochs-swa_epochs:
+            if swa_state is None:
+                swa_state={k:v.detach().clone() for k,v in model.state_dict().items()}
+                swa_n=1
+            else:
+                swa_n+=1
+                for k,v in model.state_dict().items():
+                    swa_state[k]+=(v.detach()-swa_state[k])/swa_n
+    if swa_state is not None:
+        model.load_state_dict(swa_state)
     return model,dict(width=width,parameters=params,weight_bytes=params*4,train_seconds=round(time.perf_counter()-begun,3),updates=updates,train_primary_loss=losses)
 
 @torch.inference_mode()

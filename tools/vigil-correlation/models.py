@@ -13,36 +13,44 @@ from torch import nn
 
 
 class RelationalFrameEncoder(nn.Module):
-    """One relation-specific mean-message layer, shared across time and nodes."""
+    """Two-hop shared-weight relational encoder with coverage-aware masked pooling."""
 
     def __init__(self, features, relations, hidden):
         super().__init__()
         self.relations = relations
         self.hidden = hidden
         self.project = nn.Linear(features, hidden)
+        self.proj_norm = nn.LayerNorm(hidden)
         self.root = nn.Linear(hidden, hidden)
         # Concatenation before this projection gives each relation its own
         # learned transformation; the linear output sums relation messages.
         self.relation = nn.Linear(relations * hidden, hidden, bias=False)
         self.normal = nn.LayerNorm(hidden)
-        self.frame = nn.Linear(2 * hidden, hidden)
+        self.hop_scale = nn.Parameter(torch.tensor(0.5))
+        # Node mean + max + observed node fraction (1 scalar, permutation-invariant).
+        self.frame = nn.Linear(2 * hidden + 1, hidden)
         self.act = nn.GELU()
+
+    def _mp_step(self, node, weight, valid_node):
+        message = torch.matmul(weight, node.unsqueeze(2))
+        message = message.transpose(2, 3).flatten(3)
+        delta = self.act(self.root(node) + self.relation(message))
+        updated = self.normal(node + self.hop_scale * delta)
+        return torch.where(valid_node, updated, 0.0)
 
     def forward(self, x, adj, present):
         valid_node = present.unsqueeze(-1)
         # A missing observation is not a zero-valued measurement. Ignore even
         # stale payload or edge values if either endpoint was not observed.
-        node = self.act(self.project(torch.where(valid_node, x, 0.0)))
+        node = self.act(self.proj_norm(self.project(torch.where(valid_node, x, 0.0))))
         node = torch.where(valid_node, node, 0.0)
         valid_pair = present.unsqueeze(-1) & present.unsqueeze(-2)
         weight = torch.where(valid_pair.unsqueeze(2), adj, 0.0)
         weight = weight / weight.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        message = torch.matmul(weight, node.unsqueeze(2))
-        message = message.transpose(2, 3).flatten(3)
-        updated = self.act(
-            self.normal(node + self.root(node) + self.relation(message))
-        )
-        return torch.where(valid_node, updated, 0.0)
+        # Two shared-weight relational hops let file <-> actor <-> network interact in one frame.
+        node = self._mp_step(node, weight, valid_node)
+        node = self._mp_step(node, weight, valid_node)
+        return node
 
     def pool(self, updated, present):
         valid_node = present.unsqueeze(-1)
@@ -52,7 +60,8 @@ class RelationalFrameEncoder(nn.Module):
         max_value = updated.masked_fill(~valid_node, torch.finfo(updated.dtype).min)
         maximum = max_value.amax(dim=-2)
         maximum = torch.where(frame_present.unsqueeze(-1), maximum, 0.0)
-        frame = self.act(self.frame(torch.cat([mean, maximum], dim=-1)))
+        node_frac = present.to(updated.dtype).mean(dim=-1, keepdim=True)
+        frame = self.act(self.frame(torch.cat([mean, maximum, node_frac], dim=-1)))
         frame = torch.where(frame_present.unsqueeze(-1), frame, 0.0)
         return frame, frame_present
 
@@ -62,8 +71,15 @@ def masked_mean(values, valid):
     return safe_values.sum(dim=1) / valid.sum(dim=1, keepdim=True).clamp_min(1)
 
 
+def masked_max(values, valid):
+    any_valid = valid.any(dim=1, keepdim=True)
+    filled = values.masked_fill(~valid.unsqueeze(-1), torch.finfo(values.dtype).min)
+    maximum = filled.amax(dim=1)
+    return torch.where(any_valid, maximum, 0.0)
+
+
 class Model(nn.Module):
-    """B: R-GNN; C: R-GNN+GRU; D: C+attention; E: D+auxiliary heads.
+    """B: 2-hop R-GNN; C: R-GNN+GRU+entity readout; D: C+4-head attention; E: D+aux heads.
 
     `forward(x, adj, present)` returns `logits` for all six primary classes.
     E additionally returns logits `domains` [B,2] and `evidence` [B,T,N].
@@ -84,20 +100,33 @@ class Model(nn.Module):
         self.graph = RelationalFrameEncoder(features, relations, hidden)
         if self.arm in ("C", "D", "E"):
             self.gru = nn.GRUCell(hidden, hidden)
+            # Persistent per-entity trajectory readout: [final, peak, mean, coverage_frac].
+            self.entity_fuse = nn.Linear(3 * hidden + 1, hidden)
         if self.arm in ("D", "E"):
-            self.attention = nn.Linear(hidden, 1)
-        self.fuse = nn.Sequential(nn.Linear(hidden, hidden), nn.GELU())
+            self.n_heads = 4
+            self.attention = nn.Linear(hidden, self.n_heads)
+            self.attn_proj = nn.Linear(self.n_heads * hidden, hidden)
+        fuse_in = (
+            5 * hidden if self.arm in ("D", "E")
+            else 4 * hidden if self.arm == "C"
+            else 2 * hidden
+        )
+        self.fuse = nn.Sequential(
+            nn.Linear(fuse_in, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+        )
         self.classify = nn.Linear(hidden, 6)
         # Keep shared D/E construction order identical for paired seeds.
         if self.arm == "E":
             self.domain_head = nn.Linear(hidden, 2)
             self.evidence_head = nn.Sequential(
-                nn.Linear(hidden * 2, hidden), nn.GELU(), nn.Linear(hidden, 1)
+                nn.Linear(hidden * 3, hidden), nn.GELU(), nn.Linear(hidden, 1)
             )
 
     def _temporal_states(self, node, present):
         if self.arm == "B":
-            return node
+            return node, None
         batch, steps, nodes, width = node.shape
         state = node.new_zeros(batch * nodes, width)
         history = []
@@ -112,28 +141,56 @@ class Model(nn.Module):
             state = torch.where(step_valid, updated, state)
             visible = torch.where(step_valid, state, 0.0)
             history.append(visible.reshape(batch, nodes, width))
-        return torch.stack(history, dim=1)
+        return torch.stack(history, dim=1), state.reshape(batch, nodes, width)
+
+    def _entity_pool(self, temporal, final_state, present):
+        ever = present.any(dim=1)
+        ever_u = ever.unsqueeze(-1)
+        final_masked = torch.where(ever_u, final_state, 0.0)
+        obs_count = present.sum(dim=1).clamp_min(1).unsqueeze(-1).to(temporal.dtype)
+        mean_entity = torch.where(ever_u, temporal.sum(dim=1) / obs_count, 0.0)
+        filled = temporal.masked_fill(~present.unsqueeze(-1), torch.finfo(temporal.dtype).min)
+        peak_entity = torch.where(ever_u, filled.amax(dim=1), 0.0)
+        obs_frac = present.to(temporal.dtype).mean(dim=1).unsqueeze(-1)
+        ent = self.graph.act(
+            self.entity_fuse(torch.cat([final_masked, peak_entity, mean_entity, obs_frac], dim=-1))
+        )
+        ent = torch.where(ever_u, ent, 0.0)
+        cnt = ever.sum(dim=-1, keepdim=True).clamp_min(1)
+        ent_mean = ent.sum(dim=-2) / cnt
+        ent_max = ent.masked_fill(~ever_u, torch.finfo(ent.dtype).min).amax(dim=-2)
+        ent_max = torch.where(ever.any(dim=-1, keepdim=True), ent_max, 0.0)
+        return ent_mean, ent_max, final_masked
 
     def forward(self, x, adj, present):
         present = present.bool()
         node = self.graph(x, adj, present)
-        temporal = self._temporal_states(node, present)
+        temporal, final_state = self._temporal_states(node, present)
         states, valid = self.graph.pool(temporal, present)
+        t_mean = masked_mean(states, valid)
+        t_max = masked_max(states, valid)
         if self.arm in ("D", "E"):
-            # A finite sentinel plus explicit masking makes all-invalid input
-            # produce zero pooled features rather than softmax(-inf) NaNs.
-            score = self.attention(states).squeeze(-1)
-            score = score.masked_fill(~valid, torch.finfo(score.dtype).min)
-            weight = score.softmax(dim=1) * valid.to(states.dtype)
+            # Finite sentinel plus explicit masking keeps all-invalid input finite.
+            score = self.attention(states)
+            score = score.masked_fill(~valid.unsqueeze(-1), torch.finfo(score.dtype).min)
+            weight = score.softmax(dim=1) * valid.unsqueeze(-1).to(states.dtype)
             weight = weight / weight.sum(dim=1, keepdim=True).clamp_min(1e-8)
-            pooled = torch.sum(states * weight.unsqueeze(-1), dim=1)
+            heads = torch.einsum("btk,bth->bkh", weight, states).flatten(1)
+            t_attn = self.graph.act(self.attn_proj(heads))
+            ent_mean, ent_max, final_masked = self._entity_pool(temporal, final_state, present)
+            combined = torch.cat([t_attn, t_mean, t_max, ent_mean, ent_max], dim=-1)
+        elif self.arm == "C":
+            ent_mean, ent_max, final_masked = self._entity_pool(temporal, final_state, present)
+            combined = torch.cat([t_mean, t_max, ent_mean, ent_max], dim=-1)
         else:
-            pooled = masked_mean(states, valid)
-        representation = self.fuse(pooled)
+            final_masked = None
+            combined = torch.cat([t_mean, t_max], dim=-1)
+        representation = self.fuse(combined)
         result = {"logits": self.classify(representation)}
         if self.arm == "E":
             result["domains"] = self.domain_head(representation)
-            evidence = self.evidence_head(torch.cat([node, temporal], dim=-1)).squeeze(-1)
+            final_bc = final_masked.unsqueeze(1).expand_as(temporal)
+            evidence = self.evidence_head(torch.cat([node, temporal, final_bc], dim=-1)).squeeze(-1)
             result["evidence"] = evidence.masked_fill(~present.bool(), 0.0)
         return result
 

@@ -215,7 +215,7 @@ struct Score {
     largest_field: usize,
 }
 
-fn partition_order(rows: &[AnalysisRow]) -> Vec<&AnalysisRow> {
+pub(super) fn partition_order(rows: &[AnalysisRow]) -> Vec<&AnalysisRow> {
     let mut ordered: Vec<_> = rows.iter().collect();
     ordered.sort_by_cached_key(|row| {
         let mut hash = Sha256::new();

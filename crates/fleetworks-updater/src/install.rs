@@ -421,6 +421,8 @@ mod tests {
         let lock = File::create(temp.path().join("running.lock"))?;
         lock.lock_shared()?;
         assert!(exclusive(temp.path()).is_err());
+        // A concurrent subprocess may briefly inherit the descriptor until exec.
+        lock.unlock()?;
         drop(lock);
         let _guard = exclusive(temp.path())?;
         assert!(health(Path::new("/usr/bin/false")).is_err());

@@ -620,20 +620,21 @@ impl FullSource {
             }
             _ => {}
         }
-        if stage == Stage::Analyze && learned_lens(lens) {
-            findings.extend(learned_rows.and_then(|rows| self.learned_finding(lens, rows)));
+        let eligible = stage == Stage::Analyze && learned_lens(lens);
+        if let Some(rows) = learned_rows.filter(|_| eligible) {
+            self.append_local(lens, rows, &mut findings);
         }
         Ok(findings)
     }
 
-    fn learned_finding(&self, lens: Lens, rows: &[AnalysisRow]) -> Option<Finding> {
+    fn append_local(&self, lens: Lens, rows: &[AnalysisRow], findings: &mut Vec<Finding>) {
         if rows.len() as u64 != self.rows
             || self
                 .dataset
                 .row_count
                 .is_some_and(|total| total != self.rows)
         {
-            return None;
+            return;
         }
         let source = Source {
             scope: &self.scope,
@@ -642,7 +643,11 @@ impl FullSource {
             total_rows: Some(self.rows),
             fields: self.columns.iter().map(|(index, _)| *index).collect(),
         };
-        super::learned_finding(lens, &source)
+        findings.extend(super::learned_finding(lens, &source));
+        #[cfg(feature = "nlp")]
+        if lens == Lens::Sentinel {
+            findings.extend(super::data_vision::analyze(&source));
+        }
     }
 
     fn compute(&self, stage: Stage, lens: Lens) -> Result<Finding, &'static str> {

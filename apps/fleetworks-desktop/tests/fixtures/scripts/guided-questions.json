@@ -1,7 +1,8 @@
 {
   "events": [
-    {"t": 0.05, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -900, "dur": 0.13},
-    {"t": 0.4, "type": "click", "key": "analysis-studio-questions"},
-    {"t": 0.78, "type": "scroll", "key": "analysis-exploration-scroll", "dy": 46, "dur": 0.1}
+    {"t": 0.05, "type": "click", "key": "analysis-studio-discovery"},
+    {"t": 0.38, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -900, "dur": 0.13},
+    {"t": 0.62, "type": "click", "key": "analysis-studio-questions"},
+    {"t": 0.96, "type": "scroll", "key": "analysis-exploration-scroll", "dy": 46, "dur": 0.1}
   ]
 }

@@ -601,10 +601,11 @@ impl<S: 'static> Panel<'_, S> {
         };
         let sidebar = medium && !wide;
         let guide = self.neighborhoods();
-        let mut center = rune::col()
-            .gap(8.)
-            .min_w(0.)
-            .child(self.cloud(side.clamp(180., 480.), seed, sidebar));
+        let mut center =
+            rune::col()
+                .gap(8.)
+                .min_w(0.)
+                .child(self.cloud(side.clamp(180., 480.), seed, sidebar));
         if self.session.path.custom {
             center = center.child(self.comparison());
         }

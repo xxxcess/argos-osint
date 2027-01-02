@@ -7,7 +7,8 @@ import torch
 from controlled_rank_protocol import cases
 from labs_scenarios import DOMAINS, STOP, WAIT, generate_scenarios
 from two_labs_adapters import (
-    CalibratedSetAdapter, CalibratedSetEnsemble, fit_calibrated_adapter, prepare_step
+    CalibratedSetAdapter, CalibratedSetEnsemble, fit_calibrated_adapter,
+    pairwise_rank_loss, prepare_step,
 )
 from two_labs_controlled import (
     SPECS, fit_rank, public_rank, rollout, training_trajectories, systematic_traces,
@@ -34,6 +35,47 @@ class ControlledRankTests(unittest.TestCase):
             self.assertTrue(torch.allclose(combined,members[0].combine_logits(action,hit,inp[0],inp[1])))
         self.assertEqual(len(state),3)
 
+    def test_zero_gated_backbone_residual_invariance_and_gradients(self):
+        torch.manual_seed(7)
+        model = CalibratedSetAdapter(use_backbone=True).eval()
+        candidates = cases("train", 992, 1)[0].new_episode().observe()
+        feats_zero, legal, fb = prepare_step(candidates, [], None)
+        feats_alt = feats_zero.clone()
+        feats_alt[:len(candidates), -2] = 0.85
+        feats_alt[:len(candidates), -1] = 1.0
+        with torch.inference_mode():
+            act0, hit0, _ = model.raw_scores(feats_zero.unsqueeze(0), legal.unsqueeze(0), fb.unsqueeze(0), 1)
+            act1, hit1, _ = model.raw_scores(feats_alt.unsqueeze(0), legal.unsqueeze(0), fb.unsqueeze(0), 1)
+        # At initialization backbone_gate == 0, so noisy backbone logits cannot perturb outputs.
+        self.assertTrue(torch.allclose(act0, act1, atol=1e-6))
+        self.assertTrue(torch.allclose(hit0, hit1, atol=1e-6))
+        # Gradients must still flow into backbone_gate so useful backbone signal can open it.
+        model.train()
+        act, hit, _ = model.raw_scores(feats_alt.unsqueeze(0), legal.unsqueeze(0), fb.unsqueeze(0), 1)
+        loss = (act[0, legal].pow(2).mean() + hit[0, legal].pow(2).mean())
+        loss.backward()
+        self.assertIsNotNone(model.backbone_gate.grad)
+        self.assertTrue(torch.isfinite(model.backbone_gate.grad).all())
+        self.assertGreater(float(model.backbone_gate.grad.abs().max()), 0.0)
+
+    def test_pairwise_rank_loss_properties(self):
+        legal = torch.tensor([[True, True, True, False]])
+        targets = torch.tensor([[1.0, 1.0, 0.0, 1.0]])
+        good = torch.tensor([[2.0, 1.8, -1.5, -9.0]], requires_grad=True)
+        bad = torch.tensor([[-1.5, -1.8, 2.0, 9.0]], requires_grad=True)
+        loss_good = pairwise_rank_loss(good, legal, targets)
+        loss_bad = pairwise_rank_loss(bad, legal, targets)
+        self.assertLess(loss_good.item(), loss_bad.item())
+        loss_bad.backward()
+        # Masked illegal slot must receive zero gradient.
+        self.assertEqual(bad.grad[0, 3].item(), 0.0)
+        self.assertTrue(torch.isfinite(bad.grad).all())
+        # Degenerate all-negative / all-positive rows return finite zero loss.
+        all_neg = torch.zeros_like(targets)
+        zero_loss = pairwise_rank_loss(good, legal, all_neg)
+        self.assertEqual(zero_loss.item(), 0.0)
+        self.assertTrue(zero_loss.requires_grad)
+
     def test_all_calibration_cases_excluded_from_all_members(self):
         by_domain={d:generate_scenarios(d,"train",per_family=7,seed=889) for d in DOMAINS}
         model=CalibratedSetAdapter(use_backbone=False).eval()
@@ -55,9 +97,11 @@ class ControlledRankTests(unittest.TestCase):
         train=cases("train",120,1)
         traces=training_trajectories(train,None,None)
         m,stats=fit_rank(traces,SPECS["standalone"],102,epochs=1)
+        moe,moe_stats=fit_rank(traces,SPECS["moe"],102,epochs=1)
         reset,other=fit_rank(traces,(False,True,True),102,epochs=1)
         for key in ("optimizer_steps","seen_observations","seen_probe_labels","trainable_parameters"):
             self.assertEqual(stats[key],other[key])
+            self.assertEqual(stats[key],moe_stats[key])
         s=cases("heldout",121,1)[-1]
         candidates=s.new_episode().observe()
         scores,_=public_rank(m,SPECS["standalone"],candidates,[],None,None,None)

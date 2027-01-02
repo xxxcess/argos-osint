@@ -26,7 +26,7 @@ from controlled_rank_protocol import (
 )
 from two_labs_adapters import (
     CUE_AXES, INTERACTION_DIM, CalibratedSetAdapter, CalibratedSetEnsemble,
-    prepare_step, _pack_batch, extract_backbone_logits,
+    prepare_step, _pack_batch, extract_backbone_logits, pairwise_rank_loss,
 )
 
 # Matched same-width same-parameter ablations. No model sees family/split/truth
@@ -118,8 +118,10 @@ def fit_rank(trajectories, spec, seed, *, epochs=EPOCHS):
             rank = (action + FUSION_WEIGHT*hit).masked_fill(~legal, -1e9)
             keep = labels >= 0
             ce = F.cross_entropy(rank[keep],labels[keep]) if keep.any() else rank.sum()*0.
+            pw = pairwise_rank_loss(rank, legal, ht)
             bce = F.binary_cross_entropy_with_logits(hit[hm],ht[hm]) if hm.any() else hit.sum()*0.
-            loss = ce + .75*bce
+            rank_bce = F.binary_cross_entropy_with_logits(rank[hm],ht[hm]) if hm.any() else rank.sum()*0.
+            loss = .25*ce + .50*pw + .75*bce + .75*rank_bce
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
@@ -335,7 +337,7 @@ def run_controlled(args, backbone, semantic, frame_fn, summary, paired, evaluate
             "utility_weights":UTILITY_WEIGHTS,"fit_seeds":FIT_SEEDS,
             "gate":"shared (#226 guarded opportunity + plain probability) vs null_aware (contrast null-episode head + active-episode floor); shared fixed WAIT",
             "calibration_note":"monotone calibration of deployed pooled ranking score; gate uses independent auxiliary, calibration cannot change rank order",
-            "rank_loss":"probe-only CE + .75 full legal-probe BCE; no STOP/WAIT target",
+            "rank_loss":"0.25 probe-only CE + 0.50 multi-positive pairwise RankNet + 0.75 hit BCE + 0.75 calibrated rank BCE; no STOP/WAIT target",
             "fusion_weight":FUSION_WEIGHT,"rank_specs":{n:{"frozen_backbone":v[0],"interactions":v[1],"reset_memory":v[2]} for n,v in SPECS.items()},
             "training_observations":sum(map(len,train_traces)),
             "training_trajectories":len(train_traces),"auxiliary":aux_report,

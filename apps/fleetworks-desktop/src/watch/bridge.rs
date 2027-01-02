@@ -76,23 +76,60 @@ impl Drop for Broker {
     }
 }
 
+const MONITORING_TTL: Duration = Duration::from_secs(6);
+
+impl Broker {
+    pub(super) fn is_monitoring(&self, now: Instant) -> bool {
+        self.shown && monitoring_fresh(*self.monitoring.borrow(), now)
+    }
+}
+
 // Match the window's snapshot expiry. A full event queue or a dead window
 // must never leave a latched "monitoring" indicator.
 fn monitoring_fresh(last: Option<Instant>, now: Instant) -> bool {
-    last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(6))
+    monitoring_remaining(last, now).is_some()
+}
+
+fn monitoring_remaining(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(last?);
+    MONITORING_TTL
+        .checked_sub(elapsed)
+        .filter(|remaining| !remaining.is_zero())
 }
 
 impl State {
     pub(crate) fn vigil_monitoring(&self) -> bool {
-        self.watch.bridge.as_ref().is_some_and(|broker| {
-            broker.shown && monitoring_fresh(*broker.monitoring.borrow(), Instant::now())
-        })
+        let now = Instant::now();
+        let bridge_active = self
+            .watch
+            .bridge
+            .as_ref()
+            .is_some_and(|broker| broker.is_monitoring(now));
+        let status_active = self.watch_supported()
+            && self.watch_scope_matches()
+            && self.watch.status_shown
+            && monitoring_fresh(self.watch.status_monitoring_at, now);
+        bridge_active || status_active
     }
 
-    pub(crate) fn poll_vigil(&mut self, _tx: &mut Tx) -> bool {
+    pub(crate) fn poll_vigil(&mut self, tx: &mut Tx) -> bool {
+        let now = Instant::now();
         if !self.watch_supported() || self.fixture {
-            return self.watch.bridge.take().is_some_and(|broker| broker.shown);
+            let status_changed = std::mem::take(&mut self.watch.status_shown);
+            self.watch.status_monitoring_at = None;
+            let bridge_changed = self.watch.bridge.take().is_some_and(|broker| broker.shown);
+            return bridge_changed || status_changed;
         }
+        let status_remaining = self
+            .watch_scope_matches()
+            .then(|| monitoring_remaining(self.watch.status_monitoring_at, now))
+            .flatten();
+        let status_active = status_remaining.is_some();
+        if !status_active {
+            self.watch.status_monitoring_at = None;
+        }
+        let mut changed = status_active != self.watch.status_shown;
+        self.watch.status_shown = status_active;
         let maintenance = self.watch_can_write();
         let source_catalog = self.connection.capabilities.as_ref().is_some_and(|caps| {
             caps.features
@@ -107,8 +144,15 @@ impl State {
                 && broker.source_catalog == source_catalog
                 && !broker.task.0.is_finished()
         }) {
-            let active = monitoring_fresh(*broker.monitoring.borrow(), Instant::now());
-            let mut changed = active != broker.shown;
+            let bridge_remaining = monitoring_remaining(*broker.monitoring.borrow(), now);
+            let active = bridge_remaining.is_some();
+            if let Some(wait) = match (status_remaining, bridge_remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            } {
+                tx.wake_after(wait);
+            }
+            changed |= active != broker.shown;
             broker.shown = active;
             for _ in 0..activity::CAPACITY {
                 let Ok(event) = broker.activity.try_recv() else {
@@ -128,7 +172,10 @@ impl State {
             }
             return changed;
         }
-        let changed = self.watch.bridge.take().is_some_and(|broker| broker.shown);
+        if let Some(wait) = status_remaining {
+            tx.wake_after(wait);
+        }
+        changed |= self.watch.bridge.take().is_some_and(|broker| broker.shown);
         self.watch.bridge = self.bind_vigil(maintenance, source_catalog).ok();
         changed
     }
@@ -380,6 +427,21 @@ mod tests {
         assert!(super::monitoring_fresh(Some(now), at(5)));
         assert!(!super::monitoring_fresh(Some(now), at(6)));
         assert!(super::monitoring_fresh(Some(at(5)), at(6)));
+        assert_eq!(super::monitoring_remaining(None, now), None);
+        assert_eq!(
+            super::monitoring_remaining(Some(now), now),
+            Some(MONITORING_TTL)
+        );
+        assert_eq!(
+            super::monitoring_remaining(Some(now), at(5)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(super::monitoring_remaining(Some(now), at(6)), None);
+        assert_eq!(super::monitoring_remaining(Some(now), at(9)), None);
+        assert_eq!(
+            super::monitoring_remaining(Some(at(5)), at(6)),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]

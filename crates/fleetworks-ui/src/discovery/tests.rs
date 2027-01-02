@@ -250,6 +250,180 @@ fn reset_restores_the_camera_and_discards_all_session_paths_and_feedback() {
 }
 
 #[test]
+fn reset_visualization_clears_all_state_and_advances_repaint_epoch() {
+    let mut s = Session::default();
+    assert_eq!(s.repaint_epoch(), 0);
+    s.choose("kind/count".into());
+    s.edit(|p| {
+        p.custom = true;
+        p.priority = Some(1);
+        p.strict = true;
+        p.voted_seed = Some("d".into());
+        p.votes.insert("c".into(), 1);
+    });
+    s.inspect("c".into());
+    s.saved = Some(s.visit());
+    s.isolated = true;
+    s.page = 3;
+    s.turn = 2.0;
+    s.zoom = 1.5;
+
+    s.reset_visualization();
+    s.undo();
+    assert_eq!(s.path, Path::default());
+    assert!(s.undo.is_empty() && s.saved.is_none() && s.inspected.is_none());
+    assert!(!s.isolated);
+    assert_eq!((s.page, s.turn, s.zoom), (0, 0., 1.));
+    assert_eq!(s.repaint_epoch(), 1);
+
+    s.reset_visualization();
+    assert_eq!(s.repaint_epoch(), 2);
+    s.reset();
+    assert_eq!(s.repaint_epoch(), 3);
+
+    s.repaint_epoch = u64::MAX;
+    s.reset_visualization();
+    assert_eq!(s.repaint_epoch(), 0);
+}
+
+#[test]
+fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
+    struct Harness {
+        session: Session,
+        rows: Vec<Observation>,
+    }
+
+    fn harness_view(state: &Harness, _cx: &mut rune::Cx<Harness>) -> rune::El {
+        let kit = crate::theme::kit();
+        view::<Harness>(
+            &state.session,
+            state.rows.clone(),
+            960.0,
+            &kit,
+            |s| Some(&mut s.session),
+            |_, _, _| {},
+        )
+    }
+
+    fn has_active_key(rt: &rune::Runtime<Harness>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some(key) && !el.exiting)
+    }
+
+    fn press(rt: &mut rune::Runtime<Harness>, key: &str, time: &mut f64) {
+        rt.update(|_, tx| {
+            tx.scroll_into_view(key.to_owned());
+            tx.focus(key.to_owned(), true);
+        });
+        *time += 0.1;
+        rt.frame(*time);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some(key) && el.focused),
+            "expected {key} to receive focus"
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".to_owned()),
+            mods: rune::Mods::default(),
+        });
+        *time += 0.1;
+        rt.frame(*time);
+    }
+
+    let mut session = Session::default();
+    session.choose("kind/count".into());
+    session.edit(|p| {
+        p.custom = true;
+        p.priority = Some(1);
+        p.strict = true;
+        p.voted_seed = Some("d".into());
+        p.votes.insert("c".into(), 1);
+    });
+    session.inspect("c".into());
+    session.saved = Some(session.visit());
+    session.isolated = true;
+    session.page = 2;
+    session.turn = 1.7;
+    session.zoom = 1.4;
+
+    let mut rt = rune::Runtime::new(
+        Harness {
+            session,
+            rows: fixture(),
+        },
+        harness_view,
+        (960.0, 800.0),
+        rune::Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    let mut time = 0.0;
+    rt.frame(time);
+    time += 0.1;
+    rt.frame(time);
+
+    assert!(rt.find("discovery-sky").is_some());
+    assert!(rt.find("discover-activity").is_none());
+    assert!(
+        !rt.elements().iter().any(|el| {
+            el.key
+                .as_deref()
+                .is_some_and(|key| key.to_ascii_lowercase().contains("activity"))
+                || el
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.to_ascii_lowercase().contains("activity"))
+        }),
+        "Patterns cloud must not render an Activity toggle"
+    );
+    assert!(has_active_key(&rt, "discovery-sky-dust-0"));
+    assert!(has_active_key(&rt, "discovery-sky-ink-0"));
+    assert!(rt.find("discover-reset").is_some());
+    assert!(rt.find("discover-reset-cloud").is_some());
+
+    // Reset guidance clears only path guidance and keeps camera, history and repaint epoch.
+    press(&mut rt, "discover-reset", &mut time);
+    assert_eq!(rt.state.session.repaint_epoch(), 0);
+    assert!(rt.state.session.isolated);
+    assert_eq!((rt.state.session.turn, rt.state.session.zoom), (1.7, 1.4));
+    assert!(!rt.state.session.undo.is_empty());
+    assert!(rt.state.session.saved.is_some());
+    assert!(rt.state.session.path.seed.is_none());
+    assert!(rt.state.session.path.priority.is_none());
+    assert!(!rt.state.session.path.strict);
+    assert!(rt.state.session.path.votes.is_empty());
+
+    // Reset cloud clears all state and advances the repaint epoch and canvas keys.
+    press(&mut rt, "discover-reset-cloud", &mut time);
+    assert_eq!(rt.state.session.path, Path::default());
+    assert!(rt.state.session.undo.is_empty());
+    assert!(rt.state.session.saved.is_none());
+    assert!(rt.state.session.inspected.is_none());
+    assert!(!rt.state.session.isolated);
+    assert_eq!(
+        (
+            rt.state.session.page,
+            rt.state.session.turn,
+            rt.state.session.zoom
+        ),
+        (0, 0., 1.)
+    );
+    assert_eq!(rt.state.session.repaint_epoch(), 1);
+    assert!(!has_active_key(&rt, "discovery-sky-dust-0"));
+    assert!(!has_active_key(&rt, "discovery-sky-ink-0"));
+    assert!(has_active_key(&rt, "discovery-sky-dust-1"));
+    assert!(has_active_key(&rt, "discovery-sky-ink-1"));
+
+    press(&mut rt, "discover-reset-cloud", &mut time);
+    assert_eq!(rt.state.session.repaint_epoch(), 2);
+    assert!(has_active_key(&rt, "discovery-sky-dust-2"));
+    assert!(has_active_key(&rt, "discovery-sky-ink-2"));
+}
+
+#[test]
 fn caption_keeps_lower_bounds_and_never_reinterprets_labels_as_slots() {
     let mut rows = fixture();
     for row in &mut rows {

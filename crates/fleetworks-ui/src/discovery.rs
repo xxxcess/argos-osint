@@ -53,6 +53,7 @@ pub struct Session {
     isolated: bool,
     turn: f32,
     zoom: f32,
+    repaint_epoch: u64,
 }
 
 impl Default for Session {
@@ -66,11 +67,29 @@ impl Default for Session {
             isolated: false,
             turn: 0.,
             zoom: 1.,
+            repaint_epoch: 0,
         }
     }
 }
 
 impl Session {
+    /// Monotonic counter incremented by [`Self::reset_visualization`] so
+    /// projected Rune canvases discard retained state and repaint cleanly.
+    #[must_use]
+    pub fn repaint_epoch(&self) -> u64 {
+        self.repaint_epoch
+    }
+
+    /// Resets all discovery state back to defaults and advances
+    /// [`Self::repaint_epoch`] to force a clean repaint of projected views.
+    pub fn reset_visualization(&mut self) {
+        let repaint_epoch = self.repaint_epoch.wrapping_add(1);
+        *self = Self {
+            repaint_epoch,
+            ..Self::default()
+        };
+    }
+
     fn visit(&self) -> Visit {
         Visit {
             path: self.path.clone(),
@@ -134,7 +153,7 @@ impl Session {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        self.reset_visualization();
     }
 }
 

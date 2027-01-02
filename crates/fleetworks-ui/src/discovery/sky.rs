@@ -293,7 +293,14 @@ fn badge(marker: &Marker, [x, y, w, h]: [f32; 4], kit: &Kit) -> El {
         .a11y_hidden()
 }
 
-fn draw(mut view: El, markers: &mut [Marker], origin: Point, side: f32, kit: &Kit) -> El {
+fn draw(
+    mut view: El,
+    markers: &mut [Marker],
+    origin: Point,
+    side: f32,
+    epoch: u64,
+    kit: &Kit,
+) -> El {
     let mut ink = Shape::new().view_box(side, side);
     for marker in markers.iter() {
         if matches!(marker.target, Target::Match(_)) {
@@ -343,13 +350,16 @@ fn draw(mut view: El, markers: &mut [Marker], origin: Point, side: f32, kit: &Ki
     let labels = markers
         .iter()
         .filter_map(|m| m.label.map(|r| badge(m, r, kit)));
-    view.child(canvas(ink, side)).children(labels)
+    view.child(canvas(ink, side, format!("discovery-sky-ink-{epoch}")))
+        .children(labels)
 }
 
-fn canvas(shape: Shape, side: f32) -> El {
+fn canvas(shape: Shape, side: f32, key: String) -> El {
     rune::canvas(shape)
+        .key(key)
         .absolute(0.0, 0.0)
         .size(side, side)
+        .motion(rune::Spring::NONE)
         .inert()
         .a11y_hidden()
 }
@@ -365,6 +375,7 @@ pub(super) fn sky<S: 'static>(
 ) -> El {
     let camera = Camera::new(side, session.turn, session.zoom);
     let mut markers = markers(&camera, nodes, links, active, session);
+    let epoch = session.repaint_epoch;
     let mut view = rune::el()
         .key("discovery-sky")
         .size(side, side)
@@ -384,12 +395,12 @@ pub(super) fn sky<S: 'static>(
         markers.retain(|m| m.lit || matches!(m.target, Target::Match(_)));
     }
     let Some(selected) = markers.iter().find(|m| m.lit) else {
-        return view.child(canvas(dust, side));
+        return view.child(canvas(dust, side, format!("discovery-sky-dust-{epoch}")));
     };
     let origin = selected.point;
     let label = format!("{} · Drag to rotate or select a point", selected.name);
-    let base = view.child(canvas(dust, side));
-    draw(base, &mut markers, origin, side, kit)
+    let base = view.child(canvas(dust, side, format!("discovery-sky-dust-{epoch}")));
+    draw(base, &mut markers, origin, side, epoch, kit)
         .role("img")
         .label(label)
         .on_drag(move |state: &mut S, drag, _| {

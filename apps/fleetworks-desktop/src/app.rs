@@ -1372,9 +1372,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     state.clock = now;
     let mut changed = state.poll_venture(tx) | state.poll_workstation_menu(now);
     changed |= state.poll_vigil(tx);
-    changed |= state.poll_cloud(now, tx);
     state.publish_settings_window();
     if state.startup.active() && !state.setup_gateway && !state.connected() {
+        changed |= state.poll_cloud(now, tx);
         return state.poll_startup_default(tx) || changed;
     }
     changed |= state.poll_startup_wiring(now, tx);
@@ -1390,6 +1390,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.sync_triage_focus(tx);
     changed |= state.sync_jobs_binding();
     changed |= crate::workstation_activity::observe(state, tx);
+    changed |= state.poll_cloud(now, tx);
     let maintenance_visible = state.workstation_maintenance_visible();
     if (maintenance_visible || state.showing_embedded_health_checks())
         && !state.fixture
@@ -1688,8 +1689,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut kit = theme::kit();
     let mut layers = Vec::new();
     crate::material::configure_kit(&mut kit, preferences);
-    crate::cloud::overlay(state, cx, &kit, preferences, &mut layers);
     if state.venture.open {
+        crate::cloud::overlay(state, cx, &kit, preferences, &mut layers);
         let library = crate::venture::view(state, cx, &kit, preferences, &mut layers);
         workstation_action_overlays(state, cx, preferences, &kit, &mut layers);
         workstation_settings_fallback(state, cx, &kit, preferences, &mut layers);
@@ -1703,6 +1704,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         let startup = crate::startup::view(state, cx, preferences, &kit);
         return native_canvas(mark_fixture(state, &kit, startup), cx, preferences, false);
     }
+    crate::cloud::overlay(state, cx, &kit, preferences, &mut layers);
     let shell_width = cx.layout_size("app-shell").map_or(1440.0, |size| size[0]);
     let compact_shell = shell_width < workspace_navigation::COMPACT_WIDTH || state.guided_canvas();
     let workspace_width = cx.layout_size("workspace-shell").map(|size| size[0]);

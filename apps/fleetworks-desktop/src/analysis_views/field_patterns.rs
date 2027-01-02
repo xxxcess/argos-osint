@@ -160,8 +160,9 @@ pub(super) fn panel(
             .child(
                 quiet(
                     format!(
-                        "Compare {metric} across {} of {} fields in {} profiled rows. \
-                         Similar counts do not imply the same values.",
+                        "Interactive patterns comparing {metric} across {} of {} fields \
+                         ({} profiled rows). Similar counts do not imply the same values. \
+                         Live activity stays in the right rail.",
                         rows.len(),
                         profile.columns.len(),
                         profile.rows_profiled

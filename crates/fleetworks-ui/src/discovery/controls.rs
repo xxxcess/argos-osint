@@ -298,6 +298,7 @@ impl<S: 'static> Panel<'_, S> {
             )))
             .child(
                 strip()
+                    .flex_wrap()
                     .child(self.chip("discover-out", "−", false, |s| {
                         s.zoom = (s.zoom - 0.15).max(0.75)
                     }))
@@ -311,7 +312,13 @@ impl<S: 'static> Panel<'_, S> {
                         s.zoom = 1.;
                         s.turn = 0.;
                         s.isolated = false;
-                    })),
+                    }))
+                    .child(self.chip(
+                        "discover-reset-cloud",
+                        "Reset cloud",
+                        false,
+                        Session::reset_visualization,
+                    )),
             );
         let index = a.selection(s.inspected.as_ref());
         if let Some(hit) = a.matches.get(index) {

@@ -37,6 +37,34 @@ fn bulk_work_preserves_observations_and_limits_visual_backlog() {
 }
 
 #[test]
+fn job_revocation_removes_messages_motion_and_selection_only_for_jobs() {
+    let mut c = Cloud::default();
+    c.record(Source::Vigil, Signal::Warning, "Review", 1, 0.);
+    c.record(Source::Jobs, Signal::Verified, "Job completed", 1, 0.);
+    c.advance(0., true);
+    c.selected = c.events.back().copied();
+    c.expanded = Some(Source::Jobs);
+    c.narrative.active = c.narrative.messages.back().copied();
+    c.record(Source::Jobs, Signal::Process, "Job running", 1, 1.);
+    c.advance(1.11, true);
+    c.record(Source::Jobs, Signal::Waiting, "Job waiting", 1, 1.12);
+    c.clear_jobs();
+    assert_eq!(c.event_labels(), vec!["Review"]);
+    assert!(c.selected.is_none() && c.expanded.is_none());
+    assert!(c.narrative.active.is_none());
+    assert_eq!(c.narrative.messages.len(), 1);
+    assert_eq!(c.narrative.messages[0].last.source, Source::Vigil);
+    let lane = &c.lanes[Source::Jobs as usize];
+    assert!(lane.pulse.is_none() && lane.pending.is_empty());
+    assert_eq!(c.arrivals.len(), 1);
+    assert_eq!(c.arrivals[0].event.source, Source::Vigil);
+
+    // A later grant cannot group new activity with a previously pending job.
+    c.record(Source::Jobs, Signal::Verified, "Job completed", 1, 2.);
+    assert_eq!(c.narrative.messages.back().unwrap().count, 1);
+}
+
+#[test]
 fn dormant_reduced_and_unfocused_clouds_have_no_animation_deadline() {
     let mut c = Cloud::default();
     assert_eq!(c.advance(0., true), (false, None));
@@ -587,4 +615,131 @@ fn empty_live_view_rejects_malformed_decisions_then_waits_for_a_real_one() {
     );
     click(&mut rt, "decision-close");
     assert!(rt.state.cloud.decision.is_none() && !rt.state.cloud.open);
+}
+
+#[test]
+fn reset_visualization_clears_transient_state_and_keeps_history_and_motion_prefs() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-detail");
+    let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+    rt.poll = crate::app::spec().poll;
+    rt.frame(0.);
+    rt.frame(0.02);
+    click(&mut rt, "cloud-filter-Warning");
+    click(&mut rt, "cloud-source-Studio");
+    rt.update(|s, _| {
+        s.cloud.selected = s.cloud.events.back().copied();
+        s.cloud.picked = Some(Pick::Node(0));
+        s.cloud.narrative.expanded = true;
+        s.cloud.live.waiting = true;
+        s.cloud.still = true;
+        s.cloud.reduced.set(true);
+        s.cloud.expired = 3;
+    });
+    let events_before = rt.state.cloud.events.len();
+    rt.state.cloud.reset_visualization(rt.state.clock);
+    let c = &rt.state.cloud;
+    assert_eq!(c.events.len(), events_before);
+    assert!(c.still);
+    assert!(c.reduced.get());
+    assert!(c.selected.is_none());
+    assert!(c.picked.is_none());
+    assert!(c.filter.is_none());
+    assert!(c.narrative.active.is_none());
+    assert!(!c.narrative.expanded);
+    assert!(c.expanded.is_none());
+    assert!(!c.processes);
+    assert!(c.decision.is_none());
+    assert!(!c.live.waiting);
+    assert!(c.arrivals.is_empty());
+    assert_eq!(c.expired, 0);
+    assert_eq!(c.formation.amount, 1.);
+
+    // Exercise the Reset view chip in the Active trace controls bar.
+    rt.update(|s, _| {
+        s.cloud.still = false;
+        s.cloud.reduced.set(false);
+        s.cloud.filter = Some(Signal::Warning);
+        s.cloud.processes = true;
+    });
+    rt.frame(0.02);
+    click(&mut rt, "cloud-reset-view");
+    assert!(rt.state.cloud.filter.is_none());
+    assert!(!rt.state.cloud.processes);
+    assert_eq!(rt.state.cloud.events.len(), events_before);
+}
+
+#[test]
+fn motion_toggle_symmetrically_advances_pending_events_and_formation() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_venture("cloud-spiral");
+    let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+    rt.poll = crate::app::spec().poll;
+    rt.frame(0.);
+    rt.frame(0.02);
+
+    // Disable motion via Still.
+    click(&mut rt, "cloud-motion");
+    assert!(rt.state.cloud.still);
+
+    // Record an event while Still is active (before another poll clears pending).
+    rt.update(|s, tx| {
+        s.cloud.record(
+            Source::Studio,
+            Signal::Process,
+            "Queued while still",
+            1,
+            s.clock,
+        );
+        s.toggle_cloud_motion(tx);
+    });
+    assert!(!rt.state.cloud.still);
+    assert!(rt.state.cloud.lanes[Source::Studio as usize]
+        .pulse
+        .is_some());
+    assert_eq!(
+        rt.state.cloud.formation.kickoff_remaining(rt.state.clock),
+        galaxy::formation::KICKOFF
+    );
+
+    // Toggling back to Still clears in-flight motion immediately and snaps formation.
+    click(&mut rt, "cloud-motion");
+    assert!(rt.state.cloud.still);
+    assert!(rt.state.cloud.lanes[Source::Studio as usize]
+        .pulse
+        .is_none());
+    assert_eq!(rt.state.cloud.formation.amount, 1.);
+}
+
+#[test]
+fn opening_cloud_closes_inbox_drawer_and_overlay_respects_dock_width() {
+    let mut state = crate::tests::registered_fixture();
+    state.inbox.open = true;
+    let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state.inbox_dock_width(),
+        Some(crate::inbox::CONTEXT_DOCK_WIDTH)
+    );
+
+    // If cloud opens while the dock is still present (e.g. programmatically), it never overlaps.
+    rt.update(|s, _| s.cloud.open = true);
+    rt.frame(0.02);
+    let ([_, _, overlay_w, _], _) = rt.presented("active-trace").unwrap();
+    let expected_w =
+        1366. - crate::app::CONTEXT_RAIL_WIDTH - crate::inbox::CONTEXT_DOCK_WIDTH - 12.;
+    assert!(
+        (overlay_w - expected_w).abs() < 1.0,
+        "overlay_w={overlay_w} expected={expected_w}"
+    );
+
+    // Clicking the Activity rail control closes the open Inbox drawer when opening the cloud.
+    rt.update(|s, _| s.cloud.open = false);
+    rt.frame(0.02);
+    assert!(rt.state.inbox.open);
+    click(&mut rt, "venture-cloud");
+    assert!(rt.state.cloud.open);
+    assert!(!rt.state.inbox.open);
 }

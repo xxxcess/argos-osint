@@ -301,8 +301,9 @@ pub(super) fn panel(
             .child(
                 quiet(
                     format!(
-                        "Up to {LIMIT} published marks, rows, links and findings from this lens. \
-                         One mark can summarize many records."
+                        "Interactive patterns over up to {LIMIT} published marks, rows, links \
+                         and findings from this lens. One mark can summarize many records. \
+                         Live activity stays in the right rail."
                     ),
                     kit,
                 )

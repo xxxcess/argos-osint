@@ -207,11 +207,6 @@ pub(super) fn page(
         );
         let guided = guided::active(exploration, snapshot);
         let inset = if guided { 8.0 } else { WINDOW_PADDING };
-        let body = if guided {
-            body.children(neighborhoods::panel(state, width - inset, preferences, kit))
-        } else {
-            body
-        };
         if let Some(panel) = intelligence_panel {
             body.child(intelligence::view(
                 panel,
@@ -629,7 +624,17 @@ fn progress(
     let lens_focus = (selected == Phase::Publish && has_next_lens)
         .then(|| lessons::lens_focus(state, exploration, snapshot, true));
     let showing_next_lenses = preview_next && exploration.studio.lesson == StudioLesson::NextLens;
-    let visual = if showing_next_lenses {
+    // Keep the investigation and the full finding workspace mutually exclusive.
+    // Run controls, permission fences and the scroll owner stay in place.
+    let mut patterns = if published && exploration.studio.lesson == StudioLesson::Result {
+        neighborhoods::panel(state, width - 36.0, preferences, kit)
+    } else {
+        None
+    };
+    let exploring = patterns.is_some() && neighborhoods::showing(&exploration.studio);
+    let visual = if let Some(graph) = patterns.take_if(|_| exploring) {
+        graph.children(super::published_coverage(run, kit))
+    } else if showing_next_lenses {
         lessons::next_lens(
             state,
             snapshot,
@@ -729,6 +734,7 @@ fn progress(
             )
             .children(
                 (published
+                    && !exploring
                     && !showing_next_lenses
                     && exploration.studio.lesson == StudioLesson::Result
                     && exploration.studio.evidence_opener.is_none())
@@ -750,7 +756,7 @@ fn progress(
                     }),
             )
             .children(
-                (published && !sidebar)
+                (published && !sidebar && !exploring)
                     .then(|| evidence_path(exploration, snapshot, preferences, kit)),
             )
             .children(
@@ -832,7 +838,8 @@ fn progress(
         );
     let ask = chosen
         .filter(|(_, finding)| {
-            selected == Phase::Publish
+            !exploring
+                && selected == Phase::Publish
                 && exploration.studio.lesson == StudioLesson::Result
                 && state
                     .analysis_finding_assistant_source(run, finding)
@@ -893,9 +900,7 @@ fn progress(
                     bookmark_controls(state, exploration, width < 800.0, preferences, kit)
                 }))
                 .children(
-                    chosen
-                        .is_none()
-                        .then(|| details(exploration, snapshot, kit)),
+                    (exploring || chosen.is_none()).then(|| details(exploration, snapshot, kit)),
                 )
         } else {
             let mut live_actions = rune::row()
@@ -975,13 +980,6 @@ fn progress(
         }
     })
     .build(kit, preferences, None);
-    // Keep the run controls in reach even when the default Patterns view is tall.
-    // Compact result views insert Patterns beside the findings controls instead.
-    let patterns = if inline_patterns(&exploration.studio, sidebar) {
-        None
-    } else {
-        neighborhoods::panel(state, width, preferences, kit)
-    };
     let (in_flow, after) = if width < 800.0 || selected == Phase::Ingest {
         (None, activity)
     } else {
@@ -1555,12 +1553,6 @@ fn period_summary(chart: &ChartData, width: f32, kit: &Kit) -> Option<El> {
     )
 }
 
-// The compact findings picker and its expanded choices form one keyboard group.
-// Keep them ahead of the interactive cloud without hiding the investigation.
-fn inline_patterns(view: &StudioView, sidebar: bool) -> bool {
-    !sidebar && !view.product_overview && view.lesson == StudioLesson::Result
-}
-
 #[allow(clippy::too_many_arguments)]
 fn finding_step(
     state: &State,
@@ -1675,9 +1667,6 @@ fn finding_step(
             preferences,
             kit,
         ));
-    }
-    if phase == Phase::Publish && inline_patterns(view, sidebar) {
-        content = content.children(neighborhoods::panel(state, width, preferences, kit));
     }
     if phase == Phase::Publish && view.lesson == StudioLesson::Questions {
         return content.child(lessons::questions(

@@ -46,6 +46,7 @@ fn coverage(key: &str, label: &str, observed: u64, remaining: u64, kit: &Kit) ->
 fn source(
     profile: &DatasetProfile,
     compact: bool,
+    in_patterns: bool,
     state_preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -60,7 +61,7 @@ fn source(
             .wrap(),
         );
     }
-    if !profile.columns.is_empty() {
+    if !in_patterns && !profile.columns.is_empty() {
         let per_row = if compact { 1 } else { 2 };
         let mut cards = rune::col().key("analysis-guide-fields").w_full().gap(8.0);
         for (row, fields) in profile.columns[..profile.columns.len().min(4)]
@@ -212,6 +213,7 @@ pub(super) fn view(
     state: &State,
     profile: &DatasetProfile,
     compact: bool,
+    in_patterns: bool,
     status: El,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -230,7 +232,11 @@ pub(super) fn view(
         })
         .collect::<Vec<_>>();
     choices.sort_by_key(|p| p.status != ProductStatus::Recommended);
-    let mut titles = vec!["Which fields have values?"];
+    let mut titles = vec![if in_patterns {
+        "Profile coverage"
+    } else {
+        "Which fields have values?"
+    }];
     if rows != 0 && count != 0 {
         titles.push("How complete is this field?");
         titles.resize(
@@ -271,7 +277,7 @@ pub(super) fn view(
         );
     }
     if step == 0 {
-        card = card.child(source(profile, compact, preferences, kit));
+        card = card.child(source(profile, compact, in_patterns, preferences, kit));
     } else if step == 1 {
         let index = state.analysis.guide_field.min(count - 1);
         let field = &profile.columns[index];
@@ -417,6 +423,11 @@ pub(super) fn view(
                 .icon(&icons::CHEVRON_RIGHT)
                 .finish(MetalFinish::GoldCta)
                 .on_press(move |state: &mut State| {
+                    if in_patterns && next == 1 {
+                        if let Some(index) = super::field_patterns::selected_field(state) {
+                            state.analysis.guide_field = index;
+                        }
+                    }
                     state.analysis.guide_step = next;
                     state.reveal_control(if next >= 2 {
                         "analysis-guide-back"

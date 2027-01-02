@@ -5,6 +5,7 @@ mod caption;
 mod controls;
 mod model;
 mod sky;
+mod traversal;
 
 use rune::{El, Tx};
 use rune_kit::Kit;
@@ -41,6 +42,13 @@ struct Visit {
     page: usize,
 }
 
+/// A resolved step, built from the current window instead of retained evidence.
+struct TrailStop {
+    index: usize,
+    label: String,
+    detail: String,
+}
+
 /// In-memory controls owned by one dataset or monitoring scope.
 /// Drop the session on scope or authorization changes.
 #[derive(Clone, Debug)]
@@ -54,6 +62,9 @@ pub struct Session {
     turn: f32,
     zoom: f32,
     repaint_epoch: u64,
+    pinned: Option<String>,
+    inlay: bool,
+    details: bool,
 }
 
 impl Default for Session {
@@ -68,6 +79,9 @@ impl Default for Session {
             turn: 0.,
             zoom: 1.,
             repaint_epoch: 0,
+            pinned: None,
+            inlay: false,
+            details: false,
         }
     }
 }
@@ -88,6 +102,30 @@ impl Session {
             repaint_epoch,
             ..Self::default()
         };
+    }
+
+    /// The explicit source key, if any. Recheck the live scope before using it.
+    #[must_use]
+    pub fn selected_id(&self) -> Option<&str> {
+        self.inspected.as_deref().or_else(|| {
+            if self.path.custom {
+                self.path.seed.as_deref()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn toggle_inlay(&mut self) {
+        self.inlay = !self.inlay;
+    }
+
+    fn rewind(&mut self, index: usize) {
+        if let Some(step) = self.undo.get(index).cloned() {
+            self.undo.truncate(index);
+            self.restore(step);
+            self.inlay = false;
+        }
     }
 
     fn visit(&self) -> Visit {
@@ -122,7 +160,10 @@ impl Session {
     }
 
     fn inspect(&mut self, id: String) {
-        self.inspected = Some(id);
+        if self.inspected.as_ref() != Some(&id) {
+            self.remember();
+            self.inspected = Some(id);
+        }
     }
 
     fn follow(&mut self, target: &Destination) {

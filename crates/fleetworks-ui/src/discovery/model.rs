@@ -21,6 +21,7 @@ pub(super) struct Path {
 pub(super) struct Sample<'a> {
     pub row: &'a Observation,
     pub gap: Option<u64>,
+    pub source_index: usize,
 }
 
 impl<'a> Sample<'a> {
@@ -53,6 +54,7 @@ pub(super) struct Destination {
 
 pub(super) struct Analysis<'a> {
     pub count: usize,
+    pub samples: Vec<Sample<'a>>,
     pub expired: bool,
     pub rare: bool,
     pub groups: Vec<Group<'a>>,
@@ -77,12 +79,13 @@ fn samples(rows: &[Observation]) -> Vec<Sample<'_>> {
     }
     let mut ordered: Vec<_> = rows
         .iter()
-        .filter(|r| !r.id.is_empty() && !r.kind.is_empty() && counts[r.id.as_str()] == 1)
+        .enumerate()
+        .filter(|(_, r)| !r.id.is_empty() && !r.kind.is_empty() && counts[r.id.as_str()] == 1)
         .collect();
-    ordered.sort_by_key(|&r| (r.at_ms, r.id.as_str()));
+    ordered.sort_by_key(|&(_, r)| (r.at_ms, r.id.as_str()));
     let mut times = BTreeMap::new();
     let mut result = Vec::new();
-    for row in ordered {
+    for (source_index, row) in ordered {
         // Equal-time records have no known ordering. Use the preceding distinct time.
         let gap = row.at_ms.and_then(|now| {
             let entry = times.entry(&row.kind).or_insert((now, None));
@@ -91,7 +94,11 @@ fn samples(rows: &[Observation]) -> Vec<Sample<'_>> {
             }
             entry.1
         });
-        result.push(Sample { row, gap });
+        result.push(Sample {
+            row,
+            gap,
+            source_index,
+        });
     }
     result.reverse();
     result
@@ -289,20 +296,27 @@ fn weights(
 }
 
 impl<'a> Analysis<'a> {
+    pub(super) fn group(&self, key: &str) -> Option<&Group<'a>> {
+        self.groups.iter().chain(&self.alternate).find(|g| g.key == key)
+    }
+
     // A match can lie outside the current band, or belong to a different
     // family through a shared ID. Resolve a real group before making it a seed.
     pub(super) fn destination(&self, hit: &Hit<'_>) -> Option<Destination> {
-        let id = &hit.sample.row.id;
+        self.locate(&hit.sample.row.id)
+    }
+
+    pub(super) fn locate(&self, id: &str) -> Option<Destination> {
         self.groups
             .get(self.active)
             .into_iter()
             .chain(&self.groups)
             .chain(&self.alternate)
             .find_map(|group| {
-                let index = group.members.iter().position(|s| &s.row.id == id)?;
+                let index = group.members.iter().position(|s| s.row.id == id)?;
                 Some(Destination {
                     group: group.key.clone(),
-                    id: id.clone(),
+                    id: id.to_owned(),
                     rare: group.members.len() < 3,
                     page: index / 3,
                 })
@@ -388,6 +402,7 @@ impl<'a> Analysis<'a> {
         }
         Self {
             count: samples.len(),
+            samples,
             expired,
             rare,
             groups,

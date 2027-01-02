@@ -2260,6 +2260,18 @@ mod tests {
         runtime
     }
 
+    // Open the same full products surface as a user, retaining the default
+    // Patterns route for separate coverage of both entry points.
+    fn findings(scene: &str, size: (f32, f32)) -> rune::Runtime<State> {
+        let mut view = runtime(scene, size);
+        assert!(view.find("guided-discovery").is_some());
+        assert!(view.find("analysis-products").is_none());
+        press(&mut view, "analysis-studio-discovery");
+        assert!(view.find("guided-discovery").is_none());
+        assert!(view.find("analysis-products").is_some());
+        view
+    }
+
     fn press(runtime: &mut rune::Runtime<State>, key: &str) {
         runtime.update(|_, tx| {
             tx.scroll_into_view(key.to_owned());
@@ -2426,6 +2438,8 @@ mod tests {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("profile", size);
             assert!(view.find("analysis-guide").is_some());
+            assert!(view.find("analysis-guide-fields").is_none());
+            press(&mut view, "analysis-field-patterns");
             assert!(view.find("analysis-guide-fields").is_some());
             assert!(view.find("analysis-build-recommended").is_some());
             assert!(view.find("analysis-product-pulse-build").is_none());
@@ -3038,6 +3052,7 @@ mod tests {
 
     fn open_studio_lens_lesson(view: &mut rune::Runtime<State>) {
         assert!(view.find("analysis-exploration-start").is_none());
+        press(view, "analysis-studio-discovery");
         press(view, "analysis-studio-questions");
         press(view, "analysis-studio-next-lens");
         assert!(view.find("analysis-studio-lens-lesson").is_some());
@@ -3167,6 +3182,8 @@ mod tests {
         assert!(view.find("analysis-studio-verification-path").is_some());
         assert_visible_focus(&view, "analysis-exploration-live");
         press(&mut view, "analysis-studio-next-stage");
+        assert!(view.find("guided-discovery").is_some());
+        press(&mut view, "analysis-studio-discovery");
         assert!(view.find("analysis-studio-questions").is_some());
         assert!(view.state.analysis.last_request.is_none());
     }
@@ -3244,7 +3261,7 @@ mod tests {
 
     #[test]
     fn studio_moves_between_findings_without_changing_the_run_scope() {
-        let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
+        let mut runtime = findings("studio-delivery", (1280.0, 800.0));
         let source = runtime.state.analysis.scope.clone();
         assert!(runtime.find("analysis-product-coverage").is_some());
         press(&mut runtime, "analysis-studio-next-step");
@@ -3337,7 +3354,7 @@ mod tests {
 
     #[test]
     fn studio_restores_a_bookmarked_finding_by_identity() {
-        let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
+        let mut runtime = findings("studio-delivery", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-next-step");
         press(&mut runtime, "analysis-studio-save-position");
         press(&mut runtime, "analysis-exploration-verify");
@@ -3434,7 +3451,7 @@ mod tests {
         const PICKER: &str = "analysis-studio-findings";
         const FIRST: &str = "analysis-studio-finding-0";
         const SECOND: &str = "analysis-studio-finding-1";
-        let mut runtime = runtime("studio-suppliers", (640.0, 480.0));
+        let mut runtime = findings("studio-suppliers", (640.0, 480.0));
         runtime.set_full_keyboard_access(true);
         let key = |runtime: &mut rune::Runtime<State>, key, shift| {
             runtime.key(rune::KeyEvent {
@@ -3610,7 +3627,7 @@ mod tests {
 
     #[test]
     fn studio_shared_edges_keep_the_same_meaning_in_graph_table_and_inspector() {
-        let mut runtime = runtime("studio-suppliers", (1280.0, 800.0));
+        let mut runtime = findings("studio-suppliers", (1280.0, 800.0));
         let label = "501 · North Pier Supply ↔ 18 Bay St · Shared attribute";
         assert!(runtime.find("analysis-studio-evidence-inspector").is_none());
         assert!(runtime.elements().iter().any(|element| {
@@ -3719,6 +3736,8 @@ mod tests {
             assert!(runtime.find("toolbar-inspector").is_some());
             assert!(runtime.find("evidence-inspector").is_none());
             assert!(runtime.find("discovery-sky").is_some());
+            assert!(runtime.find("analysis-chart-0").is_none());
+            assert!(runtime.find("analysis-products").is_none());
             press(&mut runtime, "analysis-studio-discovery");
             assert!(runtime.find("discovery-sky").is_none());
             assert!(
@@ -3812,7 +3831,7 @@ mod tests {
     #[test]
     fn product_tabs_preserve_primary_and_review_does_not_start_a_job() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut view = runtime("studio-delivery", size);
+            let mut view = findings("studio-delivery", size);
             press(&mut view, "analysis-studio-related-1");
             for family in ["atlas", "pulse", "synthesis", "frontier"] {
                 press(&mut view, &format!("analysis-products-{family}"));
@@ -3831,7 +3850,7 @@ mod tests {
     #[test]
     fn studio_related_evidence_opens_saved_finding_without_submitting_a_run() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut runtime = runtime("studio-delivery", size);
+            let mut runtime = findings("studio-delivery", size);
             let original_scope = runtime.state.analysis.scope.clone();
             let original_job = runtime
                 .state
@@ -3959,9 +3978,35 @@ mod tests {
     }
 
     #[test]
+    fn pattern_branch_opens_its_own_mark_and_round_trips_without_a_new_run() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut view = runtime("studio-delivery", size);
+            let scope = view.state.analysis.scope.clone();
+            press(&mut view, "discover-follow");
+            press(&mut view, "discovery-source");
+            let mark = view.state.analysis.product_modal.as_ref().unwrap().mark;
+            assert!(mark.is_some());
+            view.update(State::dismiss_analysis_output);
+            view.frame(1.0);
+            press(&mut view, "analysis-studio-discovery");
+            let studio = &view.state.analysis.exploration.as_ref().unwrap().studio;
+            assert_eq!(studio.selected_mark, mark);
+            assert!(view.find("analysis-chart-0").is_some());
+            assert!(view.find("guided-discovery").is_none());
+            press(&mut view, "analysis-studio-discovery");
+            assert!(view.find("discover-undo").is_some());
+            assert!(view.find("analysis-chart-0").is_none());
+            press(&mut view, "discovery-source");
+            assert_eq!(view.state.analysis.product_modal.as_ref().unwrap().mark, mark);
+            assert_eq!(view.state.analysis.scope, scope);
+            assert!(view.state.analysis.last_request.is_none());
+        }
+    }
+
+    #[test]
     fn studio_saved_evidence_keeps_the_selected_comparison_row() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut runtime = runtime("studio-suppliers", size);
+            let mut runtime = findings("studio-suppliers", size);
             if size.0 == 640.0 {
                 press(&mut runtime, "analysis-studio-findings");
             }
@@ -4003,7 +4048,11 @@ mod tests {
             ("studio-delivery", (1280.0, 800.0), SOURCE_EXAMPLES_KEY),
             ("studio-delivery", (1280.0, 800.0), PRODUCT_KEY),
         ] {
-            let mut runtime = runtime(scene, size);
+            let mut runtime = if scene == "studio-delivery" {
+                findings(scene, size)
+            } else {
+                runtime(scene, size)
+            };
             if opener == SOURCE_EXAMPLES_KEY && scene != "studio-compact-evidence" {
                 press(&mut runtime, crate::analysis::exploration::EVIDENCE_KEY);
             } else if scene == "studio-delivery" {
@@ -4038,7 +4087,7 @@ mod tests {
             ("analysis-studio-chart", "analysis-visual-0-1"),
             ("analysis-studio-table", "analysis-studio-table-row-1"),
         ] {
-            let mut runtime = runtime("studio-delivery", (640.0, 480.0));
+            let mut runtime = findings("studio-delivery", (640.0, 480.0));
             press(&mut runtime, view);
             press(&mut runtime, opener);
             assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
@@ -4100,7 +4149,7 @@ mod tests {
     #[test]
     fn studio_distribution_choices_distinguish_columns_and_keep_their_full_names() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut runtime = runtime("studio-suppliers", size);
+            let mut runtime = findings("studio-suppliers", size);
             let compact = size.0 == 640.0;
             for (index, field) in [(2, "address"), (3, "contact_domain")] {
                 if compact {
@@ -4134,7 +4183,7 @@ mod tests {
 
     #[test]
     fn studio_sidebar_finding_label_stays_inside_its_button() {
-        let runtime = runtime("studio-suppliers", (1280.0, 800.0));
+        let runtime = findings("studio-suppliers", (1280.0, 800.0));
         let elements = runtime.elements();
         let (button_index, button) = elements
             .iter()
@@ -4346,7 +4395,7 @@ mod tests {
                 visible_element(&view, key);
             }
             assert!(view.state.analysis.last_request.is_none());
-            let mut published = runtime("exploration-publish", size);
+            let mut published = findings("exploration-publish", size);
             // The result footer follows the chart and can begin below the viewport.
             for key in [
                 super::exploration::EVIDENCE_KEY,
@@ -4386,7 +4435,7 @@ mod tests {
             let verify = runtime("exploration-verify", size);
             assert!(verify.find("analysis-studio-verification-path").is_some());
             if size.0 >= 1280.0 {
-                let product = runtime("exploration-publish", size);
+                let product = findings("exploration-publish", size);
                 assert!(product.find("analysis-studio-period-summary").is_some());
                 assert!(product
                     .elements()

@@ -19,6 +19,8 @@ use sha2::Sha256;
 use crate::accessibility::ViewPreferences;
 use crate::analysis::exploration::stage_findings;
 use crate::analysis::exploration::Phase;
+use crate::analysis::exploration::StudioLesson;
+use crate::analysis::exploration::StudioView;
 use crate::app::State;
 use crate::cloud;
 use crate::icons;
@@ -192,9 +194,36 @@ fn sources(snapshot: &AnalysisExploration, pin: &str) -> Vec<Source> {
     result
 }
 
+fn available(state: &State) -> Option<(&AnalysisExploration, String)> {
+    let (snapshot, pin) = state.studio_discovery()?;
+    let exploration = state.analysis.exploration.as_ref()?;
+    let studio = &exploration.studio;
+    if exploration.review_phase.is_some_and(|p| p != Phase::Publish)
+        || studio.lesson != StudioLesson::Result
+        || studio.intelligence_panel.is_some()
+        || studio.guide.open
+        || studio.focus
+        || studio.evidence_opener.is_some()
+        || stage_findings(snapshot, Phase::Publish).is_empty()
+    {
+        return None;
+    }
+    Some((snapshot, pin))
+}
+
+pub(super) fn showing(studio: &StudioView) -> bool {
+    !studio.discovery.collapsed
+        && studio.product_family.is_none()
+        && !studio.product_overview
+        && !studio.combine_fields
+}
+
 fn access(state: &mut State) -> Option<&mut Session> {
-    let (_, pin) = state.studio_discovery()?;
+    let (_, pin) = available(state)?;
     let studio = &mut state.analysis.exploration.as_mut()?.studio;
+    if !showing(studio) {
+        return None;
+    }
     studio.discovery.edit(pin)
 }
 
@@ -234,15 +263,70 @@ fn open_source(state: &mut State, id: &str, tx: &mut Tx) {
     }
 }
 
-fn toggle(state: &mut State, tx: &mut Tx) {
-    if state.studio_discovery().is_none() {
+// Re-resolve the stable ID when crossing from Patterns to the full chart.
+// A changed publication or stale callback must never open another finding.
+fn switch(
+    state: &mut State,
+    tx: &mut Tx,
+    pin: &str,
+    from_graph: bool,
+    selected: Option<&str>,
+) {
+    let Some((snapshot, live)) = available(state) else {
         return;
+    };
+    let Some(exploration) = state.analysis.exploration.as_ref() else {
+        return;
+    };
+    if live != pin
+        || showing(&exploration.studio) != from_graph
+        || state.analysis.product_modal.is_some()
+    {
+        return;
+    }
+    if let Some(id) = selected {
+        let current = exploration
+            .studio
+            .discovery
+            .current(pin)
+            .and_then(Session::selected_id);
+        if current != Some(id) {
+            return;
+        }
+        let Some(source) = sources(snapshot, pin)
+            .into_iter()
+            .find(|s| s.observation.id == id)
+        else {
+            return;
+        };
+        let Some(step) = stage_findings(snapshot, Phase::Publish)
+            .iter()
+            .position(|(index, _)| *index == source.finding)
+        else {
+            return;
+        };
+        state.select_studio_finding(Phase::Publish, step, tx);
+        if let Some(mark) = source.mark {
+            state.select_studio_mark(source.finding, mark, None, tx);
+        }
     }
     let Some(exploration) = &mut state.analysis.exploration else {
         return;
     };
-    let collapsed = &mut exploration.studio.discovery.collapsed;
-    *collapsed = !*collapsed;
+    let studio = &mut exploration.studio;
+    studio.discovery.collapsed = from_graph;
+    if from_graph && selected.is_some() {
+        studio.filter = None;
+        studio.show_filters = false;
+        studio.graph_origin = None;
+        studio.graph_kind = None;
+        studio.graph_extended = false;
+    } else if !from_graph {
+        studio.product_family = None;
+        studio.product_overview = false;
+        studio.product_expanded = false;
+        studio.combine_fields = false;
+    }
     tx.focus(TOGGLE, tx.focus_visible());
     tx.scroll_into_view(TOGGLE);
 }
@@ -253,70 +337,68 @@ pub(super) fn panel(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> Option<El> {
-    let (snapshot, pin) = state.studio_discovery()?;
-    if stage_findings(snapshot, Phase::Publish).is_empty() {
-        return None;
-    }
-    let exploration = state.analysis.exploration.as_ref()?;
-    let studio = &exploration.studio;
-    if exploration
-        .review_phase
-        .is_some_and(|p| p != Phase::Publish)
-        || studio.intelligence_panel.is_some()
-        || studio.product_family.is_some()
-        || studio.guide.open
-        || studio.focus
-        || studio.evidence_opener.is_some()
-    {
-        return None;
-    }
-    let view = &studio.discovery;
-    let label = if view.collapsed {
-        "Show patterns"
+    let (snapshot, pin) = available(state)?;
+    let studio = &state.analysis.exploration.as_ref()?.studio;
+    let from_graph = showing(studio);
+    let session = studio.discovery.current(&pin);
+    let sources = if from_graph {
+        sources(snapshot, &pin)
     } else {
-        "Hide patterns"
+        Vec::new()
     };
+    let selected = session
+        .and_then(Session::selected_id)
+        .filter(|id| sources.iter().any(|s| s.observation.id == *id))
+        .map(str::to_owned);
+    let label = if !from_graph {
+        "Return to Patterns"
+    } else if selected.is_some() {
+        "Open full finding"
+    } else {
+        "Charts and tables"
+    };
+    let revision = pin.clone();
     let button = ActionButton::new(label)
         .key(TOGGLE)
         .icon(&icons::OBSERVE)
-        .on_press_tx(toggle)
+        .on_press_tx(move |state, tx| switch(state, tx, &revision, from_graph, selected.as_deref()))
         .build(kit, preferences, None)
-        .expanded(!view.collapsed);
+        .expanded(from_graph);
     let mut body = rune::col().w_full().min_w(0.0).gap(8.0).child(button);
-    if !view.collapsed {
-        let rows = sources(snapshot, &pin)
-            .into_iter()
-            .map(|source| source.observation)
-            .collect();
+    if from_graph {
+        let rows = sources.into_iter().map(|source| source.observation).collect();
+        let findings = stage_findings(snapshot, Phase::Publish);
+        let verification = findings.first().map(|(_, f)| f.verification);
+        let common = verification.filter(|v| findings.iter().all(|(_, f)| f.verification == *v));
         body = body
-            .on_key(|state: &mut State, event, tx| {
+            .on_key(move |state: &mut State, event, tx| {
                 if event.key != rune::Key::Escape || event.mods != rune::Mods::default() {
                     return false;
                 }
                 if !tx.key_repeat() {
-                    toggle(state, tx);
+                    switch(state, tx, &pin, true, None);
                 }
                 true
             })
-            .child(
-                quiet(
-                    format!(
-                        "Interactive patterns over up to {LIMIT} published marks, rows, links \
-                         and findings from this lens. One mark can summarize many records. \
-                         Live activity stays in the right rail."
-                    ),
-                    kit,
-                )
-                .wrap(),
-            )
             .child(discovery::view::<State>(
-                view.current(&pin).unwrap_or(&Session::default()),
+                session.unwrap_or(&Session::default()),
                 rows,
                 width,
                 kit,
                 access,
                 open_source,
-            ));
+            ))
+            .children(common.map(|verification| {
+                let (icon, tone) = super::super::verification_signal(verification);
+                crate::ui_components::status_pill(verification.label(), Some(icon), tone, kit)
+            }))
+            .child(
+                quiet(
+                    format!("Up to {LIMIT} observations. One mark can summarize many records."),
+                    kit,
+                )
+                .wrap(),
+            );
     }
     Some(body)
 }

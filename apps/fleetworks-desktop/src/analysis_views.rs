@@ -973,11 +973,14 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
             );
             if profile.status == RunStatus::Completed {
                 let width = size[0] - 40.0;
-                body = body.children(field_patterns::panel(state, width, preferences, kit));
+                let patterns = field_patterns::panel(state, width, preferences, kit);
+                let in_patterns = patterns.is_some() && !state.analysis.field_patterns.collapsed;
+                body = body.children(patterns);
                 body = body.child(profile_stages(compact, kit)).child(guide::view(
                     state,
                     profile,
                     compact,
+                    in_patterns,
                     report,
                     preferences,
                     kit,

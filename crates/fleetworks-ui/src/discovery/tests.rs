@@ -268,8 +268,12 @@ fn reset_visualization_clears_all_state_and_advances_repaint_epoch() {
     s.turn = 2.0;
     s.zoom = 1.5;
 
+    s.pinned = Some("b".into());
+    s.inlay = true;
+    s.details = true;
     s.reset_visualization();
     s.undo();
+    assert!(s.pinned.is_none() && !s.inlay && !s.details);
     assert_eq!(s.path, Path::default());
     assert!(s.undo.is_empty() && s.saved.is_none() && s.inspected.is_none());
     assert!(!s.isolated);
@@ -366,6 +370,7 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
     rt.frame(time);
 
     assert!(rt.find("discovery-sky").is_some());
+    assert!(rt.find("patterns-legend").is_some());
     assert!(rt.find("discover-activity").is_none());
     assert!(
         !rt.elements().iter().any(|el| {
@@ -421,6 +426,26 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
     assert_eq!(rt.state.session.repaint_epoch(), 2);
     assert!(has_active_key(&rt, "discovery-sky-dust-2"));
     assert!(has_active_key(&rt, "discovery-sky-ink-2"));
+
+    rt.update(|state, _| {
+        for (i, row) in state.rows.iter_mut().enumerate() {
+            row.evidence = Evidence::Present(i as u64);
+            row.value = Some(i as f64);
+        }
+    });
+    time += 0.1;
+    rt.frame(time);
+    press(&mut rt, "patterns-pin", &mut time);
+    assert_eq!(rt.state.session.pinned.as_deref(), Some("d"));
+    press(&mut rt, "patterns-mark-0", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("a"));
+    assert!(has_active_key(&rt, "patterns-compare"));
+    press(&mut rt, "patterns-inlay", &mut time);
+    assert!(rt.state.session.inlay);
+    assert!(has_active_key(&rt, "patterns-legend"));
+    press(&mut rt, "discover-restart", &mut time);
+    assert!(!rt.state.session.inlay);
+    assert!(rt.state.session.pinned.is_none());
 }
 
 #[test]
@@ -500,4 +525,87 @@ fn caption_tracks_the_current_interface_match_and_clears_on_expiry() {
     s.choose("kind/expired".into());
     assert!(explain(&s, &rows).is_none());
     assert!(explain(&Session::default(), &[]).is_none());
+}
+
+#[test]
+fn following_a_mark_keeps_the_real_previous_bucket_and_restores_history() {
+    let mut rows = fixture();
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.evidence = Evidence::Chart {
+            finding: 2,
+            section: Some("North".into()),
+            unit: "mm".into(),
+            line: true,
+            position: Some(i as i64),
+        };
+    }
+    let mut s = Session::default();
+    let a = Analysis::new(&rows, &s.path);
+    assert_eq!(s.selected_id(), None);
+    s.follow(&a.locate("b").unwrap());
+    s.pinned = Some("b".into());
+    s.follow(&a.locate("c").unwrap());
+    assert_eq!(s.selected_id(), Some("c"));
+    let current = Analysis::new(&rows, &s.path);
+    let stops = traversal::trail(&current, &s);
+    assert_eq!(stops.len(), 2);
+    assert_eq!(stops[1].label, "b");
+    assert_eq!(
+        caption::focused(&current, &s).as_deref(),
+        Some("The measured value fell from 10 to 2 mm.")
+    );
+    s.pinned = None;
+    assert!(caption::focused(&current, &s).unwrap().contains("10 to 2"));
+    let trimmed = Analysis::new(&rows[2..], &s.path);
+    assert!(!traversal::trail(&trimmed, &s).iter().any(|x| x.label == "b"));
+    s.rewind(stops[1].index);
+    assert_eq!(s.selected_id(), Some("b"));
+    s.undo();
+    assert!(s.selected_id().is_none());
+}
+
+#[test]
+fn compare_requires_a_common_unit_series_and_two_measured_observations() {
+    let point = |id, time, host, v| {
+        let mut row = reading(id, time, host, v);
+        row.evidence = Evidence::Vigil;
+        row.kind = "Interface".to_owned();
+        row
+    };
+    let pin = point("a", 10, "eth0", 27.4);
+    let mut other = point("b", 20, "eth0", 54.1);
+    assert!(traversal::comparison(&other, &pin).unwrap().contains("+26.7"));
+    assert!(traversal::comparison(&pin, &pin).is_none());
+    other.identity = Some("eth1".into());
+    assert!(traversal::comparison(&other, &pin).is_none());
+    other.identity = pin.identity.clone();
+    for value in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.)] {
+        other.value = value;
+        assert!(traversal::comparison(&other, &pin).is_none());
+    }
+    other.value = Some(0.);
+    assert!(traversal::comparison(&other, &pin).unwrap().contains("-27.4"));
+    let mut rows = fixture();
+    rows[0].evidence = Evidence::DistinctMinimum(2);
+    rows[1].evidence = Evidence::DistinctMinimum(9);
+    let summary = traversal::comparison(&rows[0], &rows[1]).unwrap();
+    assert!(summary.contains("lower bounds") && !summary.contains("difference"));
+}
+
+#[test]
+fn chart_navigation_retains_source_order_and_rejects_ambiguous_keys() {
+    let mut rows = fixture();
+    for row in &mut rows {
+        row.evidence = Evidence::Present(1);
+        row.at_ms = None;
+        row.label = "Same".into();
+    }
+    rows.reverse();
+    rows.push(rows[2].clone());
+    let a = Analysis::new(&rows, &Path::default());
+    let series = traversal::series(&a, &rows[0]);
+    let ids: Vec<_> = series.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["d", "c", "a"]);
+    assert!(a.locate("b").is_none());
+    assert_eq!(a.locate("a").unwrap().id, "a");
 }

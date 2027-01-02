@@ -102,9 +102,12 @@ fn native_rail_inspects_activity_on_both_routes_and_clears_on_authority_change()
         rt.frame(0.02);
         let search = rt.find("workspace-command-trigger").unwrap();
         let icon = rt.find("venture-cloud").unwrap();
+        assert!(rt.find("activity-key").is_some());
         assert!(search.1 < icon.1 && (search.0 - icon.0).abs() < 1.);
         click(&mut rt, "venture-cloud");
         assert!(rt.find("active-trace").is_some());
+        assert!(rt.find("activity-roles").is_some());
+        assert!(rt.find("activity-key").is_some());
         assert!(rt.find("activity-miniature").is_some());
         assert!(rt.find("cloud-projection").is_none());
         rt.update(|s, _| {

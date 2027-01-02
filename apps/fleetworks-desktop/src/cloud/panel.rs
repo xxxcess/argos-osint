@@ -67,6 +67,49 @@ fn chip(
         )
 }
 
+// Keep the same primitive order in the narrow rail and the expanded trace.
+// Signal colors on traveling pulses are keyed separately by the trace filters.
+fn primitive_key(kit: &Kit, compact: bool) -> El {
+    let (key, view) = if compact {
+        ("activity-key", rune::col().gap(1.))
+    } else {
+        ("activity-roles", rune::row().gap(10.).center_y().scroll_x())
+    };
+    let mut view = view.key(key).role("group").label("Activity color key");
+    for (name, color) in galaxy::formation::ARMS {
+        let label = if compact {
+            match name {
+                "Perception" => "Perc",
+                "Memory" => "Mem",
+                "Association" => "Link",
+                "Prediction" => "Pred",
+                "Attention" => "Attn",
+                _ => name,
+            }
+        } else {
+            name
+        };
+        view = view.child(
+            rune::row()
+                .center_y()
+                .gap(4.)
+                .label(name)
+                .help(name)
+                .child(rune::el().size(6., 6.).radius(3.).fill(theme::hex(color)))
+                .child(
+                    rune::text(label)
+                        .font(rune::TextStyle {
+                            size: if compact { 10. } else { 12. },
+                            line_height: if compact { 12. } else { 16. },
+                            ..kit.ty.small_medium
+                        })
+                        .color(kit.c.text_base),
+                ),
+        );
+    }
+    view
+}
+
 pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     state.cloud.reduced.set(preferences.reduced_motion);
     let open = state.cloud.open;
@@ -121,7 +164,7 @@ pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> 
     if open {
         control = control.fill(theme::hex("#193342"));
     }
-    crate::app::venture_action_caption(control, "Activity", kit)
+    crate::app::venture_action_caption(control, "Activity", kit).child(primitive_key(kit, true))
 }
 
 fn select(state: &mut State, e: Event, tx: &mut Tx) {
@@ -390,7 +433,7 @@ pub(crate) fn overlay(
     let h = if cloud.enlarged {
         available
     } else {
-        ((height * 0.39).clamp(220., 334.) + reserve).min(available)
+        ((height * 0.39).clamp(220., 334.) + reserve + 26.).min(available)
     };
     let color = kit.c.text_base;
     let compact = w < 945.;
@@ -552,15 +595,6 @@ pub(crate) fn overlay(
         ));
     }
     if count == 0 {
-        if cloud.events.is_empty() {
-            for (name, hex) in galaxy::formation::ARMS {
-                events = events.child(
-                    rune::text(name)
-                        .font(kit.ty.small_medium)
-                        .color(theme::hex(hex)),
-                );
-            }
-        }
         events=events.child(crate::views::quiet(if cloud.events.is_empty() {
             "No activity yet. Studio, Vigil, BBK and authorized jobs appear here as they report work."
         }else{"No matching events. Choose All to see the full trace."},kit));
@@ -648,7 +682,7 @@ pub(crate) fn overlay(
     if let Some(row) = extra_filters {
         panel = panel.child(row);
     }
-    panel = panel.child(body);
+    panel = panel.child(primitive_key(kit, false)).child(body);
     if deck > 0. {
         panel = panel.child(messages::deck(cloud, deck, compact, kit));
     }

@@ -1,12 +1,14 @@
 //! All actions use source keys. Projected positions never participate in ranking.
 
+mod product;
+
 use std::rc::Rc;
 
 use rune::{El, Key, Mods, Tx};
 use rune_kit::Kit;
 
 use super::model::{Analysis, Group, Hit, Path, Sample};
-use super::{caption, sky, Access, Session};
+use super::{caption, sky, traversal, Access, Session};
 use crate::theme;
 
 const FACETS: [&str; 3] = ["Timing", "Shared ID", "Volume"];
@@ -123,7 +125,7 @@ impl<S: 'static> Panel<'_, S> {
     }
 
     fn navigation(&self) -> El {
-        let mut actions = strip().child(self.caption("PATTERNS"));
+        let mut actions = strip().flex_wrap().child(self.caption("PATTERNS"));
         if !self.session.undo.is_empty() {
             actions = actions.child(self.chip("discover-undo", "Back", false, Session::undo));
         }
@@ -277,9 +279,24 @@ impl<S: 'static> Panel<'_, S> {
             .links(s.inspected.as_ref())
             .map(|m| (m.sample.row.id.clone(), compact(&m.sample.row.label)))
             .collect();
+        let stops = traversal::trail(a, s);
+        let trail = stops.len() == 2;
+        let follow = s
+            .inspected
+            .as_ref()
+            .and_then(|id| a.matches.iter().find(|h| &h.sample.row.id == id))
+            .and_then(|h| a.destination(h));
+        let scene = sky::Scene {
+            nodes,
+            links,
+            active: a.active % 6,
+            seed: compact(&seed.row.label),
+            history: if trail { stops } else { Vec::new() },
+            follow,
+        };
         let mut panel = card()
             .children((!sidebar).then(|| self.navigation()))
-            .children(caption::explain(a, s.inspected.as_ref()).map(|sentence| {
+            .children(caption::focused(a, s).map(|sentence| {
                 self.title(sentence.clone())
                     .key("discovery-explanation")
                     .label(sentence)
@@ -287,15 +304,15 @@ impl<S: 'static> Panel<'_, S> {
                     .min_w(0.)
                     .wrap_anywhere()
             }))
+            .children((!sidebar).then(|| product::legend(self.kit)))
             .child(rune::row().center().w_full().child(sky::sky(
                 side,
-                nodes,
-                links,
-                a.active % 6,
+                scene,
                 self.access,
                 s,
                 self.kit,
             )))
+            .children(sidebar.then(|| product::legend(self.kit)))
             .child(
                 strip()
                     .flex_wrap()
@@ -320,30 +337,23 @@ impl<S: 'static> Panel<'_, S> {
                         Session::reset_visualization,
                     )),
             );
-        let index = a.selection(s.inspected.as_ref());
-        if let Some(hit) = a.matches.get(index) {
-            let label = format!(
-                "{} → {}   ·   {:.1} pts",
-                seed.row.label,
-                hit.sample.row.label,
-                hit.score * 100.
-            );
-            panel = panel.child(self.title(label));
-            if let Some(target) = a.destination(hit) {
-                let follow = move |s: &mut Session| s.follow(&target);
-                panel = panel.child(self.chip("discover-follow", "Follow match", false, follow));
-            }
+        let mode = if s.inlay {
+            "Inlay · Select a mark to follow its evidence."
+        } else if trail {
+            "Trail · Select an earlier step to branch."
         } else {
-            panel = panel.child(self.title(format!("No matches for {}", seed.row.label)));
-        }
-        let help = "Drag to rotate. Select a group or link to inspect it. \
-                    Links show up to three similar observations. Position and glow are illustrative.";
+            "Orbit · Select the center to expand evidence."
+        };
+        panel = panel.child(self.note(mode));
+        let help = "Drag to rotate. Select a link to inspect it, then again to follow it.";
         panel.child(self.note(help))
     }
 
     fn source(&self, sample: Sample<'_>, matched: bool) -> El {
         let (key, label) = if matched {
             ("discovery-match-source", "Open matching source")
+        } else if self.session.inspected.is_some() {
+            ("discovery-source", "Open starting source")
         } else {
             ("discovery-source", "Open source")
         };
@@ -360,7 +370,6 @@ impl<S: 'static> Panel<'_, S> {
             .child(self.title(group.name.clone()))
             .child(self.note(format!("Starting from {}", seed.row.label)))
             .child(self.note(seed.row.detail.clone()))
-            .child(self.source(seed, false))
             .child(self.caption(format!("Choose a starting point   ·   {count}")));
         for (i, member) in group.members.iter().enumerate().skip(page * 3).take(3) {
             let id = member.row.id.clone();
@@ -506,8 +515,7 @@ impl<S: 'static> Panel<'_, S> {
         }
         panel = panel
             .child(self.note(reasons.join("   ·   ")))
-            .child(self.note("Points measure similarity. Missing fields add no points."))
-            .child(self.source(hit.sample, true));
+            .child(self.note("Points measure similarity. Missing fields add no points."));
         if hit.traits.iter().flatten().count() > 0
             && self.analysis.available.iter().filter(|&&x| x).count() > 1
         {
@@ -605,53 +613,105 @@ impl<S: 'static> Panel<'_, S> {
                     .child(clear),
             );
         }
+        let s = self.session;
         let wide = width >= 895.;
         let medium = width >= 580.;
-        let mut side = if wide {
-            width - 566.
+        let sidebar = medium && !wide;
+        let product_width = if wide && s.inlay {
+            width * 0.61
+        } else if wide {
+            width * 0.36
+        } else if medium && s.inlay {
+            width * 0.53
         } else if medium {
-            width - 282.
+            246.
+        } else {
+            width
+        };
+        let space = if medium {
+            width - product_width - 38.
         } else {
             width - 32.
         };
-        let sidebar = medium && !wide;
-        // The macOS coverage notice takes another row above compact Vigil Studio.
-        // Leave the sky center and source button visible together below the caption.
-        if cfg!(target_os = "macos")
-            && sidebar
-            && width < 720.
-            && seed.row.evidence == super::Evidence::Vigil
-        {
-            side = side.min(244.);
-        }
-        let guide = self.neighborhoods();
-        let mut center =
-            rune::col()
-                .gap(8.)
-                .min_w(0.)
-                .child(self.cloud(side.clamp(180., 480.), seed, sidebar));
-        if self.session.path.custom {
-            center = center.child(self.comparison());
-        }
-        let right = rune::col()
-            .gap(8.)
+        let side = space.clamp(180., if sidebar { 238. } else { 480. });
+        let graph = self.cloud(side, seed, sidebar).grow(1.);
+        let product = rune::col()
             .min_w(0.)
+            .gap(6.)
             .children(sidebar.then(|| self.navigation()))
-            .child(self.records(&a.groups[a.active], seed))
-            .child(self.investigation(seed));
-        let row = rune::row().w_full().gap(10.);
+            .child(self.product(seed, product_width, sidebar));
+        let top = if medium {
+            rune::row()
+                .w_full()
+                .gap(10.)
+                .child(graph)
+                .child(product.w(product_width))
+        } else if s.inlay {
+            rune::col().w_full().gap(8.).child(product).child(graph)
+        } else {
+            rune::col().w_full().gap(8.).child(graph).child(product)
+        };
+        let access = self.access;
+        let mut body = body.child(top).on_key(move |state: &mut S, event, tx| {
+            if event.key != Key::Escape || event.mods != Mods::default() {
+                return false;
+            }
+            let Some(session) = access(state) else {
+                return false;
+            };
+            if !session.inlay && session.undo.is_empty() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                if session.inlay {
+                    session.toggle_inlay();
+                } else {
+                    session.undo();
+                }
+                tx.focus("discover-restart", true);
+                tx.scroll_into_view("guided-discovery");
+            }
+            true
+        });
+        let show = s.details
+            || (s.path.custom && (s.path.priority.is_some() || s.path.strict));
+        if !show {
+            return body.child(
+                strip()
+                    .flex_wrap()
+                    .child(self.chip("patterns-details", "All groups and matches", false, |s| {
+                        s.details = true;
+                    }))
+                    .child(self.chip("discover-guide", "Custom path", false, |s| {
+                        s.details = true;
+                        if !s.path.custom {
+                            s.edit(|p| p.custom = true);
+                        }
+                    })),
+            );
+        }
+        if !s.path.strict && s.path.priority.is_none() {
+            body = body.child(self.chip("patterns-details", "Hide details", true, |s| {
+                s.details = false;
+            }));
+        }
+        let groups = self.neighborhoods();
+        let records = self.records(&a.groups[a.active], seed);
+        let mut matches = self.investigation(seed);
+        if s.path.custom {
+            matches = matches.child(self.comparison());
+        }
         if wide {
             body.child(
-                row.child(guide.w(232.))
-                    .child(center.grow(1.))
-                    .child(right.w(278.)),
+                rune::row()
+                    .w_full()
+                    .gap(10.)
+                    .child(groups.w(width * 0.3))
+                    .child(records.w(width * 0.3))
+                    .child(matches.grow(1.)),
             )
-        } else if medium {
-            // At 640×480 the source action and cloud should be visible together.
-            let left = center.grow(1.).child(guide);
-            body.child(row.child(left).child(right.w(246.)))
         } else {
-            body.child(center).child(guide).child(right)
+            body.child(groups).child(records).child(matches)
         }
     }
 }

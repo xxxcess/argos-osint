@@ -107,19 +107,23 @@ fn investigate(state: &mut WatchState, key: &str, tx: &mut Tx) {
 
 pub(super) fn view(state: &WatchState, rows: &[&Record], width: f32) -> El {
     let samples = window(rows.iter().copied()).map(observation).collect();
-    stack()
-        .child(note(format!(
-            "Latest {} matching arrivals · Gaps excluded · Only measured interfaces have a send rate",
-            rows.len().min(LIMIT)
-        )))
-        .child(discovery::view::<WatchState>(
-            &state.studio.discovery,
-            samples,
-            width,
-            &kit(),
-            |s| active(s).then_some(&mut s.studio.discovery),
-            investigate,
-        ))
+    let scope = note(format!(
+        "Latest {} matching arrivals · Gaps excluded · Only measured interfaces have a send rate",
+        rows.len().min(LIMIT)
+    ));
+    let patterns = discovery::view::<WatchState>(
+        &state.studio.discovery,
+        samples,
+        width,
+        &kit(),
+        |s| active(s).then_some(&mut s.studio.discovery),
+        investigate,
+    );
+    if width < 720.0 {
+        stack().child(patterns).child(scope)
+    } else {
+        stack().child(scope).child(patterns)
+    }
 }
 
 #[cfg(test)]

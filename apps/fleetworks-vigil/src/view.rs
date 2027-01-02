@@ -392,7 +392,12 @@ pub(super) fn view(state: &WatchState, cx: &mut Cx<WatchState>) -> El {
             let mut instruments = instrument_tabs(state, compact_tabs);
             if state.screen != Screen::Current && compact_tabs {
                 instruments = instruments.children(home::monitoring(state, reply, true));
-                body = body.child(note(&reply.snapshot.status));
+                if state.screen == Screen::Patterns && size[0] >= 580.0 {
+                    let status = note(&reply.snapshot.status).w(0.0).grow(1.0);
+                    instruments = instruments.child(status);
+                } else {
+                    body = body.child(note(&reply.snapshot.status));
+                }
             } else if compact_tabs {
                 instruments = instruments
                     .child(rune::el().grow(1.0))
@@ -927,18 +932,26 @@ fn history(state: &WatchState, reply: &WindowReply, size: [f32; 2]) -> El {
             overview,
         ));
     } else {
-        list = list.child(
-            row()
-                .child(
-                    stack()
-                        .w(0.0)
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(headline(heading))
-                        .child(note(description)),
-                )
-                .child(controls.w(0.0).grow(0.52).justify_end()),
-        );
+        if state.screen == Screen::Patterns && (580.0..720.0).contains(&size[0]) {
+            list = list.gap(8.0).child(
+                row()
+                    .child(title(heading))
+                    .child(controls.w(0.0).grow(1.0).justify_end()),
+            );
+        } else {
+            list = list.child(
+                row()
+                    .child(
+                        stack()
+                            .w(0.0)
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(headline(heading))
+                            .child(note(description)),
+                    )
+                    .child(controls.w(0.0).grow(0.52).justify_end()),
+            );
+        }
         if state.screen == Screen::Files {
             list = list
                 .children(intelligence::behavior(

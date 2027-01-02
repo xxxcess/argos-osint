@@ -263,7 +263,7 @@ impl<S: 'static> Panel<'_, S> {
             }))
     }
 
-    fn cloud(&self, side: f32, seed: Sample<'_>) -> El {
+    fn cloud(&self, side: f32, seed: Sample<'_>, sidebar: bool) -> El {
         let a = &self.analysis;
         let s = self.session;
         let nodes = a
@@ -278,7 +278,7 @@ impl<S: 'static> Panel<'_, S> {
             .map(|m| (m.sample.row.id.clone(), compact(&m.sample.row.label)))
             .collect();
         let mut panel = card()
-            .child(self.navigation())
+            .children((!sidebar).then(|| self.navigation()))
             .child(rune::row().center().w_full().child(sky::sky(
                 side,
                 nodes,
@@ -591,7 +591,7 @@ impl<S: 'static> Panel<'_, S> {
             );
         }
         let wide = width >= 895.;
-        let medium = width >= 610.;
+        let medium = width >= 580.;
         let side = if wide {
             width - 566.
         } else if medium {
@@ -599,30 +599,32 @@ impl<S: 'static> Panel<'_, S> {
         } else {
             width - 32.
         };
+        let sidebar = medium && !wide;
         let guide = self.neighborhoods();
         let mut center = rune::col()
             .gap(8.)
             .min_w(0.)
-            .child(self.cloud(side.clamp(180., 480.), seed));
+            .child(self.cloud(side.clamp(180., 480.), seed, sidebar));
         if self.session.path.custom {
             center = center.child(self.comparison());
         }
         let right = rune::col()
             .gap(8.)
             .min_w(0.)
+            .children(sidebar.then(|| self.navigation()))
             .child(self.records(&a.groups[a.active], seed))
             .child(self.investigation(seed));
-        if medium {
-            let row = rune::row()
-                .w_full()
-                .gap(10.)
-                .child(guide.w(232.))
-                .child(center.grow(1.));
-            if wide {
-                body.child(row.child(right.w(278.)))
-            } else {
-                body.child(row).child(right)
-            }
+        let row = rune::row().w_full().gap(10.);
+        if wide {
+            body.child(
+                row.child(guide.w(232.))
+                    .child(center.grow(1.))
+                    .child(right.w(278.)),
+            )
+        } else if medium {
+            // At 640×480 the source action and cloud should be visible together.
+            let left = center.grow(1.).child(guide);
+            body.child(row.child(left).child(right.w(246.)))
         } else {
             body.child(center).child(guide).child(right)
         }

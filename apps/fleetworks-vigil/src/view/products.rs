@@ -122,11 +122,18 @@ pub(super) fn view(
     } else {
         "Retained history"
     };
+    let records = super::count_label(rows.len(), "record");
+    let summary = format!(
+        "{scope} · {records} through #{} · To review {warnings} · Gaps {gaps}",
+        latest.id
+    );
+    let time = stamp(latest.at_ms);
     let mut body = stack()
-        .child(note(format!(
-            "{scope} · {} records through arrival #{} ({}) · {warnings} unreviewed warnings · {gaps} recorded gaps",
-            rows.len(), latest.id, stamp(latest.at_ms)
-        )))
+        .child(if width < 720.0 {
+            note(summary).description(time)
+        } else {
+            note(format!("{summary} · {time}"))
+        })
         .child(tabs);
     if let Some(after) = reply
         .snapshot

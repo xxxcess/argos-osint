@@ -779,6 +779,24 @@ mod tests {
     }
 
     #[test]
+    fn compact_patterns_opens_with_source_and_cloud_together() {
+        let mut state = fixture(Screen::Patterns);
+        add_discovery_fixture(&mut state);
+        add_guided_samples(&mut state);
+        let mut rt = Runtime::new(state, view::view, (640.0, 480.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.frame(0.1);
+        for key in ["discovery-source", "discover-restart", "watch-filter"] {
+            let (x, y) = rt.find(key).unwrap();
+            assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y));
+        }
+        let (x, y) = rt.find("discovery-sky").unwrap();
+        assert!((0.0..640.0).contains(&x));
+        assert!((0.0..480.0).contains(&y));
+    }
+
+    #[test]
     fn products_keep_review_explicit_and_stop_separate_from_monitoring() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut state = fixture(Screen::Patterns);

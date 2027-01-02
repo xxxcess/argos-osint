@@ -60,6 +60,7 @@ mod tests;
 pub mod text_review;
 
 pub(crate) use history::date_time;
+pub(crate) use oracle::temporal_baseline_limit;
 pub(crate) const MAX_ATTRIBUTE_BYTES: usize = relations::MAX_ATTRIBUTE_BYTES;
 pub use stream::FullSource;
 

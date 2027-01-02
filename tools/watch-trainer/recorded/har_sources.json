@@ -1,0 +1,66 @@
+{
+  "aftonbladet": {
+    "path": "sitespeedio/coach-core/3a16bd8277165f0c78f6e403622085cd23c6a589/test/har/files/cacheHeaders.har",
+    "sha256": "1fa6c315ee68734820cf0aeee008784be7b10c3c274c8e9c34aa97c0443eefc8",
+    "requests": 212,
+    "pages": 2,
+    "creator": "WebPagetest",
+    "browser": "Google Chrome"
+  },
+  "cnet": {
+    "path": "sitespeedio/coach-core/3a16bd8277165f0c78f6e403622085cd23c6a589/test/har/files/cpuTime.har",
+    "sha256": "a2fbccd708f029c91623073dbf5e74182846369f20bbe89846f52cec6074183a",
+    "requests": 258,
+    "pages": 1,
+    "creator": "chrome-har",
+    "browser": "Chrome"
+  },
+  "cnn": {
+    "path": "haralyzer/haralyzer/29ffe0d2e26dc97b2adaa329328beb228ba8c356/tests/data/cnn.har",
+    "sha256": "3f984b5cfd0c65851d0f98b6d92fc838a9d838c744349f8b15133d5de4679629",
+    "requests": 145,
+    "pages": 1,
+    "creator": "Firebug",
+    "browser": "Firefox"
+  },
+  "greenweb": {
+    "path": "sitespeedio/sitespeed.io/0e9db23fb6b27cec04b7ae6ba09ed11063a86a1a/test/fixtures/www-thegreenwebfoundation-org.har",
+    "sha256": "43d0b222318e1d7a99c1d8a90d54c66ef44eaf0ebfb666581661ea8bcfc2a099",
+    "requests": 51,
+    "pages": 1,
+    "creator": "chrome-har",
+    "browser": "HeadlessChrome"
+  },
+  "sitespeed": {
+    "path": "sitespeedio/sitespeed.io/0e9db23fb6b27cec04b7ae6ba09ed11063a86a1a/test/fixtures/www-sitespeed-io.har",
+    "sha256": "87362110c78b1681c7a21ab0e5ecf177e0f2ef92f7ba44b995b13f9be39d948e",
+    "requests": 14,
+    "pages": 1,
+    "creator": "Browsertime",
+    "browser": "Chrome"
+  },
+  "software": {
+    "path": "janodvarko/harviewer/579969c6bb5537e0ddb358c6a273325eed16fe18/webapp/examples/softwareishard.com.har",
+    "sha256": "b63087995c1d7e59b408f79e7fce0f770c65caba07156ef55ed87918f3caf525",
+    "requests": 40,
+    "pages": 2,
+    "creator": "Firebug",
+    "browser": "Firefox"
+  },
+  "sweden": {
+    "path": "sitespeedio/coach-core/3a16bd8277165f0c78f6e403622085cd23c6a589/test/har/files/compressAssets2.har",
+    "sha256": "ebc3815cd5d255b58242c6ec1b2953829891a83008bcf1f7da3487f43422c2de",
+    "requests": 222,
+    "pages": 3,
+    "creator": "Firefox",
+    "browser": "Firefox"
+  },
+  "wikipedia": {
+    "path": "sitespeedio/coach-core/3a16bd8277165f0c78f6e403622085cd23c6a589/test/har/files/en.wikipedia.org.spdy-wpt.har",
+    "sha256": "c670f7c0d82d5be50ad0a9964a11d57cb70444fec63f8c089fc7cbe69fa68fc5",
+    "requests": 102,
+    "pages": 6,
+    "creator": "WebPagetest",
+    "browser": "Google Chrome"
+  }
+}

@@ -1,5 +1,6 @@
 //! Deterministic checks and temporal joins. Never treat a host mention as
 //! execution or assign interface counters to an application.
+use super::host_memory;
 use super::model;
 use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Action;
@@ -81,8 +82,10 @@ pub fn check(history: &[Observation], row: &Observation, action: Action) -> (Str
                     (old.kind, row.kind),
                     (Kind::File, Kind::Request) | (Kind::Request, Kind::File)
                 ) && within(old, row, 10 * MINUTE)
-                    && nonempty(&old.host).is_some()
-                    && old.host == row.host
+                    && (host_memory::matches(old, row)
+                        || (row.kind == Kind::File
+                            && nonempty(&old.host).is_some()
+                            && old.host == row.host))
             }) {
                 note(old);
                 matches += 1;
@@ -168,6 +171,17 @@ pub fn check(history: &[Observation], row: &Observation, action: Action) -> (Str
 }
 
 pub fn observe(history: &[Observation], row: &mut Observation) {
+    observe_with_file(history, row, None, &[]);
+}
+
+/// The owner resolves index hits to actual records. Check the complete
+/// host and both cutoffs again before admitting the binary feature.
+pub fn observe_with_file(
+    history: &[Observation],
+    row: &mut Observation,
+    source: Option<&Observation>,
+    pending: &[Observation],
+) {
     // Low-volume traffic near zero must not generate huge ratio warnings.
     if row.kind == Kind::Interface && row.sent >= 8 * 1024 * 1024 && row.duration_ms > 0 {
         let (sent, ms, _) = baseline(history, row);
@@ -186,27 +200,53 @@ pub fn observe(history: &[Observation], row: &mut Observation) {
             });
         }
     }
+    if matches!(row.kind, Kind::Gap | Kind::Lookup | Kind::Removed) {
+        return;
+    }
+    let mut eligible = row.eligible();
+    let mut file = None;
     if row.kind == Kind::Request && nonempty(&row.host).is_some() {
-        let same = history.iter().rev().filter(|old| {
-            old.kind == Kind::Request && same_destination(old, row) && within(old, row, MINUTE)
-        });
-        if same.take(10).count() == 9 {
+        file = pending
+            .iter()
+            .rev()
+            .find(|f| host_memory::matches(f, row))
+            .or_else(|| source.filter(|f| host_memory::matches(f, row)));
+        // Repeated requests alone cannot corroborate a file. Reuse the
+        // existing retry scan for older sessions with no index entry.
+        let mut attempts = 0;
+        for old in history.iter().rev() {
+            if old.kind == Kind::Request && same_destination(old, row) && within(old, row, MINUTE) {
+                attempts += 1;
+            } else if file.is_none() && host_memory::matches(old, row) {
+                file = Some(old);
+            }
+            if attempts >= 10 && file.is_some() {
+                break;
+            }
+        }
+        if attempts == 9 {
             row.warning.get_or_insert_with(|| {
                 "Ten requests to the same host in one minute · review retries".into()
             });
         }
+        if file.is_none() {
+            // Restrict automatic suggestions only. Explicit rechecks remain
+            // available and the inference receipt records the actual mask.
+            eligible.retain(|&action| action != Action::LinkHost);
+        }
     }
-    if matches!(row.kind, Kind::Gap | Kind::Lookup | Kind::Removed) {
-        return;
-    }
-    let eligible = row.eligible();
-    let (ranked, inference) = model::rank(history, row, &eligible);
+    let (ranked, inference) = model::rank_with_link(history, row, &eligible, file.is_some());
     let selected = ranked
         .first()
         .copied()
         .filter(|a| eligible.contains(a))
         .unwrap_or(Action::Wait);
-    let (result, related) = check(history, row, selected);
+    let (mut result, mut related) = check(history, row, selected);
+    if selected == Action::LinkHost && related.is_empty() {
+        if let Some(source) = file {
+            (result, related) = check(std::slice::from_ref(source), row, selected);
+        }
+    }
     row.decision = Some(Decision {
         ranked,
         selected,
@@ -234,6 +274,43 @@ mod tests {
             subject: "profile".into(),
             ..Observation::default()
         }
+    }
+
+    #[test]
+    fn repeated_requests_alone_cannot_recommend_a_file_link() {
+        let request = |id| Observation {
+            host: Some("origin.invalid".into()),
+            subject: format!("asset-{id}"),
+            ..event(id, Kind::Request)
+        };
+        let mut history: Vec<_> = (1..10).map(request).collect();
+        let mut focused = request(10);
+        observe(&history, &mut focused);
+        assert!(focused.warning.is_some());
+        assert!(focused.eligible().contains(&Action::LinkHost));
+        let decision = focused.decision.unwrap();
+        assert!(!decision.ranked.contains(&Action::LinkHost));
+        let bit = 1
+            << Action::INFERENCE_ORDER
+                .iter()
+                .position(|a| *a == Action::LinkHost)
+                .unwrap();
+        assert_eq!(decision.inference.unwrap().eligible_mask & bit, 0);
+
+        history[0].kind = Kind::File;
+        let mut focused = request(11);
+        observe(&history, &mut focused);
+        assert_ne!(
+            focused.decision.unwrap().inference.unwrap().eligible_mask & bit,
+            0
+        );
+        history[0].at_ms = focused.at_ms + 1;
+        let mut focused = request(11);
+        observe(&history, &mut focused);
+        assert_eq!(
+            focused.decision.unwrap().inference.unwrap().eligible_mask & bit,
+            0
+        );
     }
 
     #[test]

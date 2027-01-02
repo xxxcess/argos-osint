@@ -33,36 +33,62 @@ impl Model {
         Some(model)
     }
 
+    #[cfg(any(test, feature = "embedded"))]
     pub(super) fn logits(
         &self,
         history: &History<'_>,
         focus: &Observation,
     ) -> [f32; ACTIONS.len()] {
+        self.logits_with_link(history, focus, false)
+    }
+
+    pub(super) fn logits_with_link(
+        &self,
+        history: &History<'_>,
+        focus: &Observation,
+        verified_file: bool,
+    ) -> [f32; ACTIONS.len()] {
         let current = features(focus, focus, true);
         let mut x = [0_f32; 20];
         x[..11].copy_from_slice(&current[..11]);
+        // Feed the existing binary relation, never boost a logit twice or
+        // bypass eligibility, abstention or checkpoint validation.
+        x[11] = f32::from(u8::from(verified_file && focus.kind == Kind::Request));
         let mut peak = 0_f32;
         let mut samples = 0;
         // Binary presence over the last ten minutes prevents burst amplification.
         for event in history.buckets[1..].iter().flatten().flatten() {
-            let f = features(event, focus, false);
+            // Pool only the trained relations used by this event kind. In
+            // particular, compute a rate only for matching interfaces.
+            let same = |a: &Option<String>, b: &Option<String>| nonempty(a).is_some() && a == b;
+            let subject = !event.subject.is_empty() && event.subject == focus.subject;
             match event.kind {
                 Kind::File => {
-                    x[11] = x[11].max(f[11]);
-                    x[13] = x[13].max(f[13]);
-                    x[14] = x[14].max(f[14]);
+                    if same(&event.host, &focus.host) {
+                        x[11] = 1.;
+                    }
+                    if same(&event.sha256, &focus.sha256) {
+                        x[13] = 1.;
+                    }
+                    if subject {
+                        x[14] = 1.;
+                    }
                 }
-                Kind::Request => {
-                    x[12] = x[12].max(f[11]);
-                    x[17] = x[17].max(f[11] * f[14]);
+                Kind::Request if same(&event.host, &focus.host) => {
+                    x[12] = 1.;
+                    if subject {
+                        x[17] = 1.;
+                    }
                 }
-                Kind::Socket => {
-                    x[15] = x[15].max(f[12]);
-                    x[16] = x[16].max(f[12] * f[15]);
+                Kind::Socket if same(&event.ip, &focus.ip) => {
+                    x[15] = 1.;
+                    if same(&event.app, &focus.app) {
+                        x[16] = 1.;
+                    }
                 }
                 Kind::Gap => x[18] = 1.,
-                Kind::Interface if f[14] > 0. => {
-                    peak = peak.max(f[16]);
+                Kind::Interface if subject => {
+                    peak = peak.max(rate(event.sent, event.duration_ms as f32 / 1000.));
                     samples += 1;
                 }
                 _ => {}
@@ -78,6 +104,31 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_host_has_the_same_score_as_a_recent_match_and_never_stacks() {
+        let model = Model::load(BUNDLED_CHECKPOINT).unwrap();
+        let request = Observation {
+            id: 3,
+            at_ms: 600_000,
+            kind: Kind::Request,
+            host: Some("example.invalid".into()),
+            ..Observation::default()
+        };
+        let file = Observation {
+            id: 1,
+            kind: Kind::File,
+            host: request.host.clone(),
+            ..Observation::default()
+        };
+        let past = [file.clone(), Observation { id: 2, ..file }];
+        let empty = retain(&[], &request);
+        let recent = retain(&past, &request);
+        let expected = model.logits(&recent, &request);
+        assert_ne!(model.logits(&empty, &request), expected);
+        assert_eq!(model.logits_with_link(&empty, &request, true), expected);
+        assert_eq!(model.logits_with_link(&recent, &request, true), expected);
+    }
 
     #[test]
     fn student_rejects_bad_schema_and_abstains_without_teacher() {

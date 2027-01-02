@@ -1,5 +1,6 @@
 //! Embedded Watch. One sampler belongs to an explicitly enabled workstation.
 //! Local rules always run, even when the learned selector chooses to wait.
+use fleetworks_vigil_runtime::watch::host_memory::{self, FileHosts};
 use fleetworks_vigil_runtime::watch::intelligence::{Detector, Tick};
 pub(crate) use fleetworks_vigil_runtime::watch::net;
 use fleetworks_vigil_runtime::watch::{enrich, evidence, model};
@@ -90,6 +91,8 @@ pub struct Session {
     repo: Repository,
     owner: String,
     recent: Vec<Observation>,
+    file_hosts: FileHosts,
+    hosts_after_id: u64,
     baseline_after_id: u64,
     access: Access,
     intelligence: enrich::Enrichment,
@@ -102,8 +105,10 @@ impl Session {
         Ok(Self {
             repo: repo.clone(),
             owner: owner.to_owned(),
+            hosts_after_id: recent.last().map_or(0, |row| row.id),
             baseline_after_id: recent.last().map_or(0, |row| row.id),
             recent,
+            file_hosts: FileHosts::default(),
             access: Access::Offline,
             intelligence: enrich::Enrichment::default(),
             source_profile: None,
@@ -123,6 +128,8 @@ impl Session {
     }
 
     pub fn begin_source_profile(&mut self, epoch: u64, catalog: SourceCatalog) {
+        self.file_hosts = FileHosts::default();
+        self.hosts_after_id = self.latest_observation_id();
         self.source_profile = Some(SourceProfile {
             epoch,
             catalog,
@@ -133,6 +140,8 @@ impl Session {
 
     pub fn end_sampling(&mut self) {
         self.source_profile = None;
+        self.file_hosts = FileHosts::default();
+        self.hosts_after_id = self.latest_observation_id();
     }
 
     pub async fn record(&mut self, rows: Vec<Observation>) -> Result<()> {
@@ -159,11 +168,54 @@ impl Session {
             rows.len() <= store::MAX_BATCH,
             "Watch observation limit exceeded"
         );
-        let start = self.recent.len();
+        // Resolve out-of-window matches before changing the live cache. The
+        // index is only a hint. Owner-scoped rows remain the evidence.
+        let mut older = std::collections::BTreeMap::new();
+        let mut candidates = Vec::with_capacity(rows.len());
+        let mut rows = rows;
         let mut id = self.latest_observation_id();
-        for mut row in rows {
+        for row in &mut rows {
             id += 1;
             row.id = id;
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let mut candidate = None;
+            for target in self.file_hosts.candidates(row) {
+                if target <= self.hosts_after_id {
+                    break;
+                }
+                let file = if self.recent.first().is_some_and(|first| target >= first.id) {
+                    self.recent
+                        .binary_search_by_key(&target, |record| record.id)
+                        .ok()
+                        .map(|index| &self.recent[index])
+                } else {
+                    // The same-batch source takes precedence in observe_with_file.
+                    // Do not make a storage round trip for the superseded hint.
+                    if rows[..i]
+                        .iter()
+                        .rev()
+                        .any(|file| host_memory::matches(file, row))
+                    {
+                        break;
+                    }
+                    match older.entry(target) {
+                        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(store::observation(&self.repo, &self.owner, target).await?)
+                        }
+                    }
+                    .as_ref()
+                };
+                if file.is_some_and(|file| host_memory::matches(file, row)) {
+                    candidate = Some(target);
+                    break;
+                }
+            }
+            candidates.push(candidate);
+        }
+        let start = self.recent.len();
+        for (mut row, candidate) in rows.into_iter().zip(candidates) {
             if let Some(ip) = nonempty(&row.ip).or_else(|| nonempty(&row.host)) {
                 if self.intelligence.matches(ip) {
                     row.warning
@@ -172,11 +224,23 @@ impl Session {
             }
             let visible = self.recent.len().saturating_sub(HISTORY);
             let mut history = &self.recent[visible..];
-            if row.kind == Kind::Interface {
-                let start = history.partition_point(|old| old.id <= self.baseline_after_id);
+            let after = match row.kind {
+                Kind::Interface => self.baseline_after_id,
+                Kind::Request | Kind::File => self.hosts_after_id,
+                _ => 0,
+            };
+            if after != 0 {
+                let start = history.partition_point(|old| old.id <= after);
                 history = &history[start..];
             }
-            evidence::observe(history, &mut row);
+            let file = candidate.and_then(|target| {
+                self.recent
+                    .binary_search_by_key(&target, |record| record.id)
+                    .ok()
+                    .map(|i| &self.recent[i])
+                    .or_else(|| older.get(&target).and_then(Option::as_ref))
+            });
+            evidence::observe_with_file(history, &mut row, file, &self.recent[start..]);
             self.recent.push(row);
         }
         // Keep uncommitted events out of the cache across cancellation.
@@ -208,6 +272,10 @@ impl Session {
         }
         if let Some(profile) = assessed {
             self.source_profile = Some(profile);
+        }
+        // Failed or cancelled appends cannot poison future rankings.
+        for row in &pending {
+            self.file_hosts.observe(row);
         }
         self.recent.extend(pending);
         let evict = self.recent.len().saturating_sub(HISTORY);
@@ -333,7 +401,23 @@ impl Session {
         if history.is_empty() && limit > 0 {
             return Ok("History unavailable · no earlier observations retained.".into());
         }
-        let result = evidence::check(&history, row, action).0;
+        let (result, links) = evidence::check(&history, row, action);
+        if action == Action::LinkHost && links.is_empty() {
+            if let Some(id) = row
+                .decision
+                .as_ref()
+                .filter(|d| d.selected == action)
+                .and_then(|d| d.related.first())
+            {
+                if let Some(source) = store::observation(&self.repo, &self.owner, *id).await? {
+                    let (replayed, matched) = evidence::check(&[source], row, action);
+                    if !matched.is_empty() {
+                        return Ok(replayed);
+                    }
+                }
+                return Ok("Original host-link evidence expired or unavailable.".into());
+            }
+        }
         Ok(match expected {
             None => format!("Partial history · original window unknown. {result}"),
             Some(total) if history.len() < total => format!(

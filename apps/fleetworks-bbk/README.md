@@ -22,3 +22,9 @@ cargo tree --locked -p fleetworks-bbk --edges normal --prefix none
 ```
 
 The packaged executable accepts `--health-check` for a non-mutating in-memory save and replay check. Use `--capture <directory>` on a GPU-capable review runner to save Rune PNGs and accessibility trees for setup, noon, midnight, results, match history and replay at 640×480 and 1280×800. These scenes use in-memory matches and bypass launch IPC.
+
+### Classic tactical scoring and installed verification
+
+The neural controller adds a fitted tactical adjustment to each distilled logit before engine validation. It uses visible distances, unit class, action points, attack budget, fields and nearby bombs. The separate experimental Bomber bonus rules are excluded. Human and local planner controls are unchanged.
+
+Run `fleetworks-bbk --benchmark-classic 9200000 1024` for a headless paired check. The arguments are the first seed and seed count (1 to 10,000). Each seed runs twice with opposite sides on the default roster. CSV rows report the neural side (0 or 1), its result and space-separated decision times in nanoseconds for each controller. Count draws as non-wins. Time covers observation through executing a command in memory, excluding setup, rendering, disk writes and CSV formatting. A fallback aborts the run. Use an optimized build for timing.

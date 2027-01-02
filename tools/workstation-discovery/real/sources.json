@@ -1,0 +1,797 @@
+[
+  {
+    "name": "wcmatches.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2022/2022-11-29/wcmatches.csv",
+    "blob": "1f53e40c994a8216f70dca48ffed08bf6d720457",
+    "split": "train",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "country",
+        "city",
+        "stage",
+        "home_team",
+        "away_team"
+      ],
+      "measure": [
+        "home_score",
+        "away_score"
+      ]
+    },
+    "sample_rows": 900,
+    "header_and_sample_sha256": "0a22cb90d7058605e953a831ff71ad8a35ba1bc9b09c6d628bbd4e9067a44962",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2022/2022-11-29/wcmatches.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "soccer21-22.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2023/2023-04-04/soccer21-22.csv",
+    "blob": "7f17d682e17e3af3421dd4268001f5ccf15e2eca",
+    "split": "train",
+    "date_format": "dmy",
+    "roles": {
+      "date": [
+        "Date"
+      ],
+      "group": [
+        "HomeTeam",
+        "AwayTeam",
+        "Referee"
+      ],
+      "measure": [
+        "FTHG",
+        "FTAG",
+        "HTHG",
+        "HTAG",
+        "HS",
+        "AS",
+        "HST",
+        "AST",
+        "HF",
+        "AF",
+        "HC",
+        "AC",
+        "HY",
+        "AY",
+        "HR",
+        "AR"
+      ]
+    },
+    "sample_rows": 380,
+    "header_and_sample_sha256": "1b3a4609ded48aae49a11107b7d640c529c8c581a20a19c3df01e6f383fe3c16",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2023/2023-04-04/soccer21-22.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "sevens.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2022/2022-05-24/sevens.csv",
+    "blob": "188c3638e58bf542f707d90cf30c833ad9c6f66b",
+    "split": "train",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "team_1",
+        "team_2",
+        "venue",
+        "tournament",
+        "stage"
+      ],
+      "measure": [
+        "score_1",
+        "score_2",
+        "margin"
+      ]
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "f0607806301907d1a5a225279d7ae696bcf26febd0005c6c4b70858535635d0f",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2022/2022-05-24/sevens.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "tdf_stages.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2020/2020-04-07/tdf_stages.csv",
+    "blob": "5d265acee869c1822c4009a9aad43183a27d3fbf",
+    "split": "train",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "Date"
+      ],
+      "group": [
+        "Origin",
+        "Destination",
+        "Type",
+        "Winner_Country"
+      ],
+      "measure": [
+        "Distance"
+      ]
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "4a390ea90de7b0c472a351e06d3fc2e419f2f1ab50f2748407ee6d34f586d65e",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2020/2020-04-07/tdf_stages.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "Marathon.csv",
+    "repo": "vincentarelbundock/Rdatasets",
+    "commit": "1dcc2bf5f955cc1224a3e1307256e1fe86b68dae",
+    "path": "csv/Stat2Data/Marathon.csv",
+    "blob": "b2b62eb5cd6078e7b6b64da37cbec504aca9c85f",
+    "split": "train",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "Date"
+      ],
+      "group": [
+        "ShoeBrand"
+      ],
+      "measure": [
+        "Miles",
+        "TimeMin",
+        "PaceMin"
+      ]
+    },
+    "sample_rows": 1127,
+    "header_and_sample_sha256": "3863e2ff0454b633593accb78c022759fb197808dfec0d0d28519f2fce2c2719",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/Stat2Data/Marathon.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "daily_show_guests.csv",
+    "repo": "fivethirtyeight/data",
+    "commit": "4c1ff5e3aef1816ae04af63218015066e186c147",
+    "path": "daily-show-guests/daily_show_guests.csv",
+    "blob": "5b6f63b520ab8618dbc63d6f0da2d96cbeabed2a",
+    "split": "train",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "Show"
+      ],
+      "group": [
+        "GoogleKnowlege_Occupation",
+        "Group"
+      ],
+      "measure": []
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "b80627637ee99733d0274973c0c7308c6edf40c5bd2b535966e31396adb14a59",
+    "url": "https://raw.githubusercontent.com/fivethirtyeight/data/4c1ff5e3aef1816ae04af63218015066e186c147/daily-show-guests/daily_show_guests.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "github.csv",
+    "repo": "vega/vega-datasets",
+    "commit": "d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171",
+    "path": "data/github.csv",
+    "blob": "18547064dd687c328ea2fb5023cae6417ca6f050",
+    "split": "train",
+    "date_format": "ymdh",
+    "roles": {
+      "date": [
+        "time"
+      ],
+      "group": [],
+      "measure": [
+        "count"
+      ]
+    },
+    "sample_rows": 955,
+    "header_and_sample_sha256": "b57132cfa02d3fe8355d56b16df2efed7cba47ecf29f86032b4f2f8efe12c415",
+    "url": "https://raw.githubusercontent.com/vega/vega-datasets/d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171/data/github.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "stocks.csv",
+    "repo": "vega/vega-datasets",
+    "commit": "d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171",
+    "path": "data/stocks.csv",
+    "blob": "58e2ce1bed01eeebe29f5b4be32344aaec5532c0",
+    "split": "train",
+    "date_format": "mon",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "symbol"
+      ],
+      "measure": [
+        "price"
+      ]
+    },
+    "sample_rows": 560,
+    "header_and_sample_sha256": "7cee4b48871cff2e28789e134c28fc9137474addc23b82f95aac79c6c5a0d4c8",
+    "url": "https://raw.githubusercontent.com/vega/vega-datasets/d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171/data/stocks.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "impeachment_polls.csv",
+    "repo": "fivethirtyeight/data",
+    "commit": "4c1ff5e3aef1816ae04af63218015066e186c147",
+    "path": "impeachment-polls/impeachment_polls.csv",
+    "blob": "cb08d36f52b5e5bd70a48a0cb3cf9e8262d20b82",
+    "split": "test",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "Start",
+        "End"
+      ],
+      "group": [
+        "Pollster",
+        "Sponsor",
+        "Pop",
+        "Category"
+      ],
+      "measure": [
+        "SampleSize",
+        "Yes",
+        "No",
+        "Unsure",
+        "Rep Sample",
+        "Rep Yes",
+        "Rep No",
+        "Dem Sample",
+        "Dem Yes",
+        "Dem No",
+        "Ind Sample",
+        "Ind Yes",
+        "Ind No"
+      ]
+    },
+    "sample_rows": 550,
+    "header_and_sample_sha256": "72631d9d6af48a9e47a40313d7ffb58a42bfdfe5ba3db4d4bbf8f811fb49c350",
+    "url": "https://raw.githubusercontent.com/fivethirtyeight/data/4c1ff5e3aef1816ae04af63218015066e186c147/impeachment-polls/impeachment_polls.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "2024_polls.csv",
+    "repo": "fivethirtyeight/data",
+    "commit": "4c1ff5e3aef1816ae04af63218015066e186c147",
+    "path": "state-of-the-polls-2024/2024_polls.csv",
+    "blob": "1d9f5565079c93217ff92f897da2da051ba15499",
+    "split": "test",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "start_date",
+        "end_date"
+      ],
+      "group": [
+        "pollster_name",
+        "sponsor_names",
+        "sponsor_classifications",
+        "partisanship",
+        "state",
+        "tracking",
+        "media?",
+        "university?",
+        "media_or_university"
+      ],
+      "measure": []
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "7322b76789eebf52e293db7260dd1e6e83c41d44c3a94bbd9431942270c15273",
+    "url": "https://raw.githubusercontent.com/fivethirtyeight/data/4c1ff5e3aef1816ae04af63218015066e186c147/state-of-the-polls-2024/2024_polls.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "frogs.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2022/2022-08-02/frogs.csv",
+    "blob": "a273c4df2e33991d941dad78ccf89957c1866de0",
+    "split": "test",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "SurveyDate"
+      ],
+      "group": [
+        "Site",
+        "Subsite",
+        "HabType",
+        "Water",
+        "Type",
+        "Structure",
+        "Substrate",
+        "Beaver",
+        "Detection"
+      ],
+      "measure": [
+        "UTME_83",
+        "UTMN_83"
+      ]
+    },
+    "sample_rows": 311,
+    "header_and_sample_sha256": "82b7aa3d4c8d8b9af9a86e6e8f36a708e20f3e799451bbbec3d69e56c6504cc4",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2022/2022-08-02/frogs.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "cranes.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2025/2025-09-30/cranes.csv",
+    "blob": "0077b254f0dd68f1701412caf47d4c30e1675718",
+    "split": "test",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "weather_disruption"
+      ],
+      "measure": [
+        "observations"
+      ]
+    },
+    "sample_rows": 1548,
+    "header_and_sample_sha256": "c7471256fe50acc8466c6338a253ec787e6ea9564927d4ab9407016db897db00",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2025/2025-09-30/cranes.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "trashwheel.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2024/2024-03-05/trashwheel.csv",
+    "blob": "aaa114ac5f974e24fa6ad11e518445e6b423ce80",
+    "split": "test",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "Date"
+      ],
+      "group": [
+        "Name"
+      ],
+      "measure": [
+        "Weight",
+        "Volume",
+        "PlasticBottles",
+        "Polystyrene",
+        "CigaretteButts",
+        "GlassBottles",
+        "PlasticBags",
+        "Wrappers",
+        "SportsBalls",
+        "HomesPowered"
+      ]
+    },
+    "sample_rows": 993,
+    "header_and_sample_sha256": "49e647a3e64caf123d474f3d38fed3536fdc22d4f86223ce1cca3e0957dee85b",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2024/2024-03-05/trashwheel.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "daily_accidents_420_time.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2025/2025-04-22/daily_accidents_420_time.csv",
+    "blob": "539c6816fc3c59fce5727e5600147c066f70c914",
+    "split": "test",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "d420"
+      ],
+      "measure": [
+        "fatalities_count"
+      ]
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "558bf73bccbd02c17c9d13e2794975c1f48eb8d1ffbaba797b1484a150277b9a",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2025/2025-04-22/daily_accidents_420_time.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "penguins_raw.csv",
+    "repo": "vincentarelbundock/Rdatasets",
+    "commit": "1dcc2bf5f955cc1224a3e1307256e1fe86b68dae",
+    "path": "csv/palmerpenguins/penguins_raw.csv",
+    "blob": "521a1be5f17313816162d24bfa5bc5f6ea961191",
+    "split": "test",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "Date Egg"
+      ],
+      "group": [
+        "Species",
+        "Region",
+        "Island",
+        "Sex",
+        "Clutch Completion"
+      ],
+      "measure": [
+        "Culmen Length (mm)",
+        "Culmen Depth (mm)",
+        "Flipper Length (mm)",
+        "Body Mass (g)",
+        "Delta 15 N (o/oo)",
+        "Delta 13 C (o/oo)"
+      ]
+    },
+    "sample_rows": 344,
+    "header_and_sample_sha256": "e7257b5d2e2de9b64a91713f8d1d442c8d1c4416fd0e863427a11a14d3c3031c",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/palmerpenguins/penguins_raw.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "CholeraDeaths1849.csv",
+    "repo": "vincentarelbundock/Rdatasets",
+    "commit": "1dcc2bf5f955cc1224a3e1307256e1fe86b68dae",
+    "path": "csv/HistData/CholeraDeaths1849.csv",
+    "blob": "3ef3bc79fa9b31b6402af6eaa7f8fdf29cc36aa7",
+    "split": "test",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "cause_of_death"
+      ],
+      "measure": [
+        "deaths"
+      ]
+    },
+    "sample_rows": 730,
+    "header_and_sample_sha256": "2fecf9613301c8165547661c6ea19277f7392ad47130efb43ca7334f82ac84a4",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/HistData/CholeraDeaths1849.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "saferparks.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2019/2019-09-10/saferparks.csv",
+    "blob": "50dfca7d202a328159c55a249112f1b8409c3944",
+    "split": "test",
+    "date_format": "mdy",
+    "roles": {
+      "date": [
+        "acc_date"
+      ],
+      "group": [
+        "acc_state",
+        "acc_city",
+        "fix_port",
+        "source",
+        "bus_type",
+        "industry_sector",
+        "device_category",
+        "device_type",
+        "manufacturer",
+        "gender",
+        "category"
+      ],
+      "measure": [
+        "num_injured",
+        "age_youngest"
+      ]
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "e565933998fde44cdfba6ce81c3f61aabc73c03d88e2484aad645e700b7d3b16",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2019/2019-09-10/saferparks.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "week21_calfire_frap.csv",
+    "repo": "rfordatascience/tidytuesday",
+    "commit": "16d1730d725ebda7d60573a4732284675c8b2447",
+    "path": "data/2018/2018-08-21/week21_calfire_frap.csv",
+    "blob": "fe335398d002df007dabe1a475208aba6723333c",
+    "split": "test",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "alarm_date",
+        "cont_date"
+      ],
+      "group": [
+        "state",
+        "agency",
+        "fire_cause"
+      ],
+      "measure": [
+        "report_ac",
+        "gis_acres",
+        "shape_length",
+        "shape_area"
+      ]
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "d6e02b6d3e6126086d7c1ee8b721e9a4e6d56baa48fb2eee052fa19c4d9035ae",
+    "url": "https://raw.githubusercontent.com/rfordatascience/tidytuesday/16d1730d725ebda7d60573a4732284675c8b2447/data/2018/2018-08-21/week21_calfire_frap.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "us-states.csv",
+    "repo": "nytimes/covid-19-data",
+    "commit": "62ef34cfcb60214be873a38d73619da9ea57d50b",
+    "path": "us-states.csv",
+    "blob": "fc9cb517ff0a9923f0e8d5fa534ad2cdb9ff009f",
+    "split": "test",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "state"
+      ],
+      "measure": [
+        "cases",
+        "deaths"
+      ]
+    },
+    "sample_rows": 1600,
+    "header_and_sample_sha256": "94f402220330f0329a7010c5c54ad24e8694fd392bcce53ccb616a40489c4cb9",
+    "url": "https://raw.githubusercontent.com/nytimes/covid-19-data/62ef34cfcb60214be873a38d73619da9ea57d50b/us-states.csv",
+    "panel": "initial"
+  },
+  {
+    "name": "august_senate_polls.csv",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/fivethirtyeight/august_senate_polls.csv",
+    "sha256": "7df62113030062950992bd1bee6e216470c49dd18495632e82df1c2e583531e5",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "start_date",
+        "end_date"
+      ],
+      "group": [
+        "state"
+      ],
+      "measure": [
+        "dem_poll",
+        "rep_poll"
+      ]
+    },
+    "split": "test",
+    "panel": "confirmation"
+  },
+  {
+    "name": "generic_polllist.csv",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/fivethirtyeight/generic_polllist.csv",
+    "sha256": "dfb77aa88c70ab1c7ec90e2034ab014fb145a81e47f7939d9033f5ee4cab12a0",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "startdate",
+        "enddate"
+      ],
+      "group": [
+        "pollster",
+        "population",
+        "grade"
+      ],
+      "measure": [
+        "dem",
+        "rep",
+        "samplesize",
+        "adjusted_dem",
+        "adjusted_rep"
+      ]
+    },
+    "split": "test",
+    "panel": "confirmation"
+  },
+  {
+    "name": "polls_us_election_2016.csv",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/dslabs/polls_us_election_2016.csv",
+    "sha256": "35d926eeb2692512d6cd99cd00835b75831fa04ebb47b2bcada8af3fc07d5b2d",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "startdate",
+        "enddate"
+      ],
+      "group": [
+        "pollster",
+        "population",
+        "grade",
+        "state"
+      ],
+      "measure": [
+        "samplesize",
+        "rawpoll_clinton",
+        "rawpoll_trump",
+        "rawpoll_johnson",
+        "rawpoll_mcmullin",
+        "adjpoll_clinton",
+        "adjpoll_trump",
+        "adjpoll_johnson",
+        "adjpoll_mcmullin"
+      ]
+    },
+    "split": "test",
+    "panel": "confirmation"
+  },
+  {
+    "name": "HomeGames.csv",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/Lahman/HomeGames.csv",
+    "sha256": "51d9dba817370b7ed12ebfd3ac06a03e2b29a76e25468915bbedd4c33faeca1a",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "span.first",
+        "span.last"
+      ],
+      "group": [
+        "league.key",
+        "team.key",
+        "park.key"
+      ],
+      "measure": [
+        "games",
+        "openings",
+        "attendance"
+      ]
+    },
+    "split": "test",
+    "panel": "confirmation"
+  },
+  {
+    "name": "gibraltar.csv",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/gt/gibraltar.csv",
+    "sha256": "3b641b3f08a2d78f32a559f02ba11d198965f10fb35587c59128bc87fa20efb3",
+    "date_format": "iso",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "wind_dir",
+        "condition"
+      ],
+      "measure": [
+        "temp",
+        "dew_point",
+        "humidity",
+        "wind_speed",
+        "wind_gust",
+        "pressure"
+      ]
+    },
+    "split": "test",
+    "panel": "confirmation"
+  },
+  {
+    "name": "bikes.csv",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "season",
+        "day_of_week",
+        "weekend",
+        "holiday",
+        "weather_cat"
+      ],
+      "measure": [
+        "rides"
+      ]
+    },
+    "date_format": "iso",
+    "split": "test",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/bayesrules/bikes.csv",
+    "sha256": "913743368619a543c88e50277940f4d2f35e8c7d914d68fbd34a29c55da2520d",
+    "panel": "extra"
+  },
+  {
+    "name": "Weather.csv",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "city",
+        "events"
+      ],
+      "measure": [
+        "high_temp",
+        "avg_temp",
+        "low_temp",
+        "precip"
+      ]
+    },
+    "date_format": "iso",
+    "split": "test",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/mosaicData/Weather.csv",
+    "sha256": "c1a43828e6a509e93e3c5a9387c3f4ec6c65e130c736deb143225d618c1ab0ea",
+    "panel": "extra"
+  },
+  {
+    "name": "apple.csv",
+    "roles": {
+      "date": [
+        "Date"
+      ],
+      "group": [
+        "direction"
+      ],
+      "measure": [
+        "AAPL.Volume",
+        "AAPL.Close",
+        "AAPL.Adjusted"
+      ]
+    },
+    "date_format": "iso",
+    "split": "test",
+    "url": "https://raw.githubusercontent.com/plotly/datasets/0c447c47b757ad74edecab31f0d72f849d2e67c2/finance-charts-apple.csv",
+    "sha256": "24c7604edfd5afe862ddb9f9535e2fd7351f43711bfc442bca52055e15e37bcd",
+    "panel": "extra"
+  },
+  {
+    "name": "seattle.csv",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "weather"
+      ],
+      "measure": [
+        "temp_max",
+        "temp_min",
+        "wind",
+        "precipitation"
+      ]
+    },
+    "date_format": "iso",
+    "split": "test",
+    "url": "https://raw.githubusercontent.com/vega/vega-datasets/d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171/data/seattle-weather.csv",
+    "sha256": "0845078a290b48e3149ab8639966824110a251db4e06fc144c06ebb534af23be",
+    "panel": "extra"
+  },
+  {
+    "name": "taxis.csv",
+    "roles": {
+      "date": [
+        "pickup"
+      ],
+      "group": [
+        "payment",
+        "pickup_borough",
+        "dropoff_borough",
+        "color"
+      ],
+      "measure": [
+        "fare",
+        "tip",
+        "total",
+        "distance"
+      ]
+    },
+    "date_format": "iso",
+    "split": "test",
+    "url": "https://raw.githubusercontent.com/mwaskom/seaborn-data/71e2436a092d714350de0fc409ca8a8714e7e78f/taxis.csv",
+    "sha256": "08d6d71784dbaa2651fee37fc03389754194c05d72d2d19cbc2c799dea6ac09d",
+    "panel": "extra"
+  }
+]

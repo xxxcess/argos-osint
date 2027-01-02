@@ -100,12 +100,8 @@ struct Pulse {
 }
 
 impl Pulse {
-    // Share the visible length with projected arc-length picking.
+    // Visible fraction of the active route.
     const TRAIL: f32 = 0.21;
-
-    fn new(event: Event, start: f64, ms: u64) -> Self {
-        Self::with_kickoff(event, start, ms, 0.)
-    }
 
     fn with_kickoff(event: Event, start: f64, ms: u64, delay: f64) -> Self {
         let duration = Duration::from_millis(ms);
@@ -124,17 +120,12 @@ impl Pulse {
             tail: track(0.12),
         }
     }
-
-    fn progress(&self, now: f64) -> f32 {
-        ((now - self.start) / (self.until - self.start)).clamp(0., 1.) as f32
-    }
 }
 
 // A completed hop flashes once on the render clock. Keep the terminal
 // sparkle separate from the lane so the next packet can start immediately.
 struct Arrival {
     event: Event,
-    replay: bool,
     until: f64,
     opacity: Tween<f32>,
 }
@@ -142,11 +133,10 @@ struct Arrival {
 impl Arrival {
     const FADE: Duration = Duration::from_millis(155);
 
-    fn finished(pulse: &Pulse, now: f64, replay: bool) -> Option<Self> {
+    fn finished(pulse: &Pulse, now: f64) -> Option<Self> {
         let until = pulse.until + Self::FADE.as_secs_f64();
         (now >= pulse.until && now < until).then(|| Self {
             event: pulse.event,
-            replay,
             until,
             opacity: Tween::linear(1., 0., Duration::from_secs_f64(until - now)),
         })
@@ -207,7 +197,6 @@ pub(crate) struct Cloud {
     arrivals: Vec<Arrival>,
     pub(crate) open: bool,
     selected: Option<Event>,
-    replay: Option<Pulse>,
     enlarged: bool,
     filter: Option<Signal>,
     picked: Option<Pick>,
@@ -218,7 +207,6 @@ pub(crate) struct Cloud {
     dirty: bool,
     summarized: u64,
     expired: usize,
-    turn: f32,
     formation: galaxy::formation::Formation,
 }
 
@@ -243,6 +231,9 @@ impl Cloud {
         };
         if self.events.len() == HISTORY {
             if let Some(old) = self.events.pop_front() {
+                if self.selected.is_some_and(|event| event.id == old.id) {
+                    self.reset_selection();
+                }
                 self.narrative.expire(old.id);
             }
         }
@@ -281,7 +272,6 @@ impl Cloud {
 
     fn reset_selection(&mut self) {
         self.narrative.active = None;
-        self.replay = None;
         self.selected = None;
         self.picked = None;
         self.filter = None;
@@ -294,24 +284,13 @@ impl Cloud {
     fn advance(&mut self, now: f64, visible: bool) -> (bool, Option<f64>) {
         let animate = visible && !self.still && !self.reduced.get();
         let mut changed = std::mem::take(&mut self.dirty);
-        let mut next = None;
+        let mut next: Option<f64> = None;
         self.arrivals.retain(|a| animate && now < a.until);
         if animate {
             // Inspect the outgoing packet before advance replaces it. A lane
             // cannot finish twice within the fade, even in burst mode.
             for pulse in self.lanes.iter().filter_map(|l| l.pulse.as_ref()) {
-                self.arrivals.extend(Arrival::finished(pulse, now, false));
-            }
-            if let Some(replay) = self.replay.as_ref().filter(|_| self.open) {
-                self.arrivals.extend(Arrival::finished(replay, now, true));
-            }
-        }
-        if let Some(replay) = &self.replay {
-            if animate && self.open && now < replay.until {
-                next = Some(replay.until);
-            } else {
-                self.replay = None;
-                changed = true;
+                self.arrivals.extend(Arrival::finished(pulse, now));
             }
         }
         let delay = self.formation.kickoff_remaining(now);
@@ -372,7 +351,9 @@ impl State {
         self.cloud.decision = None;
         self.cloud.live.waiting = false;
         self.cloud.open = false;
-        self.cloud.replay = None;
+        self.cloud.reset_selection();
+        self.cloud.expanded = None;
+        self.cloud.processes = false;
         tx.focus("venture-cloud", tx.by_keys() || tx.focus_visible());
     }
 }

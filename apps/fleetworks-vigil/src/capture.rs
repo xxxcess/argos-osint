@@ -298,6 +298,30 @@ fn add_discovery_fixture(state: &mut WatchState) {
     }
 }
 
+fn add_guided_samples(state: &mut WatchState) {
+    let records = &mut state.reply.as_mut().unwrap().snapshot.observations;
+    for offset in 0..24 {
+        let mut record = Observation {
+            id: 27 + offset,
+            at_ms: 1_730_001_810_000 + offset * 5000,
+            ..Default::default()
+        };
+        if offset % 3 == 0 {
+            record.kind = Kind::Request;
+            record.subject = "Catalog sync".into();
+            record.host = Some("example.invalid".into());
+            record.detail = "Registered send attempt".into();
+        } else {
+            record.kind = Kind::Interface;
+            record.subject = "test0".into();
+            record.duration_ms = 5000;
+            record.sent = [0, 8192, 4096, 32768][offset as usize % 4];
+            record.detail = "Sampled interface counters".into();
+        }
+        records.push(record);
+    }
+}
+
 pub fn health_check() -> Result<()> {
     let mut runtime = Runtime::new(
         fixture(Screen::Current),
@@ -353,6 +377,7 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
         ("network-populated", Screen::Network),
         ("tools", Screen::Tools),
         ("studio-discovery", Screen::Patterns),
+        ("studio-guided-discovery", Screen::Patterns),
         ("studio-atlas", Screen::Patterns),
         ("studio-pulse", Screen::Patterns),
         ("studio-frontier", Screen::Patterns),
@@ -395,6 +420,10 @@ fn write_scenes(directory: &Path, sizes: &[&str], review_only: bool) -> Result<(
                     use view::products::Product;
                     add_discovery_fixture(&mut state);
                     state.studio.product = match scene {
+                        "studio-guided-discovery" => {
+                            add_guided_samples(&mut state);
+                            Product::Discovery
+                        }
                         "studio-atlas" => Product::Atlas,
                         "studio-pulse" => Product::Pulse,
                         "studio-frontier" => Product::Frontier,
@@ -697,6 +726,7 @@ mod tests {
     fn visual_discovery_uses_filtered_retained_records_and_safe_detail_navigation() {
         let mut state = fixture(Screen::Patterns);
         add_discovery_fixture(&mut state);
+        state.studio.product = view::products::Product::Synthesis;
         let mut runtime = Runtime::new(state, view::view, (1280.0, 800.0), Env::new(true, 1.0));
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
@@ -749,6 +779,32 @@ mod tests {
     }
 
     #[test]
+    fn compact_patterns_opens_with_source_and_cloud_together() {
+        let mut state = fixture(Screen::Patterns);
+        add_discovery_fixture(&mut state);
+        add_guided_samples(&mut state);
+        let mut rt = Runtime::new(state, view::view, (640.0, 480.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.frame(0.1);
+        for key in [
+            "discovery-explanation",
+            "discovery-source",
+            "discover-restart",
+            "watch-filter",
+        ] {
+            let (x, y) = rt.find(key).unwrap();
+            assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y));
+        }
+        let (x, y) = rt.find("discovery-sky").unwrap();
+        assert!((0.0..640.0).contains(&x));
+        assert!((0.0..480.0).contains(&y));
+        rt.update(|state, _| state.read_at = Some(Instant::now() - crate::MAX_AGE));
+        rt.frame(0.2);
+        assert!(rt.find("discovery-explanation").is_none());
+    }
+
+    #[test]
     fn products_keep_review_explicit_and_stop_separate_from_monitoring() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut state = fixture(Screen::Patterns);
@@ -765,12 +821,33 @@ mod tests {
                 time += 0.1;
                 rt.frame(time);
                 let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                assert!(
+                    (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+                    "{key}"
+                );
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 time += 0.1;
                 rt.frame(time);
             };
+            assert!(rt.find("guided-discovery").is_some());
+            let caption = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("discovery-explanation"))
+                .expect("missing Patterns explanation");
+            assert!(caption.visible[2] > 0.0 && caption.visible[3] > 0.0);
+            let sentence = caption.text.as_deref().expect("missing explanation text");
+            assert!(!sentence.trim().is_empty());
+            assert_eq!(caption.label.as_deref(), Some(sentence));
+            assert!(rt.find("discover-activity").is_none());
+            tap(&mut rt, "discover-guide");
+            assert!(rt.find("discover-reset").is_some());
+            tap(&mut rt, "watch-filter");
+            tap(&mut rt, "watch-filter");
+            assert!(rt.find("discover-reset").is_none());
             tap(&mut rt, "watch-atlas");
+            assert!(rt.find("discovery-explanation").is_none());
             assert!(rt.find("watch-edge-25").is_none());
             tap(&mut rt, "watch-edge-21");
             assert!(rt.find("watch-edge-source-21").is_some());
@@ -788,10 +865,41 @@ mod tests {
             assert!(rt.find("watch-new-exploration").is_some());
             tap(&mut rt, "watch-synthesis");
             assert!(rt.find("watch-synthesis-brief").is_some());
+            tap(&mut rt, "watch-guided-discovery");
+            assert!(rt.find("guided-discovery").is_some());
+            assert!(rt.find("discovery-explanation").is_some());
+            tap(&mut rt, "discovery-source");
+            assert!(rt.state.screen == Screen::Investigate);
+            assert!(rt.find("discovery-explanation").is_none());
+            let id = rt.state.selected.expect("Missing source selection");
+            assert_eq!(rt.state.record(id).unwrap().kind, Kind::Request);
+            tap(&mut rt, "watch-back");
+            assert!(rt.state.screen == Screen::Patterns);
+            assert!(rt.find("guided-discovery").is_some());
+            assert!(rt.find("discovery-explanation").is_some());
             assert!(rt.state.reply.as_ref().unwrap().snapshot.enabled);
             assert!(!rt.state.pending);
             assert!(rt.state.confirmation.is_none());
         }
+    }
+
+    #[test]
+    fn product_choice_survives_refresh_only_with_continuous_access() {
+        use view::products::Product;
+
+        let mut state = fixture(Screen::Patterns);
+        state.studio.product = Product::Synthesis;
+        let fresh = || fixture(Screen::Patterns).reply.unwrap();
+        state.accept(Instant::now(), fresh());
+        assert!(state.studio.product == Product::Synthesis);
+        state.read_at = Some(Instant::now() - crate::MAX_AGE);
+        state.accept(Instant::now(), fresh());
+        assert!(state.studio.product == Product::Discovery);
+        state.studio.product = Product::Synthesis;
+        let mut read_only = fresh();
+        read_only.maintenance = false;
+        state.accept(Instant::now(), read_only);
+        assert!(state.studio.product == Product::Discovery);
     }
 
     #[test]
@@ -817,7 +925,7 @@ mod tests {
         let mut changed = fixture(Screen::Patterns);
         intelligence_fixture(&mut changed, true);
         state.accept(Instant::now(), changed.reply.take().unwrap());
-        assert!(state.studio.product == Product::Synthesis);
+        assert!(state.studio.product == Product::Discovery);
         assert!(state.reply.as_ref().unwrap().snapshot.enabled);
         assert!(!state.pending);
     }

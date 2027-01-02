@@ -1,0 +1,33 @@
+column present single|FIELD has POPULATED .
+column distinct single|FIELD has at least DISTINCT .
+column present multiple|FIELD has POPULATED compared with PRIOR for MATCH .
+column distinct multiple|FIELD has at least DISTINCT and MATCH has at least PRIOR .
+column present high|COUNT fields have more populated cells than the median .
+column present low|COUNT fields have fewer populated cells than the median .
+column distinct high|COUNT fields have above-median minimum distinct counts .
+column distinct low|COUNT fields have below-median minimum distinct counts .
+chart time higher|The measured value rose from PRIOR to VALUE UNIT .
+chart time lower|The measured value fell from PRIOR to VALUE UNIT .
+chart time equal|Both readings show VALUE UNIT .
+chart category compare|FIELD shows VALUE UNIT compared with PRIOR for MATCH .
+chart category single|The selected value is VALUE UNIT .
+watch rate higher|The send rate rose from PRIOR to VALUE B/s .
+watch rate lower|The send rate fell from PRIOR to VALUE B/s .
+watch rate equal|Both send rates were VALUE B/s .
+watch rate single|The selected interface sent VALUE B/s .
+watch records many|COUNT of TOTAL observations are KIND .
+watch records one|The selected observation is KIND .
+group records many|COUNT of TOTAL observations belong to this group .
+group records one|Only one observation belongs to this group .
+group identity many|COUNT observations share the same identifier .
+pair identity same|Both observations share the same identifier .
+pair category same|Both observations belong to the same category .
+pair category related|These observations share an identifier across different categories .
+group value high|COUNT observations have values above the group median .
+group value low|COUNT observations have values below the group median .
+group timing high|COUNT observations follow longer intervals than the group median .
+group timing low|COUNT observations follow shorter intervals than the group median .
+point value high|The selected value is above the group median .
+point value low|The selected value is below the group median .
+point timing high|The selected interval is longer than the group median .
+point timing low|The selected interval is shorter than the group median .

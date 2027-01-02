@@ -16,30 +16,34 @@ impl State {
             return false;
         }
         let family = match view {
-            "overview" => None,
+            "overview" | "discovery" => None,
             "atlas" => Some(ProductFamily::Atlas),
             "pulse" => Some(ProductFamily::Pulse),
             "frontier" => Some(ProductFamily::Frontier),
             "synthesis" => Some(ProductFamily::Synthesis),
             _ => return false,
         };
-        let Some(studio) = weather_case(csv) else {
+        let Some(studio) = weather_case(csv, view == "discovery") else {
             return false;
         };
         self.prepare_analysis_fixture();
         if !self.seed_exploration_case("studio-products", Some(studio)) {
             return false;
         }
+        if view == "discovery" && self.studio_discovery().is_none() {
+            return false;
+        }
         let Some(exploration) = &mut self.analysis.exploration else {
             return false;
         };
+        exploration.studio.discovery.collapsed = view != "discovery";
         exploration.studio.product_family = family;
         exploration.studio.product_overview = family.is_none();
         true
     }
 }
 
-fn weather_case(csv: &str) -> Option<StudioCase> {
+fn weather_case(csv: &str, discovery: bool) -> Option<StudioCase> {
     // The pinned weather snapshot contains five unquoted, non-null columns.
     let mut lines = csv.lines();
     let fields: Vec<_> = lines.next()?.split(',').collect();
@@ -52,6 +56,8 @@ fn weather_case(csv: &str) -> Option<StudioCase> {
     let mut quarters = [[0_u64; 4]; 2];
     let mut compared_rows = 0;
     let mut links = BTreeSet::new();
+    let mut december = Vec::new();
+    let mut rain = Vec::new();
     for line in lines {
         let values: Vec<_> = line.split(',').collect();
         if values.len() != fields.len() || values.contains(&"") {
@@ -66,6 +72,13 @@ fn weather_case(csv: &str) -> Option<StudioCase> {
         *totals.get_mut(month)? += 1;
         if mm > 0.0 {
             wet[month] += 1;
+            if discovery && year == "2015" && month == 11 {
+                let mut mark = ChartMark::new(values[0], serde_json::Number::from_f64(mm)?);
+                mark.position = Some(values[0].get(8..10)?.parse::<i64>().ok()? - 1);
+                mark.table_row = Some(december.len());
+                december.push(values.iter().map(|s| (*s).to_owned()).collect());
+                rain.push(mark);
+            }
         }
         if let Some(index) = ["2014", "2015"].iter().position(|&y| y == year) {
             compared_rows += 1;
@@ -182,11 +195,30 @@ fn weather_case(csv: &str) -> Option<StudioCase> {
     chart.x_label = Some("Quarter".into());
     paired.chart = Some(chart);
 
+    let mut findings = vec![monthly, heavy, paired];
+    if discovery {
+        let mut daily = observed(
+            "daily",
+            "Wet days in December 2015",
+            "Compare rainfall and the time between wet days.",
+            "Keep December 2015 days with precipitation above 0 mm.",
+            rain.len() as u64,
+        );
+        let mut chart = ChartData::new(ChartKind::Line, "mm", rain);
+        chart.x_label = Some("Wet day".into());
+        daily.chart = Some(chart);
+        daily.data = Some(FindingData::Table {
+            columns: source.fields.clone(),
+            rows: december,
+        });
+        findings.push(daily);
+    }
+
     Some(StudioCase {
         source,
         profile,
         lens,
-        findings: vec![monthly, heavy, paired],
+        findings,
         reason: "Daily precipitation supports monthly and quarterly comparisons.",
     })
 }

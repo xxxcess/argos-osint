@@ -219,7 +219,6 @@ impl WatchState {
         self.pending = false;
         self.failed = false;
         self.snapshot_expired = false;
-        self.read_at = Some(received);
         let matches = self.pending_id.take() == self.selected;
         // Activity such as reviewing several warnings must not postpone renewal.
         let next = received + Duration::from_millis(if reply.owned { 1400 } else { 4000 });
@@ -234,6 +233,9 @@ impl WatchState {
         let stop = std::mem::take(&mut self.stop_when_idle) && reply.owned;
         let scope = |current: &WindowReply| {
             (
+                current.maintenance,
+                current.owned,
+                current.snapshot.access,
                 current.snapshot.enabled,
                 current.snapshot.session_after_id,
                 current
@@ -243,13 +245,19 @@ impl WatchState {
                     .map(|catalog| catalog.selection()),
             )
         };
-        let scope_changed = self
-            .reply
-            .as_ref()
-            .is_some_and(|old| scope(old) != scope(&reply));
+        // A fresh reply can arrive before poll has cleared an expired session.
+        let scope_changed = self.stale()
+            || self
+                .reply
+                .as_ref()
+                .is_some_and(|old| scope(old) != scope(&reply));
+        self.read_at = Some(received);
         if scope_changed {
             self.studio = Default::default();
             self.correlation_recheck = None;
+        } else if let Some(previous) = &self.reply {
+            self.studio
+                .refresh_patterns(previous, &reply, self.warnings_only);
         }
         if let Some(recheck) = reply.snapshot.correlation_recheck.take().filter(|recheck| {
             !scope_changed && matches && self.selected == Some(recheck.observation_id)

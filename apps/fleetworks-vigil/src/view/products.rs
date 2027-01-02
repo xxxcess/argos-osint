@@ -1,12 +1,15 @@
 //! Inspector for the same retained, filtered records as the Studio list.
 //! Navigation is read-only. Only the second step of a Frontier review
 //! requests a local check, and never an external lookup or a new sample.
+mod guided;
+
 use std::collections::BTreeMap;
 
 use fleetworks_contracts::adaptive::{rank, Cue, Domain};
 use fleetworks_contracts::watch::{
     nonempty, Action, Kind, Observation, WindowReply, WindowRequest,
 };
+use fleetworks_ui::discovery::Session;
 use rune::El;
 
 use super::{
@@ -20,16 +23,18 @@ const WINDOW_MS: u64 = 600_000;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) enum Product {
+    #[default]
+    Discovery,
     Atlas,
     Pulse,
     Frontier,
-    #[default]
     Synthesis,
 }
 
 #[derive(Default)]
 pub(crate) struct Studio {
     pub(crate) product: Product,
+    discovery: Session,
     edge: Option<u64>,
     jobs_only: bool,
     interval: Option<(u64, u64)>,
@@ -40,7 +45,21 @@ pub(crate) struct Studio {
 }
 
 impl Studio {
+    pub(crate) fn refresh_patterns(
+        &mut self,
+        previous: &WindowReply,
+        next: &WindowReply,
+        warnings_only: bool,
+    ) {
+        // New arrivals repaint a live investigation. A replacement window
+        // must not inherit the previous window's choices or undo stack.
+        if !guided::continuous(previous, next, warnings_only) {
+            self.discovery = Session::default();
+        }
+    }
+
     pub(super) fn clear_selection(&mut self) {
+        self.discovery = Session::default();
         self.edge = None;
         self.interval = None;
         self.review = None;
@@ -67,6 +86,7 @@ pub(super) fn view(
     let studio = &state.studio;
     let mut tabs = row().key("watch-products");
     for (name, key, product) in [
+        ("Patterns", guided::TAB, Product::Discovery),
         ("Atlas", "watch-atlas", Product::Atlas),
         ("Pulse", "watch-pulse", Product::Pulse),
         ("Frontier", "watch-frontier", Product::Frontier),
@@ -102,11 +122,18 @@ pub(super) fn view(
     } else {
         "Retained history"
     };
+    let records = super::count_label(rows.len(), "record");
+    let summary = format!(
+        "{scope} · {records} through #{} · To review {warnings} · Gaps {gaps}",
+        latest.id
+    );
+    let time = stamp(latest.at_ms);
     let mut body = stack()
-        .child(note(format!(
-            "{scope} · {} records through arrival #{} ({}) · {warnings} unreviewed warnings · {gaps} recorded gaps",
-            rows.len(), latest.id, stamp(latest.at_ms)
-        )))
+        .child(if width < 720.0 {
+            note(summary).description(time)
+        } else {
+            note(format!("{summary} · {time}"))
+        })
         .child(tabs);
     if let Some(after) = reply
         .snapshot
@@ -127,6 +154,7 @@ pub(super) fn view(
             frontier(state, &scoped, width)
         }
         Product::Synthesis => synthesis(state, rows, width),
+        Product::Discovery => guided::view(state, rows, width),
     }).child(note("Studio uses deterministic summaries and ranking. Inspect a record’s Replay for its original policy receipt."))
 }
 

@@ -56,6 +56,7 @@ pub(crate) mod build;
 mod counts;
 mod discovery;
 mod exploration;
+mod field_patterns;
 mod guide;
 mod laboratory;
 mod live;
@@ -971,6 +972,8 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 kit,
             );
             if profile.status == RunStatus::Completed {
+                let width = size[0] - 40.0;
+                body = body.children(field_patterns::panel(state, width, preferences, kit));
                 body = body.child(profile_stages(compact, kit)).child(guide::view(
                     state,
                     profile,

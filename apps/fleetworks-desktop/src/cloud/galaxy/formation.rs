@@ -3,7 +3,7 @@
 use super::space::{noise, Camera, World};
 use super::{bloom, canvas, dot, layer};
 use crate::theme;
-use rune::{Cycle, El, LineCap};
+use rune::{El, LineCap};
 use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
@@ -124,34 +124,14 @@ static PARTICLES: LazyLock<Vec<Vec<Particle>>> = LazyLock::new(|| {
         .collect()
 });
 
-fn feed(arm: usize, step: usize) -> Cycle {
-    // Radius increases with step. Decreasing the phase makes the outer
-    // highlights lead the inner ones on the same bounded paint clock.
-    Cycle {
-        period: 3.8,
-        phase: (STEPS - step) as f32 / STEPS as f32 + arm as f32 * 0.11,
-        stops: &[(0., 0.), (0.055, 1.), (0.12, 0.24), (0.25, 0.), (1., 0.)],
-        still: 0.,
-        fps: 20.,
-    }
-}
-
-pub(super) fn draw(
-    mut sky: El,
-    camera: &Camera,
-    amount: f32,
-    side: f32,
-    small: bool,
-    animate: bool,
-) -> El {
+pub(super) fn draw(mut sky: El, camera: &Camera, amount: f32, side: f32) -> El {
     let mut stars = layer();
     let scale = (side / 310.).clamp(0.59, 1.6);
     let disk = 1. - amount;
     for (arm, (_, hex)) in ARMS.into_iter().enumerate() {
         let tint = theme::hex(hex);
         // The miniature rail icon needs a hairline spine at this scale.
-        // In the panel only dust and a travelling pool of light define each arm.
-        if small && disk > 0. {
+        if disk > 0. {
             let mut last = [0.5; 2];
             for step in 1..=STEPS {
                 let u = step as f32 / STEPS as f32;
@@ -165,23 +145,12 @@ pub(super) fn draw(
                 );
                 last = p;
             }
-        } else if !small && animate && amount == 0. {
-            for step in 1..=STEPS {
-                let u = step as f32 / STEPS as f32;
-                let p = camera.project(spiral(arm, u, 0., 0.)).0;
-                sky = sky.child(
-                    bloom(p, (6. + 9. * u) * scale, side, tint, 0.54).cycle(feed(arm, step)),
-                );
-            }
         }
-        for particle in PARTICLES[arm].iter().step_by(if small { 10 } else { 1 }) {
+        for particle in PARTICLES[arm].iter().step_by(10) {
             let (p, z) = camera.project(particle.at(amount));
             let shine = particle.light.powi(6);
             let intensity = (0.55 + 0.44 * particle.light) * (1. + z * 0.5) * (0.26 + disk * 0.74);
             let width = scale * (1.03 + shine * 1.43);
-            if !small && shine > 0.55 {
-                stars = dot(stars, p, width * 2.7, tint.alpha(intensity * 0.09));
-            }
             stars = dot(stars, p, width, tint.alpha(intensity.min(1.)));
         }
     }
@@ -225,8 +194,6 @@ mod tests {
                     }
                 }
             }
-            let arrival = |i| feed(arm, i).phase;
-            assert!(arrival(STEPS) < arrival(STEPS / 2) && arrival(STEPS / 2) < arrival(1));
         }
     }
 

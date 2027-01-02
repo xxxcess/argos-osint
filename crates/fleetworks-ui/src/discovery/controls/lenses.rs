@@ -56,9 +56,9 @@ impl<'a> Series<'a> {
     }
 
     fn timed(&self) -> bool {
-        self.rows.windows(2).all(|pair| {
-            matches!((pair[0].at_ms, pair[1].at_ms), (Some(x), Some(y)) if x < y)
-        })
+        self.rows
+            .windows(2)
+            .all(|pair| matches!((pair[0].at_ms, pair[1].at_ms), (Some(x), Some(y)) if x < y))
     }
 
     fn interval(&self, pin: usize) -> String {

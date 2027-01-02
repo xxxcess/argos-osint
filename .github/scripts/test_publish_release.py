@@ -398,7 +398,11 @@ class PublicationTests(unittest.TestCase):
     def test_every_bert_lane_ships_evidence_in_the_bundle_artifact_publication_downloads(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         publish = (workflows / "fleetworks.yml").read_text()
-        self.assertIn("pattern: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-*", publish)
+        self.assertIn("artifact-ids: ${{ steps.atlas.outputs.ids }}", publish)
+        self.assertIn("ATLAS_RECEIPTS: ${{ needs.bert.outputs.verified_bundles }}", publish)
+        self.assertNotIn("pattern: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-*", publish)
+        self.assertLess(publish.index("node .github/scripts/atlas_bundle_ids.cjs"),
+                        publish.index("Download the exact verified native archives by ID"))
         self.assertNotIn("Fleetworks-Atlas-BERT-Runtime-Checks", publish)
         depot = (workflows / "fleetworks-depot-review.yml").read_text()
         upload = depot.partition("name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-")[2].partition("if-no-files-found:")[0]

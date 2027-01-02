@@ -310,10 +310,14 @@ def check_bundle(bundle, target, revision, *, proof=False):
     actual = {str(path.relative_to(bundle)) for path in files} - {"manifest.json", "SHA256SUMS"}
     if set(expected) != actual:
         raise VerifyError("Bundle has missing or unlisted payloads")
+    # Compare both inventories to one fresh measurement of each extracted file.
+    wanted = {}
     for name in actual:
-        if sha(bundle / name) != expected[name]["sha256"] or (bundle / name).stat().st_size != expected[name]["bytes"]:
+        path = bundle / name
+        wanted[name] = sha(path)
+        if wanted[name] != expected[name]["sha256"] or path.stat().st_size != expected[name]["bytes"]:
             raise VerifyError("Bundle payload checksum mismatch")
-    wanted = {str(path.relative_to(bundle)): sha(path) for path in files if path.relative_to(bundle) != Path("SHA256SUMS")}
+    wanted["manifest.json"] = sha(bundle / "manifest.json")
     recorded = {}
     for line in (bundle / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split("  ", 1)

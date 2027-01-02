@@ -99,6 +99,11 @@ def summaries(events, feature_set):
     if feature_set == "bounded_summary":
         return bounded_summary_features(events)
     focus = events[-1]
+    # Without a host, no same-host, cross-kind or competing-host relation
+    # can match. Keep counting gaps with the exact retention policy.
+    if feature_set == "relational" and not focus["host"]:
+        gaps = sum(row["kind"] == "gap" for _, _, row in retained_rows(events))
+        return [0.] * (len(RELATIONAL) - 1) + [scaled_count(gaps)]
     rows = [(focus["at_ms"] - row["at_ms"], row) for _, _, row in retained_rows(events)]
     gaps = sum(row["kind"] == "gap" for _, row in rows)
     if feature_set == "capacity_control":

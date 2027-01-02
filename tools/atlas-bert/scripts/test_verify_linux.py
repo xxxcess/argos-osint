@@ -157,10 +157,25 @@ class LinuxWorkerVerification(unittest.TestCase):
         verify.save(bundle / "manifest.json", manifest)
         checks = bundle / "SHA256SUMS"
         checks.write_text("".join(verify.sha(path) + "  " + str(path.relative_to(bundle)) + "\n" for path in verify.payload_files(bundle)))
-        verify.check_bundle(bundle, AMD, REVISION)
+        with patch.object(verify, "sha", wraps=verify.sha) as measured:
+            verify.check_bundle(bundle, AMD, REVISION)
+        self.assertCountEqual([call.args[0] for call in measured.call_args_list], [binary, bundle / "manifest.json"])
+
+        inventory = checks.read_text()
+        for path in (binary, bundle / "manifest.json"):
+            checks.write_text(inventory.replace(verify.sha(path), "0" * 64))
+            with self.assertRaisesRegex(verify.VerifyError, "checksum inventory"):
+                verify.check_bundle(bundle, AMD, REVISION)
+        checks.write_text(inventory)
         with self.assertRaises(verify.VerifyError):
             verify.check_bundle(bundle, AMD, "b" * 40)
-        binary.write_bytes(binary.read_bytes() + b"changed")
+        original = binary.read_bytes()
+        binary.write_bytes(original[:-1] + b"x")
+        checks.write_text(inventory.replace(manifest["files"]["bin/" + verify.WORKER]["sha256"], verify.sha(binary)))
+        with self.assertRaisesRegex(verify.VerifyError, "payload checksum"):
+            verify.check_bundle(bundle, AMD, REVISION)
+        checks.write_text(inventory)
+        binary.write_bytes(original + b"changed")
         with self.assertRaises(verify.VerifyError):
             verify.check_bundle(bundle, AMD, REVISION)
 

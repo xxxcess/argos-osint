@@ -8,6 +8,10 @@ on:
         type: string
         required: false
   workflow_call:
+    outputs:
+      verified_bundles:
+        description: Immutable bundle receipts from the successful runtime gate
+        value: ${{ jobs.required.outputs.verified_bundles }}
     inputs:
       head:
         description: Exact full source SHA
@@ -174,6 +178,8 @@ jobs:
   required:
     name: Required native Linux classifier runtimes
     needs: runtime
+    outputs:
+      verified_bundles: ${{ steps.receipts.outputs.verified_bundles }}
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -185,7 +191,9 @@ jobs:
         with:
           pattern: Fleetworks-Atlas-BERT-Runtime-Checks-Linux-*-${{ env.ATLAS_BERT_HEAD }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: evidence
+          digest-mismatch: error
       - name: Reject missing mismatched or failed runtime evidence
+        id: receipts
         env:
           EXPECTED_HEAD: ${{ env.ATLAS_BERT_HEAD }}
           EXPECTED_ARCH: ${{ inputs.arch || 'both' }}
@@ -198,6 +206,7 @@ jobs:
           expected = {
               "amd64": {"amd64"}, "arm64": {"arm64"}, "both": {"amd64", "arm64"}
           }[os.environ["EXPECTED_ARCH"]]
+          bundles = {}
           found = set()
           for path in manifests:
               value = json.loads(path.read_text())
@@ -206,8 +215,14 @@ jobs:
                   raise SystemExit("Mismatched or failed Linux runtime evidence")
               if value["dirty"] or value["unit_tests_passed"] < 1 or any(value[key]["status"] != "passed" for key in ("build_inference", "extracted_inference")):
                   raise SystemExit("Missing real runtime checks")
+              receipt = value["actions_artifact"]
+              bundles[arch] = {"id": receipt["id"], "digest": receipt["digest"]}
               found.add(arch)
           if found != expected or len(manifests) != len(expected):
               raise SystemExit("Every selected native Linux architecture must supply evidence")
+          record = {"head": os.environ["EXPECTED_HEAD"], "run": os.environ["GITHUB_RUN_ID"],
+                    "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "bundles": bundles}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("verified_bundles=" + json.dumps(record, separators=(",", ":")), file=out)
           print("Verified native Linux classifier runtimes: " + ", ".join(sorted(found)))
           PY

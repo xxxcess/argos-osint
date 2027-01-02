@@ -3997,7 +3997,10 @@ mod tests {
             assert!(view.find("discover-undo").is_some());
             assert!(view.find("analysis-chart-0").is_none());
             press(&mut view, "discovery-source");
-            assert_eq!(view.state.analysis.product_modal.as_ref().unwrap().mark, mark);
+            assert_eq!(
+                view.state.analysis.product_modal.as_ref().unwrap().mark,
+                mark
+            );
             assert_eq!(view.state.analysis.scope, scope);
             assert!(view.state.analysis.last_request.is_none());
         }

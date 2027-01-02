@@ -673,15 +673,16 @@ impl<S: 'static> Panel<'_, S> {
             }
             true
         });
-        let show = s.details
-            || (s.path.custom && (s.path.priority.is_some() || s.path.strict));
+        let show = s.details || (s.path.custom && (s.path.priority.is_some() || s.path.strict));
         if !show {
             return body.child(
                 strip()
                     .flex_wrap()
-                    .child(self.chip("patterns-details", "All groups and matches", false, |s| {
-                        s.details = true;
-                    }))
+                    .child(
+                        self.chip("patterns-details", "All groups and matches", false, |s| {
+                            s.details = true;
+                        }),
+                    )
                     .child(self.chip("discover-guide", "Custom path", false, |s| {
                         s.details = true;
                         if !s.path.custom {

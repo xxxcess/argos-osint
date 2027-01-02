@@ -136,7 +136,9 @@ pub(super) fn comparison(row: &Observation, pin: &Observation) -> Option<String>
     let before = show(pin);
     let current = show(row);
     if matches!(row.evidence, Evidence::DistinctMinimum(_)) {
-        return Some(format!("{before} vs {current} distinct · lower bounds only"));
+        return Some(format!(
+            "{before} vs {current} distinct · lower bounds only"
+        ));
     }
     let amount = if delta == 0. {
         "0".to_owned()
@@ -144,7 +146,10 @@ pub(super) fn comparison(row: &Observation, pin: &Observation) -> Option<String>
         format!("{delta:+.2e}")
     } else {
         let signed = format!("{delta:+.3}");
-        signed.trim_end_matches('0').trim_end_matches('.').to_owned()
+        signed
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
     };
     Some(format!(
         "{before} → {current} {} · difference {amount}",

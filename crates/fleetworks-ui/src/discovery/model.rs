@@ -297,7 +297,10 @@ fn weights(
 
 impl<'a> Analysis<'a> {
     pub(super) fn group(&self, key: &str) -> Option<&Group<'a>> {
-        self.groups.iter().chain(&self.alternate).find(|g| g.key == key)
+        self.groups
+            .iter()
+            .chain(&self.alternate)
+            .find(|g| g.key == key)
     }
 
     // A match can lie outside the current band, or belong to a different

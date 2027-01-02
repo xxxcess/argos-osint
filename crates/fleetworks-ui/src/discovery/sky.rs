@@ -36,11 +36,7 @@ const GROUPS: [World; 5] = [
     [-0.55, -0.55, 0.15],
     [-0.55, 0.55, -0.14],
 ];
-const HISTORY: [World; 3] = [
-    [0.55, -0.55, -0.19],
-    [0.78, 0.0, 0.10],
-    [0.55, 0.55, 0.08],
-];
+const HISTORY: [World; 3] = [[0.55, -0.55, -0.19], [0.78, 0.0, 0.10], [0.55, 0.55, 0.08]];
 
 struct Camera {
     side: f32,
@@ -143,9 +139,9 @@ impl Target {
             Self::Seed => session.toggle_inlay(),
             Self::Group(id) => session.choose(id.clone()),
             Self::Match(id) => {
-                if let Some(dest) = follow.filter(|dest| {
-                    &dest.id == id && session.inspected.as_ref() == Some(id)
-                }) {
+                if let Some(dest) =
+                    follow.filter(|dest| &dest.id == id && session.inspected.as_ref() == Some(id))
+                {
                     session.follow(dest);
                 } else {
                     session.inspect(id.clone());
@@ -461,13 +457,7 @@ fn buttons<S: 'static>(
     result
 }
 
-fn draw(
-    mut view: El,
-    markers: &mut [Marker],
-    origin: Point,
-    side: f32,
-    epoch: u64,
-) -> El {
+fn draw(mut view: El, markers: &mut [Marker], origin: Point, side: f32, epoch: u64) -> El {
     let mut ink = Shape::new().view_box(side, side);
     let mut last = origin;
     for marker in markers.iter().rev() {
@@ -625,7 +615,10 @@ mod tests {
                 let center = [side * 0.5; 2];
                 assert_eq!(pick(&scene, center, center), Some(&Target::Seed));
                 for marker in &scene {
-                    assert!(marker.point.iter().all(|&v| (10.0..side - 10.0).contains(&v)));
+                    assert!(marker
+                        .point
+                        .iter()
+                        .all(|&v| (10.0..side - 10.0).contains(&v)));
                     assert_eq!(pick(&scene, marker.point, center), Some(&marker.target));
                 }
             }

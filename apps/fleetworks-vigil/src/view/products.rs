@@ -153,7 +153,10 @@ pub(super) fn view(
             .radius(7.0)
             .fill(hex(if selected { "#1A4047" } else { "#121D29" }))
             .hover(hex("#24414D"))
-            .child(label(name.clone(), if selected { MINT } else { TEXT_SECONDARY }));
+            .child(label(
+                name.clone(),
+                if selected { MINT } else { TEXT_SECONDARY },
+            ));
         tabs = tabs.child(
             home::action(tab, key, &name, move |s, tx| {
                 open_product(s, product, target);
@@ -204,7 +207,10 @@ pub(super) fn view(
                 .copied()
                 .filter(|r| {
                     !reply.snapshot.enabled
-                        || reply.snapshot.session_after_id.is_some_and(|after| r.id > after)
+                        || reply
+                            .snapshot
+                            .session_after_id
+                            .is_some_and(|after| r.id > after)
                 })
                 .take(32)
                 .collect();
@@ -801,7 +807,14 @@ mod tests {
     #[test]
     fn pulse_follows_the_exact_record_across_window_boundaries() {
         let latest = 10 * WINDOW_MS;
-        for time in [1, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1, latest - 1, latest] {
+        for time in [
+            1,
+            WINDOW_MS - 1,
+            WINDOW_MS,
+            WINDOW_MS + 1,
+            latest - 1,
+            latest,
+        ] {
             let end = window_end(latest, time);
             assert!(time <= end && end - time < WINDOW_MS);
             assert_eq!((latest - end) % WINDOW_MS, 0);

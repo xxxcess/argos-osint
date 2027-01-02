@@ -557,7 +557,9 @@ fn following_a_mark_keeps_the_real_previous_bucket_and_restores_history() {
     s.pinned = None;
     assert!(caption::focused(&current, &s).unwrap().contains("10 to 2"));
     let trimmed = Analysis::new(&rows[2..], &s.path);
-    assert!(!traversal::trail(&trimmed, &s).iter().any(|x| x.label == "b"));
+    assert!(!traversal::trail(&trimmed, &s)
+        .iter()
+        .any(|x| x.label == "b"));
     s.rewind(stops[1].index);
     assert_eq!(s.selected_id(), Some("b"));
     s.undo();
@@ -574,7 +576,9 @@ fn compare_requires_a_common_unit_series_and_two_measured_observations() {
     };
     let pin = point("a", 10, "eth0", 27.4);
     let mut other = point("b", 20, "eth0", 54.1);
-    assert!(traversal::comparison(&other, &pin).unwrap().contains("+26.7"));
+    assert!(traversal::comparison(&other, &pin)
+        .unwrap()
+        .contains("+26.7"));
     assert!(traversal::comparison(&pin, &pin).is_none());
     other.identity = Some("eth1".into());
     assert!(traversal::comparison(&other, &pin).is_none());
@@ -584,7 +588,9 @@ fn compare_requires_a_common_unit_series_and_two_measured_observations() {
         assert!(traversal::comparison(&other, &pin).is_none());
     }
     other.value = Some(0.);
-    assert!(traversal::comparison(&other, &pin).unwrap().contains("-27.4"));
+    assert!(traversal::comparison(&other, &pin)
+        .unwrap()
+        .contains("-27.4"));
     let mut rows = fixture();
     rows[0].evidence = Evidence::DistinctMinimum(2);
     rows[1].evidence = Evidence::DistinctMinimum(9);

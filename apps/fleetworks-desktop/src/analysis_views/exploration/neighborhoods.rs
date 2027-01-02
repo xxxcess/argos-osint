@@ -198,7 +198,9 @@ fn available(state: &State) -> Option<(&AnalysisExploration, String)> {
     let (snapshot, pin) = state.studio_discovery()?;
     let exploration = state.analysis.exploration.as_ref()?;
     let studio = &exploration.studio;
-    if exploration.review_phase.is_some_and(|p| p != Phase::Publish)
+    if exploration
+        .review_phase
+        .is_some_and(|p| p != Phase::Publish)
         || studio.lesson != StudioLesson::Result
         || studio.intelligence_panel.is_some()
         || studio.guide.open
@@ -265,13 +267,7 @@ fn open_source(state: &mut State, id: &str, tx: &mut Tx) {
 
 // Re-resolve the stable ID when crossing from Patterns to the full chart.
 // A changed publication or stale callback must never open another finding.
-fn switch(
-    state: &mut State,
-    tx: &mut Tx,
-    pin: &str,
-    from_graph: bool,
-    selected: Option<&str>,
-) {
+fn switch(state: &mut State, tx: &mut Tx, pin: &str, from_graph: bool, selected: Option<&str>) {
     let Some((snapshot, live)) = available(state) else {
         return;
     };
@@ -366,7 +362,10 @@ pub(super) fn panel(
         .expanded(from_graph);
     let mut body = rune::col().w_full().min_w(0.0).gap(8.0).child(button);
     if from_graph {
-        let rows = sources.into_iter().map(|source| source.observation).collect();
+        let rows = sources
+            .into_iter()
+            .map(|source| source.observation)
+            .collect();
         let findings = stage_findings(snapshot, Phase::Publish);
         let verification = findings.first().map(|(_, f)| f.verification);
         let common = verification.filter(|v| findings.iter().all(|(_, f)| f.verification == *v));

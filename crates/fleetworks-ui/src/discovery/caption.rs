@@ -224,8 +224,7 @@ pub(super) fn focused(a: &Analysis<'_>, session: &super::Session) -> Option<Stri
     if a.expired || a.missing_match(session.inspected.as_deref()) {
         return None;
     }
-    if session.pinned.is_none()
-        && (session.inspected.is_some() || session.selected_id().is_none())
+    if session.pinned.is_none() && (session.inspected.is_some() || session.selected_id().is_none())
     {
         return explain(a, session.inspected.as_ref());
     }

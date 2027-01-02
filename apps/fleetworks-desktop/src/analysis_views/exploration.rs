@@ -207,7 +207,7 @@ pub(super) fn page(
         );
         let guided = guided::active(exploration, snapshot);
         let inset = if guided { 8.0 } else { WINDOW_PADDING };
-        let body = if guided || !inline_patterns(&exploration.studio, show_navigator) {
+        let body = if guided {
             body.children(neighborhoods::panel(state, width - inset, preferences, kit))
         } else {
             body
@@ -975,6 +975,13 @@ fn progress(
         }
     })
     .build(kit, preferences, None);
+    // Keep the run controls in reach even when the default Patterns view is tall.
+    // Compact result views insert Patterns beside the findings controls instead.
+    let patterns = if inline_patterns(&exploration.studio, sidebar) {
+        None
+    } else {
+        neighborhoods::panel(state, width, preferences, kit)
+    };
     let (in_flow, after) = if width < 800.0 || selected == Phase::Ingest {
         (None, activity)
     } else {
@@ -1033,6 +1040,7 @@ fn progress(
                 )
             }),
         )
+        .children(patterns)
         .child(workspace)
         .children(after)
 }

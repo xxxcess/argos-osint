@@ -73,9 +73,13 @@ pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> 
     let verb = if open { "Close" } else { "Open" };
     let mut label = format!("Activity · {verb} active trace");
     for source in Source::ALL {
-        if let Some(event) = state.cloud.events.iter().rev().find(|event| {
-            event.source == source && state.clock - event.at < super::RECENT
-        }) {
+        if let Some(event) = state
+            .cloud
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.source == source && state.clock - event.at < super::RECENT)
+        {
             label.push_str(&format!(" · {} · {}", source.label(), event.label));
         }
     }
@@ -138,7 +142,10 @@ fn route_controls(event: Event, kit: &Kit) -> El {
         if i > 0 {
             let prev = event.route[i - 1];
             let from = arms[prev % arms.len()].0;
-            let label = format!("Show {} events linking {from} and {name}", event.source.label());
+            let label = format!(
+                "Show {} events linking {from} and {name}",
+                event.source.label()
+            );
             row = row.child(
                 control(
                     format!("cloud-hop-{i}"),

@@ -230,7 +230,9 @@ pub(super) fn panel(
     }
     let exploration = state.analysis.exploration.as_ref()?;
     let studio = &exploration.studio;
-    if exploration.review_phase.is_some_and(|p| p != Phase::Publish)
+    if exploration
+        .review_phase
+        .is_some_and(|p| p != Phase::Publish)
         || studio.intelligence_panel.is_some()
         || studio.product_family.is_some()
         || studio.guide.open

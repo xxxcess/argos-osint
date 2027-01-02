@@ -1520,6 +1520,9 @@ mod native {
                     readiness_scenes::workstation_healthy(state);
                     state.fixture_venture("cloud")
                 }),
+                ("venture-cloud-origin", |state| {
+                    state.fixture_venture("cloud-origin")
+                }),
                 ("venture-cloud-pulse", |state| {
                     readiness_scenes::workstation_healthy(state);
                     state.fixture_venture("cloud-pulse")

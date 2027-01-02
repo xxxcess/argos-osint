@@ -51,6 +51,7 @@ pub fn scores(
     }
     let model = MODEL.as_ref()?;
     let actor = &observation.unit;
+    let tactics = crate::tactics::Tactics::new(observation);
     let routes = route_distances(observation)?;
     let distance = |cell: Cell| {
         routes
@@ -108,7 +109,7 @@ pub fn scores(
                 flag(enemies().next().is_some()),
                 flag(actor.free_steps > 0),
             ]);
-            model.score(x)
+            Some(tactics.adjust(model.score(x)?, &candidate.command))
         })
         .collect()
 }

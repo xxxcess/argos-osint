@@ -607,7 +607,7 @@ impl<S: 'static> Panel<'_, S> {
         }
         let wide = width >= 895.;
         let medium = width >= 580.;
-        let side = if wide {
+        let mut side = if wide {
             width - 566.
         } else if medium {
             width - 282.
@@ -615,6 +615,15 @@ impl<S: 'static> Panel<'_, S> {
             width - 32.
         };
         let sidebar = medium && !wide;
+        // The macOS coverage notice takes another row above compact Vigil Studio.
+        // Leave the sky center and source button visible together below the caption.
+        if cfg!(target_os = "macos")
+            && sidebar
+            && width < 720.
+            && seed.row.evidence == super::Evidence::Vigil
+        {
+            side = side.min(244.);
+        }
         let guide = self.neighborhoods();
         let mut center =
             rune::col()

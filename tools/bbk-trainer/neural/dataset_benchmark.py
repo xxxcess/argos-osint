@@ -96,31 +96,74 @@ class SetLensPolicy(nn.Module):
         return torch.cat((self.abstain_logit.expand(columns.size(0), 1), scores), dim=1)
 
 
+NODE_SCALE_K = 20.0
+NODE_SCALE_NORM = math.log1p(NODE_SCALE_K)
+MULTISCALE_NODE_INPUTS = NODE_SIGNALS * 3 + (NODE_INPUTS - NODE_SIGNALS)
+SERIES_SUMMARY_INPUTS = SERIES_SIGNALS * 3
+
+
+def multiscale_nodes(nodes):
+    """Expand bounded continuous profile signals with near-0 and near-1 log scales."""
+    signals = nodes[..., :NODE_SIGNALS]
+    flags = nodes[..., NODE_SIGNALS:]
+    clamped = signals.clamp(0.0, 1.0)
+    near_zero = torch.log1p(NODE_SCALE_K * clamped) / NODE_SCALE_NORM
+    near_one = torch.log1p(NODE_SCALE_K * (1.0 - clamped)) / NODE_SCALE_NORM
+    return torch.cat((signals, near_zero, near_one, flags), dim=-1)
+
+
+def summarize_series(history, history_length):
+    """Summarize ordered time windows as masked (first, last, mean) with zero-length gating."""
+    batch_size, steps = history.size(0), history.size(1)
+    rows = torch.arange(batch_size, device=history.device)
+    last = (history_length - 1).clamp_min(0)
+    first_window = history[:, 0]
+    last_window = history[rows, last]
+    step_index = torch.arange(steps, device=history.device)[None, :]
+    valid = (step_index < history_length[:, None]).float().unsqueeze(-1)
+    mean_window = (history * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1.0)
+    has_history = (history_length > 0).float()[:, None]
+    return torch.cat((first_window, last_window, mean_window), dim=-1), has_history
+
+
 class LensPolicy(nn.Module):
     def __init__(self):
         super().__init__()
-        self.node_input = nn.Linear(NODE_INPUTS, WIDTH)
+        self.node_input = nn.Linear(MULTISCALE_NODE_INPUTS, WIDTH)
+        self.node_skip = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.skip_gate = nn.Parameter(torch.zeros(WIDTH))
         self.graph = nn.ModuleList([MessageLayer(), MessageLayer()])
         self.series_input = nn.Linear(SERIES_SIGNALS, WIDTH)
+        self.series_summary = nn.Sequential(
+            nn.Linear(SERIES_SUMMARY_INPUTS, WIDTH),
+            nn.SiLU(),
+            nn.Linear(WIDTH, WIDTH),
+        )
         self.temporal = FusedTemporal()
         self.temporal_input = nn.Linear(2 * WIDTH, WIDTH, bias=False)
+        self.root_norm = nn.LayerNorm(WIDTH)
+        self.context_norm = nn.LayerNorm(WIDTH)
+        self.candidate_norm = nn.LayerNorm(WIDTH)
         self.scorer = nn.Sequential(nn.Linear(3 * WIDTH, WIDTH), nn.SiLU(), nn.Linear(WIDTH, 1))
 
     def forward(self, inputs):
-        nodes = F.silu(self.node_input(inputs.nodes))
+        raw_nodes = F.silu(self.node_input(multiscale_nodes(inputs.nodes)))
+        nodes = raw_nodes
         for layer in self.graph:
             nodes = layer(nodes, inputs.adjacency)
+        nodes = nodes + torch.tanh(self.skip_gate) * self.node_skip(raw_nodes)
 
         root = nodes[:, 0]
         # These samples are ordered dataset aggregates. State never spans datasets.
         series = F.silu(self.series_input(inputs.history)) + root[:, None]
         temporal, _ = self.temporal(series, None)
         last = (inputs.history_length - 1).clamp_min(0)
-        context = temporal[torch.arange(root.size(0)), last]
-        context = self.temporal_input(context)
-        root = root + context * (inputs.history_length > 0)[:, None]
+        temporal_out = self.temporal_input(temporal[torch.arange(root.size(0), device=root.device), last])
+        summary_features, has_history = summarize_series(inputs.history, inputs.history_length)
+        context = self.context_norm(temporal_out + self.series_summary(summary_features))
+        root = self.root_norm(root) + context * has_history
 
-        candidates = nodes[:, OBSERVED_NODES:]
+        candidates = self.candidate_norm(nodes[:, OBSERVED_NODES:])
         root = root[:, None].expand_as(candidates)
         return self.scorer(torch.cat((root, candidates, root * candidates), dim=-1)).squeeze(-1)
 
@@ -284,6 +327,10 @@ def rule(observation, available=PRODUCTS):
     return "abstain"
 
 
+GRAPH_LEARNING_RATE = 0.005
+GRAPH_SWA_EPOCHS = 6
+
+
 def fit(inputs, labels, seed, donor=None, *, architecture=LensPolicy, frozen_backbone=False):
     torch.manual_seed(seed)
     model = architecture()
@@ -294,9 +341,18 @@ def fit(inputs, labels, seed, donor=None, *, architecture=LensPolicy, frozen_bac
         model.graph.requires_grad_(False)
         model.temporal.requires_grad_(False)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE)
+    is_graph = architecture is LensPolicy
+    lr = GRAPH_LEARNING_RATE if is_graph else LEARNING_RATE
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+    total_steps = max(1, EPOCHS * math.ceil(labels.size(0) / BATCH_SIZE))
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=lr * 0.05)
+        if is_graph else None
+    )
     schedule = torch.Generator().manual_seed(seed)
-    for _ in range(EPOCHS):
+    swa_state = None
+    swa_count = 0
+    for epoch in range(EPOCHS):
         for indices in torch.randperm(labels.size(0), generator=schedule).split(BATCH_SIZE):
             batch = type(inputs)(*(values.index_select(0, indices) for values in inputs))
             logits = model(batch)
@@ -309,6 +365,21 @@ def fit(inputs, labels, seed, donor=None, *, architecture=LensPolicy, frozen_bac
             loss.backward()
             nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
+        if is_graph and epoch >= EPOCHS - GRAPH_SWA_EPOCHS:
+            if swa_state is None:
+                swa_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+            else:
+                for key, value in model.state_dict().items():
+                    if value.is_floating_point():
+                        swa_state[key] += value.detach()
+            swa_count += 1
+    if swa_count > 0:
+        for key, value in swa_state.items():
+            if value.is_floating_point():
+                swa_state[key] /= swa_count
+        model.load_state_dict(swa_state)
     return model.eval()
 
 

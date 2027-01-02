@@ -66,3 +66,26 @@ class ReceiptMemoryProbeTest(unittest.TestCase):
         case["receipts"][0]["verified"] = "failed"
         with self.assertRaisesRegex(ValueError, "verified source evidence"):
             prepare([case])
+
+    def test_followup_policy_preserves_frozen_backbone_and_reset_gru_lag7_invariance(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import dataset_memory_probe as probe_mod
+        from runner import Policy, save_checkpoint
+
+        probes = prepare([fixture()])
+        donor = Policy("cnn-gnn-gru-tcn")
+        with tempfile.TemporaryDirectory() as directory, patch.object(probe_mod, "EPOCHS", 2):
+            checkpoint = Path(directory) / "donor.pt"
+            save_checkpoint(donor, checkpoint, "cnn-gnn-gru-tcn")
+            model = probe_mod.fit(probes, checkpoint, seed=42)
+        for name in ("graph", "temporal"):
+            backbone = getattr(model, name)
+            self.assertTrue(all(not p.requires_grad for p in backbone.parameters()))
+            expected = getattr(donor, name).state_dict()
+            for key, value in backbone.state_dict().items():
+                torch.testing.assert_close(value, expected[key], atol=0, rtol=0)
+        with torch.inference_mode():
+            reset_scores = score(probes, model(probes.inputs, reset_gru=True))
+        self.assertLessEqual(reset_scores[str(max(LAGS))]["contrast_max_logit_delta"], 1e-6)

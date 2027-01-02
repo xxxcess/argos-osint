@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import NamedTuple
 
@@ -13,13 +14,16 @@ from torch.nn import functional as F
 
 from dataset_benchmark import (
     LENSES,
-    NODE_INPUTS,
+    MULTISCALE_NODE_INPUTS,
     OBSERVED_NODES,
     PRODUCTS,
+    SERIES_SUMMARY_INPUTS,
     VARIANT,
     encode,
     load_cases,
+    multiscale_nodes,
     read_candidate_sets,
+    summarize_series,
 )
 from runner import TCN_HISTORY, WIDTH, configure_torch, load_checkpoint
 
@@ -30,12 +34,16 @@ LAGS = (1, TCN_HISTORY + 1)
 HISTORY_STEPS = max(LAGS) + 1
 BATCH_SIZE = 32
 EPOCHS = 24
+LEARNING_RATE = 0.008
+SWA_EPOCHS = 6
 
 
 class ProbeInputs(NamedTuple):
     nodes: torch.Tensor
     adjacency: torch.Tensor
     events: torch.Tensor
+    history: torch.Tensor | None = None
+    history_length: torch.Tensor | None = None
 
 
 class Probes(NamedTuple):
@@ -96,7 +104,9 @@ def prepare(cases):
                 expected[0] = not expected.any()
                 if prior and not (targets[no_analysis] & expected).any():
                     contrasts.append((no_analysis, len(inputs)))
-                inputs.append(ProbeInputs(frame.nodes, frame.adjacency, events))
+                inputs.append(ProbeInputs(
+                    frame.nodes, frame.adjacency, events, frame.history, frame.history_length,
+                ))
                 masks.append(eligible)
                 targets.append(expected)
                 useful.append(findings)
@@ -115,19 +125,41 @@ class FollowUpPolicy(nn.Module):
         super().__init__()
         self.graph = donor.graph.requires_grad_(False)
         self.temporal = donor.temporal.requires_grad_(False)
-        self.node_input = nn.Linear(NODE_INPUTS, WIDTH)
-        self.receipt_input = nn.Linear(RECEIPT_FEATURES, WIDTH, bias=False)
-        self.context = nn.Linear(2 * WIDTH, WIDTH, bias=False)
+        self.node_input = nn.Linear(MULTISCALE_NODE_INPUTS, WIDTH)
+        self.node_skip = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.skip_gate = nn.Parameter(torch.zeros(WIDTH))
+        self.series_summary = nn.Sequential(
+            nn.Linear(SERIES_SUMMARY_INPUTS, WIDTH),
+            nn.SiLU(),
+            nn.Linear(WIDTH, WIDTH),
+        )
+        # Learnable biased subspace projection lets the adapter steer the frozen BBK GRU
+        # into a high-retention regime on idle steps without leaking past reset_gru=True.
+        self.receipt_input = nn.Sequential(
+            nn.Linear(RECEIPT_FEATURES, WIDTH),
+            nn.SiLU(),
+            nn.Linear(WIDTH, WIDTH),
+        )
+        self.context = nn.Linear(2 * WIDTH, WIDTH)
+        self.root_norm = nn.LayerNorm(WIDTH)
+        self.memory_norm = nn.LayerNorm(WIDTH)
+        self.candidate_norm = nn.LayerNorm(WIDTH)
         self.scorer = nn.Sequential(nn.Linear(3 * WIDTH, WIDTH), nn.SiLU(), nn.Linear(WIDTH, 1))
 
     def forward(self, inputs, *, reset_gru=False):
-        nodes = F.silu(self.node_input(inputs.nodes))
+        raw_nodes = F.silu(self.node_input(multiscale_nodes(inputs.nodes)))
+        nodes = raw_nodes
         for layer in self.graph:
             nodes = layer(nodes, inputs.adjacency)
+        nodes = nodes + torch.tanh(self.skip_gate) * self.node_skip(raw_nodes)
+        root = nodes[:, 0]
+        if inputs.history is not None and inputs.history_length is not None:
+            summary_features, has_history = summarize_series(inputs.history, inputs.history_length)
+            root = root + self.series_summary(summary_features) * has_history
         history = self.receipt_input(inputs.events)
         temporal, _ = self.temporal(history, None, reset_gru=reset_gru)
-        root = nodes[:, 0] + self.context(temporal[:, -1])
-        candidates = nodes[:, OBSERVED_NODES:]
+        root = self.root_norm(root) + self.memory_norm(self.context(temporal[:, -1]))
+        candidates = self.candidate_norm(nodes[:, OBSERVED_NODES:])
         root = root[:, None].expand_as(candidates)
         return self.scorer(torch.cat((root, candidates, root * candidates), dim=-1)).squeeze(-1)
 
@@ -136,11 +168,20 @@ def fit(probes, checkpoint, seed):
     torch.manual_seed(seed)
     model = FollowUpPolicy(load_checkpoint(checkpoint, VARIANT))
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=0.003)
+    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE, weight_decay=0.01)
+    total_steps = max(1, EPOCHS * math.ceil(probes.expected.size(0) / BATCH_SIZE))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps, eta_min=LEARNING_RATE * 0.05,
+    )
     schedule = torch.Generator().manual_seed(seed)
-    for _ in range(EPOCHS):
+    swa_state = None
+    swa_count = 0
+    for epoch in range(EPOCHS):
         for indices in torch.randperm(probes.expected.size(0), generator=schedule).split(BATCH_SIZE):
-            batch = ProbeInputs(*(value.index_select(0, indices) for value in probes.inputs))
+            batch = ProbeInputs(*(
+                value.index_select(0, indices) if value is not None else None
+                for value in probes.inputs
+            ))
             logp = F.log_softmax(model(batch), dim=-1)
             expected = probes.expected.index_select(0, indices)
             loss = -logp.masked_fill(~expected, -torch.inf).logsumexp(dim=-1).mean()
@@ -150,6 +191,20 @@ def fit(probes, checkpoint, seed):
             loss.backward()
             nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
             optimizer.step()
+            scheduler.step()
+        if epoch >= EPOCHS - SWA_EPOCHS:
+            if swa_state is None:
+                swa_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+            else:
+                for key, value in model.state_dict().items():
+                    if value.is_floating_point():
+                        swa_state[key] += value.detach()
+            swa_count += 1
+    if swa_count > 0:
+        for key, value in swa_state.items():
+            if value.is_floating_point():
+                swa_state[key] /= swa_count
+        model.load_state_dict(swa_state)
     return model.eval()
 
 

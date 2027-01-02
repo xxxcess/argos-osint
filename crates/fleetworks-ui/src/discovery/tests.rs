@@ -27,6 +27,21 @@ fn ids<'a>(hits: &[Hit<'a>]) -> Vec<&'a str> {
 }
 
 #[test]
+fn inspector_focus_returns_only_to_source_controls() {
+    for key in [
+        "discovery-source",
+        "discovery-match-source",
+        "patterns-only-a",
+        "patterns-shared",
+        "patterns-only-b",
+    ] {
+        assert_eq!(source_opener(Some(key)), Some(key));
+    }
+    assert_eq!(source_opener(Some("patterns-clear-group")), None);
+    assert_eq!(source_opener(None), None);
+}
+
+#[test]
 fn guidance_keeps_an_automatic_baseline_and_undo_restores_order() {
     let mut rows = fixture();
     let mut s = Session::default();
@@ -445,6 +460,12 @@ fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
     press(&mut rt, "discovery-match-source", &mut time);
     press(&mut rt, "discovery-source", &mut time);
     assert_eq!(rt.state.opened, ["d", "a"]);
+    press(&mut rt, "patterns-neighbor-0-0", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("c"));
+    assert_eq!(rt.state.session.pinned.as_deref(), Some("d"));
+    press(&mut rt, "discover-undo", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("a"));
+    assert_eq!(rt.state.session.pinned.as_deref(), Some("d"));
     press(&mut rt, "patterns-inlay", &mut time);
     assert!(rt.state.session.inlay);
     assert!(has_active_key(&rt, "patterns-legend"));

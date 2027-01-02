@@ -112,13 +112,16 @@ pub(super) fn show(row: &Observation) -> String {
 }
 
 pub(super) fn series<'a>(a: &Analysis<'a>, row: &Observation) -> Vec<&'a Observation> {
-    if value(row).is_none() {
+    // An interface record can have a timestamp but no rate. Keep its slot
+    // for navigation even while replay is focused on that missing reading.
+    let retain_gaps = matches!(row.evidence, Evidence::Vigil);
+    if !retain_gaps && value(row).is_none() {
         return Vec::new();
     }
     let mut points: Vec<_> = a
         .samples
         .iter()
-        .filter(|x| same_series(row, x.row) && value(x.row).is_some())
+        .filter(|x| same_series(row, x.row) && (retain_gaps || value(x.row).is_some()))
         .collect();
     // Keep the source order for categories, including repeated labels.
     points.sort_by_key(|x| match x.row.evidence {

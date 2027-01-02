@@ -223,6 +223,33 @@ pub(super) fn endpoint(width: f32, tint: Color, pinned: bool) -> El {
         .child(rune::canvas(ink).absolute(0., 0.).size(width, height))
 }
 
+// Straight, short offshoot for a real adjacent mark in a pinned comparison.
+pub(super) fn branch(width: f32, left: bool) -> El {
+    let tint = hex(MATCH);
+    let point = [width * if left { 0.37 } else { 0.63 }, 30.];
+    let ray = [[width * 0.5, 0.], point];
+    let marker = Marker {
+        target: Target::Match(String::new()),
+        name: String::new(),
+        point,
+        color: tint,
+        lit: true,
+        label: None,
+    };
+    let ink = Shape::new()
+        .view_box(width, 46.)
+        .stroke(ray, 1., tint.alpha(0.55));
+    let ink = cluster(ink, &Camera::new(95., 0., 1.), 2, &marker);
+    let ink = ring(ink, point, 9., tint.alpha(0.65));
+    let ink = dot(dot(ink, point, 9., tint), point, 4., Color::WHITE);
+    rune::el()
+        .size(width, 46.)
+        .inert()
+        .a11y_hidden()
+        .child(bloom(point, 16., tint, 0.56))
+        .child(rune::canvas(ink).absolute(0., 0.).size(width, 46.))
+}
+
 fn distance(a: Point, b: Point) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }

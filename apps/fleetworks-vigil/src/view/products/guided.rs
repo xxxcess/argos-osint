@@ -102,10 +102,7 @@ fn source(state: &WatchState, key: &str) -> Option<u64> {
 
 fn investigate(state: &mut WatchState, key: &str, tx: &mut Tx) {
     if let Some(id) = source(state, key) {
-        let opener = match tx.focused() {
-            Some("discovery-match-source") => "discovery-match-source",
-            _ => "discovery-source",
-        };
+        let opener = discovery::source_opener(tx.focused()).unwrap_or("discovery-source");
         state.investigate(id, opener.into(), tx);
     }
 }

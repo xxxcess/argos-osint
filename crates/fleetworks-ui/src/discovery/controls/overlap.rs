@@ -185,6 +185,35 @@ mod tests {
     }
 
     #[test]
+    fn back_restores_the_other_group_only_while_the_same_pin_is_active() {
+        let rows = readings();
+        let mut s = Session {
+            group_pin: Some("kind/rain".into()),
+            ..Session::default()
+        };
+        let focus = "id/scope/x";
+        s.choose(focus.into());
+        let a = Analysis::new(&rows, &s.path);
+        let only_b = a.locate("d").unwrap();
+        follow(&mut s, &a.locate("a").unwrap(), focus);
+        follow(&mut s, &only_b, focus);
+        s.undo();
+        let restored = Analysis::new(&rows, &s.path);
+        assert_eq!(s.selected_id(), Some("a"));
+        assert_eq!(focus_group(&restored, &s).unwrap().key, focus);
+
+        for pin in [None, Some("kind/wind".to_owned())] {
+            let mut branch = s.clone();
+            follow(&mut branch, &only_b, focus);
+            branch.group_pin = pin.clone();
+            branch.group_pair = None;
+            branch.undo();
+            assert_eq!(branch.group_pin, pin);
+            assert!(branch.group_pair.is_none());
+        }
+    }
+
+    #[test]
     fn native_overlap_follows_both_groups_without_losing_the_pair() {
         fn render(s: &Session, _cx: &mut rune::Cx<Session>) -> El {
             crate::discovery::view::<Session>(

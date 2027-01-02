@@ -242,12 +242,8 @@ fn open_source(state: &mut State, id: &str, tx: &mut Tx) {
     else {
         return;
     };
-    let opener = tx
-        .focused()
-        .filter(|key| key.starts_with("discovery-"))
-        .unwrap_or(TOGGLE)
-        .to_owned();
-    state.show_exploration_product(&opener, tx);
+    let opener = discovery::source_opener(tx.focused()).unwrap_or(TOGGLE);
+    state.show_exploration_product(opener, tx);
     if state.analysis.product_modal.is_none() {
         return;
     }

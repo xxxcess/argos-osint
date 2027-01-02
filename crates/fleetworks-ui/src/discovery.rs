@@ -40,6 +40,7 @@ struct Visit {
     path: Path,
     inspected: Option<String>,
     page: usize,
+    overlap: Option<(String, String)>,
 }
 
 /// A resolved step, built from the current window instead of retained evidence.
@@ -139,6 +140,7 @@ impl Session {
             path: self.path.clone(),
             inspected: self.inspected.clone(),
             page: self.page,
+            overlap: self.group_pin.clone().zip(self.group_pair.clone()),
         }
     }
 
@@ -189,7 +191,11 @@ impl Session {
     }
 
     fn restore(&mut self, visit: Visit) {
-        self.group_pair = None;
+        // Keep the focus group across region jumps without reviving a removed pin.
+        self.group_pair = visit
+            .overlap
+            .filter(|(pin, _)| self.group_pin.as_ref() == Some(pin))
+            .map(|(_, focus)| focus);
         self.path = visit.path;
         self.inspected = visit.inspected;
         self.page = visit.page;
@@ -204,6 +210,21 @@ impl Session {
     fn reset(&mut self) {
         self.reset_visualization();
     }
+}
+
+/// Remember the originating source control when opening a separate inspector.
+/// Ignore unrelated focus keys and never use a label or source ID as a UI key.
+#[must_use]
+pub fn source_opener(focused: Option<&str>) -> Option<&'static str> {
+    [
+        "discovery-source",
+        "discovery-match-source",
+        "patterns-only-a",
+        "patterns-shared",
+        "patterns-only-b",
+    ]
+    .into_iter()
+    .find(|key| Some(*key) == focused)
 }
 
 /// Render Discover, Guide and Investigate inside the product's scrolling content.

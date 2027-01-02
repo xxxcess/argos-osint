@@ -114,11 +114,8 @@ fn inspect(state: &mut State, id: &str, tx: &mut Tx) {
     }
     state.analysis.guide_field = index;
     state.analysis.guide_step = 1;
-    state.analysis.field_opener = Some(if tx.focused() == Some("discovery-match-source") {
-        "discovery-match-source"
-    } else {
-        "discovery-source"
-    });
+    let opener = discovery::source_opener(tx.focused()).unwrap_or("discovery-source");
+    state.analysis.field_opener = Some(opener);
     state.cloud.record(
         Source::Studio,
         Signal::Process,

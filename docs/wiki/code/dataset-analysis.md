@@ -206,6 +206,11 @@ Use the [synthetic generator](../../../tools/dataset-scenarios/README.md) for re
 CSV cases with separate expected facts. Keep the [public evaluation snapshots](../../../tools/dataset-evaluation/README.md)
 reserved for frozen candidates. The generator and grader run independently of Embedded.
 
+The opt-in [Workstation discovery experiments](../../../tools/workstation-discovery/README.md)
+replay the pinned complete and sampled scorers, test review suggestions separately
+from primary decisions, and compare numeric projections and field shortlists.
+They run offline with local inputs and leave Embedded and the released models unchanged.
+
 ### Reading a source and its findings
 
 A completed profile introduces the source, individual fields and a question to investigate. Use the guide controls to revisit a field or advance without submitting a run. In Studio, eligible charts can switch between a saved comparison and the records behind it. The measurement and the size of the supporting group answer different questions. A missing or incompatible denominator removes that comparison.

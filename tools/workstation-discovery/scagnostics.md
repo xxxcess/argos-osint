@@ -1,0 +1,14 @@
+# Selective scatterplot diagnostics
+
+This implementation adapts six measures from [Wilkinson and Wills, *Scagnostics Distributions*, Appendix A](https://doi.org/10.1198/106186008X320465) for bounded exploration. The [authors’ manuscript](https://www.cs.uic.edu/~wilkinson/Publications/scagdist.pdf) gives the underlying equations.
+
+Call `select_pairs(x, seed=42, max_pairs=64)` on finite numeric discovery rows. Each result contains two original column indices, a ranking score, and the diagnostic values. Keep held-out rows and labels separate.
+
+1. Drop constant columns. Above 128 varying columns, take a seeded sample of 128. If all pairs fit the budget, evaluate them all. Otherwise reserve one quarter of the budget, rounded down, for a seeded sample of the remaining pairs. Fill the rest with the largest absolute correlations between centered ranks and their centered squares, including cross terms. This screen can include U shapes and rings with weak linear associations.
+2. Scale both axes to the observed unit interval. Use the centroids of occupied cells in a 12 × 12 square grid. Form the exact Euclidean minimum spanning tree of these at most 144 centroids. This replaces adaptive hexagonal binning. Each occupied cell contributes one vertex irrespective of count.
+3. Measure **outlying** as the share of tree length incident to vertices whose shortest edge exceeds the upper quartile plus 1.5 interquartile ranges. Peel once and reconnect as needed. Compute **skewed** from the 10th, 50th and 90th edge percentiles without the paper’s binning correction. Compute **clumpy** from single-linkage merges, requiring each component to contain at least three centroids and at least 5% of the remaining centroids. Compare the smaller component's maximum internal edge to the connecting gap. For equal component sizes use the larger internal edge. **Stringy** cubes the fraction of nonleaf vertices with degree two. **Striated** counts degree-two vertices with a turn cosine below −0.75 as a fraction of all retained vertices. **Monotonic** is squared Spearman correlation over the original discovery rows with average ranks for ties. Tree diagnostics remain zero when fewer than four centroids are available.
+4. Use the largest of squared Spearman, 0.90 × clumpy, 0.85 × outlying, and the mean of stringy and striated. Skewness supplies context only. These heuristic weights prioritize interpretable shapes. The score gives a search order, with no calibrated statistical significance.
+
+This subset omits sparse, skinny and convex. Repeated values, coarse bins and small samples can accentuate structure. Screening can miss associations in excluded pairs or columns. Numeric identifiers and encoded categories need separate treatment before running the search. Assess discoveries on fresh records.
+
+Run `python -m unittest test_scagnostics` from this directory for the geometry, synthetic pattern, reproducibility and input checks.

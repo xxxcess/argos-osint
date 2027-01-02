@@ -7,7 +7,7 @@ mod decision;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use fleetworks_contracts::context::RegisteredContext;
@@ -19,7 +19,7 @@ use fleetworks_contracts::{Client, ClientError};
 use fleetworks_launch::{bridge_socket, preferences, registry, verified_entry, Product};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use super::{RequestTask, State, Tx};
@@ -58,6 +58,8 @@ pub(super) struct Broker {
     maintenance: bool,
     source_catalog: bool,
     activity: mpsc::Receiver<activity::Event>,
+    monitoring: watch::Receiver<Option<Instant>>,
+    shown: bool,
     task: RequestTask,
     socket: PathBuf,
     inode: u64,
@@ -74,11 +76,22 @@ impl Drop for Broker {
     }
 }
 
+// Match the window's snapshot expiry. A full event queue or a dead window
+// must never leave a latched "monitoring" indicator.
+fn monitoring_fresh(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(6))
+}
+
 impl State {
+    pub(crate) fn vigil_monitoring(&self) -> bool {
+        self.watch.bridge.as_ref().is_some_and(|broker| {
+            broker.shown && monitoring_fresh(*broker.monitoring.borrow(), Instant::now())
+        })
+    }
+
     pub(crate) fn poll_vigil(&mut self, _tx: &mut Tx) -> bool {
         if !self.watch_supported() || self.fixture {
-            self.watch.bridge = None;
-            return false;
+            return self.watch.bridge.take().is_some_and(|broker| broker.shown);
         }
         let maintenance = self.watch_can_write();
         let source_catalog = self.connection.capabilities.as_ref().is_some_and(|caps| {
@@ -94,7 +107,9 @@ impl State {
                 && broker.source_catalog == source_catalog
                 && !broker.task.0.is_finished()
         }) {
-            let mut changed = false;
+            let active = monitoring_fresh(*broker.monitoring.borrow(), Instant::now());
+            let mut changed = active != broker.shown;
+            broker.shown = active;
             for _ in 0..activity::CAPACITY {
                 let Ok(event) = broker.activity.try_recv() else {
                     break;
@@ -113,9 +128,9 @@ impl State {
             }
             return changed;
         }
-        self.watch.bridge = None;
+        let changed = self.watch.bridge.take().is_some_and(|broker| broker.shown);
         self.watch.bridge = self.bind_vigil(maintenance, source_catalog).ok();
-        false
+        changed
     }
 
     fn bind_vigil(&self, maintenance: bool, source_catalog: bool) -> Result<Broker> {
@@ -152,6 +167,7 @@ impl State {
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
         let inode = fs::symlink_metadata(&socket)?.ino();
         let (events, activity) = mpsc::channel(activity::CAPACITY);
+        let (status, monitoring) = watch::channel(None);
         let task = services.runtime.spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let Some(pid) = stream
@@ -173,6 +189,7 @@ impl State {
                 let mut session = Session {
                     client: &client,
                     trace: activity::Trace::new(&events),
+                    status: &status,
                     maintenance,
                     source_catalog,
                     workspace: &workspace,
@@ -186,6 +203,7 @@ impl State {
                 )
                 .await
                 {}
+                status.send_replace(None);
                 if owned {
                     let stopped = timeout(
                         Duration::from_secs(3),
@@ -200,6 +218,8 @@ impl State {
         });
         Ok(Broker {
             activity,
+            monitoring,
+            shown: false,
             context,
             epoch: self.connection.epoch,
             maintenance,
@@ -214,6 +234,7 @@ impl State {
 struct Session<'a> {
     client: &'a Client,
     trace: activity::Trace<'a>,
+    status: &'a watch::Sender<Option<Instant>>,
     maintenance: bool,
     source_catalog: bool,
     workspace: &'a str,
@@ -303,6 +324,7 @@ impl Session<'_> {
             .inspect_err(|_| self.trace.failed())?;
         self.catalog.clone_from(&snapshot.source_catalog);
         *owned &= snapshot.enabled && !matches!(command, Command::WindowStop { .. });
+        self.status.send_replace((*owned).then(Instant::now));
         self.trace.observe(&command, &snapshot, *owned);
         let exact = match selected {
             Some(id) if !snapshot.observations.iter().any(|row| row.id == id) => {
@@ -350,6 +372,16 @@ pub(super) fn retained_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitoring_expires_even_without_a_stop_message() {
+        let now = std::time::Instant::now();
+        let at = |s| now + std::time::Duration::from_secs(s);
+        assert!(!super::monitoring_fresh(None, now));
+        assert!(super::monitoring_fresh(Some(now), at(5)));
+        assert!(!super::monitoring_fresh(Some(now), at(6)));
+        assert!(super::monitoring_fresh(Some(at(5)), at(6)));
+    }
+
     #[test]
     fn permission_loss_is_not_a_missing_observation() {
         assert!(matches!(

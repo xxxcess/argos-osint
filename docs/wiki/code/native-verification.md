@@ -100,6 +100,13 @@ edited and invalid drafts, submitting, resource wait, running, failed, and
 ready builds. Review the role controls, footer reachability, and originating
 button at 1280×800 and 640×480.
 
+The Studio preview pairs the running and completed CSV profiles. When an
+`--agent` run selects both `analysis-profiling` and `analysis-studio-related`,
+the verifier includes `analysis-profile` once per size and scale. These extra
+baseline captures count toward the 128-case limit. Check that field Patterns
+and its explanation appear only after profiling finishes. Single-scene runs
+keep their original selection.
+
 Output must be a new/empty review directory outside installed applications and
 real protected native settings or preserved legacy folder containers. The default creates a new directory under
 `.agent-scratch/native-ui`; existing evidence is not overwritten. Use ignored

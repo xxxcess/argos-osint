@@ -1,6 +1,6 @@
-//! Two illustrative routes through the same five primitive roles. Only the
+//! Compare two choices with a branching line diagram. Only the
 //! endpoints and the recorded choices are ranked. Positions encode no score.
-use super::{bloom, canvas, distance, dot, formation, layer, space::noise, Camera, Point};
+use super::{bloom, canvas, distance, dot, layer, Camera, Point};
 use crate::cloud::decision::{Replay, COLORS};
 use crate::{theme, State};
 use rune::{El, LineCap};
@@ -97,7 +97,6 @@ fn pick(r: &Replay, point: Point, side: f32) -> Option<usize> {
 
 pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
     let mut sky = rune::el().size(side, side).motion(rune::Spring::NONE);
-    let mut dust = layer();
     let mut lines = layer();
     let mut markers = Vec::new();
     let scale = (side / 320.).clamp(0.74, 1.7);
@@ -113,23 +112,7 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
             let strength = if i < 2 { 1. } else { b.power };
             let lit = b.front >= i as f32;
             let intensity = if lit { strength } else { 0.13 };
-            let primitive = theme::hex(formation::ARMS[i].1);
-            let color = if i < 2 { primitive } else { tint };
-            sky = sky.child(bloom(point, 46. * scale, side, color, intensity * 0.66));
-            for n in 0..128 {
-                let seed = ((b.index * 5 + i) * 128 + n) * 4;
-                let radius = noise(seed).powf(0.8) * 0.154;
-                let (s, c) = (std::f32::consts::TAU * noise(seed + 1)).sin_cos();
-                let location = [point[0] + radius * c, point[1] + radius * s * 0.84];
-                let light = noise(seed + 2);
-                let hue = if n % 3 == 0 { primitive } else { color };
-                dust = dot(
-                    dust,
-                    location,
-                    scale * (0.68 + 1.48 * light.powi(5)),
-                    hue.alpha((0.26 + light * 0.72) * intensity),
-                );
-            }
+            let color = if i < 2 { kit.c.text_muted } else { tint };
             if lit {
                 lines = dot(lines, point, scale * 13., color.alpha(intensity * 0.2));
                 lines = dot(lines, point, scale * 7., color.alpha(intensity));
@@ -154,20 +137,8 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
             let Some([a, end]) = b.segment(i) else {
                 continue;
             };
-            let color = if i == 0 {
-                theme::hex(formation::ARMS[1].1)
-            } else {
-                tint
-            };
+            let color = if i == 0 { kit.c.text_muted } else { tint };
             let strength = if i == 0 { 1. } else { b.power };
-            for n in 0..60 {
-                let seed = ((i * 2 + b.index) * 60 + n) * 4;
-                let t = noise(seed);
-                let position = std::array::from_fn(|axis| {
-                    a[axis] + (end[axis] - a[axis]) * t + 0.047 * (noise(seed + axis + 1) - 0.5)
-                });
-                dust = dot(dust, position, scale * 1.1, color.alpha(strength * 0.47));
-            }
             let width = if selected && i > 0 { 2.2 } else { 1.2 };
             lines = lines
                 .line(
@@ -206,14 +177,14 @@ pub(in crate::cloud) fn projection(r: &Replay, side: f32, kit: &Kit) -> El {
             sky = sky.child(bloom(tip, 20. * scale, side, tint, 1.));
         }
     }
-    sky = sky.child(canvas(dust, side)).child(canvas(lines, side));
+    sky = sky.child(canvas(lines, side));
     for label in markers {
         sky = sky.child(label);
     }
     let label = if r.receipt.is_some() {
-        "Live decision. Illustrative routes through Perception, Memory, Association, Prediction and Attention. Drag to rotate or select a route."
+        "Live decision. Compare candidate routes. Drag to rotate or select a route."
     } else {
-        "Simulated routes through Perception, Memory, Association, Prediction and Attention. Drag to rotate or select a route."
+        "Compare simulated routes. Drag to rotate or select a route."
     };
     sky.key("decision-branches")
         .role("img")

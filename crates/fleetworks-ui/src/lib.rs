@@ -1,6 +1,7 @@
 //! Shared native presentation with no workstation or product runtime dependency.
 
 pub mod chart;
+pub mod discovery;
 pub mod icons;
 pub mod shell;
 pub mod theme;

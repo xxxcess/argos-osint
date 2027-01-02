@@ -172,6 +172,7 @@ pub(crate) enum ProductFamily {
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
+    pub(crate) discovery: super::PatternView,
     pub(crate) product_overview: bool,
     pub(crate) product_chapter: usize,
     pub(crate) product_cursor: usize,
@@ -354,6 +355,11 @@ impl Exploration {
             self.snapshot = Some(snapshot);
             return true;
         }
+        if self.snapshot.as_ref().is_some_and(|prior| {
+            prior.run.scope != snapshot.run.scope || prior.run.findings != snapshot.run.findings
+        }) {
+            self.studio.discovery = Default::default();
+        }
         if changed_run {
             self.review_phase = self.pending_manual_start.then_some(Phase::Ingest);
             self.review_step = 0;
@@ -530,12 +536,35 @@ impl State {
                 .is_some_and(|exploration| exploration.accept(snapshot, true))
     }
 
+    // Reuse the bookmark fence for origin, registration, access epoch and dataset revision.
+    // A guided history step can display a different job on that same revision.
+    pub(crate) fn studio_discovery(&self) -> Option<(&AnalysisExploration, String)> {
+        let exploration = self.analysis.exploration.as_ref()?;
+        let snapshot = exploration.displayed_snapshot()?;
+        let scope = &snapshot.run.scope;
+        if !exploration.open
+            || !published_snapshot(snapshot)
+            || scope.dataset != exploration.scope.dataset
+            || scope.revision != exploration.scope.revision
+            || self.analysis_scope_revision_changed(scope)
+        {
+            return None;
+        }
+        let owner = self.analysis_bookmark_scope()?;
+        let key = serde_json::to_vec(&(owner, &snapshot.run.job_id, scope)).ok()?;
+        Some((snapshot, format!("{:x}", Sha256::digest(key))))
+    }
+
     fn analysis_bookmark_scope(&self) -> Option<String> {
         let exploration = self.analysis.exploration.as_ref()?;
-        let context = self.registration.context.as_ref()?;
         if !self.analysis_exploration_supported() {
             return None;
         }
+        self.analysis_source_pin(&exploration.scope)
+    }
+
+    pub(crate) fn analysis_source_pin(&self, dataset: &AnalysisScope) -> Option<String> {
+        let context = self.registration.context.as_ref()?;
         let origin = canonical_target_origin(&self.connection.origin.text).ok()?;
         let scope = serde_json::to_vec(&(
             self.backend_kind,
@@ -546,8 +575,8 @@ impl State {
             context.registration_revision,
             context.scope_revision,
             &context.access_epoch,
-            &exploration.scope.dataset,
-            &exploration.scope.revision,
+            &dataset.dataset,
+            &dataset.revision,
         ))
         .ok()?;
         Some(format!("{:x}", Sha256::digest(scope)))

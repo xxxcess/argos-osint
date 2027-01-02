@@ -1,9 +1,10 @@
 //! Four source neighborhoods share one primitive order. World geometry
-//! is shared by the avatar, active trace, review and picker.
+//! maps each reported operation to its miniature and trace labels.
 use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
-use super::{Point, Signal, Source};
+use super::Point;
+use crate::cloud::{Signal, Source};
 
 pub(super) type World = [f32; 3];
 pub(super) const ROLES: usize = super::formation::ARMS.len();

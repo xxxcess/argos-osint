@@ -290,6 +290,8 @@ pub(super) fn rank_product(
         diagnostics.sample_count,
         recommendation::SelectionDiagnostics::SAMPLE_ID_SCHEME.to_owned(),
     ));
+    // Preserve the neural threshold trace when a statistical rule supplies the plan.
+    let ranked = ranked.or_else(|| diagnostics.change_fallback.map(|plan| (plan, Vec::new())));
     Ok((ranked, receipt, comparison))
 }
 

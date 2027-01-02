@@ -1,5 +1,6 @@
 //! Deterministic checks and temporal joins. Never treat a host mention as
 //! execution or assign interface counters to an application.
+use super::host_memory;
 use super::model;
 use fleetworks_contracts::watch::nonempty;
 use fleetworks_contracts::watch::Action;
@@ -81,8 +82,10 @@ pub fn check(history: &[Observation], row: &Observation, action: Action) -> (Str
                     (old.kind, row.kind),
                     (Kind::File, Kind::Request) | (Kind::Request, Kind::File)
                 ) && within(old, row, 10 * MINUTE)
-                    && nonempty(&old.host).is_some()
-                    && old.host == row.host
+                    && (host_memory::matches(old, row)
+                        || (row.kind == Kind::File
+                            && nonempty(&old.host).is_some()
+                            && old.host == row.host))
             }) {
                 note(old);
                 matches += 1;
@@ -168,6 +171,17 @@ pub fn check(history: &[Observation], row: &Observation, action: Action) -> (Str
 }
 
 pub fn observe(history: &[Observation], row: &mut Observation) {
+    observe_with_file(history, row, None, &[]);
+}
+
+/// The owner resolves index hits to actual records. Check the complete
+/// host and both cutoffs again before admitting the binary feature.
+pub fn observe_with_file(
+    history: &[Observation],
+    row: &mut Observation,
+    file: Option<&Observation>,
+    pending: &[Observation],
+) {
     // Low-volume traffic near zero must not generate huge ratio warnings.
     if row.kind == Kind::Interface && row.sent >= 8 * 1024 * 1024 && row.duration_ms > 0 {
         let (sent, ms, _) = baseline(history, row);
@@ -200,13 +214,27 @@ pub fn observe(history: &[Observation], row: &mut Observation) {
         return;
     }
     let eligible = row.eligible();
-    let (ranked, inference) = model::rank(history, row, &eligible);
+    let file = if row.kind == Kind::Request {
+        pending
+            .iter()
+            .rev()
+            .find(|f| host_memory::matches(f, row))
+            .or_else(|| file.filter(|f| host_memory::matches(f, row)))
+    } else {
+        None
+    };
+    let (ranked, inference) = model::rank_with_link(history, row, &eligible, file.is_some());
     let selected = ranked
         .first()
         .copied()
         .filter(|a| eligible.contains(a))
         .unwrap_or(Action::Wait);
-    let (result, related) = check(history, row, selected);
+    let (mut result, mut related) = check(history, row, selected);
+    if selected == Action::LinkHost && related.is_empty() {
+        if let Some(source) = file {
+            (result, related) = check(std::slice::from_ref(source), row, selected);
+        }
+    }
     row.decision = Some(Decision {
         ranked,
         selected,

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
@@ -110,6 +111,98 @@ struct Split<'a> {
     holdout: Vec<Example<'a>>,
 }
 
+/// Preview the same chronological qualification that a manual readiness build
+/// will apply. Never infer order from the profile's hashed row IDs.
+pub(crate) fn temporal_baseline_limit(
+    rows: &[AnalysisRow],
+    target: usize,
+    order: usize,
+) -> Option<&'static str> {
+    let labels: BTreeSet<_> = rows.iter().filter_map(|row| cell(row, target)).collect();
+    if labels.len() != 2 || labels.iter().all(|label| numeric(label).is_some()) {
+        return None;
+    }
+    categorical_partitions(rows, target, Some(order), None, labels.last()?, true).err()
+}
+
+fn categorical_partitions<'a>(
+    rows: &'a [AnalysisRow],
+    target: usize,
+    order: Option<usize>,
+    group: Option<usize>,
+    positive: &str,
+    preview: bool,
+) -> Result<Split<'a>, &'static str> {
+    let mut records = Vec::new();
+    for row in rows {
+        let Some(label) = cell(row, target) else {
+            continue;
+        };
+        let group_key = if let Some(field) = group {
+            let Some(group) = cell(row, field) else {
+                continue;
+            };
+            group
+        } else {
+            &row.id
+        };
+        let parsed_order = order
+            .and_then(|field| cell(row, field))
+            .and_then(Order::parse);
+        if order.is_some() && parsed_order.is_none() {
+            continue;
+        }
+        records.push(Example {
+            row_id: &row.id,
+            group: group_key,
+            order: parsed_order,
+            label: usize::from(label == positive),
+        });
+    }
+    let partitions = partition(records, order.is_some())?;
+    const INSUFFICIENT: &str = "Qualification needs at least 24 training rows, eight validation rows and eight holdout rows, with both labels represented in each partition.";
+    for (partition, minimum, missing) in [
+        (
+            &partitions.training,
+            MIN_TRAIN,
+            "Training needs at least two examples of each label.",
+        ),
+        (
+            &partitions.validation,
+            MIN_EVALUATION,
+            "Validation needs at least two examples of each label.",
+        ),
+        (
+            &partitions.holdout,
+            MIN_EVALUATION,
+            "The holdout needs at least two examples of each label.",
+        ),
+    ] {
+        if partition.len() < minimum {
+            return Err(INSUFFICIENT);
+        }
+        if class_counts(partition)
+            .iter()
+            .any(|&count| count < MIN_CLASS)
+        {
+            return Err(if preview { missing } else { INSUFFICIENT });
+        }
+        if group.is_some()
+            && partition
+                .iter()
+                .map(|record| record.group)
+                .collect::<BTreeSet<_>>()
+                .len()
+                < 2
+        {
+            return Err(
+                "Group qualification needs at least two independent groups in every partition.",
+            );
+        }
+    }
+    Ok(partitions)
+}
+
 pub(super) fn prediction(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     let target = source
         .field(source.scope.target_field.as_deref())
@@ -144,59 +237,8 @@ pub(super) fn prediction(source: &Source<'_>) -> Result<Vec<Finding>, &'static s
         return Err("The current categorical baseline needs exactly two observed labels.");
     }
     let labels: Vec<_> = labels.into_iter().collect();
-    let mut records = Vec::new();
-    for row in source.rows {
-        let Some(label) = cell(row, target) else {
-            continue;
-        };
-        let group_key = if let Some(field) = group {
-            let Some(group) = cell(row, field) else {
-                continue;
-            };
-            group
-        } else {
-            &row.id
-        };
-        let parsed_order = order
-            .and_then(|field| cell(row, field))
-            .and_then(Order::parse);
-        if order.is_some() && parsed_order.is_none() {
-            continue;
-        }
-        records.push(Example {
-            row_id: &row.id,
-            group: group_key,
-            order: parsed_order,
-            label: usize::from(label == labels[1]),
-        });
-    }
-    let count = records.len();
-    let partitions = partition(records, order.is_some())?;
-    for (partition, minimum) in [
-        (&partitions.training, MIN_TRAIN),
-        (&partitions.validation, MIN_EVALUATION),
-        (&partitions.holdout, MIN_EVALUATION),
-    ] {
-        if partition.len() < minimum
-            || class_counts(partition)
-                .iter()
-                .any(|&count| count < MIN_CLASS)
-        {
-            return Err("Qualification needs at least 24 training rows, eight validation rows and eight holdout rows, with both labels represented in each partition.");
-        }
-        if group.is_some()
-            && partition
-                .iter()
-                .map(|record| record.group)
-                .collect::<BTreeSet<_>>()
-                .len()
-                < 2
-        {
-            return Err(
-                "Group qualification needs at least two independent groups in every partition.",
-            );
-        }
-    }
+    let partitions = categorical_partitions(source.rows, target, order, group, labels[1], false)?;
+    let count = partitions.training.len() + partitions.validation.len() + partitions.holdout.len();
     let counts = class_counts(&partitions.training);
     let majority = usize::from(counts[1] > counts[0]);
     let split_strategy = if order.is_some() {
@@ -514,6 +556,26 @@ mod tests {
             })
             .collect();
         (dataset, scope, rows)
+    }
+
+    #[test]
+    fn preview_checks_actual_label_support_after_temporal_sorting() {
+        let (_, _, mut rows) = categorical_fixture();
+        rows.reverse();
+        assert_eq!(temporal_baseline_limit(&rows, 2, 0), None);
+        for (range, stage) in [
+            (48..120, "Training"),
+            (24..48, "Validation"),
+            (0..24, "holdout"),
+        ] {
+            let mut missing = rows.clone();
+            for row in &mut missing[range] {
+                row.values[2] = Some("no".to_owned());
+            }
+            assert!(temporal_baseline_limit(&missing, 2, 0)
+                .unwrap()
+                .contains(stage));
+        }
     }
 
     #[test]

@@ -352,7 +352,43 @@ pub async fn validate_product(
             "The dataset profile changed. Review the refreshed build configuration.",
         ));
     }
-    recommendation::plan(&profile, config)
+    let mut validated = recommendation::plan(&profile, config)?;
+    if let Ok(plan) = &mut validated {
+        if let Some((target, order)) = recommendation::preview_fields(&profile, &plan.config) {
+            // The sample is keyed by hash, not by observation order. Only an
+            // explicit small CSV readiness request needs the pinned source.
+            let mut rows = Vec::new();
+            let mut cursor = None;
+            while rows.len() < profile.rows_profiled as usize {
+                let page = super::rows(
+                    repo,
+                    owner,
+                    &profile.scope,
+                    cursor.as_deref(),
+                    MAX_ANALYSIS_PAGE_ROWS,
+                )
+                .await?;
+                if page.rows.is_empty() || page.next_cursor.is_some() && page.next_cursor == cursor
+                {
+                    break;
+                }
+                rows.extend(page.rows);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if rows.len() as u64 != profile.rows_profiled || cursor.is_some() {
+                return Ok(Err(
+                    "The source changed. Refresh the profile before reviewing this holdout.",
+                ));
+            }
+            if let Some(reason) = crate::analysis::temporal_baseline_limit(&rows, target, order) {
+                plan.reason = format!("Coverage review only. {reason}");
+            }
+        }
+    }
+    Ok(validated)
 }
 
 /// Keep a validated build tied to its completed profile through admission.

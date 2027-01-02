@@ -3,6 +3,7 @@
 mod disk;
 pub mod enrich;
 pub mod evidence;
+pub mod host_memory;
 pub mod intelligence;
 pub mod model;
 pub mod net;

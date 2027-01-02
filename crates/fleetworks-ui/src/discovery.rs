@@ -9,7 +9,7 @@ use rune::{El, Tx};
 use rune_kit::Kit;
 
 use self::controls::Panel;
-use self::model::{Analysis, Path};
+use self::model::{Analysis, Destination, Path};
 
 type Access<S> = fn(&mut S) -> Option<&mut Session>;
 
@@ -30,17 +30,22 @@ pub struct Observation {
     pub value: Option<f64>,
 }
 
+#[derive(Clone, Debug)]
+struct Visit {
+    path: Path,
+    inspected: Option<String>,
+    page: usize,
+}
+
 /// In-memory controls owned by one dataset or monitoring scope.
 /// Drop the session on scope or authorization changes.
 #[derive(Clone, Debug)]
 pub struct Session {
     path: Path,
-    undo: Vec<Path>,
-    saved: Option<Path>,
     inspected: Option<String>,
     page: usize,
-    step: usize,
-    activity: bool,
+    undo: Vec<Visit>,
+    saved: Option<Visit>,
     isolated: bool,
     turn: f32,
     zoom: f32,
@@ -54,8 +59,6 @@ impl Default for Session {
             saved: None,
             inspected: None,
             page: 0,
-            step: 2,
-            activity: false,
             isolated: false,
             turn: 0.,
             zoom: 1.,
@@ -64,38 +67,70 @@ impl Default for Session {
 }
 
 impl Session {
-    fn edit(&mut self, change: impl FnOnce(&mut Path)) {
+    fn visit(&self) -> Visit {
+        Visit {
+            path: self.path.clone(),
+            inspected: self.inspected.clone(),
+            page: self.page,
+        }
+    }
+
+    fn remember(&mut self) {
         if self.undo.len() >= 32 {
             self.undo.remove(0);
         }
-        self.undo.push(self.path.clone());
+        self.undo.push(self.visit());
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut Path)) {
+        self.remember();
         change(&mut self.path);
         self.inspected = None;
         self.page = 0;
-        self.step = 4;
     }
 
     fn choose(&mut self, key: String) {
         self.edit(|path| {
             path.group = Some(key);
             path.seed = None;
+            path.voted_seed = None;
             path.votes.clear();
         });
-        self.step = 2;
     }
 
     fn inspect(&mut self, id: String) {
         self.inspected = Some(id);
-        self.step = 1;
+    }
+
+    fn follow(&mut self, target: &Destination) {
+        self.edit(|p| {
+            if !p.custom {
+                *p = Path::default();
+            }
+            p.rare = Some(target.rare);
+            p.custom = true;
+            p.group = Some(target.group.clone());
+            p.seed = Some(target.id.clone());
+            p.voted_seed = None;
+            p.votes.clear();
+        });
+        self.page = target.page;
+    }
+
+    fn restore(&mut self, visit: Visit) {
+        self.path = visit.path;
+        self.inspected = visit.inspected;
+        self.page = visit.page;
     }
 
     fn undo(&mut self) {
-        if let Some(path) = self.undo.pop() {
-            self.path = path;
-            self.inspected = None;
-            self.page = 0;
-            self.step = 2;
+        if let Some(visit) = self.undo.pop() {
+            self.restore(visit);
         }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 

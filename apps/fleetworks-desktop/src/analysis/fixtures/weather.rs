@@ -30,18 +30,13 @@ impl State {
         if !self.seed_exploration_case("studio-products", Some(studio)) {
             return false;
         }
-        let discovery = if view == "discovery" {
-            let Some((_, pin)) = self.studio_discovery() else {
-                return false;
-            };
-            Some((pin, Default::default()))
-        } else {
-            None
-        };
+        if view == "discovery" && self.studio_discovery().is_none() {
+            return false;
+        }
         let Some(exploration) = &mut self.analysis.exploration else {
             return false;
         };
-        exploration.studio.discovery = discovery;
+        exploration.studio.discovery.collapsed = view != "discovery";
         exploration.studio.product_family = family;
         exploration.studio.product_overview = family.is_none();
         true

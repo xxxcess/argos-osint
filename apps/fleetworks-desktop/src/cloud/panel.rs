@@ -10,7 +10,7 @@ use rune::ScrollSpec;
 use rune::Tx;
 use rune_kit::Kit;
 
-use super::{galaxy, Event, Signal, Source};
+use super::{galaxy, Event, Pick, Signal, Source};
 use crate::accessibility::ViewPreferences;
 use crate::material;
 use crate::theme;
@@ -70,11 +70,19 @@ fn chip(
 pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     state.cloud.reduced.set(preferences.reduced_motion);
     let open = state.cloud.open;
-    let label = if open {
-        "Close active trace"
-    } else {
-        "Open active trace"
-    };
+    let verb = if open { "Close" } else { "Open" };
+    let mut label = format!("Activity · {verb} active trace");
+    for source in Source::ALL {
+        if let Some(event) = state.cloud.events.iter().rev().find(|event| {
+            event.source == source && state.clock - event.at < super::RECENT
+        }) {
+            label.push_str(&format!(" · {} · {}", source.label(), event.label));
+        }
+    }
+    let monitoring = state.vigil_monitoring();
+    if monitoring {
+        label.push_str(" · Vigil monitoring");
+    }
     let mut control = action("venture-cloud", label, kit, |state, tx| {
         if state.cloud.open {
             state.close_cloud(tx);
@@ -88,20 +96,73 @@ pub(crate) fn avatar(state: &State, kit: &Kit, preferences: ViewPreferences) -> 
     .expanded(open)
     .size(44., 44.)
     .center()
-    .child(galaxy::sphere(state, 40., true, false));
+    .child(galaxy::activity(state))
+    .children(monitoring.then(|| {
+        rune::el()
+            .key("activity-vigil")
+            .absolute(35., 2.)
+            .size(7., 7.)
+            .radius(3.5)
+            .fill(theme::hex("#54efaf"))
+            .inert()
+            .a11y_hidden()
+    }));
     if open {
         control = control.fill(theme::hex("#193342"));
     }
-    crate::app::venture_action_caption(control, "Cloud", kit)
+    crate::app::venture_action_caption(control, "Activity", kit)
 }
 
 fn select(state: &mut State, e: Event, tx: &mut Tx) {
     state.cloud.narrative.active = None;
     state.cloud.selected = Some(e);
     state.cloud.reveal_link(tx);
-    state.cloud.replay =
-        (!state.cloud.still && !state.cloud.reduced.get() && state.scoped_logs.window_focused)
-            .then(|| super::Pulse::new(e, state.clock, 1350));
+}
+
+// Keep both directions of trace navigation without mounting a second cloud.
+// A role or hop is scoped to the event's source, even when names overlap.
+fn route_controls(event: Event, kit: &Kit) -> El {
+    let mut row = rune::row().center_y().gap(3.).min_w(0.).grow(1.).scroll_x();
+    let arms = galaxy::formation::ARMS;
+    let control = |key: String, label: &str, pick: Pick, color| {
+        chip(&key, label, false, color, kit, move |state, tx| {
+            state.cloud.reset_selection();
+            state.cloud.picked = Some(pick);
+            state.cloud.reveal_link(tx);
+            tx.scroll_to("cloud-list", 0., 0.);
+            tx.focus("cloud-live", tx.by_keys());
+        })
+    };
+    for (i, node) in event.route.into_iter().enumerate() {
+        let (name, hue) = arms[node % arms.len()];
+        if i > 0 {
+            let prev = event.route[i - 1];
+            let from = arms[prev % arms.len()].0;
+            let label = format!("Show {} events linking {from} and {name}", event.source.label());
+            row = row.child(
+                control(
+                    format!("cloud-hop-{i}"),
+                    "→",
+                    Pick::Edge(prev, node),
+                    kit.c.text_muted,
+                )
+                .label(label.clone())
+                .help(label),
+            );
+        }
+        let label = format!("Show {} events using {name}", event.source.label());
+        row = row.child(
+            control(
+                format!("cloud-role-{i}"),
+                name,
+                Pick::Node(node),
+                theme::hex(hue),
+            )
+            .label(label.clone())
+            .help(label),
+        );
+    }
+    row
 }
 
 fn event_row(e: Event, selected: bool, kit: &Kit, compact: bool) -> El {
@@ -351,7 +412,7 @@ pub(crate) fn overlay(
             .color(color),
     );
     let extra_filters = if wrap_filters {
-        controls = controls.child(rune::el().grow(1.));
+        controls = controls.scroll_x().child(rune::el().grow(1.));
         Some(rune::row().h(26.).center_y().child(filters))
     } else {
         controls = controls.child(filters);
@@ -467,17 +528,20 @@ pub(crate) fn overlay(
             "No activity yet. Studio, Vigil, BBK and authorized jobs appear here as they report work."
         }else{"No matching events. Choose All to see the full trace."},kit));
     }
-    let status = if let Some(e) = cloud.selected {
-        format!("{} · {}", e.source.label(), galaxy::route_label(e))
-    } else if let Some(message) = cloud.narrative.active {
+    let status = if let Some(message) = cloud.narrative.active {
         let noun = if count == 1 { "event" } else { "events" };
         format!("{} · {count} linked {noun}", message.last.source.label())
     } else if cloud.picked.is_some() {
         format!("Shared path · {count} events")
     } else {
         format!(
-            "{} events · Session time{}",
+            "{} events · Session time{}{}",
             count,
+            if state.vigil_monitoring() {
+                " · Vigil monitoring"
+            } else {
+                ""
+            },
             if cloud.summarized > 0 {
                 " · Motion condensed"
             } else {
@@ -485,15 +549,18 @@ pub(crate) fn overlay(
             }
         )
     };
-    let mut footer = rune::row().center_y().gap(6.).h(28.).child(
+    let mut footer = rune::row().center_y().gap(6.).h(28.);
+    footer = footer.child(if let Some(event) = cloud.selected {
+        route_controls(event, kit)
+    } else {
         rune::text(status.clone())
             .truncate()
             .help_when_truncated(status)
             .min_w(0.)
             .grow(1.)
             .font(kit.ty.small)
-            .color(kit.c.text_muted),
-    );
+            .color(kit.c.text_muted)
+    });
     if cloud.selected.is_some()
         || cloud.picked.is_some()
         || cloud.filter.is_some()
@@ -511,13 +578,7 @@ pub(crate) fn overlay(
             },
         ));
     }
-    let side = (h - reserve - 70.).min(w * if cloud.enlarged { 0.44 } else { 0.28 });
-    let mut body = rune::row().gap(10.).min_h(0.).grow(1.).child(
-        rune::col()
-            .center()
-            .w(side)
-            .child(galaxy::sphere(state, side, false, compact)),
-    );
+    let mut body = rune::row().gap(10.).min_h(0.).grow(1.);
     if !compact || !cloud.processes {
         body = body.child(
             rune::col()

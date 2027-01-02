@@ -32,6 +32,7 @@ use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
+use fleetworks_ui::discovery::Session;
 use rune::FileDialogOptions;
 use rune::Tx;
 
@@ -110,6 +111,33 @@ pub(crate) enum RunView {
     Results,
 }
 
+/// Keep the path local to one authorized view. Merely painting the default
+/// cloud never mutates state or submits a new analysis.
+#[derive(Clone, Default)]
+pub(crate) struct PatternView {
+    pinned: Option<Box<(String, Session)>>,
+    pub(crate) collapsed: bool,
+}
+
+impl PatternView {
+    pub(crate) fn current(&self, pin: &str) -> Option<&Session> {
+        self.pinned
+            .as_deref()
+            .filter(|(saved, _)| saved == pin)
+            .map(|(_, session)| session)
+    }
+
+    pub(crate) fn edit(&mut self, pin: String) -> Option<&mut Session> {
+        if self.collapsed {
+            return None;
+        }
+        if self.current(&pin).is_none() {
+            self.pinned = Some(Box::new((pin, Session::default())));
+        }
+        self.pinned.as_deref_mut().map(|(_, session)| session)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AnalysisState {
     progress: trace::Progress,
@@ -124,6 +152,8 @@ pub(crate) struct AnalysisState {
     pub(crate) profile_refresh_error: Option<String>,
     pub(crate) workspace: Load<DatasetProfile>,
     pub(crate) workspace_error: Option<String>,
+    pub(crate) field_patterns: PatternView,
+    pub(crate) field_opener: Option<&'static str>,
     pub(crate) guide_step: usize,
     pub(crate) guide_field: usize,
     pub(crate) other_products_expanded: bool,
@@ -247,6 +277,8 @@ impl AnalysisState {
         self.workspace_request = None;
         self.workspace = Load::Idle;
         self.workspace_error = None;
+        self.field_patterns = PatternView::default();
+        self.field_opener = None;
         self.guide_step = 0;
         self.guide_field = 0;
         self.other_products_expanded = false;
@@ -2329,6 +2361,42 @@ mod tests {
     }
 
     #[test]
+    fn csv_field_patterns_bind_the_guide_to_the_current_profile_only() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut view = runtime("profile", size);
+            assert!(view.find("discovery-sky").is_some());
+            assert!(view.find("discover-activity").is_none());
+            press(&mut view, "discover-guide");
+            press(&mut view, "discovery-source");
+            assert!(view.find("analysis-guide-present").is_some());
+            assert!(view.find("discovery-sky").is_none());
+            let selected = view.state.analysis.guide_field;
+            press(&mut view, "analysis-guide-back");
+            assert!(view.find("discover-reset").is_some());
+            press(&mut view, "discovery-match-source");
+            assert_ne!(view.state.analysis.guide_field, selected);
+            press(&mut view, "analysis-guide-back");
+            view.update(|state, _| {
+                let Load::Ready(profile) = &mut state.analysis.workspace else {
+                    panic!("missing profile");
+                };
+                profile.columns[0].missing += 1;
+            });
+            view.frame(1.0);
+            assert!(view.find("discovery-sky").is_some());
+            assert!(view.find("discover-reset").is_none());
+            assert!(view.state.analysis.last_request.is_none());
+            view.update(|state, _| state.registration.context = None);
+            view.frame(1.5);
+            assert!(view.find("discovery-sky").is_none());
+        }
+        for scene in ["profiling", "actors-profile"] {
+            let view = runtime(scene, (640.0, 480.0));
+            assert!(view.find("discovery-sky").is_none());
+        }
+    }
+
+    #[test]
     fn profile_guide_uses_local_counts_and_resets_for_a_new_revision() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("profile", size);
@@ -3620,16 +3688,19 @@ mod tests {
     }
 
     #[test]
-    fn fresh_studio_finding_exposes_a_closed_inspector_and_visible_compact_chart() {
+    fn fresh_studio_finding_opens_patterns_and_can_reveal_the_compact_chart() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let runtime = runtime("studio-delivery", size);
+            let mut runtime = runtime("studio-delivery", size);
             assert!(runtime.find("toolbar-inspector").is_some());
             assert!(runtime.find("evidence-inspector").is_none());
+            assert!(runtime.find("discovery-sky").is_some());
+            press(&mut runtime, "analysis-studio-discovery");
+            assert!(runtime.find("discovery-sky").is_none());
             assert!(
                 runtime.elements().iter().any(|element| {
                     element.key.as_deref() == Some("analysis-chart-0") && element.visible[3] > 0.0
                 }),
-                "the chart should begin within the initial result viewport at {size:?}"
+                "the chart should begin within the collapsed result viewport at {size:?}"
             );
         }
     }
@@ -3818,16 +3889,21 @@ mod tests {
     fn studio_discovery_opens_the_selected_evidence_and_respects_registration() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut view = runtime("studio-delivery", size);
+            assert!(view.find("guided-discovery").is_some());
+            press(&mut view, "analysis-studio-discovery");
             assert!(view.find("guided-discovery").is_none());
             press(&mut view, "analysis-studio-discovery");
             assert!(view.find("guided-discovery").is_some());
             press(&mut view, "discover-guide");
             assert!(view.find("discover-reset").is_some());
-            press(&mut view, "discover-activity");
-            press(&mut view, "discover-next");
-            press(&mut view, "discover-patterns");
+            assert!(view.find("discover-activity").is_none());
+            assert!(view.find("discovery-sky").is_some());
             press(&mut view, "discover-undo");
             assert!(view.find("discover-reset").is_none());
+            press(&mut view, "discover-follow");
+            assert!(view.find("discover-undo").is_some());
+            press(&mut view, "discover-restart");
+            assert!(view.find("discover-undo").is_none());
             press(&mut view, "discovery-source");
             assert!(view.find("analysis-selected-evidence-row").is_some());
             let modal = view.state.analysis.product_modal.as_ref().unwrap();

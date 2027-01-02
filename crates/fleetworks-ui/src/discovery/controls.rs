@@ -122,6 +122,25 @@ impl<S: 'static> Panel<'_, S> {
             )
     }
 
+    fn navigation(&self) -> El {
+        let mut actions = strip().child(self.caption("PATTERNS"));
+        if !self.session.undo.is_empty() {
+            actions = actions.child(self.chip("discover-undo", "Back", false, Session::undo));
+        }
+        actions.child(self.chip("discover-restart", "Reset", false, Session::reset))
+    }
+
+    fn filter(&self, key: &str, label: &str, rare: bool) -> El {
+        self.chip(key, label, self.analysis.rare == rare, move |s| {
+            s.edit(|p| {
+                *p = Path {
+                    rare: Some(rare),
+                    ..Path::default()
+                };
+            });
+        })
+    }
+
     fn neighborhoods(&self) -> El {
         let a = &self.analysis;
         let s = self.session;
@@ -131,19 +150,10 @@ impl<S: 'static> Panel<'_, S> {
             .child(self.title("Neighborhoods"))
             .child(
                 strip()
-                    .child(self.chip("discover-regular", "Recurring", !path.rare, |s| {
-                        s.edit(|p| *p = Path::default());
-                    }))
-                    .child(self.chip("discover-rare", "Rare leads", path.rare, |s| {
-                        s.edit(|p| {
-                            *p = Path {
-                                rare: true,
-                                ..Path::default()
-                            }
-                        });
-                    })),
+                    .child(self.filter("discover-regular", "Recurring", false))
+                    .child(self.filter("discover-rare", "Rare leads", true)),
             );
-        if path.rare {
+        if a.rare {
             panel = panel.child(
                 self.note("One or two observations. Check these leads against their sources."),
             );
@@ -173,7 +183,7 @@ impl<S: 'static> Panel<'_, S> {
             }));
         }
         if a.groups.is_empty() {
-            return panel.child(self.note(if path.rare {
+            return panel.child(self.note(if a.rare {
                 "No rare leads in this window."
             } else {
                 "No group has three observations. Check Rare leads."
@@ -195,17 +205,15 @@ impl<S: 'static> Panel<'_, S> {
         } else {
             panel = panel.child(self.note("Pick a neighborhood or choose a starting observation. Use Custom path to change what matters."));
         }
-        let mut actions = strip();
-        if !s.undo.is_empty() {
-            actions = actions.child(self.chip("discover-undo", "Undo", false, Session::undo));
-        }
-        actions = actions.child(self.chip("discover-save", "Save path", false, |s| {
-            s.saved = Some(s.path.clone());
-        }));
+        let save = self.chip("discover-save", "Save path", false, |s| {
+            s.saved = Some(s.visit());
+        });
+        let mut actions = strip().child(save);
         if s.saved.is_some() {
             actions = actions.child(self.chip("discover-restore", "Restore", false, |s| {
                 if let Some(saved) = s.saved.clone() {
-                    s.edit(|p| *p = saved);
+                    s.remember();
+                    s.restore(saved);
                 }
             }));
         }
@@ -249,12 +257,13 @@ impl<S: 'static> Panel<'_, S> {
                     p.seed = None;
                     p.priority = None;
                     p.strict = false;
+                    p.voted_seed = None;
                     p.votes.clear();
                 });
             }))
     }
 
-    fn cloud(&self, side: f32) -> El {
+    fn cloud(&self, side: f32, seed: Sample<'_>) -> El {
         let a = &self.analysis;
         let s = self.session;
         let nodes = a
@@ -269,18 +278,7 @@ impl<S: 'static> Panel<'_, S> {
             .map(|m| (m.sample.row.id.clone(), compact(&m.sample.row.label)))
             .collect();
         let mut panel = card()
-            .child(self.caption("COGNITIVE STATE"))
-            .child(
-                strip()
-                    .child(
-                        self.chip("discover-patterns", "Patterns", !s.activity, |s| {
-                            s.activity = false
-                        }),
-                    )
-                    .child(self.chip("discover-activity", "Activity", s.activity, |s| {
-                        s.activity = true
-                    })),
-            )
+            .child(self.navigation())
             .child(rune::row().center().w_full().child(sky::sky(
                 side,
                 nodes,
@@ -307,34 +305,25 @@ impl<S: 'static> Panel<'_, S> {
                         s.isolated = false;
                     })),
             );
-        if s.activity {
-            panel = panel.child(self.note("Select a stage to follow the retrieval steps."));
+        let index = a.selection(s.inspected.as_ref());
+        if let Some(hit) = a.matches.get(index) {
+            let label = format!(
+                "{} → {}   ·   {:.1} pts",
+                seed.row.label,
+                hit.sample.row.label,
+                hit.score * 100.
+            );
+            panel = panel.child(self.title(label));
+            if let Some(target) = a.destination(hit) {
+                let follow = move |s: &mut Session| s.follow(&target);
+                panel = panel.child(self.chip("discover-follow", "Follow match", false, follow));
+            }
         } else {
-            panel = panel.child(self.note("Drag to rotate. Links include the selected match and up to two other high-ranking matches."));
+            panel = panel.child(self.title(format!("No matches for {}", seed.row.label)));
         }
-        let trace = match s.step {
-            0 => format!("Read {} observations within this scope.", a.count),
-            1 => format!("Found {} candidates for the automatic path.", a.automatic.len()),
-            2 => format!("{} observations belong to the selected group.", a.groups[a.active].members.len()),
-            3 => format!("Ranked {} candidates by recorded similarities. A match alone cannot explain the cause.", a.matches.len()),
-            _ if s.path.custom => format!("Applied your path with {} active examples.", a.feedback),
-            _ => "Automatic ranking gives available traits equal weight.".into(),
-        };
-        panel
-            .child(self.caption(format!("ACTIVE TRACE   /   {} of 5", s.step + 1)))
-            .child(self.title(sky::STAGES[s.step]))
-            .child(self.note(trace))
-            .child(
-                strip()
-                    .child(self.chip("discover-prev", "Previous", false, |s| {
-                        s.step = (s.step + 4) % 5;
-                        s.activity = true;
-                    }))
-                    .child(self.chip("discover-next", "Next step", false, |s| {
-                        s.step = (s.step + 1) % 5;
-                        s.activity = true;
-                    })),
-            )
+        let help = "Drag to rotate. Select a group or link to inspect it. \
+                    Links show up to three similar observations. Position and glow are illustrative.";
+        panel.child(self.note(help))
     }
 
     fn source(&self, sample: Sample<'_>, matched: bool) -> El {
@@ -371,10 +360,10 @@ impl<S: 'static> Panel<'_, S> {
                         p.custom = true;
                         p.group = Some(group_key.clone());
                         p.seed = Some(id.clone());
+                        p.voted_seed = None;
                         p.votes.clear();
                     });
                     s.page = page;
-                    s.step = 0;
                 },
             ));
         }
@@ -575,16 +564,13 @@ impl<S: 'static> Panel<'_, S> {
         if a.expired {
             return body.child(
                 card()
+                    .child(self.navigation())
                     .child(self.title("Selection outside this window"))
-                    .child(self.note("The group or starting point is no longer available."))
-                    .child(
-                        self.chip("discover-restart", "Choose a new group", false, |s| {
-                            s.edit(|p| *p = Path::default());
-                        }),
-                    ),
+                    .child(self.note("The group or starting point is no longer available.")),
             );
         }
         let Some(seed) = a.seed else {
+            let body = body.child(self.navigation());
             return if a.count == 0 {
                 body.child(
                     self.note("No observations with unique source references in this scope."),
@@ -593,6 +579,17 @@ impl<S: 'static> Panel<'_, S> {
                 body.child(self.neighborhoods())
             };
         };
+        if a.missing_match(self.session.inspected.as_deref()) {
+            let clear = self.chip("discover-clear", "Show current matches", false, |s| {
+                s.inspected = None;
+            });
+            return body.child(
+                card()
+                    .child(self.navigation())
+                    .child(self.title("The selected match left this window."))
+                    .child(clear),
+            );
+        }
         let wide = width >= 895.;
         let medium = width >= 610.;
         let side = if wide {
@@ -606,7 +603,7 @@ impl<S: 'static> Panel<'_, S> {
         let mut center = rune::col()
             .gap(8.)
             .min_w(0.)
-            .child(self.cloud(side.clamp(180., 480.)));
+            .child(self.cloud(side.clamp(180., 480.), seed));
         if self.session.path.custom {
             center = center.child(self.comparison());
         }
@@ -627,7 +624,7 @@ impl<S: 'static> Panel<'_, S> {
                 body.child(row).child(right)
             }
         } else {
-            body.child(guide).child(center).child(right)
+            body.child(center).child(guide).child(right)
         }
     }
 }

@@ -1,5 +1,5 @@
-//! The dust is decorative. Only a projected group, trace stage or supplied
-//! historical row can become a target, and painting and picking share geometry.
+//! Dust is decorative. Groups and matching observations share the same
+//! projection for both painting and picking, including the visible links.
 
 use super::{Access, Session};
 use crate::theme::hex;
@@ -24,17 +24,9 @@ const HISTORY: [World; 3] = [
     [-0.26, 0.23, 0.10],
     [-0.13, -0.36, 0.08],
 ];
-pub(super) const STAGES: [&str; 5] = [
-    "Perception",
-    "Memory",
-    "Association",
-    "Prediction",
-    "Attention",
-];
 const PALETTE: [&str; 6] = [
     "#FFBF60", "#56DCD9", "#ACA2FF", "#6CAEFF", "#83E2AE", "#E599C3",
 ];
-const STAGE_COLORS: [usize; 5] = [1, 2, 0, 3, 4];
 
 struct Camera {
     side: f32,
@@ -123,7 +115,6 @@ fn ring(shape: Shape, [x, y]: Point, r: f32, color: Color) -> Shape {
 #[derive(Debug, Eq, PartialEq)]
 enum Target {
     Group(String),
-    Stage(usize),
     Match(String),
 }
 
@@ -140,18 +131,11 @@ fn cluster(mut shape: Shape, camera: &Camera, index: usize, marker: &Marker) -> 
     let scale = (camera.side / 450.0).clamp(0.72, 1.5);
     let gain = if marker.lit { 1.0 } else { 0.62 };
     let quota = if camera.side < 320.0 { 150 } else { 320 };
-    for (i, &(world, light)) in DUST[index].iter().take(quota).enumerate() {
+    for &(world, light) in DUST[index].iter().take(quota) {
         let (point, z) = camera.project(world);
         let alpha = gain * (0.22 + 0.62 * light) * (0.84 + z * 0.32);
         let tint = marker.color.alpha(alpha.min(1.0));
         let width = scale * (0.65 + 2.1 * light.powi(5));
-        if i % 11 == 0 {
-            let elbow = std::array::from_fn(|k| {
-                CENTERS[index][k] * 0.45 + world[k] * 0.55 + 0.12 * (light - 0.5)
-            });
-            let ray = [marker.point, camera.project(elbow).0, point];
-            shape = shape.stroke(ray, 0.7, marker.color.alpha(alpha * 0.45));
-        }
         if light > 0.94 {
             shape = dot(shape, point, width * 3.0, marker.color.alpha(alpha * 0.14));
         }
@@ -183,8 +167,7 @@ fn pick(markers: &[Marker], point: Point, origin: Point) -> Option<&Target> {
     if hit.is_some() {
         return hit;
     }
-    // Only real history links have selectable segments. The activity track
-    // and decorative rays do not resolve to observations.
+    // Only real match links have selectable segments.
     closest = 5.0;
     for marker in markers {
         if !matches!(marker.target, Target::Match(_)) {
@@ -210,19 +193,6 @@ fn markers(
     session: &Session,
 ) -> Vec<Marker> {
     let mut result = Vec::with_capacity(CENTERS.len() + HISTORY.len());
-    if session.activity {
-        for (i, name) in STAGES.iter().enumerate() {
-            result.push(Marker {
-                target: Target::Stage(i),
-                name: name.to_string(),
-                point: camera.project(CENTERS[i]).0,
-                color: hex(PALETTE[STAGE_COLORS[i]]),
-                lit: i == session.step,
-                label: None,
-            });
-        }
-        return result;
-    }
     for (i, (id, name)) in nodes.into_iter().take(CENTERS.len()).enumerate() {
         result.push(Marker {
             target: Target::Group(id),
@@ -325,15 +295,9 @@ fn badge(marker: &Marker, [x, y, w, h]: [f32; 4], kit: &Kit) -> El {
 
 fn draw(mut view: El, markers: &mut [Marker], origin: Point, side: f32, kit: &Kit) -> El {
     let mut ink = Shape::new().view_box(side, side);
-    let mut previous = None;
     for marker in markers.iter() {
-        let from = match marker.target {
-            Target::Match(_) => Some(origin),
-            Target::Stage(_) => previous.replace(marker.point),
-            Target::Group(_) => None,
-        };
-        if let Some(start) = from {
-            let line = [start, marker.point];
+        if matches!(marker.target, Target::Match(_)) {
+            let line = [origin, marker.point];
             let alpha = if marker.lit { 0.95 } else { 0.37 };
             ink = ink.stroke(line, 5.0, marker.color.alpha(alpha * 0.12));
             ink = ink.stroke(line, 1.4, marker.color.alpha(alpha));
@@ -442,7 +406,6 @@ pub(super) fn sky<S: 'static>(
                     match pick(&markers, p, origin) {
                         Some(Target::Group(id)) => session.choose(id.clone()),
                         Some(Target::Match(id)) => session.inspect(id.clone()),
-                        Some(Target::Stage(i)) => session.step = *i,
                         None => {}
                     }
                 }
@@ -503,19 +466,16 @@ mod tests {
     }
 
     #[test]
-    fn activity_replaces_all_evidence_targets_including_links() {
-        let session = Session {
-            activity: true,
-            ..Session::default()
-        };
-        let camera = Camera::new(220.0, 1.0, 1.5);
-        let scene = markers(&camera, rows(&["group"]), rows(&["row"]), 0, &session);
-        let origin = scene[session.step].point;
-        assert_eq!(scene.len(), STAGES.len());
-        for (index, marker) in scene.iter().enumerate() {
-            let target = Target::Stage(index);
-            assert_eq!(pick(&scene, marker.point, origin), Some(&target));
-            assert_eq!(marker.lit, index == session.step);
-        }
+    fn only_the_projected_match_segment_opens_that_observation() {
+        let camera = Camera::new(360.0, 0.0, 1.0);
+        let nodes = rows(&["group", "other"]);
+        let scene = markers(&camera, nodes, rows(&["row"]), 0, &Session::default());
+        let origin = scene[0].point;
+        let [x, y] = origin;
+        let midpoint = |[u, v]: Point| [(x + u) * 0.5, (y + v) * 0.5];
+        assert_eq!(scene.len(), 3);
+        assert!(pick(&scene, midpoint(scene[1].point), origin).is_none());
+        let linked = pick(&scene, midpoint(scene[2].point), origin);
+        assert_eq!(linked, Some(&Target::Match("row".into())));
     }
 }

@@ -77,6 +77,8 @@ fn native_rail_inspects_activity_on_both_routes_and_clears_on_authority_change()
         assert!(search.1 < icon.1 && (search.0 - icon.0).abs() < 1.);
         click(&mut rt, "venture-cloud");
         assert!(rt.find("active-trace").is_some());
+        assert!(rt.find("activity-miniature").is_some());
+        assert!(rt.find("cloud-projection").is_none());
         rt.update(|s, _| {
             s.cloud
                 .record(Source::Studio, Signal::Finding, "Finding", 3, 0.);
@@ -196,7 +198,7 @@ fn production_clock_animates_then_rests_and_drops_motion_when_unfocused() {
 }
 
 #[test]
-fn selection_replays_once_and_avatar_follows_live_traffic() {
+fn selecting_history_leaves_the_rail_live_and_exposes_role_and_hop_filters() {
     let mut state = crate::tests::registered_fixture();
     state.fixture_venture("cloud-pulse");
     let mut rt = Runtime::new(state, crate::app::view, (1366., 820.), Env::new(true, 1.));
@@ -207,15 +209,25 @@ fn selection_replays_once_and_avatar_follows_live_traffic() {
     assert!(rt.state.cloud.enlarged);
     click(&mut rt, "cloud-event-12");
     let cloud = &rt.state.cloud;
-    assert_eq!(cloud.replay.as_ref().unwrap().event.id, 12);
+    assert_eq!(cloud.selected.unwrap().id, 12);
     assert_eq!(cloud.lanes.iter().filter(|l| l.pulse.is_some()).count(), 3);
     rt.frame(1.6);
-    assert!(rt.state.cloud.replay.is_none());
     assert_eq!(rt.state.cloud.selected.unwrap().id, 12);
+    assert!(rt.find("cloud-projection").is_none());
+    assert!(rt.find("activity-miniature").is_some());
+    click(&mut rt, "cloud-hop-1");
+    assert!(matches!(rt.state.cloud.picked, Some(Pick::Edge(_, _))));
+    assert!(rt.find("cloud-event-11").is_none());
+    click(&mut rt, "cloud-live");
     click(&mut rt, "cloud-motion");
     click(&mut rt, "cloud-event-11");
-    assert!(rt.state.cloud.replay.is_none());
     assert_eq!(rt.state.cloud.selected.unwrap().id, 11);
+    click(&mut rt, "cloud-role-1");
+    assert!(matches!(rt.state.cloud.picked, Some(Pick::Node(_))));
+    assert!(rt.find("cloud-event-12").is_none());
+    click(&mut rt, "cloud-close");
+    assert!(rt.state.cloud.picked.is_none());
+    assert!(rt.find("activity-miniature").is_some());
 }
 
 #[test]
@@ -225,7 +237,8 @@ fn production_clock_folds_arms_in_and_out_without_creating_events() {
     let mut rt = Runtime::new(state, crate::app::view, (960., 640.), Env::new(true, 1.));
     rt.poll = crate::app::spec().poll;
     rt.frame(0.);
-    assert!(rt.find("cloud-projection").is_some());
+    assert!(rt.find("activity-miniature").is_some());
+    assert!(rt.find("cloud-projection").is_none());
     assert!(rt.state.cloud.events.is_empty());
     rt.state
         .cloud
@@ -386,7 +399,6 @@ fn message_history_opens_the_whole_trace_and_preserves_keyboard_escape() {
         click(&mut rt, "cloud-event-2");
         assert!(rt.state.cloud.narrative.expanded);
         assert_eq!(rt.state.cloud.selected.unwrap().id, 2);
-        assert!(rt.state.cloud.replay.is_none());
         assert!(rt.state.cloud.linked(rt.state.cloud.narrative.messages[0]));
         rt.state.invalidate_origin();
         assert!(rt.state.cloud.narrative.messages.is_empty());

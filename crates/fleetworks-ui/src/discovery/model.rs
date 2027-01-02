@@ -8,7 +8,8 @@ use super::Observation;
 pub(super) struct Path {
     pub group: Option<String>,
     pub seed: Option<String>,
-    pub rare: bool,
+    // Only an untouched filter may fall back to rare leads for a sparse window.
+    pub rare: Option<bool>,
     pub custom: bool,
     pub priority: Option<usize>,
     pub strict: bool,
@@ -43,10 +44,19 @@ pub(super) struct Hit<'a> {
     pub score: f64,
 }
 
+pub(super) struct Destination {
+    pub group: String,
+    pub id: String,
+    pub rare: bool,
+    pub page: usize,
+}
+
 pub(super) struct Analysis<'a> {
     pub count: usize,
     pub expired: bool,
+    pub rare: bool,
     pub groups: Vec<Group<'a>>,
+    alternate: Vec<Group<'a>>,
     pub active: usize,
     pub seed: Option<Sample<'a>>,
     pub automatic: Vec<Hit<'a>>,
@@ -87,7 +97,7 @@ fn samples(rows: &[Observation]) -> Vec<Sample<'_>> {
     result
 }
 
-fn neighborhoods<'a>(rows: &[Sample<'a>], rare: bool) -> Vec<Group<'a>> {
+fn neighborhoods<'a>(rows: &[Sample<'a>]) -> (Vec<Group<'a>>, Vec<Group<'a>>) {
     let mut kinds = BTreeMap::new();
     let mut ids = BTreeMap::new();
     for &sample in rows {
@@ -144,7 +154,14 @@ fn neighborhoods<'a>(rows: &[Sample<'a>], rare: bool) -> Vec<Group<'a>> {
             });
         }
     }
-    pool.retain(|g| !g.members.is_empty() && (g.members.len() < 3) == rare);
+    let (recurring, rare) = pool
+        .into_iter()
+        .filter(|g| !g.members.is_empty())
+        .partition(|g| g.members.len() >= 3);
+    (ordered(recurring), ordered(rare))
+}
+
+fn ordered(mut pool: Vec<Group<'_>>) -> Vec<Group<'_>> {
     pool.sort_by(|a, b| {
         b.members
             .len()
@@ -272,6 +289,30 @@ fn weights(
 }
 
 impl<'a> Analysis<'a> {
+    // A match can lie outside the current band, or belong to a different
+    // family through a shared ID. Resolve a real group before making it a seed.
+    pub(super) fn destination(&self, hit: &Hit<'_>) -> Option<Destination> {
+        let id = &hit.sample.row.id;
+        self.groups
+            .get(self.active)
+            .into_iter()
+            .chain(&self.groups)
+            .chain(&self.alternate)
+            .find_map(|group| {
+                let index = group.members.iter().position(|s| &s.row.id == id)?;
+                Some(Destination {
+                    group: group.key.clone(),
+                    id: id.clone(),
+                    rare: group.members.len() < 3,
+                    page: index / 3,
+                })
+            })
+    }
+
+    pub(super) fn missing_match(&self, inspected: Option<&str>) -> bool {
+        inspected.is_some_and(|id| !self.matches.iter().any(|m| m.sample.row.id == id))
+    }
+
     pub(super) fn selection(&self, inspected: Option<&String>) -> usize {
         self.matches
             .iter()
@@ -287,7 +328,14 @@ impl<'a> Analysis<'a> {
 
     pub(super) fn new(rows: &'a [Observation], path: &Path) -> Self {
         let samples = samples(rows);
-        let groups = neighborhoods(&samples, path.rare);
+        let (recurring, leads) = neighborhoods(&samples);
+        let sparse = recurring.is_empty() && !leads.is_empty();
+        let rare = path.rare.unwrap_or(sparse);
+        let (groups, alternate) = if rare {
+            (leads, recurring)
+        } else {
+            (recurring, leads)
+        };
         let active = groups
             .iter()
             .position(|g| Some(&g.key) == path.group.as_ref())
@@ -341,7 +389,9 @@ impl<'a> Analysis<'a> {
         Self {
             count: samples.len(),
             expired,
+            rare,
             groups,
+            alternate,
             active,
             seed,
             automatic,

@@ -255,6 +255,9 @@ impl WatchState {
         if scope_changed {
             self.studio = Default::default();
             self.correlation_recheck = None;
+        } else if let Some(previous) = &self.reply {
+            self.studio
+                .refresh_patterns(previous, &reply, self.warnings_only);
         }
         if let Some(recheck) = reply.snapshot.correlation_recheck.take().filter(|recheck| {
             !scope_changed && matches && self.selected == Some(recheck.observation_id)

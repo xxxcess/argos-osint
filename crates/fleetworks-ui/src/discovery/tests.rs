@@ -96,11 +96,14 @@ fn missing_or_ambiguous_references_cannot_create_evidence() {
     rows[1].id.clear();
     rows[2].value = Some(f64::NAN);
     rows[3].identity = None;
-    let mut p = Path::default();
+    let mut p = Path {
+        rare: Some(false),
+        ..Path::default()
+    };
     let a = Analysis::new(&rows, &p);
     assert!(a.groups.is_empty());
     assert_eq!(a.count, 2);
-    p.rare = true;
+    p.rare = Some(true);
     let rare = Analysis::new(&rows, &p);
     assert_eq!(ids(&rare.matches), ["c"]);
     assert_eq!(rare.matches[0].traits, [None; 3]);
@@ -131,7 +134,7 @@ fn visible_group_selection_and_view_changes_do_not_reorder_scores() {
     s.choose("Value/above/count".into());
     let a = Analysis::new(&rows, &s.path);
     assert_eq!(a.groups[a.active].members.len(), 3);
-    s.activity = true;
+    s.isolated = true;
     s.turn = 2.1;
     s.zoom = 1.3;
     s.inspect("c".into());
@@ -175,4 +178,73 @@ fn cloud_keeps_the_inspected_match_visible_on_later_pages() {
     assert_eq!(links.len(), 3);
     assert_eq!(&links[2].sample.row.id, last);
     assert_eq!(a.links(None).count(), 3);
+}
+
+#[test]
+fn sparse_scopes_open_on_real_leads_and_respect_explicit_filters() {
+    let rows = fixture();
+    for count in [1, 2] {
+        let sparse = &rows[..count];
+        let a = Analysis::new(sparse, &Path::default());
+        assert!(a.rare);
+        assert_eq!(a.groups[a.active].members.len(), count);
+        assert_eq!(a.matches.len(), count - 1);
+        let filter = Path {
+            rare: Some(false),
+            ..Path::default()
+        };
+        assert!(Analysis::new(sparse, &filter).groups.is_empty());
+    }
+}
+
+#[test]
+fn follow_crosses_groups_by_source_id_and_back_restores_the_selected_match() {
+    let mut rows = fixture();
+    rows[0].kind = "bytes".into();
+    rows[0].label = "b".into();
+    rows[2].identity = Some("z".into());
+    let mut s = Session::default();
+    s.choose("kind/count".into());
+    s.inspect("a".into());
+    let before = Analysis::new(&rows, &s.path);
+    let hit = &before.matches[before.selection(s.inspected.as_ref())];
+    let target = before.destination(hit).unwrap();
+    assert_eq!(target.id, "a");
+    s.follow(&target);
+    let branch = Analysis::new(&rows, &s.path);
+    assert!(branch.rare && s.path.custom);
+    assert_eq!(branch.seed.unwrap().row.id, "a");
+    assert!(branch.matches.is_empty());
+    assert!(s.inspected.is_none());
+    assert!(Analysis::new(&rows[1..], &s.path).expired);
+    s.undo();
+    assert_eq!(s.path.group.as_deref(), Some("kind/count"));
+    assert_eq!(s.inspected.as_deref(), Some("a"));
+    let restored = Analysis::new(&rows, &s.path);
+    assert!(!restored.missing_match(s.inspected.as_deref()));
+    let refreshed = Analysis::new(&rows[1..], &s.path);
+    assert!(refreshed.missing_match(s.inspected.as_deref()));
+}
+
+#[test]
+fn reset_restores_the_camera_and_discards_all_session_paths_and_feedback() {
+    let mut s = Session::default();
+    s.choose("kind/count".into());
+    s.edit(|p| {
+        p.custom = true;
+        p.voted_seed = Some("d".into());
+        p.votes.insert("c".into(), 1);
+    });
+    s.inspect("c".into());
+    s.saved = Some(s.visit());
+    s.isolated = true;
+    s.page = 3;
+    s.turn = 2.0;
+    s.zoom = 1.5;
+    s.reset();
+    s.undo();
+    assert_eq!(s.path, Path::default());
+    assert!(s.undo.is_empty() && s.saved.is_none() && s.inspected.is_none());
+    assert!(!s.isolated);
+    assert_eq!((s.page, s.turn, s.zoom), (0, 0., 1.));
 }

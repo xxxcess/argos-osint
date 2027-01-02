@@ -1,6 +1,6 @@
 //! Discovery reads the same filtered arrivals as Vigil Studio. A historical
 //! match is a lead, independent of the decision recorded on an observation.
-use fleetworks_contracts::watch::{nonempty, Kind, Observation as Record};
+use fleetworks_contracts::watch::{nonempty, Kind, Observation as Record, WindowReply};
 use fleetworks_ui::discovery::{self, Observation};
 use rune::{El, Tx};
 
@@ -14,6 +14,25 @@ fn window<'a>(rows: impl Iterator<Item = &'a Record>) -> impl Iterator<Item = &'
     // Input is newest arrival first. A coverage gap is not an activity sample.
     rows.take(LIMIT)
         .filter(|r| r.id != 0 && r.kind != Kind::Gap)
+}
+
+fn retained(reply: &WindowReply, warnings_only: bool) -> impl Iterator<Item = &Record> {
+    window(
+        reply
+            .snapshot
+            .observations
+            .iter()
+            .rev()
+            .filter(move |r| !warnings_only || r.warning.is_some()),
+    )
+}
+
+pub(super) fn continuous(previous: &WindowReply, next: &WindowReply, warnings_only: bool) -> bool {
+    let Some(anchor) = retained(previous, warnings_only).next() else {
+        return false;
+    };
+    retained(next, warnings_only)
+        .any(|r| r.id == anchor.id && r.kind == anchor.kind && r.at_ms == anchor.at_ms)
 }
 
 fn observation(record: &Record) -> Observation {
@@ -75,11 +94,9 @@ fn source(state: &WatchState, key: &str) -> Option<u64> {
     }
     // Recheck the current window, including the active filter. An exact
     // response for a previously viewed record must never expand this scope.
-    let rows = records
-        .iter()
-        .rev()
-        .filter(|r| !state.warnings_only || r.warning.is_some());
-    window(rows).any(|r| r.id == id).then_some(id)
+    retained(reply, state.warnings_only)
+        .any(|r| r.id == id)
+        .then_some(id)
 }
 
 fn investigate(state: &mut WatchState, key: &str, tx: &mut Tx) {
@@ -162,6 +179,21 @@ mod tests {
             ..Default::default()
         };
         state.studio.product = Product::Discovery;
+        let previous = state.reply.as_ref().unwrap();
+        let mut next = WindowReply {
+            owned: previous.owned,
+            maintenance: previous.maintenance,
+            snapshot: previous.snapshot.clone(),
+            exact: None,
+        };
+        next.snapshot.observations.push(Record {
+            id: 258,
+            kind: Kind::Request,
+            ..Default::default()
+        });
+        assert!(continuous(previous, &next, false));
+        next.snapshot.observations.retain(|r| r.id == 258);
+        assert!(!continuous(previous, &next, false));
         assert_eq!(source(&state, "1"), None);
         assert_eq!(source(&state, "257"), Some(257));
         state.warnings_only = true;

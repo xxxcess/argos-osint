@@ -172,7 +172,7 @@ pub(crate) enum ProductFamily {
 /// Presentation state for one saved run. Switching runs resets all filters and selections.
 #[derive(Clone, Default)]
 pub(crate) struct StudioView {
-    pub(crate) discovery: Option<(String, fleetworks_ui::discovery::Session)>,
+    pub(crate) discovery: super::PatternView,
     pub(crate) product_overview: bool,
     pub(crate) product_chapter: usize,
     pub(crate) product_cursor: usize,
@@ -358,7 +358,7 @@ impl Exploration {
         if self.snapshot.as_ref().is_some_and(|prior| {
             prior.run.scope != snapshot.run.scope || prior.run.findings != snapshot.run.findings
         }) {
-            self.studio.discovery = None;
+            self.studio.discovery = Default::default();
         }
         if changed_run {
             self.review_phase = self.pending_manual_start.then_some(Phase::Ingest);
@@ -557,10 +557,14 @@ impl State {
 
     fn analysis_bookmark_scope(&self) -> Option<String> {
         let exploration = self.analysis.exploration.as_ref()?;
-        let context = self.registration.context.as_ref()?;
         if !self.analysis_exploration_supported() {
             return None;
         }
+        self.analysis_source_pin(&exploration.scope)
+    }
+
+    pub(crate) fn analysis_source_pin(&self, dataset: &AnalysisScope) -> Option<String> {
+        let context = self.registration.context.as_ref()?;
         let origin = canonical_target_origin(&self.connection.origin.text).ok()?;
         let scope = serde_json::to_vec(&(
             self.backend_kind,
@@ -571,8 +575,8 @@ impl State {
             context.registration_revision,
             context.scope_revision,
             &context.access_epoch,
-            &exploration.scope.dataset,
-            &exploration.scope.revision,
+            &dataset.dataset,
+            &dataset.revision,
         ))
         .ok()?;
         Some(format!("{:x}", Sha256::digest(scope)))

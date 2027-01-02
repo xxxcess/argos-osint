@@ -19,6 +19,7 @@ use crate::accessibility::ViewPreferences;
 use crate::analysis::exploration::stage_findings;
 use crate::analysis::exploration::Phase;
 use crate::app::State;
+use crate::cloud;
 use crate::icons;
 use crate::ui_components::ActionButton;
 use crate::views::quiet;
@@ -165,8 +166,7 @@ fn sources(snapshot: &AnalysisExploration, pin: &str) -> Vec<Source> {
 fn access(state: &mut State) -> Option<&mut Session> {
     let (_, pin) = state.studio_discovery()?;
     let studio = &mut state.analysis.exploration.as_mut()?.studio;
-    let (saved, session) = studio.discovery.as_mut()?;
-    (*saved == pin).then_some(session)
+    studio.discovery.edit(pin)
 }
 
 fn open_source(state: &mut State, id: &str, tx: &mut Tx) {
@@ -188,6 +188,16 @@ fn open_source(state: &mut State, id: &str, tx: &mut Tx) {
         .unwrap_or(TOGGLE)
         .to_owned();
     state.show_exploration_product(&opener, tx);
+    if state.analysis.product_modal.is_none() {
+        return;
+    }
+    state.cloud.record(
+        cloud::Source::Studio,
+        cloud::Signal::Process,
+        "Inspecting pattern evidence",
+        1,
+        state.clock,
+    );
     if let Some(mark) = source.mark {
         state.select_analysis_product_mark(source.finding, mark, tx);
     } else {
@@ -196,18 +206,14 @@ fn open_source(state: &mut State, id: &str, tx: &mut Tx) {
 }
 
 fn toggle(state: &mut State, tx: &mut Tx) {
-    let Some((_, pin)) = state.studio_discovery() else {
+    if state.studio_discovery().is_none() {
         return;
-    };
+    }
     let Some(exploration) = &mut state.analysis.exploration else {
         return;
     };
-    let slot = &mut exploration.studio.discovery;
-    if slot.as_ref().is_some_and(|(saved, _)| saved == &pin) {
-        *slot = None;
-    } else {
-        *slot = Some((pin, Session::default()));
-    }
+    let collapsed = &mut exploration.studio.discovery.collapsed;
+    *collapsed = !*collapsed;
     tx.focus(TOGGLE, tx.focus_visible());
     tx.scroll_into_view(TOGGLE);
 }
@@ -222,28 +228,31 @@ pub(super) fn panel(
     if stage_findings(snapshot, Phase::Publish).is_empty() {
         return None;
     }
-    let session = state
-        .analysis
-        .exploration
-        .as_ref()?
-        .studio
-        .discovery
-        .as_ref()
-        .filter(|(saved, _)| saved == &pin)
-        .map(|(_, session)| session);
-    let label = if session.is_some() {
-        "Close discovery"
+    let exploration = state.analysis.exploration.as_ref()?;
+    let studio = &exploration.studio;
+    if exploration.review_phase.is_some_and(|p| p != Phase::Publish)
+        || studio.intelligence_panel.is_some()
+        || studio.product_family.is_some()
+        || studio.guide.open
+        || studio.focus
+        || studio.evidence_opener.is_some()
+    {
+        return None;
+    }
+    let view = &studio.discovery;
+    let label = if view.collapsed {
+        "Show patterns"
     } else {
-        "Discover patterns"
+        "Hide patterns"
     };
     let button = ActionButton::new(label)
         .key(TOGGLE)
         .icon(&icons::OBSERVE)
         .on_press_tx(toggle)
         .build(kit, preferences, None)
-        .expanded(session.is_some());
+        .expanded(!view.collapsed);
     let mut body = rune::col().w_full().min_w(0.0).gap(8.0).child(button);
-    if let Some(session) = session {
+    if !view.collapsed {
         let rows = sources(snapshot, &pin)
             .into_iter()
             .map(|source| source.observation)
@@ -269,7 +278,7 @@ pub(super) fn panel(
                 .wrap(),
             )
             .child(discovery::view::<State>(
-                session,
+                view.current(&pin).unwrap_or(&Session::default()),
                 rows,
                 width,
                 kit,

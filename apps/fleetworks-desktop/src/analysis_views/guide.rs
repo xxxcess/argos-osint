@@ -252,8 +252,15 @@ pub(super) fn view(
             ActionButton::new("Back")
                 .key("analysis-guide-back")
                 .finish(MetalFinish::Gunmetal)
-                .on_press(move |state: &mut State| {
+                .on_press_tx(move |state: &mut State, tx| {
                     state.analysis.guide_step = previous;
+                    if previous == 0 {
+                        if let Some(opener) = state.analysis.field_opener.take() {
+                            tx.focus(opener, tx.focus_visible());
+                            tx.scroll_into_view(opener);
+                            return;
+                        }
+                    }
                     state.reveal_control(if previous >= 2 {
                         "analysis-guide-more"
                     } else {

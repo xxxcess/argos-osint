@@ -41,6 +41,12 @@ Fleetworks Desktop is an operator workstation. A screen should make the current 
 
 This workflow adapts the upstream skill’s principles for hierarchy, restrained motion, and context-aware feedback to Rune and the approved Fleetworks visual language. [Native App Designer reference](https://github.com/curiositech/some_claude_skills/blob/main/.claude/skills/native-app-designer/SKILL.md)
 
+### Activity and Patterns
+
+The centered right rail in Home and Workstation keeps a single 40-point Activity miniature below Search. The five primitive colors identify Perception, Memory, Association, Prediction and Attention. Signal colors identify operations. The miniature reserves space for each active source and returns to idle after 12 seconds without work. A separate dot indicates [confirmed Vigil monitoring](watch.md). Opening the trace leaves the miniature live. Select an event, then a named role or arrow to find other events using that role or connection from the same source. Closing the trace clears its selection but keeps authorized history.
+
+[Patterns](dataset-analysis.md#discover-patterns) is the evidence surface in CSV profiles, published Studio results and Vigil Studio. Only evidence groups and matches are interactive in the cloud. The positions and colors illustrate group membership. Neither surface represents literal neural activations.
+
 ### Venture review patterns
 
 Use a cinematic Home with one primary action and a Workstation, BBK and Vigil shelf in product order. My apps uses covers with live availability, and product details use a launch hero followed by package facts and maintenance. Downloads uses separate rows for the shared Venture/Workstation core, independent app packages and runtime components. Art stays behind Rune controls, with opaque reading surfaces for dense information. Omit the account circle and keep the upper-right header action to Settings.
@@ -67,7 +73,7 @@ Ordinary selection, reveal, dismissal, confirmation and recovery belong to each 
 
 | Surface | Allowed controls and content |
 | --- | --- |
-| Shell | Venture’s centered product rail opens **Home**, **Workstation**, **BBK** and **Vigil**. The header centers the current tabs and opens **Settings**. Workstation tabs are **Today**, **Data**, **Actors**, **Jobs** and **System**. System offers **Tools**, **Roles**, **Vault** and job logs. The centered right rail offers **Inbox**, **Search** and the Workstation backend menu in both Venture views. Standalone BBK and Vigil have one Settings cog and their own product content. |
+| Shell | Venture’s centered product rail opens **Home**, **Workstation**, **BBK** and **Vigil**. The header centers the current tabs and opens **Settings**. Workstation tabs are **Today**, **Data**, **Actors**, **Jobs** and **System**. System offers **Tools**, **Roles**, **Vault** and job logs. The centered right rail offers **Inbox**, **Search**, **Activity** and the Workstation backend menu in both Venture views. Standalone BBK and Vigil have one Settings cog and their own product content. |
 | Workstation chooser | Scrollable folder choices with names and paths, **Choose folder**, **Start Embedded**, **Connect to Distributed**, **Continue offline** on first launch and **Back to Workstation** on reentry. The switcher reuses folder selection, start, explicit stop confirmation and Distributed setup. Show permitted maintenance only as a contextual action. |
 | Startup | Connection, registration and health check stages; **Enter Workstation** during the final checklist; exact status and recovery for failed or stale reads. Reduced Motion swaps stages directly. |
 | Today | Computed briefing, optional authorized comparable queue bar or labeled counts, health summary, up to three attention items, active jobs, up to three **Continue working** items and a three-event **Recent activity** preview on wide dashboards with the full feed collapsed. Show authorized readiness actions beside blockers. Details and exact readings are available in Host Pulse. |
@@ -131,7 +137,7 @@ The complete reproducible palette, smoked/frosted glass tiers, liquid-metal rim 
 | Crescent textures & actions | Fractured crescent-moon obsidian texture (`fleetworks-rock-tile`) with crisp liquid-metal top bevel on semantic submit/confirm/create/delete/Connect actions and restrained brand/hero accents. Routine navigation, filters, search, dropdowns and read retries use clean translucent smoked glass. |
 | Motion | Static liquid-metal edges at rest (no resting animation wake loop or fixed-pixel pointer-lighting loop); The brand mark stays still. Only distant particles vary at rest, on the paint clock. Pending unresolved regions use the low-alpha translated band over a steady base. Text/live values never blink, pulse or roll on refresh. |
 | Color | Crisp semantic and chart hues paired with labels/icons. Preserve severity, evidence and category meanings; unknown is never fabricated zero. |
-| Layout | Venture uses a centered product rail, centered header tabs and a shared right rail for Inbox, Search and the backend menu. Host Pulse is available from the backend menu or the expanded Workstation Inbox dock. Secondary Settings and the focused Workstation review queue remain available. Use responsive grids and contained tables down to `640×480`. |
+| Layout | Venture uses a centered product rail, centered header tabs and a shared right rail for Inbox, Search, Activity and the backend menu. Host Pulse is available from the backend menu or the expanded Workstation Inbox dock. Secondary Settings and the focused Workstation review queue remain available. Use responsive grids and contained tables down to `640×480`. |
 
 ### Existing implementation to adapt
 

@@ -726,6 +726,7 @@ mod tests {
     fn visual_discovery_uses_filtered_retained_records_and_safe_detail_navigation() {
         let mut state = fixture(Screen::Patterns);
         add_discovery_fixture(&mut state);
+        state.studio.product = view::products::Product::Synthesis;
         let mut runtime = Runtime::new(state, view::view, (1280.0, 800.0), Env::new(true, 1.0));
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
@@ -803,6 +804,13 @@ mod tests {
                 time += 0.1;
                 rt.frame(time);
             };
+            assert!(rt.find("guided-discovery").is_some());
+            assert!(rt.find("discover-activity").is_none());
+            tap(&mut rt, "discover-guide");
+            assert!(rt.find("discover-reset").is_some());
+            tap(&mut rt, "watch-filter");
+            tap(&mut rt, "watch-filter");
+            assert!(rt.find("discover-reset").is_none());
             tap(&mut rt, "watch-atlas");
             assert!(rt.find("watch-edge-25").is_none());
             tap(&mut rt, "watch-edge-21");
@@ -837,22 +845,22 @@ mod tests {
     }
 
     #[test]
-    fn discovery_survives_refresh_only_with_continuous_access() {
+    fn product_choice_survives_refresh_only_with_continuous_access() {
         use view::products::Product;
 
         let mut state = fixture(Screen::Patterns);
-        state.studio.product = Product::Discovery;
+        state.studio.product = Product::Synthesis;
         let fresh = || fixture(Screen::Patterns).reply.unwrap();
         state.accept(Instant::now(), fresh());
-        assert!(state.studio.product == Product::Discovery);
+        assert!(state.studio.product == Product::Synthesis);
         state.read_at = Some(Instant::now() - crate::MAX_AGE);
         state.accept(Instant::now(), fresh());
-        assert!(state.studio.product == Product::Synthesis);
-        state.studio.product = Product::Discovery;
+        assert!(state.studio.product == Product::Discovery);
+        state.studio.product = Product::Synthesis;
         let mut read_only = fresh();
         read_only.maintenance = false;
         state.accept(Instant::now(), read_only);
-        assert!(state.studio.product == Product::Synthesis);
+        assert!(state.studio.product == Product::Discovery);
     }
 
     #[test]
@@ -878,7 +886,7 @@ mod tests {
         let mut changed = fixture(Screen::Patterns);
         intelligence_fixture(&mut changed, true);
         state.accept(Instant::now(), changed.reply.take().unwrap());
-        assert!(state.studio.product == Product::Synthesis);
+        assert!(state.studio.product == Product::Discovery);
         assert!(state.reply.as_ref().unwrap().snapshot.enabled);
         assert!(!state.pending);
     }

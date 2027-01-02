@@ -23,11 +23,11 @@ const WINDOW_MS: u64 = 600_000;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) enum Product {
+    #[default]
+    Discovery,
     Atlas,
     Pulse,
     Frontier,
-    Discovery,
-    #[default]
     Synthesis,
 }
 
@@ -45,6 +45,19 @@ pub(crate) struct Studio {
 }
 
 impl Studio {
+    pub(crate) fn refresh_patterns(
+        &mut self,
+        previous: &WindowReply,
+        next: &WindowReply,
+        warnings_only: bool,
+    ) {
+        // New arrivals repaint a live investigation. A replacement window
+        // must not inherit the previous window's choices or undo stack.
+        if !guided::continuous(previous, next, warnings_only) {
+            self.discovery = Session::default();
+        }
+    }
+
     pub(super) fn clear_selection(&mut self) {
         self.discovery = Session::default();
         self.edge = None;
@@ -73,11 +86,11 @@ pub(super) fn view(
     let studio = &state.studio;
     let mut tabs = row().key("watch-products");
     for (name, key, product) in [
+        ("Patterns", guided::TAB, Product::Discovery),
         ("Atlas", "watch-atlas", Product::Atlas),
         ("Pulse", "watch-pulse", Product::Pulse),
         ("Frontier", "watch-frontier", Product::Frontier),
         ("Synthesis", "watch-synthesis", Product::Synthesis),
-        ("Discover", guided::TAB, Product::Discovery),
     ] {
         let selected = product == studio.product;
         let tab = rune::row()

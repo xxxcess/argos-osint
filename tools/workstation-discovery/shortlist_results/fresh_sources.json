@@ -1,0 +1,159 @@
+[
+  {
+    "name": "ansett.csv",
+    "question": "Weekly passenger volume by route or fare class",
+    "roles": {
+      "date": [
+        "Week"
+      ],
+      "group": [
+        "Airports",
+        "Class"
+      ],
+      "measure": [
+        "Passengers"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "iso_week",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/tsibbledata/ansett.csv",
+    "sha256": "249e287d8c3dee60ddba4298ba033aea86c5d025fca2fdd59f43dab58f8522ec"
+  },
+  {
+    "name": "gafa_stock.csv",
+    "question": "End-of-day value or trading volume by ticker, excluding AAPL",
+    "roles": {
+      "date": [
+        "Date"
+      ],
+      "group": [
+        "Symbol"
+      ],
+      "measure": [
+        "Close",
+        "Adj_Close",
+        "Volume"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "ex_apple",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/tsibbledata/gafa_stock.csv",
+    "sha256": "67aaa90ce6ab3cb2832b2658f50af5a9ff700810fa79c688178aec7a0b49bdfb"
+  },
+  {
+    "name": "birds.csv",
+    "question": "Wildlife strike height or aircraft speed by flight phase, time of day or sky condition",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "phase_of_flt",
+        "time_of_day",
+        "sky"
+      ],
+      "measure": [
+        "height",
+        "speed"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "mdy",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/openintro/birds.csv",
+    "sha256": "57b8e874db93d9f8f65878d57f8b2705a6d98891fffc59488cbf2fb574b5d19d"
+  },
+  {
+    "name": "nycflights.csv",
+    "question": "Flight departure or arrival delay by carrier or airport",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "origin",
+        "carrier",
+        "dest"
+      ],
+      "measure": [
+        "dep_delay",
+        "arr_delay"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "ymd",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/openintro/nycflights.csv",
+    "sha256": "8113fb0ed79d21c77a8209f85105edaaeef0318c3f60e65e08922c4f88cc34da"
+  },
+  {
+    "name": "us_temperature.csv",
+    "question": "Observed daily highs and lows by weather station or location",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "location",
+        "station"
+      ],
+      "measure": [
+        "tmin",
+        "tmax"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "iso",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/openintro/us_temperature.csv",
+    "sha256": "85c05351264f8f4a6d65128168e9a565c067764cb30b3d01f6f639cbe64f1ffa"
+  },
+  {
+    "name": "hotel_rates.csv",
+    "question": "Room price by market segment, reservation, meal or guest characteristics",
+    "roles": {
+      "date": [
+        "arrival_date"
+      ],
+      "group": [
+        "meal",
+        "market_segment",
+        "reserved_room_type",
+        "customer_type",
+        "country"
+      ],
+      "measure": [
+        "avg_price_per_room"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "iso",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/modeldata/hotel_rates.csv",
+    "sha256": "95cbaa8737181fb7dfc340655f37d52cd3e5ebbc0716407705f43ee83ecbf2a4"
+  },
+  {
+    "name": "nba_elo_latest.csv",
+    "question": "Game points by participating team. Both own and opposing scores count",
+    "roles": {
+      "date": [
+        "date"
+      ],
+      "group": [
+        "team1",
+        "team2"
+      ],
+      "measure": [
+        "score1",
+        "score2"
+      ]
+    },
+    "panel": "fresh",
+    "date_format": "iso",
+    "normalize": "iso",
+    "url": "https://raw.githubusercontent.com/vincentarelbundock/Rdatasets/1dcc2bf5f955cc1224a3e1307256e1fe86b68dae/csv/fivethirtyeight/nba_elo_latest.csv",
+    "sha256": "6d5d43cf65b56cf0368caaa67fe5468a898c31e01a9e3053b4e87436159b2c74"
+  }
+]

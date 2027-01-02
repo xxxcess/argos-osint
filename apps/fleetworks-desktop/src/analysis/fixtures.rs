@@ -1156,8 +1156,12 @@ impl State {
                 exploration.review_phase = Some(Phase::Explore)
             }
             "studio-focus" => exploration.studio.focus = true,
-            "studio-combined-fields" => exploration.studio.combine_fields = true,
+            "studio-combined-fields" => {
+                exploration.studio.discovery.collapsed = true;
+                exploration.studio.combine_fields = true;
+            }
             "studio-compact-evidence" => {
+                exploration.studio.discovery.collapsed = true;
                 exploration.studio.selected_mark = Some(0);
                 exploration.studio.evidence_opener = Some(EVIDENCE_KEY.to_owned());
             }
@@ -1238,6 +1242,7 @@ impl State {
             let Some(s) = &mut e.snapshot else {
                 return false;
             };
+            e.studio.discovery.collapsed = true;
             e.studio.product_family = Some(family);
             if family == ProductFamily::Atlas {
                 // The fixture records shared fields only, without an identity match.

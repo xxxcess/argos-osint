@@ -887,6 +887,10 @@ impl State {
             .unwrap_or_else(|| Phase::current(&snapshot.run));
         exploration.review_phase = Some(phase);
         exploration.review_step = step;
+        if phase == Phase::Publish {
+            // An explicit finding is a drill-down, unlike a fresh publication.
+            exploration.studio.discovery.collapsed = true;
+        }
         if previous != step || previous_phase != phase {
             let guided = exploration.studio.guide.open && previous_phase == phase;
             exploration.studio.reset_finding();
@@ -1470,6 +1474,9 @@ impl Exploration {
             None
         };
         if let Some((_, finding)) = step.and_then(|step| candidates.get(step)) {
+            if phase == Phase::Publish {
+                self.studio.discovery.collapsed = true;
+            }
             let presentation = &self.bookmark_presentation;
             self.studio.table = presentation.table;
             self.studio.focus = presentation.focused;

@@ -5,6 +5,7 @@ mod caption;
 mod controls;
 mod model;
 mod sky;
+mod traversal;
 
 use rune::{El, Tx};
 use rune_kit::Kit;
@@ -39,6 +40,14 @@ struct Visit {
     path: Path,
     inspected: Option<String>,
     page: usize,
+    overlap: Option<(String, String)>,
+}
+
+/// A resolved step, built from the current window instead of retained evidence.
+struct TrailStop {
+    index: usize,
+    label: String,
+    detail: String,
 }
 
 /// In-memory controls owned by one dataset or monitoring scope.
@@ -53,6 +62,13 @@ pub struct Session {
     isolated: bool,
     turn: f32,
     zoom: f32,
+    repaint_epoch: u64,
+    pinned: Option<String>,
+    threshold: Option<String>,
+    group_pin: Option<String>,
+    group_pair: Option<String>,
+    inlay: bool,
+    details: bool,
 }
 
 impl Default for Session {
@@ -66,16 +82,65 @@ impl Default for Session {
             isolated: false,
             turn: 0.,
             zoom: 1.,
+            repaint_epoch: 0,
+            pinned: None,
+            threshold: None,
+            group_pin: None,
+            group_pair: None,
+            inlay: false,
+            details: false,
         }
     }
 }
 
 impl Session {
+    /// Monotonic counter incremented by [`Self::reset_visualization`] so
+    /// projected Rune canvases discard retained state and repaint cleanly.
+    #[must_use]
+    pub fn repaint_epoch(&self) -> u64 {
+        self.repaint_epoch
+    }
+
+    /// Resets all discovery state back to defaults and advances
+    /// [`Self::repaint_epoch`] to force a clean repaint of projected views.
+    pub fn reset_visualization(&mut self) {
+        let repaint_epoch = self.repaint_epoch.wrapping_add(1);
+        *self = Self {
+            repaint_epoch,
+            ..Self::default()
+        };
+    }
+
+    /// The explicit source key, if any. Recheck the live scope before using it.
+    #[must_use]
+    pub fn selected_id(&self) -> Option<&str> {
+        self.inspected.as_deref().or({
+            if self.path.custom {
+                self.path.seed.as_deref()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn toggle_inlay(&mut self) {
+        self.inlay = !self.inlay;
+    }
+
+    fn rewind(&mut self, index: usize) {
+        if let Some(step) = self.undo.get(index).cloned() {
+            self.undo.truncate(index);
+            self.restore(step);
+            self.inlay = false;
+        }
+    }
+
     fn visit(&self) -> Visit {
         Visit {
             path: self.path.clone(),
             inspected: self.inspected.clone(),
             page: self.page,
+            overlap: self.group_pin.clone().zip(self.group_pair.clone()),
         }
     }
 
@@ -88,6 +153,7 @@ impl Session {
 
     fn edit(&mut self, change: impl FnOnce(&mut Path)) {
         self.remember();
+        self.group_pair = None;
         change(&mut self.path);
         self.inspected = None;
         self.page = 0;
@@ -103,7 +169,10 @@ impl Session {
     }
 
     fn inspect(&mut self, id: String) {
-        self.inspected = Some(id);
+        if self.inspected.as_ref() != Some(&id) {
+            self.remember();
+            self.inspected = Some(id);
+        }
     }
 
     fn follow(&mut self, target: &Destination) {
@@ -122,6 +191,11 @@ impl Session {
     }
 
     fn restore(&mut self, visit: Visit) {
+        // Keep the focus group across region jumps without reviving a removed pin.
+        self.group_pair = visit
+            .overlap
+            .filter(|(pin, _)| self.group_pin.as_ref() == Some(pin))
+            .map(|(_, focus)| focus);
         self.path = visit.path;
         self.inspected = visit.inspected;
         self.page = visit.page;
@@ -134,8 +208,23 @@ impl Session {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        self.reset_visualization();
     }
+}
+
+/// Remember the originating source control when opening a separate inspector.
+/// Ignore unrelated focus keys and never use a label or source ID as a UI key.
+#[must_use]
+pub fn source_opener(focused: Option<&str>) -> Option<&'static str> {
+    [
+        "discovery-source",
+        "discovery-match-source",
+        "patterns-only-a",
+        "patterns-shared",
+        "patterns-only-b",
+    ]
+    .into_iter()
+    .find(|key| Some(*key) == focused)
 }
 
 /// Render Discover, Guide and Investigate inside the product's scrolling content.

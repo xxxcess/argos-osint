@@ -77,6 +77,54 @@ impl Studio {
     }
 }
 
+// A tab can follow a selected point only when its product can represent
+// that point. Never attribute a socket or an interface to a request host.
+fn anchor(state: &WatchState, product: Product) -> Option<(u64, u64)> {
+    if !matches!(product, Product::Atlas | Product::Pulse) {
+        return None;
+    }
+    let record = guided::selected(state)?;
+    match product {
+        Product::Atlas
+            if record.kind == Kind::Request
+                && nonempty(&record.host).is_some()
+                && (!state.studio.jobs_only || nonempty(&record.job_id).is_some()) => {}
+        Product::Pulse if record.at_ms > 0 => {}
+        _ => return None,
+    }
+    Some((record.id, record.at_ms))
+}
+
+fn window_end(latest: u64, time: u64) -> u64 {
+    latest - latest.saturating_sub(time) / WINDOW_MS * WINDOW_MS
+}
+
+fn open_product(state: &mut WatchState, product: Product, target: Option<(u64, u64)>) {
+    if let Some((id, time)) = target {
+        if anchor(state, product) != target {
+            return;
+        }
+        if product == Product::Atlas {
+            state.studio.edge = Some(id);
+        } else if product == Product::Pulse {
+            let Some(reply) = &state.reply else {
+                return;
+            };
+            let retained = reply
+                .snapshot
+                .observations
+                .iter()
+                .filter(|r| !state.warnings_only || r.warning.is_some());
+            let latest = retained.clone().map(|r| r.at_ms).max().unwrap_or(time);
+            let through = retained.map(|r| r.id).max().unwrap_or(id);
+            let end = window_end(latest, time);
+            state.studio.interval = Some((end, through));
+        }
+    }
+    state.studio.product = product;
+    state.studio.review = None;
+}
+
 pub(super) fn view(
     state: &WatchState,
     reply: &WindowReply,
@@ -93,6 +141,11 @@ pub(super) fn view(
         ("Synthesis", "watch-synthesis", Product::Synthesis),
     ] {
         let selected = product == studio.product;
+        let target = anchor(state, product);
+        let name = match target {
+            Some((id, _)) => format!("{name} · #{id}"),
+            None => name.to_owned(),
+        };
         let tab = rune::row()
             .center()
             .px(16.0)
@@ -100,11 +153,14 @@ pub(super) fn view(
             .radius(7.0)
             .fill(hex(if selected { "#1A4047" } else { "#121D29" }))
             .hover(hex("#24414D"))
-            .child(label(name, if selected { MINT } else { TEXT_SECONDARY }));
+            .child(label(
+                name.clone(),
+                if selected { MINT } else { TEXT_SECONDARY },
+            ));
         tabs = tabs.child(
-            home::action(tab, key, name, move |s, _| {
-                s.studio.product = product;
-                s.studio.review = None;
+            home::action(tab, key, &name, move |s, tx| {
+                open_product(s, product, target);
+                tx.scroll_to_y("watch-scroll", 0.0);
             })
             .description(if selected { "Selected" } else { "Show product" }),
         );
@@ -128,13 +184,11 @@ pub(super) fn view(
         latest.id
     );
     let time = stamp(latest.at_ms);
-    let mut body = stack()
-        .child(if width < 720.0 {
-            note(summary).description(time)
-        } else {
-            note(format!("{summary} · {time}"))
-        })
-        .child(tabs);
+    let mut body = stack().child(if width < 720.0 {
+        note(summary).description(time)
+    } else {
+        note(format!("{summary} · {time}"))
+    });
     if let Some(after) = reply
         .snapshot
         .session_after_id
@@ -144,18 +198,33 @@ pub(super) fn view(
             "Current monitoring began after #{after}. Earlier records are historical."
         )));
     }
-    body.child(match studio.product {
+    let product = match studio.product {
         Product::Atlas => atlas(studio, rows, width),
         Product::Pulse => pulse(studio, rows, width),
         Product::Frontier => {
-            let scoped: Vec<_> = rows.iter().copied()
-                .filter(|r| !reply.snapshot.enabled || reply.snapshot.session_after_id.is_some_and(|after| r.id > after))
-                .take(32).collect();
+            let scoped: Vec<_> = rows
+                .iter()
+                .copied()
+                .filter(|r| {
+                    !reply.snapshot.enabled
+                        || reply
+                            .snapshot
+                            .session_after_id
+                            .is_some_and(|after| r.id > after)
+                })
+                .take(32)
+                .collect();
             frontier(state, &scoped, width)
         }
         Product::Synthesis => synthesis(state, rows, width),
         Product::Discovery => guided::view(state, rows, width),
-    }).child(note("Studio uses deterministic summaries and ranking. Inspect a record’s Replay for its original policy receipt."))
+    };
+    let body = if studio.product == Product::Discovery {
+        body.child(product).child(tabs)
+    } else {
+        body.child(tabs).child(product)
+    };
+    body.child(note("Studio uses deterministic summaries and ranking. Inspect a record’s Replay for its original policy receipt."))
 }
 
 fn inspect(rows: &[&Observation], prefix: &str) -> El {
@@ -196,6 +265,23 @@ fn atlas(studio: &Studio, rows: &[&Observation], width: f32) -> El {
     }
     let mut groups: Vec<_> = edges.into_iter().collect();
     groups.sort_by_key(|(_, records)| std::cmp::Reverse(records.len()));
+    // Keep the selected request reachable even beyond either six-item limit.
+    if let Some(id) = studio.edge {
+        if let Some(index) = groups
+            .iter()
+            .position(|(_, records)| records.iter().any(|r| r.id == id))
+        {
+            let records = &mut groups[index].1;
+            if let Some(position) = records.iter().position(|record| record.id == id) {
+                if position >= LIMIT {
+                    records.swap(0, position);
+                }
+            }
+            if index >= LIMIT {
+                groups.swap(LIMIT - 1, index);
+            }
+        }
+    }
     let mut graph = panel().key("watch-atlas-graph")
         .child(title("Registered requests and destinations"))
         .child(row().child(button("watch-atlas-filter", if studio.jobs_only { "All attempts" } else { "Known jobs only" }, |s, _| {
@@ -236,7 +322,7 @@ fn atlas(studio: &Studio, rows: &[&Observation], width: f32) -> El {
     }
     if groups.len() > LIMIT {
         graph = graph.child(note(format!(
-            "{} lower-count groups omitted.",
+            "{} other groups omitted.",
             groups.len() - LIMIT
         )));
     }
@@ -295,8 +381,13 @@ fn pulse(studio: &Studio, rows: &[&Observation], width: f32) -> El {
         .child(note("F files · S send attempts · I interface samples · O other · / gaps"));
     let mut peak = 1;
     let mut bins = Vec::new();
+    let last_bin = if latest.saturating_sub(end) >= LIMIT as u64 * WINDOW_MS {
+        end
+    } else {
+        latest
+    };
     for index in (0..LIMIT).rev() {
-        let Some(time) = latest.checked_sub(index as u64 * WINDOW_MS) else {
+        let Some(time) = last_bin.checked_sub(index as u64 * WINDOW_MS) else {
             continue;
         };
         let mut counts = [0usize; 5];
@@ -707,4 +798,26 @@ fn synthesis(state: &WatchState, rows: &[&Observation], width: f32) -> El {
     stack()
         .child(split(width, brief, detail, 0.66))
         .child(discovery::view(rows, state.warnings_only))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_follows_the_exact_record_across_window_boundaries() {
+        let latest = 10 * WINDOW_MS;
+        for time in [
+            1,
+            WINDOW_MS - 1,
+            WINDOW_MS,
+            WINDOW_MS + 1,
+            latest - 1,
+            latest,
+        ] {
+            let end = window_end(latest, time);
+            assert!(time <= end && end - time < WINDOW_MS);
+            assert_eq!((latest - end) % WINDOW_MS, 0);
+        }
+    }
 }

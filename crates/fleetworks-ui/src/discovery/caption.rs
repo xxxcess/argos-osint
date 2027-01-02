@@ -218,6 +218,51 @@ fn group_summary(group: &Group<'_>, row: &Observation, total: usize) -> Option<S
     render(&format!("group records {size}"), &slots)
 }
 
+// A chart click or pin changes the focus independently of similarity rank.
+// Use only the explicit pair or, for a line, its unique preceding bucket.
+pub(super) fn focused(a: &Analysis<'_>, session: &super::Session) -> Option<String> {
+    if a.expired || a.missing_match(session.inspected.as_deref()) {
+        return None;
+    }
+    if session.pinned.is_none() && (session.inspected.is_some() || session.selected_id().is_none())
+    {
+        return explain(a, session.inspected.as_ref());
+    }
+    let row = match session.inspected.as_ref() {
+        Some(id) => a.samples.iter().find(|x| &x.row.id == id)?.row,
+        None => a.seed?.row,
+    };
+    let mut peer = session.pinned.as_ref().and_then(|id| {
+        a.samples
+            .iter()
+            .map(|x| x.row)
+            .find(|p| &p.id == id && p.id != row.id && super::traversal::same_series(row, p))
+    });
+    if session.pinned.is_none() && matches!(row.evidence, Evidence::Chart { line: true, .. }) {
+        let mut adjacent = a.samples.iter().map(|x| x.row).filter(|p| {
+            super::traversal::same_series(row, p)
+                && matches!(
+                    (&row.evidence, &p.evidence),
+                    (
+                        Evidence::Chart { position: Some(now), .. },
+                        Evidence::Chart { position: Some(prev), .. },
+                    ) if prev.checked_add(1) == Some(*now)
+                )
+        });
+        peer = adjacent.next();
+        if adjacent.next().is_some() {
+            peer = None;
+        }
+    }
+    match row.evidence {
+        Evidence::Chart { .. } => chart(row, peer).or_else(|| chart(row, None)),
+        Evidence::Vigil => interface(row, peer).or_else(|| interface(row, None)),
+        Evidence::Present(_) | Evidence::DistinctMinimum(_) => column(row, peer),
+        Evidence::General => None,
+    }
+    .or_else(|| group_summary(a.groups.get(a.active)?, row, a.count))
+}
+
 pub(super) fn explain(a: &Analysis<'_>, inspected: Option<&String>) -> Option<String> {
     if a.expired || a.missing_match(inspected.map(String::as_str)) {
         return None;

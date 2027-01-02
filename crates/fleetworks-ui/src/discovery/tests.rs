@@ -27,6 +27,21 @@ fn ids<'a>(hits: &[Hit<'a>]) -> Vec<&'a str> {
 }
 
 #[test]
+fn inspector_focus_returns_only_to_source_controls() {
+    for key in [
+        "discovery-source",
+        "discovery-match-source",
+        "patterns-only-a",
+        "patterns-shared",
+        "patterns-only-b",
+    ] {
+        assert_eq!(source_opener(Some(key)), Some(key));
+    }
+    assert_eq!(source_opener(Some("patterns-clear-group")), None);
+    assert_eq!(source_opener(None), None);
+}
+
+#[test]
 fn guidance_keeps_an_automatic_baseline_and_undo_restores_order() {
     let mut rows = fixture();
     let mut s = Session::default();
@@ -250,6 +265,220 @@ fn reset_restores_the_camera_and_discards_all_session_paths_and_feedback() {
 }
 
 #[test]
+fn reset_visualization_clears_all_state_and_advances_repaint_epoch() {
+    let mut s = Session::default();
+    assert_eq!(s.repaint_epoch(), 0);
+    s.choose("kind/count".into());
+    s.edit(|p| {
+        p.custom = true;
+        p.priority = Some(1);
+        p.strict = true;
+        p.voted_seed = Some("d".into());
+        p.votes.insert("c".into(), 1);
+    });
+    s.inspect("c".into());
+    s.saved = Some(s.visit());
+    s.isolated = true;
+    s.page = 3;
+    s.turn = 2.0;
+    s.zoom = 1.5;
+
+    s.pinned = Some("b".into());
+    s.inlay = true;
+    s.details = true;
+    s.reset_visualization();
+    s.undo();
+    assert!(s.pinned.is_none() && !s.inlay && !s.details);
+    assert_eq!(s.path, Path::default());
+    assert!(s.undo.is_empty() && s.saved.is_none() && s.inspected.is_none());
+    assert!(!s.isolated);
+    assert_eq!((s.page, s.turn, s.zoom), (0, 0., 1.));
+    assert_eq!(s.repaint_epoch(), 1);
+
+    s.reset_visualization();
+    assert_eq!(s.repaint_epoch(), 2);
+    s.reset();
+    assert_eq!(s.repaint_epoch(), 3);
+
+    s.repaint_epoch = u64::MAX;
+    s.reset_visualization();
+    assert_eq!(s.repaint_epoch(), 0);
+}
+
+#[test]
+fn reset_cloud_button_resets_and_repaints_without_activity_toggle() {
+    struct Harness {
+        session: Session,
+        rows: Vec<Observation>,
+        opened: Vec<String>,
+    }
+
+    fn harness_view(state: &Harness, _cx: &mut rune::Cx<Harness>) -> rune::El {
+        let kit = crate::theme::kit();
+        view::<Harness>(
+            &state.session,
+            state.rows.clone(),
+            960.0,
+            &kit,
+            |s| Some(&mut s.session),
+            |s, id, _| s.opened.push(id.to_owned()),
+        )
+    }
+
+    fn has_active_key(rt: &rune::Runtime<Harness>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some(key) && !el.exiting)
+    }
+
+    fn press(rt: &mut rune::Runtime<Harness>, key: &str, time: &mut f64) {
+        rt.update(|_, tx| {
+            tx.scroll_into_view(key.to_owned());
+            tx.focus(key.to_owned(), true);
+        });
+        *time += 0.1;
+        rt.frame(*time);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some(key) && el.focused),
+            "expected {key} to receive focus"
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".to_owned()),
+            mods: rune::Mods::default(),
+        });
+        *time += 0.1;
+        rt.frame(*time);
+    }
+
+    let mut session = Session::default();
+    session.choose("kind/count".into());
+    session.edit(|p| {
+        p.custom = true;
+        p.priority = Some(1);
+        p.strict = true;
+        p.voted_seed = Some("d".into());
+        p.votes.insert("c".into(), 1);
+    });
+    session.inspect("c".into());
+    session.saved = Some(session.visit());
+    session.isolated = true;
+    session.page = 2;
+    session.turn = 1.7;
+    session.zoom = 1.4;
+
+    let mut rt = rune::Runtime::new(
+        Harness {
+            session,
+            rows: fixture(),
+            opened: Vec::new(),
+        },
+        harness_view,
+        (960.0, 800.0),
+        rune::Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    let mut time = 0.0;
+    rt.frame(time);
+    time += 0.1;
+    rt.frame(time);
+
+    assert!(rt.find("discovery-sky").is_some());
+    assert!(rt.find("patterns-legend").is_some());
+    assert!(rt.find("discover-activity").is_none());
+    assert!(
+        !rt.elements().iter().any(|el| {
+            el.key
+                .as_deref()
+                .is_some_and(|key| key.to_ascii_lowercase().contains("activity"))
+                || el
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.to_ascii_lowercase().contains("activity"))
+        }),
+        "Patterns cloud must not render an Activity toggle"
+    );
+    assert!(has_active_key(&rt, "discovery-sky-dust-0"));
+    assert!(has_active_key(&rt, "discovery-sky-ink-0"));
+    assert!(rt.find("discover-reset").is_some());
+    assert!(rt.find("discover-reset-cloud").is_some());
+
+    // Reset guidance clears only path guidance and keeps camera, history and repaint epoch.
+    press(&mut rt, "discover-reset", &mut time);
+    assert_eq!(rt.state.session.repaint_epoch(), 0);
+    assert!(rt.state.session.isolated);
+    assert_eq!((rt.state.session.turn, rt.state.session.zoom), (1.7, 1.4));
+    assert!(!rt.state.session.undo.is_empty());
+    assert!(rt.state.session.saved.is_some());
+    assert!(rt.state.session.path.seed.is_none());
+    assert!(rt.state.session.path.priority.is_none());
+    assert!(!rt.state.session.path.strict);
+    assert!(rt.state.session.path.votes.is_empty());
+
+    // Reset cloud clears all state and advances the repaint epoch and canvas keys.
+    press(&mut rt, "discover-reset-cloud", &mut time);
+    assert_eq!(rt.state.session.path, Path::default());
+    assert!(rt.state.session.undo.is_empty());
+    assert!(rt.state.session.saved.is_none());
+    assert!(rt.state.session.inspected.is_none());
+    assert!(!rt.state.session.isolated);
+    assert_eq!(
+        (
+            rt.state.session.page,
+            rt.state.session.turn,
+            rt.state.session.zoom
+        ),
+        (0, 0., 1.)
+    );
+    assert_eq!(rt.state.session.repaint_epoch(), 1);
+    assert!(!has_active_key(&rt, "discovery-sky-dust-0"));
+    assert!(!has_active_key(&rt, "discovery-sky-ink-0"));
+    assert!(has_active_key(&rt, "discovery-sky-dust-1"));
+    assert!(has_active_key(&rt, "discovery-sky-ink-1"));
+
+    press(&mut rt, "discover-reset-cloud", &mut time);
+    assert_eq!(rt.state.session.repaint_epoch(), 2);
+    assert!(has_active_key(&rt, "discovery-sky-dust-2"));
+    assert!(has_active_key(&rt, "discovery-sky-ink-2"));
+
+    rt.update(|state, _| {
+        for (i, row) in state.rows.iter_mut().enumerate() {
+            row.evidence = Evidence::Present(i as u64);
+            row.value = Some(i as f64);
+        }
+    });
+    time += 0.1;
+    rt.frame(time);
+    press(&mut rt, "patterns-pin", &mut time);
+    assert_eq!(rt.state.session.pinned.as_deref(), Some("d"));
+    press(&mut rt, "patterns-mark-0", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("a"));
+    assert!(has_active_key(&rt, "patterns-compare"));
+    press(&mut rt, "discovery-match-source", &mut time);
+    press(&mut rt, "discovery-source", &mut time);
+    assert_eq!(rt.state.opened, ["d", "a"]);
+    press(&mut rt, "patterns-neighbor-0-0", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("c"));
+    assert_eq!(rt.state.session.pinned.as_deref(), Some("d"));
+    press(&mut rt, "discover-undo", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("a"));
+    assert_eq!(rt.state.session.pinned.as_deref(), Some("d"));
+    press(&mut rt, "patterns-inlay", &mut time);
+    assert!(rt.state.session.inlay);
+    assert!(has_active_key(&rt, "patterns-legend"));
+    press(&mut rt, "patterns-threshold", &mut time);
+    press(&mut rt, "patterns-next-hit", &mut time);
+    assert_eq!(rt.state.session.selected_id(), Some("b"));
+    press(&mut rt, "discover-restart", &mut time);
+    assert!(rt.state.session.threshold.is_none());
+    assert!(!rt.state.session.inlay);
+    assert!(rt.state.session.pinned.is_none());
+}
+
+#[test]
 fn caption_keeps_lower_bounds_and_never_reinterprets_labels_as_slots() {
     let mut rows = fixture();
     for row in &mut rows {
@@ -326,4 +555,93 @@ fn caption_tracks_the_current_interface_match_and_clears_on_expiry() {
     s.choose("kind/expired".into());
     assert!(explain(&s, &rows).is_none());
     assert!(explain(&Session::default(), &[]).is_none());
+}
+
+#[test]
+fn following_a_mark_keeps_the_real_previous_bucket_and_restores_history() {
+    let mut rows = fixture();
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.evidence = Evidence::Chart {
+            finding: 2,
+            section: Some("North".into()),
+            unit: "mm".into(),
+            line: true,
+            position: Some(i as i64),
+        };
+    }
+    let mut s = Session::default();
+    let a = Analysis::new(&rows, &s.path);
+    assert_eq!(s.selected_id(), None);
+    s.follow(&a.locate("b").unwrap());
+    s.pinned = Some("b".into());
+    s.follow(&a.locate("c").unwrap());
+    assert_eq!(s.selected_id(), Some("c"));
+    let current = Analysis::new(&rows, &s.path);
+    let stops = traversal::trail(&current, &s);
+    assert_eq!(stops.len(), 2);
+    assert_eq!(stops[1].label, "b");
+    assert_eq!(
+        caption::focused(&current, &s).as_deref(),
+        Some("The measured value fell from 10 to 2 mm.")
+    );
+    s.pinned = None;
+    assert!(caption::focused(&current, &s).unwrap().contains("10 to 2"));
+    let trimmed = Analysis::new(&rows[2..], &s.path);
+    assert!(!traversal::trail(&trimmed, &s)
+        .iter()
+        .any(|x| x.label == "b"));
+    s.rewind(stops[1].index);
+    assert_eq!(s.selected_id(), Some("b"));
+    s.undo();
+    assert!(s.selected_id().is_none());
+}
+
+#[test]
+fn compare_requires_a_common_unit_series_and_two_measured_observations() {
+    let point = |id, time, host, v| {
+        let mut row = reading(id, time, host, v);
+        row.evidence = Evidence::Vigil;
+        row.kind = "Interface".to_owned();
+        row
+    };
+    let pin = point("a", 10, "eth0", 27.4);
+    let mut other = point("b", 20, "eth0", 54.1);
+    assert!(traversal::comparison(&other, &pin)
+        .unwrap()
+        .contains("+26.7"));
+    assert!(traversal::comparison(&pin, &pin).is_none());
+    other.identity = Some("eth1".into());
+    assert!(traversal::comparison(&other, &pin).is_none());
+    other.identity = pin.identity.clone();
+    for value in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.)] {
+        other.value = value;
+        assert!(traversal::comparison(&other, &pin).is_none());
+    }
+    other.value = Some(0.);
+    assert!(traversal::comparison(&other, &pin)
+        .unwrap()
+        .contains("-27.4"));
+    let mut rows = fixture();
+    rows[0].evidence = Evidence::DistinctMinimum(2);
+    rows[1].evidence = Evidence::DistinctMinimum(9);
+    let summary = traversal::comparison(&rows[0], &rows[1]).unwrap();
+    assert!(summary.contains("lower bounds") && !summary.contains("difference"));
+}
+
+#[test]
+fn chart_navigation_retains_source_order_and_rejects_ambiguous_keys() {
+    let mut rows = fixture();
+    for row in &mut rows {
+        row.evidence = Evidence::Present(1);
+        row.at_ms = None;
+        row.label = "Same".into();
+    }
+    rows.reverse();
+    rows.push(rows[2].clone());
+    let a = Analysis::new(&rows, &Path::default());
+    let series = traversal::series(&a, &rows[0]);
+    let ids: Vec<_> = series.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["d", "c", "a"]);
+    assert!(a.locate("b").is_none());
+    assert_eq!(a.locate("a").unwrap().id, "a");
 }

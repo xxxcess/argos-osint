@@ -38,7 +38,7 @@ impl State {
         };
         exploration.studio.discovery.collapsed = view != "discovery";
         exploration.studio.product_family = family;
-        exploration.studio.product_overview = family.is_none();
+        exploration.studio.product_overview = view == "overview";
         true
     }
 }

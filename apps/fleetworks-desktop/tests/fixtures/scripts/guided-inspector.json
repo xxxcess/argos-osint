@@ -1,6 +1,7 @@
 {
   "events": [
-    {"t": 0.05, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -900, "dur": 0.13},
-    {"t": 0.4, "type": "click", "key": "analysis-studio-open-evidence"}
+    {"t": 0.05, "type": "click", "key": "analysis-studio-discovery"},
+    {"t": 0.38, "type": "scroll", "key": "analysis-exploration-scroll", "dy": -900, "dur": 0.13},
+    {"t": 0.62, "type": "click", "key": "analysis-studio-open-evidence"}
   ]
 }

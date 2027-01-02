@@ -88,16 +88,25 @@ fn access(state: &mut State) -> Option<&mut Session> {
     state.analysis.field_patterns.edit(pin)
 }
 
+fn field_index(profile: &DatasetProfile, pin: &str, id: &str) -> Option<usize> {
+    id.strip_prefix(pin)?
+        .strip_prefix('-')?
+        .parse::<usize>()
+        .ok()
+        .filter(|&i| i < profile.columns.len().min(LIMIT))
+}
+
+pub(super) fn selected_field(state: &State) -> Option<usize> {
+    let (profile, pin) = scope(state)?;
+    let session = state.analysis.field_patterns.current(&pin)?;
+    field_index(profile, &pin, session.selected_id()?)
+}
+
 fn inspect(state: &mut State, id: &str, tx: &mut Tx) {
     let Some((profile, pin)) = scope(state) else {
         return;
     };
-    let Some(index) = id
-        .strip_prefix(&pin)
-        .and_then(|suffix| suffix.strip_prefix('-'))
-        .and_then(|index| index.parse::<usize>().ok())
-        .filter(|&i| i < profile.columns.len().min(LIMIT))
-    else {
+    let Some(index) = field_index(profile, &pin, id) else {
         return;
     };
     if state.analysis.field_patterns.collapsed || state.analysis.product_modal.is_some() {
@@ -105,11 +114,8 @@ fn inspect(state: &mut State, id: &str, tx: &mut Tx) {
     }
     state.analysis.guide_field = index;
     state.analysis.guide_step = 1;
-    state.analysis.field_opener = Some(if tx.focused() == Some("discovery-match-source") {
-        "discovery-match-source"
-    } else {
-        "discovery-source"
-    });
+    let opener = discovery::source_opener(tx.focused()).unwrap_or("discovery-source");
+    state.analysis.field_opener = Some(opener);
     state.cloud.record(
         Source::Studio,
         Signal::Process,
@@ -130,16 +136,21 @@ pub(super) fn panel(
     let (profile, pin) = scope(state)?;
     let view = &state.analysis.field_patterns;
     let label = if view.collapsed {
-        "Show field patterns"
+        "Return to Patterns"
     } else {
-        "Hide field patterns"
+        "Field summary"
     };
     let button = ActionButton::new(label)
         .key(TOGGLE)
         .icon(&icons::OBSERVE)
-        .on_press(|s: &mut State| {
+        .on_press_tx(|s: &mut State, tx| {
+            if scope(s).is_none() || s.analysis.product_modal.is_some() {
+                return;
+            }
             let view = &mut s.analysis.field_patterns;
             view.collapsed = !view.collapsed;
+            tx.focus(TOGGLE, tx.focus_visible());
+            tx.scroll_into_view(TOGGLE);
         })
         .build(kit, preferences, None)
         .expanded(!view.collapsed);
@@ -160,8 +171,8 @@ pub(super) fn panel(
             .child(
                 quiet(
                     format!(
-                        "Compare {metric} across {} of {} fields in {} profiled rows. \
-                         Similar counts do not imply the same values.",
+                        "Comparing {metric} for {} of {} fields in {} profiled rows. \
+                         Similar counts can represent different values.",
                         rows.len(),
                         profile.columns.len(),
                         profile.rows_profiled

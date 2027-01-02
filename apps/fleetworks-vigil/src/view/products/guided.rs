@@ -102,8 +102,16 @@ fn source(state: &WatchState, key: &str) -> Option<u64> {
 
 fn investigate(state: &mut WatchState, key: &str, tx: &mut Tx) {
     if let Some(id) = source(state, key) {
-        state.investigate(id, TAB.into(), tx);
+        let opener = discovery::source_opener(tx.focused()).unwrap_or("discovery-source");
+        state.investigate(id, opener.into(), tx);
     }
+}
+
+// Resolve only explicit choices against the same filtered and authorized
+// window used by the evidence inspector. A displayed gap cannot anchor a route.
+pub(super) fn selected(state: &WatchState) -> Option<&Record> {
+    let id = source(state, state.studio.discovery.selected_id()?)?;
+    retained(state.reply.as_ref()?, state.warnings_only).find(|r| r.id == id)
 }
 
 pub(super) fn view(state: &WatchState, rows: &[&Record], width: f32) -> El {
